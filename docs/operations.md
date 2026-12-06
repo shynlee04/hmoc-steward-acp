@@ -1,115 +1,93 @@
 # Operations guide
 
-Language: **English** | [Tiếng Việt](./operations.vi.md)
+English is canonical. The [Vietnamese operations snapshot](./operations.vi.md) is not kept in sync.
 
-This guide covers daily operations across Hosted Views (`/devin`, `/antigravity`), Native delegation (`hivemind-delegate`, `delegate-devin`), creation policies, targeted session option mediation, and a single persisted health check (ranked preflight stays internal to `hivemind-delegate` routing — explicit engine checks run only through `hivemind-doctor`).
-
----
-
-## 1. Work in Hosted Views (/devin and /antigravity)
-
-Each Hosted View route (`/devin` or `/antigravity`) connects to a TUI-owned **Lane** keyed by `(Harness, cwd)`. A lane outlives route navigation: pressing **esc** returns to OpenCode home while your bound session keeps running in the background.
-
-### Workspace-first Session picker
-When you open an unbound route or press **ctrl+o** on an idle bound lane, the **Session picker** displays sessions reported by `session/list`:
-- **`+ New session in <cwd>`:** Always pinned at the top so you can start a fresh session in the current workspace directory with one keystroke.
-- **Current workspace:** Existing sessions whose recorded directory matches your current workspace `cwd`, grouped by recency.
-- **Other workspaces:** Sessions created in other directories on your machine or account, allowing cross-directory **Continuation** (`session/load`). Each row displays its workspace path, last-active time, `●` bound marker, and `⚿` lock badge (`isLocked` / `lockHolderPid`) when held by another live client.
-- **Bound `cwd` header visibility:** Once a session binds via `session/new` or `session/load`, the Hosted View header displays the bound session's workspace `cwd` alongside the model, mode, and thinking badges so cross-directory continuations are always unambiguous.
+This guide covers how the plugin behaves while you work: what registers at load, how model and effort selection stays honest, how child sessions continue and cancel, who owns permissions, and what survives a restart.
 
 ---
 
-## 2. Use origin-labelled / and @ completion in the Composer
+## 1. What registers at plugin load
 
-In the Hosted View **Composer**, typing a leading `/` (or pressing **ctrl+g**) and typing `@` open **Origin-labelled completion** where every candidate carries an explicit source badge:
+`setupDelegation` admits the host first. It refuses to register when a required host contract is missing — `provider.transform`, `provider.reload`, `agent.transform`, `aisdk.hook`, `session.hook`, `session.get`, `session.prompt`, `permission.assert`, `storage.get`, `storage.set`, `event.subscribe` or `tool.hook` — and the error names the missing contract.
 
-| Origin Badge | Source | Behavior on Selection & Submit |
-|---|---|---|
-| `[foreign command]` | Advertised by the bound foreign ACP session via `available_commands_update`. | Inserts `/<command> ` into the Composer without auto-sending; submitting sends it as an ordinary `session/prompt` text block. If the session advertises zero commands, the popover shows `[foreign command] no commands — this session has not reported any` without fabricating commands or trapping Enter. |
-| `[client control]` | Built-in Hosted View controls (`sessions`, `model`, `mode`, `thinking`, `filter`, `help`). | Opens the local picker, tag filter, or shortcut overlay inside the OpenCode TUI with zero `session/prompt` wire traffic. |
-| `[host skill]` | Workspace `SKILL.md` files discovered under `.agents/skills`, `.devin/skills`, `.gemini/skills`, and `.opencode/skills`. | Stages an `@<skill-path>` token in the Composer that resolves on submit to a canonical `resource_link` (`file://` URI). Never executes `!` shell lines or claims OpenCode `skill` tool runtime portability. |
-| `[host reference]` | Declared local `path` entries under `references` in `<workspace>/opencode.json`. | Stages an `@<reference-path>` token that resolves on submit to a canonical `resource_link` (`file://` URI). |
+Then, for each active Harness:
 
-For `@` file mentions:
-- Typing `@<relative-path>` autocompletes files inside the workspace root (symlinks are realpath-checked to prevent escaping traversal).
-- Typing an explicit absolute `@/<path>` to an existing local file or directory emits a `resource_link` (`file://` URI) content block while preserving the foreign agent's own permission boundary.
+- A provider per active Harness: `devin`, `antigravity`, `claude-acp`, `cursor`, and `github-copilot-acp` (for Harness `github-copilot`, leaving OpenCode's built-in `github-copilot` provider untouched; Freebuff stays quarantined). Each one publishes the Foreign-default route row plus the model rows its scoped catalog evidence proves.
+- A subagent-role agent: `devin-delegate`, `antigravity-delegate`, `claude-acp-delegate`, `cursor-delegate`, and `github-copilot-delegate`, bound to that provider's sentinel model.
+- A language hook, so a host request for that provider is served by the foreign ACP session instead of a host model.
+- Session hooks for model requests, retry decisions, context projection, compaction and model resolution.
+- An `execute.before` guard on the builtin `subagent` tool that refuses a retired or quarantined provider namespace and names the canonical replacement.
 
----
-
-## 3. Delegate tasks with hivemind-delegate and delegate-devin
-
-Your primary OpenCode agent can delegate work through two native delegation tools while leaving the builtin `subagent` tool unchanged:
-
-| Tool | Routing Behavior | Typical Use |
-|---|---|---|
-| `hivemind-delegate` | Uses **Preflight** over your enabled **Harness rank** when `model` is omitted, or routes directly to the provider named in `model` (`devin-native/*` or `antigravity-native/*`). An optional `harness` field (such as `harness: "antigravity"`) pins the call to that registered Harness. | General delegation following your configured Harness preference order, or an explicit Harness pin. |
-| `delegate-devin` | **Pinned alias** fixed to `devin-native`. | Tasks explicitly targeting Devin. |
-
-Execution and continuation rules:
-- **Foreground vs. background:** `background: false` (default) waits for the child turn to complete and returns the result; `background: true` launches a background **Native child** (`ses_*`) and delivers its completion to the parent session.
-- **Concurrency and opt-in limits:** Independent children overlap freely in foreground or background with no default plugin concurrency cap. If you configure opt-in per-mode limits (`limits.foreground`, `limits.background` in `config/delegate`), calls exceeding the limit fail fast before child creation.
-- **Child continuation and inventory:** Pass a child's OpenCode `sessionID` (`ses_*`) to continue that exact Native child on its bound foreign trajectory. Use `devin-children` with `action: "list"` and `action: "inspect"` to inspect direct children and their `foreign.sessionID` binding provenance.
+Optional dedicated ACP Harnesses management surfaces (`steward.acp.harnesses` / `/acp-harnesses` in TUI and `Settings / ACP Harnesses` in Desktop GUI via `STEWARD_PROVIDER_RPC`, isolated from OpenCode's native Provider OAuth) allow inspecting health, binary overrides, bridge modes, runtime variants, and harness-scoped environment variables without adding any init/doctor prerequisite.
 
 ---
 
-## 4. Configure future-child delegation policy
+## 2. Choose a model and effort
 
-The plugin keeps future-child delegation defaults in `config/delegate` (manageable via `/hivemind-setup`):
+A selection is `provider/model[#variant]`. The provider prefix is the Harness id; the model id is the vendor's own id, never a re-encoded alias.
 
-### Future-child delegation policy (`delegate.<harness>`)
-- Controls optional `models` (a **Model slot chain** with 1 primary slot and up to 2 ordered fallback slots) and per-mode admission `limits`. An advertised `model#variant` selects effort for that model. Standalone `thinking` policy is retired; keeping models unset preserves foreign defaults.
-- Applies **exclusively** to newly created Native children during the **Bound-but-unprompted child** window (after `session/new` and binding persistence, before the first `session/prompt`).
-- If the primary model slot is unadvertised in the fresh `session/new` catalog, admission advances to the next configured slot in the chain; if all configured slots fail validation, the call fails closed before sending any prompt.
-- Existing, running, or continued (`session/load`) Native children are never mutated, re-slotted, or rerouted.
+- **Published rows come from evidence.** Startup discovery opens one `session/new` per signed-in Harness, sends zero `session/prompt` frames, and writes `catalog-evidence/<harnessId>` when the server carries a real model catalog. Rows appear only from a validated, scope-stamped document.
+- **The stamp is checked on every projection.** The document is stamped `(harness, acpBinary, authEpoch, cwd, observedAt)`; the provider inventory reads the `(harness, acpBinary, authEpoch)` lens, so a changed executable, an auth change or stale bytes withdraw rows instead of publishing them.
+- **Effort is the variant, not a separate setting.** When an advertised model carries effort choices, they publish as variants, and `devin/<model>#<effort>` selects one. There is no plugin-level thinking key.
+- **The foreign-default route is not a vendor model.** `nd-delegate` leaves the concrete choice to the foreign session and claims no model id, effort or capability. With no usable evidence it is the only row a provider publishes.
 
-### Hosted sessions perform zero automatic config writes
-- The retired `HostedCreationPolicy` / `hosted.<harness>` document block no longer applies: `session/new` binds the session's advertised catalog as-is and emits **zero** `session/set_config_option` or `session/set_mode` calls. A legacy `hosted.<harness>` block in `config/delegate` is preserved as untouched user data and never drives a write.
-- Configure a bound session's `model`, `mode`, or `thinking` through the interactive pickers or the agent-mediated targeted request in §5.
-- Reopening an existing session via `session/load` (**Continuation**) likewise never writes and never overwrites the session's existing settings.
+Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip discovery for one process. A skipped or failed probe publishes no new rows; it never falls back to a guessed catalog.
 
 ---
 
-## 5. Mediate current Hosted session options safely
+## 3. Child sessions, continuation and cancellation
 
-To inspect or change `model`, `mode`, or `thinking` on an **already-bound** Hosted session, you have two supported paths:
-
-1. **Direct TUI keyboard shortcuts:** Inside `/devin` or `/antigravity`, press **ctrl+m** (model picker), **ctrl+e** (mode picker), or **ctrl+t** (thinking effort picker on Devin) to select from the session's live wire-advertised `configOptions`.
-2. **Agent-mediated targeted request (`/hivemind-setup`):** Ask your OpenCode agent in English or Vietnamese, for example:
-   - `"Change the model in my current Antigravity session"`
-   - `"Đổi model trong phiên Antigravity hiện tại"`
-
-How targeted mediation protects your active sessions:
-- The TUI Lane registers an authenticated capability handle (`registerOwnerHandle`) at the plugin's RPC service registration location (`pluginLocation`) while reporting its workspace `cwd` in the payload, keeping the public `handleId` separate from its unguessable `handleSecret`.
-- When you ask the agent to inspect or change current session options, the server broker addresses the request to the matching `targetHandleId`. Non-target TUI instances ignore the event.
-- If no matching TUI Lane is bound, the tool refuses immediately with `tui-owner-absent`. If multiple TUI instances hold the same `(Harness, cwd)` slot, it refuses with `ambiguous-owner-conflict`.
-- Before applying any mutation to the live wire session, the target TUI requires interactive human confirmation (`ui.dialog.confirm`) and verifies a final guard over the session binding, `catalogFingerprint`, and uncancelled status.
+- **Child start.** The builtin `subagent` tool with `agent: "devin-delegate"`, `"antigravity-delegate"`, `"claude-acp-delegate"`, `"cursor-delegate"`, or `"github-copilot-delegate"` creates a real OpenCode child session. Pass `model` to pin a published model; omit it to keep the foreign session's own default.
+- **Asynchronous execution.** OpenCode `v2.4.5` runs builtin `subagent` children asynchronously in the background, returning immediately with the `sessionID` and notifying the parent when each child finishes. Independent children may overlap concurrently.
+- **Session ownership & prompt queueing.** `SessionOwnershipRegistry` separates active in-flight turn leases (including foreground subagents and `ses_fsub*` replay channels) from persisted trajectory bindings, downgrading conflicting mid-turn steers to `"queue"` cleanly and evicting stale driver caches on harness or native-provider switches.
+- **Continuation.** Pass the child's `sessionID` to continue the same conversation. The driver re-attaches to the bound foreign session with `session/load` when the Harness advertises that capability; otherwise it reports the binding as paused instead of inventing a second session.
+- **Cancellation.** Aborting the parent turn sends `session/cancel` to the bound foreign session and waits for the turn to settle before releasing ownership. A settlement that never arrives is reported, not hidden.
+- **Foreign subagent calls.** When the foreign agent runs its own internal subagent with verified wire or disk-correlated child identity and parentage (for example Devin `run_subagent` or Antigravity detached `invoke_subagent`, `swarm`, or `run_workflow` sessions), the plugin materializes a real OpenCode child under the delegated session so the call and its child progress stream into the stock session tree; for detached Antigravity subagents, the parent's outer spawn-ack part is held until child settlement rather than showing an instant checkmark while the child is still running. Uncorrelated tool calls stay outer observation cards only.
 
 ---
 
-## 6. Run one health check, then interpret 5-tier readiness
+## 4. Permissions and host policy
 
-You do not need a start-of-session check: the stored setup is the state. When something looks broken, `hivemind-setup` with `action: "health"` answers in one static read — `ready`, `action-required` or `blocked` with one remedy — and reuses the persisted setup instead of re-walking it. `hivemind-doctor` (`action: "check"`) stays the diagnostic when you want per-harness readiness detail:
-- **Rank-preserving fail-fast routing (internal):** `hivemind-delegate`'s internal preflight evaluates enabled Harnesses in your exact configured `rankOrder` and stops at the highest-ranked available candidate. It never runs speed benchmarks, never reorders Harnesses by latency, and never spawns test Native children or paid prompts. Direct engine contact stays with `hivemind-doctor`: initialize checks are bounded, and `depth: "session"` requires `consent: true`.
+- **Your rules decide.** A foreign `session/request_permission` ask is asserted through your host permission pipeline. Configured rules, saved verdicts and an explicit deny keep their normal meaning; an explicit deny always wins.
+- **The plugin adds no permission knob.** There is no per-Harness authorizer, no approval option and no consent envelope. A key that used to select one refuses the plugin load by name.
+- **The Harness owns its own tool policy.** A new unrestricted conversation keeps the selected executable's own global-plus-project policy, read from the session working directory. Steward writes no permission mode at start or reattach.
+- **An explicit host restriction is enforced or refused.** When you do restrict a capability, the plugin enforces it before the foreign effect, or refuses before sending the prompt. It never treats a vendor policy as proof of an intent it cannot verify.
+- **Tool results are recorded as the Harness reported them.** A foreign tool call that is still open when the turn ends settles with an explicit missing-terminal error; the plugin does not invent a success result or a fake thought.
 
-**Tool surface (CodeMode):** `hivemind-setup`, `hivemind-doctor` and `hivemind-hosted` are discovered through the host's `execute` tool, not as named provider tools — the agent runs `search({query})` inside `execute` and calls the exact returned path. A blocked call names the exact missing scope (`execute` itself, or the named tool/action inside it); an explicit `deny` wins over any saved allow card. Any `opencode.json` permission edit is applied only with your consent, at the project or global scope you choose, preserving unrelated rules and plugin order — never a wildcard `hivemind-*` allow.
+---
 
-Every health, next-step and doctor report classifies Harness readiness into one of five honest tiers (`ReadinessTier`):
+## 5. History, compaction and restart
 
-| Readiness Tier | What Was Checked | What Remains Unproven |
-|---|---|---|
-| `static-checked` | `acpBinary` exists and is executable on disk; local config and Recorded sign-in state read with zero subprocess spawns. | Does not prove the binary launches, completes ACP handshake, is authenticated with the vendor, or has billing quota. |
-| `initialize-checked` | Subprocess launched and completed the bounded ACP `initialize` handshake with zero session creation. | Does not prove live account authentication, model catalog availability, or prompt billing quota. |
-| `session-checked` | Explicit user-consented (`consent: true`) bounded `<=15s` zero-prompt `initialize` -> `session/new` check completed and tore down the engine, stamping `CatalogEvidence` (`catalog-evidence/<harnessId>`). | Proves live `session/new` catalog admission at `observedAt`, but does not prove live prompt quota or external MCP tool health. |
-| `blocked` | `acpBinary` is missing/non-executable, Recorded sign-in state is `signed-out`, or configuration is malformed. | Cannot run until remediated via setup or `hivemind-doctor`. |
-| `unknown` | Harness is unprofiled or untracked. | No readiness facts established. |
+- **The transcript is the host's.** Messages, tool parts and diffs live in the OpenCode session. The plugin projects the host context into the foreign prompt so the foreign agent sees the same conversation, including system text and skill rows.
+- **Compaction stays in the host with barrier-aware rotation.** When OpenCode compacts a session (`/compact`), warm ACP peers that advertise native or `/compact` compaction sync in place via `compaction-sync` and record `lastSyncedBarrierID` (`stewardCompaction` metadata) on the binding; when OpenCode compacts natively or on an unsupported/cold peer, Steward detects the unsynced `lastSyncedBarrierID` barrier and rotates cleanly onto a fresh foreign trajectory seeded with the compaction summary and post-barrier turns while archiving the prior row under `switched-out/`.
+- **Bindings survive a restart.** A child's binding is stored under its own session id, partitioned into Steward-owned trajectories and foreign-observed (`ses_fsub*`) children. Continuing a Steward-owned child after a restart re-attaches to the same foreign conversation via `SessionOwnershipRegistry`-coordinated loading; a store or account mismatch is refused with a named error instead of starting a replacement session.
+- **The scope stamp is the only cache.** Catalog rows ride a document of type `CatalogEvidence`; nothing else about a foreign session is cached as truth.
 
-**Scope-stamped `CatalogEvidence`:** When a consented `session-checked` probe or live session observes a wire catalog, the plugin caches a non-authoritative `CatalogEvidence` hint stamped with `(harness, acpBinary, authEpoch, cwd, observedAt)`. Setup and doctor use this hint only while its stamp matches the current binary, `authEpoch`, and workspace; runtime creation still validates against the live wire catalog.
+---
+
+## 6. Executable options and the bridge
+
+Active options per Harness (`harnesses.<id>`):
+
+| Option | Effect |
+|---|---|
+| `harnesses.devin.bin` | The Devin ACP entrypoint. Outranks `DEVIN_BIN`; a bare command resolves on `PATH`. |
+| `harnesses.antigravity.bin` | Explicit Antigravity ACP override. Precedence is `AGY_ACP_BIN`, then `harnesses.antigravity.bin`, then `agy` on `PATH` or standard home locations (`~/.local/bin/agy`, Windows equivalents, launching `agy acp` by default), then verified managed `agy_acp_server.{par,exe}` (`1.4.3`) fallback when `agy` is absent; existing pinned bindings keep their recorded `harnessPolicy.acpBinary`. |
+| `harnesses["claude-acp"].bin` | Explicit Claude Agent ACP override (`CLAUDE_ACP_BIN` / legacy `CLAUDE_CODE_ACP` outrank when env-first); legacy `harnesses.claude.bin` emits a startup deprecation warning and maps cleanly onto `claude-acp`. |
+| `harnesses.cursor.bin` | Explicit Cursor ACP override (`CURSOR_AGENT_BIN` outranks when env-first). Unverified remote auto-download is refused; only verified local `cursor-agent` runs (`CS-SEC-03`). |
+| `harnesses["github-copilot"].bin` | Explicit GitHub Copilot ACP override (`COPILOT_ACP_BIN` outranks when env-first). |
+| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (used by `github-copilot` to choose primary `@github/copilot@1.0.119 --acp` vs `@github/copilot-language-server@1.576.0 --acp`). |
+| `harnesses.<id>.bridge` | `boolean \| "same-provider" \| "same-provider-auto"`, default `true` when omitted. Controls the callback grant described below. |
+
+- A selected candidate that does not resolve fails alone; the plugin never falls through to a different source.
+- By default (`true`), cross-provider bridging enables calling OpenCode agents across providers through builtin `subagent`; `"same-provider"` restricts targets to `"self"` and same-provider agents, `"same-provider-auto"` activates only when same-provider non-primary custom agents exist, and `false` acts as an explicit fail-closed kill-switch.
+- When enabled, that Harness's session may call back into OpenCode through the builtin `subagent` tool with the `delegate` capability only. A session at the configured depth bound, or with unreadable parentage, receives no active capability. The grant is minted at binding creation and frozen, so a toggle affects new bindings only and never rewrites a stored record.
+- An unknown top-level option key is tolerated. Inside `harnesses.<id>`, `bin`, `bridge`, and `runtimeVariant` are active options; the retired `models` key logs a startup warning and is ignored, legacy `harnesses.claude` warns and maps to `harnesses["claude-acp"]`, while any other unknown key refuses the plugin load by name.
 
 ---
 
 ## 7. Related guides
 
-- First-time installation, `/hivemind-setup` onboarding, and `opencode/big-pickle` privacy notice: [Quickstart tutorial](./quickstart.md) ([Tiếng Việt](./quickstart.vi.md))
-- Doctor troubleshooting, vendor-auth-only boundaries, permission mediation, cancellation, and recovery: [Support and safety reference](./support.md) ([Tiếng Việt](./support.vi.md))
-- Environment comparison table and prompt prefixes (`/`, `@`, `!`, `#`): [Hosted CLI capability reference](./hosted-cli.md)
-- Repository overview, glossary, and security policy: [README.md](../README.md), [PROJECT.md](../PROJECT.md), [ROADMAP.md](../ROADMAP.md), [GLOSSARY.md](../GLOSSARY.md), and [SECURITY.md](../SECURITY.md)
+- Installation, first Harness turn and the `opencode/big-pickle` privacy notice: [Quickstart tutorial](./quickstart.md) ([Vietnamese snapshot](./quickstart.vi.md))
+- Failures, authentication, recovery and platform limits: [Support and safety reference](./support.md) ([Vietnamese snapshot](./support.vi.md))
+- Repository overview, glossary and security policy: [README.md](../README.md), [PROJECT.md](../PROJECT.md), [ROADMAP.md](../ROADMAP.md), [GLOSSARY.md](../GLOSSARY.md), [SECURITY.md](../SECURITY.md)

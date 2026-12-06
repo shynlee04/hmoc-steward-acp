@@ -1,115 +1,91 @@
 # Hướng dẫn vận hành (Operations)
 
-Ngôn ngữ: [English](./operations.md) | **Tiếng Việt**
+> [!WARNING]
+> **Unmaintained Vietnamese snapshot.** The English document at
+> [operations.md](./operations.md) is canonical. This page is a frozen Vietnamese
+> snapshot and is not kept in sync. Bản tiếng Anh là bản chuẩn; trang tiếng Việt
+> này không được cập nhật đồng bộ.
 
-Tài liệu này hướng dẫn quy trình vận hành hằng ngày trên Hosted Views (`/devin`, `/antigravity`), Native delegation (`hivemind-delegate`, `delegate-devin`), chính sách khởi tạo, điều chỉnh tùy chọn phiên đang mở và một lượt kiểm tra sức khỏe tĩnh, đã lưu (preflight theo thứ hạng chỉ còn nội bộ trong định tuyến `hivemind-delegate` — kiểm tra engine trực tiếp chỉ chạy qua `hivemind-doctor`).
-
----
-
-## 1. Làm việc trong Hosted Views (/devin và /antigravity)
-
-Mỗi route Hosted View (`/devin` hoặc `/antigravity`) kết nối tới một **Lane** thuộc tiến trình TUI được định danh theo cặp `(Harness, cwd)`. Lane tồn tại độc lập với việc chuyển màn hình: nhấn **esc** sẽ đưa bạn về màn hình chính của OpenCode trong khi phiên đang gắn kết vẫn tiếp tục chạy ở chế độ nền.
-
-### Bộ chọn phiên ưu tiên thư mục làm việc (Session picker)
-Khi bạn mở một route chưa gắn phiên hoặc nhấn **ctrl+o** trên một lane đang rảnh, **Session picker** sẽ hiển thị danh sách phiên từ `session/list`:
-- **`+ New session in <cwd>`:** Luôn cố định ở dòng đầu tiên để bạn tạo ngay phiên mới trong thư mục làm việc hiện tại (`cwd`).
-- **Current workspace:** Các phiên hiện có cùng thư mục `cwd` với không gian làm việc hiện tại, được nhóm theo thời gian hoạt động gần nhất.
-- **Other workspaces:** Các phiên được tạo ở những thư mục khác trên máy hoặc tài khoản của bạn, hỗ trợ tiếp tục phiên xuyên thư mục (**Continuation** qua `session/load`). Mỗi dòng hiển thị rõ đường dẫn thư mục, thời gian cập nhật, ký hiệu đang gắn kết `●` và biểu tượng khóa `⚿` (`isLocked` / `lockHolderPid`) nếu phiên đang được giữ bởi một client khác.
-- **Hiển thị rõ `cwd` trên thanh tiêu đề:** Ngay khi phiên được gắn kết qua `session/new` hoặc `session/load`, thanh tiêu đề của Hosted View hiển thị đường dẫn `cwd` của phiên đó cùng với nhãn model, mode và mức suy luận để bạn không bao giờ nhầm thư mục khi tiếp tục phiên từ nơi khác.
+Tài liệu này mô tả cách plugin hoạt động trong lúc bạn làm việc: những gì được đăng ký khi nạp, cách chọn model và effort luôn trung thực, cách phiên con tiếp tục và hủy, ai sở hữu quyền, và điều gì sống sót qua một lần khởi động lại.
 
 ---
 
-## 2. Sử dụng gợi ý / và @ có gắn nhãn nguồn gốc trong Composer
+## 1. Những gì được đăng ký khi plugin nạp
 
-Trong ô nhập liệu **Composer** của Hosted View, khi bạn gõ ký tự `/` ở đầu câu (hoặc nhấn **ctrl+g**) hay gõ `@`, bảng gợi ý **Origin-labelled completion** sẽ gắn nhãn nguồn gốc chính xác cho từng mục:
+`setupDelegation` tiếp nhận host trước. Nó từ chối đăng ký khi thiếu một hợp đồng host bắt buộc — `provider.transform`, `provider.reload`, `agent.transform`, `aisdk.hook`, `session.hook`, `session.get`, `session.prompt`, `permission.assert`, `storage.get`, `storage.set`, `event.subscribe` hoặc `tool.hook` — và lỗi nêu đúng hợp đồng còn thiếu.
 
-| Nhãn nguồn gốc | Nguồn dữ liệu | Hành vi khi chọn và gửi |
-|---|---|---|
-| `[foreign command]` | Được phiên ACP ngoại lai công bố qua `available_commands_update`. | Chèn `/<command> ` vào Composer mà không tự động gửi; khi nhấn gửi sẽ truyền đi dưới dạng khối văn bản `session/prompt` thông thường. Nếu phiên chưa công bố lệnh nào, bảng gợi ý hiển thị `[foreign command] no commands — this session has not reported any`, không tự bịa lệnh và không chặn phím Enter. |
-| `[client control]` | Các điều khiển cục bộ của Hosted View (`sessions`, `model`, `mode`, `thinking`, `filter`, `help`). | Mở bộ chọn cục bộ, bộ lọc nhãn hoặc bảng phím tắt ngay trong TUI của OpenCode mà không phát sinh bất kỳ lời gọi `session/prompt` nào trên đường truyền. |
-| `[host skill]` | Các tệp `SKILL.md` trong thư mục dự án được tìm thấy tại `.agents/skills`, `.devin/skills`, `.gemini/skills` và `.opencode/skills`. | Chèn thẻ `@<skill-path>` vào Composer và phân giải thành khối `resource_link` (`file://` URI) chuẩn khi gửi. Không bao giờ tự chạy lệnh shell `!` hay giả lập runtime của công cụ `skill` bên phía host. |
-| `[host reference]` | Các mục `path` cục bộ khai báo trong `references` của `<workspace>/opencode.json`. | Chèn thẻ `@<reference-path>` vào Composer và phân giải thành khối `resource_link` (`file://` URI) chuẩn khi gửi. |
+Sau đó, với mỗi Harness trong hai Harness:
 
-Quy tắc đính kèm tệp bằng `@`:
-- Gõ `@<đường-dẫn-tương-đối>` để gợi ý các tệp bên trong thư mục gốc của workspace (liên kết tượng trưng symlink được kiểm tra `realpath` để chặn truy cập vượt ra ngoài thư mục).
-- Gõ đường dẫn tuyệt đối tường minh bắt đầu bằng `@/` tới một tệp hoặc thư mục có thật trên máy sẽ tạo khối `resource_link` (`file://` URI), nhưng quyền đọc thực tế vẫn do chính sách bảo mật của agent ngoại lai quyết định.
+- Một provider mang tên Harness: `devin` và `antigravity`. Mỗi provider công bố dòng Foreign-default route cùng các dòng model mà bằng chứng danh mục đúng phạm vi của nó chứng minh.
+- Một agent vai trò subagent: `devin-delegate` và `antigravity-delegate`, gắn với model sentinel của provider đó.
+- Một language hook, để yêu cầu của host cho provider đó được phục vụ bởi phiên ACP ngoại lai thay vì model của host.
+- Các session hook cho yêu cầu model, quyết định thử lại, chiếu ngữ cảnh, compaction và phân giải model.
+- Một guard `execute.before` trên công cụ `subagent` tích hợp, từ chối namespace provider đã ngừng và nêu tên thay thế chuẩn.
 
----
-
-## 3. Ủy quyền tác vụ với hivemind-delegate và delegate-devin
-
-Agent chính của OpenCode có thể giao việc qua hai công cụ ủy quyền gốc trong khi công cụ `subagent` tích hợp sẵn vẫn giữ nguyên không đổi:
-
-| Công cụ | Hành vi định tuyến | Trường hợp sử dụng |
-|---|---|---|
-| `hivemind-delegate` | Chạy **Preflight** theo thứ tự ưu tiên **Harness rank** khi bỏ trống `model`, hoặc định tuyến thẳng tới provider ghi trong `model` (`devin-native/*` hoặc `antigravity-native/*`). Trường `harness` tùy chọn (ví dụ `harness: "antigravity"`) ghim lời gọi vào một Harness đã đăng ký. | Ủy quyền tổng quát theo thứ tự ưu tiên Harness bạn đã cấu hình, hoặc ghim thẳng vào một Harness. |
-| `delegate-devin` | **Pinned alias** cố định vào `devin-native`. | Tác vụ chỉ định rõ cho Devin. |
-
-Quy tắc thực thi và tiếp tục phiên con:
-- **Chạy trực tiếp (foreground) và chạy nền (background):** `background: false` (mặc định) chờ lượt chạy của phiên con hoàn tất và trả kết quả về ngay; `background: true` khởi chạy một **Native child** (`ses_*`) ở chế độ nền và gửi kết quả về phiên cha khi hoàn thành.
-- **Chạy song song và giới hạn tùy chọn:** Các phiên con độc lập có thể chạy chồng lấp ở cả hai chế độ mà không bị giới hạn số lượng mặc định. Nếu bạn bật giới hạn theo chế độ (`limits.foreground`, `limits.background` trong `config/delegate`), các lời gọi vượt ngưỡng sẽ dừng sớm (fail fast) trước khi tạo phiên con.
-- **Tiếp tục phiên con và kiểm kê:** Truyền `sessionID` (`ses_*`) của phiên con OpenCode để thực hiện **Child continuation** trên cùng hành trình ngoại lai đã gắn kết. Dùng `devin-children` với `action: "list"` và `action: "inspect"` để tra cứu danh sách phiên con và nguồn gốc gắn kết `foreign.sessionID`.
+Bản dựng này không đăng ký trang TUI, lệnh slash, bước init, công cụ doctor hay công cụ ủy quyền tùy biến nào. Model và danh mục provider hiện có trong host chính là trạng thái; không cần cấu hình hay kiểm tra gì trước.
 
 ---
 
-## 4. Cấu hình chính sách ủy quyền phiên con mới
+## 2. Chọn model và effort
 
-Plugin lưu cấu hình mặc định cho phiên con ủy quyền trong tương lai tại `config/delegate` (quản lý qua `/hivemind-setup`):
+Một lựa chọn là `provider/model[#variant]`. Tiền tố provider là id Harness; id model là id của chính nhà cung cấp, không bao giờ là alias được mã hoá lại.
 
-### Chính sách khởi tạo phiên con tương lai (`delegate.<harness>`)
-- Quản lý `models` tùy chọn (chuỗi **Model slot chain** gồm 1 vị trí chính và tối đa 2 vị trí dự phòng) và giới hạn `limits`. Dùng `model#variant` được công bố để chọn mức suy luận của model đó. Chính sách `thinking` riêng đã ngừng dùng; bỏ trống models để giữ mặc định của phiên ngoại lai.
-- Chỉ áp dụng cho các Native child **mới tạo** trong khoảng thời gian **Bound-but-unprompted child** (sau khi `session/new` và lưu bản ghi gắn kết, trước khi gửi `session/prompt` đầu tiên).
-- Nếu model ở vị trí chính không có trong danh mục `session/new` vừa trả về, quá trình nhận việc sẽ chuyển sang vị trí kế tiếp trong chuỗi; nếu mọi vị trí đều không hợp lệ, lời gọi sẽ dừng an toàn trước khi gửi câu lệnh.
-- Các phiên con đang chạy, đã tồn tại hoặc được tiếp tục (`session/load`) không bao giờ bị ghi đè cấu hình hay đổi sang Harness khác.
+- **Dòng được công bố đến từ bằng chứng.** Khám phá lúc khởi động mở một `session/new` cho mỗi Harness đã đăng nhập, gửi không khung `session/prompt` nào, và ghi `catalog-evidence/<harnessId>` khi máy chủ mang danh mục model thật. Dòng chỉ xuất hiện từ một tài liệu đã kiểm chứng và đóng dấu phạm vi.
+- **Dấu phạm vi được kiểm ở mọi lần chiếu.** Tài liệu được đóng dấu `(harness, acpBinary, authEpoch, cwd, observedAt)`; danh mục provider đọc lăng kính `(harness, acpBinary, authEpoch)`, nên tệp thực thi đổi, xác thực đổi hay byte cũ sẽ rút dòng thay vì công bố chúng.
+- **Effort là biến thể, không phải thiết lập riêng.** Khi một model được quảng bá có các lựa chọn effort, chúng được công bố thành biến thể, và `devin/<model>#<effort>` chọn một biến thể. Không có khoá thinking ở mức plugin.
+- **Foreign-default route không phải model của nhà cung cấp.** `nd-delegate` để chính phiên ngoại lai chọn và không khẳng định id model, effort hay năng lực nào. Khi không có bằng chứng dùng được, nó là dòng duy nhất mà một provider công bố.
 
-### Phiên Hosted không ghi cấu hình tự động
-- `HostedCreationPolicy` / khối `hosted.<harness>` đã ngừng áp dụng: `session/new` gắn kết danh mục mà phiên công bố nguyên trạng và **không** phát sinh lời gọi `session/set_config_option` hay `session/set_mode` nào. Một khối `hosted.<harness>` cũ trong `config/delegate` được giữ nguyên như dữ liệu người dùng và không bao giờ kích hoạt ghi.
-- Đổi `model`, `mode` hay `thinking` của phiên đang gắn kết qua các bộ chọn tương tác hoặc yêu cầu có mục tiêu qua agent ở mục 5.
-- Việc mở lại một phiên cũ qua `session/load` (**Continuation**) cũng không ghi và không ghi đè thiết lập sẵn có của phiên đó.
+Đặt `HMOC_STEWARD_STARTUP_DISCOVERY=off` để bỏ qua khám phá cho một tiến trình. Phép dò bị bỏ qua hoặc thất bại không công bố dòng mới; nó không bao giờ rơi về một danh mục phỏng đoán.
 
 ---
 
-## 5. Điều chỉnh tùy chọn phiên Hosted đang mở một cách an toàn
+## 3. Phiên con, tiếp tục và hủy
 
-Để xem hoặc đổi `model`, `mode` hay `thinking` trên một phiên Hosted **đang gắn kết**, bạn có hai cách được hỗ trợ:
-
-1. **Phím tắt trực tiếp trong TUI:** Khi đang ở trong `/devin` hoặc `/antigravity`, nhấn **ctrl+m** (chọn model), **ctrl+e** (chọn mode) hoặc **ctrl+t** (chọn mức suy luận trên Devin) để chọn từ danh sách `configOptions` do phiên đó công bố.
-2. **Yêu cầu có mục tiêu qua agent (`/hivemind-setup`):** Yêu cầu agent OpenCode bằng tiếng Việt hoặc tiếng Anh, ví dụ:
-   - `"Đổi model trong phiên Antigravity hiện tại"`
-   - `"Change the model in my current Antigravity session"`
-
-Cơ chế bảo vệ phiên đang mở khi điều chỉnh qua agent:
-- Mỗi Lane trên TUI đăng ký một thẻ năng lực có xác thực (`registerOwnerHandle`) tại địa chỉ dịch vụ RPC của plugin (`pluginLocation`) kèm theo thư mục `cwd` của Lane trong dữ liệu gửi, tách biệt mã công khai `handleId` với mã bí mật phản hồi `handleSecret`.
-- Khi bạn yêu cầu agent xem hoặc đổi tùy chọn phiên hiện tại, máy chủ chỉ gửi yêu cầu tới đúng `targetHandleId` khớp điều kiện. Các cửa sổ TUI khác sẽ tự động bỏ qua sự kiện này.
-- Nếu không có TUI Lane nào đang gắn kết, công cụ từ chối ngay với mã `tui-owner-absent`. Nếu có nhiều cửa sổ TUI cùng giữ một khe `(Harness, cwd)`, công cụ từ chối với mã `ambiguous-owner-conflict`.
-- Trước khi ghi bất kỳ thay đổi nào xuống phiên ngoại lai, cửa sổ TUI đích luôn yêu cầu bạn xác nhận trực tiếp qua hộp thoại (`ui.dialog.confirm`) và kiểm tra chốt chặn cuối cùng đối với trạng thái gắn kết, `catalogFingerprint` và trạng thái chưa bị hủy.
+- **Bắt đầu phiên con.** Công cụ `subagent` tích hợp với `agent: "devin-delegate"` hoặc `agent: "antigravity-delegate"` tạo một phiên con OpenCode thật. Truyền `model` để ghim một model đã công bố; bỏ trống để giữ mặc định của phiên ngoại lai.
+- **Foreground và background.** `background: false` chạy đến khi xong và trả phản hồi cuối của phiên con. `background: true` trả về ngay kèm `sessionID`, và host báo cho phiên cha khi phiên con xong. Các phiên con độc lập có thể chạy chồng lấp ở cả hai chế độ.
+- **Tiếp tục.** Truyền `sessionID` của phiên con để tiếp tục đúng cuộc hội thoại đó. Trình điều khiển nối lại phiên ngoại lai đã gắn kết bằng `session/load` khi Harness quảng bá năng lực đó; nếu không, nó báo binding đang tạm dừng thay vì tự tạo phiên thứ hai.
+- **Hủy.** Kích hoạt hủy lượt của phiên cha sẽ gửi `session/cancel` tới phiên ngoại lai đang gắn kết và chờ lượt tất toán trước khi giải phóng quyền sở hữu. Một lượt tất toán không bao giờ đến sẽ được báo, không bị che.
+- **Lời gọi subagent của agent ngoại lai.** Khi agent ngoại lai chạy subagent nội bộ của nó, plugin tạo một phiên con OpenCode thật dưới phiên được giao để lời gọi hiện ra trong cây phiên chuẩn.
 
 ---
 
-## 6. Chạy một lượt health, rồi hiểu 5 mức độ sẵn sàng
+## 4. Quyền và chính sách của host
 
-Bạn không cần kiểm tra đầu mỗi phiên: thiết lập đã lưu chính là trạng thái. Khi có gì đó trục trặc, `hivemind-setup` với `action: "health"` trả lời trong một lượt đọc tĩnh — `ready`, `action-required` hoặc `blocked` kèm đúng một cách khắc phục — và dùng lại thiết lập đã lưu thay vì đi lại từ đầu. `hivemind-doctor` (`action: "check"`) vẫn là chẩn đoán khi bạn muốn xem chi tiết sẵn sàng từng harness:
-- **Định tuyến dừng sớm giữ nguyên thứ hạng (nội bộ):** Preflight nội bộ của `hivemind-delegate` đánh giá các Harness đang bật theo đúng thứ tự `rankOrder` đã cấu hình và dừng lại ở Harness khả dụng có thứ hạng cao nhất. Nó không bao giờ chạy đo tốc độ (benchmark), không tự ý đảo thứ hạng theo độ trễ, và không tạo phiên con thử nghiệm hay gửi câu lệnh tốn phí. Tiếp xúc engine trực tiếp vẫn thuộc `hivemind-doctor`: kiểm tra initialize có giới hạn, còn `depth: "session"` yêu cầu `consent: true`.
+- **Luật của bạn quyết định.** Một yêu cầu `session/request_permission` từ agent ngoại lai được xác nhận qua pipeline quyền của host. Rule đã cấu hình, phán quyết đã lưu và một `deny` tường minh giữ nguyên ý nghĩa; `deny` tường minh luôn thắng.
+- **Plugin không thêm nút quyền nào.** Không có authorizer theo Harness, không có tuỳ chọn phê duyệt và không có consent envelope. Khoá từng chọn những thứ đó sẽ làm plugin từ chối nạp kèm tên.
+- **Harness sở hữu chính sách công cụ của nó.** Một cuộc hội thoại mới không bị giới hạn giữ chính sách toàn cục cộng dự án của tệp thực thi đã chọn, đọc từ thư mục làm việc của phiên. Steward không ghi mode quyền nào lúc bắt đầu hay lúc nối lại.
+- **Giới hạn tường minh của host được thực thi hoặc bị từ chối.** Khi bạn giới hạn một năng lực, plugin thực thi trước hiệu ứng ngoại lai, hoặc từ chối trước khi gửi câu lệnh. Nó không bao giờ coi chính sách của nhà cung cấp là bằng chứng cho một ý định nó không kiểm chứng được.
+- **Kết quả công cụ được ghi đúng như Harness báo.** Một lời gọi công cụ ngoại lai còn mở khi lượt kết thúc sẽ tất toán với lỗi thiếu trạng thái kết thúc rõ ràng; plugin không tạo kết quả thành công giả hay suy luận giả.
 
-**Bề mặt công cụ (CodeMode):** `hivemind-setup`, `hivemind-doctor` và `hivemind-hosted` được khám phá qua công cụ `execute` của host, không còn là tool có tên trên provider — agent chạy `search({query})` bên trong `execute` rồi gọi đúng path trả về. Khi bị chặn, lỗi nêu rõ scope/action còn thiếu (`execute` chính nó, hoặc tool/action bên trong nó); rule `deny` tường minh luôn thắng thẻ allow đã lưu. Mọi sửa đổi quyền trong `opencode.json` chỉ áp dụng khi bạn đồng ý, ở phạm vi project hoặc global bạn chọn, giữ nguyên các rule và thứ tự plugin khác — không bao giờ dùng allow đại trà `hivemind-*`.
+---
 
-Mọi báo cáo health, bước tiếp theo và `hivemind-doctor` đều phân loại mức độ sẵn sàng vào 5 cấp độ trung thực (`ReadinessTier`):
+## 5. Lịch sử, compaction và khởi động lại
 
-| Cấp độ sẵn sàng | Nội dung đã kiểm tra | Điều chưa được chứng minh |
-|---|---|---|
-| `static-checked` | Tệp `acpBinary` tồn tại và có quyền thực thi trên ổ đĩa; đọc cấu hình cục bộ và trạng thái đăng nhập đã ghi mà không khởi chạy tiến trình con. | Chưa chứng minh tệp thực thi khởi chạy được, bắt tay ACP thành công, đã xác thực với nhà cung cấp hay còn hạn mức (quota). |
-| `initialize-checked` | Tiến trình con đã khởi chạy và hoàn tất bắt tay ACP `initialize` trong thời gian giới hạn, không tạo phiên. | Chưa chứng minh tài khoản còn hiệu lực đăng nhập trực tuyến, danh mục model khả dụng hay còn hạn mức câu lệnh. |
-| `session-checked` | Đã được người dùng đồng ý tường minh (`consent: true`) để chạy kiểm tra `initialize` -> `session/new` không câu lệnh trong `<=15s`, đóng tiến trình ngay và đóng dấu `CatalogEvidence` (`catalog-evidence/<harnessId>`). | Chứng minh tạo được `session/new` và đọc danh mục tại thời điểm `observedAt`, nhưng không chứng minh còn hạn mức câu lệnh hay tình trạng của các máy chủ MCP bên ngoài. |
-| `blocked` | Thiếu hoặc không chạy được `acpBinary`, trạng thái đăng nhập đang là `signed-out`, hoặc cấu hình sai định dạng. | Không thể sử dụng cho đến khi khắc phục qua thiết lập hoặc `hivemind-doctor`. |
-| `unknown` | Harness chưa có hồ sơ hoặc chưa được theo dõi. | Chưa có thông tin xác minh. |
+- **Bản ghi hội thoại thuộc host.** Tin nhắn, phần công cụ và diff nằm trong phiên OpenCode. Plugin chiếu ngữ cảnh của host vào câu lệnh ngoại lai để agent ngoại lai thấy cùng cuộc hội thoại, gồm cả văn bản hệ thống và các dòng skill.
+- **Compaction nằm ở host.** Khi OpenCode compact một phiên, plugin gấp cửa sổ thành checkpoint để phiên ngoại lai dùng được, nhờ đó lịch sử đã compact không bị bỏ im lặng.
+- **Binding sống qua lần khởi động lại.** Binding của phiên con được lưu dưới chính id phiên đó. Tiếp tục phiên con sau khi khởi động lại sẽ nối lại đúng cuộc hội thoại ngoại lai; lệch store hoặc lệch tài khoản bị từ chối kèm lỗi có tên thay vì mở phiên thay thế.
+- **Dấu phạm vi là bộ nhớ đệm duy nhất.** Các dòng danh mục đi kèm một tài liệu kiểu `CatalogEvidence`; không có gì khác về phiên ngoại lai được lưu như sự thật.
 
-**Bằng chứng danh mục có đóng dấu phạm vi (`CatalogEvidence`):** Khi bước kiểm tra `session-checked` (có sự đồng ý) hoặc một phiên thực tế quan sát được danh mục trên đường truyền, plugin lưu lại gợi ý `CatalogEvidence` không mang tính áp đặt kèm dấu phạm vi `(harness, acpBinary, authEpoch, cwd, observedAt)`. Luồng thiết lập và doctor chỉ dùng gợi ý này khi dấu phạm vi khớp với tệp thực thi, thế hệ xác thực `authEpoch` và thư mục hiện tại; lúc tạo phiên thực tế, plugin vẫn luôn kiểm tra trực tiếp với danh mục trên đường truyền.
+---
+
+## 6. Tuỳ chọn tệp thực thi và bridge
+
+Có hai tuỳ chọn cho mỗi Harness, đều không bắt buộc:
+
+| Tuỳ chọn | Tác dụng |
+|---|---|
+| `harnesses.devin.bin` | Điểm vào ACP của Devin. Ưu tiên hơn `DEVIN_BIN`; tên lệnh trần phân giải trên `PATH`. |
+| `harnesses.antigravity.bin` | Máy chủ ACP Antigravity. `AGY_ACP_BIN` ưu tiên hơn nó, và bản cài được quản lý là ứng viên cuối. |
+| `harnesses.<id>.bridge` | Boolean nghiêm ngặt, mặc định `false`. Bật grant gọi ngược mô tả bên dưới. |
+
+- Một ứng viên được chọn mà không phân giải được sẽ lỗi một mình; plugin không bao giờ rơi sang nguồn khác.
+- `bridge: true` cho phiên của Harness đó gọi ngược vào OpenCode qua công cụ `execute` với đúng hai năng lực, `delegate` và `child_status`. Grant được cấp lúc tạo binding và đóng băng, nên bật tắt chỉ ảnh hưởng binding mới và không bao giờ ghi lại bản ghi đã lưu.
+- Khoá tuỳ chọn lạ ở cấp cao nhất được chấp nhận. Khoá lạ bên trong `harnesses.<id>` làm plugin từ chối nạp kèm tên.
 
 ---
 
 ## 7. Tài liệu liên quan
 
-- Cài đặt lần đầu, thiết lập với `/hivemind-setup` và lưu ý quyền riêng tư của `opencode/big-pickle`: [Hướng dẫn bắt đầu nhanh](./quickstart.vi.md) ([English](./quickstart.md))
-- Xử lý sự cố với doctor, ranh giới xác thực vendor-auth-only, cấp quyền, hủy tác vụ và khôi phục: [Tham chiếu hỗ trợ và an toàn](./support.vi.md) ([English](./support.md))
-- Bảng so sánh môi trường và quy ước tiền tố câu lệnh (`/`, `@`, `!`, `#`): [Tham chiếu khả năng Hosted CLI](./hosted-cli.md)
-- Tổng quan kho mã, bảng thuật ngữ và chính sách bảo mật: [README.md](../README.md), [PROJECT.md](../PROJECT.md), [ROADMAP.md](../ROADMAP.md), [GLOSSARY.md](../GLOSSARY.md) và [SECURITY.md](../SECURITY.md)
+- Cài đặt, lượt Harness đầu tiên và lưu ý quyền riêng tư của `opencode/big-pickle`: [Hướng dẫn bắt đầu nhanh](./quickstart.vi.md) ([English](./quickstart.md))
+- Lỗi, xác thực, khôi phục và giới hạn nền tảng: [Tham chiếu hỗ trợ và an toàn](./support.vi.md) ([English](./support.md))
+- Tổng quan kho mã, bảng thuật ngữ và chính sách bảo mật: [README.md](../README.md), [PROJECT.md](../PROJECT.md), [ROADMAP.md](../ROADMAP.md), [GLOSSARY.md](../GLOSSARY.md), [SECURITY.md](../SECURITY.md)
