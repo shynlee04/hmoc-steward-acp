@@ -1,0 +1,221 @@
+import {
+  canonicalHarnessOptionId,
+  QUARANTINED_HARNESS_METADATA,
+  REGISTERED_PROFILES,
+  RUNTIME_PROFILES,
+} from "./harness-profile"
+import type { HarnessOptionKeys, HarnessProfile } from "./harness-profile"
+
+export type HarnessBridgeOption = boolean | "same-provider"
+export type ResolvedBridgeMode = HarnessBridgeOption | "same-provider-auto"
+
+export type HarnessRuntimeVariant = "cli" | "language-server"
+
+export interface HarnessOptionOverlay {
+  readonly bin?: string
+  readonly bridge?: ResolvedBridgeMode
+  readonly runtimeVariant?: HarnessRuntimeVariant
+}
+
+export interface ParsedSetupOptions {
+  readonly harnesses?: Readonly<Record<string, HarnessOptionOverlay>>
+  readonly otherKeys: readonly string[]
+  readonly values: Readonly<Record<string, string>>
+  readonly warnings: readonly string[]
+}
+
+export interface PolicyScope {
+  readonly registered: readonly string[]
+  readonly defaultRank?: readonly string[]
+  readonly optionKeys: Readonly<Record<string, HarnessOptionKeys>>
+}
+
+const RETIRED_OPTION_KEYS: ReadonlySet<string> = new Set([
+  "delegate_model",
+  "delegate_thinking",
+  "delegate_approve",
+  "harness_rank",
+])
+
+const retiredOption = (key: string): Error =>
+  new Error(`hmoc-steward-acp plugin option ${key} is retired — select provider/model#thinking_effort in OpenCode and configure only harness executable paths here`)
+
+const retiredIgnoredWarning = (key: string): string =>
+  `hmoc-steward-acp plugin option ${key} is retired and ignored — select provider/model#thinking_effort in OpenCode`
+
+const parseHarnessOverlay = (id: string, raw: unknown, warnings: string[]): HarnessOptionOverlay => {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`hmoc-steward-acp plugin option harnesses.${id} must be an object`)
+  }
+  const canonicalId = canonicalHarnessOptionId(id)
+  if (canonicalId !== id) {
+    warnings.push(`hmoc-steward-acp plugin option harnesses.${id} is deprecated — use harnesses[${JSON.stringify(canonicalId)}] instead`)
+  }
+  const record = raw as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (key === "bin" || key === "bridge" || key === "runtimeVariant") continue
+    if (key === "models") {
+      warnings.push(retiredIgnoredWarning(`harnesses.${id}.models`))
+      continue
+    }
+    throw retiredOption(`harnesses.${id}.${key}`)
+  }
+  const bin = record.bin
+  if (bin !== undefined && (typeof bin !== "string" || bin.trim() === "")) {
+    throw new Error(`hmoc-steward-acp plugin option harnesses.${id}.bin must be a non-empty string path`)
+  }
+  const bridge = record.bridge
+  if (
+    bridge !== undefined &&
+    typeof bridge !== "boolean" &&
+    bridge !== "same-provider" &&
+    bridge !== "same-provider-auto"
+  ) {
+    throw new Error(
+      `hmoc-steward-acp plugin option harnesses.${id}.bridge must be a boolean, "same-provider", or "same-provider-auto"`,
+    )
+  }
+  const runtimeVariant = record.runtimeVariant
+  if (runtimeVariant !== undefined && runtimeVariant !== "cli" && runtimeVariant !== "language-server") {
+    throw new Error(
+      `hmoc-steward-acp plugin option harnesses.${id}.runtimeVariant must be "cli" or "language-server"`,
+    )
+  }
+  return {
+    ...(bin === undefined ? {} : { bin }),
+    ...(bridge === undefined ? {} : { bridge }),
+    ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
+  }
+}
+
+export const parseSetupOptions = (
+  options: Readonly<Record<string, unknown>> | undefined,
+  scope: PolicyScope = DECLARED_POLICY_SCOPE,
+): ParsedSetupOptions => {
+  const raw = options ?? {}
+  const warnings: string[] = []
+  const flatBinKeys = new Set(Object.values(scope.optionKeys).flatMap((keys) => keys.bin === undefined ? [] : [keys.bin]))
+  for (const key of Object.keys(raw)) {
+    if (key === "harnesses" || flatBinKeys.has(key)) continue
+    if (RETIRED_OPTION_KEYS.has(key) || key.startsWith("delegate_") || key.startsWith("harness_")) throw retiredOption(key)
+  }
+  for (const binKey of flatBinKeys) {
+    if (!Object.hasOwn(raw, binKey)) continue
+    const flat = raw[binKey]
+    if (typeof flat !== "string" || flat.trim() === "") {
+      throw new Error(`hmoc-steward-acp plugin option ${binKey} must be a non-empty string path`)
+    }
+  }
+  const values: Record<string, string> = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === "string" && value !== "") values[key] = value
+  }
+  const harnessesRaw = raw.harnesses
+  if (harnessesRaw !== undefined && (harnessesRaw === null || typeof harnessesRaw !== "object" || Array.isArray(harnessesRaw))) {
+    throw new Error("hmoc-steward-acp plugin option harnesses must be a record keyed by Harness id")
+  }
+  const parsedEntries = harnessesRaw === undefined
+    ? undefined
+    : Object.entries(harnessesRaw as Record<string, unknown>).map(([id, entry]) => [id, parseHarnessOverlay(id, entry, warnings)] as const)
+  const harnesses = parsedEntries === undefined
+    ? undefined
+    : (() => {
+      const merged: Record<string, HarnessOptionOverlay> = {}
+      const legacyAliasByCanonical = new Map<string, string>()
+      for (const [id, overlay] of parsedEntries) {
+        const canonicalId = canonicalHarnessOptionId(id)
+        if (canonicalId === id) continue
+        const existing = merged[canonicalId]
+        if (existing !== undefined && existing.bin !== undefined && overlay.bin !== undefined && existing.bin !== overlay.bin) {
+          throw new Error(`hmoc-steward-acp plugin option harnesses.${id}.bin conflicts with harnesses[${JSON.stringify(canonicalId)}].bin — set one or make them equal`)
+        }
+        legacyAliasByCanonical.set(canonicalId, id)
+        merged[canonicalId] = existing === undefined ? overlay : { ...overlay, ...existing }
+      }
+      for (const [id, overlay] of parsedEntries) {
+        const canonicalId = canonicalHarnessOptionId(id)
+        if (canonicalId !== id) continue
+        const existing = merged[canonicalId]
+        if (existing === undefined) {
+          merged[canonicalId] = overlay
+          continue
+        }
+        const aliasId = legacyAliasByCanonical.get(canonicalId)
+        if (aliasId !== undefined && existing.bin !== undefined && overlay.bin !== undefined && existing.bin !== overlay.bin) {
+          throw new Error(`hmoc-steward-acp plugin option harnesses.${aliasId}.bin conflicts with harnesses[${JSON.stringify(canonicalId)}].bin — set one or make them equal`)
+        }
+        merged[canonicalId] = { ...existing, ...overlay }
+      }
+      return merged
+    })()
+  for (const [id, keys] of Object.entries(scope.optionKeys)) {
+    if (keys.bin === undefined) continue
+    const flat = raw[keys.bin]
+    const nested = harnesses?.[id]?.bin
+    if (nested !== undefined && flat !== undefined && nested !== flat) {
+      throw new Error(`hmoc-steward-acp plugin option ${keys.bin} conflicts with harnesses.${id}.bin — set one or make them equal`)
+    }
+  }
+  return {
+    ...(harnesses === undefined ? {} : { harnesses }),
+    otherKeys: Object.keys(raw).filter((key) => key !== "harnesses" && !flatBinKeys.has(key)).sort(),
+    values,
+    warnings,
+  }
+}
+
+const policyScopeFor = (
+  profiles: readonly Pick<HarnessProfile, "id" | "options" | "defaultRank">[],
+): PolicyScope => ({
+  registered: profiles.map((profile) => profile.id),
+  defaultRank: profiles.filter((profile) => profile.defaultRank !== false).map((profile) => profile.id),
+  optionKeys: Object.freeze(
+    Object.assign(
+      Object.create(null) as Record<string, HarnessOptionKeys>,
+      Object.fromEntries(profiles.map((profile) => [profile.id, profile.options] as const)),
+    ),
+  ),
+})
+
+export const DECLARED_POLICY_SCOPE: PolicyScope = policyScopeFor([
+  ...REGISTERED_PROFILES,
+  ...QUARANTINED_HARNESS_METADATA.map((entry) => ({ ...entry, defaultRank: false as const })),
+])
+
+export const DEFAULT_POLICY_SCOPE: PolicyScope = policyScopeFor(RUNTIME_PROFILES)
+
+export const optionValue = (options: ParsedSetupOptions, name: string | undefined): string | undefined =>
+  name === undefined || !Object.hasOwn(options.values, name) ? undefined : options.values[name]
+
+export const resolveOptionsBin = (
+  options: ParsedSetupOptions,
+  harnessId: string,
+  flatBinKey: string | undefined,
+): string | undefined => {
+  const nested = options.harnesses !== undefined && Object.hasOwn(options.harnesses, harnessId)
+    ? options.harnesses[harnessId]?.bin
+    : undefined
+  return nested ?? optionValue(options, flatBinKey)
+}
+
+// Default to cross-provider bridging (`true` / `"all"`) when omitted so primary
+// ACP sessions can invoke cross-provider OpenCode subagents (e.g. `@judge` or
+// other ACP harnesses) out of the box. Explicit `"same-provider"` enforces
+// strict same-provider isolation; `"same-provider-auto"` activates same-provider
+// bridging only when custom same-provider subagents exist; explicit `false`
+// stays a fail-closed kill-switch.
+export const resolveOptionsBridgeMode = (options: ParsedSetupOptions, harnessId: string): ResolvedBridgeMode => {
+  const configured =
+    options.harnesses !== undefined && Object.hasOwn(options.harnesses, harnessId)
+      ? options.harnesses[harnessId]?.bridge
+      : undefined
+  return configured ?? true
+}
+
+export const resolveOptionsRuntimeVariant = (
+  options: ParsedSetupOptions,
+  harnessId: string,
+): HarnessRuntimeVariant | undefined =>
+  options.harnesses !== undefined && Object.hasOwn(options.harnesses, harnessId)
+    ? options.harnesses[harnessId]?.runtimeVariant
+    : undefined

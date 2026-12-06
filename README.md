@@ -1,51 +1,86 @@
+<div align="center">
+
 # hmoc-steward-acp
 
-**Devin, Antigravity, Claude Agent ACP, Cursor, and GitHub Copilot inside OpenCode.**
+**Run Devin, Antigravity, Claude Agent ACP, Cursor, and GitHub Copilot as first-class providers inside OpenCode V2.**
 
-This plugin makes Devin (`devin`), Antigravity (`antigravity`), Claude Agent ACP (`claude-acp`), Cursor (`cursor`), and GitHub Copilot ACP (`github-copilot-acp`, Harness id `github-copilot`) first-class OpenCode providers (with Freebuff quarantined). You pick a Harness model like any other model, and OpenCode runs those turns in the foreign agent's own session — with that agent's history, tools and permission policy.
+<p>
+  <strong>English</strong> · <a href="./docs/README.vi.md">Vietnamese</a>
+</p>
 
-## Install
+<p>
+  <a href="https://www.npmjs.com/package/hmoc-steward-acp"><img src="https://img.shields.io/badge/npm-0.7.0-CB3837?style=for-the-badge&logo=npm&logoColor=white" alt="npm version 0.7.0" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=for-the-badge" alt="MIT License" /></a>
+  <a href="https://opencode.ai"><img src="https://img.shields.io/badge/OpenCode_V2-%3E%3D2.1.4_%3C3-111827?style=for-the-badge" alt="OpenCode V2 compatible" /></a>
+  <a href="https://www.youtube.com/@Elecosys"><img src="https://img.shields.io/badge/YouTube-%40Elecosys-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="YouTube @Elecosys" /></a>
+  <a href="https://ko-fi.com/shynlee04"><img src="https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Support on Ko-fi" /></a>
+  <a href="https://buymeacoffee.com/shynlee04l"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-Donate-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Donate on Buy Me a Coffee" /></a>
+</p>
 
-Documentation for `0.7.0`:
+</div>
+
+`hmoc-steward-acp` turns five ACP coding agents — **Devin**, **Antigravity**, **Claude Agent ACP**, **Cursor**, and **GitHub Copilot** — into native OpenCode V2 providers. Pick any Harness model directly in OpenCode or delegate tasks to child sessions while OpenCode keeps your transcripts, diffs, tool outputs, and permission approvals in one place.
+
+> **Language:** English is canonical ([Vietnamese](./docs/README.vi.md)). Documentation for `0.7.0`.
+
+## Quick install
+
+Install globally with OpenCode:
 
 ```bash
 opencode plugin add hmoc-steward-acp@0.7.0
 ```
 
-For a project-only install, add the package to the `plugins` array of that project's `opencode.json` and skip the global command. Alternatively, run `npx hmoc-steward-acp` (or `npx hmoc-steward-acp --project .` for project scope, or `npx hmoc-steward-acp --check` to verify prerequisites without writing) to check OpenCode V2 and Harness availability and wire `opencode.json`. Keep your other plugins and settings, and replace an older entry instead of adding a second one.
+Or run the bundled installer to verify OpenCode V2 and Harness executables and write `opencode.json`:
 
-## Choose a Harness model
+```bash
+npx hmoc-steward-acp                 # check prerequisites and wire global opencode.json
+npx hmoc-steward-acp --project .     # wire <dir>/opencode.json for the current project
+npx hmoc-steward-acp --check         # read-only prerequisite and version report
+```
 
-Five providers register at plugin load:
+Useful installer flags: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--force` (wire `opencode.json` even when no Harness CLI is detected yet), and `--version`. For manual project wiring, add `"hmoc-steward-acp@0.7.0"` to the `plugins` array in `<repo>/opencode.json`.
 
-| Provider | ACP server | Sign-in |
-|---|---|---|
-| `devin` | `devin acp`, from the Devin CLI | `devin auth login` |
-| `antigravity` | `agy acp` from the Antigravity CLI by default, with verified managed `agy_acp_server.par` (macOS) or `agy_acp_server.exe` (Windows) `1.4.3` fallback when `agy` is absent (Linux offers a `1.5.2` archive-only install without measured member digests; launch an explicit `AGY_ACP_BIN` / `harnesses.antigravity.bin` binary there) | Antigravity CLI sign-in or the ACP server's own `authenticate` flow; the plugin never signs you in |
-| `claude-acp` | `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `claude-agent-acp`, or pinned `npx -y @agentclientprotocol/claude-agent-acp@0.114.0` fallback | `claude auth login` or harness-scoped `ANTHROPIC_API_KEY` |
-| `cursor` | Verified local `cursor-agent acp` (`2026.12.02`, `CURSOR_AGENT_BIN`, no unverified auto-download) | `cursor-agent login` or harness-scoped `CURSOR_API_KEY` |
-| `github-copilot` | `COPILOT_ACP_BIN`, `copilot --acp`, or pinned `npx` (`@github/copilot@1.0.119`, or `@github/copilot-language-server@1.576.0` with `runtimeVariant: "language-server"`) | GitHub Copilot OAuth or harness-scoped `COPILOT_GITHUB_TOKEN` / `GITHUB_TOKEN` |
+New to OpenCode or setting up with an AI assistant? Follow the [Agent-assisted onboarding guide](./docs/agent-install.md) or load [skills/hmoc-steward-acp-onboarding/SKILL.md](./skills/hmoc-steward-acp-onboarding/SKILL.md) into your assistant.
 
-Before the first model prompt, the plugin runs a bounded startup discovery for each Harness. It opens one `session/new`, sends zero `session/prompt` frames, starts no task and no sign-in, and writes `catalog-evidence/<harnessId>` only when the server carries a real model catalog. The published rows are the models and effort variants that server actually advertises.
+## Key features
 
-A selection is `provider/model`, or `provider/model#variant` when that model advertises an effort variant. For example, `devin/swe-2-high#max` on a server that advertises both the model and that effort. Each provider also publishes `nd-delegate`, the **Foreign-default route**: it leaves the concrete model choice to the foreign session and claims nothing about it. When discovery finds no catalog, that route is the only row — an honest "default only" surface, not a guess.
+### 1. Five first-class ACP Harnesses
 
-Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip startup discovery for one process.
+Each active Harness registers as an OpenCode provider with isolated environment overrides and vendor-native sign-in:
 
-## Delegate in a child session
+| Harness | OpenCode provider | Delegate agent | Executable resolution order | Sign-in |
+|---|---|---|---|---|
+| **Devin** | `devin` | `devin-delegate` | `harnesses.devin.bin`, then `DEVIN_BIN`, then `devin acp` (`PATH` / standard install paths) | `devin auth login` |
+| **Antigravity** | `antigravity` | `antigravity-delegate` | `AGY_ACP_BIN`, then `harnesses.antigravity.bin`, then `agy acp`, then verified managed `1.4.3` `agy_acp_server.par` (macOS) / `agy_acp_server.exe` (Windows) fallback (Linux offers `1.5.2` archive-only; set `AGY_ACP_BIN` or `harnesses.antigravity.bin` there) | `agy` sign-in, ACP `authenticate`, or `/connect` |
+| **Claude Agent ACP** | `claude-acp` | `claude-acp-delegate` | `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, then `harnesses["claude-acp"].bin`, then `claude-agent-acp`, or pinned `npx -y @agentclientprotocol/claude-agent-acp@0.114.0` | `claude auth login` or `ANTHROPIC_API_KEY` |
+| **Cursor** | `cursor` | `cursor-delegate` | `CURSOR_AGENT_BIN`, then `harnesses.cursor.bin`, then verified local `cursor-agent acp` (`2026.12.02`, no unverified auto-download) | `cursor-agent login` or `CURSOR_API_KEY` |
+| **GitHub Copilot** | `github-copilot-acp` | `github-copilot-delegate` | `COPILOT_ACP_BIN`, then `harnesses["github-copilot"].bin`, then `copilot --acp` (or `copilot-language-server --acp` with `runtimeVariant: "language-server"`) or pinned `npx` (`@github/copilot@1.0.119` / `@github/copilot-language-server@1.576.0`) | GitHub Copilot OAuth or `COPILOT_GITHUB_TOKEN` / `GITHUB_TOKEN` |
 
-There are two ways to use a Harness:
+### 2. Zero-setup startup discovery and honest model catalogs
 
-- **Whole session.** Select `devin/<model>`, `antigravity/<model>`, `claude-acp/<model>`, `cursor/<model>`, or `github-copilot-acp/<model>` as the session model in the picker. Every turn in that session is served by that Harness.
-- **Child session.** Ask your agent to call the builtin `subagent` tool with `agent: "devin-delegate"`, `"antigravity-delegate"`, `"claude-acp-delegate"`, `"cursor-delegate"`, or `"github-copilot-delegate"` and, when you want a specific model, `model: "devin/<model>#<variant>"`. Pass `background: true` to return immediately; the host notifies you when the child finishes. Pass the returned `sessionID` to continue that same conversation.
+- **No setup wizard or probe prompts:** At plugin load, `hmoc-steward-acp` runs a bounded startup discovery (`session/new` with zero `session/prompt` frames and no silent sign-in) and publishes only the models and effort variants each Harness actually advertises.
+- **Exact effort variants:** Select `provider/model` or `provider/model#variant` (such as `devin/swe-2-high#max`) directly in the OpenCode model picker.
+- **Honest `nd-delegate` fallback:** Every provider exposes `nd-delegate` (the **Foreign-default route**), which lets the foreign session pick its own default model and appears as the sole row when no live catalog is cached.
+- **Per-process bypass:** Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip startup discovery for a single process.
 
-The child is a real OpenCode session. Its transcript, tool parts, diffs and permission cards belong to OpenCode; the foreign session stays on the Harness side. Cancelling a turn sends `session/cancel` to the bound Harness session and waits for it to settle.
+### 3. Whole-session models and native `subagent` delegation
 
-The builtin `subagent` tool keeps working for ordinary OpenCode agents. The plugin adds the five Harness agents and their models; it does not replace, rename or wrap the host tool.
+- **Whole-session mode:** Choose `devin/<model>`, `antigravity/<model>`, `claude-acp/<model>`, `cursor/<model>`, or `github-copilot-acp/<model>` in the model picker to run every turn in that session on that Harness.
+- **Child-session mode:** Ask your agent to call OpenCode's builtin `subagent` tool with `agent: "devin-delegate"`, `"antigravity-delegate"`, `"claude-acp-delegate"`, `"cursor-delegate"`, or `"github-copilot-delegate"`, optional `model`, and optional `background: true`.
+- **Continue and cancel cleanly:** Pass the returned `sessionID` to resume a child conversation through `session/load` when supported. Aborting a turn sends `session/cancel` to the bound foreign session and waits for settlement.
 
-## Options: executable paths and the bridge
+### 4. Multi-account `/connect`, compaction, and restart continuity
 
-A project can set two optional things per Harness in its own `opencode.json`:
+- **Native account sync:** Accounts signed in through OpenCode `/connect` stay synchronized with Steward's provider UI without manual credential copying.
+- **Transcript ownership:** OpenCode owns your conversation transcript, diffs, tool parts, and checkpoints.
+- **Compaction and restarts:** Running `/compact` or restarting OpenCode keeps bound sessions resumable and rotates cleanly onto fresh foreign sessions when needed without losing context.
+
+### 5. Native TUI and Desktop GUI management
+
+- **TUI command:** Run `/acp-harnesses` (aliases `/harnesses` and `/acp`, command `steward.acp.harnesses`).
+- **Desktop GUI:** Open **Settings** > **ACP Harnesses** (or run `/acp-harnesses`).
+- **Per-project options in `opencode.json`:** Configure explicit binary paths, subagent callback bridging, and Copilot runtime variants:
 
 ```jsonc
 {
@@ -60,6 +95,9 @@ A project can set two optional things per Harness in its own `opencode.json`:
           "antigravity": {
             "bin": "/opt/antigravity-acp/agy_acp_server.par",
             "bridge": true
+          },
+          "github-copilot": {
+            "runtimeVariant": "cli"
           }
         }
       }
@@ -68,76 +106,61 @@ A project can set two optional things per Harness in its own `opencode.json`:
 }
 ```
 
-- `harnesses.<id>.bin` names the ACP server executable. Devin prefers it over `DEVIN_BIN`, then `devin` on `PATH` and home locations. Antigravity resolves `AGY_ACP_BIN`, then `harnesses.antigravity.bin`, then `agy` on `PATH` or standard home locations (`~/.local/bin/agy` and Windows equivalents, launching `agy acp` by default), and falls back to the verified managed `agy_acp_server.{par,exe}` (`1.4.3`) only when no explicit override is configured and `agy` is absent; existing pinned bindings keep their recorded `harnessPolicy.acpBinary`. A bare command is resolved on `PATH`; a path must exist and be executable. An explicit override that does not resolve fails alone — the plugin does not fall back to another candidate.
-- `bridge` accepts `boolean | "same-provider" | "same-provider-auto"`, defaulting to `true` (cross-provider bridging enabled) when omitted. `"same-provider"` and `"same-provider-auto"` restrict callbacks to `"self"`, the calling Harness, and same-provider OpenCode agents/models; explicit `false` disables the bridge fail-closed as a kill-switch. When active, that Harness's session may call back into OpenCode through the builtin `subagent` tool with the `delegate` capability only. A session at the configured depth bound, or with unreadable parentage, receives no active capability. The grant is minted once per new binding, so toggling the option never rewrites a binding that already exists.
+- `harnesses.<id>.bin` sets an explicit executable path or command and fails closed without falling through if unresolved.
+- `harnesses.<id>.bridge` accepts `boolean | "same-provider" | "same-provider-auto"` (default `true`, cross-provider `subagent` callbacks enabled; `"same-provider"` and `"same-provider-auto"` limit callbacks to `"self"` and same-provider agents; `false` disables callbacks).
+- `harnesses.<id>.runtimeVariant` accepts `"cli"` or `"language-server"` for `github-copilot`.
+- Inside `harnesses.<id>`, only `bin`, `bridge`, and `runtimeVariant` are active options. The retired `models` key logs a startup warning and is ignored, `harnesses.claude` warns and maps to `harnesses["claude-acp"]`, and any other unknown key refuses plugin load by name.
 
-Model and effort are not plugin options. Select them in OpenCode, where the host validates them against the provider catalog. Inside `harnesses.<id>`, `bin`, `bridge`, and `runtimeVariant` are active options; the retired `models` key logs a startup warning and is ignored, legacy `harnesses.claude` warns and maps to `harnesses["claude-acp"]`, while any other unknown key refuses the plugin load by name.
+### 6. Host-mediated permissions and workspace containment
 
-## When something is wrong
+- **OpenCode rules always govern:** Foreign `session/request_permission` prompts flow through OpenCode's permission pipeline, where explicit denies always win and one-time approvals never escalate.
+- **Workspace boundaries:** Client-side file reads and writes verify canonical `realpath` containment inside your workspace root and never expose credentials through plugin options. Read [SECURITY.md](./SECURITY.md) for the complete threat model.
 
-Start with the [Support and safety reference](docs/support.md) ([Vietnamese snapshot](docs/support.vi.md)). It lists the common symptoms: a provider that shows only the foreign-default route, a refused executable, an authentication failure, and a plugin that does not load at all.
+## Requirements and disabling
 
-## Requirements
+- **OpenCode V2:** Required on `PATH` matching `@opencode/plugin` `>=2.1.4 <3` (baseline `2.4.5`). OpenCode V1 is not supported.
+- **At least one active Harness:** Resolvable via `PATH`, environment override, `harnesses.<id>.bin`, or Antigravity's verified managed `1.4.3` fallback on macOS/Windows. Pass `--force` to `npx hmoc-steward-acp` to wire `opencode.json` before installing a Harness CLI.
 
-- **OpenCode V2** on `PATH`, inside the `@opencode/plugin` peer interval `>=2.1.4 <3`. A V1 host cannot load the plugin. The development baseline is OpenCode `2.4.5`; older hosts outside the interval are unsupported, not merely untested.
-- **Devin:** the `devin` CLI on `PATH` (or `DEVIN_BIN`, or `harnesses.devin.bin`), signed in with `devin auth login`.
-- **Antigravity:** `agy` on `PATH` or standard home locations (`~/.local/bin/agy`, Windows equivalents), which launches `agy acp` by default, or an explicit `AGY_ACP_BIN` / `harnesses.antigravity.bin` override. When no explicit override is configured and `agy` is absent, Steward falls back to the verified managed `agy_acp_server.{par,exe}` (`1.4.3`) install on macOS/Windows (Linux offers `1.5.2` archive-only without measured member digests; configure `AGY_ACP_BIN` or `harnesses.antigravity.bin` there); existing pinned bindings keep their recorded `harnessPolicy.acpBinary`. Each executable has its own version and catalog.
-
-The plugin checks these at load. It does not install a vendor CLI and does not sign you in.
-
-## If the plugin does not load
-
-Record the installed OpenCode version, the plugin version the host selected, and the exact error text before changing anything. Diagnose the artifact the host actually resolved instead of assuming a cache clear or restart is needed.
-
-To turn the plugin off without uninstalling it, disable it by plugin id:
+To disable the plugin without uninstalling it, exclude its frozen plugin registration ID in `opencode.json`:
 
 ```json
 { "plugins": ["-hivemind-steward-oc-devin"] }
 ```
 
-## Safety
+## End-user guides
 
-- Options accept no credentials. Do not paste tokens, keys or passwords into plugin options.
-- A foreign permission ask follows your own OpenCode permission rules, and an explicit deny stands. The plugin never widens a permission you set.
-- Delegated runs execute the foreign agent's own tools under its own policy. Read [SECURITY.md](SECURITY.md) before you rely on that boundary.
+- [Quickstart tutorial](./docs/quickstart.md) ([Vietnamese](./docs/quickstart.vi.md)) — prerequisites, installation, `opencode/big-pickle` privacy guidance, and your first turn
+- [Operations guide](./docs/operations.md) ([Vietnamese](./docs/operations.vi.md)) — startup discovery, model selection, child sessions, permissions, and options
+- [Support and safety reference](./docs/support.md) ([Vietnamese](./docs/support.vi.md)) — troubleshooting, authentication boundaries, recovery, and platform limits
+- [Agent-assisted onboarding](./docs/agent-install.md) ([Vietnamese](./docs/agent-install.vi.md)) — copy-paste setup prompt and onboarding checklist for AI assistants
+- [Onboarding skill](./skills/hmoc-steward-acp-onboarding/SKILL.md) — drop-in `SKILL.md` for AI coding assistants
+- [Changelog](./CHANGELOG.md) · [Security](./SECURITY.md) · [License](./LICENSE)
 
-## Guides
+## Vietnamese documentation
 
-- [Quickstart](docs/quickstart.md) ([Vietnamese snapshot](docs/quickstart.vi.md)) — first Harness turn, step by step
-- [Operations](docs/operations.md) ([Vietnamese snapshot](docs/operations.vi.md)) — startup discovery, model selection, child sessions, permissions
-- [Support](docs/support.md) ([Vietnamese snapshot](docs/support.vi.md)) — failures, authentication, recovery, platform limits
+English is canonical, and all five Vietnamese guides stay aligned with `0.7.0`:
 
-This package is distributed through npm. The GitHub repository is the project page and documentation source, not an installation channel.
+- [Vietnamese README](./docs/README.vi.md)
+- [Vietnamese Quickstart guide](./docs/quickstart.vi.md)
+- [Vietnamese Operations guide](./docs/operations.vi.md)
+- [Vietnamese Support and safety reference](./docs/support.vi.md)
+- [Vietnamese Agent-assisted onboarding guide](./docs/agent-install.vi.md)
 
-## Vietnamese documentation snapshots
+## Distribution and repository scope
 
-English is canonical. These Vietnamese pages are unmaintained snapshots from the documentation split and are not kept in sync:
+Install `hmoc-steward-acp` from npm (`opencode plugin add hmoc-steward-acp@0.7.0` or `npx hmoc-steward-acp`). The GitHub repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) is a product distribution and end-user documentation repository. It is **not** open for external developer contributions or pull requests.
 
-- [Quickstart Vietnamese snapshot](./docs/quickstart.vi.md)
-- [Operations Vietnamese snapshot](./docs/operations.vi.md)
-- [Support Vietnamese snapshot](./docs/support.vi.md)
+## Sponsorship, referrals, and channels
 
-The repository also carries a Vietnamese README snapshot at `docs/vi/README.md`. It is repository-only: it is not part of the npm package or the public documentation repository, and it is not kept in sync.
+`hmoc-steward-acp` is 100% free to install and use. Every feature behaves identically with or without donations or referral sign-ups; using a referral link supports the author at no extra cost to you.
 
-## Support the project
-
-The plugin is free to install and use. Nothing here unlocks features; these links are optional.
-
-**Free credits and coding plans (referral links)**
-
-- Freebuff — free coding agent with daily credits: [freebuff.com/?ref=…](https://freebuff.com/?ref=ref-6c980d54-a29a-4270-a160-35f13e62a2ff)
-- Zap GLM — GLM coding subscription: [z.ai/subscribe?ic=…](https://z.ai/subscribe?ic=LTWUT4H2RS)
-
-**Donate**
-
-- Ko-fi: [ko-fi.com/shynlee04](https://ko-fi.com/shynlee04)
-- Buy Me a Coffee: [buymeacoffee.com/shynlee04l](https://buymeacoffee.com/shynlee04l)
-
-**Watch**
-
-- Video: [youtu.be/tgTFweV7bLo](https://youtu.be/tgTFweV7bLo)
-- Channel: [youtube.com/@Elecosys](https://www.youtube.com/@Elecosys)
-
-Project page: [hivemind-portal.vercel.app](https://hivemind-portal.vercel.app/vi)
-
-Referral links and donations never affect what the plugin does. Referral sign-ups benefit the author; the plugin works the same without them.
+| Channel | Link | Notes |
+|---|---|---|
+| **Ko-fi** | [ko-fi.com/shynlee04](https://ko-fi.com/shynlee04) | Direct tip or monthly support |
+| **Buy Me a Coffee** | [buymeacoffee.com/shynlee04l](https://buymeacoffee.com/shynlee04l) | Direct one-off coffee support |
+| **Freebuff** *(referral)* | [freebuff.com/?ref=…](https://freebuff.com/?ref=ref-6c980d54-a29a-4270-a160-35f13e62a2ff) | Free coding agent with daily credits |
+| **Zap GLM** *(referral)* | [z.ai/subscribe?ic=…](https://z.ai/subscribe?ic=LTWUT4H2RS) | GLM coding subscription |
+| **YouTube channel** | [youtube.com/@Elecosys](https://www.youtube.com/@Elecosys) | Tutorials, demos, and release walkthroughs |
+| **YouTube demo** | [youtu.be/tgTFweV7bLo](https://youtu.be/tgTFweV7bLo) | Product walkthrough video |
+| **Project portal** | [hivemind-portal.vercel.app/vi](https://hivemind-portal.vercel.app/vi) | Official project portal |
+| **npm package** | [npmjs.com/package/hmoc-steward-acp](https://www.npmjs.com/package/hmoc-steward-acp) | Official npm distribution |

@@ -1,0 +1,494 @@
+// Shared ACP catalog semantics for the native driver and registry:
+//
+//   - semantic facet lookup (`findCatalogFacet`): mode / model / effort
+//     resolve by wire id OR category plus profile-declared effort aliases
+//     (Devin `thought_level`, Antigravity `thinking_level` with
+//     `category: "thought_level"`) — callers never hardcode a literal id.
+//   - `decodeConfigOptionsResponse` / `learnSessionCatalog` /
+//     `mergeConfigOptionsIntoCatalog`: the complete-catalog relearn an ACP
+//     v1 `session/set_config_option` response carries, including full
+//     `otherOptions` preservation and removed-facet dropping.
+//   - `evaluateCatalogIntent` (pure) + `executeConfirmedConfigWrite`
+//     (ordered mode → model → full-response relearn → effort → bypass).
+//   - `verifyHarnessCatalogSustainability`: verbatim observed membership
+//     plus recorded auth verdicts only — no credential-shaped fields and no
+//     login remediation inference.
+//   - `projectCatalogToProviderModels`: sentinel plus verbatim observed
+//     models; per-model effort variants only from update rows that
+//     co-observed that model — never `<model>#<effort>` composite rows.
+//   - `resolveSanitizedMcpServers` (explicit caller-supplied MCP transport
+//     only — never a host scrape).
+//   - `classifySessionLoadError` and `extractNormalizedToolTargets`.
+//
+// The persisted `CatalogEvidence` document family lives in
+// `src/core/catalog-evidence.ts` and is re-exported here for existing
+// callers.
+//
+// Pure domain + engine-port calls only: no Solid, no TUI, no node:fs.
+import type {
+  ConfigOption,
+  ConfigOptionChoice,
+  InitializeResult,
+  NewSessionResult,
+  SessionMode,
+} from "./acp-types"
+import { asPlainRecord as asRecord } from "./protocol/plain-record"
+import { TERMINAL_FAILURE_CLASSES } from "./wire-dialect"
+import type { FailureClass, SessionVendorCatalog } from "./wire-dialect"
+import type { HarnessProfile } from "./harness-profile"
+import {
+  catalogFacetFromMetadata,
+  extractCarrierCatalogMetadata,
+  extractOptionCatalogMetadata,
+  optionMetaOf,
+} from "./core/catalog-evidence"
+import type { ForeignOptionCatalog } from "./core/catalog-evidence"
+
+// --- Semantic facet lookup ---------------------------------------------------
+
+export type CatalogSemanticRole = "mode" | "model" | "effort"
+
+// The default effort-facet id preference order when a profile declares no
+// `effortOptionIds`: Antigravity 1.4.0's `thinking_level` first, then
+// Devin's `thought_level`, then the generic `thinking` spelling. Matching
+// prefers an exact id hit; the wire `category` is the semantic fallback so
+// `id: "thinking_level", category: "thought_level"` still resolves.
+export const DEFAULT_EFFORT_OPTION_IDS: readonly string[] = ["thinking_level", "thought_level", "thinking"]
+const EFFORT_CATEGORIES: ReadonlySet<string> = new Set(["thought_level", "thinking_level", "thinking"])
+
+export type EffortProfile = Pick<HarnessProfile, "effortOptionIds">
+
+/**
+ * Resolve one semantic facet from a wire `configOptions` list. Returns the
+ * actual `ConfigOption` — its `.id` is the wire id a write must use — or
+ * `undefined` when the facet is absent. Never guesses a fallback id.
+ */
+export const findCatalogFacet = (
+  options: ReadonlyArray<ConfigOption> | undefined,
+  semanticRole: CatalogSemanticRole,
+  profile?: EffortProfile,
+): ConfigOption | undefined => {
+  if (options === undefined || options.length === 0) return undefined
+  if (semanticRole === "mode") {
+    return options.find((option) => option.id === "mode" || option.category === "mode")
+  }
+  if (semanticRole === "model") {
+    return options.find((option) => option.id === "model" || option.category === "model")
+  }
+  const ids = profile?.effortOptionIds ?? DEFAULT_EFFORT_OPTION_IDS
+  for (const id of ids) {
+    const found = options.find((option) => option.id === id)
+    if (found !== undefined) return found
+  }
+  return options.find((option) => option.category !== undefined && EFFORT_CATEGORIES.has(option.category))
+}
+
+// --- Catalog projection ------------------------------------------------------
+
+// Where the mode facet's evidence came from on the wire: the independent
+// `modes` object on session results, or a `configOptions` entry.
+export type ModeSource = "modes" | "configOptions"
+
+export interface ForeignModeCatalog {
+  readonly source: ModeSource
+  readonly optionId?: string
+  readonly currentModeId?: string
+  readonly availableModeIds: ReadonlyArray<string>
+}
+
+export interface ForeignSessionCatalog {
+  readonly rawConfigOptions: ReadonlyArray<ConfigOption>
+  readonly rawModes?: NewSessionResult["modes"]
+  readonly mode?: ForeignModeCatalog
+  readonly model?: ForeignOptionCatalog
+  readonly thinking?: ForeignOptionCatalog
+  readonly vendorCatalog?: SessionVendorCatalog
+  // Every non-role facet the wire returned, keyed by option id — preserved
+  // across full-response relearns so unrelated facets are never dropped.
+  readonly otherOptions: ReadonlyMap<string, ForeignOptionCatalog>
+}
+
+const optionCatalogOf = (option: ConfigOption): ForeignOptionCatalog => {
+  const meta = optionMetaOf(option)
+  return {
+    optionId: option.id,
+    ...(option.category === undefined ? {} : { category: option.category }),
+    ...(option.currentValue === undefined ? {} : { currentValue: option.currentValue }),
+    values: (option.options ?? []).map((choice) => choice.value).filter((value) => value.length > 0),
+    options: option.options ?? [],
+    ...(meta === undefined ? {} : { _meta: meta }),
+  }
+}
+
+const ROLES: readonly CatalogSemanticRole[] = ["mode", "model", "effort"]
+
+// Build the semantic projection of a complete `configOptions` array plus an
+// optional independent `modes` object. When `modes` is present it is the
+// authoritative mode evidence; a configOptions mode facet is still kept as
+// the writable `optionId` when both exist.
+const projectCatalog = (
+  configOptions: ReadonlyArray<ConfigOption> | undefined,
+  modes: NewSessionResult["modes"] | undefined,
+  profile: EffortProfile | undefined,
+  previous: ForeignSessionCatalog | undefined,
+  carrierMeta?: unknown,
+  vendorCatalog?: SessionVendorCatalog,
+): ForeignSessionCatalog => {
+  // The standard `_meta["freebuff/catalog"]` carrier on the containing
+  // response/update is catalog evidence in its own right: it synthesizes
+  // the model facet when `configOptions` omits one, and folds onto the
+  // facet's `_meta` when the option exists but the vendor left the catalog
+  // at top level (FB-03/E).
+  const carrierCatalog = extractCarrierCatalogMetadata(carrierMeta)
+  const modelFacet = findCatalogFacet(configOptions, "model", profile)
+  const effortFacet = findCatalogFacet(configOptions, "effort", profile)
+  const modeFacet = findCatalogFacet(configOptions, "mode", profile)
+  const roleIds = new Set<string>(
+    [modelFacet?.id, effortFacet?.id, modeFacet?.id].filter((id): id is string => id !== undefined),
+  )
+  const otherOptions = new Map<string, ForeignOptionCatalog>()
+  for (const option of configOptions ?? []) {
+    if (roleIds.has(option.id)) continue
+    otherOptions.set(option.id, optionCatalogOf(option))
+  }
+  const modesIds = modes?.availableModes?.map((mode: SessionMode) => mode.id).filter((id) => id.length > 0)
+  // A `modes` object carried on THIS carrier is the dedicated mode state
+  // and its currentModeId wins; a snapshot carried over from the previous
+  // catalog is older evidence — a fresh configOptions mode facet on this
+  // carrier reports the newer current.
+  const modesFresh = modes !== undefined && modes !== previous?.rawModes
+  const currentModeId = modesFresh
+    ? (modes?.currentModeId ?? modeFacet?.currentValue)
+    : (modeFacet?.currentValue ?? modes?.currentModeId)
+  let mode: ForeignModeCatalog | undefined
+  if (modes !== undefined || modeFacet !== undefined) {
+    mode = {
+      source: modes !== undefined ? "modes" : "configOptions",
+      ...(modeFacet?.id === undefined ? {} : { optionId: modeFacet.id }),
+      ...(currentModeId === undefined ? {} : { currentModeId }),
+      availableModeIds:
+        modesIds !== undefined && modesIds.length > 0
+          ? modesIds
+          : (modeFacet?.options ?? []).map((choice) => choice.value).filter((value) => value.length > 0),
+    }
+  }
+  let model: ForeignOptionCatalog | undefined
+  if (modelFacet !== undefined) {
+    const projected = optionCatalogOf(modelFacet)
+    model =
+      carrierCatalog === undefined || extractOptionCatalogMetadata(modelFacet) !== undefined
+        ? projected
+        : { ...projected, _meta: { ...(projected._meta ?? {}), "freebuff/catalog": carrierCatalog } }
+  } else if (carrierCatalog !== undefined) {
+    model = catalogFacetFromMetadata(carrierCatalog)
+  }
+  const resolvedVendorCatalog = vendorCatalog ?? previous?.vendorCatalog
+  return {
+    rawConfigOptions: configOptions ?? [],
+    ...(modes === undefined ? (previous?.rawModes === undefined ? {} : { rawModes: previous.rawModes }) : { rawModes: modes }),
+    ...(mode === undefined ? {} : { mode }),
+    ...(model === undefined ? {} : { model }),
+    ...(effortFacet === undefined ? {} : { thinking: optionCatalogOf(effortFacet) }),
+    ...(resolvedVendorCatalog === undefined ? {} : { vendorCatalog: resolvedVendorCatalog }),
+    otherOptions,
+  }
+}
+
+/**
+ * First learn of a session result (`session/new`/`session/load` body or any
+ * complete catalog carrier). Facets absent from `configOptions` stay absent;
+ * an independent `modes` object is adopted verbatim.
+ */
+export const learnSessionCatalog = (
+  result: {
+    readonly configOptions?: ReadonlyArray<ConfigOption>
+    readonly modes?: NewSessionResult["modes"]
+    readonly vendorCatalog?: SessionVendorCatalog
+    readonly _meta?: unknown
+  },
+  profile?: EffortProfile,
+): ForeignSessionCatalog =>
+  projectCatalog(result.configOptions, result.modes, profile, undefined, result._meta, result.vendorCatalog)
+
+/**
+ * Relearn a catalog from a `configOptions` carrier. Every carrier is a
+ * complete list per ACP v1 — `session/set_config_option` responses,
+ * session results, and `config_option_update` frames alike ("the full set
+ * of configuration options and their current values") — so the carrier
+ * replaces every option-derived facet: a facet absent from the list was
+ * removed on the wire and drops out, while every unrelated returned facet
+ * refreshes `otherOptions`. Independent `modes` evidence is preserved —
+ * the mode facet only moves when the carrier actually reports one.
+ */
+export const mergeConfigOptionsIntoCatalog = (
+  previous: ForeignSessionCatalog,
+  updatedOptions: ReadonlyArray<ConfigOption>,
+  profile?: EffortProfile,
+  carrierMeta?: unknown,
+): ForeignSessionCatalog => projectCatalog(updatedOptions, previous.rawModes, profile, previous, carrierMeta)
+
+// --- Config-response decoding ------------------------------------------------
+
+export type ConfigResponseDecode =
+  | { readonly kind: "options"; readonly configOptions: ReadonlyArray<ConfigOption> }
+  | { readonly kind: "empty" }
+  | { readonly kind: "malformed"; readonly detail: string }
+
+export { asRecord }
+export const asString = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined)
+
+// Structural view of an ACP wire error — `AcpError` (src/acp.ts) and
+// any other engine's equivalent both qualify. The core never imports the
+// wire client for an `instanceof`; a thrown value carries ACP facts when
+// it records a numeric JSON-RPC `code` (Node system errors carry string
+// codes like "ENOENT" and correctly fail this check).
+export interface AcpErrorFacts {
+  readonly code: number
+  readonly wireMessage?: string
+  readonly userMessage?: string
+  readonly terminal?: boolean
+  readonly failureClass?: FailureClass
+  readonly permanentFailure?: string
+  readonly operation?: string
+  // FB-04: the dialect's positive load verdict — see `ErrorRefinement`.
+  readonly loadFailure?: "not-found"
+}
+
+const VALID_FAILURE_CLASSES: ReadonlySet<FailureClass> = new Set<FailureClass>([
+  ...TERMINAL_FAILURE_CLASSES,
+  "retryable",
+  "unknown",
+])
+
+const asFailureClass = (value: unknown): FailureClass | undefined => {
+  const raw = asString(value)
+  return raw !== undefined && VALID_FAILURE_CLASSES.has(raw as FailureClass) ? (raw as FailureClass) : undefined
+}
+
+export const acpErrorFacts = (error: unknown): AcpErrorFacts | undefined => {
+  const record = asRecord(error)
+  if (record === undefined) return undefined
+  const code = record.code
+  if (typeof code !== "number" || !Number.isFinite(code)) return undefined
+  const wireMessage = asString(record.wireMessage)
+  const userMessage = asString(record.userMessage)
+  const permanentFailure = asString(record.permanentFailure)
+  const operation = asString(record.operation)
+  const failureClass = asFailureClass(record.failureClass)
+  const terminal = typeof record.terminal === "boolean" ? record.terminal : undefined
+  const loadFailure = record.loadFailure === "not-found" ? ("not-found" as const) : undefined
+  return {
+    code,
+    ...(wireMessage === undefined ? {} : { wireMessage }),
+    ...(userMessage === undefined ? {} : { userMessage }),
+    ...(terminal === undefined ? {} : { terminal }),
+    ...(failureClass === undefined ? {} : { failureClass }),
+    ...(permanentFailure === undefined ? {} : { permanentFailure }),
+    ...(operation === undefined ? {} : { operation }),
+    ...(loadFailure === undefined ? {} : { loadFailure }),
+  }
+}
+
+const BOOLEAN_DEFAULT_CHOICES: readonly ConfigOptionChoice[] = [
+  { value: "true", name: "Enabled" },
+  { value: "false", name: "Disabled" },
+]
+
+const decodeFlatChoice = (
+  optionId: string,
+  choice: unknown,
+  seenChoices: Set<string>,
+): { readonly ok: true; readonly choice: ConfigOptionChoice } | { readonly ok: false; readonly detail: string } => {
+  const choiceRecord = asRecord(choice)
+  if (choiceRecord === undefined || typeof choiceRecord.value !== "string" || choiceRecord.value.length === 0) {
+    return { ok: false, detail: `config option ${JSON.stringify(optionId)} has a choice with no string value` }
+  }
+  if (choiceRecord.options !== undefined || choiceRecord.group !== undefined || choiceRecord.groupId !== undefined) {
+    return { ok: false, detail: `config option ${JSON.stringify(optionId)} has a grouped/nested choice shape` }
+  }
+  if (seenChoices.has(choiceRecord.value)) {
+    return {
+      ok: false,
+      detail: `config option ${JSON.stringify(optionId)} has duplicate choice value ${JSON.stringify(choiceRecord.value)}`,
+    }
+  }
+  seenChoices.add(choiceRecord.value)
+  return {
+    ok: true,
+    choice: {
+      value: choiceRecord.value,
+      name: typeof choiceRecord.name === "string" ? choiceRecord.name : choiceRecord.value,
+      ...(typeof choiceRecord.description === "string" ? { description: choiceRecord.description } : {}),
+    },
+  }
+}
+
+const decodeOptionChoices = (
+  optionId: string,
+  rawOptions: unknown,
+): { readonly ok: true; readonly choices: ConfigOptionChoice[] } | { readonly ok: false; readonly detail: string } => {
+  if (!Array.isArray(rawOptions)) {
+    return { ok: false, detail: `config option ${JSON.stringify(optionId)} options is not an array` }
+  }
+  const choices: ConfigOptionChoice[] = []
+  if (rawOptions.length === 0) {
+    return { ok: false, detail: `config option ${JSON.stringify(optionId)} options must not be empty` }
+  }
+  const first = asRecord(rawOptions[0])
+  if (first === undefined) {
+    return { ok: false, detail: `config option ${JSON.stringify(optionId)} has a non-object choice` }
+  }
+  const seenChoices = new Set<string>()
+  if (first.group !== undefined || first.groupId !== undefined) {
+    const seenGroups = new Set<string>()
+    for (const item of rawOptions) {
+      const group = asRecord(item)
+      if (group === undefined) {
+        return { ok: false, detail: `config option ${JSON.stringify(optionId)} has a non-object group` }
+      }
+      const groupKey = typeof group.groupId === "string" ? group.groupId : typeof group.group === "string" ? group.group : undefined
+      if (groupKey === undefined || groupKey.length === 0 || typeof group.name !== "string") {
+        return { ok: false, detail: `config option ${JSON.stringify(optionId)} has a malformed group` }
+      }
+      if (seenGroups.has(groupKey)) {
+        return { ok: false, detail: `config option ${JSON.stringify(optionId)} has duplicate group ${JSON.stringify(groupKey)}` }
+      }
+      seenGroups.add(groupKey)
+      if (!Array.isArray(group.options) || group.options.length === 0) {
+        return { ok: false, detail: `config option ${JSON.stringify(optionId)} group ${JSON.stringify(groupKey)} has empty or non-array options` }
+      }
+      for (const child of group.options) {
+        const parsedChild = decodeFlatChoice(optionId, child, seenChoices)
+        if (!parsedChild.ok) return parsedChild
+        choices.push(parsedChild.choice)
+      }
+    }
+    return { ok: true, choices }
+  }
+  for (const choice of rawOptions) {
+    const parsedChoice = decodeFlatChoice(optionId, choice, seenChoices)
+    if (!parsedChoice.ok) return parsedChoice
+    choices.push(parsedChoice.choice)
+  }
+  return { ok: true, choices }
+}
+
+/**
+ * Decode a wire `configOptions` carrier (`session/new`, `session/load`,
+ * `session/set_config_option`, `config_option_update` params). ACP v1
+ * requires a write response to carry the complete current list; anything
+ * else is not a confirmation. Every malformed/unsupported shape —
+ * non-record entries, missing or duplicate ids, non-array `options`,
+ * malformed groups, duplicate choice values across flat or grouped options,
+ * wrong-typed fields — is a typed `malformed` verdict with a named
+ * detail, never a fabricated empty success. `{ kind: "empty" }` only when
+ * the carrier legitimately carries no list at all (a standard
+ * `session/set_mode {}` acknowledgment is the valid example).
+ */
+export const decodeConfigOptionsResponse = (raw: unknown): ConfigResponseDecode => {
+  const record = asRecord(raw)
+  if (record === undefined) return { kind: "empty" }
+  const rawList = record.configOptions
+  if (rawList === undefined || rawList === null) return { kind: "empty" }
+  if (!Array.isArray(rawList)) return { kind: "malformed", detail: "configOptions is not an array" }
+
+  const parsed: ConfigOption[] = []
+  const seenIds = new Set<string>()
+  for (const item of rawList) {
+    const entry = asRecord(item)
+    if (entry === undefined) return { kind: "malformed", detail: "configOptions entry is not an object" }
+    if (typeof entry.id !== "string" || entry.id.length === 0) {
+      return { kind: "malformed", detail: "configOptions entry has no string id" }
+    }
+    if (seenIds.has(entry.id)) return { kind: "malformed", detail: `duplicate configOptions id ${JSON.stringify(entry.id)}` }
+    seenIds.add(entry.id)
+    if (entry.name !== undefined && typeof entry.name !== "string") {
+      return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} name is not a string` }
+    }
+    if (entry.category !== undefined && typeof entry.category !== "string") {
+      return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} category is not a string` }
+    }
+    if (entry.type !== undefined && typeof entry.type !== "string") {
+      return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} type is not a string` }
+    }
+
+    let currentValue: string | undefined
+    if (entry.type === "boolean") {
+      if (typeof entry.currentValue === "boolean") {
+        currentValue = entry.currentValue ? "true" : "false"
+      } else if (entry.currentValue === "true" || entry.currentValue === "false") {
+        currentValue = entry.currentValue
+      } else {
+        return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} boolean currentValue must be a boolean` }
+      }
+    } else {
+      if (entry.currentValue !== undefined && typeof entry.currentValue !== "string") {
+        return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} currentValue is not a string` }
+      }
+      // ACP v1: `SessionConfigSelect` REQUIRES `currentValue` — a `select`
+      // without it is a malformed carrier, never an "unselected" hint.
+      if (entry.type === "select" && (typeof entry.currentValue !== "string" || entry.currentValue.length === 0)) {
+        return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} is a select with no non-empty currentValue` }
+      }
+      currentValue = typeof entry.currentValue === "string" ? entry.currentValue : undefined
+    }
+
+    let meta: Record<string, unknown> | null | undefined
+    if (entry._meta !== undefined) {
+      if (entry._meta === null) {
+        meta = null
+      } else {
+        const metaRecord = asRecord(entry._meta)
+        if (metaRecord === undefined) {
+          return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} _meta is not an object or null` }
+        }
+        meta = metaRecord
+      }
+    }
+
+    let choices: readonly ConfigOptionChoice[] | undefined
+    if (entry.options !== undefined) {
+      const decodedChoices = decodeOptionChoices(entry.id, entry.options)
+      if (!decodedChoices.ok) return { kind: "malformed", detail: decodedChoices.detail }
+      choices = decodedChoices.choices
+    } else if (entry.type === "boolean") {
+      choices = BOOLEAN_DEFAULT_CHOICES
+    }
+
+    const parsedOption: ConfigOption & { readonly _meta?: Record<string, unknown> | null } = {
+      id: entry.id,
+      name: typeof entry.name === "string" ? entry.name : entry.id,
+      ...(typeof entry.category === "string" ? { category: entry.category } : {}),
+      ...(typeof entry.type === "string" ? { type: entry.type } : {}),
+      ...(currentValue === undefined ? {} : { currentValue }),
+      ...(choices === undefined ? {} : { options: choices }),
+      ...(meta === undefined ? {} : { _meta: meta }),
+    }
+    parsed.push(parsedOption)
+  }
+  return { kind: "options", configOptions: parsed }
+}
+
+// --- Catalog evidence --------------------------------------------------------
+
+// The persisted document family lives in `src/core/catalog-evidence.ts`;
+// this module re-exports its former surface so existing callers stay stable.
+export {
+  CATALOG_EVIDENCE_PREFIX, catalogBinaryStampEqual, catalogEvidenceKey, catalogEvidenceRowInScope,
+  catalogFacetFromMetadata, catalogMembershipExpectation, classifyRowScope, evaluateCatalogEvidenceScope,
+  extractCarrierCatalogMetadata, extractCatalogFacetEvidence, extractOptionCatalogMetadata, freshestCatalogFacetEvidence,
+  isCanonicalIsoTimestamp, isCompleteCatalogObservationRow, normalizeWorkspaceIdentity, parseCatalogEvidence,
+  parseCatalogMetadata, unchangedContextLimitObservation,
+} from "./core/catalog-evidence"
+export type {
+  CatalogBinaryStamp, CatalogEvidence, CatalogEvidenceObservation, CatalogEvidenceScopeExpectation,
+  CatalogFacetEvidence, CatalogHintSummary, CatalogMetadata, CatalogMetadataRow, CatalogMetadataSection,
+  CatalogObservationSource, CatalogRowScopeExpectation, CatalogRowScopeVerdict, CatalogScopeIdentity,
+  CatalogScopeKind, CatalogScopeMismatchField, CatalogScopeStamp, CatalogSource, ForeignOptionCatalog,
+} from "./core/catalog-evidence"
+
+// The single read of the wire-advertised ACP `session/load` capability — the
+// shared accessor, so the native driver and the doctor gate identically
+// instead of keeping a third copy.
+export const advertisesLoadSession = (initialized: InitializeResult | undefined): boolean =>
+  initialized?.agentCapabilities?.["loadSession"] === true

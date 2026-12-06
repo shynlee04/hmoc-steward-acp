@@ -1,0 +1,127 @@
+{
+  "name": "hmoc-steward-acp",
+  "version": "0.7.0",
+  "description": "Run Devin, Antigravity, Claude Agent ACP, Cursor, and GitHub Copilot as first-class OpenCode providers across root and child sessions, with host-mediated permissions and session continuity.",
+  "type": "module",
+  "main": "index.ts",
+  "types": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./server": "./index.ts",
+    "./tui": "./dist/tui.js",
+    "./gui-experimental": "./dist/gui-experimental.cjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.ts",
+    "native-delegate-provider.mjs",
+    "tui.tsx",
+    "dist/tui.js",
+    "dist/gui-experimental.cjs",
+    "bin",
+    "src",
+    "!src/AGENTS.md",
+    "!src/core/AGENTS.md",
+    "!src/delegation/AGENTS.md",
+    "!src/harnesses/AGENTS.md",
+    "!src/harnesses/antigravity/AGENTS.md",
+    "!src/harnesses/devin/AGENTS.md",
+    "!src/opencode/AGENTS.md",
+    "!src/opencode/runtime/AGENTS.md",
+    "!src/protocol/AGENTS.md",
+    "!src/core/GLOSSARY.md",
+    "!src/delegation/GLOSSARY.md",
+    "!src/harnesses/GLOSSARY.md",
+    "!src/opencode/GLOSSARY.md",
+    "!src/protocol/GLOSSARY.md",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "docs/README.vi.md",
+    "docs/quickstart.md",
+    "docs/quickstart.vi.md",
+    "docs/operations.md",
+    "docs/operations.vi.md",
+    "docs/support.md",
+    "docs/support.vi.md",
+    "docs/agent-install.md",
+    "docs/agent-install.vi.md",
+    "skills/hmoc-steward-acp-onboarding/SKILL.md"
+  ],
+  "scripts": {
+    "local-build": "node scripts/local-build.mjs",
+    "typecheck": "tsgo --noEmit",
+    "check:fast": "bun run typecheck && bun test test/phase3-boundaries.test.ts test/feature-boundaries.test.ts test/architecture-boundaries.test.ts test/docs-links.test.ts test/active-surface-quarantine.test.ts test/delegated-skill-reachability.test.ts && bun scripts/scan-secrets.ts src",
+    "check-baseline": "bun scripts/check-baseline.ts",
+    "test": "bun test",
+    "test:legacy": "bun test --cwd legacy",
+    "prepack": "node -e \"const fs=require('node:fs'); if(fs.existsSync('scripts/build-npm.ts')) { const r=require('node:child_process').spawnSync('bun',['--no-env-file','scripts/build-npm.ts'],{stdio:'inherit'}); if(r.error) throw r.error; if(r.status!==0) process.exit(r.status ?? 1); } for (const f of ['index.ts','dist/tui.js','dist/gui-experimental.cjs','native-delegate-provider.mjs','bin/hmoc-steward-acp.mjs']) if (!fs.existsSync(f)) { console.error('prepack: missing runtime entry ' + f); process.exit(1); }\""
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "acp",
+    "devin",
+    "antigravity",
+    "claude-acp",
+    "claude-agent-acp",
+    "cursor",
+    "github-copilot",
+    "delegation",
+    "acp-session",
+    "tui"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shynlee04/hmoc-steward-acp.git"
+  },
+  "author": "shynlee04",
+  "homepage": "https://github.com/shynlee04/hmoc-steward-acp#readme",
+  "bugs": {
+    "url": "https://github.com/shynlee04/hmoc-steward-acp/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@opencode/client": "2.4.5",
+    "diff": "8.0.3",
+    "jsonc-parser": "^3.3.1"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": ">=2.1.4 <3",
+    "@opencode/theme": ">=2.1.4 <3",
+    "@opentui/core": ">=0.8.4",
+    "@opentui/solid": ">=0.8.4",
+    "solid-js": ">=1.9.0"
+  },
+  "devDependencies": {
+    "@agentclientprotocol/sdk": "2.12.0",
+    "@ai-sdk/provider": "3.0.19",
+    "@opencode/plugin": "2.4.5",
+    "@opencode/theme": "2.4.5",
+    "@opentui/core": "0.9.13",
+    "@opentui/solid": "0.9.13",
+    "@typescript/native-preview": "7.0.0-dev.20260707.2",
+    "bun-types": "1.4.5",
+    "effect": "4.1.0",
+    "gray-matter": "4.0.3",
+    "sigstore": "5.0.0",
+    "solid-js": "1.9.17",
+    "typescript": "5.9.3",
+    "zod": "4.6.7"
+  },
+  "license": "MIT",
+  "overrides": {
+    "@opencode/theme": {
+      "@opentui/core": "0.9.13"
+    },
+    "@opentui/solid": {
+      "solid-js": "1.9.17"
+    }
+  },
+  "bin": {
+    "hmoc-steward-acp": "bin/hmoc-steward-acp.mjs"
+  }
+}

@@ -4,106 +4,90 @@
 
 Minor release introducing five-harness OpenCode native provider parity
 (**Devin**, **Antigravity**, **Claude Agent ACP**, **Cursor**, and **GitHub
-Copilot** registered under `github-copilot-acp`, with Freebuff quarantined under
-`legacy/`), **ADR-014 / ADR-015 / ADR-016** continuity and ownership
-architecture, **OpenCode `2.4.5`** alignment (`@opencode/plugin@2.4.5`,
-`@opencode/client@2.4.5`, `@opentui/solid@0.9.13`), **Agy `1.5.25`**, **Devin
-`3000.16.16`**, and **`@agentclientprotocol/sdk@2.12.0`** alignment.
-Non-attested npm release; interactive owner UAT remains pending.
+Copilot** registered under `github-copilot-acp`), multi-account `/connect`
+synchronization, compaction and restart continuity, **OpenCode `2.4.5`**
+alignment (`@opencode/plugin@2.4.5`, `@opencode/client@2.4.5`,
+`@opentui/solid@0.9.13`), **Agy `1.5.25`**, **Devin `3000.16.16`**,
+**`@agentclientprotocol/sdk@2.12.0`** alignment, and aligned English/Vietnamese
+end-user documentation plus an agent-assisted onboarding skill on
+`https://github.com/shynlee04/hmoc-steward-acp`.
+Non-attested npm release; interactive owner acceptance remains pending.
 
 ### Removed
 
 - Retired Steward's custom hosted interface, tool, and RPC; OpenCode owns
   native root and child sessions.
-- Quarantined legacy custom delegate and session tools, doctor, setup, legacy
-  Settings RPC and TUI page, model slot chains, consent envelopes, and
-  Freebuff under `legacy/` with zero active runtime imports.
+- Retired legacy custom delegate tools, doctor/setup menus, legacy model slot
+  chains, custom consent envelopes, and experimental Freebuff registration from
+  the active runtime.
 - Trimmed shipped runtime dependencies from 11 to 3 (`@opencode/client`,
   `diff`, `jsonc-parser`): deleted unused `ajv`, `ignore`, `ipaddr.js`,
   `micromatch`, and `web-tree-sitter`; moved `zod` and `gray-matter` to
   `devDependencies`; replaced `ai` with `devDependencies["@ai-sdk/provider"]`
-  (`3.0.19`) matching `@opencode/plugin@2.4.5`. Excluded internal `src/**/AGENTS.md`
-  files from the npm tarball.
-- Removed `effect` from active runtime paths (`devDependencies`-only for
-  quarantined legacy replay tests).
+  (`3.0.19`) matching `@opencode/plugin@2.4.5`.
+- Removed `effect` from active runtime paths (`devDependencies`-only).
 
 ### Added
 
-- **5-Harness ACP registry vertical slice (`ADR-014` / `ADR-015`):** First-class
-  `devin`, `antigravity`, `claude-acp`, `cursor`, and `github-copilot-acp`
-  providers (`src/harnesses/registry.ts` + `src/harnesses/v1-session.ts`),
-  native OpenCode `/connect` (`ctx.integration`) multi-account synchronization,
-  `/acp-harnesses` TUI and Desktop `Settings / ACP Harnesses` management UIs
-  over `STEWARD_PROVIDER_RPC`, and scoped loopback `opencode_subagent` MCP
-  bridge with `true | "same-provider" | "same-provider-auto" | false` modes.
-- **ADR-016 continuity, compaction & role narrowing:**
-  - `SessionOwnershipRegistry` separating active in-flight turn leases
-    (including foreground subagents and `ses_fsub*` replay channels) from
-    persisted trajectory bindings, with exception-free `ctx.session.hook("prompt")`
-    `"steer" -> "queue"` downgrade and cross-driver cache eviction.
-  - Barrier-aware compaction rotation (`lastSyncedBarrierID`,
-    `stewardCompaction` metadata, `ContentBlock[]` summary decoding,
-    `compaction-sync` in-place correlation vs fresh trajectory rotation).
-  - Pure `TrajectoryTransitionPlanner` (`planTrajectoryTransition`) over mutable
-    `currentTransportRef` / `currentModeAgent`, generalized primary-vs-`plan`
-    mode classification, unified `attachForeignSession`, and 6-site
-    `mintFreshTrajectoryPipeline`.
-  - Discriminated `SessionBindingDocument` (`kind: "owned-trajectory"` vs
-    `kind: "foreign-observed-child"` for `ses_fsub*` children) and `ADR-016C`
-    covered child role-tightened rotation vs fail-closed refusal.
-- **ACP SDK `2.12.0` alignment:** `src/protocol/v2-request-bridge.ts`,
-  `CapabilityObject` decoding for `PromptCapabilities` / `McpCapabilities`,
-  `stdio` transport support, `DiffPathPairChange.path`, `CanonicalError` on
-  settlement/idle updates, boolean/grouped `configOptions`, and FIFO prompt
-  tracking.
+- **5-Harness ACP provider support:** First-class `devin`, `antigravity`,
+  `claude-acp`, `cursor`, and `github-copilot-acp` providers, native OpenCode
+  `/connect` multi-account synchronization, `/acp-harnesses` TUI and Desktop
+  **Settings** > **ACP Harnesses** management views, and scoped loopback
+  `opencode_subagent` MCP bridging with `true | "same-provider" |
+  "same-provider-auto" | false` modes.
+- **Session continuity, compaction & role narrowing:**
+  - Active in-flight turn tracking separated from persisted session bindings,
+    with smooth mid-turn prompt queueing and cross-provider cache cleanup when
+    switching Harnesses or native providers.
+  - Compaction synchronization for compatible ACP peers and clean fresh-session
+    rotation preserving post-compaction summaries across OpenCode `/compact`
+    boundaries.
+  - Separated owned root/child session bindings from observed foreign child
+    sessions, with strict role-narrowing validation on session continuation.
+- **Agent-assisted onboarding & bilingual end-user docs:** Added
+  `docs/README.vi.md`, `docs/agent-install.md`, `docs/agent-install.vi.md`, and
+  the self-contained `skills/hmoc-steward-acp-onboarding/SKILL.md` guide,
+  keeping all English and Vietnamese documentation synchronized for `0.7.0`.
+- **ACP SDK `2.12.0` alignment:** Updated capability decoding, `stdio`
+  transport support, structured diff paths, clean settlement error reporting,
+  boolean/grouped config options, and ordered prompt tracking.
 
 ### Changed
 
-- **Development baseline:** Aligned to OpenCode `2.4.5`, OpenTUI `0.9.13`,
-  Bun `1.4.5`, Agy CLI `1.5.25` (default `agy acp` with managed `1.4.3` fallback
-  on macOS/Windows and `1.5.2` archive-only offer on Linux), Devin CLI
+- **Supported baseline:** Aligned to OpenCode `2.4.5`, OpenTUI `0.9.13`, Bun
+  `1.4.5`, Agy CLI `1.5.25` (default `agy acp` with verified managed `1.4.3`
+  fallback on macOS/Windows and `1.5.2` archive-only offer on Linux), Devin CLI
   `3000.16.16`, `claude-acp` (`@agentclientprotocol/claude-agent-acp@0.114.0`),
   `cursor` (`cursor-agent` `2026.12.02`), and `github-copilot-acp`
   (`@github/copilot@1.0.119` / `@github/copilot-language-server@1.576.0`).
-- **3-way AI SDK decoder unification & structural compliance:** Consolidated
-  AI SDK v6 tool-output decoding in `src/opencode/inputs/wire-text.ts`, split
-  `src/acp-requests.ts`, `src/delegation/session-hooks.ts`, and
-  `src/delegation/bridge-catalog-port.ts`, and enforced zero non-`const` casts
-  across `src/core/`, `src/protocol/`, and `src/opencode/inputs/`.
-- **Upgrade & downgrade compatibility caveat (`0.6.2 -> 0.7.0`):** The durable
-  KV binding store remains `version: 1`. Existing `0.6.2` rows lacking `kind`
-  upgrade cleanly on read (`foreign-observed-child` when `foreignExecuted === true`,
-  otherwise `owned-trajectory`) and legacy `pendingCompaction` keys are ignored
-  and stripped on write. **Downgrading back to `0.6.2` after bindings have been
-  rewritten with `kind` is not guaranteed.**
+- **Upgrade & downgrade compatibility caveat (`0.6.2 -> 0.7.0`):** Existing
+  `0.6.2` durable session bindings upgrade cleanly on read. **Downgrading back
+  to `0.6.2` after bindings have been updated by `0.7.0` is not guaranteed.**
 
 ### Fixed
 
-- **Agy `1.5.25` slash-command turn hijack:** Escaped slash-command-shaped
-  tokens (`\/`) inside serialized `<native-delivery>` JSON payloads so `agy 1.5.25`
-  no longer scans `/compact`, `/plan`, `/teamwork`, or similar tokens out of
-  foreign prompt wrappers while leaving file paths intact.
+- **Agy `1.5.25` slash-command wrapper collision:** Escaped slash-command-shaped
+  tokens inside serialized delivery envelopes so `agy 1.5.25` no longer treats
+  wrapped JSON tokens like `/compact` or `/plan` as interactive slash commands
+  while keeping file paths intact.
 - **Security & containment hardening:**
   - Scrubbed loader, interpreter, and reserved environment overrides (`LD_*`,
     `DYLD_*`, `NODE_OPTIONS`, `BUN_OPTIONS`, `PYTHON*`, `BASH_ENV`, `ENV`,
     `PATH`, `DEVIN_CLOUD`, publishing tokens) from spawned ACP subprocesses,
-    binary overrides, and stderr exit diagnostics.
-  - Closed symlink TOCTOU windows in client-fs mediation by re-verifying
-    `realpath` containment inside `enqueueWrite`, refusing lexical fallbacks on
-    canonical resolution failures, enforcing bounded file reads, and adding
-    case-folding on macOS/Windows plus single-slash `file:/` URI handling and
-    expanded protected reference anchors.
+    binary probes, and stderr exit diagnostics.
+  - Re-verified `realpath` workspace containment immediately before queued
+    writes, enforced bounded `16 MiB` reads, refused lexical fallbacks on
+    canonical resolution errors, and added macOS/Windows case-folding,
+    single-slash `file:/` URI handling, and expanded protected reference anchors.
   - Hardened the loopback MCP HTTP bridge (body read timeouts, JSON-RPC `2.0`
     validation, malformed/idle socket teardown, disabled-bridge refusal),
     cross-OS zip archive extraction bounds, and fail-closed installer CLI flag
     parsing (`bin/hmoc-steward-acp.mjs`).
-- **Compaction, history & subagent fixes:** Recognized `fold: "bare"` compaction
-  barriers and native compaction windows (`TRAP-1`/`TRAP-2`), excluded
-  historical `foreign-subagent` rows and replayed `history`/`barrier` IDs from
-  cancelled turn dispositions, preserved `currentTransportRef` across failover
-  and resume writes, prevented premature driver eviction during active turns,
-  and preserved foreground `opencode_subagent` text and Turn-1 bridge seed
-  suppression semantics.
+- **Compaction, history & subagent fixes:** Improved compaction boundary
+  detection, excluded unrelated historical child rows from cancelled turn
+  dispositions, preserved active transport state across failover and resume
+  writes, prevented premature driver eviction during active turns, and preserved
+  foreground `opencode_subagent` output semantics.
 ## 0.6.2 — 2026-11-08
 
 Patch release, published to npm on 2026-11-09 (`dist-tags.latest`;
@@ -151,9 +135,8 @@ correction.
 - The continuity residual (U4) — fresh-trajectory seed recall plus
   current-instruction delivery on a new trajectory — remains an open
   plan unit. The public-seam evidence redo (U2) and the spec/status
-  reconciliation (U3) are closed:
-  `.audit/2026-11-08-production-062/u2-public-seam-evidence.md` and
-  `u3-spec-status-reconciliation.md`.
+  reconciliation (U3) are closed in the private 0.6.2 production-audit
+  records (`u2-public-seam-evidence.md` and `u3-spec-status-reconciliation.md`).
 - Named seam residuals stay fail-closed, never silently skipped: a
   durable transcript row carrying a binary attachment pauses seeding
   with the named "transcript could not be verified" reason, and a
@@ -213,7 +196,7 @@ CLI 1.4.12, Devin CLI 3000.11.234.
 ### Evidence and limits
 
 - Campaign verdicts, including survivor-rerun results, live in the
-  mutation record under `.audit/`; this entry claims only the scoped
+  private mutation audit record; this entry claims only the scoped
   pins above and no global coverage.
 - Live harness evidence is unchanged from `0.6.0`: raw ACP receipts for
   the Antigravity ACP server `1.4.3` and `cursor-agent`

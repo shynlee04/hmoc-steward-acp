@@ -1,0 +1,11 @@
+{"direction":"send","msg":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"test","version":"0"}}}}
+{"direction":"recv","msg":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"devin","version":"0.0.0"}}}}
+{"direction":"send","msg":{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/repo","mcpServers":[]}}}
+{"direction":"recv","msg":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"explored-fixture"}}}
+{"direction":"send","msg":{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"explored-fixture","prompt":[{"type":"text","text":"explore"}]}}}
+{"direction":"recv","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"explored-fixture","update":{"sessionUpdate":"tool_call","toolCallId":"read-1","kind":"read","title":"Read file","rawInput":{"file_path":"/repo/a.ts"},"_meta":{"cognition.ai/inferenceToolName":"read"}}}}}
+{"direction":"recv","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"explored-fixture","update":{"sessionUpdate":"tool_call_update","toolCallId":"read-1","status":"completed"}}}}
+{"direction":"recv","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"explored-fixture","update":{"sessionUpdate":"tool_call","toolCallId":"read-2","kind":"read","title":"Read file","rawInput":{"file_path":"/repo/b.ts"},"_meta":{"cognition.ai/inferenceToolName":"read"}}}}}
+{"direction":"recv","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"explored-fixture","update":{"sessionUpdate":"tool_call_update","toolCallId":"read-2","status":"completed"}}}}
+{"direction":"recv","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"explored-fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"found both files"}}}}}
+{"direction":"recv","msg":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}

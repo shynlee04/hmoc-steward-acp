@@ -1,0 +1,494 @@
+// Neutral engine-launch leaf: the one owner of Harness ACP engine spawning.
+// It imports no host plugin, delegation driver, or Harness profile module.
+import { Acp, bindExplicitSpawnEnv, markPreparedSpawnEnv, scrubSpawnEnv } from "./acp"
+import type { CatalogBinaryStamp } from "./acp-session-core"
+import { catalogBinaryStampEqual } from "./acp-session-core"
+import type { EngineSpawnInput } from "./engine-port"
+import {
+  LaunchResolutionError,
+  resolveAcpProvenance,
+  resolveLaunch,
+  selectLaunchCandidate,
+  verifyManagedLaunchTarget,
+} from "./launch-resolution"
+import type { ConfiguredLaunch, LaunchOutcome, LaunchResolution, LaunchSpec } from "./launch-resolution"
+import {
+  isWindowsPlatform,
+  mergeExplicitHarnessEnv,
+  probeLinuxCaBundle,
+  readArtifactIdentity,
+  realPathOf,
+  resolveCommandProcessor,
+  resolveCrossOsEnv,
+  verifyArtifactIdentity,
+  verifyExecutableFile,
+  type CrossOsEnv,
+  type PlatformIo,
+} from "./cross-os-platform"
+import type { WireDialect } from "./wire-dialect"
+
+// The narrowed structural view the factory actually reads — a profile's
+// launch contract, wire dialect and install copy, never the
+// delegation-shaped rest of HarnessProfile (which satisfies this view
+// structurally without the leaf naming it).
+export interface EngineLaunchView {
+  readonly id: string
+  readonly launch: LaunchSpec
+  readonly dialect: WireDialect
+  readonly copy: { readonly install: string }
+  readonly accountIsolation?: { readonly envVars?: readonly string[] }
+}
+
+export interface EngineFsTakeoverEvidence {
+  readonly harness: string
+  readonly acpBinary: CatalogBinaryStamp
+  readonly readTextFile?: boolean
+  readonly writeTextFile?: boolean
+  readonly evidence: string
+}
+
+export interface PreparedForeignCoverageChannel {
+  readonly id: string
+  readonly actions: readonly string[]
+  readonly evidence: string
+  readonly askMediation?: "host-owned"
+}
+
+export interface PreparedForeignCoverage {
+  readonly channels: readonly PreparedForeignCoverageChannel[]
+  readonly notes: readonly string[]
+}
+
+// The same shape the driver's NativeSpawnEngine accepts
+// (native-delegation.ts): the shared engine-port spawn input plus a
+// verified frozen launch claim for bound-child engine reconnection and
+// optional evidenced client fs/* takeover inputs.
+export interface EngineLaunchInput extends EngineSpawnInput {
+  readonly launch?: Extract<LaunchOutcome, { readonly kind: "resolved" }>
+  readonly hostPermissionAssertAvailable?: boolean
+  readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence
+}
+
+export interface PreparedEngineLaunch {
+  readonly acpBinaryProvenance: CatalogBinaryStamp
+  readonly clientCapabilities: {
+    readonly fs: {
+      readonly readTextFile: boolean
+      readonly writeTextFile: boolean
+    }
+    readonly plan?: boolean
+    readonly subagents?: boolean
+  }
+  readonly foreignCoverage: PreparedForeignCoverage
+  readonly commandProcessor?: string
+  readonly spawn: () => Promise<Acp>
+}
+
+const isBatchWrapperTarget = (target: string | undefined): boolean =>
+  target !== undefined && /\.(cmd|bat)$/i.test(target)
+
+export const resolveLaunchCommandProcessor = (
+  launched: string,
+  argv0: string | undefined,
+  ctx: CrossOsEnv,
+  io?: PlatformIo,
+): string | undefined => {
+  if (!isWindowsPlatform(ctx.platform)) return undefined
+  if (!isBatchWrapperTarget(launched) && !isBatchWrapperTarget(argv0)) return undefined
+  return resolveCommandProcessor(ctx, io)
+}
+
+function rewordLaunchError(view: EngineLaunchView, error: unknown): never {
+  const hasCustomInstallCopy =
+    view.launch.defaultCommand === undefined ||
+    view.launch.managedInstall !== undefined ||
+    view.launch.managedInstallFor !== undefined
+  if (error instanceof LaunchResolutionError && (error.reason === "missing" || error.reason === "non-executable") && hasCustomInstallCopy) {
+    throw new LaunchResolutionError(
+      error.data.command,
+      error.data.failures,
+      error.cause,
+      `LOCAL ${view.id} startup: ${JSON.stringify(error.data.command)} is ${error.reason}; checked ${error.data.checkedLocations.join(", ")}. ${view.copy.install}`,
+    )
+  }
+  throw error
+}
+
+function resolveEffectiveFsDecision(
+  view: Pick<EngineLaunchView, "id">,
+  provenance: CatalogBinaryStamp,
+  input: Pick<EngineLaunchInput, "events" | "hostPermissionAssertAvailable" | "fsTakeoverEvidence" | "clientCapabilities">,
+): {
+  readonly clientCapabilities: {
+    readonly fs: {
+      readonly readTextFile: boolean
+      readonly writeTextFile: boolean
+    }
+    readonly plan?: boolean
+    readonly subagents?: boolean
+  }
+  readonly foreignCoverage: PreparedForeignCoverage
+} {
+  const evidence = input.fsTakeoverEvidence
+  const hasHostAssert = input.hostPermissionAssertAvailable === true
+  const stampMatches =
+    evidence !== undefined &&
+    evidence.harness === view.id &&
+    evidence.acpBinary.identity !== undefined &&
+    catalogBinaryStampEqual(evidence.acpBinary, provenance) &&
+    evidence.evidence.trim() !== ""
+
+  const requestedRead = input.clientCapabilities?.fs?.readTextFile !== false
+  const requestedWrite = input.clientCapabilities?.fs?.writeTextFile !== false
+  const readTextFile =
+    stampMatches &&
+    hasHostAssert &&
+    requestedRead &&
+    evidence.readTextFile === true &&
+    typeof input.events.onReadTextFile === "function"
+  const writeTextFile =
+    stampMatches &&
+    hasHostAssert &&
+    requestedWrite &&
+    evidence.writeTextFile === true &&
+    typeof input.events.onWriteTextFile === "function"
+
+  const actions: string[] = []
+  if (readTextFile) actions.push("read")
+  if (writeTextFile) actions.push("edit")
+  if (readTextFile || writeTextFile) actions.push("external_directory")
+
+  const channels: PreparedForeignCoverageChannel[] =
+    actions.length > 0 && evidence !== undefined
+      ? [
+          {
+            id: "client-fs",
+            actions: Object.freeze(actions),
+            evidence: evidence.evidence,
+            askMediation: "host-owned",
+          },
+        ]
+      : []
+
+  const notes: string[] =
+    channels.length > 0
+      ? [
+          `${view.id}: client capabilities advertise fs:{readTextFile:${String(readTextFile)},writeTextFile:${String(writeTextFile)}} terminal:false under verified artifact ${provenance.path}`,
+        ]
+      : [
+          `${view.id}: client capabilities advertise fs:false terminal:false — no evidenced client fs/terminal takeover applies to selected acpBinary ${provenance.path}; residual session/request_permission asks are agent-discretion and never a pre-action boundary`,
+        ]
+
+  const plan = input.clientCapabilities?.plan === true && typeof input.events.onUpdate === "function"
+  const subagents = input.clientCapabilities?.subagents === true && typeof input.events.onUpdate === "function"
+  return {
+    clientCapabilities: Object.freeze({
+      fs: Object.freeze({
+        readTextFile,
+        writeTextFile,
+      }),
+      ...(plan ? { plan: true } : {}),
+      ...(subagents ? { subagents: true } : {}),
+    }),
+    foreignCoverage: Object.freeze({
+      channels: Object.freeze(channels),
+      notes: Object.freeze(notes),
+    }),
+  }
+}
+
+export const resolveLiveEngineFsCoverage = (
+  view: Pick<EngineLaunchView, "id">,
+  engine: {
+    readonly acpBinaryProvenance?: CatalogBinaryStamp
+    readonly clientCapabilities?: {
+      readonly fs: {
+        readonly readTextFile: boolean
+        readonly writeTextFile: boolean
+      }
+      readonly plan?: boolean
+      readonly subagents?: boolean
+    }
+  },
+  input: Pick<EngineLaunchInput, "events" | "hostPermissionAssertAvailable" | "fsTakeoverEvidence">,
+): PreparedForeignCoverage => {
+  if (engine.acpBinaryProvenance === undefined || engine.clientCapabilities === undefined) {
+    return Object.freeze({
+      channels: Object.freeze([]),
+      notes: Object.freeze([
+        `${view.id}: client capabilities advertise fs:false terminal:false — live engine carries no recorded acpBinaryProvenance or clientCapabilities; residual session/request_permission asks are agent-discretion and never a pre-action boundary`,
+      ]),
+    })
+  }
+  return resolveEffectiveFsDecision(view, engine.acpBinaryProvenance, {
+    events: input.events,
+    hostPermissionAssertAvailable: input.hostPermissionAssertAvailable,
+    fsTakeoverEvidence: input.fsTakeoverEvidence,
+    clientCapabilities: engine.clientCapabilities,
+  }).foreignCoverage
+}
+
+const pinnedArtifactLaunches = new WeakSet<object>()
+
+export const markPinnedArtifactLaunch = <T extends object>(launch: T): T => {
+  pinnedArtifactLaunches.add(launch)
+  return launch
+}
+
+export const prepareProfileEngine = (
+  view: EngineLaunchView,
+  configured?: string | ((accountId?: string) => ConfiguredLaunch),
+  env: NodeJS.ProcessEnv = process.env,
+  extraEnv?: Readonly<Record<string, string>> | ((accountId?: string) => Readonly<Record<string, string>>),
+  shouldIsolateAccount?: (accountId: string) => boolean,
+): ((input: EngineLaunchInput) => PreparedEngineLaunch) => {
+  // MH-25 (REQ-HARN-08, PROH-11): scrub the caller's environment once before
+  // candidate selection, PATH resolution and child spawn so no stripped variable
+  // can steer executable lookup or leak into the foreign ACP subprocess.
+  const hasEnvKey = (envMap: Readonly<Record<string, string | undefined>>, key: string, platform: string): boolean => {
+    if (envMap[key] !== undefined) return true
+    if (!isWindowsPlatform(platform)) return false
+    const upper = key.toUpperCase()
+    return Object.entries(envMap).some(([k, v]) => v !== undefined && k.toUpperCase() === upper)
+  }
+  const withLinuxCaDefaults = (
+    launchEnv: Record<string, string>,
+    launchCtx: CrossOsEnv,
+  ): { readonly launchEnv: Record<string, string>; readonly launchCtx: CrossOsEnv } => {
+    if (launchCtx.platform !== "linux") return { launchEnv, launchCtx }
+    if (launchEnv.SSL_CERT_FILE !== undefined || launchEnv.NODE_EXTRA_CA_CERTS !== undefined) {
+      return { launchEnv, launchCtx }
+    }
+    const caBundle = probeLinuxCaBundle(launchCtx)
+    if (caBundle === undefined) return { launchEnv, launchCtx }
+    const enriched = { ...launchEnv, SSL_CERT_FILE: caBundle, NODE_EXTRA_CA_CERTS: caBundle }
+    return { launchEnv: enriched, launchCtx: resolveCrossOsEnv({ env: enriched }) }
+  }
+  const effectiveEnv = (accountId?: string): { readonly launchEnv: Record<string, string>; readonly launchCtx: CrossOsEnv } => {
+    const baseScrubbedEnv = scrubSpawnEnv({ ...env }, view.dialect)
+    const baseCtx = resolveCrossOsEnv({ env: baseScrubbedEnv })
+    const isolateAccount = accountId !== undefined && (shouldIsolateAccount === undefined || shouldIsolateAccount(accountId))
+    if (isolateAccount && view.accountIsolation?.envVars !== undefined && view.accountIsolation.envVars.length > 0) {
+      const stripUpper = new Set(view.accountIsolation.envVars.map((v) => v.toUpperCase()))
+      const win = isWindowsPlatform(baseCtx.platform)
+      for (const key of Object.keys(baseScrubbedEnv)) {
+        if (win ? stripUpper.has(key.toUpperCase()) : view.accountIsolation.envVars.includes(key)) {
+          delete baseScrubbedEnv[key]
+        }
+      }
+    }
+    const resolvedExtra = typeof extraEnv === "function" ? extraEnv(accountId) : extraEnv
+    const dialectDefaults = view.dialect.defaultSpawnEnv
+    const missingDefaults =
+      dialectDefaults === undefined
+        ? undefined
+        : Object.fromEntries(
+            Object.entries(dialectDefaults).filter(
+              ([key]) =>
+                !hasEnvKey(baseScrubbedEnv, key, baseCtx.platform) &&
+                (resolvedExtra === undefined || !hasEnvKey(resolvedExtra, key, baseCtx.platform)),
+            ),
+          )
+    const effectiveExtra =
+      missingDefaults !== undefined && Object.keys(missingDefaults).length > 0
+        ? { ...missingDefaults, ...resolvedExtra }
+        : resolvedExtra
+    const merged =
+      effectiveExtra === undefined
+        ? { ...baseScrubbedEnv }
+        : mergeExplicitHarnessEnv(baseScrubbedEnv, effectiveExtra, baseCtx.platform)
+    const cleaned = Object.fromEntries(
+      Object.entries(merged).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    )
+    const withCa = withLinuxCaDefaults(cleaned, resolveCrossOsEnv({ env: cleaned }))
+    const boundEnv = effectiveExtra === undefined ? withCa.launchEnv : bindExplicitSpawnEnv(withCa.launchEnv, effectiveExtra)
+    return { launchEnv: markPreparedSpawnEnv(boundEnv), launchCtx: withCa.launchCtx }
+  }
+  const assertExecutable = (bin: string, launched: string, launchCtx: CrossOsEnv): void => {
+    const verify = verifyExecutableFile(launched, launchCtx)
+    if (!verify.ok) {
+      throw new LaunchResolutionError(
+        bin,
+        [{ target: launched, reason: verify.reason === "missing" ? "missing" : "non-executable", cause: verify.cause }],
+        verify.cause,
+        undefined,
+        { displayName: view.dialect.displayName, envOverride: view.launch.envOverride },
+      )
+    }
+  }
+  const assertManagedIntegrity = (bin: string, launched: string, launchEnv: Record<string, string>, identityPath?: string): boolean => {
+    const candidates = identityPath !== undefined && identityPath !== launched ? [identityPath, launched] : [launched]
+    for (const candidate of candidates) {
+      const managedCheck = verifyManagedLaunchTarget(view.launch, candidate, launchEnv)
+      if (managedCheck.kind === "failed") {
+        const member = managedCheck.member === undefined ? "" : ` member=${managedCheck.member}`
+        const detail = managedCheck.detail === undefined ? "" : `; detail ${managedCheck.detail}`
+        throw new LaunchResolutionError(
+          bin,
+          [{ target: managedCheck.target, reason: "integrity", cause: managedCheck.cause }],
+          managedCheck.cause,
+          `${view.id}: managed artifact integrity verification failed${member}${detail}; refusing foreign startup`,
+        )
+      }
+      if (managedCheck.kind === "verified") return true
+    }
+    return false
+  }
+  return (input: EngineLaunchInput): PreparedEngineLaunch => {
+    const { launchEnv, launchCtx } = effectiveEnv(input.accountId)
+    const frozen = input.launch
+    let bin: string
+    let resolved: LaunchResolution
+    if (frozen !== undefined) {
+      bin = frozen.executable
+      if (pinnedArtifactLaunches.has(frozen) && typeof configured === "function") {
+        const configuredLaunch = configured(input.accountId)
+        const discovered = frozen.identity?.path ?? frozen.executable
+        const baseArgv = view.launch.variantArgv !== undefined
+          ? view.launch.variantArgv(frozen.executable, configuredLaunch.runtimeVariant, discovered)
+          : view.launch.argv(frozen.executable, discovered)
+        const argv = configuredLaunch.extraArgs !== undefined && configuredLaunch.extraArgs.length > 0
+          ? [...baseArgv, ...configuredLaunch.extraArgs]
+          : baseArgv
+        resolved = { source: "default", outcome: { ...frozen, argv } }
+      } else {
+        resolved = { source: "default", outcome: frozen }
+      }
+    } else {
+      const configuredLaunch = typeof configured === "function" ? configured(input.accountId) : { optionBin: configured }
+      const selected = selectLaunchCandidate(view.launch, configuredLaunch, launchEnv)
+      if (selected === undefined) throw new Error(`${view.id}: no launch command — ${view.copy.install}`)
+      bin = selected.command
+      resolved = resolveLaunch(view.launch, configuredLaunch, input.cwd, launchEnv)
+    }
+    try {
+      if (resolved.outcome.kind !== "resolved") {
+        const failure = resolved.outcome
+        if (failure.reason === "integrity") {
+          const check = failure.checked.at(-1)
+          const member = check?.member === undefined ? "" : ` member=${check.member}`
+          const detail = check?.detail === undefined ? "" : `; detail ${check.detail}`
+          throw new LaunchResolutionError(
+            bin,
+            [{ target: check?.target ?? bin, reason: "integrity", cause: resolved.cause }],
+            resolved.cause,
+            `${view.id}: managed artifact integrity verification failed${member}${detail}; refusing foreign startup`,
+          )
+        }
+        const failures = failure.checked.map((check) => ({
+          target: check.target,
+          reason: check.reason === "non-executable" ? "non-executable" as const : "missing" as const,
+          cause: resolved.cause,
+        }))
+        throw new LaunchResolutionError(
+          bin,
+          failures,
+          resolved.cause,
+          undefined,
+          { displayName: view.dialect.displayName, envOverride: view.launch.envOverride },
+        )
+      }
+      let launched = resolved.outcome.executable
+      let managedVerified = false
+      if (frozen !== undefined) {
+        assertExecutable(bin, launched, launchCtx)
+        if (frozen.identity !== undefined) {
+          const verdict = verifyArtifactIdentity(frozen.identity)
+          if (!verdict.ok) {
+            throw new LaunchResolutionError(
+              bin,
+              [{ target: launched, reason: "integrity", cause: verdict.cause }],
+              verdict.cause,
+              `${view.id}: artifact changed since launch was resolved; refusing foreign startup`,
+            )
+          }
+        }
+        managedVerified = assertManagedIntegrity(bin, launched, launchEnv, frozen.identity?.path)
+      } else {
+        launched = realPathOf(launched)
+        assertExecutable(bin, launched, launchCtx)
+      }
+      const identity = resolved.outcome.identity ?? readArtifactIdentity(
+        launched,
+        view.launch.artifactDependencies?.(launched) ?? [],
+      )
+      const acpBinarySource =
+        resolved.outcome.acpBinarySource ?? (frozen !== undefined && managedVerified ? "managed" : undefined)
+      const acpBinaryVersion =
+        resolved.outcome.acpBinaryVersion !== undefined
+          ? resolved.outcome.acpBinaryVersion
+          : (frozen !== undefined && managedVerified ? (view.launch.acpVersion ?? null) : undefined)
+      const launch: Extract<LaunchOutcome, { readonly kind: "resolved" }> = {
+        kind: "resolved",
+        executable: launched,
+        argv: resolved.outcome.argv,
+        identity,
+        ...(acpBinarySource === undefined ? {} : { acpBinarySource }),
+        ...(acpBinaryVersion === undefined ? {} : { acpBinaryVersion }),
+      }
+      const provenance = resolveAcpProvenance(view.launch, launch)
+      const acpBinaryProvenance: CatalogBinaryStamp = Object.freeze({
+        path: launched,
+        version: provenance.version,
+        identity,
+      })
+      const commandProcessor = resolveLaunchCommandProcessor(launched, launch.argv[0], launchCtx)
+      const preparedArgv = Object.freeze([...launch.argv])
+      const decision = resolveEffectiveFsDecision(view, acpBinaryProvenance, input)
+
+      return Object.freeze({
+        acpBinaryProvenance,
+        clientCapabilities: decision.clientCapabilities,
+        foreignCoverage: decision.foreignCoverage,
+        ...(commandProcessor !== undefined ? { commandProcessor } : {}),
+        spawn: async () => {
+          try {
+            assertExecutable(bin, launched, launchCtx)
+            const verdict = verifyArtifactIdentity(identity)
+            if (!verdict.ok) {
+              throw new LaunchResolutionError(
+                bin,
+                [{ target: launched, reason: "integrity", cause: verdict.cause }],
+                verdict.cause,
+                `${view.id}: artifact changed since launch was resolved; refusing foreign startup`,
+              )
+            }
+            assertManagedIntegrity(bin, launched, launchEnv, identity.path)
+            if (commandProcessor !== undefined && !verifyExecutableFile(commandProcessor, launchCtx).ok) {
+              throw new Error(`${view.id}: pinned Windows command processor (cmd.exe) changed since launch was resolved`)
+            }
+            return await Acp.spawn({
+              argv: preparedArgv,
+              cwd: input.cwd,
+              autoApprove: false,
+              events: input.events,
+              clientCapabilities: decision.clientCapabilities,
+              dialect: view.dialect,
+              spec: view.launch,
+              env: launchEnv,
+              acpBinaryProvenance,
+              commandProcessor,
+            })
+          } catch (error) {
+            return rewordLaunchError(view, error)
+          }
+        },
+      })
+    } catch (error) {
+      return rewordLaunchError(view, error)
+    }
+  }
+}
+
+// New-child cold launches carry the call's resolved launch from its verified
+// claim. The accessor is only for a bound child's engine reconnection. An
+// already-running engine retains its executable until it closes.
+export const spawnProfileEngine = (
+  view: EngineLaunchView,
+  configured?: string | (() => ConfiguredLaunch),
+  env: NodeJS.ProcessEnv = process.env,
+  extraEnv?: Readonly<Record<string, string>> | (() => Readonly<Record<string, string>>),
+): ((input: EngineLaunchInput) => Promise<Acp>) => {
+  const prepare = prepareProfileEngine(view, configured, env, extraEnv)
+  return async (input) => prepare(input).spawn()
+}

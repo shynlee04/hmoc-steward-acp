@@ -1,0 +1,344 @@
+import { PENDING_SWITCH_PREFIX } from "./binding-format"
+import { clearSessionCatalogs, dropSessionCatalog } from "./catalog-state"
+import { evictForeignBinding } from "./foreign-subagents"
+import { journal } from "./journal"
+import { cancelSessionMcpBridgeInFlight, closeAllMcpBridges, closeSessionMcpBridge } from "./mcp-bridge-session"
+import { driverCloseDetail, turnCancelledDetail } from "./permission-outcomes"
+import { cancelTurnPermissions, clearTurnSettledAsks, settleRequest } from "./permission-requests"
+import { releaseFsWaiters } from "./permissions-fs"
+import type { ProviderRuntime } from "./state"
+
+const SESSION_CANCEL_SETTLE_MS = 5_000
+
+const sessionCancelSettleMs = (): number => {
+  for (const key of ["HMOC_CANCEL_SETTLE_MS", "ND_SESSION_CANCEL_SETTLE_MS"] as const) {
+    const raw = Number(process.env[key])
+    if (Number.isFinite(raw) && raw > 0) return raw
+  }
+  return SESSION_CANCEL_SETTLE_MS
+}
+
+// REQ-HARN-14 amended: that settle wait is bounded — ND_STEER_SETTLE_MS
+// overrides the default for tests; a foreign side ignoring
+// session/cancel surfaces settlement ambiguity inside this window
+// rather than hanging the queued call or pinning the child.
+export const steerSettleDeadlineMs = (): number => {
+  const raw = Number(process.env.ND_STEER_SETTLE_MS)
+  return Number.isFinite(raw) && raw > 0 ? raw : 15_000
+}
+
+const awaitBounded = async (work: Promise<unknown>, deadlineMs: number): Promise<void> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      work.then(() => undefined, () => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, deadlineMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+const recycleUnresponsiveTransport = async (
+  runtime: ProviderRuntime,
+  fallbackClose?: () => Promise<void>,
+): Promise<void> => {
+  const stale = runtime.session
+  runtime.session = undefined
+  runtime.sessionStarting = undefined
+  runtime.sessionBridge = undefined
+  runtime.sessionPinnedArtifact = undefined
+  runtime.boundAccountId = undefined
+  runtime.attached = new Set()
+  runtime.toolBridges.clear()
+  await closeAllMcpBridges(runtime)
+  clearSessionCatalogs(runtime)
+  const target = stale ?? (fallbackClose === undefined ? undefined : { close: fallbackClose })
+  if (target !== undefined) {
+    await target.close().catch((cause: unknown) => {
+      journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
+    })
+  }
+}
+
+export const evictSessionMaps = (runtime: ProviderRuntime, sessionID: string): void => {
+  const foreignIDs: string[] = []
+  for (const [foreignID, childID] of runtime.foreignToChild.entries()) {
+    if (childID === sessionID) foreignIDs.push(foreignID)
+  }
+  for (const foreignID of foreignIDs) {
+    evictForeignBinding(runtime, foreignID, sessionID)
+    runtime.attached.delete(foreignID)
+    runtime.enforcedScopes.delete(foreignID)
+    runtime.options.workspaceGuard?.setPlanWriteAllowed?.(foreignID, false)
+    runtime.sinks.delete(foreignID)
+    runtime.turnAcceptance.delete(foreignID)
+    runtime.noteCollectors.delete(foreignID)
+    runtime.toolCallHints.delete(foreignID)
+    runtime.sessionAccountIds.delete(foreignID)
+    const deltaPrefix = `${foreignID}\0`
+    for (const key of [...runtime.subagentDeltas.keys()]) {
+      if (key.startsWith(deltaPrefix)) runtime.subagentDeltas.delete(key)
+    }
+    const frontierPrefix = `${foreignID}:`
+    for (const key of [...runtime.turnFrontierIds.keys()]) {
+      if (key.startsWith(frontierPrefix)) runtime.turnFrontierIds.delete(key)
+    }
+    dropSessionCatalog(runtime, foreignID)
+    clearTurnSettledAsks(runtime, foreignID)
+  }
+  for (const [foreignID, lease] of [...runtime.activeOwnershipTurns.entries()]) {
+    if (lease.childSessionID !== sessionID) continue
+    runtime.activeOwnershipTurns.delete(foreignID)
+    runtime.ownershipRegistry.endTurn(lease.childSessionID, runtime.options.profile.id, lease.turnId)
+    const frontierPrefix = `${foreignID}:`
+    for (const key of [...runtime.turnFrontierIds.keys()]) {
+      if (key.startsWith(frontierPrefix)) runtime.turnFrontierIds.delete(key)
+    }
+  }
+  const activeClaim = runtime.inFlight.get(sessionID)
+  if (activeClaim?.turnId !== undefined) {
+    runtime.ownershipRegistry.endTurn(sessionID, runtime.options.profile.id, activeClaim.turnId)
+  }
+  runtime.admittedKeys.delete(sessionID)
+  runtime.actingAgents.delete(sessionID)
+  runtime.settledTurns.delete(sessionID)
+  runtime.steeringChildren.delete(sessionID)
+  runtime.steerQueues.delete(sessionID)
+  runtime.hostDecidedToolCalls.delete(sessionID)
+  runtime.journaledReachability.delete(sessionID)
+}
+
+export const forgetSession = async (runtime: ProviderRuntime, sessionID: string): Promise<void> => {
+  runtime.deletedSessions.add(sessionID)
+  await closeSessionMcpBridge(runtime, sessionID)
+  await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${sessionID}`)
+  for (const [key, pending] of [...runtime.pendingByRequest.entries()]) {
+    if (pending.childSessionID === sessionID) {
+      settleRequest(runtime, key, "reject", turnCancelledDetail(runtime, pending.toolCall))
+    }
+  }
+  releaseFsWaiters(runtime, sessionID)
+  runtime.foreignReplayChannels.unregister(sessionID)
+  const deadlineMs = sessionCancelSettleMs()
+  if (runtime.inFlight.get(sessionID)?.phase === "admission") {
+    const preempter = runtime.admissionPreempters.get(sessionID)
+    if (preempter !== undefined) await awaitBounded(preempter(), deadlineMs)
+  }
+  for (const turn of runtime.activeForeignTurns.values()) {
+    if (turn.nativeSessionID !== sessionID) continue
+    const cancel = turn.cancelTurn?.()
+    if (cancel !== undefined) await awaitBounded(Promise.resolve(cancel), deadlineMs)
+  }
+  const settle = runtime.settlingTurns.get(sessionID)
+  if (settle !== undefined) await awaitBounded(settle, deadlineMs)
+  evictSessionMaps(runtime, sessionID)
+  settleIdle(runtime)
+}
+
+export const settleBoundedCancel = async (
+  runtime: ProviderRuntime,
+  input: {
+    readonly runPromise: Promise<void> | undefined
+    readonly hostSessionId?: string
+    readonly childSessionID: string
+    readonly foreignSessionID: string
+    readonly turnNumber: number
+    readonly turnId: string
+    readonly claimSignal: AbortSignal
+    readonly streamState: { cancelTimedOut: boolean; controller?: ReadableStreamDefaultController<unknown> }
+    readonly disarmForeignTurn: () => void
+    readonly emit: unknown
+    readonly collectOutcomeNote: unknown
+    readonly settled: Promise<void>
+    readonly markSettled: () => void
+    readonly closeSession: () => Promise<void>
+  },
+): Promise<void> => {
+  if (input.runPromise === undefined) return
+  const deadlineMs = sessionCancelSettleMs()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = await Promise.race([
+    input.runPromise.then(() => false, () => false),
+    new Promise<true>((resolve) => {
+      timer = setTimeout(() => resolve(true), deadlineMs)
+    }),
+  ])
+  if (timer !== undefined) clearTimeout(timer)
+  if (!expired) return
+  input.streamState.cancelTimedOut = true
+  journal(runtime, {
+    event: "session-cancel-timeout",
+    session: input.childSessionID,
+    foreignSession: input.foreignSessionID,
+    turn: input.turnNumber,
+    deadlineMs,
+  })
+  input.disarmForeignTurn()
+  // ADR-15A: a cancel that outlived the settle deadline still releases the
+  // session's in-flight foreground MCP calls before the transport recycles.
+  cancelSessionMcpBridgeInFlight(runtime, input.hostSessionId, input.childSessionID)
+  cancelTurnPermissions(runtime, input.foreignSessionID, input.childSessionID, input.turnId)
+  clearTurnSettledAsks(runtime, input.foreignSessionID, input.turnId)
+  if (runtime.sinks.get(input.foreignSessionID) === input.emit) {
+    runtime.sinks.delete(input.foreignSessionID)
+    runtime.turnAcceptance.delete(input.foreignSessionID)
+  }
+  if (runtime.noteCollectors.get(input.foreignSessionID) === input.collectOutcomeNote) {
+    runtime.noteCollectors.delete(input.foreignSessionID)
+  }
+  runtime.turnFrontierIds.delete(`${input.foreignSessionID}:${input.turnNumber}`)
+  const activeLease = runtime.activeOwnershipTurns.get(input.foreignSessionID)
+  if (activeLease !== undefined && (activeLease.signal === undefined || activeLease.signal === input.claimSignal)) {
+    runtime.activeOwnershipTurns.delete(input.foreignSessionID)
+    runtime.ownershipRegistry.endTurn(activeLease.childSessionID, runtime.options.profile.id, activeLease.turnId)
+  }
+  const currentClaim = runtime.inFlight.get(input.childSessionID)
+  if (currentClaim?.signal === input.claimSignal) {
+    if (currentClaim.turnId !== undefined) {
+      runtime.ownershipRegistry.endTurn(input.childSessionID, runtime.options.profile.id, currentClaim.turnId)
+    }
+    runtime.inFlight.delete(input.childSessionID)
+  }
+  if (runtime.settlingTurns.get(input.childSessionID) === input.settled) {
+    runtime.settlingTurns.delete(input.childSessionID)
+  }
+  input.markSettled()
+  try { input.streamState.controller?.close() } catch {}
+  await recycleUnresponsiveTransport(runtime, input.closeSession)
+  settleIdle(runtime)
+}
+
+export const isDriverIdleForAuthRecycle = (runtime: ProviderRuntime): boolean =>
+  runtime.inFlight.size === 0 &&
+  runtime.activeStreams.size === 0 &&
+  !runtime.foreignReplayChannels.hasPendingOrActive() &&
+  runtime.pendingByRequest.size === 0 &&
+  runtime.fsGateWaiters.size === 0 &&
+  runtime.options.permissionBridge?.hasPending?.() !== true
+
+export const settleIdle = (runtime: ProviderRuntime): void => {
+  if (runtime.closeStarted || !isDriverIdleForAuthRecycle(runtime)) return
+  runtime.options.onQuiescent?.()
+  if (runtime.retiring) void closeDriver(runtime)
+}
+
+export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
+  if (runtime.closePromise !== undefined) return runtime.closePromise
+  runtime.closeStarted = true
+  // Publish non-admission and settle open asks / cancel streams synchronously before any await.
+  for (const [key, pending] of [...runtime.pendingByRequest.entries()]) settleRequest(runtime, key, "reject", driverCloseDetail(runtime, pending.toolCall))
+  releaseFsWaiters(runtime)
+  const replayDrained = runtime.foreignReplayChannels.disposeAll()
+  for (const [foreignSessionID, tracker] of [...runtime.subagentsByForeign]) {
+    runtime.subagentsByForeign.delete(foreignSessionID)
+    const releasing = tracker.release()
+    runtime.releasingSubagents.add(releasing)
+    void releasing.then(() => runtime.releasingSubagents.delete(releasing))
+  }
+  const activeTurnCancels = [...runtime.activeForeignTurns.values()]
+    .filter((turn) => runtime.inFlight.get(turn.nativeSessionID)?.phase === "compaction")
+    .map((turn) => (turn.cancelTurn ? Promise.resolve(turn.cancelTurn()).catch(() => { }) : undefined))
+    .filter((entry): entry is Promise<void> => entry !== undefined)
+  const bridgesClosed = closeAllMcpBridges(runtime)
+  const nonReplayCancels = [...runtime.activeStreams]
+    .filter((cancel) => !runtime.activeReplayStreams.has(cancel))
+    .map((cancel) => cancel().catch(() => { }))
+  let resolveClose!: () => void
+  let rejectClose!: (error: unknown) => void
+  runtime.closePromise = new Promise<void>((resolve, reject) => {
+    resolveClose = resolve
+    rejectClose = reject
+  })
+  void (async () => {
+    try {
+      await runtime.options.permissionBridge?.reconcile?.().catch(() => { })
+      // A shutdown can publish a final config update. Drain observations
+      // only after the final stream has stopped producing them.
+      if (replayDrained !== undefined) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        await Promise.race([
+          replayDrained,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 50)
+          }),
+        ])
+        if (timer !== undefined) clearTimeout(timer)
+      }
+      await Promise.all([
+        bridgesClosed,
+        ...activeTurnCancels,
+        ...nonReplayCancels,
+        ...[...runtime.activeStreams].map((cancel) => cancel().catch(() => { })),
+      ])
+      await runtime.evidenceQueue.catch(() => { })
+      const current = runtime.session
+      runtime.session = undefined
+      runtime.sessionStarting = undefined
+      runtime.sessionBridge = undefined
+      runtime.sessionPinnedArtifact = undefined
+      runtime.attached = new Set()
+      runtime.sinks.clear()
+      runtime.toolBridges.clear()
+      runtime.subagentSessionToParent.clear()
+      runtime.subagentDeltas.clear()
+      runtime.sessionAccountIds.clear()
+      runtime.toolCallHints.clear()
+      runtime.noteCollectors.clear()
+      runtime.notedAsks.clear()
+      runtime.turnAcceptance.clear()
+      for (const [childSessionID, claim] of runtime.inFlight.entries()) {
+        if (claim.turnId !== undefined) {
+          runtime.ownershipRegistry.endTurn(childSessionID, runtime.options.profile.id, claim.turnId)
+        }
+      }
+      runtime.inFlight.clear()
+      runtime.activeForeignTurns.clear()
+      for (const [foreignID, lease] of [...runtime.activeOwnershipTurns.entries()]) {
+        runtime.activeOwnershipTurns.delete(foreignID)
+        runtime.ownershipRegistry.endTurn(lease.childSessionID, runtime.options.profile.id, lease.turnId)
+      }
+      runtime.turnFrontierIds.clear()
+      for (const [foreignSessionID, childSessionID] of runtime.foreignToChild) evictForeignBinding(runtime, foreignSessionID, childSessionID)
+      await Promise.all(runtime.releasingSubagents)
+      runtime.admittedKeys.clear()
+      runtime.enforcedScopes.clear()
+      runtime.actingAgents.clear()
+      // DFT-F2: retained settlement witnesses die with the driver — a
+      // retained driver must not hold completed bindings per failing child.
+      const discardedSettlementWitnesses = runtime.settledTurns.size
+      runtime.settledTurns.clear()
+      runtime.activeSelectionReceipts.clear()
+      for (const pending of runtime.bridgePendings.values()) pending.settleAll("cancelled")
+      runtime.bridgePendings.clear()
+      runtime.bridgeNonceOwner.clear()
+      runtime.bridgeEmittedTurn.clear()
+      journal(runtime, { event: "closed", discardedSettlementWitnesses, retainedSettlementWitnesses: runtime.settledTurns.size })
+      clearSessionCatalogs(runtime)
+      for (const [key, pending] of [...runtime.pendingByRequest.entries()]) settleRequest(runtime, key, "reject", driverCloseDetail(runtime, pending.toolCall))
+      runtime.pendingByGate.clear()
+      runtime.settledAsks.clear()
+      runtime.hostDecidedToolCalls.clear()
+      runtime.journaledReachability.clear()
+      runtime.publishedContextLimits.clear()
+      runtime.foreignCommands.clear()
+      runtime.compactionWaiters.clear()
+      runtime.compactionLocks.clear()
+      runtime.steeringChildren.clear()
+      runtime.steerQueues.clear()
+      // A closing driver must not keep serving the account it was bound to;
+      // the next driver re-binds from the current auth state.
+      runtime.boundAccountId = undefined
+      await current?.close().catch((cause: unknown) => {
+        journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
+      })
+      runtime.options.onClosed?.()
+      resolveClose()
+    } catch (error) {
+      rejectClose(error)
+    }
+  })()
+  return runtime.closePromise
+}

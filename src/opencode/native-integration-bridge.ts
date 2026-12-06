@@ -1,0 +1,493 @@
+import { mkdir, rm } from "node:fs/promises"
+import type { Plugin } from "@opencode/plugin"
+import { pathFor, resolveCrossOsEnv, type CrossOsEnv } from "../cross-os-platform"
+import type { HarnessProfile } from "../harness-profile"
+import { isPlainRecord } from "../protocol/plain-record"
+import {
+  boundedJournalMessage, connectCredentialIdOf, isOAuthBinaryKind, isSafeAccountDirSegment, readAuthState,
+  reconcileAuthState, withAuthHarnessLock, type AuthAccountRecord, type AuthJournalSink, type AuthStateDocument,
+  type AuthStateStorage, type OAuthBinaryKind,
+} from "./harness-auth-state"
+import {
+  makeCredentialAccountId,
+  planHarnessReconciliation,
+  type HarnessReconcilePlan,
+  type ReconcileConnectionSnapshot,
+} from "./native-integration-reconcile"
+import {
+  canonicalApiKeyVar,
+  isLegacyAgyServer,
+  type OAuthIntegrationController,
+} from "./oauth-integration"
+import type { ProviderSettingsStore } from "./provider-settings-store"
+
+type PluginContext = Plugin.Context
+type IntegrationDomain = PluginContext["integration"]
+type CredentialDomain = PluginContext["credential"]
+type IntegrationEditor = Parameters<Parameters<IntegrationDomain["transform"]>[0]>[0]
+type MethodRegistration = Parameters<IntegrationEditor["method"]["update"]>[0]
+type KeyMethodRegistration = Extract<MethodRegistration, { readonly method: { readonly type: "key" } }>
+type OAuthMethodRegistration = Extract<MethodRegistration, { readonly method: { readonly type: "oauth" } }>
+type OAuthCredential = Parameters<NonNullable<OAuthMethodRegistration["revoke"]>>[0]
+type OAuthMethodID = OAuthCredential["methodID"]
+type FormFields = NonNullable<KeyMethodRegistration["method"]["form"]>
+type IntegrationInfo = Awaited<ReturnType<IntegrationDomain["get"]>>["data"]
+type ConnectionInfo = IntegrationInfo["connections"][number]
+type CredentialConnection = Extract<ConnectionInfo, { type: "credential" }>
+
+const OAUTH_METHOD_ID = "oauth-personal"
+const EXTERNAL_METHOD_ID = "cli-session"
+const OAUTH_MANAGED_EXPIRES_MS = 4_102_444_800_000
+const MIRROR_SUPPRESS_TTL_MS = 2_000
+
+const stringProp = (obj: unknown, key: string): string | undefined => {
+  if (!isPlainRecord(obj)) return undefined
+  const value = obj[key]
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined
+}
+
+const boolProp = (obj: unknown, key: string): boolean => isPlainRecord(obj) && obj[key] === true
+const isOAuthMethodID = (value: string): value is OAuthMethodID => value.trim().length > 0
+const isIntegrationInfo = (value: unknown): value is IntegrationInfo =>
+  isPlainRecord(value) && typeof value["id"] === "string" && Array.isArray(value["connections"])
+const isCredentialConnection = (conn: ConnectionInfo): conn is CredentialConnection => conn.type === "credential"
+
+const unwrapIntegrationInfo = (raw: unknown): IntegrationInfo | undefined =>
+  isIntegrationInfo(raw) ? raw : isPlainRecord(raw) && isIntegrationInfo(raw["data"]) ? raw["data"] : undefined
+
+const unwrapIntegrationList = (raw: unknown): readonly IntegrationInfo[] => {
+  const items = Array.isArray(raw) ? raw : isPlainRecord(raw) && Array.isArray(raw["data"]) ? raw["data"] : []
+  return items.filter(isIntegrationInfo)
+}
+
+const cleanProviderDisplayName = (profile: HarnessProfile): string =>
+  profile.copy.providerName.replace(/\s*\(native delegation\)\s*$/i, "").trim() || profile.dialect.displayName
+
+const isolatedProfileForm = (defaultValue: boolean): FormFields => [{
+  key: "isolatedProfile",
+  type: "boolean",
+  title: "Isolate CLI credential directory",
+  description: "Mount a dedicated per-account config directory so multiple accounts do not overwrite each other.",
+  default: defaultValue,
+}]
+
+export interface NativeIntegrationBridge {
+  readonly registered: boolean
+  handleEvent(event: unknown): Promise<boolean>
+  mirrorSwitchAccount(harnessId: string, accountId: string): Promise<void>
+  reconcileHarness(harnessId: string, preferOpenCodeActive?: boolean): Promise<void>
+  reconcileAll(): Promise<void>
+  resolvedAccountEnv(harnessId: string, accountId: string): Readonly<Record<string, string>> | undefined
+  dispose(): Promise<void>
+}
+
+export interface NativeIntegrationBridgeDeps {
+  readonly profiles: readonly HarnessProfile[]
+  readonly integration?: Partial<IntegrationDomain>
+  readonly credential?: Partial<CredentialDomain>
+  readonly storage: AuthStateStorage
+  readonly settingsStore: ProviderSettingsStore
+  readonly oauth: OAuthIntegrationController
+  readonly resolveBinary: (harnessId: string) => string | null
+  readonly knownAuthEpoch?: (harnessId: string) => number
+  readonly onReconciled: (harnessId: string, authEpoch: number, authChanged: boolean) => Promise<void>
+  readonly osEnv?: CrossOsEnv
+  readonly bridgeJournal?: AuthJournalSink
+}
+
+export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridgeDeps): Promise<NativeIntegrationBridge> => {
+  const osEnv = deps.osEnv ?? resolveCrossOsEnv()
+  const p = pathFor(osEnv.platform)
+  const profileByHarness = new Map<string, HarnessProfile>()
+  const profileByProvider = new Map<string, HarnessProfile>()
+  for (const profile of deps.profiles) {
+    profileByHarness.set(profile.id, profile)
+    profileByProvider.set(profile.provider, profile)
+  }
+
+  const integration = deps.integration
+  const credential = deps.credential
+  const pendingBridgeAttempts = new Map<string, string>()
+  const mirrorSuppression = new Map<string, { readonly credentialId: string; readonly expiresAt: number }>()
+  const inFlightActivations = new Set<string>()
+  // `/connect` API keys live here only: the host already owns the
+  // credential, so Steward keeps zero disk copies (`provider-secrets.json`
+  // is Steward-local account space).
+  const connectSecrets = new Map<string, Readonly<Record<string, string>>>()
+  let disposed = false
+
+  const connectCacheKey = (harnessId: string, accountId: string): string => `${harnessId}\0${accountId}`
+  const harnessPrefix = (harnessId: string): string => `${harnessId}\0`
+  const resolvedAccountEnv = (harnessId: string, accountId: string): Readonly<Record<string, string>> | undefined =>
+    connectSecrets.get(connectCacheKey(harnessId, accountId))
+
+  const journalFailure = (row: Record<string, unknown>, error: unknown): void => {
+    try {
+      deps.bridgeJournal?.({ ...row, message: boundedJournalMessage(error) })
+    } catch {
+      // A journal sink must never break reconciliation.
+    }
+  }
+
+  const ensureIsolatedAccountDir = async (harnessId: string, accountId: string): Promise<string> => {
+    const accountDir = p.join(deps.oauth.accountsRootFor(harnessId), accountId)
+    await mkdir(accountDir, { recursive: true, mode: 0o700 })
+    if (harnessId === "devin" || harnessId === "cursor" || harnessId === "github-copilot") {
+      await mkdir(p.join(accountDir, "config"), { recursive: true, mode: 0o700 })
+      await mkdir(p.join(accountDir, "data"), { recursive: true, mode: 0o700 })
+    }
+    return p.basename(accountDir)
+  }
+
+  const removeAccountDirSafe = async (harnessId: string, segment: string | undefined): Promise<void> => {
+    if (segment === undefined || !isSafeAccountDirSegment(segment)) return
+    const root = deps.oauth.accountsRootFor(harnessId)
+    const full = p.join(root, segment)
+    if (!full.startsWith(`${root}${p.sep}`)) return
+    await rm(full, { recursive: true, force: true }).catch((error: unknown) =>
+      journalFailure({ event: "auth-cleanup-failed", harness: harnessId, accountId: segment, step: "remove-account-dir" }, error))
+  }
+
+  const registerHarnessIntegration = (editor: IntegrationEditor, profile: HarnessProfile): void => {
+    const cleanName = cleanProviderDisplayName(profile)
+    editor.update(profile.provider, (entry) => { entry.name = cleanName })
+
+    if (profile.id === "antigravity") {
+      editor.method.update({
+        integrationID: profile.provider,
+        method: { id: OAUTH_METHOD_ID, type: "oauth", label: "Google account (Antigravity OAuth)" },
+        authorize: async () => {
+          const prevAttempt = pendingBridgeAttempts.get(profile.id)
+          if (prevAttempt !== undefined) {
+            pendingBridgeAttempts.delete(profile.id)
+            await deps.oauth.cancel({ harnessId: profile.id, attemptId: prevAttempt }).catch((error: unknown) =>
+              journalFailure({ event: "auth-cleanup-failed", harness: profile.id, step: "cancel-pending-attempt" }, error))
+          }
+          const started = await deps.oauth.start({ harnessId: profile.id, methodId: OAUTH_METHOD_ID })
+          if (started.url === undefined) {
+            await deps.oauth.cancel({ harnessId: profile.id, attemptId: started.attemptId }).catch((error: unknown) =>
+              journalFailure({ event: "auth-cleanup-failed", harness: profile.id, step: "cancel-pending-attempt" }, error))
+            throw new Error("Antigravity OAuth did not return an authorization URL")
+          }
+          pendingBridgeAttempts.set(profile.id, started.attemptId)
+          return {
+            mode: "code",
+            url: started.url,
+            instructions: started.instructions ?? "Open the URL, approve sign-in, and paste the authorization code.",
+            callback: async (code: string) => {
+              try {
+                const account = await deps.oauth.complete({ harnessId: profile.id, attemptId: started.attemptId, codeOrRedirect: code })
+                const doc = await readAuthState(deps.storage, profile.id)
+                const record = (doc?.accounts ?? []).find((entry) => entry.accountId === account.accountId)
+                if (!isOAuthMethodID(OAUTH_METHOD_ID)) throw new Error("Invalid OAuth method ID")
+                return {
+                  type: "oauth",
+                  methodID: OAUTH_METHOD_ID,
+                  refresh: "steward-managed",
+                  access: account.accountId,
+                  expires: OAUTH_MANAGED_EXPIRES_MS,
+                  metadata: {
+                    stewardAccountId: account.accountId,
+                    stewardLabel: account.label,
+                    ...(record?.accountDir === undefined ? {} : { accountDir: record.accountDir }),
+                    ...(record?.oauthBinaryKind === undefined ? {} : { oauthBinaryKind: record.oauthBinaryKind }),
+                  },
+                }
+              } finally {
+                if (pendingBridgeAttempts.get(profile.id) === started.attemptId) pendingBridgeAttempts.delete(profile.id)
+              }
+            },
+          }
+        },
+        revoke: async (cred) => {
+          const stewardAccountId =
+            stringProp(cred.metadata, "stewardAccountId") ??
+            (cred.access.startsWith("acct_") ? cred.access : undefined)
+          if (stewardAccountId !== undefined) {
+            await deps.oauth.logout({
+              harnessId: profile.id,
+              accountId: stewardAccountId,
+              authority: { kind: "integration-revoke" },
+            })
+          }
+        },
+        label: (cred) => stringProp(cred.metadata, "stewardLabel"),
+      })
+      editor.method.update({
+        integrationID: profile.provider,
+        method: { id: EXTERNAL_METHOD_ID, type: "external", label: "Use vendor CLI login (agy)" },
+      })
+      return
+    }
+
+    const cliCommand = profile.launch.defaultCommand ?? profile.id
+    editor.method.update({
+      integrationID: profile.provider,
+      method: { type: "key", label: `${cleanName} API key`, form: isolatedProfileForm(false) },
+    })
+    editor.method.update({
+      integrationID: profile.provider,
+      method: { id: EXTERNAL_METHOD_ID, type: "external", label: `Use vendor CLI login (${cliCommand})`, form: isolatedProfileForm(false) },
+    })
+    const envVars = profile.accountIsolation?.envVars ?? []
+    if (envVars.length > 0) {
+      editor.method.update({ integrationID: profile.provider, method: { type: "env", names: [...envVars] } })
+    }
+  }
+
+  let transformRegistration: { dispose(): void | Promise<void> } | undefined
+  if (typeof integration?.transform === "function") {
+    transformRegistration = await integration.transform((editor) => {
+      for (const profile of deps.profiles) registerHarnessIntegration(editor, profile)
+    })
+  }
+
+  const fetchIntegrationInfo = async (provider: string): Promise<IntegrationInfo | undefined> => {
+    if (typeof integration?.get === "function") {
+      try {
+        const unwrapped = unwrapIntegrationInfo(await integration.get({ integrationID: provider }))
+        if (unwrapped !== undefined) return unwrapped
+      } catch (error) {
+        journalFailure({ event: "integration-lookup-failed", integration: provider, step: "get" }, error)
+      }
+    }
+    if (typeof integration?.list === "function") {
+      try {
+        return unwrapIntegrationList(await integration.list()).find((entry) => entry.id === provider)
+      } catch (error) {
+        journalFailure({ event: "integration-lookup-failed", integration: provider, step: "list" }, error)
+        return undefined
+      }
+    }
+    return undefined
+  }
+
+  const inferOAuthBinaryKind = (
+    profile: HarnessProfile,
+    conn: CredentialConnection,
+    resolved: Awaited<ReturnType<IntegrationDomain["connection"]["resolve"]>>,
+    metadata: unknown,
+    existing: AuthAccountRecord | undefined,
+  ): OAuthBinaryKind => {
+    if (resolved?.type === "key" || conn.method === "key") return "api-key"
+    if (resolved?.type === "external" || conn.method === "external") return "external"
+    const metaKind = stringProp(metadata, "oauthBinaryKind")
+    if (isOAuthBinaryKind(metaKind)) return metaKind
+    if (existing?.oauthBinaryKind !== undefined) return existing.oauthBinaryKind
+    if (profile.id === "antigravity") {
+      const bin = deps.resolveBinary(profile.id)
+      return bin !== null && isLegacyAgyServer(bin, osEnv.platform) ? "agy-par" : "agy-cli"
+    }
+    return "vendor-cli"
+  }
+
+  const reconcileHarnessLocked = async (harnessId: string, preferOpenCodeActive = false): Promise<void> => {
+    if (disposed || integration === undefined) return
+    const profile = profileByHarness.get(harnessId)
+    if (profile === undefined) return
+    const info = await fetchIntegrationInfo(profile.provider)
+    if (info === undefined) return
+    const keyVar = canonicalApiKeyVar(profile)
+    const credentialConnections = info.connections.filter(isCredentialConnection)
+    const activeConn = typeof integration.connection?.active === "function"
+      ? await integration.connection.active(profile.provider).catch((error) => {
+        journalFailure({ event: "integration-resolve-failed", harness: profile.id, step: "active-connection" }, error)
+        return undefined
+      })
+      : undefined
+    const activeCredentialId = activeConn?.type === "credential" ? activeConn.id : credentialConnections[0]?.id
+
+    // Stage 1: snapshot the host and allocate only directories that do not
+    // exist yet. No deletion or secret mutation happens in this stage.
+    const prefix = harnessPrefix(profile.id)
+    const preDoc = await readAuthState(deps.storage, profile.id)
+    const preAccounts = preDoc?.accounts ?? []
+    const allocatedDirs: string[] = []
+    const connections: ReconcileConnectionSnapshot[] = []
+    const planned: { current?: HarnessReconcilePlan } = {}
+    let updatedDoc: AuthStateDocument | undefined
+    try {
+      for (const conn of credentialConnections) {
+        let resolveFailed: true | undefined
+        const resolved = typeof integration.connection?.resolve === "function"
+          ? await integration.connection.resolve(conn).catch((error) => {
+            journalFailure({ event: "integration-resolve-failed", harness: profile.id, credentialId: conn.id }, error)
+            resolveFailed = true
+            return undefined
+          })
+          : undefined
+        const metadata = resolved === undefined ? undefined : Reflect.get(resolved, "metadata")
+        const configuration = resolved === undefined ? undefined : Reflect.get(resolved, "configuration")
+        const stewardAccountId = stringProp(metadata, "stewardAccountId")
+        const preMatched =
+          preAccounts.find((entry) => connectCredentialIdOf(entry) === conn.id) ??
+          preAccounts.find((entry) => stewardAccountId !== undefined && entry.accountId === stewardAccountId)
+        const isolated = boolProp(metadata, "isolatedProfile") || boolProp(configuration, "isolatedProfile")
+        const metaDir = stringProp(metadata, "accountDir")
+        const metaAccountDir = metaDir !== undefined && isSafeAccountDirSegment(metaDir) ? metaDir : undefined
+        let allocatedDir: string | undefined
+        if (preMatched?.accountDir === undefined && metaAccountDir === undefined && isolated) {
+          allocatedDir = await ensureIsolatedAccountDir(profile.id, makeCredentialAccountId(conn.id))
+          allocatedDirs.push(p.join(deps.oauth.accountsRootFor(profile.id), allocatedDir))
+        }
+        connections.push({
+          credentialId: conn.id, label: conn.label, oauthBinaryKind: inferOAuthBinaryKind(profile, conn, resolved, metadata, preMatched),
+          ...(stewardAccountId === undefined ? {} : { stewardAccountId }), ...(metaAccountDir === undefined ? {} : { metaAccountDir }), isolated,
+          ...(resolved?.type === "key" && resolved.key.trim().length > 0 ? { resolvedKey: resolved.key } : {}),
+          ...(allocatedDir === undefined ? {} : { allocatedDir }), ...(resolveFailed === undefined ? {} : { resolveFailed }),
+        })
+      }
+      const hydratedKeys = new Map<string, string>()
+      for (const [cacheKey, env] of connectSecrets) {
+        const value = cacheKey.startsWith(prefix) ? env[keyVar] : undefined
+        if (value !== undefined) hydratedKeys.set(cacheKey.slice(prefix.length), value)
+      }
+
+      // Stage 2: plan against the freshest stored document under the Tier 2
+      // KV lock; only this stage may write auth state.
+      if (disposed) return
+      updatedDoc = await reconcileAuthState(deps.storage, profile.id, (prev, nextEpoch) => {
+        const plan = planHarnessReconciliation(prev, {
+          harnessId: profile.id, displayName: cleanProviderDisplayName(profile), connections,
+          ...(activeCredentialId === undefined ? {} : { activeCredentialId }),
+          ...(deps.knownAuthEpoch === undefined ? {} : { knownAuthEpoch: deps.knownAuthEpoch(profile.id) }),
+        }, { preferOpenCodeActive, recordedAt: new Date().toISOString(), hydratedKeys })
+        planned.current = plan
+        return plan.write?.(nextEpoch)
+      })
+    } catch (error) {
+      for (const dir of allocatedDirs) {
+        try {
+          await rm(dir, { recursive: true, force: true })
+        } catch (cleanupError) {
+          journalFailure({ event: "auth-cleanup-failed", harness: profile.id, step: "rollback-allocation", accountId: p.basename(dir) }, cleanupError)
+        }
+      }
+      throw error
+    }
+    const plan = planned.current
+    if (plan === undefined) return
+
+    // Stage 3: KV has committed. Reconcile the in-memory `/connect` keys and
+    // run best-effort cleanup; a failed cleanup is journaled, never thrown.
+    if (disposed) {
+      connectSecrets.clear()
+      return
+    }
+    const liveAccountIds = new Set(plan.connectKeys.keys())
+    for (const cacheKey of [...connectSecrets.keys()]) {
+      if (!cacheKey.startsWith(prefix)) continue
+      if (!liveAccountIds.has(cacheKey.slice(prefix.length))) connectSecrets.delete(cacheKey)
+    }
+    for (const [accountId, value] of plan.connectKeys) {
+      connectSecrets.set(connectCacheKey(profile.id, accountId), { [keyVar]: value })
+    }
+    for (const accountId of plan.scrubAccountIds) {
+      await deps.settingsStore.removeAccountSecret(profile.id, accountId, keyVar)
+        .catch((error: unknown) => journalFailure({ event: "auth-cleanup-failed", harness: profile.id, accountId, step: "scrub-legacy-secret" }, error))
+    }
+    for (const removed of plan.removedAccounts) {
+      await deps.settingsStore.removeAccountSecret(profile.id, removed.accountId, keyVar)
+        .catch((error: unknown) => journalFailure({ event: "auth-cleanup-failed", harness: profile.id, accountId: removed.accountId, step: "remove-account-secret" }, error))
+      await removeAccountDirSafe(profile.id, removed.accountDir)
+    }
+    // Stage 4: publish the committed epoch.
+    if (disposed) return
+    if (plan.write !== undefined && updatedDoc !== undefined) {
+      const authChanged =
+        plan.membershipOrAuthChanged ||
+        plan.externalEpochAdvanced ||
+        (deps.knownAuthEpoch !== undefined && updatedDoc.authEpoch > deps.knownAuthEpoch(profile.id))
+      await deps.onReconciled(profile.id, updatedDoc.authEpoch, authChanged)
+      return
+    }
+    if (plan.externalEpochAdvanced) await deps.onReconciled(profile.id, plan.prevEpoch, true)
+    else if (plan.secretsHydrated) await deps.onReconciled(profile.id, plan.prevEpoch, false)
+  }
+
+  const reconcileHarness = (harnessId: string, preferOpenCodeActive = false): Promise<void> =>
+    withAuthHarnessLock(deps.storage, harnessId, () => reconcileHarnessLocked(harnessId, preferOpenCodeActive))
+
+  const reconcileAll = async (): Promise<void> => {
+    for (const profile of deps.profiles) {
+      await reconcileHarness(profile.id, false).catch((error) => {
+        journalFailure({ event: "reconcile-failed", harness: profile.id }, error)
+      })
+    }
+  }
+
+  const isSuppressedSwitchEcho = (provider: string, credId: string | undefined): boolean => {
+    if (credId === undefined) return false
+    if (inFlightActivations.has(credId)) return true
+    const entry = mirrorSuppression.get(provider)
+    if (entry === undefined) return false
+    if (Date.now() > entry.expiresAt) {
+      mirrorSuppression.delete(provider)
+      return false
+    }
+    if (entry.credentialId === credId) {
+      mirrorSuppression.delete(provider)
+      return true
+    }
+    return false
+  }
+
+  const handleEvent = async (event: unknown): Promise<boolean> => {
+    if (disposed || !isPlainRecord(event)) return false
+    const eventType = event["type"]
+    if (eventType !== "credential.updated" && eventType !== "credential.switched" && eventType !== "credential.removed") return false
+    const data = isPlainRecord(event["data"]) ? event["data"] : undefined
+    const integrationId = stringProp(data, "integrationID")
+    const credentialId = stringProp(data, "credentialID")
+    if (integrationId !== undefined) {
+      const profile = profileByProvider.get(integrationId)
+      if (profile === undefined) return false
+      if (eventType === "credential.switched" && isSuppressedSwitchEcho(integrationId, credentialId)) return true
+      await reconcileHarness(profile.id, eventType === "credential.switched")
+      return true
+    }
+    await reconcileAll()
+    return true
+  }
+
+  const mirrorSwitchAccount = async (harnessId: string, accountId: string): Promise<void> => {
+    if (disposed || typeof credential?.activate !== "function") return
+    const profile = profileByHarness.get(harnessId)
+    if (profile === undefined) return
+    const doc = await readAuthState(deps.storage, profile.id)
+    const target = (doc?.accounts ?? []).find((entry) => entry.accountId === accountId)
+    const targetCredId = target === undefined ? undefined : connectCredentialIdOf(target)
+    if (targetCredId === undefined) return
+    inFlightActivations.add(targetCredId)
+    mirrorSuppression.set(profile.provider, { credentialId: targetCredId, expiresAt: Date.now() + MIRROR_SUPPRESS_TTL_MS })
+    try {
+      await credential.activate({ credentialID: targetCredId })
+    } catch (error) {
+      mirrorSuppression.delete(profile.provider)
+      journalFailure({ event: "credential-activate-failed", harness: profile.id, credentialId: targetCredId }, error)
+    } finally {
+      inFlightActivations.delete(targetCredId)
+    }
+  }
+
+  const dispose = async (): Promise<void> => {
+    disposed = true
+    connectSecrets.clear()
+    for (const [harnessId, attemptId] of [...pendingBridgeAttempts.entries()]) {
+      pendingBridgeAttempts.delete(harnessId)
+      await deps.oauth.cancel({ harnessId, attemptId }).catch((error: unknown) =>
+        journalFailure({ event: "auth-cleanup-failed", harness: harnessId, step: "cancel-pending-attempt" }, error))
+    }
+    await transformRegistration?.dispose()
+  }
+
+  return {
+    registered: transformRegistration !== undefined,
+    handleEvent,
+    mirrorSwitchAccount,
+    reconcileHarness,
+    reconcileAll,
+    resolvedAccountEnv,
+    dispose,
+  }
+}

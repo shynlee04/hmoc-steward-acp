@@ -1,0 +1,3 @@
+[test]
+root = "test"
+preload = ["@opentui/solid/preload", "./test/support/isolated-data-root.ts", "./test/support/startup-discovery.ts"]

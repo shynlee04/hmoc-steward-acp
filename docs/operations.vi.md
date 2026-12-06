@@ -1,91 +1,78 @@
 # Hướng dẫn vận hành (Operations)
 
-> [!WARNING]
-> **Unmaintained Vietnamese snapshot.** The English document at
-> [operations.md](./operations.md) is canonical. This page is a frozen Vietnamese
-> snapshot and is not kept in sync. Bản tiếng Anh là bản chuẩn; trang tiếng Việt
-> này không được cập nhật đồng bộ.
+> [!NOTE]
+> English is canonical ([operations.md](./operations.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.7.0`.
 
-Tài liệu này mô tả cách plugin hoạt động trong lúc bạn làm việc: những gì được đăng ký khi nạp, cách chọn model và effort luôn trung thực, cách phiên con tiếp tục và hủy, ai sở hữu quyền, và điều gì sống sót qua một lần khởi động lại.
+Tài liệu này mô tả hành vi vận hành hằng ngày của `hmoc-steward-acp`: những thành phần đăng ký lúc nạp plugin, cách khám phá danh mục chi phối việc chọn model, cách phiên con chạy và hủy, cơ chế OpenCode kiểm soát quyền và cách phiên duy trì liên tục qua compaction và khởi động lại.
 
----
+## 1. Thành phần đăng ký khi nạp plugin
 
-## 1. Những gì được đăng ký khi plugin nạp
+Lúc khởi động, plugin xác minh host OpenCode V2 cung cấp đầy đủ các hook plugin, phiên và quyền bắt buộc. Nếu thiếu năng lực host bắt buộc, quá trình đăng ký từ chối và nêu rõ phần bị thiếu.
 
-`setupDelegation` tiếp nhận host trước. Nó từ chối đăng ký khi thiếu một hợp đồng host bắt buộc — `provider.transform`, `provider.reload`, `agent.transform`, `aisdk.hook`, `session.hook`, `session.get`, `session.prompt`, `permission.assert`, `storage.get`, `storage.set`, `event.subscribe` hoặc `tool.hook` — và lỗi nêu đúng hợp đồng còn thiếu.
+Khi host đạt yêu cầu, plugin đăng ký cho từng Harness đang hoạt động (`devin`, `antigravity`, `claude-acp`, `cursor`, và `github-copilot`):
 
-Sau đó, với mỗi Harness trong hai Harness:
+- **Provider OpenCode gốc:** `devin`, `antigravity`, `claude-acp`, `cursor`, và `github-copilot-acp` (provider HTTP `github-copilot` tích hợp sẵn của OpenCode được giữ nguyên). Mỗi provider công bố `nd-delegate` cùng các dòng model đã xác minh khi khám phá khởi động.
+- **Role agent cho `subagent`:** `devin-delegate`, `antigravity-delegate`, `claude-acp-delegate`, `cursor-delegate`, và `github-copilot-delegate`.
+- **Hook phiên và ngôn ngữ:** Định tuyến yêu cầu model, quyết định thử lại, lịch sử hội thoại, đồng bộ compaction và phân giải model qua phiên ACP ngoại lai.
+- **Kiểm tra lựa chọn trên `subagent` tích hợp:** Từ chối các namespace cũ hoặc chưa đăng ký kèm tên provider chuẩn.
 
-- Một provider mang tên Harness: `devin` và `antigravity`. Mỗi provider công bố dòng Foreign-default route cùng các dòng model mà bằng chứng danh mục đúng phạm vi của nó chứng minh.
-- Một agent vai trò subagent: `devin-delegate` và `antigravity-delegate`, gắn với model sentinel của provider đó.
-- Một language hook, để yêu cầu của host cho provider đó được phục vụ bởi phiên ACP ngoại lai thay vì model của host.
-- Các session hook cho yêu cầu model, quyết định thử lại, chiếu ngữ cảnh, compaction và phân giải model.
-- Một guard `execute.before` trên công cụ `subagent` tích hợp, từ chối namespace provider đã ngừng và nêu tên thay thế chuẩn.
-
-Bản dựng này không đăng ký trang TUI, lệnh slash, bước init, công cụ doctor hay công cụ ủy quyền tùy biến nào. Model và danh mục provider hiện có trong host chính là trạng thái; không cần cấu hình hay kiểm tra gì trước.
-
----
+Các giao diện quản lý tùy chọn—TUI `/acp-harnesses` (lệnh `steward.acp.harnesses`, alias `/harnesses`, `/acp`) và Desktop GUI **Settings** > **ACP Harnesses**—đồng bộ tài khoản hai chiều với OpenCode `/connect`.
 
 ## 2. Chọn model và effort
 
-Một lựa chọn là `provider/model[#variant]`. Tiền tố provider là id Harness; id model là id của chính nhà cung cấp, không bao giờ là alias được mã hoá lại.
+Tham chiếu model có dạng `provider/model` hoặc `provider/model#variant`. Tiền tố provider xác định provider của Harness, còn ID model giữ nguyên theo ID do máy chủ ACP quảng bá.
 
-- **Dòng được công bố đến từ bằng chứng.** Khám phá lúc khởi động mở một `session/new` cho mỗi Harness đã đăng nhập, gửi không khung `session/prompt` nào, và ghi `catalog-evidence/<harnessId>` khi máy chủ mang danh mục model thật. Dòng chỉ xuất hiện từ một tài liệu đã kiểm chứng và đóng dấu phạm vi.
-- **Dấu phạm vi được kiểm ở mọi lần chiếu.** Tài liệu được đóng dấu `(harness, acpBinary, authEpoch, cwd, observedAt)`; danh mục provider đọc lăng kính `(harness, acpBinary, authEpoch)`, nên tệp thực thi đổi, xác thực đổi hay byte cũ sẽ rút dòng thay vì công bố chúng.
-- **Effort là biến thể, không phải thiết lập riêng.** Khi một model được quảng bá có các lựa chọn effort, chúng được công bố thành biến thể, và `devin/<model>#<effort>` chọn một biến thể. Không có khoá thinking ở mức plugin.
-- **Foreign-default route không phải model của nhà cung cấp.** `nd-delegate` để chính phiên ngoại lai chọn và không khẳng định id model, effort hay năng lực nào. Khi không có bằng chứng dùng được, nó là dòng duy nhất mà một provider công bố.
+- **Dòng công bố đến từ khám phá thực tế.** Khám phá khởi động mở một `session/new` cho mỗi Harness đã đăng nhập, gửi không khung `session/prompt` nào và chỉ lưu đệm danh mục khi máy chủ trả dữ liệu model thật.
+- **Vô hiệu hóa bộ đệm theo phạm vi.** Dữ liệu model lưu đệm gắn với từng Harness, tệp thực thi ACP, phiên đăng nhập và thư mục dự án. Khi đổi tệp thực thi hoặc đổi tài khoản, các dòng cũ bị rút lại thay vì hiển thị phỏng đoán.
+- **Effort xuất hiện dưới dạng biến thể.** Tùy chọn mức suy luận được công bố thành hậu tố `#variant` (ví dụ `devin/swe-2-high#max`). Không có khóa thinking ở mức plugin.
+- **Foreign-default route.** `nd-delegate` để chính phiên ngoại lai quyết định model và không khẳng định năng lực nào ngoài bằng chứng thực. Đây là dòng duy nhất khi chưa có danh mục được lưu đệm.
 
-Đặt `HMOC_STEWARD_STARTUP_DISCOVERY=off` để bỏ qua khám phá cho một tiến trình. Phép dò bị bỏ qua hoặc thất bại không công bố dòng mới; nó không bao giờ rơi về một danh mục phỏng đoán.
+Đặt `HMOC_STEWARD_STARTUP_DISCOVERY=off` để bỏ qua phép dò khởi động cho một tiến trình.
 
----
+## 3. Phiên con, tiếp tục và hủy lượt
 
-## 3. Phiên con, tiếp tục và hủy
-
-- **Bắt đầu phiên con.** Công cụ `subagent` tích hợp với `agent: "devin-delegate"` hoặc `agent: "antigravity-delegate"` tạo một phiên con OpenCode thật. Truyền `model` để ghim một model đã công bố; bỏ trống để giữ mặc định của phiên ngoại lai.
-- **Foreground và background.** `background: false` chạy đến khi xong và trả phản hồi cuối của phiên con. `background: true` trả về ngay kèm `sessionID`, và host báo cho phiên cha khi phiên con xong. Các phiên con độc lập có thể chạy chồng lấp ở cả hai chế độ.
-- **Tiếp tục.** Truyền `sessionID` của phiên con để tiếp tục đúng cuộc hội thoại đó. Trình điều khiển nối lại phiên ngoại lai đã gắn kết bằng `session/load` khi Harness quảng bá năng lực đó; nếu không, nó báo binding đang tạm dừng thay vì tự tạo phiên thứ hai.
-- **Hủy.** Kích hoạt hủy lượt của phiên cha sẽ gửi `session/cancel` tới phiên ngoại lai đang gắn kết và chờ lượt tất toán trước khi giải phóng quyền sở hữu. Một lượt tất toán không bao giờ đến sẽ được báo, không bị che.
-- **Lời gọi subagent của agent ngoại lai.** Khi agent ngoại lai chạy subagent nội bộ của nó, plugin tạo một phiên con OpenCode thật dưới phiên được giao để lời gọi hiện ra trong cây phiên chuẩn.
-
----
+- **Tạo phiên con.** Gọi công cụ `subagent` tích hợp với `agent: "devin-delegate"`, `"antigravity-delegate"`, `"claude-acp-delegate"`, `"cursor-delegate"`, hoặc `"github-copilot-delegate"` sẽ tạo một phiên con OpenCode thật. Truyền `model` để ghim model đã công bố, hoặc bỏ trống để giữ mặc định của phiên ngoại lai.
+- **Chạy song song trên OpenCode `2.4.5`.** Các phiên con `subagent` chạy bất đồng bộ, trả `sessionID` ngay và thông báo cho phiên cha khi hoàn tất để nhiều tác vụ độc lập chạy đồng thời.
+- **Quyền sở hữu lượt và hàng đợi prompt.** Lượt đang chạy tách biệt với binding lưu bền vững; lệnh bổ sung giữa lượt được xếp hàng mượt đến khi lượt hiện tại tất toán, và chuyển Harness hoặc provider gốc sẽ dọn cache driver cũ.
+- **Tiếp tục phiên con.** Truyền `sessionID` của phiên con để nối lại hội thoại. Driver gắn lại phiên ngoại lai bằng `session/load` khi Harness hỗ trợ; nếu không hỗ trợ hoặc lệch tài khoản/kho lưu trữ, binding dừng kèm lỗi rõ ràng thay vì tự mở phiên thay thế.
+- **Hủy lượt.** Hủy lượt ở phiên cha hoặc phiên con gửi `session/cancel` tới phiên ngoại lai và chờ tất toán trước khi giải phóng khóa lượt.
+- **Subagent nội bộ của Harness.** Khi Harness tự tạo agent con nội bộ có quan hệ cha con xác thực, Steward chiếu các phiên con đó vào cây phiên của OpenCode để tiến độ hiển thị trực tiếp trên giao diện.
 
 ## 4. Quyền và chính sách của host
 
-- **Luật của bạn quyết định.** Một yêu cầu `session/request_permission` từ agent ngoại lai được xác nhận qua pipeline quyền của host. Rule đã cấu hình, phán quyết đã lưu và một `deny` tường minh giữ nguyên ý nghĩa; `deny` tường minh luôn thắng.
-- **Plugin không thêm nút quyền nào.** Không có authorizer theo Harness, không có tuỳ chọn phê duyệt và không có consent envelope. Khoá từng chọn những thứ đó sẽ làm plugin từ chối nạp kèm tên.
-- **Harness sở hữu chính sách công cụ của nó.** Một cuộc hội thoại mới không bị giới hạn giữ chính sách toàn cục cộng dự án của tệp thực thi đã chọn, đọc từ thư mục làm việc của phiên. Steward không ghi mode quyền nào lúc bắt đầu hay lúc nối lại.
-- **Giới hạn tường minh của host được thực thi hoặc bị từ chối.** Khi bạn giới hạn một năng lực, plugin thực thi trước hiệu ứng ngoại lai, hoặc từ chối trước khi gửi câu lệnh. Nó không bao giờ coi chính sách của nhà cung cấp là bằng chứng cho một ý định nó không kiểm chứng được.
-- **Kết quả công cụ được ghi đúng như Harness báo.** Một lời gọi công cụ ngoại lai còn mở khi lượt kết thúc sẽ tất toán với lỗi thiếu trạng thái kết thúc rõ ràng; plugin không tạo kết quả thành công giả hay suy luận giả.
-
----
+- **Quy tắc OpenCode quyết định.** Mọi yêu cầu `session/request_permission` từ phiên ngoại lai đi qua pipeline quyền của OpenCode. Quy tắc đã cấu hình, phán quyết đã lưu và `deny` tường minh luôn có hiệu lực, trong đó `deny` luôn thắng.
+- **Không có công tắc vượt quyền ở mức plugin.** Không có tùy chọn bỏ qua quyền theo Harness; các khóa bỏ qua quyền cũ làm từ chối nạp plugin kèm tên.
+- **Harness giữ chính sách công cụ gốc.** Các phiên không bị giới hạn dùng chính sách toàn cục cộng dự án của tệp thực thi đã chọn tại thư mục làm việc của phiên.
+- **Thực thi hoặc từ chối giới hạn host.** Mọi giới hạn năng lực do host đặt ra được kiểm soát trước tác vụ ngoại lai hoặc từ chối trước khi gửi prompt.
+- **Tất toán công cụ trung thực.** Lời gọi công cụ ngoại lai còn treo khi lượt kết thúc tất toán bằng lỗi thiếu kết quả kết thúc rõ ràng, không tạo kết quả giả.
 
 ## 5. Lịch sử, compaction và khởi động lại
 
-- **Bản ghi hội thoại thuộc host.** Tin nhắn, phần công cụ và diff nằm trong phiên OpenCode. Plugin chiếu ngữ cảnh của host vào câu lệnh ngoại lai để agent ngoại lai thấy cùng cuộc hội thoại, gồm cả văn bản hệ thống và các dòng skill.
-- **Compaction nằm ở host.** Khi OpenCode compact một phiên, plugin gấp cửa sổ thành checkpoint để phiên ngoại lai dùng được, nhờ đó lịch sử đã compact không bị bỏ im lặng.
-- **Binding sống qua lần khởi động lại.** Binding của phiên con được lưu dưới chính id phiên đó. Tiếp tục phiên con sau khi khởi động lại sẽ nối lại đúng cuộc hội thoại ngoại lai; lệch store hoặc lệch tài khoản bị từ chối kèm lỗi có tên thay vì mở phiên thay thế.
-- **Dấu phạm vi là bộ nhớ đệm duy nhất.** Các dòng danh mục đi kèm một tài liệu kiểu `CatalogEvidence`; không có gì khác về phiên ngoại lai được lưu như sự thật.
+- **OpenCode sở hữu bản ghi hội thoại.** Tin nhắn, phần công cụ, diff và checkpoint nằm ở OpenCode. Các hook ngữ cảnh chiếu tin nhắn host, prompt hệ thống và nội dung skill đã chọn vào phiên ngoại lai.
+- **Liên tục qua compaction.** Khi OpenCode nén phiên (`/compact`), các peer ACP tương thích đồng bộ tại chỗ. Khi OpenCode tự nén hoặc peer đang lạnh, Steward phát hiện ranh giới compaction và xoay vòng sạch sang phiên ngoại lai mới được gieo mầm bằng bản tóm tắt cùng các lượt sau compaction.
+- **Binding bền vững qua khởi động lại.** Bản ghi lưu trữ phân tách phiên cha/con sở hữu trực tiếp với phiên con ngoại lai quan sát được. Lệch tài khoản hoặc kho lưu trữ sẽ bị từ chối kèm lỗi có tên thay vì âm thầm tạo phiên thay thế.
 
----
+## 6. Tùy chọn tệp thực thi và cầu nối MCP
 
-## 6. Tuỳ chọn tệp thực thi và bridge
+Các khóa tùy chọn hoạt động trong `harnesses.<id>` ở `opencode.json`:
 
-Có hai tuỳ chọn cho mỗi Harness, đều không bắt buộc:
-
-| Tuỳ chọn | Tác dụng |
+| Tùy chọn | Tác dụng |
 |---|---|
-| `harnesses.devin.bin` | Điểm vào ACP của Devin. Ưu tiên hơn `DEVIN_BIN`; tên lệnh trần phân giải trên `PATH`. |
-| `harnesses.antigravity.bin` | Máy chủ ACP Antigravity. `AGY_ACP_BIN` ưu tiên hơn nó, và bản cài được quản lý là ứng viên cuối. |
-| `harnesses.<id>.bridge` | Boolean nghiêm ngặt, mặc định `false`. Bật grant gọi ngược mô tả bên dưới. |
+| `harnesses.devin.bin` | Tệp thực thi ACP của Devin; ưu tiên hơn `DEVIN_BIN`. |
+| `harnesses.antigravity.bin` | Ghi đè Antigravity tường minh. Thứ tự ưu tiên: `AGY_ACP_BIN`, `harnesses.antigravity.bin`, `agy` trên `PATH` hoặc vị trí chuẩn (`agy acp`), sau đó mới dùng `agy_acp_server.{par,exe}` (`1.4.3`) được quản lý khi thiếu `agy`. |
+| `harnesses["claude-acp"].bin` | Ghi đè Claude Agent ACP (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` ưu tiên trước); khóa cũ `harnesses.claude.bin` phát cảnh báo lúc khởi động và ánh xạ sang `claude-acp`. |
+| `harnesses.cursor.bin` | Ghi đè Cursor ACP (`CURSOR_AGENT_BIN` ưu tiên trước). Từ chối tự tải gói chưa xác thực. |
+| `harnesses["github-copilot"].bin` | Ghi đè GitHub Copilot ACP (`COPILOT_ACP_BIN` ưu tiên trước). |
+| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (chọn `@github/copilot@1.0.119 --acp` hoặc `@github/copilot-language-server@1.576.0 --acp` cho `github-copilot`). |
+| `harnesses.<id>.bridge` | `boolean \| "same-provider" \| "same-provider-auto"`, mặc định `true` khi bỏ trống. Điều khiển quyền gọi ngược MCP `opencode_subagent`. |
 
-- Một ứng viên được chọn mà không phân giải được sẽ lỗi một mình; plugin không bao giờ rơi sang nguồn khác.
-- `bridge: true` cho phiên của Harness đó gọi ngược vào OpenCode qua công cụ `execute` với đúng hai năng lực, `delegate` và `child_status`. Grant được cấp lúc tạo binding và đóng băng, nên bật tắt chỉ ảnh hưởng binding mới và không bao giờ ghi lại bản ghi đã lưu.
-- Khoá tuỳ chọn lạ ở cấp cao nhất được chấp nhận. Khoá lạ bên trong `harnesses.<id>` làm plugin từ chối nạp kèm tên.
-
----
+- Một ghi đè `bin` tường minh không phân giải được sẽ báo lỗi ngay mà không rơi sang ứng viên khác.
+- Với `bridge: true` (mặc định), phiên ngoại lai có thể gọi ngược các agent OpenCode xuyên provider qua `subagent` tích hợp với chỉ năng lực `delegate`; `"same-provider"` và `"same-provider-auto"` giới hạn về `"self"` và agent cùng provider, còn `false` tắt cầu nối theo cơ chế đóng an toàn.
+- Khóa lạ ở cấp cao nhất bị bỏ qua; bên trong `harnesses.<id>`, chỉ `bin`, `bridge` và `runtimeVariant` hoạt động (`models` cảnh báo và bị bỏ qua; `harnesses.claude` cảnh báo và ánh xạ sang `claude-acp`; mọi khóa khác từ chối nạp plugin kèm tên).
 
 ## 7. Tài liệu liên quan
 
-- Cài đặt, lượt Harness đầu tiên và lưu ý quyền riêng tư của `opencode/big-pickle`: [Hướng dẫn bắt đầu nhanh](./quickstart.vi.md) ([English](./quickstart.md))
-- Lỗi, xác thực, khôi phục và giới hạn nền tảng: [Tham chiếu hỗ trợ và an toàn](./support.vi.md) ([English](./support.md))
-- Tổng quan kho mã, bảng thuật ngữ và chính sách bảo mật: [README.md](../README.md), [PROJECT.md](../PROJECT.md), [ROADMAP.md](../ROADMAP.md), [GLOSSARY.md](../GLOSSARY.md), [SECURITY.md](../SECURITY.md)
+- Cài đặt, điều kiện tiên quyết và lưu ý bảo mật `opencode/big-pickle`: [Hướng dẫn bắt đầu nhanh](./quickstart.vi.md) ([English](./quickstart.md))
+- Chẩn đoán lỗi, xác thực, khôi phục và giới hạn nền tảng: [Tham chiếu hỗ trợ và an toàn](./support.vi.md) ([English](./support.md))
+- Quy trình cài đặt nhờ trợ lý AI: [Hướng dẫn cài đặt nhờ trợ lý AI](./agent-install.vi.md) ([English](./agent-install.md))
+- Tổng quan và mô hình an toàn: [README](./README.vi.md) · [Changelog](../CHANGELOG.md) · [Security](../SECURITY.md)

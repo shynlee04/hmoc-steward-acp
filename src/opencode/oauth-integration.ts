@@ -1,0 +1,480 @@
+import { randomUUID } from "node:crypto"
+import { mkdir, rm } from "node:fs/promises"
+import { spawn as bunSpawn } from "bun"
+import { scrubSpawnEnv, stripLoaderEnv } from "../acp"
+import { isDarwinPlatform, isWindowsPlatform, normalizeSpawnArgv, pathFor, resolveCrossOsEnv, resolveOsDirs, terminateSubprocess, type CrossOsEnv } from "../cross-os-platform"
+import type { HarnessProfile } from "../harness-profile"
+import type { ProviderAccountView } from "../protocol/provider-rpc"
+import type { AuthAccountRecord, AuthStateStorage, AccountOwnership, AuthJournalSink, OAuthBinaryKind } from "./harness-auth-state"
+import { addOrActivateAccount, boundedJournalMessage, connectCredentialIdOf, ownershipOfCredential, readAuthState, removeAccountAndRecordSignOut, renameAccount as renameStoredAccount, resolveIsolatedAccountMount, switchActiveAccount, withAuthHarnessLock } from "./harness-auth-state"
+import type { ProviderSettingsStore } from "./provider-settings-store"
+
+export interface AuthSpawnResult {
+  readonly pid?: number
+  readonly stdin?: { write(chunk: string): unknown; end(): unknown }
+  readonly stdout: ReadableStream<Uint8Array>
+  readonly stderr: ReadableStream<Uint8Array>
+  readonly exited: Promise<number | null>
+  kill(signal?: number | NodeJS.Signals): void
+}
+export type AuthProcessSpawner = (input: { readonly argv: readonly string[]; readonly cwd: string; readonly env: Readonly<Record<string, string>> }) => AuthSpawnResult
+export type AcpLogoutRunner = (input: { readonly argv: readonly string[]; readonly cwd: string; readonly env: Readonly<Record<string, string>>; readonly timeoutMs: number }) => Promise<void>
+export interface AuthStartResult {
+  readonly attemptId: string; readonly harnessId: string
+  readonly mode: "auto" | "code" | "command" | "key" | "external"; readonly status: "pending" | "signed-in"
+  readonly url?: string; readonly instructions?: string; readonly command?: readonly string[]; readonly account?: ProviderAccountView
+}
+export interface AuthStartInput {
+  readonly harnessId: string; readonly methodId?: string; readonly label?: string
+  readonly apiKey?: string; readonly isolatedProfile?: boolean; readonly credentialId?: string
+}
+export interface OAuthIntegrationController {
+  start(input: AuthStartInput): Promise<AuthStartResult>
+  complete(input: { readonly harnessId: string; readonly attemptId: string; readonly codeOrRedirect?: string }): Promise<ProviderAccountView>
+  cancel(input: { readonly harnessId: string; readonly attemptId?: string }): Promise<boolean>
+  switchAccount(input: { readonly harnessId: string; readonly accountId: string }): Promise<ProviderAccountView>
+  renameAccount(input: { readonly harnessId: string; readonly accountId: string; readonly label: string }): Promise<ProviderAccountView>
+  logout(input: { readonly harnessId: string; readonly accountId?: string; readonly authority?: LogoutAuthority }): Promise<boolean>
+  dispose(): Promise<void>
+  accountsRootFor(harnessId: string): string
+}
+
+// Who asked for the sign-out decides what may be removed: the host's own
+// OAuth revoke may tear down a `/connect` account; the user surface must
+// fail closed on host-owned accounts (plugins have no `credential.remove`).
+export type LogoutAuthority = { readonly kind: "user-surface" } | { readonly kind: "integration-revoke" }
+
+interface PendingAttempt {
+  readonly attemptId: string; readonly harnessId: string; readonly accountId: string; readonly label: string
+  readonly accountDir?: string; readonly oauthBinaryKind: OAuthBinaryKind; readonly ownership: AccountOwnership
+  readonly mode: AuthStartResult["mode"]; readonly submitCode?: (code: string) => Promise<void>
+  readonly markCommitted?: () => void; readonly abortCleanup: () => Promise<void>
+}
+
+const URL_LINE_RE = /https:\/\/[^\s"'<>]+/
+const URL_COMPLETE_RE = /(https:\/\/[^\s"'<>]+)(?=[\s"'<>])/
+const DEFAULT_START_TIMEOUT_MS = 15_000
+const DEFAULT_COMPLETE_TIMEOUT_MS = 30_000
+const DEFAULT_LOGOUT_TIMEOUT_MS = 5_000
+
+const defaultSpawner: AuthProcessSpawner = ({ argv, cwd, env }) => {
+  const proc = bunSpawn([...argv], { cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+  return {
+    pid: proc.pid,
+    stdin: { write: (chunk) => proc.stdin.write(chunk), end: () => proc.stdin.end() },
+    stdout: proc.stdout,
+    stderr: proc.stderr,
+    exited: proc.exited,
+    kill: (signal) => proc.kill(signal),
+  }
+}
+
+const defaultAcpLogout: AcpLogoutRunner = async ({ argv, cwd, env, timeoutMs }) => {
+  const proc = bunSpawn([...argv], { cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+  const timer = setTimeout(() => { void terminateSubprocess(proc, { graceMs: 500 }) }, timeoutMs)
+  try {
+    proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "hmoc-steward-oc-devin", version: "0.1.0" } } })}\n`)
+    proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "logout", params: {} })}\n`)
+    proc.stdin.end()
+    await Promise.race([proc.exited, new Promise((resolve) => setTimeout(resolve, timeoutMs))])
+  } catch {
+    // Best-effort logout before local profile directory removal.
+  } finally {
+    clearTimeout(timer)
+    await terminateSubprocess(proc, { graceMs: 500 }).catch(() => undefined)
+  }
+}
+
+const readStreamUntilUrl = async (streams: readonly ReadableStream<Uint8Array>[], timeoutMs: number): Promise<string | undefined> => {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const decoder = new TextDecoder()
+  let found: string | undefined
+  let resolveAbort!: () => void
+  const abortPromise = new Promise<{ readonly done: true; readonly value: undefined }>((resolve) => {
+    resolveAbort = () => resolve({ done: true, value: undefined })
+  })
+  const onAbort = (): void => { resolveAbort() }
+  controller.signal.addEventListener("abort", onAbort, { once: true })
+  const readOne = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
+    const reader = stream.getReader()
+    let buffer = ""
+    try {
+      while (!controller.signal.aborted && found === undefined) {
+        const next = await Promise.race([reader.read(), abortPromise])
+        if (next.done) {
+          buffer += decoder.decode()
+          const eofMatch = URL_LINE_RE.exec(buffer)
+          if (eofMatch !== null) { found = eofMatch[0]; controller.abort() }
+          break
+        }
+        buffer += decoder.decode(next.value, { stream: true })
+        const match = URL_COMPLETE_RE.exec(buffer)
+        if (match?.[1] !== undefined) { found = match[1]; controller.abort(); break }
+        if (buffer.length > 8_192) {
+          const keep = buffer.lastIndexOf("https://")
+          buffer = keep >= 0 && buffer.length - keep <= 4_096 ? buffer.slice(keep) : buffer.slice(-2_048)
+        }
+      }
+    } catch { /* ignore aborted stream reads */ } finally {
+      reader.releaseLock()
+    }
+  }
+  try {
+    await Promise.all(streams.map(readOne))
+    return found
+  } finally {
+    clearTimeout(timer)
+    controller.signal.removeEventListener("abort", onAbort)
+  }
+}
+
+const toAccountView = (record: AuthAccountRecord, activeAccountId: string | undefined): ProviderAccountView => ({
+  accountId: record.accountId, label: record.label, active: record.accountId === activeAccountId, recordedAt: record.recordedAt,
+  ownership: record.ownership.kind,
+})
+
+export const isLegacyAgyServer = (binaryPath: string, platform: string): boolean =>
+  /^agy_acp_server/i.test(pathFor(platform).basename(binaryPath))
+
+export const canonicalApiKeyVar = (profile: HarnessProfile): string =>
+  profile.accountIsolation?.canonicalEnvVar ??
+  `${profile.id.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`
+
+const formatShellCmd = (env: Readonly<Record<string, string>>, cmd: readonly string[], platform: string): string => {
+  const entries = Object.entries(env)
+  if (isWindowsPlatform(platform)) {
+    const qWin = (s: string): string => (/[\s"&|<>^()]/.test(s) ? `"${s.replaceAll('"', '\\"')}"` : s)
+    const pre = entries.length > 0 ? `${entries.map(([k, v]) => `set "${k}=${v}"`).join(" && ")} && ` : ""
+    return `${pre}${cmd.map(qWin).join(" ")}`
+  }
+  const qPosix = (s: string): string => (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`)
+  const pre = entries.length > 0 ? `${entries.map(([k, v]) => `${k}=${qPosix(v)}`).join(" ")} ` : ""
+  return `${pre}${cmd.map(qPosix).join(" ")}`
+}
+
+const resolveSignInCommand = (
+  profile: HarnessProfile,
+  resolvedBin: string | null,
+  platform: string,
+): readonly string[] => {
+  const base = resolvedBin === null ? "" : pathFor(platform).basename(resolvedBin)
+  if (profile.id === "claude-acp") return ["claude", "auth", "login"]
+  if (profile.id === "github-copilot") {
+    if (resolvedBin !== null && /^copilot(?:\.(?:exe|cmd))?$/i.test(base)) {
+      return [resolvedBin, "auth", "login"]
+    }
+    const runner = profile.launch.argv("npx").filter((arg) => arg !== "--acp")
+    return [...runner, "auth", "login"]
+  }
+  if (profile.id === "antigravity") {
+    if (resolvedBin !== null && isLegacyAgyServer(resolvedBin, platform)) return [resolvedBin, "--login"]
+    if (resolvedBin !== null && /^agy(?:\.(?:exe|cmd))?$/i.test(base)) return [resolvedBin, "auth", "login"]
+    return ["agy", "auth", "login"]
+  }
+  const bin = resolvedBin ?? profile.launch.defaultCommand ?? profile.id
+  return [bin, ...(profile.signInAction?.args ?? ["auth", "login"])]
+}
+
+export const createOAuthIntegrationController = (deps: {
+  readonly profiles: readonly HarnessProfile[]
+  readonly storage: AuthStateStorage
+  readonly settingsStore: ProviderSettingsStore
+  readonly cwd: string
+  readonly resolveBinary: (harnessId: string) => string | null
+  readonly onAuthChanged: (harnessId: string, authEpoch: number) => Promise<void>
+  readonly onAccountSwitched?: (harnessId: string, accountId: string) => Promise<void>
+  readonly accountsRoot?: string
+  readonly osEnv?: CrossOsEnv
+  readonly baseEnv?: NodeJS.ProcessEnv
+  readonly spawnProcess?: AuthProcessSpawner
+  readonly runAcpLogout?: AcpLogoutRunner
+  readonly startTimeoutMs?: number
+  readonly completeTimeoutMs?: number
+  readonly bridgeJournal?: AuthJournalSink
+}): OAuthIntegrationController => {
+  const osEnv = deps.osEnv ?? resolveCrossOsEnv()
+  const p = pathFor(osEnv.platform)
+  const accountsRoot =
+    deps.accountsRoot ?? p.join(resolveOsDirs(osEnv).data, "hivemind-steward-oc-devin", "accounts")
+  const spawner = deps.spawnProcess ?? defaultSpawner
+  const acpLogout = deps.runAcpLogout ?? defaultAcpLogout
+  const startTimeoutMs = deps.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS
+  const completeTimeoutMs = deps.completeTimeoutMs ?? DEFAULT_COMPLETE_TIMEOUT_MS
+
+  const pendingAttempts = new Map<string, PendingAttempt>()
+
+  const profileFor = (harnessId: string): HarnessProfile => {
+    const profile = deps.profiles.find((entry) => entry.id === harnessId)
+    if (profile === undefined) throw new Error(`Unknown harness "${harnessId}"`)
+    return profile
+  }
+
+  const accountsRootFor = (harnessId: string): string => p.join(accountsRoot, harnessId)
+
+  const journalAuthFailure = (harnessId: string, accountId: string | undefined, step: string, error: unknown): void => {
+    try {
+      deps.bridgeJournal?.({ event: "auth-cleanup-failed", harness: harnessId, ...(accountId === undefined ? {} : { accountId }), step, message: boundedJournalMessage(error) })
+    } catch {
+      // A journal sink must never break sign-out.
+    }
+  }
+
+  const removeDirSafe = async (harnessId: string, accountId: string, dir: string | undefined): Promise<void> => {
+    if (dir === undefined || (!dir.startsWith(`${accountsRoot}${p.sep}`) && dir !== accountsRoot)) return
+    await rm(dir, { recursive: true, force: true }).catch((error: unknown) =>
+      journalAuthFailure(harnessId, accountId, "remove-account-dir", error))
+  }
+
+  const allocateAccountDir = async (harnessId: string, accountId: string): Promise<string> => {
+    const accountDir = p.join(accountsRootFor(harnessId), accountId)
+    await mkdir(accountDir, { recursive: true, mode: 0o700 })
+    if (harnessId === "devin" || harnessId === "cursor" || harnessId === "github-copilot") {
+      await mkdir(p.join(accountDir, "config"), { recursive: true, mode: 0o700 })
+      await mkdir(p.join(accountDir, "data"), { recursive: true, mode: 0o700 })
+    }
+    return accountDir
+  }
+
+  const startAntigravityOAuth = async (
+    profile: HarnessProfile, accountId: string, label: string, attemptId: string, ownership: AccountOwnership,
+  ): Promise<{ readonly result: AuthStartResult; readonly attempt: PendingAttempt }> => {
+    const bin = deps.resolveBinary(profile.id) ?? profile.launch.defaultCommand ?? "agy"
+    const accountDir = await allocateAccountDir(profile.id, accountId)
+    let proc: AuthSpawnResult | undefined
+    let committed = false
+    const cleanupDir = async (): Promise<void> => { if (!committed) await removeDirSafe(profile.id, accountId, accountDir) }
+    try {
+      const legacy = isLegacyAgyServer(bin, osEnv.platform)
+      const oauthBinaryKind: OAuthBinaryKind = legacy ? "agy-par" : "agy-cli"
+      const scrubbed = stripLoaderEnv(scrubSpawnEnv({ ...(deps.baseEnv ?? process.env) }, profile.dialect))
+      const env: Record<string, string> = legacy
+        ? { ...scrubbed, GEMINI_HOME: accountDir, AGY_ACP_FORCE_FILE_STORAGE: "1" }
+        : scrubbed
+      const rawArgv = legacy
+        ? [bin, "--login"]
+        : [bin, "acp", "--gemini-dir", accountDir, "--app-data-dir", "antigravity-acp", "--login"]
+      proc = spawner({ argv: normalizeSpawnArgv(rawArgv, osEnv), cwd: deps.cwd, env })
+      const url = await readStreamUntilUrl([proc.stdout, proc.stderr], startTimeoutMs)
+      if (url === undefined) throw new Error("Antigravity login did not emit an OAuth authorization URL within timeout")
+      const activeProc = proc
+      const abortCleanup = async (): Promise<void> => {
+        await terminateSubprocess(activeProc, { graceMs: 500, ctx: osEnv }).catch(() => undefined)
+        await cleanupDir()
+      }
+      const submitCode = async (code: string): Promise<void> => {
+        let codeSubmitted = false
+        let completeTimer: ReturnType<typeof setTimeout> | undefined
+        try {
+          if (code.trim() === "") throw new Error("Authorization code cannot be empty")
+          activeProc.stdin?.write(`${code.trim()}\n`)
+          activeProc.stdin?.end()
+          const exitCode = await Promise.race([
+            activeProc.exited,
+            new Promise<never>((_, reject) => {
+              completeTimer = setTimeout(() => reject(new Error("Antigravity login timed out waiting for completion")), completeTimeoutMs)
+            }),
+          ])
+          if (exitCode !== 0) throw new Error(`Antigravity login failed with exit code ${String(exitCode)}`)
+          codeSubmitted = true
+        } finally {
+          if (completeTimer !== undefined) clearTimeout(completeTimer)
+          if (!codeSubmitted) await abortCleanup()
+        }
+      }
+      const sharedKeychainWarning = !legacy && isDarwinPlatform(osEnv.platform)
+        ? " Note: macOS Antigravity CLI (>= 1.5.16) shares the macOS Keychain across accounts; multi-account sessions are unisolated and logout skips Keychain revocation."
+        : ""
+      return {
+        result: {
+          attemptId, harnessId: profile.id, mode: "code", status: "pending", url,
+          instructions: `Open the URL in your browser, approve sign-in, and paste the authorization code.${sharedKeychainWarning}`,
+        },
+        attempt: {
+          attemptId, harnessId: profile.id, accountId, label, accountDir, oauthBinaryKind, mode: "code", ownership,
+          submitCode, markCommitted: () => { committed = true }, abortCleanup,
+        },
+      }
+    } catch (error) {
+      if (proc !== undefined) await terminateSubprocess(proc, { graceMs: 500, ctx: osEnv }).catch(() => undefined)
+      await cleanupDir()
+      throw error
+    }
+  }
+
+  const startLocked = async (input: AuthStartInput): Promise<AuthStartResult> => {
+    const profile = profileFor(input.harnessId)
+    if (pendingAttempts.has(profile.id)) throw new Error(`${profile.id}: sign-in is already in progress`)
+    const accountId = `acct_${randomUUID().slice(0, 12)}`
+    const label = input.label?.trim() || `${profile.dialect.displayName} (${accountId.slice(-6)})`
+    const attemptId = `auth_${randomUUID().slice(0, 12)}`
+    if (input.methodId === "api-key" || (input.apiKey !== undefined && input.apiKey !== "")) {
+      if (input.apiKey === undefined || input.apiKey.trim() === "") throw new Error(`${profile.id}: API key must not be empty`)
+      const ownership = ownershipOfCredential(input.credentialId)
+      if (ownership.kind === "steward-local") await deps.settingsStore.setAccountSecret(profile.id, accountId, canonicalApiKeyVar(profile), input.apiKey)
+      const accountDir = input.isolatedProfile === true ? await allocateAccountDir(profile.id, accountId) : undefined
+      const record: AuthAccountRecord = {
+        accountId, label, recordedAt: new Date().toISOString(), oauthBinaryKind: "api-key", ownership,
+        ...(accountDir === undefined ? {} : { accountDir: p.basename(accountDir) }),
+      }
+      const doc = await addOrActivateAccount(deps.storage, profile.id, record)
+      await deps.onAuthChanged(profile.id, doc.authEpoch)
+      return { attemptId, harnessId: profile.id, mode: "key", status: "signed-in", account: toAccountView(record, doc.activeAccountId) }
+    }
+    if (profile.id === "antigravity" && profile.pluginSignIn && input.methodId !== "command" && input.methodId !== "external") {
+      const { result, attempt } = await startAntigravityOAuth(profile, accountId, label, attemptId, ownershipOfCredential(input.credentialId))
+      pendingAttempts.set(profile.id, attempt)
+      return result
+    }
+    const resolvedBin = deps.resolveBinary(profile.id)
+    const effectiveCommand = resolveSignInCommand(profile, resolvedBin, osEnv.platform)
+    const mode: AuthStartResult["mode"] = input.methodId === "external" ? "external" : "command"
+    const shouldIsolate = mode === "command" ? input.isolatedProfile !== false : input.isolatedProfile === true
+    const accountDir = shouldIsolate ? await allocateAccountDir(profile.id, accountId) : undefined
+    const oauthBinaryKind: OAuthBinaryKind =
+      mode === "external"
+        ? "external"
+        : profile.id === "antigravity"
+          ? (resolvedBin !== null && isLegacyAgyServer(resolvedBin, osEnv.platform) ? "agy-par" : "agy-cli")
+          : "vendor-cli"
+    let committed = false
+    const abortCleanup = async (): Promise<void> => {
+      if (!committed) await removeDirSafe(profile.id, accountId, accountDir)
+    }
+    pendingAttempts.set(profile.id, {
+      attemptId, harnessId: profile.id, accountId, label, oauthBinaryKind, mode, ownership: ownershipOfCredential(input.credentialId),
+      ...(accountDir === undefined ? {} : { accountDir }), markCommitted: () => { committed = true }, abortCleanup,
+    })
+    const mount = resolveIsolatedAccountMount({ harnessId: profile.id, accountDir, oauthBinaryKind, platform: osEnv.platform })
+    const cmdLine = formatShellCmd(mount.ok ? mount.env : {}, effectiveCommand, osEnv.platform)
+    return {
+      attemptId, harnessId: profile.id, mode, status: "pending",
+      instructions: profile.signInAction?.instructions ?? `Run "${cmdLine}" in your terminal, then confirm completion.`,
+      ...(mode === "command" ? { command: effectiveCommand } : {}),
+    }
+  }
+
+  const completeLocked = async (input: { readonly harnessId: string; readonly attemptId: string; readonly codeOrRedirect?: string }): Promise<ProviderAccountView> => {
+    const profile = profileFor(input.harnessId)
+    const pending = pendingAttempts.get(profile.id)
+    if (pending === undefined || pending.attemptId !== input.attemptId) {
+      throw new Error(`${profile.id}: no matching pending sign-in attempt "${input.attemptId}"`)
+    }
+    try {
+      if (pending.submitCode !== undefined) await pending.submitCode(input.codeOrRedirect ?? "")
+      const record: AuthAccountRecord = {
+        accountId: pending.accountId, label: pending.label, recordedAt: new Date().toISOString(), oauthBinaryKind: pending.oauthBinaryKind,
+        ownership: pending.ownership,
+        ...(pending.accountDir === undefined ? {} : { accountDir: p.basename(pending.accountDir) }),
+      }
+      const doc = await addOrActivateAccount(deps.storage, profile.id, record)
+      await deps.onAuthChanged(profile.id, doc.authEpoch)
+      pending.markCommitted?.()
+      return toAccountView(record, doc.activeAccountId)
+    } catch (error) {
+      await pending.abortCleanup()
+      throw error
+    } finally {
+      pendingAttempts.delete(profile.id)
+    }
+  }
+
+  const cancelLocked = async (input: { readonly harnessId: string; readonly attemptId?: string }): Promise<boolean> => {
+    const pending = pendingAttempts.get(input.harnessId)
+    if (pending === undefined) return false
+    if (input.attemptId !== undefined && pending.attemptId !== input.attemptId) return false
+    pendingAttempts.delete(input.harnessId)
+    await pending.abortCleanup()
+    return true
+  }
+
+  const logoutLocked = async (input: { readonly harnessId: string; readonly accountId?: string; readonly authority?: LogoutAuthority }): Promise<boolean> => {
+    const profile = profileFor(input.harnessId)
+    const authority = input.authority ?? { kind: "user-surface" }
+    if (authority.kind === "integration-revoke" && input.accountId === undefined) {
+      throw new Error(`${profile.id}: integration revoke requires an account to remove`)
+    }
+    const existing = await readAuthState(deps.storage, profile.id)
+    const targetAccounts =
+      input.accountId !== undefined
+        ? (existing?.accounts ?? []).filter((entry) => entry.accountId === input.accountId)
+        : (existing?.accounts ?? [])
+    if (authority.kind === "user-surface") {
+      const connectManaged = targetAccounts.find((entry) => connectCredentialIdOf(entry) !== undefined)
+      if (connectManaged !== undefined) {
+        throw new Error(
+          input.accountId === undefined
+            ? `${profile.id}: sign-in includes account "${connectManaged.label}" connected via OpenCode /connect; sign out Steward-local accounts individually, or remove the /connect account in OpenCode /connect or Settings AccountMenu.`
+            : `${profile.id}: account "${connectManaged.label}" is connected via OpenCode /connect; disconnect it in OpenCode /connect or Settings AccountMenu so OpenCode revokes its stored credential.`,
+        )
+      }
+    }
+    const pending = pendingAttempts.get(profile.id)
+    if (pending !== undefined) {
+      pendingAttempts.delete(profile.id)
+      await pending.abortCleanup()
+    }
+    // Commit the removal before vendor cleanup so a cleanup failure can
+    // never resurrect a signed-out account on the next reconcile.
+    const doc = await removeAccountAndRecordSignOut(deps.storage, profile.id, input.accountId)
+    await deps.onAuthChanged(profile.id, doc.authEpoch)
+    const bin = deps.resolveBinary(profile.id) ?? profile.launch.defaultCommand
+    for (const account of targetAccounts) {
+      await deps.settingsStore.removeAccountSecret(profile.id, account.accountId, canonicalApiKeyVar(profile))
+        .catch((error: unknown) => journalAuthFailure(profile.id, account.accountId, "remove-account-secret", error))
+      if (account.accountDir === undefined) continue
+      const accountDir = p.join(accountsRootFor(profile.id), account.accountDir)
+      if (profile.id === "antigravity" && bin !== undefined && !isLegacyAgyServer(bin, osEnv.platform) && !isDarwinPlatform(osEnv.platform)) {
+        const scrubbed = stripLoaderEnv(scrubSpawnEnv({ ...(deps.baseEnv ?? process.env) }, profile.dialect))
+        const argv = normalizeSpawnArgv([bin, "acp", "--gemini-dir", accountDir, "--app-data-dir", "antigravity-acp"], osEnv)
+        await acpLogout({ argv, cwd: deps.cwd, env: scrubbed, timeoutMs: DEFAULT_LOGOUT_TIMEOUT_MS })
+          .catch((error: unknown) => journalAuthFailure(profile.id, account.accountId, "acp-logout", error))
+      }
+      await removeDirSafe(profile.id, account.accountId, accountDir)
+    }
+    return true
+  }
+
+  return {
+    accountsRootFor,
+    start: (input) => withAuthHarnessLock(deps.storage, input.harnessId, () => startLocked(input)),
+    complete: (input) => withAuthHarnessLock(deps.storage, input.harnessId, () => completeLocked(input)),
+    cancel: (input) => withAuthHarnessLock(deps.storage, input.harnessId, () => cancelLocked(input)),
+    switchAccount: async (input) => {
+      // Tier 1 covers only the committed switch; the mirror callback runs
+      // outside it so a re-entrant auth read cannot deadlock the workflow.
+      const switched = await withAuthHarnessLock(deps.storage, input.harnessId, async () => {
+        const profile = profileFor(input.harnessId)
+        const doc = await switchActiveAccount(deps.storage, profile.id, input.accountId)
+        await deps.onAuthChanged(profile.id, doc.authEpoch)
+        const active = (doc.accounts ?? []).find((entry) => entry.accountId === doc.activeAccountId)
+        if (active === undefined) throw new Error(`${profile.id}: active account missing`)
+        return { harnessId: profile.id, accountId: active.accountId, view: toAccountView(active, doc.activeAccountId) }
+      })
+      await deps.onAccountSwitched?.(switched.harnessId, switched.accountId)
+      return switched.view
+    },
+    renameAccount: (input) =>
+      withAuthHarnessLock(deps.storage, input.harnessId, async () => {
+        const profile = profileFor(input.harnessId)
+        const existing = await readAuthState(deps.storage, profile.id)
+        const target = (existing?.accounts ?? []).find((entry) => entry.accountId === input.accountId)
+        if (target !== undefined && connectCredentialIdOf(target) !== undefined) {
+          throw new Error(
+            `${profile.id}: account "${target.label}" is connected via OpenCode /connect; rename it in OpenCode /connect or Settings AccountMenu (OpenCode 2.4.5 plugins only receive ctx.credential.activate, not credential.update).`,
+          )
+        }
+        const updated = await renameStoredAccount(deps.storage, profile.id, input.accountId, input.label)
+        const doc = await readAuthState(deps.storage, profile.id)
+        return toAccountView(updated, doc?.activeAccountId)
+      }),
+    logout: (input) => withAuthHarnessLock(deps.storage, input.harnessId, () => logoutLocked(input)),
+    dispose: async () => {
+      for (const [id, pending] of [...pendingAttempts.entries()]) {
+        pendingAttempts.delete(id)
+        await pending.abortCleanup().catch((error: unknown) =>
+          journalAuthFailure(pending.harnessId, pending.accountId, "abort-cleanup", error))
+      }
+    },
+  }
+}

@@ -1,0 +1,188 @@
+{
+  "schemaVersion": 1,
+  "host": {
+    "binary": "opencode",
+    "version": "2.4.5",
+    "source": {
+      "version": "2.4.5",
+      "tag": "v2.4.5",
+      "commit": "891bb1ba27226896e237752663fa4d9e5067ed1d",
+      "url": "https://github.com/anomalyco/opencode/tree/v2.4.5",
+      "observedAt": "2026-12-05",
+      "method": "git ls-remote --tags https://github.com/anomalyco/opencode.git refs/tags/v2.4.5"
+    }
+  },
+  "runtime": {
+    "bun": "1.4.5",
+    "tsgo": "7.0.0-dev.20260707.2"
+  },
+  "artifacts": {
+    "opencode": {
+      "line": "opencode-cli",
+      "version": "2.4.5",
+      "versionOutput": "opencode v2.4.5",
+      "realpath": "~/.opencode/bin/opencode",
+      "platform": "darwin-arm64",
+      "sha256": "946d56e33f6887931a8b4a77169084ac9efe8da5865d3f4f5b71cfb9f38d726d"
+    },
+    "agy": {
+      "line": "antigravity-cli",
+      "version": "1.5.25",
+      "versionOutput": "1.5.25",
+      "realpath": "~/.local/bin/agy",
+      "platform": "darwin-arm64",
+      "sha256": "da2e790b0ee453a3ad5f2325afacc88d9fc1ff3136e377113ab2edaf15c3edb5"
+    },
+    "devin": {
+      "line": "devin-cli",
+      "version": "3000.16.16",
+      "versionOutput": "devin 3000.16.16 (37875ab7ce1e)",
+      "realpath": "~/.local/share/devin/cli/_versions/3000.16.16/bin/devin",
+      "platform": "darwin-arm64",
+      "sha256": "b03cc4ee7c0d0256507c403baf41c17412a3c5db0cd7ad90a8b8ce53bb23f0f5"
+    }
+  },
+  "selectedAcp": {
+    "line": "antigravity-acp",
+    "version": "1.4.3",
+    "relativeHomePath": ".local/share/hmoc-steward-acp/antigravity-acp/1.4.3/agy_acp_server.par",
+    "realpath": "~/.local/share/hmoc-steward-acp/antigravity-acp/1.4.3/agy_acp_server.par",
+    "platform": "darwin-arm64",
+    "sha256": "1251927db3e21f3d693fd042d6890d82f65eb00587e97f1f3d8f0d798e7f0954",
+    "companions": [
+      {
+        "name": "localharness_external",
+        "realpath": "~/.local/share/hmoc-steward-acp/antigravity-acp/1.4.3/localharness_external",
+        "sha256": "9e8fdc6e20a3262ca0a771850ca4a8414ca839a642cc964ec5c547cc2c33c200"
+      }
+    ],
+    "registryCommit": "8770ebd64bc41c175e5eeca90270ca9fa2dc14c0",
+    "archiveSha256": "c57db0a9b8b712daa9c3c17cdb990a61842ea569f279e8bd79d7aa85a303b20b",
+    "evidence": "scripts/antigravity-acp-1.4.3-receipt.json"
+  },
+  "measuredAcp": {
+    "kind": "measured-evidence",
+    "version": "1.4.3",
+    "registryCommit": "8770ebd64bc41c175e5eeca90270ca9fa2dc14c0",
+    "registryTag": "v2026.10.24-8770ebd",
+    "note": "Archive digests are the registry-published sha256, verified by download; member digests are self-computed (vendor publishes none). darwin-arm64 is the selected artifact \u2014 its identity is enforced via selectedAcp; the other three rows are measured facts for install offers, not foreign-execution claims.",
+    "targets": {
+      "darwin-arm64": {
+        "archive": "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.4.3-darwin-arm64.zip",
+        "archiveSha256": "c57db0a9b8b712daa9c3c17cdb990a61842ea569f279e8bd79d7aa85a303b20b",
+        "binaryRelPath": "agy_acp_server.par",
+        "binarySha256": "1251927db3e21f3d693fd042d6890d82f65eb00587e97f1f3d8f0d798e7f0954",
+        "companions": [
+          {
+            "name": "localharness_external",
+            "sha256": "9e8fdc6e20a3262ca0a771850ca4a8414ca839a642cc964ec5c547cc2c33c200"
+          }
+        ]
+      },
+      "darwin-x86_64": {
+        "archive": "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.4.3-darwin-x86_64.zip",
+        "archiveSha256": "9392dbbdad7f0663dbfb5a0bf641297b0cf80d2ee9cd2d49a616bbbc7378731d",
+        "binaryRelPath": "agy_acp_server.par",
+        "binarySha256": "d51eea5bdb2c5fa2ca37c21bafcbba1eb89fb6b287489b0c2795c64f3b96ee33",
+        "companions": [
+          {
+            "name": "localharness_external",
+            "sha256": "0c000ad3f4c1ded5fc72b23a8c5816205a09e6d8f0957c9ea548221273e0efd9"
+          }
+        ]
+      },
+      "win32-x64": {
+        "archive": "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.4.3-windows-x86_64.zip",
+        "archiveSha256": "54c2e16378d9a4952e1da70e355f3c33c4f284308d6de48ab3e6e34a127bd325",
+        "binaryRelPath": "agy_acp_server.exe",
+        "binarySha256": "012c6ec50e11e4d452b43e3b68fbbe2e8c88af8b11d0766e4d2d8e75b447d8e2",
+        "companions": [
+          {
+            "name": "localharness_external.exe",
+            "sha256": "4d10117211a26059be464eb427eb69bc948b4363a82729059560a705e11d6932"
+          }
+        ]
+      },
+      "win32-arm64": {
+        "archive": "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.4.3-windows-arm64.zip",
+        "archiveSha256": "fcd46431ad33d3b510ce0b98fe7b43d095bd8b3f1c363ee2d57faa7ee981c7bb",
+        "binaryRelPath": "agy_acp_server.exe",
+        "binarySha256": "4757a4459044010bfdd4748fac463ad4185369a4d3bd60757492c610406adf6c",
+        "companions": [
+          {
+            "name": "localharness_external.exe",
+            "sha256": "3d18dc3b5235f35df07bc5847cbc6238bf1b28901f6129947b9f86094aad8386"
+          }
+        ]
+      }
+    }
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.5",
+    "@opencode/client": "2.4.5",
+    "@opencode/theme": "2.4.5",
+    "@opentui/core": "0.9.13",
+    "@opentui/solid": "0.9.13",
+    "effect": "4.1.0",
+    "@ai-sdk/provider": "3.0.19",
+    "bun-types": "1.4.5",
+    "zod": "4.6.7",
+    "typescript": "5.9.3",
+    "@typescript/native-preview": "7.0.0-dev.20260707.2",
+    "solid-js": "1.9.17"
+  },
+  "peerDeclarations": {
+    "@opencode/plugin": ">=2.1.4 <3",
+    "@opencode/theme": ">=2.1.4 <3",
+    "@opentui/core": ">=0.8.4",
+    "@opentui/solid": ">=0.8.4",
+    "solid-js": ">=1.9.0"
+  },
+  "overrides": {
+    "@opencode/theme": {
+      "@opentui/core": "0.9.13"
+    },
+    "@opentui/solid": {
+      "solid-js": "1.9.17"
+    }
+  },
+  "bundles": [
+    {
+      "name": "opencode",
+      "stack": "@opencode/plugin",
+      "versionFrom": "@opencode/plugin",
+      "axes": {}
+    },
+    {
+      "name": "opentui",
+      "stack": "@opentui/solid",
+      "versionFrom": "@opentui/solid",
+      "axes": {
+        "core": "@opentui/core",
+        "solid": "solid-js"
+      }
+    },
+    {
+      "name": "zod",
+      "stack": "zod",
+      "versionFrom": "zod",
+      "axes": {}
+    },
+    {
+      "name": "typescript",
+      "stack": "typescript",
+      "versionFrom": "typescript",
+      "axes": {
+        "gate": "@typescript/native-preview"
+      }
+    },
+    {
+      "name": "bun",
+      "stack": "bun-types",
+      "versionFrom": "bun-types",
+      "axes": {
+        "runtime": "bun"
+      }
+    }
+  ]
+}

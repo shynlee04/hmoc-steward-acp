@@ -1,0 +1,898 @@
+import { describe, expect, test } from "bun:test"
+import { existsSync, readFileSync } from "node:fs"
+import { dirname, join, relative, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+import { type ParseError, parse as parseJsonc } from "jsonc-parser"
+import {
+  FORBIDDEN_PUBLIC_REPO_RE,
+  PUBLIC_REPO_REQUIRED_DOCS,
+  PUBLIC_REPO_REQUIRED_GITHUB,
+  PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL,
+  PUBLIC_REPO_REQUIRED_ROOT,
+  PUBLIC_REPO_REQUIRED_SCRIPTS,
+  PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR,
+  PUBLIC_REPO_REQUIRED_WORKFLOWS,
+} from "../scripts/verify-release-readback"
+import { parseSetupOptions } from "../src/project-options"
+
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url))
+
+const PKG = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+  name: string
+  version: string
+}
+const INSTALL_SPEC = `opencode plugin add ${PKG.name}@${PKG.version}`
+
+const GUIDE_PAIRS = [
+  {
+    en: "docs/quickstart.md",
+    vi: "docs/quickstart.vi.md",
+    requiredTokens: [
+      INSTALL_SPEC,
+      PKG.version,
+      "agy_acp_server.par",
+      "opencode/big-pickle",
+      "`devin`",
+      "`antigravity`",
+      "`claude-acp`",
+      "`cursor`",
+      "`github-copilot-acp`",
+      "nd-delegate",
+      "HMOC_STEWARD_STARTUP_DISCOVERY",
+      "subagent",
+      "devin-delegate",
+    ],
+  },
+  {
+    en: "docs/operations.md",
+    vi: "docs/operations.vi.md",
+    requiredTokens: [
+      "subagent",
+      "devin-delegate",
+      "antigravity-delegate",
+      "claude-acp-delegate",
+      "cursor-delegate",
+      "github-copilot-delegate",
+      "session/cancel",
+      "session/load",
+      "HMOC_STEWARD_STARTUP_DISCOVERY",
+      "Foreign-default route",
+      "harnesses.antigravity.bin",
+      "/acp-harnesses",
+    ],
+  },
+  {
+    en: "docs/support.md",
+    vi: "docs/support.vi.md",
+    requiredTokens: [
+      "devin auth login",
+      "authenticate",
+      "session/cancel",
+      "session/load",
+      "agy_acp_server.par",
+      "provider-collision",
+      "/acp-harnesses",
+    ],
+  },
+  {
+    en: "docs/agent-install.md",
+    vi: "docs/agent-install.vi.md",
+    requiredTokens: [
+      INSTALL_SPEC,
+      "npx hmoc-steward-acp",
+      "--check",
+      "--project",
+      "--force",
+      "/acp-harnesses",
+      "opencode/big-pickle",
+    ],
+  },
+] as const
+
+const ENGLISH_CANONICAL_DOCS = [
+  "README.md",
+  "SECURITY.md",
+  "docs/quickstart.md",
+  "docs/operations.md",
+  "docs/support.md",
+  "docs/agent-install.md",
+  "skills/hmoc-steward-acp-onboarding/SKILL.md",
+] as const
+
+interface VietnameseDocSpec {
+  readonly file: string
+  readonly canonical: string
+  readonly canonicalLink: string
+  readonly readmeLink: string
+}
+
+const VIETNAMESE_DOCS: readonly VietnameseDocSpec[] = [
+  {
+    file: "docs/README.vi.md",
+    canonical: "README.md",
+    canonicalLink: "../README.md",
+    readmeLink: "./docs/README.vi.md",
+  },
+  {
+    file: "docs/quickstart.vi.md",
+    canonical: "docs/quickstart.md",
+    canonicalLink: "./quickstart.md",
+    readmeLink: "./docs/quickstart.vi.md",
+  },
+  {
+    file: "docs/operations.vi.md",
+    canonical: "docs/operations.md",
+    canonicalLink: "./operations.md",
+    readmeLink: "./docs/operations.vi.md",
+  },
+  {
+    file: "docs/support.vi.md",
+    canonical: "docs/support.md",
+    canonicalLink: "./support.md",
+    readmeLink: "./docs/support.vi.md",
+  },
+  {
+    file: "docs/agent-install.vi.md",
+    canonical: "docs/agent-install.md",
+    canonicalLink: "./agent-install.md",
+    readmeLink: "./docs/agent-install.vi.md",
+  },
+] as const
+
+const ALL_DOC_FILES = [
+  "README.md",
+  "SECURITY.md",
+  "docs/README.vi.md",
+  "docs/quickstart.md",
+  "docs/quickstart.vi.md",
+  "docs/operations.md",
+  "docs/operations.vi.md",
+  "docs/support.md",
+  "docs/support.vi.md",
+  "docs/agent-install.md",
+  "docs/agent-install.vi.md",
+  "skills/hmoc-steward-acp-onboarding/SKILL.md",
+] as const
+
+const ALL_SHIPPED_DOCS = [...ALL_DOC_FILES, "CHANGELOG.md"] as const
+
+const VERIFIED_PROMO_AND_SOCIAL_URLS = [
+  "https://ko-fi.com/shynlee04",
+  "https://buymeacoffee.com/shynlee04l",
+  "https://freebuff.com/?ref=ref-6c980d54-a29a-4270-a160-35f13e62a2ff",
+  "https://z.ai/subscribe?ic=LTWUT4H2RS",
+  "https://www.youtube.com/@Elecosys",
+  "https://youtu.be/tgTFweV7bLo",
+  "https://hivemind-portal.vercel.app/vi",
+] as const
+
+const VIETNAMESE_DIACRITICS_RE =
+  /[ăâđêôơưĂÂĐÊÔƠƯàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵÀÁẢÃẠẰẮẲẴẶẦẤẨẪẬÈÉẺẼẸỀẾỂỄỆÌÍỈĨỊÒÓỎÕỌỒỐỔỖỘỜỚỞỠỢÙÚỦŨỤỪỨỬỮỰỲÝỶỸỴ\u0300-\u0323]/u
+
+function stripFencedCodeBlocks(markdown: string): string {
+  const lines = markdown.split("\n")
+  const out: string[] = []
+  let fenceChar: "`" | "~" | null = null
+  let fenceLen = 0
+
+  for (const line of lines) {
+    const trimmed = line.trimStart()
+    const match = /^(`{3,}|~{3,})/.exec(trimmed)
+    if (match) {
+      const marker = match[1]!
+      const ch = marker[0] as "`" | "~"
+      if (fenceChar === null) {
+        fenceChar = ch
+        fenceLen = marker.length
+        out.push("")
+        continue
+      }
+      if (fenceChar === ch && marker.length >= fenceLen && /^(`+|~+)\s*$/.test(trimmed)) {
+        fenceChar = null
+        fenceLen = 0
+        out.push("")
+        continue
+      }
+    }
+    out.push(fenceChar === null ? line : "")
+  }
+  return out.join("\n")
+}
+
+function stripInlineCode(line: string): string {
+  return line.replace(/`[^`]*`/g, "")
+}
+
+function extractHeadings(markdown: string): { h1: string[]; h2: string[] } {
+  const stripped = stripFencedCodeBlocks(markdown)
+  const h1: string[] = []
+  const h2: string[] = []
+  for (const rawLine of stripped.split("\n")) {
+    const line = rawLine.trimEnd()
+    if (line.startsWith("# ")) {
+      h1.push(line.slice(2).trim())
+    } else if (line.startsWith("## ")) {
+      h2.push(line.slice(3).trim())
+    }
+  }
+  return { h1, h2 }
+}
+
+interface MarkdownLink {
+  readonly sourceFile: string
+  readonly line: number
+  readonly label: string
+  readonly target: string
+}
+
+function extractMarkdownLinks(sourceFile: string, markdown: string): MarkdownLink[] {
+  const stripped = stripFencedCodeBlocks(markdown)
+  const links: MarkdownLink[] = []
+  const lines = stripped.split("\n")
+  const linkRe = /!?\[([^\]]*)\]\(([^)]+)\)/g
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineWithoutCode = stripInlineCode(lines[i]!)
+    linkRe.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = linkRe.exec(lineWithoutCode)) !== null) {
+      const label = match[1] ?? ""
+      const rawTarget = (match[2] ?? "").trim()
+      const target = rawTarget.split(/\s+/)[0] ?? ""
+      if (target.length > 0) {
+        links.push({
+          sourceFile,
+          line: i + 1,
+          label,
+          target,
+        })
+      }
+    }
+  }
+  return links
+}
+
+// The full-source public repository keep set (public-source-manifest-v3):
+// exact allowlisted root files, docs/, scripts/, .github/ (FUNDING.yml +
+// workflows/ci.yml), skills/hmoc-steward-acp-onboarding/SKILL.md, and
+// bin/ + src/ + test/ subtrees excluding AGENTS.md, GLOSSARY.md, and .DS_Store.
+function isKeptInPublicRepo(relPath: string): boolean {
+  if (FORBIDDEN_PUBLIC_REPO_RE.test(relPath)) return false
+  if (PUBLIC_REPO_REQUIRED_ROOT.get(relPath) === "file") return true
+  if (relPath === "bin" || relPath === "src" || relPath === "test") return true
+  if (relPath.startsWith("docs/")) return PUBLIC_REPO_REQUIRED_DOCS.has(relPath.slice(5))
+  if (relPath.startsWith("scripts/")) return PUBLIC_REPO_REQUIRED_SCRIPTS.has(relPath.slice(8))
+  if (relPath.startsWith(".github/workflows/")) {
+    return PUBLIC_REPO_REQUIRED_WORKFLOWS.has(relPath.slice(".github/workflows/".length))
+  }
+  if (relPath.startsWith(".github/")) {
+    return PUBLIC_REPO_REQUIRED_GITHUB.get(relPath.slice(".github/".length)) === "file"
+  }
+  if (relPath.startsWith("skills/")) {
+    const rest = relPath.slice("skills/".length)
+    const parts = rest.split("/")
+    if (parts.length !== 2) return false
+    const [subdir, file] = parts
+    return (
+      subdir !== undefined &&
+      file !== undefined &&
+      PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR.get(subdir) === "dir" &&
+      PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL.get(file) === "file"
+    )
+  }
+  if (relPath.startsWith("bin/") || relPath.startsWith("src/") || relPath.startsWith("test/")) {
+    const base = relPath.split("/").pop() ?? ""
+    return base !== "AGENTS.md" && base !== "GLOSSARY.md" && base !== ".DS_Store"
+  }
+  return false
+}
+
+function parsePackageFilesAllowlist(files: readonly string[]): (relPath: string) => boolean {
+  const normalized = files.map((entry) => entry.replace(/^\.\//, "").replace(/\/+$/, ""))
+  return (relPath: string) => {
+    if (relPath === "package.json") return true
+    return normalized.some((entry) => relPath === entry || relPath.startsWith(`${entry}/`))
+  }
+}
+
+function changelog070Section(changelog: string): string {
+  const start = changelog.indexOf("## 0.7.0")
+  if (start === -1) return ""
+  const afterStart = changelog.slice(start)
+  const nextRelease = afterStart.slice(8).search(/^## \d+\.\d+\.\d+/m)
+  return nextRelease === -1 ? afterStart : afterStart.slice(0, nextRelease + 8)
+}
+
+describe("REL-04 essential user documentation language policy", () => {
+  test("docs-english-canonical-no-vietnamese: English canonical docs carry no Vietnamese diacritics or language-switch labels", () => {
+    const hits: string[] = []
+    for (const relDocPath of ENGLISH_CANONICAL_DOCS) {
+      const content = readFileSync(join(REPO_ROOT, relDocPath), "utf8")
+      content.split("\n").forEach((line, index) => {
+        if (VIETNAMESE_DIACRITICS_RE.test(line)) {
+          hits.push(`${relDocPath}:${index + 1}: ${line.trim()}`)
+        }
+      })
+    }
+    expect(hits).toEqual([])
+  })
+
+  test("docs-vietnamese-aligned-canonical-notice: each Vietnamese guide exists, has 1 H1 and >= 4 H2s, no trailing blank line, aligned canonical notice, and zero stale snapshot text", () => {
+    for (const doc of VIETNAMESE_DOCS) {
+      const abs = join(REPO_ROOT, doc.file)
+      expect(existsSync(abs), `missing Vietnamese guide ${doc.file}`).toBe(true)
+      const content = readFileSync(abs, "utf8")
+      expect(content.endsWith("\n\n"), `${doc.file} has trailing blank line at EOF`).toBe(false)
+
+      const headings = extractHeadings(content)
+      expect(headings.h1.length, `${doc.file} must have exactly 1 H1`).toBe(1)
+      expect(headings.h2.length, `${doc.file} must have at least 4 H2 sections`).toBeGreaterThanOrEqual(4)
+
+      const head = content.split("\n").slice(0, 12).join("\n")
+      expect(
+        head,
+        `${doc.file} notice must state that the English document is canonical`,
+      ).toContain("is canonical")
+      expect(
+        head,
+        `${doc.file} notice must link the canonical English document`,
+      ).toContain(`](${doc.canonicalLink})`)
+      expect(content, `${doc.file} must not retain stale 'not kept in sync' notice`).not.toContain("not kept in sync")
+      expect(content, `${doc.file} must not retain stale 'bản chụp tĩnh' notice`).not.toContain("bản chụp tĩnh")
+    }
+  })
+
+  test("docs-readme-bilingual-and-scope-contract: README links all 5 Vietnamese guides, declares non-contribution scope, and preserves verified sponsorship/social links", () => {
+    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8")
+    const viReadme = readFileSync(join(REPO_ROOT, "docs/README.vi.md"), "utf8")
+
+    const heroTop = readme.split("\n").slice(0, 30).join("\n")
+    expect(heroTop).toContain("./docs/README.vi.md")
+    expect(heroTop).toMatch(/English.*Vietnamese|Vietnamese.*English/s)
+    expect(readme).toContain("## Vietnamese documentation")
+
+    const viSectionStart = readme.indexOf("## Vietnamese documentation")
+    const nextSectionOffset = readme.slice(viSectionStart + 27).search(/^## /m)
+    const viSection =
+      nextSectionOffset === -1
+        ? readme.slice(viSectionStart)
+        : readme.slice(viSectionStart, viSectionStart + 27 + nextSectionOffset)
+    const viSectionLinks = extractMarkdownLinks("README.md", viSection)
+    for (const doc of VIETNAMESE_DOCS) {
+      expect(viSection, `README.md ## Vietnamese documentation must link ${doc.file}`).toContain(`](${doc.readmeLink})`)
+      const link = viSectionLinks.find((entry) => entry.target === doc.readmeLink)
+      expect(link, `README.md ## Vietnamese documentation missing link to ${doc.file}`).toBeDefined()
+      expect(
+        VIETNAMESE_DIACRITICS_RE.test(link?.label ?? ""),
+        `README.md ## Vietnamese documentation link label for ${doc.file} must be English, got: ${link?.label}`,
+      ).toBe(false)
+    }
+
+    expect(readme).toContain("https://github.com/shynlee04/hmoc-steward-acp")
+    expect(readme).toMatch(/not\*?\*?\s+open for external.*contributions/i)
+    expect(viReadme).toContain("https://github.com/shynlee04/hmoc-steward-acp")
+
+    for (const url of VERIFIED_PROMO_AND_SOCIAL_URLS) {
+      expect(readme, `README.md missing verified URL ${url}`).toContain(url)
+      expect(viReadme, `docs/README.vi.md missing verified URL ${url}`).toContain(url)
+    }
+  })
+
+  test("docs-dev-and-retired-docs-excluded-from-projections: retired docs/vi/README.md and all dev/contributor docs stay outside public and npm projections", () => {
+    const pkgRaw = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+      files?: string[]
+    }
+    const pkgFiles = pkgRaw.files ?? []
+
+    expect(existsSync(join(REPO_ROOT, "docs/vi/README.md")), "retired docs/vi/README.md must be removed").toBe(false)
+    expect(
+      existsSync(join(REPO_ROOT, "README.vi.md")),
+      "a root README.vi.md is auto-included by npm pack regardless of package.json files",
+    ).toBe(false)
+
+    for (const excluded of [
+      "docs/vi/README.md",
+      "PROJECT.md",
+      "ROADMAP.md",
+      "GLOSSARY.md",
+      "GLOSSARY-MAP.md",
+      "CONTRIBUTING.md",
+      "CODING_STANDARDS.md",
+      "STATE.md",
+      "STRUCTURE.md",
+      "SPEC.md",
+      "AGENTS.md",
+      "src/AGENTS.md",
+      "src/core/GLOSSARY.md",
+      "skills/system/run-workflow/SKILL.md",
+    ]) {
+      expect(pkgFiles, `${excluded} must stay outside package.json files`).not.toContain(excluded)
+      expect(
+        pkgFiles
+          .filter((entry) => !entry.startsWith("!"))
+          .some((entry) => {
+            const clean = entry.replace(/^\.\//, "").replace(/\/+$/, "")
+            return (excluded === clean || excluded.startsWith(`${clean}/`)) &&
+              !pkgFiles.includes(`!${excluded}`)
+          }),
+        `${excluded} must not be uncovered inside package.json files`,
+      ).toBe(false)
+      expect(PUBLIC_REPO_REQUIRED_ROOT.has(excluded), `${excluded} must stay outside PUBLIC_REPO_REQUIRED_ROOT`).toBe(false)
+      expect(isKeptInPublicRepo(excluded), `${excluded} must resolve outside the public repo keep set`).toBe(false)
+    }
+  })
+
+  test("docs-shipped-guides-contract: English guides keep shipped tokens, the install spec, onboarding skill, shipped pair files, and the Quickstart privacy notice", () => {
+    const pkgRaw = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+      files?: string[]
+    }
+    const pkgFiles = pkgRaw.files ?? []
+    const readmeText = readFileSync(join(REPO_ROOT, "README.md"), "utf8")
+    const viReadmeText = readFileSync(join(REPO_ROOT, "docs/README.vi.md"), "utf8")
+
+    for (const pair of GUIDE_PAIRS) {
+      const enAbs = join(REPO_ROOT, pair.en)
+      const viAbs = join(REPO_ROOT, pair.vi)
+      expect(existsSync(enAbs), `missing English guide ${pair.en}`).toBe(true)
+      expect(existsSync(viAbs), `missing Vietnamese guide ${pair.vi}`).toBe(true)
+
+      const enText = readFileSync(enAbs, "utf8")
+      const viText = readFileSync(viAbs, "utf8")
+
+      // No trailing blank line at EOF (must end with a single newline, not \n\n)
+      expect(enText.endsWith("\n\n"), `${pair.en} has trailing blank line at EOF`).toBe(false)
+      expect(viText.endsWith("\n\n"), `${pair.vi} has trailing blank line at EOF`).toBe(false)
+
+      const enHeadings = extractHeadings(enText)
+      expect(enHeadings.h1.length, `${pair.en} must have exactly 1 H1`).toBe(1)
+      expect(enHeadings.h2.length, `${pair.en} must have at least 4 H2 sections`).toBeGreaterThanOrEqual(4)
+
+      for (const token of pair.requiredTokens) {
+        expect(enText, `${pair.en} missing token ${token}`).toContain(token)
+      }
+
+      expect(pkgFiles, `package.json files missing ${pair.en}`).toContain(pair.en)
+      expect(pkgFiles, `package.json files missing ${pair.vi}`).toContain(pair.vi)
+      expect(isKeptInPublicRepo(pair.en), `public keep set missing ${pair.en}`).toBe(true)
+      expect(isKeptInPublicRepo(pair.vi), `public keep set missing ${pair.vi}`).toBe(true)
+      expect(readmeText, `README.md must link to ${pair.en}`).toContain(pair.en)
+      expect(readmeText, `README.md must link to ${pair.vi}`).toContain(pair.vi)
+    }
+
+    const skillPath = "skills/hmoc-steward-acp-onboarding/SKILL.md"
+    expect(existsSync(join(REPO_ROOT, skillPath)), `missing onboarding skill ${skillPath}`).toBe(true)
+    const skillText = readFileSync(join(REPO_ROOT, skillPath), "utf8")
+    expect(skillText.endsWith("\n\n"), `${skillPath} has trailing blank line at EOF`).toBe(false)
+    expect(pkgFiles, `package.json files missing ${skillPath}`).toContain(skillPath)
+    expect(isKeptInPublicRepo(skillPath), `public keep set missing ${skillPath}`).toBe(true)
+    expect(readmeText, `README.md must link to ${skillPath}`).toContain(skillPath)
+    expect(viReadmeText, `docs/README.vi.md must link to ${skillPath}`).toContain(skillPath)
+
+    // Explicit BigPickle free-endpoint data privacy notice in Quickstart EN & VI
+    const quickstartEn = readFileSync(join(REPO_ROOT, "docs/quickstart.md"), "utf8")
+    const quickstartVi = readFileSync(join(REPO_ROOT, "docs/quickstart.vi.md"), "utf8")
+    expect(quickstartEn).toContain("opencode/big-pickle")
+    expect(quickstartEn.toLowerCase()).toMatch(/privacy|confidential|proprietary/)
+    expect(quickstartVi).toContain("opencode/big-pickle")
+    expect(quickstartVi.toLowerCase()).toMatch(/bảo mật|nhạy cảm|bí mật|riêng tư/)
+  })
+
+  test("docs-relative-links-resolve-zero-dead: user-facing links resolve in both public and npm projections, and zero dev/contributor/stale claims remain", () => {
+    const pkgRaw = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+      files?: string[]
+    }
+    const isIncludedInNpm = parsePackageFilesAllowlist(pkgRaw.files ?? [])
+
+    const DEV_AND_STALE_LITERALS = [
+      ".planning/",
+      ".audit/",
+      "CONTRIBUTING.md",
+      "PROJECT.md",
+      "ROADMAP.md",
+      "GLOSSARY.md",
+      "GLOSSARY-MAP.md",
+      "CODING_STANDARDS.md",
+      "STRUCTURE.md",
+      "AGENTS.md",
+      "docs-only",
+      "not an installation channel",
+      "not kept in sync",
+      "bản chụp tĩnh",
+      "unmaintained Vietnamese snapshot",
+    ] as const
+
+    const deadLinks: string[] = []
+    let totalCheckedLinks = 0
+
+    for (const relDocPath of ALL_SHIPPED_DOCS) {
+      const absDocPath = join(REPO_ROOT, relDocPath)
+      if (!existsSync(absDocPath)) {
+        deadLinks.push(`${relDocPath}: document file does not exist`)
+        continue
+      }
+      const content = readFileSync(absDocPath, "utf8")
+      for (const token of DEV_AND_STALE_LITERALS) {
+        expect(content, `${relDocPath} must not contain dev/stale reference ${token}`).not.toContain(token)
+      }
+
+      const links = extractMarkdownLinks(relDocPath, content)
+      for (const link of links) {
+        totalCheckedLinks++
+        const { target, line } = link
+
+        if (target.startsWith("http://")) {
+          deadLinks.push(`${relDocPath}:${line} uses insecure http:// URL (${target})`)
+          continue
+        }
+        if (target.startsWith("https://") || target.startsWith("mailto:")) {
+          continue
+        }
+        if (target.startsWith("file://") || target.startsWith("/")) {
+          deadLinks.push(`${relDocPath}:${line} uses non-relative path (${target})`)
+          continue
+        }
+
+        const hashIdx = target.indexOf("#")
+        const pathPart = hashIdx >= 0 ? target.slice(0, hashIdx) : target
+        if (pathPart === "") {
+          continue
+        }
+
+        const resolvedAbs = resolve(dirname(absDocPath), pathPart)
+        const resolvedRel = relative(REPO_ROOT, resolvedAbs).replace(/\\/g, "/")
+
+        if (resolvedRel.startsWith("..") || resolvedRel.includes("/../")) {
+          deadLinks.push(`${relDocPath}:${line} escapes repository root (${target})`)
+          continue
+        }
+        if (!existsSync(resolvedAbs)) {
+          deadLinks.push(`${relDocPath}:${line} points to non-existent file ${resolvedRel} (from ${target})`)
+          continue
+        }
+        if (!isKeptInPublicRepo(resolvedRel)) {
+          deadLinks.push(
+            `${relDocPath}:${line} points to ${resolvedRel} which is outside the public repository allowlist`,
+          )
+          continue
+        }
+        if (!isIncludedInNpm(resolvedRel)) {
+          deadLinks.push(
+            `${relDocPath}:${line} points to ${resolvedRel} which is excluded from package.json npm projection`,
+          )
+          continue
+        }
+      }
+    }
+
+    expect(deadLinks).toEqual([])
+    expect(totalCheckedLinks).toBeGreaterThan(20)
+  })
+
+  test("docs-shipped-surface-names: user docs and CHANGELOG 0.7.0 carry zero internal dev jargon and name only shipped tools and providers", () => {
+    const FORBIDDEN_TOKENS = [
+      "delegate-antigravity",
+      "hivemind-children",
+      "npx hivemind-steward-oc-devin",
+      "plugin add hivemind-steward-oc-devin",
+      '["hivemind-steward-oc-devin"]',
+      '["-hmoc-steward-acp"]',
+      "-hmoc-steward-acp",
+      "catalog/<harness>",
+      "hivemind-hosted",
+      "hosted-cli.md",
+      "HostedCreationPolicy",
+    ] as const
+
+    const INTERNAL_DEV_JARGON = [
+      "ADR-014",
+      "ADR-015",
+      "ADR-016",
+      "REQ-REL-",
+      "ACP-V2-",
+      "STEWARD_PROVIDER_RPC",
+      "SessionOwnershipRegistry",
+      "TrajectoryTransitionPlanner",
+      "mintFreshTrajectoryPipeline",
+      "lastSyncedBarrierID",
+      "stewardCompaction",
+      "ses_fsub",
+      "CS-SEC-03",
+    ] as const
+
+    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8")
+    const changelog = readFileSync(join(REPO_ROOT, "CHANGELOG.md"), "utf8")
+    const changelog070 = changelog070Section(changelog)
+    expect(changelog070.length, "CHANGELOG.md must contain a ## 0.7.0 section").toBeGreaterThan(0)
+
+    const violations: string[] = []
+    for (const relDocPath of ALL_SHIPPED_DOCS) {
+      const content = readFileSync(join(REPO_ROOT, relDocPath), "utf8")
+      for (const token of FORBIDDEN_TOKENS) {
+        if (content.includes(token)) {
+          violations.push(`${relDocPath} contains forbidden token: ${token}`)
+        }
+      }
+    }
+    if (!readme.includes('"plugins": ["-hivemind-steward-oc-devin"]')) {
+      violations.push(`README.md missing frozen plugin-id disable selector "plugins": ["-hivemind-steward-oc-devin"]`)
+    }
+    if (readme.includes("exit 2 if `devin`/`DEVIN_BIN` is absent")) {
+      violations.push("README.md states exit 2 when devin/DEVIN_BIN alone is absent instead of when neither Harness resolves")
+    }
+    expect(violations).toEqual([])
+
+    for (const relDocPath of ALL_DOC_FILES) {
+      const content = readFileSync(join(REPO_ROOT, relDocPath), "utf8")
+      for (const jargon of INTERNAL_DEV_JARGON) {
+        expect(content, `${relDocPath} contains internal dev jargon ${jargon}`).not.toContain(jargon)
+      }
+    }
+    for (const jargon of INTERNAL_DEV_JARGON) {
+      expect(changelog070, `CHANGELOG.md ## 0.7.0 contains internal dev jargon ${jargon}`).not.toContain(jargon)
+    }
+
+    // Retired hosted guidance is not current user guidance. Release history
+    // in CHANGELOG.md is exempt; the shipped user docs must not route users
+    // to a removed view command or page.
+    const HOSTED_ROUTE_RE = /(?:^|[^A-Za-z0-9_-])\/(?:devin|antigravity)(?![A-Za-z0-9_-])/
+    for (const relDocPath of ALL_DOC_FILES) {
+      const content = readFileSync(join(REPO_ROOT, relDocPath), "utf8")
+      expect(content, `${relDocPath} still guides a removed hosted view`).not.toMatch(
+        /Hosted View|hivemind-hosted|hosted-cli\.md/,
+      )
+      expect(content, `${relDocPath} still exposes a removed hosted route command`).not.toMatch(
+        HOSTED_ROUTE_RE,
+      )
+    }
+
+    expect(readme, "README.md install commands must name the shipped package").toContain(
+      INSTALL_SPEC,
+    )
+    expect(
+      readme,
+      "README.md disable directive must use the frozen plugin registration ID",
+    ).toContain('"plugins": ["-hivemind-steward-oc-devin"]')
+    expect(
+      readme,
+      "README.md installer exit 2 prerequisite must require at least one Harness, not Devin alone",
+    ).not.toContain("exit 2 if `devin`/`DEVIN_BIN` is absent")
+
+    for (const relDocPath of ALL_DOC_FILES) {
+      const content = readFileSync(join(REPO_ROOT, relDocPath), "utf8")
+      for (const retired of ["hivemind-setup", "hivemind-init", "hivemind-remedy"]) {
+        expect(content, `${relDocPath} still routes users to retired ${retired}`).not.toContain(retired)
+      }
+    }
+
+    const RETIRED_USER_SURFACES = [
+      "hivemind-settings",
+      "hivemind-doctor",
+      "hivemind-delegate",
+      "delegate-devin",
+      "devin-children",
+      "devin_session",
+      "harness_rank",
+      "delegate_approve",
+      "permissionPolicy",
+      "consent: true",
+      "autoApprove",
+      "devin-native",
+      "antigravity-native",
+    ] as const
+    for (const relDocPath of ALL_DOC_FILES) {
+      const content = readFileSync(join(REPO_ROOT, relDocPath), "utf8")
+      for (const retired of RETIRED_USER_SURFACES) {
+        expect(content, `${relDocPath} still teaches the quarantined surface ${retired}`).not.toContain(retired)
+      }
+    }
+
+    for (const relDocPath of ENGLISH_CANONICAL_DOCS) {
+      const content = readFileSync(join(REPO_ROOT, relDocPath), "utf8")
+      expect(content, `${relDocPath} still advertises the retired child_status capability`).not.toContain("child_status")
+    }
+
+    for (const relDocPath of ALL_DOC_FILES) {
+      const content = readFileSync(join(REPO_ROOT, relDocPath), "utf8")
+      for (const claim of [
+        "bundled in the package",
+        "Worker ships inside the plugin",
+        "ships as vendored package data",
+        "A fourth delegate Harness",
+        "A fifth delegate Harness",
+        "ships as a default-off preview lane",
+        "ships opt-in",
+        "`freebuff_model`",
+        "`freebuff_bin`",
+        "still reaches opt-in Harnesses",
+      ]) {
+        expect(content, `${relDocPath} still advertises quarantined Freebuff surface: ${claim}`).not.toContain(claim)
+      }
+    }
+
+    const crossHarnessPath = join(REPO_ROOT, "docs/agents/cross-harness-permissions.md")
+    if (existsSync(crossHarnessPath)) {
+      const crossHarness = readFileSync(crossHarnessPath, "utf8")
+      expect(crossHarness).toContain("Devin, Antigravity, Claude Agent ACP (`claude-acp`), Cursor (`cursor`), and GitHub Copilot (`github-copilot`)")
+      expect(crossHarness).not.toContain("| freebuff |")
+    }
+    const freebuffRefPath = join(REPO_ROOT, "docs/freebuff/README.md")
+    if (existsSync(freebuffRefPath)) {
+      const freebuffReference = readFileSync(freebuffRefPath, "utf8")
+      expect(freebuffReference).toContain("Freebuff is not registered in the MVP runtime or installer")
+      expect(freebuffReference).not.toContain("Authoritative reference index for the `freebuff` native-only Harness")
+      expect(freebuffReference).not.toContain('harness: "freebuff"')
+      expect(freebuffReference).not.toContain("Before launching the Freebuff ACP bridge")
+    }
+  })
+
+  test("docs-dynamic-version-parity: package.json, installer CLI, and user docs share the exact same version pins", () => {
+    const semverRe = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
+    expect(PKG.version).toMatch(semverRe)
+
+    const installerSrc = readFileSync(join(REPO_ROOT, "bin/hmoc-steward-acp.mjs"), "utf8")
+    const installerMatch = /^\s*const\s+VERSION\s*=\s*"([^"]+)"/m.exec(installerSrc)
+    expect(installerMatch, "bin/hmoc-steward-acp.mjs must define const VERSION").not.toBeNull()
+    expect(installerMatch?.[1]).toBe(PKG.version)
+
+    const versionedDocSpecs = [
+      {
+        file: "README.md",
+        headerPattern: /Documentation for `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
+      },
+      {
+        file: "docs/quickstart.md",
+        headerPattern: /Documentation for `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
+      },
+      {
+        file: "docs/agent-install.md",
+        headerPattern: /Documentation for `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
+      },
+      {
+        file: "docs/README.vi.md",
+        headerPattern: /Tài liệu cho `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
+      },
+      {
+        file: "docs/quickstart.vi.md",
+        headerPattern: /Tài liệu cho `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
+      },
+      {
+        file: "docs/agent-install.vi.md",
+        headerPattern: /Tài liệu cho `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
+      },
+      {
+        file: "skills/hmoc-steward-acp-onboarding/SKILL.md",
+        headerPattern: undefined,
+      },
+    ] as const
+
+    for (const { file, headerPattern } of versionedDocSpecs) {
+      const content = readFileSync(join(REPO_ROOT, file), "utf8")
+      if (headerPattern !== undefined) {
+        const headerMatch = headerPattern.exec(content)
+        expect(headerMatch, `${file} must state its documented version`).not.toBeNull()
+        expect(headerMatch?.[1], `${file} documented version must match package.json`).toBe(PKG.version)
+      }
+
+      const pinRe = new RegExp(`${PKG.name}@(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)`, "g")
+      const pins = [...content.matchAll(pinRe)].map((match) => match[1])
+      expect(pins.length, `${file} must carry at least one ${PKG.name}@<version> install pin`).toBeGreaterThanOrEqual(1)
+      for (const pin of pins) {
+        expect(pin, `${file} install pin ${PKG.name}@${pin} must match package.json ${PKG.version}`).toBe(PKG.version)
+      }
+    }
+  })
+})
+
+// Advertised runnable examples must survive the parser they document. A
+// fenced `options` object that sets a refused key — the retired
+// `harnesses.<id>.permissionPolicy` above all — makes the published config
+// unloadable, so every example in the user-facing docs is fed through the
+// real `parseSetupOptions` seam rather than re-checked by hand.
+describe("docs-advertised-plugin-options", () => {
+  // All published user docs and onboarding assets that carry plugin-options
+  // examples are fed through the real parser.
+  const OPTION_DOC_FILES = [
+    "README.md",
+    "docs/README.vi.md",
+    "docs/quickstart.md",
+    "docs/quickstart.vi.md",
+    "docs/agent-install.md",
+    "docs/agent-install.vi.md",
+    "skills/hmoc-steward-acp-onboarding/SKILL.md",
+  ] as const
+
+  const fencedJsonBlocks = (markdown: string): string[] => {
+    const blocks: string[] = []
+    const re = /^`{3,}jsonc?5?\s*\r?\n([\s\S]*?)^`{3,}\s*$/gm
+    let match: RegExpExecArray | null
+    while ((match = re.exec(markdown)) !== null) blocks.push(match[1]!)
+    return blocks
+  }
+
+  const collectOptionObjects = (value: unknown, found: Record<string, unknown>[]): void => {
+    if (Array.isArray(value)) {
+      for (const entry of value) collectOptionObjects(entry, found)
+      return
+    }
+    if (value === null || typeof value !== "object") return
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "options" && entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+        found.push(entry as Record<string, unknown>)
+        continue
+      }
+      collectOptionObjects(entry, found)
+    }
+  }
+
+  const retiredKeysInside = (value: unknown, path: string, hits: string[]): void => {
+    if (value === null || typeof value !== "object") return
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (key === "permissionPolicy") hits.push(`${path}.${key}`)
+      retiredKeysInside(entry, `${path}.${key}`, hits)
+    }
+  }
+
+  const parseFencedBlock = (block: string, file: string, index: number): unknown => {
+    const errors: ParseError[] = []
+    const parsed: unknown = parseJsonc(block, errors, { allowTrailingComma: true })
+    if (errors.length === 0) return parsed
+    const fragmentErrors: ParseError[] = []
+    const fragment: unknown = parseJsonc(`{${block}}`, fragmentErrors, { allowTrailingComma: true })
+    if (fragmentErrors.length === 0 && block.trimStart().startsWith(`"`)) return fragment
+    throw new Error(
+      `${file} advertises a malformed JSONC fenced example (block ${index + 1}) at offset ${errors[0]!.offset}`,
+    )
+  }
+
+  const advertisedOptionExamples = (markdown: string, file: string): Record<string, unknown>[] => {
+    const examples: Record<string, unknown>[] = []
+    fencedJsonBlocks(markdown).forEach((block, index) => {
+      const found: Record<string, unknown>[] = []
+      collectOptionObjects(parseFencedBlock(block, file, index), found)
+      examples.push(...found)
+    })
+    return examples
+  }
+
+  const fenced = (body: string): string => ["```jsonc", body, "```"].join("\n")
+
+  test("docs-advertised-options-parse-clean: every fenced options example in published docs parses against the real parser and carries no retired permissionPolicy key", () => {
+    const examples: { file: string; options: Record<string, unknown> }[] = []
+    for (const relDocPath of OPTION_DOC_FILES) {
+      const markdown = readFileSync(join(REPO_ROOT, relDocPath), "utf8")
+      for (const options of advertisedOptionExamples(markdown, relDocPath)) {
+        examples.push({ file: relDocPath, options })
+      }
+    }
+
+    expect(examples.length, "expected advertised options examples in published docs").toBeGreaterThanOrEqual(3)
+    for (const { file, options } of examples) {
+      const retired: string[] = []
+      retiredKeysInside(options, "options", retired)
+      expect(retired, `${file} advertises a retired option key`).toEqual([])
+      expect(
+        () => parseSetupOptions(options),
+        `${file} advertises an options example the plugin parser refuses`,
+      ).not.toThrow()
+    }
+  })
+
+  test("docs-advertised-options-jsonc-trailing-comma: a retired permissionPolicy cannot escape by hiding behind a valid JSONC trailing comma", () => {
+    const markdown = fenced(
+      `{ "plugins": [{ "options": { "harnesses": { "devin": { "bridge": true, "permissionPolicy": "ask", }, }, }, }, ] }`,
+    )
+    const examples = advertisedOptionExamples(markdown, "fixture.md")
+    expect(examples, "the trailing-comma example must be parsed, not skipped").toHaveLength(1)
+    const retired: string[] = []
+    retiredKeysInside(examples[0]!, "options", retired)
+    expect(retired).toEqual(["options.harnesses.devin.permissionPolicy"])
+  })
+
+  test("docs-advertised-options-malformed: a malformed advertised fence fails instead of being skipped", () => {
+    const markdown = fenced(`{ "plugins": [{ "options": { "harnesses": { "devin": { "bridge": true }`)
+    expect(
+      () => advertisedOptionExamples(markdown, "fixture.md"),
+      "a malformed advertised fence must fail the scan",
+    ).toThrow(/malformed JSONC fenced example/)
+  })
+})

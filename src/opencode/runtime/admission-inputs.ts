@@ -1,0 +1,383 @@
+import { isOwnedTrajectoryBinding } from "../../core/native-binding"
+import { isBridgeOwnedTool } from "../bridge/request"
+import { bridgeResultBlock } from "../inputs/pairing"
+import type { ConsumedStamp } from "../inputs/wire-text"
+import { type readConsumedStamp, planSeed, planDelivery, readBridgeResults } from "../native-inputs"
+import type { SwitchVerdict } from "../native-switch"
+import type { NativeSessionParentage } from "../../core/permission-policy"
+import { operatorInstructionsSection } from "../../operator-instructions"
+import type { NativeCreationPolicy, SessionBinding, SessionBindingRead } from "../provider-types"
+import { switchedOutKeyFor, readSessionBindingDocument } from "./binding-format"
+import { isBridgeEnabled } from "./bridge-grants"
+import { bridgePendingFor } from "./bridge-turn"
+import { CreationAdmissionRefusal } from "./creation-settings"
+import { journal } from "./journal"
+import { interruptible, stoppedError, stoppedIdle } from "./language-stream"
+import { promptProjection } from "./request-markers"
+import type { ProviderRuntime } from "./state"
+import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
+
+export const latestBarrierInHistory = (history: ConsumedStamp["history"]): string | undefined => {
+  if (!Array.isArray(history)) return undefined
+  for (let index = history.length - 1; index >= 0; index--) {
+    const row = history[index]
+    if (row?.kind === "compaction") return row.id
+  }
+  return undefined
+}
+
+export const appendSeedBridgeResults = (
+  runtime: ProviderRuntime,
+  input: {
+    readonly key: string
+    readonly bound: SessionBinding | undefined
+    readonly call: LanguageModelV3CallOptions
+    readonly plan: Extract<ReturnType<typeof planSeed>, { kind: "deliver" }>
+    readonly preservedBridgeCalls?: readonly string[]
+  },
+): Extract<ReturnType<typeof planSeed>, { kind: "deliver" }> => {
+  const { key, bound, call, plan, preservedBridgeCalls } = input
+  const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
+  if (!isBridgeEnabled(runtime.options.bridge) || ownedBound?.bridge?.enabled !== true) return plan
+  const preserved = new Set(preservedBridgeCalls ?? [])
+  const ledger = bridgePendingFor(runtime, key)
+  const results = readBridgeResults(call.prompt).filter(
+    (carrier) =>
+      isBridgeOwnedTool(carrier.toolName) &&
+      (preserved.has(carrier.callId) || ledger.pending(carrier.callId) !== undefined),
+  )
+  if (results.length === 0) return plan
+  const extraCalls = results.map((carrier) => carrier.callId)
+  const mergedBridgeCalls = [...new Set([...(plan.bridgeCalls ?? []), ...extraCalls])]
+  return {
+    ...plan,
+    text: [plan.text, ...results.map(bridgeResultBlock)].join("\n\n"),
+    bridgeCalls: mergedBridgeCalls,
+  }
+}
+
+export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
+  readonly bound: SessionBinding | undefined
+  readonly switchCause: "harness" | "model" | "compaction" | "mode" | "role-tightened" | undefined
+  readonly foreignResume: boolean
+  readonly stampRead: Extract<ReturnType<typeof readConsumedStamp>, { kind: "ok" }>
+  readonly call: LanguageModelV3CallOptions
+  readonly key: string
+  readonly release: () => void
+  readonly childSessionID: string
+  readonly signal: AbortSignal
+  readonly recoveryNote: string | undefined
+  readonly switchVerdict: SwitchVerdict
+  readonly wireModel: string | undefined
+}) => {
+  const { bound, switchCause, foreignResume, stampRead, call, key, release, childSessionID, signal, recoveryNote, switchVerdict, wireModel } = input
+  const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
+  const freshTrajectory = bound === undefined || switchCause !== undefined || foreignResume
+  let plan: ReturnType<typeof planSeed>
+  if (freshTrajectory) {
+    const seed = planSeed({
+      stamp: stampRead.stamp,
+      prompt: promptProjection(call.prompt),
+      priorCursor: bound?.consumedInputs ?? [],
+      ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
+      requireHistory: bound !== undefined,
+    })
+    plan = seed.kind === "deliver" ? appendSeedBridgeResults(runtime, { key, bound, call, plan: seed }) : seed
+  } else {
+    plan = planDelivery({
+      stamp: stampRead.stamp,
+      prompt: promptProjection(call.prompt),
+      delivered: bound?.consumedInputs ?? [],
+      ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
+      catchUp: ownedBound?.catchUpRows ?? [],
+      ...(ownedBound?.roleDelivery === undefined ? {} : { roleDelivery: ownedBound.roleDelivery }),
+      // SET-14: a bound trajectory re-delivers its frozen operator
+      // section only while its own marker is unmarked — the record's
+      // bytes, never a live fold.
+      ...(ownedBound?.operator === undefined ? {} : { operator: ownedBound.operator }),
+      ...(ownedBound?.operatorDelivery === undefined ? {} : { operatorDelivery: ownedBound.operatorDelivery }),
+      // NBR-11: the next request's actual tool-result parts continue
+      // only calls this binding's ledger still owns — unknown, stale,
+      // duplicate or cross-binding identities deliver nothing.
+      ...(isBridgeEnabled(runtime.options.bridge) && ownedBound?.bridge?.enabled === true
+        ? {
+            bridge: {
+              results: readBridgeResults(call.prompt),
+              pending: (callId: string) => runtime.bridgePendings.get(key)?.pending(callId) !== undefined,
+              owned: isBridgeOwnedTool,
+            },
+          }
+        : {}),
+    })
+  }
+  if (plan.kind === "pause") {
+    release()
+    journal(runtime, { event: "paused", reason: plan.reason, session: childSessionID, ...(switchCause === undefined ? {} : { switchCause }) })
+    // A foreign-harness takeover names the harness mismatch in the
+    // visible pause — the trajectory was never this driver's.
+    const prefix =
+      switchCause === "harness" && bound !== undefined
+        ? `harness takeover (${bound.harness} → ${runtime.options.profile.id}): `
+        : ""
+    return stoppedError(new Error(`native delegation: ${prefix}${plan.reason} — paused with no foreign effects`))
+  }
+  if (plan.kind === "idle") {
+    release()
+    return stoppedIdle(runtime, childSessionID, plan.reason)
+  }
+  // ND-34: the wire-actual leading system row won over the stamped
+  // baseline — a post-stamp mutation (e.g. another plugin's
+  // `system.unshift`) revised the epoch baseline. Delivered truthfully,
+  // journaled, never silent.
+  if (plan.baselineDiverged === true) {
+    journal(runtime, { event: "role-baseline-diverged", session: childSessionID, stampedBaseline: stampRead.stamp.role.system })
+  }
+  // The switch note below claims the prior trajectory is preserved. Make
+  // that true before the note or any foreign effect exists: copy the
+  // exact canonical row to the switched-out keyspace now, and refuse the
+  // switch by name when the copy cannot be guaranteed. This eager copy
+  // also covers the later promotion write, which skips a row this driver
+  // already preserved.
+  if (switchCause === "harness" && bound !== undefined) {
+    const preserveKey = switchedOutKeyFor(childSessionID, bound.harness, bound.foreignSessionID)
+    let previous: SessionBindingRead
+    try {
+      previous = readSessionBindingDocument(await interruptible(runtime.options.storage.get(key), signal))
+      if (previous.kind !== "ok") {
+        throw new Error(`the replaced row is ${previous.kind}`)
+      }
+      // A row already preserved at this exact trajectory key is immutable
+      // history — retain it verbatim rather than overwrite it.
+      const existing = await interruptible(runtime.options.storage.get(preserveKey), signal)
+      if (existing === undefined) await interruptible(runtime.options.storage.set(preserveKey, previous.record), signal)
+    } catch (error) {
+      release()
+      const detail = error instanceof Error ? error.message : String(error)
+      journal(runtime, {
+        event: "switch", outcome: "preserve-refused", session: childSessionID,
+        replacedHarness: bound.harness, harness: runtime.options.profile.id, key: preserveKey,
+      })
+      return stoppedError(
+        new Error(`native delegation: harness switch ${bound.harness} -> ${runtime.options.profile.id} cannot preserve ${preserveKey} — refused before any foreign effects (${detail})`),
+      )
+    }
+    runtime.preservedCanonicalSwitches.add(preserveKey)
+    journal(runtime, {
+      event: "switch", outcome: "preserved", session: childSessionID,
+      replacedHarness: bound.harness, harness: runtime.options.profile.id, key: preserveKey,
+    })
+  }
+  // Continuity: a harness switch is disclosed on the turn that performs it.
+  // Switching back also states "new trajectory started": the preserved
+  // row is a record only and is never resumed in this MVP.
+  const switchNote = switchCause === "harness" && bound !== undefined
+    ? `[switched] harness ${bound.harness} -> ${runtime.options.profile.id}; new trajectory started, prior trajectory preserved`
+    : undefined
+  const driverNotes = [
+    ...(recoveryNote === undefined ? [] : [recoveryNote]),
+    ...(switchNote === undefined ? [] : [switchNote]),
+  ]
+  // MH-63: a deliberate `#variant` resolving to the bound trajectory's
+  // current state acknowledges its actual resolution — the requested
+  // variant, the resolved outcome and the evidence — rather than
+  // replaying a frozen receipt or saying nothing at all.
+  if (switchVerdict.kind === "none" && switchVerdict.outcome !== undefined) {
+    const resolved = switchVerdict.outcome
+    const evidence =
+      resolved.kind === "substituted"
+        ? `substituted "${resolved.substitution}"`
+        : resolved.kind === "alias"
+          ? `alias via "${resolved.aliasSource}"`
+          : "exact"
+    const effort = resolved.effortViaFacet ?? resolved.resolvedEffort
+    driverNotes.push(
+      `[switched] selection "${wireModel ?? "?"}" resolved "${resolved.wireModelId}" (${evidence}${effort === undefined ? "" : `; effort "${effort}"`}) — already applied on the bound trajectory`,
+    )
+  }
+  // Each bridge result the plan carried is delivered exactly once; the
+  // ledger settles it before the sent marker commits the prompt.
+  for (const callId of plan.bridgeCalls ?? []) bridgePendingFor(runtime, key).settle(callId, "delivered")
+  const text = plan.text
+  const sourceMessageID = plan.consumedInputs.at(-1) ?? stampRead.stamp.rows.at(-1)?.id ?? `msg_${childSessionID}`
+
+  // REQ-HARN-14 amended: the queued rows THIS admission serves are the
+  // ones whose planted prompt texts appear in this turn's delivered
+  // delta — call-identity matching, never positional. Their planted
+  // selections mediate like the verified claim below (the claim wins
+  // over the unverified header), and `consume` removes exactly those
+  // rows once the sent marker commits the folded prompt.
+  const deliveredIds = new Set(plan.consumedInputs.filter((id) => !(bound?.consumedInputs ?? []).includes(id)))
+  const served = runtime.options.servedCalls?.(
+    childSessionID,
+    stampRead.stamp.rows
+      .filter((row) => deliveredIds.has(row.id) && row.kind === "user")
+      .map((row) => row.text),
+  )
+  const explicitModel = served?.matched.find((row) => row.selection !== undefined)?.selection ?? wireModel
+
+  return { kind: "ready" as const, freshTrajectory, plan, driverNotes, text, sourceMessageID, deliveredIds, served, explicitModel }
+}
+
+export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
+  readonly freshTrajectory: boolean
+  readonly bound: SessionBinding | undefined
+  readonly key?: string
+  readonly childSessionID: string
+  readonly requestTag: string | undefined
+  readonly parentage: Exclude<NativeSessionParentage, { kind: "unknown" }>
+  readonly explicitModel: string | undefined
+  readonly plan: Extract<ReturnType<typeof planSeed>, { kind: "deliver" }>
+  readonly preservedBridgeCalls?: readonly string[]
+  readonly stampRead: Extract<ReturnType<typeof readConsumedStamp>, { kind: "ok" }>
+  readonly call: LanguageModelV3CallOptions
+  readonly text: string
+  readonly switchVerdict: SwitchVerdict
+  readonly requestedModel: string | undefined
+  readonly release: () => void
+}) => {
+  const { freshTrajectory, bound, childSessionID, requestTag, parentage, explicitModel, stampRead, call, switchVerdict, requestedModel, release } = input
+  let { plan, text } = input
+  let prefetchedCreationPolicy: { readonly policy?: NativeCreationPolicy; readonly error?: unknown } | undefined
+  if (freshTrajectory && runtime.options.creationPolicy !== undefined) {
+    // A bound child's fresh trajectory (switch verdict or
+    // foreignResume) reaches this consume with no planted claim —
+    // the context hook only plants for unbound checkpoints. The
+    // composed seam plants the new generation's claim here, inside
+    // the same admission window and before any foreign write; its
+    // failure propagates pre-spawn, never deferred into a minted
+    // session that must refuse.
+    // The replant re-asserts this trajectory generation's claim on
+    // every bound fresh-trajectory admission. The cell's request
+    // provenance — never a post-hoc checkpoint reconstruction —
+    // discriminates: this request's own plant stands (consumed, never
+    // replaced), a live rival's row refuses named, an abandoned row
+    // retires so the authorized replant lands.
+    if (bound !== undefined) await runtime.options.freshTrajectoryPolicy?.(childSessionID, requestTag)
+    try {
+      const policy =
+        typeof runtime.options.creationPolicy === "function"
+          ? await runtime.options.creationPolicy(childSessionID, requestTag)
+          : runtime.options.creationPolicy
+      const configuredModel = policy?.model !== undefined
+      if (policy?.thinking !== undefined && runtime.options.profile.thinkingFacet === false &&
+        (parentage.kind !== "child" || bound !== undefined || explicitModel !== undefined || !configuredModel)) {
+        journal(runtime, {
+          event: "thinking-reject",
+          childSession: childSessionID,
+          foreignSession: "",
+          requested: policy.thinking,
+          reason: "profile has no thinking facet",
+        })
+        throw new CreationAdmissionRefusal(
+          `native delegation: thinking '${policy.thinking}' requested for child ${childSessionID} failed creation admission — profile has no thinking facet`,
+        )
+      }
+      prefetchedCreationPolicy = { policy }
+    } catch (err) {
+      // A clean catalog refusal rethrows pre-spawn verbatim — the
+      // record never exists and the child stays retryable. Internal
+      // refusals arrive typed (`CreationAdmissionRefusal`); external
+      // policy throwers have no access to that class, so the legacy
+      // refusal vocabulary remains their channel (the retired-thinking
+      // gate's `thinking-refused` text, REQ-SETUP-13). Every other
+      // fault defers: the engine/session ordering stays unchanged (a
+      // local spawn failure still preempts), and `admitInitSettings`
+      // rethrows the deferred error inside the marked-record path —
+      // the bound identity persists with `creationRefusal` stamped,
+      // never as a silently-usable marker.
+      if (
+        err instanceof CreationAdmissionRefusal ||
+        /thinking-refused|retired.*thinking|profile has no thinking facet/i.test(
+          err instanceof Error ? err.message : String(err),
+        )
+      ) {
+        throw err
+      }
+      prefetchedCreationPolicy = { error: err }
+    }
+  }
+
+  // SET-14 (REQ-SETUP-27): the fresh trajectory's operator section
+  // freezes HERE — the creation policy's own frozen fold — and lands
+  // on the admitted row before any send, so a later bound turn either
+  // replays the same frozen bytes once (lost marker) or none (marked).
+  // When the dialect delivers systemPrompt via session/new `_meta`, omit
+  // duplicating the operator section in Turn 1 user prompt `text`.
+  const promptRows = promptProjection(call.prompt)
+  const baselineSystem = promptRows[0]?.role === "system" ? promptRows[0].text : ""
+  const roleParts = [baselineSystem, ...stampRead.stamp.role.updates].filter((part) => part.trim() !== "")
+  const roleSystemText = roleParts.length > 0 ? roleParts.join("\n\n") : undefined
+  const operatorSection = freshTrajectory ? operatorInstructionsSection(prefetchedCreationPolicy?.policy?.instructions) : undefined
+  const deliversOperatorViaSessionMeta =
+    operatorSection !== undefined && runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined
+  if (operatorSection !== undefined && !deliversOperatorViaSessionMeta) {
+    const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
+    const withOperator = planSeed({
+      stamp: stampRead.stamp,
+      prompt: promptRows,
+      priorCursor: bound?.consumedInputs ?? [],
+      ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
+      requireHistory: bound !== undefined,
+      operator: operatorSection,
+    })
+    if (withOperator.kind === "deliver") {
+      const seededPlan = input.key !== undefined
+        ? appendSeedBridgeResults(runtime, {
+          key: input.key,
+          bound,
+          call,
+          plan: withOperator,
+          ...(input.preservedBridgeCalls === undefined ? {} : { preservedBridgeCalls: input.preservedBridgeCalls }),
+        })
+        : withOperator
+      plan = seededPlan
+      text = seededPlan.text
+    }
+  }
+
+  // NBR-06 seed guard: a fresh trajectory's first prompt is its seeded
+  // transcript — sized against the TIGHTEST verifiable bound before any
+  // foreign session exists. Operator overrides name the selected
+  // artifact; evidence rows (documented or learned overflow) name the
+  // selected model. An absent bound is unknown, not safe-infinite —
+  // but it cannot pause on its own. ND-55: a bound turn carrying
+  // catch-up context is the same context delivery — same guard.
+  if (freshTrajectory || (plan.catchUpRows ?? []).length > 0) {
+    // F3: evidence keys on the reconciled TARGET artifact when the
+    // verdict resolved one — never the raw requested alias. A bound
+    // turn never re-runs creation admission: a static policy's
+    // configured limits still bound the catch-up delivery, while a
+    // function policy stays a creation-time hook.
+    const boundPolicy = prefetchedCreationPolicy?.policy ??
+      (freshTrajectory || typeof runtime.options.creationPolicy === "function" || runtime.options.creationPolicy === undefined
+        ? undefined
+        : runtime.options.creationPolicy)
+    // A function policy resolves only at creation admission — a bound
+    // catch-up delivery cannot consult its limits, so the skipped bound
+    // is journaled rather than silently absent.
+    if (!freshTrajectory && typeof runtime.options.creationPolicy === "function") {
+      journal(runtime, { event: "catch-up-bound-skipped", session: childSessionID, reason: "function-policy" })
+    }
+    const seedBound = await runtime.switchSupport.seedContextBound(
+      childSessionID,
+      (switchVerdict.kind === "switch" ? switchVerdict.resolvedModel : undefined) ?? explicitModel ?? requestedModel,
+      boundPolicy,
+    )
+    const estimate = Math.ceil(plan.text.length / 4)
+    if (seedBound !== undefined && estimate > seedBound.tokens) {
+      release()
+      journal(runtime, {
+        event: "paused",
+        reason: `oversized-transcript-seed-${seedBound.source}`,
+        session: childSessionID,
+        estimate,
+        bound: seedBound.tokens,
+      })
+      return stoppedError(
+        new Error(`native delegation: transcript seed for ${childSessionID} is ~${estimate} tokens against a ${seedBound.tokens}-token ${seedBound.source} bound — paused with no foreign effects`),
+      )
+    }
+  }
+
+  return { kind: "ready" as const, prefetchedCreationPolicy, operatorSection, roleSystemText, plan, text }
+}

@@ -1,0 +1,27 @@
+{
+  "kind": "observed-install",
+  "observedAt": "2026-10-24",
+  "artifactLine": "antigravity-acp",
+  "version": "1.4.3",
+  "platform": "darwin-arm64",
+  "registryCommit": "8770ebd64bc41c175e5eeca90270ca9fa2dc14c0",
+  "url": "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.4.3-darwin-arm64.zip",
+  "archive": {
+    "sha256": "c57db0a9b8b712daa9c3c17cdb990a61842ea569f279e8bd79d7aa85a303b20b",
+    "digestSource": "registry-published sha256 (agentclientprotocol/registry @ 8770ebd), verified by download"
+  },
+  "executable": "~/.local/share/hmoc-steward-acp/antigravity-acp/1.4.3/agy_acp_server.par",
+  "members": [
+    {
+      "name": "agy_acp_server.par",
+      "realpath": "~/.local/share/hmoc-steward-acp/antigravity-acp/1.4.3/agy_acp_server.par",
+      "sha256": "1251927db3e21f3d693fd042d6890d82f65eb00587e97f1f3d8f0d798e7f0954"
+    },
+    {
+      "name": "localharness_external",
+      "realpath": "~/.local/share/hmoc-steward-acp/antigravity-acp/1.4.3/localharness_external",
+      "sha256": "9e8fdc6e20a3262ca0a771850ca4a8414ca839a642cc964ec5c547cc2c33c200"
+    }
+  ],
+  "note": "Project-owned observed-install receipt for the non-managed Antigravity ACP 1.4.3 selection: archive digest is the registry-published sha256, member digests recomputed from the installed bytes on 2026-10-24. The plugin-owned managed store (~/.local/share/opencode/hivemind-steward-oc-devin/antigravity-acp/**) is untouched; the doctor's consent-gated managed install remains the activation path. Not runtime proof."
+}

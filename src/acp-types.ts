@@ -1,0 +1,391 @@
+import type { CatalogBinaryStamp } from "./core/catalog-evidence"
+import type { LaunchSpec } from "./launch-resolution"
+import type { ProcessOwnership } from "./process-ownership"
+import { TERMINAL_FAILURE_CLASSES } from "./wire-dialect"
+import type {
+  ErrorRefinement,
+  FailureClass,
+  PromptWireMeta,
+  SecurityWarning,
+  SessionVendorCatalog,
+  UpdateMeta,
+  WireDialect,
+  WireObservation,
+} from "./wire-dialect"
+
+export interface AvailableCommand {
+  readonly name: string
+  readonly description?: string
+  readonly input?: { readonly hint?: string }
+}
+
+export interface SessionUpdate {
+  readonly sessionUpdate: string
+  readonly content?: {
+    readonly type?: string
+    readonly text?: string
+    readonly name?: string
+    readonly uri?: string
+    readonly mimeType?: string
+  }
+  readonly availableCommands?: ReadonlyArray<AvailableCommand>
+  readonly toolCallId?: string
+  readonly title?: string
+  readonly status?: string
+  readonly kind?: string
+  readonly rawInput?: unknown
+  readonly rawOutput?: unknown
+  readonly locations?: ReadonlyArray<{ readonly path?: string; readonly line?: number }>
+  readonly entries?: ReadonlyArray<{ readonly content?: string; readonly priority?: string; readonly status?: string }>
+  readonly currentModeId?: string
+  readonly configOptions?: ReadonlyArray<ConfigOption>
+  readonly compactionId?: string
+  readonly summary?: string
+  readonly error?: string | null
+  readonly [key: string]: unknown
+}
+
+export interface ConfigOptionChoice {
+  readonly value: string
+  readonly name: string
+  readonly description?: string
+}
+
+export interface ConfigOption {
+  readonly id: string
+  readonly name: string
+  readonly category?: string
+  readonly type?: string
+  readonly currentValue?: string
+  readonly options?: ReadonlyArray<ConfigOptionChoice>
+}
+
+export interface SessionMode {
+  readonly id: string
+  readonly name?: string
+}
+
+export interface NewSessionResult {
+  readonly sessionId: string
+  readonly modes?: { readonly currentModeId?: string; readonly availableModes?: ReadonlyArray<SessionMode> }
+  readonly configOptions?: ReadonlyArray<ConfigOption>
+  readonly vendorCatalog?: SessionVendorCatalog
+  readonly vendorCatalogStatus?: "malformed"
+  // Standard ACP `_meta` carrier — the only standard place vendor
+  // extensions may live on a session result. `null` on the wire stays `null`.
+  readonly _meta?: AcpJsonObject | null
+}
+
+export type LoadSessionResult = Omit<NewSessionResult, "sessionId">
+
+export interface SessionDescriptor {
+  readonly sessionId: string
+  readonly title: string
+  readonly cwd?: string
+  readonly updatedAt?: string
+  readonly createdAt?: string
+  readonly isLocked: boolean
+  readonly lockHolderPid?: number
+  readonly requestingTabId?: string
+}
+
+export interface SessionListResult {
+  readonly sessions: ReadonlyArray<SessionDescriptor>
+  readonly nextCursor?: string
+}
+
+export type PromptContent =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "resource_link"; readonly uri: string; readonly name: string; readonly mimeType?: string }
+
+export interface PermissionRequestParams {
+  readonly sessionId: string
+  readonly toolCall?: {
+    readonly toolCallId?: string
+    readonly name?: string
+    readonly title?: string
+    readonly kind?: string
+    readonly rawInput?: unknown
+    readonly locations?: ReadonlyArray<{ readonly path?: string; readonly line?: number }>
+    readonly content?: ReadonlyArray<unknown> | null
+    readonly _meta?: unknown
+  }
+  readonly options?: ReadonlyArray<PermissionOption>
+  // The JSON-RPC id of this `session/request_permission` delivery — set by
+  // the client, never sent on the wire. A redelivery of the same gated
+  // action carries a fresh id, so consumers that dedupe must key on
+  // `toolCall.toolCallId` instead; this exists for wire-log correlation.
+  readonly requestId?: string | number
+}
+
+export interface PromptOutcome extends PromptWireMeta {
+  // ACP v1 declares `PromptResponse.stopReason` REQUIRED, so absence is a
+  // peer protocol violation — representable here, never invented. A default
+  // value would fabricate a completion the wire never carried.
+  readonly stopReason?: string
+  readonly text: string
+  readonly thoughts: string
+  // Standard ACP `_meta` carrier on the prompt response.
+  readonly _meta?: AcpJsonObject | null
+}
+
+export interface AcpClientFsCapabilities {
+  readonly readTextFile?: boolean
+  readonly writeTextFile?: boolean
+}
+
+export interface AcpClientCapabilities {
+  readonly fs?: AcpClientFsCapabilities
+  readonly plan?: boolean
+  readonly subagents?: boolean
+}
+
+export interface ReadTextFileParams {
+  readonly sessionId: string
+  readonly path: string
+  readonly line?: number | null
+  readonly limit?: number | null
+}
+
+export interface ReadTextFileResult {
+  readonly content: string
+}
+
+export interface WriteTextFileParams {
+  readonly sessionId: string
+  readonly path: string
+  readonly content: string
+}
+
+export type WriteTextFileResult = Record<string, never>
+
+export interface ElicitationRequestParams {
+  readonly sessionId: string
+  readonly message: string
+  readonly requestedSchema?: Readonly<Record<string, unknown>>
+  readonly requestId?: number | string
+}
+
+export interface AcpEvents {
+  // `meta` is the dialect's typed read of `update._meta` — vendor keys never
+  // cross the client seam.
+  readonly onUpdate?: (sessionId: string, update: SessionUpdate, meta: UpdateMeta) => void
+  // Produced kinds: `{outcome:"selected",optionId}`, `{outcome:"cancelled"}`,
+  // or the ND-43 mediation-outage sentinel `{outcome:"error",reason,message}`
+  // which the handler answers as one JSON-RPC `-32603`. Anything else fails
+  // closed to `cancelled` via `wirePermissionOutcome`.
+  readonly onPermission?: (params: PermissionRequestParams) => Promise<unknown>
+  readonly onElicitation?: (params: ElicitationRequestParams) => Promise<unknown>
+  readonly onReadTextFile?: (params: ReadTextFileParams) => Promise<ReadTextFileResult>
+  readonly onWriteTextFile?: (params: WriteTextFileParams) => Promise<WriteTextFileResult | void>
+  // Typed extension observations (turn stats, agent stopped, output lines)
+  // produced by the dialect's notification hook.
+  readonly onObservation?: (observation: WireObservation) => void
+  readonly onAvailableCommands?: (sessionId: string, commands: ReadonlyArray<AvailableCommand>) => void
+  readonly onCompactionUpdate?: (sessionId: string, update: SessionUpdate) => void
+  readonly onCompactionSummaryChunk?: (sessionId: string, update: SessionUpdate) => void
+  // Raw method passthrough — diagnostics/fixtures only; consumers must not
+  // branch on raw vendor method names.
+  readonly onNotification?: (method: string, params: unknown) => void
+}
+
+export interface AcpOptions {
+  readonly argv: readonly string[]
+  readonly cwd: string
+  readonly env?: Record<string, string>
+  readonly autoApprove: boolean
+  readonly requestTimeoutMs?: number
+  readonly events?: AcpEvents
+  readonly clientCapabilities?: AcpClientCapabilities
+  // The bound Harness's wire dialect — required: a neutral ACP surface that
+  // silently defaulted to one vendor would recreate the REQ-HARN-18 leak.
+  readonly dialect: WireDialect
+  // The bound Harness's launch contract — when present, spawn resolves a
+  // bare command through its declared fallback candidates and names the
+  // declared envOverride in launch-failure evidence.
+  readonly spec?: LaunchSpec
+  // The resolved binary fact this engine was spawned against (MH-28 S-2):
+  // catalog-evidence rows stamp exactly this scope — never a later
+  // re-resolution and never a document-inherited claim.
+  readonly acpBinaryProvenance?: CatalogBinaryStamp
+  // The process-ownership seam this spawn records into and closes through
+  // (MH-46). Tests inject a store-rooted instance; production resolves the
+  // shared singleton.
+  readonly ownership?: ProcessOwnership
+  // Pre-resolved verified Windows command processor (cmd.exe) pinned during
+  // preflight when launching a .cmd/.bat wrapper.
+  readonly commandProcessor?: string
+}
+
+// MH-45 bare-ask context (Devin wire witness): a session/request_permission
+// toolCall may carry only {toolCallId,_meta}. Facts observed on
+// tool_call/tool_call_update during THIS session's in-flight prompt enrich a
+// later bare ask on the same session — wire fields always win per field,
+// terminal statuses evict, and the settled/cancelled prompt or closed client
+// clears its slice. Writes happen only while a prompt owns the session, so a
+// session/load replay never arms a live ask and ids never cross sessions.
+export interface ToolCallFact {
+  readonly title?: string
+  readonly kind?: string
+  readonly rawInput?: unknown
+  readonly locations?: ReadonlyArray<{ readonly path?: string; readonly line?: number }>
+  readonly content?: ReadonlyArray<unknown> | null
+}
+
+export interface PendingRequest {
+  readonly method: string
+  readonly resolve: (value: unknown) => void
+  readonly reject: (error: Error) => void
+  readonly timer: ReturnType<typeof setTimeout> | undefined
+  readonly onSettled?: () => void
+}
+
+// Wire-error taxonomy: the dialect refines `error.data` into typed fields
+// (`errorKind` stays as raw provenance only, `userMessage`, `lockHolderPid`,
+// vendor `retryable`) plus a normalized `failureClass` — the raw wire keys
+// never cross into the lane (REQ-ERR-01, REQ-HARN-02).
+export class AcpError extends Error {
+  readonly code: number
+  readonly wireMessage: string
+  readonly errorKind?: string
+  readonly userMessage?: string
+  readonly lockHolderPid?: number
+  readonly retryable: boolean
+  readonly failureClass: FailureClass
+  readonly terminal: boolean
+  readonly data?: Readonly<Record<string, unknown>>
+  readonly operation?: "connect" | "new" | "load" | "prompt" | "mode" | "model"
+  readonly permanentFailure?: "authentication required" | "unsupported operation" | "invalid request"
+  // FB-04: the owning dialect's positive verdict that a load failed because
+  // the conversation is missing here, not because another account/store owns
+  // it. Absent unless the dialect that speaks that wire declared it.
+  readonly loadFailure?: "not-found"
+
+  constructor(
+    code: number,
+    message: string,
+    data: Record<string, unknown> | undefined,
+    method: string | undefined,
+    dialect: WireDialect,
+    refinementOverride?: ErrorRefinement,
+  ) {
+    super(`${dialect.id} acp ${code}: ${message}`)
+    this.name = "AcpError"
+    this.code = code
+    this.wireMessage = message
+    this.data = data
+    this.permanentFailure = code === -32000 ? "authentication required"
+      : code === -32601 ? "unsupported operation"
+        : code === -32600 || code === -32602 ? "invalid request" : undefined
+    this.operation = method === "initialize" ? "connect"
+      : method === "session/new" ? "new"
+        : method === "session/load" || method === "session/resume" ? "load"
+          : method === "session/prompt" ? "prompt"
+            : method === "session/set_mode" ? "mode"
+              : method === "session/set_config_option" ? "model" : undefined
+    const refine = refinementOverride ?? (
+      dialect.refineError !== undefined
+        ? dialect.refineError({ code, message, data })
+        : (data === undefined ? {} : dialect.errorData?.(data) ?? {})
+    )
+    // Structured `dialect.errorData` kinds outrank generic RPC codes, whereas
+    // `dialect.refineError` (message/payload heuristics) never overrides
+    // authoritative `-32000` / `-32600..2` `codeClass`.
+    const codeClass: FailureClass | undefined = code === -32000 ? "auth"
+      : code === -32601 || code === -32600 || code === -32602 ? "invalid" : undefined
+    if (refine.rawKind !== undefined) this.errorKind = refine.rawKind
+    if (refine.userMessage !== undefined) this.userMessage = refine.userMessage
+    if (refine.lockHolderPid !== undefined) this.lockHolderPid = refine.lockHolderPid
+    if (refine.loadFailure !== undefined) this.loadFailure = refine.loadFailure
+    this.retryable = data?.["retryable"] === true || refine.retryable === true
+    const refinedClass = refinementOverride === undefined && codeClass !== undefined && dialect.refineError !== undefined
+      ? codeClass
+      : refine.failureClass ?? codeClass
+    this.failureClass = refinedClass ?? (this.retryable ? "retryable" : "unknown")
+    this.terminal = codeClass !== undefined || TERMINAL_FAILURE_CLASSES.has(this.failureClass)
+  }
+
+  static fromQuotaStopReason(stopReason: string, dialect: WireDialect): AcpError {
+    return new AcpError(
+      -32011,
+      `Prompt stopped with ${stopReason}`,
+      undefined,
+      "session/prompt",
+      dialect,
+      { rawKind: stopReason, failureClass: "quota", retryable: false },
+    )
+  }
+}
+
+export interface PendingPrompt {
+  chunks: string[]
+  thoughts: string[]
+}
+
+export interface PermissionOption {
+  readonly optionId?: string
+  readonly id?: string
+  readonly name?: string
+  readonly kind?: string
+  readonly _meta?: unknown
+  readonly securityWarning?: SecurityWarning
+}
+
+export { asPlainRecord as asRecord } from "./protocol/plain-record"
+
+export const asString = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined)
+export const asNumber = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined)
+export const asBoolean = (value: unknown): boolean | undefined => (typeof value === "boolean" ? value : undefined)
+
+
+export interface ToolDiff {
+  readonly type: "diff"
+  readonly path: string
+  readonly oldText?: string | null
+  readonly newText: string
+}
+
+export type ToolBlock = { readonly type: "text"; readonly text: string } | ToolDiff
+
+
+export type AcpJson = null | string | number | boolean | AcpJson[] | { [key: string]: AcpJson }
+export type AcpJsonObject = { [key: string]: AcpJson }
+
+// SET-02 (REQ-SETUP-06): the initialize response is the bounded probe
+// tier's only payload. It is parsed once at the wire seam into typed sparse
+// data — every absent or wrong-typed field stays absent, never guessed;
+// `meta` carries the raw `_meta` record verbatim so a caller can label
+// vendor extensions without this module knowing them.
+export interface InitializeAgentInfo {
+  readonly name?: string
+  readonly title?: string
+  readonly version?: string
+}
+
+export interface InitializeAuthMethod {
+  readonly id: string
+  readonly name?: string
+  readonly description?: string
+}
+
+export interface InitializeResult {
+  readonly protocolVersion?: number
+  readonly agentInfo?: InitializeAgentInfo
+  readonly agentCapabilities?: AcpJsonObject
+  // Vendor `_meta` keys found inside the capabilities subtree: path + value
+  // shape only — the payloads themselves are stripped at this boundary and
+  // never ride the typed result (a vendor can place secrets under `_meta`).
+  readonly capabilitiesMeta?: readonly { readonly key: string; readonly shape: "record" | "array" | "scalar" }[]
+  readonly authMethods?: readonly InitializeAuthMethod[]
+  readonly meta?: AcpJsonObject
+}
+
+
+export interface ForeignToolUpdate {
+  readonly event: "call" | "update"
+  readonly toolCallId: string
+  readonly name?: string
+  readonly status?: string
+  readonly data: AcpJsonObject
+}
+

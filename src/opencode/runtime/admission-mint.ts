@@ -1,0 +1,493 @@
+import { isOwnedTrajectoryBinding } from "../../core/native-binding"
+import { readAuthState, recordAuthState } from "../harness-auth-state"
+import type { planSeed, readConsumedStamp } from "../native-inputs"
+import { evaluateVendorPlanModeStage, isPlanAgentScope, isPrimaryModeAgent } from "../../core/mode-policy"
+import { assertNever, type NativeScopePolicy, type NativeSessionParentage } from "../../core/permission-policy"
+import type { CanonicalHarnessSession, NativeCreationPolicy, OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
+import type { AdmissionBindingCursor, connectAdmissionEngine } from "./admission-engine"
+import { readSessionBindingDocument, switchedOutKeyFor } from "./binding-format"
+import { persistBinding, readSessionBinding } from "./binding-storage"
+import { boundSelectionFor, isBridgeEnabled, mintBridgeGrant, bridgeSeedText } from "./bridge-grants"
+import { retireBridgeLedger } from "./bridge-turn"
+import { recordCatalogObservation } from "./catalog-evidence"
+import { learnSession } from "./catalog-state"
+import { detectForeignCompactionCapability } from "./compaction-sync"
+import { creationProvenance, admitInitSettings, CreationAdmissionRefusal } from "./creation-settings"
+import { reportAuthStateWriteFailure, notifyAuthEpochAdvance } from "./engine-auth"
+import { TrajectoryAdmissionRefusal, observedServingVersion } from "./engine-policy"
+import { evictForeignBinding } from "./foreign-subagents"
+import { journal } from "./journal"
+import { interruptible } from "./language-stream"
+import { closeSessionMcpBridge, openRuntimeSessionMcpBridge } from "./mcp-bridge-session"
+import { failoverInitOnQuota } from "./quota-failover"
+import { promptProjection } from "./request-markers"
+import type { ProviderRuntime } from "./state"
+import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
+
+export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
+  readonly plan: Extract<ReturnType<typeof planSeed>, { kind: "deliver" }>
+  readonly parentage: Exclude<NativeSessionParentage, { kind: "unknown" }>
+  readonly isSwitch: boolean
+  readonly pendingSwitchKey: string
+  readonly signal: AbortSignal
+  readonly childSessionID: string
+  readonly bound: SessionBinding | undefined
+  readonly foreignResume: boolean
+  readonly key: string
+  readonly admittedPolicy: NativeScopePolicy
+  readonly operatorSection: OwnedTrajectoryBinding["operator"]
+  readonly roleSystemText?: string
+  readonly call?: LanguageModelV3CallOptions
+  readonly stampRead?: Extract<ReturnType<typeof readConsumedStamp>, { kind: "ok" }>
+  readonly switchCause: "harness" | "model" | "compaction" | "mode" | "role-tightened" | undefined
+  readonly targetKey: string
+  readonly requestedModel: string | undefined
+  readonly explicitModel: string | undefined
+  readonly prefetchedCreationPolicy: { readonly policy?: NativeCreationPolicy; readonly error?: unknown } | undefined
+  readonly requestTag: string | undefined
+  readonly digest: string
+  readonly text: string
+  readonly driverNotes: string[]
+  readonly cursor: AdmissionBindingCursor
+  readonly forkParentSessionID?: string
+  readonly serving: Awaited<ReturnType<typeof connectAdmissionEngine>>
+  readonly qualifiesUnrestrictedPin?: (servingEngine: Pick<CanonicalHarnessSession, "provenance">) => boolean
+  readonly initialBindingFields?: {
+    readonly currentModeAgent?: string
+    readonly lastSyncedBarrierID?: string
+    readonly promotedFromForeignObserved?: boolean
+  }
+}): Promise<{ readonly sent: OwnedTrajectoryBinding; readonly prior: OwnedTrajectoryBinding; readonly effectiveModel: string | undefined; readonly text: string }> => {
+  const { plan, parentage, isSwitch, pendingSwitchKey, signal, childSessionID, bound, foreignResume, key,
+    admittedPolicy, operatorSection, switchCause, targetKey, requestedModel, explicitModel,
+    prefetchedCreationPolicy, requestTag, digest, text, driverNotes, cursor, forkParentSessionID, serving } = input
+  const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
+  const { session } = serving
+  const hostSessionId = isSwitch ? targetKey : childSessionID
+  if (isSwitch) {
+    // The fresh candidate's writes land under pending-switch/ — any row
+    // still occupying the key (a deferred foreign-harness leftover; no
+    // same-harness row survives the reconcile) would be overwritten
+    // unconditionally. Preserve the occupant to switched-out/ before
+    // any foreign work — the same contract the harness-switch
+    // admission holds; an unreadable occupant or a failed preserve
+    // refuses the mint with nothing lost.
+    const occupant = readSessionBindingDocument(await interruptible(runtime.options.storage.get(pendingSwitchKey), signal))
+    if (occupant.kind === "corrupt") {
+      throw new Error(`native delegation: switch mint for ${childSessionID} cannot read the pending row it would replace — refused before any foreign effects`)
+    }
+    if (occupant.kind === "ok") {
+      const pendingPreserveKey = switchedOutKeyFor(childSessionID, `pending-${occupant.binding.harness}`, occupant.binding.foreignSessionID)
+      try {
+        const existing = await interruptible(runtime.options.storage.get(pendingPreserveKey), signal)
+        if (existing === undefined) await interruptible(runtime.options.storage.set(pendingPreserveKey, occupant.record), signal)
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        journal(runtime, {
+          event: "switch", outcome: "preserve-refused", session: childSessionID,
+          replacedHarness: occupant.binding.harness, harness: runtime.options.profile.id, key: pendingPreserveKey,
+        })
+        throw new Error(`native delegation: switch mint for ${childSessionID} cannot preserve ${pendingPreserveKey} — refused before any foreign effects (${detail})`)
+      }
+      journal(runtime, { event: "pending-switch-preserved", session: childSessionID, reason: "foreign-leftover-overwrite", harness: occupant.binding.harness })
+    }
+  }
+  // A fresh foreign trajectory under the canonical key retires the dead
+  // incarnation's ledger before the new session exists — its calls can
+  // never answer into the recreated conversation.
+  if (!isSwitch && (bound === undefined || foreignResume)) retireBridgeLedger(runtime, key, ownedBound?.bridge?.nonce)
+  runtime.sessionBridge?.unbind(hostSessionId)
+  const mcp = await openRuntimeSessionMcpBridge(runtime, session, {
+    bridgeKey: hostSessionId,
+    parentSessionID: childSessionID,
+  })
+  const closeOpenedMcp = async (): Promise<void> => {
+    if (mcp.bridge === undefined) return
+    if (runtime.mcpBridges.get(hostSessionId) === mcp.bridge) {
+      await closeSessionMcpBridge(runtime, hostSessionId)
+    } else {
+      await mcp.bridge.close().catch(() => {})
+    }
+  }
+  const derivedRoleSystemText =
+    input.roleSystemText ??
+    (() => {
+      if (input.call === undefined && input.stampRead === undefined) return undefined
+      const rows = input.call === undefined ? [] : promptProjection(input.call.prompt)
+      const baseline = rows[0]?.role === "system" ? rows[0].text : ""
+      const parts = [baseline, ...(input.stampRead?.stamp.role.updates ?? [])].filter((part) => part.trim() !== "")
+      return parts.length > 0 ? parts.join("\n\n") : undefined
+    })()
+  const systemPromptParts = [derivedRoleSystemText, operatorSection?.text].filter(
+    (part): part is string => part !== undefined && part.trim() !== "",
+  )
+  const systemPromptForMeta =
+    runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined && systemPromptParts.length > 0
+      ? systemPromptParts.join("\n\n")
+      : undefined
+  const operatorDeliveredViaMeta =
+    operatorSection !== undefined && runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined
+  const newSessionInput =
+    mcp.mcpServers !== undefined || systemPromptForMeta !== undefined
+      ? {
+          ...(mcp.mcpServers === undefined ? {} : { mcpServers: mcp.mcpServers }),
+          ...(systemPromptForMeta === undefined ? {} : { systemPrompt: systemPromptForMeta }),
+        }
+      : undefined
+  try {
+  // A foreign-executed child used its parent's foreign session, so it cannot attach to that id.
+  const created = await session.newSession(hostSessionId, runtime.options.cwd, newSessionInput)
+  if (isSwitch) signal.throwIfAborted()
+  if (forkParentSessionID !== undefined && forkParentSessionID !== childSessionID) {
+    const forkSource = await readSessionBinding(runtime, forkParentSessionID).catch(() => undefined)
+    if (forkSource?.read.kind === "ok" && forkSource.read.binding.foreignSessionID === created.sessionId) {
+      runtime.sessionBridge?.unbind(hostSessionId, created.sessionId)
+      throw new Error(
+        `native delegation: session/new for forked session ${childSessionID} returned fork source ${forkParentSessionID}'s foreign session ${created.sessionId} — refusing colliding session takeover`,
+      )
+    }
+  }
+  const createdObs = created.observation ?? {}
+  const createdAt = new Date().toISOString()
+  // A minted id carrying another child's claim is a recycled foreign
+  // id — reclaimable ONLY as dead-lifetime residue: unattached on this
+  // engine, no live turn or sink, its claim's child not in flight. A
+  // live hit is a genuinely ambiguous duplicate the wire cannot split
+  // — refuse before any state mutation, and never compensate with a
+  // cancel/delete on the id (that would hit the live owner's session).
+  // A dead-lifetime reclaim evicts the bogus claim's routing state and
+  // rebinds to the real owner, journaled — never a silent remap.
+  const staleClaim = runtime.foreignToChild.get(created.sessionId)
+  if (
+    runtime.attached.has(created.sessionId) ||
+    runtime.activeForeignTurns.has(created.sessionId) ||
+    runtime.sinks.has(created.sessionId) ||
+    (staleClaim !== undefined && staleClaim !== childSessionID && runtime.inFlight.has(staleClaim))
+  ) {
+    runtime.sessionBridge?.unbind(hostSessionId, created.sessionId)
+    throw new Error(
+      `native delegation: session/new returned foreign session ${created.sessionId} still live on this engine${staleClaim === undefined || staleClaim === childSessionID ? "" : ` under child ${staleClaim}`} — refusing colliding session takeover`,
+    )
+  }
+  const releasedPriorBinding = staleClaim === undefined ? undefined : evictForeignBinding(runtime, created.sessionId, staleClaim)
+  if (staleClaim !== undefined && staleClaim !== childSessionID) {
+    journal(runtime, { event: "foreign-session-reclaimed", session: childSessionID, priorClaim: staleClaim, foreignSession: created.sessionId })
+    runtime.enforcedScopes.delete(created.sessionId)
+  }
+  learnSession(runtime, created.sessionId, createdObs, "session/new")
+  const captureBaselineMode =
+    runtime.options.profile.planMode !== undefined &&
+    (parentage.kind === "root" || isPrimaryModeAgent(admittedPolicy))
+  const rawBaselineModeId = captureBaselineMode
+    ? runtime.sessionCatalogs.get(created.sessionId)?.mode?.currentModeId
+    : undefined
+  const trimmedBaseline =
+    rawBaselineModeId !== undefined && rawBaselineModeId.trim() !== "" ? rawBaselineModeId.trim() : undefined
+  const delegatedFallback = runtime.options.profile.delegatedMode.trim()
+  const baselineModeId =
+    trimmedBaseline !== undefined &&
+    isPlanAgentScope(admittedPolicy) &&
+    trimmedBaseline === runtime.options.profile.planMode
+      ? (delegatedFallback !== "" ? delegatedFallback : undefined)
+      : trimmedBaseline
+  if (isPlanAgentScope(admittedPolicy)) {
+    const stage2 = evaluateVendorPlanModeStage({
+      harness: runtime.options.profile.id,
+      planMode: runtime.options.profile.planMode,
+      permissionMediationAvailable: runtime.fsCapable && runtime.options.permissionBridge !== undefined,
+      availableModeIds: runtime.sessionCatalogs.get(created.sessionId)?.mode?.availableModeIds ?? [],
+    })
+    if (stage2.kind === "refused") {
+      runtime.sessionBridge?.unbind(hostSessionId, created.sessionId)
+      journal(runtime, {
+        event: "refused",
+        reason: stage2.reason,
+        session: childSessionID,
+        agent: "plan",
+        denied: ["edit"],
+        uncovered: ["edit"],
+      })
+      throw new TrajectoryAdmissionRefusal(`native delegation: ${stage2.detail}`, "plan-mode-refused")
+    }
+  }
+  let recoveredEpoch: number | undefined
+  const authDoc = await readAuthState(runtime.options.storage, runtime.options.profile.id).catch(() => undefined)
+  if (runtime.options.profile.pluginSignIn && authDoc?.state === "signed-out") {
+    try {
+      const minEpoch = runtime.knownAuthEpoch > 0 ? runtime.knownAuthEpoch + 1 : undefined
+      const recovered = await recordAuthState(runtime.options.storage, runtime.options.profile.id, "signed-in", minEpoch)
+      // Sync both epochs and clear stale pending recycle before recording
+      // new-epoch catalog evidence so active engine survives and listeners
+      // see fresh evidence before epoch invalidation reloads the provider.
+      runtime.knownAuthEpoch = Math.max(runtime.knownAuthEpoch, recovered.authEpoch)
+      runtime.boundAuthEpoch = Math.max(runtime.boundAuthEpoch, recovered.authEpoch)
+      if (runtime.boundAuthEpoch >= runtime.knownAuthEpoch) {
+        runtime.pendingAuthRecycle = false
+      }
+      recoveredEpoch = recovered.authEpoch
+    } catch (storageError) {
+      reportAuthStateWriteFailure(runtime, "signed-in", storageError)
+    }
+  }
+  // ADR-15D: only `ensureSession` stamps `runtime.boundAccountId` at
+  // spawn. Record exactly which account the SERVING engine is bound to —
+  // including the explicit default CLI (`undefined`) — never adopt a
+  // freshly recovered `authDoc` onto an engine that did not launch under it.
+  const effectiveAccountId = runtime.boundAccountId
+  runtime.sessionAccountIds.set(created.sessionId, effectiveAccountId)
+  recordCatalogObservation(runtime, "session/new", session, created.sessionId, childSessionID, createdObs, createdAt)
+  if (recoveredEpoch !== undefined) {
+    await runtime.evidenceQueue
+    await notifyAuthEpochAdvance(runtime, recoveredEpoch)
+  }
+  runtime.attached.add(created.sessionId)
+  runtime.foreignToChild.set(created.sessionId, childSessionID)
+  if (releasedPriorBinding !== undefined) await releasedPriorBinding
+  // The bound marker lands with its init provenance BEFORE any policy
+  // write runs — a failed half-init keeps the record, and a later
+  // admission never reapplies the refused snapshot (ND-29).
+  const needsCreationInit =
+    explicitModel !== undefined ||
+    prefetchedCreationPolicy?.error !== undefined ||
+    prefetchedCreationPolicy?.policy?.model !== undefined ||
+    prefetchedCreationPolicy?.policy?.thinking !== undefined ||
+    (prefetchedCreationPolicy === undefined && runtime.options.creationPolicy !== undefined)
+  const servingVersion = observedServingVersion(session)
+  const supportsCompact = detectForeignCompactionCapability(runtime, created.sessionId).kind !== "none"
+  const initFields = input.initialBindingFields
+  const fresh: OwnedTrajectoryBinding = {
+    kind: "owned-trajectory",
+    version: 1,
+    harness: runtime.options.profile.id,
+    childSessionID,
+    foreignSessionID: created.sessionId,
+    turn: 0,
+    phase: "bound",
+    digest: "",
+    foreignAck: null,
+    ...(signal.aborted && !needsCreationInit ? {} : { creationAdmission: "pending" as const }),
+    creationCatalog: creationProvenance(runtime, "session/new", createdObs.configOptions, createdAt),
+    scopePolicy: admittedPolicy,
+    ...(effectiveAccountId === undefined ? {} : { accountId: effectiveAccountId }),
+    ...(baselineModeId === undefined ? {} : { baselineModeId }),
+    ...(supportsCompact ? { supportsCompact: true } : {}),
+    ...(initFields?.currentModeAgent === undefined ? {} : { currentModeAgent: initFields.currentModeAgent }),
+    ...(initFields?.lastSyncedBarrierID === undefined ? {} : { lastSyncedBarrierID: initFields.lastSyncedBarrierID }),
+    ...(initFields?.promotedFromForeignObserved === true ? { promotedFromForeignObserved: true } : {}),
+    // Decision 155 + ADR-014 (ADR-C): freeze serving artifact + version for downgrade checks.
+    ...((serving.harnessOwnedPolicy ||
+      (isPlanAgentScope(admittedPolicy) && (input.qualifiesUnrestrictedPin?.(session) ?? false))) &&
+    session.provenance?.identity !== undefined &&
+    runtime.sessionPinnedArtifact === undefined
+      ? {
+          harnessPolicy: {
+            harness: runtime.options.profile.id,
+            acpBinary: session.provenance.identity,
+            ...(servingVersion === undefined ? {} : { version: servingVersion }),
+          },
+        }
+      : {}),
+    ...(operatorSection === undefined ? {} : { operator: operatorSection }),
+    ...(operatorDeliveredViaMeta ? { operatorDelivery: { digest: operatorSection.digest } } : {}),
+    ...(bound === undefined || switchCause === undefined
+      ? {}
+      : { switchPredecessor: { foreignSessionID: bound.foreignSessionID, turn: bound.turn } }),
+  }
+  cursor.prior = fresh
+  try {
+    await persistBinding(runtime, targetKey, fresh)
+  } catch (error) {
+    if (runtime.foreignToChild.get(created.sessionId) === childSessionID) {
+      runtime.foreignToChild.delete(created.sessionId)
+      runtime.sessionAccountIds.delete(created.sessionId)
+    }
+    runtime.attached.delete(created.sessionId)
+    runtime.sessionBridge?.unbind(hostSessionId, created.sessionId)
+    throw error
+  }
+  signal.throwIfAborted()
+  // Init-only settings: validated against the fresh creation catalog
+  // and written here — before any other config write or task prompt.
+  // A clean catalog refusal propagates unmarked (the bound record
+  // stays usable — ND-29); an operational failure stamps
+  // `creationRefusal` onto the persisted record so a later admission
+  // pauses instead of re-presenting the failed init as admitted.
+  let applied: OwnedTrajectoryBinding["creationApplied"]
+  let quotaFailover: OwnedTrajectoryBinding["quotaFailover"]
+  const persistPartialApplied = async (partial: NonNullable<OwnedTrajectoryBinding["creationApplied"]>): Promise<void> => {
+    const partialAdmitted: OwnedTrajectoryBinding = { ...fresh, creationApplied: partial }
+    cursor.prior = partialAdmitted
+    await persistBinding(runtime, targetKey, partialAdmitted)
+  }
+  try {
+    applied = await admitInitSettings(runtime, session, hostSessionId, created.sessionId, childSessionID, requestedModel, explicitModel, persistPartialApplied, prefetchedCreationPolicy, requestTag)
+  } catch (err) {
+    const initFailover = await failoverInitOnQuota(runtime, {
+      error: err,
+      parentage: parentage.kind,
+      session,
+      hostSessionId,
+      foreignSessionID: created.sessionId,
+      childSessionID,
+      targetKey,
+      requestedModel,
+      explicitModel,
+      prefetchedCreationPolicy,
+      requestTag,
+      onPartialApplied: persistPartialApplied,
+    })
+    let rollbackReason: string | undefined
+    switch (initFailover.kind) {
+      case "applied":
+        applied = initFailover.applied
+        quotaFailover = initFailover.quotaFailover
+        driverNotes.push(initFailover.note)
+        break
+      case "rollback-failed":
+        rollbackReason = initFailover.reason
+        break
+      case "not-applicable":
+        break
+      default:
+        assertNever(initFailover)
+    }
+    if (initFailover.kind !== "applied") {
+      // NBR-09: a failed switch candidate's created session must never
+      // keep owning the child — every claim the attempt minted is
+      // evicted before the refused/marked row lands under its own key.
+      // A quota-failover rollback failure makes that eviction mandatory
+      // for a NON-switch candidate too: the half-switched live session
+      // no longer matches any durable row, so it must not stay attached
+      // in `attached`/`foreignToChild`/`sessionBridge`.
+      if (isSwitch || rollbackReason !== undefined) {
+        evictForeignBinding(runtime, created.sessionId, childSessionID)
+        runtime.sessionBridge?.unbind(hostSessionId, created.sessionId)
+        journal(runtime, {
+          event: isSwitch ? "evicted-switch-candidate" : "evicted-failed-init-session",
+          session: childSessionID,
+          foreignSession: created.sessionId,
+          ...(rollbackReason === undefined ? {} : { reason: rollbackReason }),
+        })
+      }
+      // A clean catalog refusal lands the durable `refused` outcome —
+      // distinct from interrupted init (`pending`) and operational
+      // failure (`creationRefusal`); the record stays usable for plain
+      // continuation under the not-a-poison-pill contract (ND-29).
+      const priorOwned = cursor.prior !== undefined && isOwnedTrajectoryBinding(cursor.prior) ? cursor.prior : fresh
+      if (err instanceof CreationAdmissionRefusal) {
+        const refused: OwnedTrajectoryBinding = { ...priorOwned, creationAdmission: "refused" }
+        cursor.prior = refused
+        await persistBinding(runtime, targetKey, refused).catch(() => { })
+        throw err
+      }
+      const marked: OwnedTrajectoryBinding = {
+        ...priorOwned,
+        creationRefusal: `creation-admission-failed: ${err instanceof Error ? err.message : String(err)}${rollbackReason === undefined ? "" : `; failover rollback failed: ${rollbackReason}`}`,
+      }
+      cursor.prior = marked
+      await persistBinding(runtime, targetKey, marked)
+      if (rollbackReason !== undefined) {
+        throw new Error(
+          `native delegation: quota failover for ${childSessionID} could not restore its prior model/effort after a partial init write — refusing the half-switched session (${rollbackReason})`,
+          { cause: err },
+        )
+      }
+      throw err
+    }
+  }
+  const catalogAfterInit = runtime.sessionCatalogs.get(created.sessionId)
+  const initModel = applied?.model ?? catalogAfterInit?.model?.currentValue
+  const initThinking = applied?.thinking ?? catalogAfterInit?.thinking?.currentValue
+  const currentTransportRef = initModel !== undefined
+    ? (initThinking !== undefined ? `${initModel}#${initThinking}` : initModel)
+    : requestedModel
+  const admitted: OwnedTrajectoryBinding = {
+    ...(applied === undefined ? fresh : { ...fresh, creationApplied: applied }),
+    ...(quotaFailover === undefined ? {} : { quotaFailover }),
+    creationAdmission: "admitted",
+    ...(requestedModel === undefined ? {} : { creationTransportRef: requestedModel }),
+    ...(currentTransportRef === undefined ? {} : { currentTransportRef }),
+    ...(operatorSection === undefined ? {} : { operator: operatorSection }),
+  }
+  cursor.prior = admitted
+  try {
+    await persistBinding(runtime, targetKey, admitted)
+  } catch (error) {
+    if (isSwitch) {
+      evictForeignBinding(runtime, created.sessionId, childSessionID)
+      runtime.sessionBridge?.unbind(hostSessionId, created.sessionId)
+    }
+    throw error
+  }
+  const effectiveModel = runtime.sessionCatalogs.get(created.sessionId)?.model?.currentValue
+  if (effectiveModel !== undefined) {
+    const recheck = await runtime.switchSupport.seedContextBound(childSessionID, effectiveModel, prefetchedCreationPolicy?.policy)
+    const estimate = Math.ceil(plan.text.length / 4)
+    if (recheck !== undefined && estimate > recheck.tokens) {
+      if (isSwitch) {
+        evictForeignBinding(runtime, created.sessionId, childSessionID)
+        runtime.sessionBridge?.unbind(hostSessionId, created.sessionId)
+        await runtime.options.storage.remove(pendingSwitchKey).catch(() => { })
+        journal(runtime, { event: "evicted-switch-candidate", session: childSessionID, foreignSession: created.sessionId })
+      } else {
+        const refused: OwnedTrajectoryBinding = { ...admitted, creationAdmission: "refused" }
+        cursor.prior = refused
+        await persistBinding(runtime, targetKey, refused).catch(() => { })
+      }
+      journal(runtime, {
+        event: "paused",
+        reason: `oversized-transcript-seed-${recheck.source}-post-admission`,
+        session: childSessionID,
+        estimate,
+        bound: recheck.tokens,
+      })
+      throw new Error(`native delegation: transcript seed for ${childSessionID} is ~${estimate} tokens against the confirmed model's ${recheck.tokens}-token ${recheck.source} bound — paused after admission, prior trajectory preserved`)
+    }
+  }
+  const boundSelection = boundSelectionFor(runtime, created.sessionId)
+  let freshBridge: OwnedTrajectoryBinding["bridge"]
+  try {
+    freshBridge = isBridgeEnabled(runtime.options.bridge) ? (admitted.bridge ?? (await mintBridgeGrant(runtime, childSessionID, boundSelection))) : admitted.bridge
+  } catch (error) {
+    if (isSwitch) {
+      evictForeignBinding(runtime, created.sessionId, childSessionID)
+      runtime.sessionBridge?.unbind(hostSessionId, created.sessionId)
+    }
+    throw error
+  }
+  const seeded = bridgeSeedText(runtime, freshBridge, childSessionID, text, boundSelection, {
+    suppressInstructions: mcp.bridge !== undefined,
+  })
+  const retainedDispositions: Record<string, NonNullable<OwnedTrajectoryBinding["inputDispositions"]>[string]> = {}
+  if (ownedBound?.inputDispositions !== undefined) {
+    for (const id of plan.consumedInputs) {
+      const d = ownedBound.inputDispositions[id]
+      if (d !== undefined && d !== "completed") retainedDispositions[id] = d
+    }
+  }
+    return {
+      sent: {
+        ...admitted,
+        turn: 1,
+        phase: "sent",
+        digest,
+        sentText: seeded.text,
+        consumedInputs: plan.consumedInputs,
+        ...(Object.keys(retainedDispositions).length === 0 ? {} : { inputDispositions: retainedDispositions }),
+        roleDelivery: plan.roleDelivery,
+        ...(plan.operatorDelivery !== undefined
+          ? { operatorDelivery: plan.operatorDelivery }
+          : operatorDeliveredViaMeta
+            ? { operatorDelivery: { digest: operatorSection.digest } }
+            : {}),
+        ...(seeded.bridge === undefined ? {} : { bridge: seeded.bridge }),
+      },
+      prior: admitted,
+      effectiveModel,
+      text: seeded.text,
+    }
+  } catch (error) {
+    await closeOpenedMcp()
+    throw error
+  }
+}

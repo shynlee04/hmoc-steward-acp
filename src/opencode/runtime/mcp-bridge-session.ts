@@ -1,0 +1,191 @@
+import type { McpServerEntry } from "../../acp"
+import { asRecord } from "../../acp-session-catalog"
+import type { NativeForeignCoverage } from "../../core/permission-policy"
+import { resolveLiveEngineFsCoverage } from "../../engine-launch"
+import { startSessionMcpBridge } from "../mcp-bridge/server"
+import type { CanonicalHarnessSession, SessionMcpBridge } from "../provider-types"
+import { bridgeContinuationNow, bridgeDepthAllowed, hasSameProviderCustomAgents, isBridgeEnabled } from "./bridge-grants"
+import { resolveAdmissionCoverage } from "./engine-policy"
+import type { ProviderRuntime } from "./state"
+
+const sessionAcceptsHttpMcp = (
+  session: Pick<CanonicalHarnessSession, "capabilities">,
+  acceptsUnadvertisedHttpMcp?: boolean,
+): boolean => {
+  const agentCapabilities = asRecord(session.capabilities.initialized?.agentCapabilities)
+  const mcp = asRecord(agentCapabilities?.["mcpCapabilities"])
+  if (mcp?.["http"] === false) return false
+  if (mcp?.["http"] === true) return true
+  return acceptsUnadvertisedHttpMcp === true
+}
+
+const isClosedOrDeleted = (runtime: ProviderRuntime, parentSessionID: string, bridgeKey: string): boolean =>
+  runtime.closeStarted ||
+  runtime.deletedSessions.has(parentSessionID) ||
+  runtime.deletedSessions.has(bridgeKey)
+
+export const closeSessionMcpBridge = async (runtime: ProviderRuntime, sessionKey: string): Promise<void> => {
+  const existing = runtime.mcpBridges.get(sessionKey)
+  if (existing === undefined) return
+  runtime.mcpBridges.delete(sessionKey)
+  await existing.close().catch(() => {})
+}
+
+export const promoteSessionMcpBridge = async (
+  runtime: ProviderRuntime,
+  fromKey: string,
+  toKey: string,
+): Promise<void> => {
+  if (fromKey === toKey) return
+  const from = runtime.mcpBridges.get(fromKey)
+  if (from === undefined) return
+  runtime.mcpBridges.delete(fromKey)
+  if (runtime.closeStarted || runtime.deletedSessions.has(toKey)) {
+    await from.close().catch(() => {})
+    return
+  }
+  const existing = runtime.mcpBridges.get(toKey)
+  if (existing !== undefined && existing !== from) {
+    runtime.mcpBridges.delete(toKey)
+    await existing.close().catch(() => {})
+    if (runtime.closeStarted || runtime.deletedSessions.has(toKey)) {
+      await from.close().catch(() => {})
+      return
+    }
+  }
+  runtime.mcpBridges.set(toKey, from)
+}
+
+export const closeAllMcpBridges = async (runtime: ProviderRuntime): Promise<void> => {
+  const bridges = [...runtime.mcpBridges.values()]
+  runtime.mcpBridges.clear()
+  await Promise.all(bridges.map((bridge) => bridge.close().catch(() => {})))
+}
+
+// ADR-15A: the bridge key is the host session on a fresh mint but can fall back
+// to the child session on an engine attach, so both owners are asked and a
+// shared bridge is cancelled exactly once.
+export const cancelSessionMcpBridgeInFlight = (
+  runtime: ProviderRuntime,
+  hostSessionId: string | undefined,
+  childSessionID: string | undefined,
+  reason?: Error,
+): void => {
+  const seen = new Set<SessionMcpBridge>()
+  for (const key of [hostSessionId, childSessionID]) {
+    if (key === undefined) continue
+    const bridge = runtime.mcpBridges.get(key)
+    if (bridge === undefined || seen.has(bridge)) continue
+    seen.add(bridge)
+    bridge.cancelInFlight?.(reason)
+  }
+}
+
+const resolveBridgeForeignCoverage = (
+  runtime: ProviderRuntime,
+  session: Pick<CanonicalHarnessSession, "capabilities">,
+): NativeForeignCoverage => {
+  if (
+    (runtime.options.prepareEngine !== undefined || runtime.options.fsTakeoverEvidence !== undefined) &&
+    runtime.session?.provenance !== undefined &&
+    session.capabilities.clientCapabilities !== undefined
+  ) {
+    return resolveLiveEngineFsCoverage(
+      runtime.options.profile,
+      {
+        acpBinaryProvenance: runtime.session.provenance,
+        clientCapabilities: session.capabilities.clientCapabilities,
+      },
+      {
+        events: runtime.events,
+        hostPermissionAssertAvailable: runtime.fsCapable,
+        ...(runtime.options.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: runtime.options.fsTakeoverEvidence }),
+      },
+    )
+  }
+  if (runtime.options.prepareEngine !== undefined) {
+    try {
+      const resolved = resolveAdmissionCoverage(runtime).effectiveCoverage
+      if (resolved !== undefined) return resolved
+    } catch {}
+  }
+  return runtime.options.foreignCoverage ?? { channels: [] }
+}
+
+export const openRuntimeSessionMcpBridge = async (
+  runtime: ProviderRuntime,
+  session: Pick<CanonicalHarnessSession, "capabilities">,
+  input: {
+    readonly bridgeKey: string
+    readonly parentSessionID: string
+  },
+): Promise<{ readonly bridge?: SessionMcpBridge; readonly mcpServers?: readonly McpServerEntry[] }> => {
+  const port = runtime.options.subagentPort
+  if (port === undefined) return {}
+  if (isClosedOrDeleted(runtime, input.parentSessionID, input.bridgeKey)) {
+    await closeSessionMcpBridge(runtime, input.bridgeKey)
+    return {}
+  }
+  if (!isBridgeEnabled(runtime.options.bridge)) {
+    await closeSessionMcpBridge(runtime, input.bridgeKey)
+    return {}
+  }
+  if (!sessionAcceptsHttpMcp(session, runtime.options.profile.dialect.acceptsUnadvertisedHttpMcp)) {
+    await closeSessionMcpBridge(runtime, input.bridgeKey)
+    return {}
+  }
+  if (runtime.options.bridge === "same-provider-auto") {
+    const agents = await port.listAgents(input.parentSessionID)
+    if (isClosedOrDeleted(runtime, input.parentSessionID, input.bridgeKey)) {
+      await closeSessionMcpBridge(runtime, input.bridgeKey)
+      return {}
+    }
+    const catalogAgents = agents.map((a) => ({
+      id: a.id,
+      ...(a.mode === undefined ? {} : { mode: a.mode }),
+      ...(a.hidden === undefined ? {} : { hidden: a.hidden }),
+      ...(a.providerID === undefined
+        ? {}
+        : {
+            model: {
+              providerID: a.providerID,
+              id: a.modelID ?? "",
+              ...(a.variant === undefined ? {} : { variant: a.variant }),
+            },
+          }),
+    }))
+    if (!hasSameProviderCustomAgents({ profiles: [], tools: [], agents: catalogAgents }, runtime.options.profile)) {
+      await closeSessionMcpBridge(runtime, input.bridgeKey)
+      return {}
+    }
+  }
+  await closeSessionMcpBridge(runtime, input.bridgeKey)
+  if (isClosedOrDeleted(runtime, input.parentSessionID, input.bridgeKey)) {
+    return {}
+  }
+  const bridge = await startSessionMcpBridge({
+    parentSessionID: input.parentSessionID,
+    harnessProviderID: runtime.options.profile.provider,
+    internalAgent: runtime.options.profile.internalAgent,
+    subagentPort: port,
+    resolveBridge: () => runtime.options.bridge,
+    readContinuation: (sessionID) => bridgeContinuationNow(runtime, sessionID),
+    checkDepthAllowed: (sessionID) => bridgeDepthAllowed(runtime, sessionID),
+    foreignCoverage: resolveBridgeForeignCoverage(runtime, session),
+  })
+  if (isClosedOrDeleted(runtime, input.parentSessionID, input.bridgeKey)) {
+    await bridge.close().catch(() => {})
+    return {}
+  }
+  const displaced = runtime.mcpBridges.get(input.bridgeKey)
+  if (displaced !== undefined && displaced !== bridge) {
+    runtime.mcpBridges.delete(input.bridgeKey)
+    await displaced.close().catch(() => {})
+    if (isClosedOrDeleted(runtime, input.parentSessionID, input.bridgeKey)) {
+      await bridge.close().catch(() => {})
+      return {}
+    }
+  }
+  runtime.mcpBridges.set(input.bridgeKey, bridge)
+  return { bridge, mcpServers: [bridge.mcpServerEntry] }
+}

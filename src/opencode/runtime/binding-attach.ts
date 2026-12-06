@@ -1,0 +1,314 @@
+import { AcpError, type LoadSessionResult, type McpServerEntry, type SessionUpdate } from "../../acp"
+import { advertisesLoadSession, classifySessionLoadError } from "../../acp-session-core"
+import { frozenCreationSettings, type ContinuationDriftVerdict } from "../../continuation-provenance"
+import type { ConfigWriteContext } from "../../core/harness-session"
+import { currentSettingsView } from "../../core/native-binding"
+import type { LiveSessionCatalogSnapshot, TrajectorySwitchCause } from "../../core/trajectory-transition-planner"
+import { advertisesResumeSession, type V1SessionInput } from "../../harnesses/v1-session"
+import type { CanonicalSetConfigOptionRequest, CanonicalSystemPrompt } from "../../protocol/canonical"
+import { decideContinuationReconciliation, evaluateResumeVerdict } from "../../resume-policy"
+import type { CanonicalHarnessSession, OwnedTrajectoryBinding } from "../provider-types"
+import { recordCatalogObservation } from "./catalog-evidence"
+import { dropSessionCatalog, journalDriftVerdict, learnSession } from "./catalog-state"
+import { initConfigWrite } from "./creation-settings"
+import { unwrapBridge, type RuntimeServingSession } from "./engine-session"
+import { journal } from "./journal"
+import { closeSessionMcpBridge, openRuntimeSessionMcpBridge } from "./mcp-bridge-session"
+import type { ProviderRuntime } from "./state"
+
+export interface AttachForeignSessionInput {
+  readonly runtime: ProviderRuntime
+  readonly binding: OwnedTrajectoryBinding
+  readonly sessionID: string
+  readonly mcpServers?: readonly McpServerEntry[]
+  readonly systemPrompt?: CanonicalSystemPrompt
+  readonly session?: Pick<CanonicalHarnessSession, "provenance" | "capabilities"> & {
+    readonly resumeSession?: RuntimeServingSession["resumeSession"]
+  }
+  readonly hostSessionId?: string
+  readonly allowNeverPromptedFallback?: boolean
+  readonly forceLoadForReplay?: boolean
+  readonly driftJournalTag?: "load" | "reconcile"
+  readonly onReplayUpdate?: (update: SessionUpdate) => void
+  readonly verifyReplayed?: () => { readonly ok: true } | { readonly ok: false; readonly reason: string }
+}
+
+export type AttachForeignSessionResult =
+  | {
+      readonly kind: "attached"
+      readonly settings: { readonly model?: string; readonly thinking?: string }
+      readonly catalog?: LiveSessionCatalogSnapshot
+      readonly loaded: LoadSessionResult
+      readonly observedAt: string
+      readonly verdict?: ContinuationDriftVerdict
+      readonly mcpActive: boolean
+      readonly alreadyAttached: boolean
+    }
+  | { readonly kind: "replay-rejected"; readonly reason: string }
+  | { readonly kind: "rotate-fresh"; readonly cause: TrajectorySwitchCause; readonly reason: string }
+  | { readonly kind: "error"; readonly error: unknown }
+
+const liveCatalogSnapshotOf = (
+  runtime: ProviderRuntime,
+  foreignSessionID: string,
+  binding?: Pick<OwnedTrajectoryBinding, "supportsCompact" | "baselineModeId">,
+): LiveSessionCatalogSnapshot | undefined => {
+  const catalog = runtime.sessionCatalogs.get(foreignSessionID)
+  if (catalog === undefined) return undefined
+  const availableModeIds = catalog.mode?.availableModeIds
+  const profile = runtime.options.profile
+  const primaryVendorMode = binding?.baselineModeId ?? profile.delegatedMode
+  return {
+    supportsModelWrite: catalog.model !== undefined,
+    supportsThinkingWrite: catalog.thinking !== undefined,
+    supportsModeOption: availableModeIds !== undefined,
+    supportsPlanMode:
+      availableModeIds !== undefined &&
+      profile.planMode !== undefined &&
+      availableModeIds.includes(profile.planMode),
+    supportsExecuteMode:
+      availableModeIds !== undefined &&
+      primaryVendorMode !== "" &&
+      availableModeIds.includes(primaryVendorMode),
+    ...(catalog.model === undefined ? {} : { modelOptions: catalog.model.values }),
+    ...(catalog.thinking === undefined ? {} : { thinkingOptions: catalog.thinking.values }),
+    ...(binding?.supportsCompact === undefined ? {} : { supportsCompact: binding.supportsCompact }),
+  }
+}
+
+export async function attachForeignSession(
+  input: AttachForeignSessionInput,
+): Promise<AttachForeignSessionResult> {
+  const { runtime, binding, sessionID } = input
+  const foreignSessionID = binding.foreignSessionID
+  const hostSessionId = input.hostSessionId ?? sessionID
+
+  if (runtime.attached.has(foreignSessionID)) {
+    const owner = runtime.foreignToChild.get(foreignSessionID)
+    if (owner !== sessionID) {
+      return {
+        kind: "error",
+        error: new Error(
+          `native delegation: foreign session ${foreignSessionID} is attached under child ${owner} — ${sessionID} cannot claim another child's attachment`,
+        ),
+      }
+    }
+    const existing = runtime.sessionCatalogs.get(foreignSessionID)
+    const snapshot = liveCatalogSnapshotOf(runtime, foreignSessionID, binding)
+    const mcpActive =
+      runtime.mcpBridges.get(hostSessionId) !== undefined ||
+      runtime.mcpBridges.get(sessionID) !== undefined
+    return {
+      kind: "attached",
+      settings: {
+        ...(existing?.model?.currentValue === undefined ? {} : { model: existing.model.currentValue }),
+        ...(existing?.thinking?.currentValue === undefined ? {} : { thinking: existing.thinking.currentValue }),
+      },
+      ...(snapshot === undefined ? {} : { catalog: snapshot }),
+      loaded: {},
+      observedAt: new Date().toISOString(),
+      mcpActive,
+      alreadyAttached: true,
+    }
+  }
+
+  const claimOwner = runtime.foreignToChild.get(foreignSessionID)
+  if (claimOwner !== undefined && claimOwner !== sessionID) {
+    return {
+      kind: "error",
+      error: new Error(
+        `native delegation: foreign session ${foreignSessionID} is claimed by child ${claimOwner} on this engine — ${sessionID} cannot load another child's session`,
+      ),
+    }
+  }
+  if (claimOwner === undefined) runtime.foreignToChild.set(foreignSessionID, sessionID)
+
+  const session = input.session ?? runtime.session
+  if (session === undefined) {
+    return {
+      kind: "error",
+      error: new Error(`native delegation: no serving session available to attach foreign session ${foreignSessionID}`),
+    }
+  }
+
+  const supportsLoad = advertisesLoadSession(session.capabilities.initialized)
+  const supportsResume = advertisesResumeSession(session.capabilities.initialized)
+  const requireLoadReplay = input.forceLoadForReplay === true
+  if (
+    session.capabilities.initialized !== undefined &&
+    (requireLoadReplay ? !supportsLoad : !supportsLoad && !supportsResume)
+  ) {
+    return {
+      kind: "error",
+      error: new Error(
+        `native delegation: ${runtime.options.profile.id} did not advertise the ACP loadSession capability — bound foreign session ${foreignSessionID} cannot be re-attached; start a new delegated session instead`,
+      ),
+    }
+  }
+
+  dropSessionCatalog(runtime, foreignSessionID)
+  const mcp = await openRuntimeSessionMcpBridge(runtime, session, {
+    bridgeKey: hostSessionId,
+    parentSessionID: sessionID,
+  })
+  const effectiveMcpServers = input.mcpServers ?? mcp.mcpServers
+  const effectiveSystemPrompt = input.systemPrompt ?? binding.operator?.text
+  const promptForMeta =
+    effectiveSystemPrompt !== undefined &&
+    effectiveSystemPrompt.length > 0 &&
+    runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined
+      ? effectiveSystemPrompt
+      : undefined
+  const useResume = supportsResume && !requireLoadReplay
+  const attachInput: V1SessionInput | undefined =
+    useResume || effectiveMcpServers !== undefined || promptForMeta !== undefined
+      ? {
+          ...(useResume ? { preferResume: true } : {}),
+          ...(effectiveMcpServers === undefined ? {} : { mcpServers: effectiveMcpServers }),
+          ...(promptForMeta === undefined ? {} : { systemPrompt: promptForMeta }),
+        }
+      : undefined
+  const closeOpenedMcp = async (): Promise<void> => {
+    if (mcp.bridge === undefined) return
+    if (runtime.mcpBridges.get(hostSessionId) === mcp.bridge) {
+      await closeSessionMcpBridge(runtime, hostSessionId)
+    } else {
+      await mcp.bridge.close().catch(() => {})
+    }
+  }
+
+  const sink = input.onReplayUpdate
+  if (sink !== undefined) runtime.sinks.set(foreignSessionID, sink)
+  let loaded: LoadSessionResult
+  try {
+    const resumed =
+      "resumeSession" in session && typeof session.resumeSession === "function"
+        ? await session.resumeSession(hostSessionId, foreignSessionID, runtime.options.cwd, attachInput)
+        : unwrapBridge(
+            await runtime.sessionBridge!.resumeSession({
+              hostSessionId,
+              cwd: runtime.options.cwd,
+              request: {
+                sessionId: foreignSessionID,
+                cwd: runtime.options.cwd,
+                ...(effectiveMcpServers === undefined ? {} : { mcpServers: effectiveMcpServers }),
+                ...(promptForMeta === undefined ? {} : { systemPrompt: promptForMeta }),
+              },
+              ...(attachInput === undefined ? {} : { input: attachInput }),
+            }),
+          )
+    loaded = resumed.observation ?? {}
+  } catch (error) {
+    await closeOpenedMcp()
+    if (
+      runtime.options.profile.dialect.neverPromptedLoad32602Fallback === true &&
+      error instanceof AcpError &&
+      error.code === -32602 &&
+      binding.turn === 0 &&
+      input.allowNeverPromptedFallback === true
+    ) {
+      journal(runtime, {
+        event: "reconcile",
+        outcome: "fresh-fallback",
+        reason: "never-prompted-load-32602",
+        childSession: sessionID,
+        foreignSession: foreignSessionID,
+        turn: binding.turn,
+      })
+      return { kind: "rotate-fresh", cause: "fallback", reason: "never-prompted-load-32602" }
+    }
+    if (error instanceof AcpError && error.operation === "load" && classifySessionLoadError(error).isCrossAccountOrStoreError) {
+      return {
+        kind: "error",
+        error: new Error(
+          `native delegation: foreign session ${foreignSessionID} could not be loaded via session/load in the current account/GEMINI_HOME store (${error.wireMessage}) — cross-account resume is refused; re-authenticate via ${runtime.options.profile.copy.signIn} or start a new delegated child session`,
+          { cause: error },
+        ),
+      }
+    }
+    return { kind: "error", error }
+  } finally {
+    if (sink !== undefined && runtime.sinks.get(foreignSessionID) === sink) {
+      runtime.sinks.delete(foreignSessionID)
+    }
+  }
+
+  const observedAt = new Date().toISOString()
+  learnSession(runtime, foreignSessionID, loaded, "session/load")
+  recordCatalogObservation(runtime, "session/load", session, foreignSessionID, sessionID, loaded, observedAt)
+  if (input.verifyReplayed !== undefined) {
+    const replayCheck = input.verifyReplayed()
+    if (!replayCheck.ok) {
+      await closeOpenedMcp()
+      return { kind: "replay-rejected", reason: replayCheck.reason }
+    }
+  }
+  runtime.attached.add(foreignSessionID)
+
+  const frozen = frozenCreationSettings(currentSettingsView(binding))
+  let verdict: ContinuationDriftVerdict | undefined
+  try {
+    const bridge = runtime.sessionBridge
+    const serving = runtime.session
+    const writeSession = {
+      provenance: session.provenance,
+      setConfigOption: (targetHost: string, request: CanonicalSetConfigOptionRequest, context?: ConfigWriteContext) =>
+        bridge!.setConfigOption({ hostSessionId: targetHost, cwd: runtime.options.cwd, request, context }).then(unwrapBridge),
+    }
+    const written = new Set<string>()
+    for (;;) {
+      const catalog = runtime.sessionCatalogs.get(foreignSessionID)
+      const decision = decideContinuationReconciliation(frozen, catalog)
+      if (decision.kind === "checked") {
+        verdict = decision.verdict
+        break
+      }
+      const { facet, target } = decision
+      const live = catalog?.[facet]
+      if (live === undefined || written.has(facet) || bridge === undefined || serving?.alive !== true || runtime.session !== serving) {
+        verdict = evaluateResumeVerdict(frozen, catalog)
+        break
+      }
+      written.add(facet)
+      let confirmed: string | undefined
+      try {
+        confirmed = await initConfigWrite(runtime, writeSession, hostSessionId, foreignSessionID, live.optionId, target)
+      } catch {
+        journal(runtime, { event: "continuation-reassert", session: sessionID, foreignSession: foreignSessionID, facet, outcome: "rejected" })
+      }
+      if (confirmed !== target) {
+        const evaluated = evaluateResumeVerdict(frozen, runtime.sessionCatalogs.get(foreignSessionID))
+        verdict =
+          evaluated.kind === "clean"
+            ? { kind: "unconfirmed", drifts: [{ facet, frozen: target, reported: confirmed ?? "<unconfirmed>" }], unverified: [facet] }
+            : evaluated
+        journal(runtime, { event: "continuation-reassert", session: sessionID, foreignSession: foreignSessionID, facet, outcome: "unconfirmed" })
+        break
+      }
+      journal(runtime, { event: "continuation-reassert", session: sessionID, foreignSession: foreignSessionID, facet, outcome: "confirmed" })
+    }
+    if (verdict.kind === "refused") runtime.refusedForeign.set(foreignSessionID, verdict)
+    else if (verdict.kind === "unconfirmed") runtime.unconfirmedForeign.set(foreignSessionID, verdict)
+    journalDriftVerdict(runtime, input.driftJournalTag ?? "load", foreignSessionID, sessionID, verdict, binding.turn)
+  } catch (error) {
+    runtime.attached.delete(foreignSessionID)
+    await closeOpenedMcp()
+    return { kind: "error", error }
+  }
+
+  const finalCatalog = runtime.sessionCatalogs.get(foreignSessionID)
+  const snapshot = liveCatalogSnapshotOf(runtime, foreignSessionID, binding)
+  return {
+    kind: "attached",
+    settings: {
+      ...(finalCatalog?.model?.currentValue === undefined ? {} : { model: finalCatalog.model.currentValue }),
+      ...(finalCatalog?.thinking?.currentValue === undefined ? {} : { thinking: finalCatalog.thinking.currentValue }),
+    },
+    ...(snapshot === undefined ? {} : { catalog: snapshot }),
+    loaded,
+    observedAt,
+    ...(verdict === undefined ? {} : { verdict }),
+    mcpActive: mcp.bridge !== undefined || effectiveMcpServers !== undefined,
+    alreadyAttached: false,
+  }
+}

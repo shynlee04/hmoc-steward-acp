@@ -1,0 +1,37 @@
+node_modules/
+/dist/
+/.worktree/
+bun.lockb
+*.log
+.DS_Store
+.planning/screenshots/
+.local-builds/
+node_modules
+.env
+.obsidian
+
+
+
+
+# Ignore Smart Environment folder
+.smart-env
+
+# Compaction continuity plugin — machine-local history
+.opencode/compaction-history/
+
+# Session archive plugin (machine-local session store)
+.session-archive/
+
+# Owner session transcripts, machine caches & scratch artifacts
+session-*.json
+session-*.md
+latest-session-transcript*
+lastest-session-transcript
+private/
+Pasted image *.png
+Screenshot *.png
+.opencode/devin/
+.copilot/model-catalog-cache.json
+flag.ts
+pid.ts
+cfg.mdx

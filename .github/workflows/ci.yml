@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: [main, testing]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Fast deterministic gate. The full repository test suite is deliberately not run
+# here: the gate runs typecheck, structural boundary/link/quarantine suites, secret
+# scanning over `src`, and `npm pack --dry-run` to validate the bytes that actually
+# ship. Behaviour UAT happens on a real machine against the packed or published
+# artifact. Publishing itself has exactly one canonical path:
+# .github/workflows/release-public.yml — this file never publishes.
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - name: fast deterministic gate
+        run: bun run check:fast
+      - name: build the shipped payload
+        run: npm pack --dry-run
+
+  release-suites:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - run: bun install --frozen-lockfile
+      - name: release pipeline, diagnostics, launch resolution, and packed payload suites
+        run: bun test test/release-pipeline.test.ts test/release-gate-diagnostics.test.ts test/launch-resolution.test.ts test/release-packed-payload.test.ts

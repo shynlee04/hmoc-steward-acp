@@ -1,0 +1,545 @@
+/** @jsxImportSource solid-js */
+import type { Context } from "@opencode/plugin/gui"
+import { Show, createEffect, createMemo, createSignal, on } from "solid-js"
+import {
+  authMethodForSummary,
+  harnessUiDescriptor,
+  supportsFromSourceUi,
+  type HarnessAuthMethodValue,
+} from "../harness-ui-descriptors"
+import type { ProviderBridgeMode, ProviderSummaryView } from "../protocol/provider-rpc"
+import { accountOwnershipLabel } from "../protocol/provider-ui-format"
+
+export type RuntimeAuthPending = {
+  readonly attemptId: string
+  readonly harnessId: string
+  readonly mode: "auto" | "code" | "command" | "key" | "external"
+  readonly url?: string
+  readonly instructions?: string
+  readonly command?: readonly string[]
+}
+
+export interface ProvidersRuntimeProps {
+  readonly ctx: Context
+  readonly provider: ProviderSummaryView
+  readonly scopeKey?: string
+  readonly busy: boolean
+  readonly pendingAuth: RuntimeAuthPending | undefined
+  readonly onSetBinaryPath: (harnessId: string, binaryPath: string | null) => Promise<void>
+  readonly onSetBridgeMode: (harnessId: string, bridge: ProviderBridgeMode) => Promise<void>
+  readonly onSetRuntimeVariant: (harnessId: string, runtimeVariant: "cli" | "language-server") => Promise<void>
+  readonly onCheckUpdates: (harnessId: string) => Promise<void>
+  readonly onApplyUpdate: (harnessId: string, fromSource?: boolean) => Promise<void>
+  readonly onAuthStart: (input: {
+    readonly harnessId: string
+    readonly methodId?: string
+    readonly apiKey?: string
+  }) => Promise<void>
+  readonly onAuthComplete: (harnessId: string, attemptId: string, codeOrRedirect?: string) => Promise<void>
+  readonly onAuthCancel: (harnessId: string, attemptId?: string) => Promise<void>
+  readonly onAuthSwitchAccount: (harnessId: string, accountId: string) => Promise<void>
+  readonly onAuthRenameAccount: (harnessId: string, accountId: string, label: string) => Promise<void>
+  readonly onAuthLogout: (harnessId: string, accountId?: string) => Promise<void>
+}
+
+type BridgeSelectValue = "cross-provider" | "same-provider" | "same-provider-auto" | "disabled"
+
+const bridgeToSelect = (mode: ProviderBridgeMode): BridgeSelectValue =>
+  mode === true ? "cross-provider" : mode === false ? "disabled" : mode === "same-provider-auto" ? "same-provider-auto" : "same-provider"
+
+const selectToBridge = (value: BridgeSelectValue): ProviderBridgeMode =>
+  value === "cross-provider" ? true : value === "disabled" ? false : value
+
+export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
+  const { ctx } = props
+  const [binaryDraft, setBinaryDraft] = createSignal(props.provider.binaryPath ?? "")
+  const [authMethod, setAuthMethod] = createSignal<HarnessAuthMethodValue>(authMethodForSummary(props.provider))
+  const [apiKeyDraft, setApiKeyDraft] = createSignal("")
+  const [codeDraft, setCodeDraft] = createSignal("")
+  const [showKeyForm, setShowKeyForm] = createSignal(false)
+  const [showRenameForm, setShowRenameForm] = createSignal(false)
+  const [renameDraft, setRenameDraft] = createSignal("")
+
+  const resetKey = createMemo(() => `${props.scopeKey ?? ""}\0${props.provider.harnessId}`)
+  createEffect(
+    on(
+      resetKey,
+      () => {
+        const p = props.provider
+        setBinaryDraft(p.binaryPath ?? "")
+        setAuthMethod(authMethodForSummary(p))
+        setShowKeyForm(false)
+        setShowRenameForm(false)
+        setRenameDraft("")
+        setApiKeyDraft("")
+        setCodeDraft("")
+      },
+      { defer: true },
+    ),
+  )
+
+  const activeAccount = () => props.provider.accounts.find((a) => a.active) ?? props.provider.accounts[0]
+  const activeAccountId = () => activeAccount()?.accountId
+  const activeAccountIsConnect = () => activeAccount()?.ownership === "opencode-connect"
+  const pendingForCurrent = () =>
+    props.pendingAuth !== undefined && props.pendingAuth.harnessId === props.provider.harnessId
+      ? props.pendingAuth
+      : undefined
+  const descriptor = createMemo(() => harnessUiDescriptor(props.provider.harnessId))
+  const canFromSource = () => supportsFromSourceUi(props.provider.harnessId)
+
+  const submitBinary = async () => {
+    const trimmed = binaryDraft().trim()
+    await props.onSetBinaryPath(props.provider.harnessId, trimmed === "" ? null : trimmed)
+  }
+
+  const handleConnect = async () => {
+    const method = authMethod()
+    if (method === "api-key") {
+      setShowKeyForm(true)
+      return
+    }
+    const methodId = method === "oauth" ? undefined : method
+    await props.onAuthStart({
+      harnessId: props.provider.harnessId,
+      ...(methodId === undefined ? {} : { methodId }),
+    })
+  }
+
+  const submitApiKey = async () => {
+    const trimmed = apiKeyDraft().trim()
+    if (trimmed === "") return
+    await props.onAuthStart({
+      harnessId: props.provider.harnessId,
+      methodId: "api-key",
+      apiKey: trimmed,
+    })
+    setApiKeyDraft("")
+    setShowKeyForm(false)
+  }
+
+  const submitRenameAccount = async () => {
+    const target = activeAccount()
+    const trimmed = renameDraft().trim()
+    if (target === undefined || target.ownership === "opencode-connect" || trimmed === "") return
+    await props.onAuthRenameAccount(props.provider.harnessId, target.accountId, trimmed)
+    setShowRenameForm(false)
+    setRenameDraft("")
+  }
+
+  const submitAuthCode = async (pending: RuntimeAuthPending) => {
+    const trimmed = codeDraft().trim()
+    if (pending.mode === "code" && trimmed === "") return
+    await props.onAuthComplete(
+      props.provider.harnessId,
+      pending.attemptId,
+      pending.mode === "code" ? trimmed : undefined,
+    )
+    setCodeDraft("")
+  }
+
+  const cancelPendingAuth = async (pending: RuntimeAuthPending) => {
+    await props.onAuthCancel(props.provider.harnessId, pending.attemptId)
+    setCodeDraft("")
+  }
+
+  const handleLogout = async () => {
+    if (activeAccountIsConnect()) {
+      ctx.toast.show({
+        title: "Managed via OpenCode /connect",
+        description: "Disconnect this account in OpenCode /connect or Settings AccountMenu.",
+        variant: "default",
+      })
+      return
+    }
+    await props.onAuthLogout(props.provider.harnessId, activeAccount()?.accountId)
+  }
+
+  return (
+    <section class="sacp-section" data-action="steward-acp-harnesses-runtime">
+      <div class="sacp-section-head">
+        <h3 class="sacp-section-title">Runtime</h3>
+        <span class="sacp-card-ver">
+          {props.provider.displayName} · {props.provider.version !== null ? `v${props.provider.version}` : "unversioned"}
+        </span>
+      </div>
+
+      <div class="sacp-row sacp-row--first">
+        <div class="sacp-row-copy">
+          <div class="sacp-row-title">Sign-in method</div>
+          <div class="sacp-row-desc">{descriptor().signInGuidance}</div>
+        </div>
+        <div class="sacp-row-control">
+          <ctx.ui.Select<HarnessAuthMethodValue>
+            label="Sign-in method"
+            options={descriptor().authMethodOptions}
+            value={authMethod()}
+            disabled={props.busy}
+            onChange={(val) => {
+              setAuthMethod(val)
+              setShowKeyForm(val === "api-key")
+            }}
+          />
+          <ctx.ui.Button
+            variant="neutral"
+            size="small"
+            disabled={props.busy}
+            onClick={() => void handleConnect()}
+          >
+            {props.provider.authStatus === "signed-in" ? "Add / Reconnect" : "Connect"}
+          </ctx.ui.Button>
+          <Show when={props.provider.authStatus === "signed-in" || props.provider.accounts.length > 0}>
+            <ctx.ui.Button
+              variant="ghost-muted"
+              size="small"
+              disabled={props.busy || activeAccountIsConnect()}
+              onClick={() => void handleLogout()}
+            >
+              Sign out
+            </ctx.ui.Button>
+          </Show>
+        </div>
+      </div>
+
+      <Show when={props.provider.accounts.length > 0}>
+        <div class="sacp-row">
+          <div class="sacp-row-copy">
+            <div class="sacp-row-title">
+              <span>Active account</span>
+              <Show when={activeAccount()}>
+                {(acct) => (
+                  <span
+                    class={
+                      acct().ownership === "opencode-connect"
+                        ? "sacp-ownership-badge sacp-ownership-badge--connect"
+                        : "sacp-ownership-badge sacp-ownership-badge--local"
+                    }
+                  >
+                    {accountOwnershipLabel(acct().ownership)}
+                  </span>
+                )}
+              </Show>
+            </div>
+            <div class="sacp-row-desc">
+              {props.provider.accounts.length} saved ACP account(s) for {props.provider.displayName}. Switching invalidates cached catalogs immediately.
+            </div>
+            <Show when={activeAccountIsConnect()}>
+              <div class="sacp-ownership-note">
+                Managed via OpenCode /connect. Rename or disconnect this account in OpenCode /connect or Settings AccountMenu.
+              </div>
+            </Show>
+          </div>
+          <div class="sacp-row-control">
+            <ctx.ui.Select<string>
+              label="Active account"
+              options={props.provider.accounts.map((a) => ({
+                value: a.accountId,
+                label: `${a.label} (${accountOwnershipLabel(a.ownership)})`,
+              }))}
+              value={activeAccountId()}
+              disabled={props.busy}
+              onChange={(accountId) => {
+                setShowRenameForm(false)
+                void props.onAuthSwitchAccount(props.provider.harnessId, accountId)
+              }}
+            />
+            <ctx.ui.Button
+              variant="ghost-muted"
+              size="small"
+              disabled={props.busy || activeAccount() === undefined || activeAccountIsConnect()}
+              onClick={() => {
+                if (activeAccountIsConnect()) return
+                setRenameDraft(activeAccount()?.label ?? "")
+                setShowRenameForm((open) => !open)
+              }}
+            >
+              Rename
+            </ctx.ui.Button>
+          </div>
+        </div>
+      </Show>
+
+      <Show when={showRenameForm() && activeAccount() !== undefined && !activeAccountIsConnect()}>
+        <div class="sacp-inline-box">
+          <div class="sacp-row-title">Rename active account</div>
+          <div class="sacp-row-desc">Updates the saved display label for {props.provider.displayName}.</div>
+          <div class="sacp-row-control" style={{ "justify-content": "flex-start" }}>
+            <ctx.ui.TextInput
+              label="Account label"
+              placeholder="Account label"
+              value={renameDraft()}
+              disabled={props.busy}
+              onInput={setRenameDraft}
+              onSubmit={() => void submitRenameAccount()}
+            />
+            <ctx.ui.Button
+              variant="contrast"
+              size="small"
+              disabled={props.busy || renameDraft().trim() === ""}
+              onClick={() => void submitRenameAccount()}
+            >
+              Save name
+            </ctx.ui.Button>
+            <ctx.ui.Button
+              variant="ghost-muted"
+              size="small"
+              disabled={props.busy}
+              onClick={() => {
+                setShowRenameForm(false)
+                setRenameDraft("")
+              }}
+            >
+              Cancel
+            </ctx.ui.Button>
+          </div>
+        </div>
+      </Show>
+
+      <Show when={showKeyForm()}>
+        <div class="sacp-inline-box">
+          <div class="sacp-row-title">Harness API key</div>
+          <div class="sacp-row-desc">Stored write-only in isolated 0600 secret storage for {props.provider.displayName} only.</div>
+          <div class="sacp-row-control" style={{ "justify-content": "flex-start" }}>
+            <ctx.ui.TextInput
+              label="API key"
+              type="password"
+              placeholder="Paste API key"
+              value={apiKeyDraft()}
+              disabled={props.busy}
+              onInput={setApiKeyDraft}
+              onSubmit={() => void submitApiKey()}
+            />
+            <ctx.ui.Button
+              variant="contrast"
+              size="small"
+              disabled={props.busy || apiKeyDraft().trim() === ""}
+              onClick={() => void submitApiKey()}
+            >
+              Save key
+            </ctx.ui.Button>
+            <ctx.ui.Button
+              variant="ghost-muted"
+              size="small"
+              disabled={props.busy}
+              onClick={() => {
+                setShowKeyForm(false)
+                setApiKeyDraft("")
+              }}
+            >
+              Cancel
+            </ctx.ui.Button>
+          </div>
+        </div>
+      </Show>
+
+      <Show when={pendingForCurrent()}>
+        {(pending) => (
+          <div class="sacp-inline-box">
+            <div class="sacp-row-title">Complete ACP sign-in</div>
+            <div class="sacp-row-desc">
+              {pending().instructions ?? "Complete vendor sign-in in your browser or terminal, then confirm."}
+            </div>
+            <Show when={pending().url}>
+              {(url) => (
+                <div class="sacp-row-control" style={{ "justify-content": "flex-start" }}>
+                  <ctx.ui.Button
+                    variant="neutral"
+                    size="small"
+                    icon="square-arrow-top-right"
+                    onClick={() => ctx.system.openExternal(url())}
+                  >
+                    Open sign-in URL
+                  </ctx.ui.Button>
+                  <ctx.ui.Button
+                    variant="ghost-muted"
+                    size="small"
+                    icon="copy"
+                    onClick={() => void ctx.system.copy(url())}
+                  >
+                    Copy URL
+                  </ctx.ui.Button>
+                </div>
+              )}
+            </Show>
+            <Show when={pending().command}>
+              {(cmd) => (
+                <div class="sacp-row-control" style={{ "justify-content": "flex-start" }}>
+                  <code class="sacp-mono" style={{ "font-size": "12px" }}>{cmd().join(" ")}</code>
+                  <ctx.ui.IconButton
+                    icon="copy"
+                    label="Copy command"
+                    size="small"
+                    onClick={() => void ctx.system.copy(cmd().join(" "))}
+                  />
+                </div>
+              )}
+            </Show>
+            <div class="sacp-row-control" style={{ "justify-content": "flex-start" }}>
+              <Show when={pending().mode === "code"}>
+                <ctx.ui.TextInput
+                  label="Authorization code"
+                  placeholder="Paste authorization code"
+                  value={codeDraft()}
+                  disabled={props.busy}
+                  onInput={setCodeDraft}
+                  onSubmit={() => void submitAuthCode(pending())}
+                />
+              </Show>
+              <ctx.ui.Button
+                variant="contrast"
+                size="small"
+                disabled={props.busy || (pending().mode === "code" && codeDraft().trim() === "")}
+                onClick={() => void submitAuthCode(pending())}
+              >
+                Complete
+              </ctx.ui.Button>
+              <ctx.ui.Button
+                variant="ghost-muted"
+                size="small"
+                disabled={props.busy}
+                onClick={() => void cancelPendingAuth(pending())}
+              >
+                Cancel
+              </ctx.ui.Button>
+            </div>
+          </div>
+        )}
+      </Show>
+
+      <div class="sacp-row">
+        <div class="sacp-row-copy">
+          <div class="sacp-row-title">Binary path</div>
+          <div class="sacp-row-desc">
+            {props.provider.detectedBinaryPath !== null
+              ? `Custom ACP executable. Leave empty to select automatically (detected: ${props.provider.detectedBinaryPath}).`
+              : "Custom ACP executable. Leave empty to select automatically."}
+          </div>
+        </div>
+        <div class="sacp-row-control">
+          <ctx.ui.TextInput
+            label="Binary path"
+            class="sacp-mono"
+            placeholder={props.provider.detectedBinaryPath ?? "Auto-detect"}
+            value={binaryDraft()}
+            disabled={props.busy}
+            onInput={setBinaryDraft}
+            onSubmit={() => void submitBinary()}
+          />
+          <ctx.ui.Button
+            variant="neutral"
+            size="small"
+            disabled={props.busy || binaryDraft().trim() === (props.provider.binaryPath ?? "")}
+            onClick={() => void submitBinary()}
+          >
+            Apply
+          </ctx.ui.Button>
+          <Show when={props.provider.binaryPath !== null}>
+            <ctx.ui.Button
+              variant="ghost-muted"
+              size="small"
+              disabled={props.busy}
+              onClick={() => {
+                setBinaryDraft("")
+                void props.onSetBinaryPath(props.provider.harnessId, null)
+              }}
+            >
+              Reset
+            </ctx.ui.Button>
+          </Show>
+        </div>
+      </div>
+
+      <div class="sacp-row">
+        <div class="sacp-row-copy">
+          <div class="sacp-row-title">Subagent access</div>
+          <div class="sacp-row-desc">
+            Controls whether this ACP harness can delegate to other OpenCode providers or stays scoped to its own provider.
+          </div>
+        </div>
+        <div class="sacp-row-control">
+          <ctx.ui.Select<BridgeSelectValue>
+            label="Subagent access"
+            options={[
+              { value: "cross-provider", label: "Cross-provider (all)" },
+              { value: "same-provider", label: "Same-provider only" },
+              { value: "same-provider-auto", label: "Same-provider (auto)" },
+              { value: "disabled", label: "Disabled" },
+            ]}
+            value={bridgeToSelect(props.provider.bridgeMode)}
+            disabled={props.busy}
+            onChange={(value) => void props.onSetBridgeMode(props.provider.harnessId, selectToBridge(value))}
+          />
+        </div>
+      </div>
+
+      <Show when={descriptor().defaultRuntimeVariant !== undefined || props.provider.runtimeVariant !== undefined}>
+        <div class="sacp-row">
+          <div class="sacp-row-copy">
+            <div class="sacp-row-title">Runtime variant</div>
+            <div class="sacp-row-desc">
+              Choose between the standalone Copilot CLI (--acp) or the Copilot Language Server.
+            </div>
+          </div>
+          <div class="sacp-row-control">
+            <ctx.ui.Select<"cli" | "language-server">
+              label="Runtime variant"
+              options={[
+                { value: "cli", label: "Copilot CLI" },
+                { value: "language-server", label: "Language Server" },
+              ]}
+              value={props.provider.runtimeVariant ?? "cli"}
+              disabled={props.busy}
+              onChange={(value) => void props.onSetRuntimeVariant(props.provider.harnessId, value)}
+            />
+          </div>
+        </div>
+      </Show>
+
+      <div class="sacp-row">
+        <div class="sacp-row-copy">
+          <div class="sacp-row-title">Version & updates</div>
+          <div class="sacp-row-desc">
+            {props.provider.updateState.message ??
+              (props.provider.updateState.status === "available" && props.provider.updateState.availableVersion
+                ? `Verified update available: v${props.provider.updateState.availableVersion}`
+                : props.provider.version !== null
+                  ? `Installed v${props.provider.version}`
+                  : "Binary version unavailable")}
+          </div>
+        </div>
+        <div class="sacp-row-control">
+          <ctx.ui.Button
+            variant="ghost-muted"
+            size="small"
+            busy={props.provider.updateState.status === "checking"}
+            disabled={props.busy}
+            onClick={() => void props.onCheckUpdates(props.provider.harnessId)}
+          >
+            Check
+          </ctx.ui.Button>
+          <Show when={props.provider.updateState.status === "available"}>
+            <ctx.ui.Button
+              variant="neutral"
+              size="small"
+              busy={props.provider.updateState.status === "updating"}
+              disabled={props.busy}
+              onClick={() => void props.onApplyUpdate(props.provider.harnessId, false)}
+            >
+              Update
+            </ctx.ui.Button>
+          </Show>
+          <Show when={canFromSource()}>
+            <ctx.ui.Button
+              variant="ghost-muted"
+              size="small"
+              disabled={props.busy}
+              onClick={() => void props.onApplyUpdate(props.provider.harnessId, true)}
+            >
+              From source
+            </ctx.ui.Button>
+          </Show>
+        </div>
+      </div>
+    </section>
+  )
+}

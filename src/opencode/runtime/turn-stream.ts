@@ -1,0 +1,389 @@
+import { type PromptOutcome } from "../../acp"
+import { currentSettingsView } from "../../core/native-binding"
+import { createFenceHold } from "../bridge/directive"
+import { createNativeObservations } from "../native-observations"
+import type { CanonicalHarnessSession, OwnedTrajectoryBinding } from "../provider-types"
+import type { AdmissionBindingCursor } from "./admission-engine"
+import { isBridgeEnabled } from "./bridge-grants"
+import type { RetryInvocation } from "./engine-retry"
+import { type RuntimeServingSession } from "./engine-session"
+import { subagentTrackerFor } from "./foreign-subagents"
+import { journal, forgetSelection } from "./journal"
+import { emptyUsage } from "./language-stream"
+import { evictSessionMaps, settleBoundedCancel, settleIdle } from "./lifecycle"
+import { cancelSessionMcpBridgeInFlight } from "./mcp-bridge-session"
+import type { NativeOutcomeDetail } from "./permission-outcomes"
+import { cancelTurnPermissions, clearTurnSettledAsks } from "./permission-requests"
+import {
+  type TurnSideEffects,
+  createTurnSideEffects,
+  hasTurnSideEffects,
+  failoverPromptOnQuota,
+  isQuotaStopReason,
+  quotaStopReasonError,
+} from "./quota-failover"
+import type { ProviderRuntime, TurnCallbackSource } from "./state"
+import { createTurnUpdateEmitter } from "./turn-emit"
+import { type TurnStreamState, clearTurnSinks, createTurnReachabilityObserver, emitTurnPrelude, recoverFailedTurn, settleTurn } from "./turn-settlement"
+import { createUsageBoundTracker } from "./turn-stream-usage"
+import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
+
+export interface Turn {
+  readonly session: RuntimeServingSession
+  readonly hostSessionId: string
+  readonly authorizeReconcileSession?: (session: CanonicalHarnessSession) => void
+  readonly key: string
+  readonly parentage: "root" | "child"
+  readonly cursor: AdmissionBindingCursor
+  readonly childSessionID: string
+  readonly roleAgent: string
+  readonly sourceMessageID: string
+  readonly sent: OwnedTrajectoryBinding
+  // The record before this turn's `sent` marker, restored when no prompt was
+  // delivered or every attempt was proven rejected.
+  readonly prior: OwnedTrajectoryBinding
+  readonly text: string
+  // The effective foreign model mediateModel resolved for this turn —
+  // reported on the response-metadata part so the request's own stream
+  // names the model that actually ran (REQ-NDEL-08). Undefined when the
+  // foreign session advertised no model catalog: nothing is claimed.
+  readonly effectiveModel?: string
+  readonly retry: RetryInvocation
+  // The prompt+stamp claim identity this turn holds — a same-request
+  // re-issue dedupes onto it, a new `msg_*` id never does.
+  readonly claim: string
+  // A pending-switch turn promotes only at a proven ack: the canonical
+  // key to write and the replaced foreign session to evict. Absent on
+  // ordinary turns; `key` then already names the canonical row.
+  readonly promotion?: { readonly canonicalKey: string; readonly replaces: string }
+  // Continuity: visible plain-text notes for this turn — recovery provenance
+  // after a healed settlement, harness-switch disclosure after a takeover.
+  // Emitted once at finish; never carries nonce or foreign answer text.
+  readonly driverNotes?: readonly string[]
+  // True when the request itself named an effort (`#variant`) — the
+  // "(no effort requested)" observation must never contradict one.
+  readonly effortRequested?: boolean
+  readonly selectionID?: string
+  readonly ownershipTurnId?: string
+}
+
+export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream<LanguageModelV3StreamPart> => {
+  const streamState: TurnStreamState = {
+    clientCancelled: false,
+    preemptedForSteer: false,
+    cancelTimedOut: false,
+    usage: emptyUsage(),
+    reachabilityDenials: 0,
+    producedText: false,
+    turnText: "",
+    bridgeTurnDone: false,
+    thoughtChunks: 0,
+    thoughtChars: 0,
+    blockSeq: 0,
+    bridgeHeldJournaled: false,
+    live: true,
+    controller: undefined,
+  }
+  const sideEffects: TurnSideEffects = createTurnSideEffects()
+  let attemptSettled = false
+  let attemptAbort = new AbortController()
+  const turnAbort = new AbortController()
+  const turnId = `${turn.childSessionID}:${turn.sent.turn}:${++runtime.activeTurnSeq}`
+  let markSettled: () => void = () => {}
+  const settled = new Promise<void>((resolve) => { markSettled = resolve })
+  runtime.settlingTurns.set(turn.childSessionID, settled)
+  const disarmForeignTurn = (): void => {
+    if (!turnAbort.signal.aborted) {
+      turnAbort.abort(
+        turn.retry.signal.aborted
+          ? turn.retry.signal.reason
+          : new Error("native delegation turn settled"),
+      )
+    }
+    if (!attemptAbort.signal.aborted) attemptAbort.abort(turnAbort.signal.reason)
+    if (runtime.activeForeignTurns.get(turn.sent.foreignSessionID)?.turnId === turnId) {
+      runtime.activeForeignTurns.delete(turn.sent.foreignSessionID)
+    }
+  }
+  const observations = createNativeObservations({
+    identity: { childSessionID: turn.childSessionID, foreignSessionID: turn.sent.foreignSessionID, turn: turn.sent.turn },
+    profile: runtime.options.profile,
+    reachability: createTurnReachabilityObserver(runtime, turn, streamState),
+  })
+  const foreignSubagents = subagentTrackerFor(runtime, turn.childSessionID, turn.sent.foreignSessionID)
+  const openBlocks = { text: "", reasoning: "" }
+  const holdsFence = isBridgeEnabled(runtime.options.bridge) && turn.sent.bridge?.enabled === true
+  const fenceHold = createFenceHold()
+  // MH-45: named mediation refusals settled during THIS turn, drained into
+  // one trailing text block at finish so the delegate's caller reads the
+  // reason without journals. Kept out of `turnText`/`producedText` — the
+  // note is a driver annotation, never foreign answer text.
+  const turnOutcomeNotes: NativeOutcomeDetail[] = []
+  const usageTracker = createUsageBoundTracker(runtime, streamState, sideEffects)
+  const collectOutcomeNote = (detail: NativeOutcomeDetail): void => {
+    if (attemptSettled || turnAbort.signal.aborted) return
+    turnOutcomeNotes.push(detail)
+  }
+
+  const enqueue = (part: LanguageModelV3StreamPart): void => {
+    if (!streamState.live || streamState.controller === undefined) return
+    try {
+      streamState.controller.enqueue(part)
+    } catch {
+      streamState.live = false
+    }
+  }
+
+  const closeBlock = (kind: "text" | "reasoning"): void => {
+    const id = openBlocks[kind]
+    if (id === "") return
+    openBlocks[kind] = ""
+    enqueue(kind === "text" ? { type: "text-end", id } : { type: "reasoning-end", id })
+  }
+
+  const closeBlocks = (): void => {
+    closeBlock("text")
+    closeBlock("reasoning")
+  }
+  foreignSubagents?.bindHeldSink?.((sourceToolCallId, outcome) => {
+    if (attemptSettled) return
+    const part = observations.settleHeld(sourceToolCallId, outcome)
+    if (part !== undefined) { closeBlocks(); enqueue(part) }
+  })
+
+  const streamText = (delta: string): void => {
+    if (openBlocks.text === "") {
+      openBlocks.text = `text-${turn.sent.turn}-${streamState.blockSeq++}`
+      enqueue({ type: "text-start", id: openBlocks.text })
+    }
+    enqueue({ type: "text-delta", id: openBlocks.text, delta })
+  }
+
+  const streamReasoning = (delta: string): void => {
+    if (openBlocks.reasoning === "") {
+      openBlocks.reasoning = `reasoning-${turn.sent.turn}-${streamState.blockSeq++}`
+      enqueue({ type: "reasoning-start", id: openBlocks.reasoning })
+    }
+    enqueue({ type: "reasoning-delta", id: openBlocks.reasoning, delta })
+  }
+
+  const emit = createTurnUpdateEmitter({
+    runtime,
+    turn,
+    sideEffects,
+    streamState,
+    observations,
+    foreignSubagents,
+    usageTracker,
+    holdsFence,
+    fenceHold,
+    enqueue,
+    closeBlocks,
+    streamText,
+    streamReasoning,
+    attemptSettled: () => attemptSettled,
+  })
+
+  // The held fence's own journal row is the one record of a dead attempt;
+  // the settle-time `bridge-dropped` fallback stands down once it landed,
+  // so a single fence never pairs `bridge-held` with a stale second row.
+  const settleHeldFence = (disposition: "released" | "dropped", reason: string): void => {
+    const held = fenceHold.drain()
+    if (held.candidate) {
+      streamState.bridgeHeldJournaled = true
+      journal(runtime, { event: "bridge-held", session: turn.childSessionID, turn: turn.sent.turn, disposition, reason, text: held.text })
+    }
+    if (disposition === "released" && held.text !== "") streamText(held.text)
+  }
+
+  const recordCallbackAcceptance = (source: TurnCallbackSource): void => {
+    if (attemptSettled || turnAbort.signal.aborted) return
+    turn.retry.observeAcceptance()
+    if (source === "permission") sideEffects.permissionAsks += 1
+    else if (source === "fs-read") sideEffects.fsReads += 1
+    else sideEffects.fsWrites += 1
+  }
+
+  // Settlement writes the foreign ack into the durable record even when
+  // the consumer cancelled the stream — landed-vs-acknowledged is what
+  // recovery reconciles (ADR-008). A rejected prompt is not an ack: the
+  // record stays sent-not-acknowledged, the ambiguous state REQ-NDEL-10
+  // pauses on instead of resending.
+  let activeTurn: Turn = turn
+  const settle = (outcome: PromptOutcome | undefined, error: unknown): Promise<void> => {
+    usageTracker.flush()
+    return settleTurn(runtime, {
+      disarmForeignTurn, foreignSubagents, turn: activeTurn, settleHeldFence, closeBlocks, observations,
+      enqueue, closeBlock, turnOutcomeNotes, onAbort, emit, collectOutcomeNote, streamState,
+    }, outcome, error)
+  }
+
+  const run = async (): Promise<void> => {
+    emitTurnPrelude(runtime, turn, turnId, enqueue)
+    runtime.sinks.set(turn.sent.foreignSessionID, emit)
+    runtime.noteCollectors.set(turn.sent.foreignSessionID, collectOutcomeNote)
+    runtime.turnAcceptance.set(turn.sent.foreignSessionID, recordCallbackAcceptance)
+    try {
+      let failoverAttempted = false
+      for (; ;) {
+        if (turnAbort.signal.aborted || activeTurn.retry.signal.aborted) {
+          throw turnAbort.signal.reason ?? activeTurn.retry.signal.reason
+        }
+        attemptSettled = false
+        attemptAbort = new AbortController()
+        runtime.inFlight.set(activeTurn.childSessionID, { phase: "executing", digest: activeTurn.claim, signal: activeTurn.retry.signal })
+        runtime.activeForeignTurns.set(activeTurn.sent.foreignSessionID, {
+          nativeSessionID: activeTurn.childSessionID,
+          agent: activeTurn.roleAgent,
+          cwd: runtime.options.cwd,
+          turnId,
+          signal: attemptAbort.signal,
+          source: {
+            type: "tool",
+            messageID: activeTurn.sourceMessageID,
+            id: turnId,
+          },
+          settled,
+          cancelTurn: async (reason?: "steer") => {
+            if (turnAbort.signal.aborted) return
+            if (runtime.activeForeignTurns.get(activeTurn.sent.foreignSessionID)?.turnId !== turnId) return
+            const wasAttemptSettled = attemptSettled
+            streamState.clientCancelled = true
+            if (reason === "steer") streamState.preemptedForSteer = true
+            // ADR-15A: a stop (not a steer preemption) batches every in-flight
+            // foreground MCP call of this session before the wire cancel.
+            if (reason !== "steer") cancelSessionMcpBridgeInFlight(runtime, activeTurn.hostSessionId, activeTurn.childSessionID)
+            disarmForeignTurn()
+            cancelTurnPermissions(runtime, activeTurn.sent.foreignSessionID, activeTurn.childSessionID, turnId)
+            if (!wasAttemptSettled) {
+              await activeTurn.session.cancelSession(activeTurn.hostSessionId, activeTurn.sent.foreignSessionID).catch(() => { })
+            }
+          },
+        })
+        try {
+          let promptOutcome: PromptOutcome
+          try {
+            promptOutcome = await activeTurn.session.prompt(activeTurn.hostSessionId, activeTurn.sent.foreignSessionID, activeTurn.text)
+          } finally {
+            attemptSettled = true
+            if (!attemptAbort.signal.aborted) attemptAbort.abort(new Error("native delegation attempt settled"))
+            cancelTurnPermissions(runtime, activeTurn.sent.foreignSessionID, activeTurn.childSessionID, turnId)
+          }
+          if (streamState.cancelTimedOut) break
+          if (isQuotaStopReason(runtime.options.profile.dialect, promptOutcome.stopReason)) {
+            if (!activeTurn.retry.accepted() && !hasTurnSideEffects(sideEffects)) {
+              activeTurn.retry.rejectPromptAttempt()
+            }
+            throw quotaStopReasonError(runtime, promptOutcome.stopReason)
+          }
+          await settle(promptOutcome, undefined)
+          break
+        } catch (promptError) {
+          if (!failoverAttempted) {
+            const fo = await failoverPromptOnQuota(runtime, activeTurn, promptError, sideEffects, turnAbort.signal)
+            if (fo.kind === "aborted") {
+              if (fo.prior !== undefined) {
+                activeTurn = { ...activeTurn, prior: fo.prior }
+                activeTurn.cursor.prior = fo.prior
+              }
+              throw promptError
+            }
+            if (fo.kind === "applied") {
+              failoverAttempted = true
+              streamState.usage = emptyUsage()
+              activeTurn = {
+                ...activeTurn,
+                sent: fo.sent,
+                prior: fo.prior,
+                effectiveModel: fo.effectiveModel,
+                driverNotes: [...(activeTurn.driverNotes ?? []), fo.note],
+              }
+              activeTurn.cursor.prior = fo.prior
+              if (turnAbort.signal.aborted || activeTurn.retry.signal.aborted) {
+                throw promptError
+              }
+              enqueue({ type: "response-metadata", modelId: fo.effectiveModel })
+              continue
+            }
+          }
+          throw promptError
+        }
+      }
+    } catch (error) {
+      disarmForeignTurn()
+      if (streamState.cancelTimedOut) return
+      const finalError = await recoverFailedTurn(runtime, activeTurn, sideEffects, error)
+      await settle(undefined, finalError)
+    } finally {
+      disarmForeignTurn()
+      foreignSubagents?.bindHeldSink?.(undefined)
+      turn.retry.signal.removeEventListener("abort", onAbort)
+      if (!streamState.cancelTimedOut) cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID, turnId)
+      clearTurnSettledAsks(runtime, turn.sent.foreignSessionID, turnId)
+      clearTurnSinks(runtime, turn.sent.foreignSessionID, emit, collectOutcomeNote)
+      if (runtime.inFlight.get(turn.childSessionID)?.signal === turn.retry.signal) {
+        runtime.inFlight.delete(turn.childSessionID)
+      }
+      if (runtime.deletedSessions.has(turn.childSessionID)) evictSessionMaps(runtime, turn.childSessionID)
+      settleIdle(runtime)
+      if (runtime.settlingTurns.get(turn.childSessionID) === settled) runtime.settlingTurns.delete(turn.childSessionID)
+      forgetSelection(runtime, turn.selectionID)
+      markSettled()
+    }
+  }
+
+  const onAbort = (): void => {
+    // ADR-15A: Esc batches every in-flight foreground MCP call of this turn
+    // immediately, before the wire cancel path runs.
+    const reason = turn.retry.signal.reason
+    cancelSessionMcpBridgeInFlight(runtime, turn.hostSessionId, turn.childSessionID, reason instanceof Error ? reason : undefined)
+    usageTracker.dispose()
+    disarmForeignTurn()
+    cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID, turnId)
+  }
+  if (turn.retry.signal.aborted) onAbort()
+  else turn.retry.signal.addEventListener("abort", onAbort, { once: true })
+
+  let runPromise: Promise<void> | undefined
+  return new ReadableStream<LanguageModelV3StreamPart>({
+    start: (c) => {
+      streamState.controller = c
+      runPromise = run()
+    },
+    // The host's only cancellation surface: cancelling the returned
+    // stream wires `session/cancel` to the foreign turn and awaits its
+    // settlement before ownership release (d0-permission-cancel-kv).
+    // `session/cancel` goes out only while the foreign turn is live, and
+    // cancel() returns after the settle path has recorded the ack — the
+    // durable record is consistent before the driver lets go.
+    cancel: async () => {
+      streamState.live = false
+      const wasAttemptSettled = attemptSettled
+      // ADR-15A: a host stream cancel unblocks in-flight foreground MCP calls
+      // before awaiting the foreign `session/cancel`.
+      cancelSessionMcpBridgeInFlight(runtime, turn.hostSessionId, turn.childSessionID)
+      disarmForeignTurn()
+      cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID, turnId)
+      if (!wasAttemptSettled) {
+        streamState.clientCancelled = true
+        await turn.session.cancelSession(turn.hostSessionId, turn.sent.foreignSessionID).catch(() => { })
+      }
+      await settleBoundedCancel(runtime, {
+        runPromise,
+        hostSessionId: turn.hostSessionId,
+        childSessionID: turn.childSessionID,
+        foreignSessionID: turn.sent.foreignSessionID,
+        turnNumber: turn.sent.turn,
+        turnId,
+        claimSignal: turn.retry.signal,
+        streamState,
+        disarmForeignTurn,
+        emit,
+        collectOutcomeNote,
+        settled,
+        markSettled,
+        closeSession: () => turn.session.close(),
+      })
+    },
+  })
+}

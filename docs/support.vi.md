@@ -1,77 +1,61 @@
 # Tham chiếu hỗ trợ và an toàn (Support & Safety)
 
-> [!WARNING]
-> **Unmaintained Vietnamese snapshot.** The English document at
-> [support.md](./support.md) is canonical. This page is a frozen Vietnamese
-> snapshot and is not kept in sync. Bản tiếng Anh là bản chuẩn; trang tiếng Việt
-> này không được cập nhật đồng bộ.
+> [!NOTE]
+> English is canonical ([support.md](./support.md)). Bản tiếng Anh là bản chuẩn; tham chiếu tiếng Việt này được đồng bộ cho phiên bản `0.7.0`.
 
-Tài liệu này mô tả những gì cần kiểm khi một Harness không chạy, thông tin xác thực nằm ở đâu, yêu cầu quyền được trung gian thế nào, hủy lượt và khởi động lại bảo đảm điều gì, và các giới hạn nền tảng còn áp dụng.
+Dùng tài liệu này để chẩn đoán lỗi trên năm Harness được hỗ trợ, kiểm tra ranh giới xác thực của nhà cung cấp, nắm rõ hành vi quyền và hủy lượt, cũng như xem các giới hạn nền tảng hiện hành.
 
----
+## 1. Chẩn đoán lỗi
 
-## 1. Chẩn đoán một lỗi
-
-Bắt đầu từ model picker và nguyên văn thông báo lỗi. Plugin chỉ công bố dòng từ bằng chứng đã kiểm chứng, nên một danh mục trống là sự thật về phép dò, không phải lý do để đoán id model.
+Bắt đầu từ model picker trong OpenCode và nguyên văn thông báo lỗi. Vì các dòng model chỉ đến từ kết quả khám phá thực tế, danh mục trống phản ánh trạng thái phép dò hoặc đăng nhập chứ không phải lý do để đoán ID model.
 
 | Triệu chứng hoặc lỗi | Nguyên nhân | Cách khắc phục |
 |---|---|---|
-| Một provider chỉ liệt kê `nd-delegate` | Chưa có tài liệu `catalog-evidence/<harnessId>` hợp lệ: Harness bị ghi là đã đăng xuất, khám phá lúc khởi động thất bại hoặc quá hạn, hoặc khám phá bị tắt. | Kiểm lại đăng nhập của nhà cung cấp và việc tệp thực thi ACP phân giải được, rồi khởi động lại tiến trình host để khám phá chạy lúc plugin nạp. Kiểm tra `HMOC_STEWARD_STARTUP_DISCOVERY` không bị đặt thành `off`. |
-| Lỗi khởi chạy nêu đường dẫn đã kiểm | `harnesses.<id>.bin`, `DEVIN_BIN` hoặc `AGY_ACP_BIN` nêu tệp thiếu hay không có quyền thực thi, hoặc tên lệnh trần không có trên `PATH`. Ứng viên được chọn không bao giờ rơi sang nguồn khác. | Sửa giá trị đó, hoặc bỏ đặt để ứng viên kế tiếp áp dụng. |
-| Antigravity từ chối vì không có máy chủ ACP | CLI `agy` đã cài, nhưng máy chủ ACP là một artifact riêng. | Trỏ `AGY_ACP_BIN` hoặc `harnesses.antigravity.bin` tới `agy_acp_server.par` (macOS) hoặc `agy_acp_server.exe` (Windows). CLI không bao giờ được thay thế. |
-| `Failure class: "auth"` hoặc trạng thái `signed-out` | Phiên của nhà cung cấp hết hạn, hoặc một lượt được giao quan sát lỗi xác thực. | Đăng nhập bằng công cụ của chính nhà cung cấp: `devin auth login` cho Devin, đăng nhập riêng của Antigravity CLI cho Antigravity. Plugin không bao giờ tự gọi bắt tay `authenticate` của ACP. |
-| `Failure class: "quota"` | Tài khoản nhà cung cấp chạm hạn mức sử dụng hoặc thanh toán. | Kiểm hạn mức tài khoản. Cơ chế thử lại dừng ngay thay vì lặp. |
-| Model bị báo không dùng được | Id không có trong danh mục đã công bố của provider đó, hoặc biến thể không được quảng bá cho model đó. | Chọn model hoặc biến thể đã công bố, hoặc dùng `nd-delegate` để giữ mặc định của phiên ngoại lai. |
-| Plugin từ chối nạp kèm tên một tuỳ chọn | Tuỳ chọn sai định dạng, hoặc một khoá bên trong `harnesses.<id>` ngoài `bin` hoặc `bridge`. | Gỡ khoá đó. Chọn model thuộc về OpenCode, và thông báo lỗi nêu đúng đường dẫn tuỳ chọn vi phạm. |
-| `provider-collision` | Plugin khác đã sở hữu provider id `devin` hoặc `antigravity` trong workspace này. | Tắt plugin kia cho workspace đó. Steward từ chối thay thế nó hoặc gắn hook lên nó. |
-| Phiên con dừng khi tiếp tục | Harness không quảng bá `session/load`, hoặc phiên ngoại lai đã gắn kết nằm ở tài khoản hay store khác. | Tiếp tục trên đúng tài khoản đã tạo phiên đó, hoặc tạo phiên con mới. Nối lại khác tài khoản bị từ chối kèm tên thay vì âm thầm thay thế. |
+| Provider chỉ liệt kê `nd-delegate` | Chưa có danh mục lưu đệm hợp lệ: Harness đang ở trạng thái đăng xuất, phép dò khởi động thất bại/quá hạn, hoặc đã bị tắt. | Kiểm tra đăng nhập nhà cung cấp và tệp thực thi ACP, bảo đảm `HMOC_STEWARD_STARTUP_DISCOVERY` không đặt là `off`, rồi khởi động lại OpenCode. |
+| Lỗi khởi chạy nêu đường dẫn đã kiểm | `harnesses.<id>.bin`, `DEVIN_BIN`, `AGY_ACP_BIN`, `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `CURSOR_AGENT_BIN`, hoặc `COPILOT_ACP_BIN` trỏ tới tệp thiếu/không thực thi được, hoặc lệnh không nằm trên `PATH`. | Sửa hoặc bỏ ghi đè đó để ứng viên kế tiếp áp dụng. Ghi đè tường minh không rơi sang ứng viên khác. |
+| Antigravity từ chối vì thiếu máy chủ ACP | Không có ghi đè tường minh, thiếu `agy` trên `PATH` và các vị trí chuẩn, và chưa cài bản dự phòng `agy_acp_server.par` (macOS) hoặc `agy_acp_server.exe` (Windows) `1.4.3` đã kiểm chứng. | Cài `agy` để chạy `agy acp` mặc định, cài bản dự phòng `1.4.3` đã kiểm chứng trên macOS/Windows, hoặc trỏ `AGY_ACP_BIN` / `harnesses.antigravity.bin` tới tệp ACP hợp lệ. |
+| `Failure class: "auth"` hoặc `signed-out` | Phiên nhà cung cấp đã hết hạn hoặc lượt được giao gặp lỗi xác thực. | Đăng nhập qua công cụ nhà cung cấp (`devin auth login`, Antigravity CLI, `claude auth login`, `cursor-agent login`, GitHub Copilot OAuth) hoặc cấu hình thông tin xác thực theo Harness trong `/acp-harnesses` hoặc Desktop **Settings** > **ACP Harnesses**. |
+| `Failure class: "quota"` | Tài khoản nhà cung cấp chạm hạn mức sử dụng hoặc thanh toán. | Kiểm tra hạn mức tài khoản; cơ chế thử lại dừng ngay thay vì lặp. |
+| Model bị báo không dùng được | ID không nằm trong danh mục đã công bố hoặc biến thể `#variant` không được model đó quảng bá. | Chọn `provider/model[#variant]` có trong danh mục, hoặc dùng `nd-delegate` để giữ mặc định ngoại lai. |
+| Từ chối nạp plugin kèm tên tùy chọn | Tùy chọn sai cấu trúc hoặc có khóa lạ trong `harnesses.<id>` ngoài `bin`, `bridge`, `runtimeVariant` (`models` chỉ phát cảnh báo và bị bỏ qua). | Xóa khóa vi phạm khỏi `opencode.json`. Việc chọn model thuộc về OpenCode. |
+| `provider-collision` | Plugin khác đã đăng ký trước một trong các ID provider `devin`, `antigravity`, `claude-acp`, `cursor`, hoặc `github-copilot-acp` trong workspace này. | Tắt plugin xung đột đó cho workspace; Steward từ chối ghi đè hoặc gắn hook lên provider của plugin khác. |
+| Phiên con dừng khi tiếp tục | Harness không quảng bá `session/load`, hoặc phiên ngoại lai đã gắn kết thuộc tài khoản hay kho lưu trữ khác. | Tiếp tục bằng đúng tài khoản đã tạo phiên, hoặc mở phiên con mới. Nối lại khác tài khoản bị từ chối kèm tên. |
 
----
+## 2. Xác thực và ranh giới nhà cung cấp
 
-## 2. Xác thực và ranh giới của nhà cung cấp
-
-Plugin giữ ranh giới nghiêm ngặt: chỉ xác thực qua nhà cung cấp.
-
-- **Không trích xuất hay lưu trữ thông tin xác thực.** Plugin không bao giờ đọc, trích xuất, nhập hay lưu dữ liệu Keychain, cơ sở dữ liệu SQLite, token OAuth, khoá API hay email tài khoản. Trạng thái xác thực nằm trong kho của chính nhà cung cấp.
-- **Không đăng nhập thay bạn.** Một lượt được giao không bao giờ gọi bắt tay `authenticate` của ACP. Việc đăng nhập thuộc về `devin auth login` và đăng nhập riêng của Antigravity CLI.
-- **`authEpoch` không lộ danh tính.** Với Harness có đăng nhập do plugin theo dõi, một lỗi xác thực sẽ tăng bộ đếm thế hệ và ghi trạng thái đăng xuất. Bằng chứng danh mục mang epoch cũ ngừng được công bố; nó không bao giờ được dùng lại như thể tài khoản vẫn như cũ.
-- **Tuỳ chọn không phải kho bí mật.** Đừng bao giờ đặt thông tin xác thực trong tuỳ chọn plugin hay prompt. Bộ phân tích từ chối các tên khoá có dạng thông tin xác thực đã biết, nhưng đó không phải phát hiện mọi bí mật có thể có.
-
----
+- **Không trích xuất hay lưu thông tin xác thực.** Plugin không bao giờ đọc, trích xuất hay sao chép Keychain, SQLite, OAuth token hay email tài khoản của nhà cung cấp.
+- **Không tự đăng nhập lúc khởi động.** Khám phá lúc khởi động không tự động gọi bắt tay ACP `authenticate`. Đăng nhập chỉ diễn ra qua CLI của nhà cung cấp (`devin auth login`, Antigravity CLI, `claude auth login`, `cursor-agent login`, Copilot OAuth) hoặc thao tác chủ động của bạn trong `/connect` hoặc `/acp-harnesses`.
+- **Tách biệt danh mục theo phiên tài khoản.** Khi đổi tài khoản hoặc gặp lỗi xác thực, danh mục model lưu đệm trước đó cho Harness tương ứng bị vô hiệu hóa mà không lưu dữ liệu cá nhân.
+- **Tùy chọn không phải kho bí mật.** Không đặt token hay mật khẩu vào `opencode.json`. Luôn giữ thông tin nhạy cảm trong cấu hình biến môi trường theo phạm vi Harness.
 
 ## 3. Quyền
 
-- **Yêu cầu ngoại lai là yêu cầu của host.** Một `session/request_permission` từ Harness được xác nhận qua pipeline quyền của OpenCode. Rule đã cấu hình, phán quyết đã lưu và `deny` tường minh giữ nguyên ý nghĩa, và `deny` là quyết định cuối.
-- **Không có authorizer ở mức plugin.** Không có chính sách quyền theo Harness, không có tuỳ chọn phê duyệt và không có bước chấp thuận. Khoá từng chọn những thứ đó sẽ làm hỏng lần nạp.
-- **Harness giữ chính sách công cụ của chính nó.** Một cuộc hội thoại mới không bị giới hạn chạy dưới rule toàn cục cộng dự án của tệp thực thi đã chọn, đọc từ thư mục làm việc của phiên. Steward không ghi mode quyền nào lúc bắt đầu hay lúc nối lại.
-- **Giới hạn được thực thi trước hiệu ứng.** Một giới hạn tường minh của host được thực thi trước hành động ngoại lai, hoặc bị từ chối trước khi câu lệnh được gửi.
-- **CodeMode cần cả hai cổng.** Một lời gọi bên trong `execute` cần quyền `execute` bên ngoài của host và quyền của đúng hành động công cụ lá. Cho phép một thẻ quyền ngoại lai không cấp cổng nào trong hai cổng đó.
+- **Yêu cầu ngoại lai thành yêu cầu của host.** Mọi yêu cầu `session/request_permission` đi qua pipeline quyền của OpenCode, nơi `deny` tường minh luôn thắng.
+- **Không có công tắc bỏ qua quyền ở mức plugin.** Các khóa từng cấu hình bộ phê duyệt hoặc tự động chấp thuận sẽ làm plugin từ chối nạp.
+- **Harness giữ chính sách công cụ gốc.** Phiên không bị giới hạn chạy theo chính sách toàn cục cộng dự án của tệp thực thi đã chọn tại thư mục làm việc.
+- **Thực thi hoặc từ chối giới hạn.** Giới hạn năng lực do host cấu hình được kiểm soát trước tác vụ ngoại lai hoặc từ chối trước khi gửi prompt.
+- **CodeMode yêu cầu đủ cả hai cổng.** Thao tác bên trong `execute` cần cả quyền `execute` ngoài cùng của host và quyền của công cụ lá; chấp thuận một thẻ quyền ngoại lai không tự mở khóa hai cổng đó.
 
----
+## 4. Hủy lượt, khởi động lại và khôi phục
 
-## 4. Hủy, khởi động lại và khôi phục
-
-- **Hủy.** Kích hoạt hủy một lượt sẽ gửi `session/cancel` tới phiên ngoại lai đang gắn kết và chờ tất toán trước khi giải phóng quyền sở hữu. Một lượt không bao giờ tất toán sẽ được báo, không bị bỏ im lặng.
-- **Tất toán công cụ trung thực.** Một lời gọi công cụ ngoại lai còn mở khi lượt kết thúc sẽ tất toán với lỗi thiếu trạng thái kết thúc rõ ràng. Plugin không tạo kết quả thành công giả, và không phát suy luận giả cho Harness không gửi khối suy luận nào.
-- **Binding.** Mỗi phiên con ghi binding dưới chính id phiên của nó. Tiếp tục phiên con sẽ nối lại qua `session/load` và đối chiếu lịch sử phát lại; bản vọng câu lệnh khớp chứng minh lượt đã được nhận, nên câu lệnh không bị gửi hai lần.
-- **Không gửi trùng câu lệnh khi nối lại.** Cơ chế khôi phục tiếp tục trên đúng hành trình ngoại lai thay vì mở phiên thay thế.
-
----
+- **Hủy lượt.** Hủy lượt đang chạy gửi `session/cancel` tới phiên ngoại lai và chờ tất toán trước khi giải phóng khóa lượt.
+- **Tất toán công cụ trung thực.** Lời gọi công cụ còn mở khi kết thúc lượt sẽ tất toán với lỗi thiếu kết quả kết thúc rõ ràng; Steward không tạo kết quả hay khối suy luận giả.
+- **Binding bền vững và chống gửi trùng.** Binding phiên con lưu theo `sessionID` OpenCode. Khi gắn lại qua `session/load`, hệ thống đối chiếu lịch sử phát lại để prompt đã vọng không bị gửi lại lần hai.
+- **Khôi phục trên cùng quỹ đạo.** Kết nối lại luôn tiếp tục trên đúng quỹ đạo ngoại lai thay vì âm thầm mở phiên thay thế.
 
 ## 5. Giới hạn nền tảng và Harness
 
-- **Harness được đăng ký.** Devin (`devin`) và Antigravity (`antigravity`). Không Harness nào khác đăng ký provider, agent hay dòng model trong bản dựng này, và namespace provider đã ngừng bị từ chối kèm tên.
-- **Artifact Antigravity được quản lý.** Máy chủ ACP được ghim là `1.4.3`, phát hành dạng `agy_acp_server.par` cho macOS arm64/x64 và `agy_acp_server.exe` cho Windows arm64/x64. Các dòng Linux không có digest đã đo, nên không có bản cài được quản lý ở đó; đường dẫn tường minh tự nó không chứng minh tương thích nền tảng.
-- **`agy` là công cụ đồng hành, không phải máy chủ.** Antigravity CLI có điểm vào ACP riêng (`agy acp`), tách biệt với artifact `agy_acp_server.par` được quản lý. Chỉ máy chủ ACP đã cấu hình phục vụ các lượt được giao.
-- **Không thêm giao diện người dùng.** Bản dựng này không đăng ký trang TUI hay lệnh slash. OpenCode sở hữu giao diện phiên, model picker và danh sách phiên.
-- **Công cụ tích hợp là nơi giao việc.** Giao việc cho phiên con dùng chính công cụ `subagent` của OpenCode với `agent: "devin-delegate"` hoặc `agent: "antigravity-delegate"`. Plugin thêm agent và model; nó không thêm công cụ giao việc thứ hai.
-- **Kênh cài đặt.** Gói cài từ npm. Kho công khai là tài liệu, không phải kênh cài đặt.
-
----
+- **Harness đang hoạt động.** Devin (`devin`), Antigravity (`antigravity`), Claude Agent ACP (`claude-acp`), Cursor (`cursor`), và GitHub Copilot (`github-copilot`, provider ID `github-copilot-acp`). Các namespace cũ hoặc chưa cấu hình bị từ chối kèm tên.
+- **Thứ tự khởi chạy Antigravity và giới hạn Linux `1.5.2`.** Steward phân giải `AGY_ACP_BIN`, rồi `harnesses.antigravity.bin`, rồi `agy` trên `PATH` hoặc vị trí chuẩn (`~/.local/bin/agy`, Windows tương đương, chạy `agy acp`), và chỉ dự phòng về bản quản lý `1.4.3` (`agy_acp_server.par` trên macOS arm64/x64; `agy_acp_server.exe` trên Windows arm64/x64) khi thiếu `agy`. Trên Linux, gói `1.5.2` chỉ có SHA-256 ở mức archive mà chưa có bảng kiểm chứng từng thành phần, nên không tự dự phòng; hãy cấu hình tường minh `agy acp`, `AGY_ACP_BIN`, hoặc `harnesses.antigravity.bin`.
+- **Danh tính tách biệt giữa `agy acp` và `agy_acp_server.par`.** CLI `agy acp` và bản quản lý `1.4.3` `agy_acp_server.par` giữ danh tính và danh mục riêng.
+- **Giao diện quản lý và đồng bộ `/connect`.** OpenCode sở hữu giao diện phiên, model picker và luồng đa tài khoản `/connect`. TUI `/acp-harnesses` (`steward.acp.harnesses`, alias `/harnesses`, `/acp`) và Desktop **Settings** > **ACP Harnesses** đồng bộ với `/connect` trong khi hiển thị trạng thái sức khỏe, đường dẫn ghi đè, chế độ bridge, `runtimeVariant` và biến môi trường theo Harness.
+- **Công cụ `subagent` tích hợp.** Ủy quyền phiên con dùng công cụ `subagent` của OpenCode với `devin-delegate`, `antigravity-delegate`, `claude-acp-delegate`, `cursor-delegate`, hoặc `github-copilot-delegate`.
+- **Phân phối npm và kho mã nguồn.** Cài đặt gói từ npm (`opencode plugin add hmoc-steward-acp@0.7.0` hoặc `npx hmoc-steward-acp`). Kho công khai tại [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) phân phối mã nguồn sạch, bộ kiểm thử gốc, CI và tài liệu người dùng cuối, và không tiếp nhận pull request từ bên ngoài.
 
 ## 6. Tài liệu liên quan và báo cáo bảo mật
 
-- Cài đặt, lượt Harness đầu tiên và hướng dẫn quyền riêng tư của model miễn phí: [Hướng dẫn bắt đầu nhanh](./quickstart.vi.md) ([English](./quickstart.md))
-- Khám phá lúc khởi động, chọn model, phiên con và quyền: [Hướng dẫn vận hành](./operations.vi.md) ([English](./operations.md))
+- Cài đặt, điều kiện tiên quyết và lưu ý bảo mật `opencode/big-pickle`: [Hướng dẫn bắt đầu nhanh](./quickstart.vi.md) ([English](./quickstart.md))
+- Khám phá khởi động, chọn model, phiên con và quyền: [Hướng dẫn vận hành](./operations.vi.md) ([English](./operations.md))
+- Quy trình cài đặt nhờ trợ lý AI: [Hướng dẫn cài đặt nhờ trợ lý AI](./agent-install.vi.md) ([English](./agent-install.md))
 - Báo cáo lỗ hổng bảo mật và mô hình mối đe dọa: [SECURITY.md](../SECURITY.md)
-- Tổng quan dự án, lộ trình, bảng thuật ngữ và nhật ký thay đổi: [README.md](../README.md), [PROJECT.md](../PROJECT.md), [ROADMAP.md](../ROADMAP.md), [GLOSSARY.md](../GLOSSARY.md), [CHANGELOG.md](../CHANGELOG.md)
+- Tổng quan và nhật ký thay đổi: [README](./README.vi.md) · [Changelog](../CHANGELOG.md)

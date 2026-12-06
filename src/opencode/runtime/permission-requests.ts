@@ -1,0 +1,333 @@
+import { createHash } from "node:crypto"
+import type { PermissionRequestParams } from "../../acp"
+import { bindingText, bindingRecord } from "../../core/native-binding"
+import type { NativeLiveTurn } from "../native-fs"
+import { journal } from "./journal"
+import { interruptible } from "./language-stream"
+import { settleIdle } from "./lifecycle"
+import { type PermissionGate, runGates } from "./permission-gates"
+import {
+  type NativeOutcomeDetail,
+  driverCloseDetail,
+  releaseHostCard,
+  surfaceOutcomeNote,
+  turnCancelledDetail,
+  mapOutcome,
+  orphanDetail,
+  recordHostDecided,
+  unavailableDetail,
+  outageEvidence,
+  journalOutage,
+  channelUnavailableDetail,
+  type NativeAskSettlement,
+} from "./permission-outcomes"
+import { releaseFsWaiters } from "./permissions-fs"
+import type { ProviderRuntime } from "./state"
+
+export const requestKeyFor = (request: PermissionRequestParams): string =>
+  `${request.sessionId}:${bindingText(request.toolCall?.toolCallId) ?? JSON.stringify(request.options ?? [])}`
+
+export const pinnedAskId = (key: string): string =>
+  `per_nd${createHash("sha256").update(key).digest("hex").slice(0, 24)}`
+
+let nextGateSeq = 0
+
+export const gateIdFor = (
+  key: string,
+  slug: PermissionGate["slug"],
+  turnId?: string,
+  reGateSeq: number = (nextGateSeq += 1),
+): string => pinnedAskId(`${key}:${turnId ?? ""}:${reGateSeq}:${slug}`)
+
+const canonicalJson = (value: unknown): string => {
+  if (typeof value !== "object" || value === null) return JSON.stringify(value) ?? "undefined"
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`
+  const record = value as Record<string, unknown>
+  return `{${Object.keys(record)
+    .filter((name) => record[name] !== undefined)
+    .sort()
+    .map((name) => `${JSON.stringify(name)}:${canonicalJson(record[name])}`)
+    .join(",")}}`
+}
+
+// Covers the delivered gated payload AND offered wire options so a mutated
+// tool call or changed option menu under one toolCallId never replays a prior verdict.
+export const askIdentityFor = (request: PermissionRequestParams): string => {
+  const call = bindingRecord(request.toolCall) ?? {}
+  const options = Array.isArray(request.options)
+    ? request.options.map((opt) => ({
+        optionId: opt.optionId,
+        id: opt.id,
+        kind: opt.kind,
+        name: opt.name,
+        securityWarning: opt.securityWarning,
+      }))
+    : undefined
+  return createHash("sha256")
+    .update(canonicalJson({
+      kind: call.kind,
+      title: call.title,
+      rawInput: call.rawInput,
+      locations: call.locations,
+      content: call.content,
+      options,
+    }))
+    .digest("hex")
+}
+
+export const activePermissionTurn = (
+  runtime: ProviderRuntime,
+  foreignSessionID: string,
+  childSessionID: string,
+  expectedTurnId?: string,
+): NativeLiveTurn | undefined => {
+  if (runtime.closeStarted) return undefined
+  const live = runtime.activeForeignTurns.get(foreignSessionID)
+  if (live === undefined || live.nativeSessionID !== childSessionID) return undefined
+  if (live.signal?.aborted) return undefined
+  if (expectedTurnId !== undefined && String(live.turnId) !== expectedTurnId) return undefined
+  return live
+}
+
+export const clearTurnSettledAsks = (
+  runtime: ProviderRuntime,
+  foreignSessionID: string,
+  turnId?: string,
+): void => {
+  for (const [key, entry] of [...runtime.settledAsks.entries()]) {
+    if (entry.foreignSessionID === foreignSessionID && (turnId === undefined || entry.turnId === turnId)) {
+      runtime.settledAsks.delete(key)
+    }
+  }
+  if (turnId !== undefined) {
+    for (const noteKey of [...runtime.notedAsks]) {
+      if (noteKey.includes(`:${turnId}:`)) runtime.notedAsks.delete(noteKey)
+    }
+  }
+}
+
+export const settleRequest = (runtime: ProviderRuntime, key: string, reply: "once" | "always" | "reject", detail?: NativeOutcomeDetail): void => {
+  const pending = runtime.pendingByRequest.get(key)
+  if (pending === undefined) return
+  runtime.pendingByRequest.delete(key)
+  for (const id of pending.gateWaiters.keys()) {
+    runtime.pendingByGate.delete(id)
+    releaseHostCard(runtime, pending.childSessionID, id)
+  }
+  for (const waiter of pending.gateWaiters.values()) waiter({ reply: "reject", source: "policy" })
+  const toolCall = pending.toolCall
+  surfaceOutcomeNote(runtime, key, `${pending.turnId}:${pending.identity}`, pending.foreignSessionID, detail)
+  runtime.settledAsks.set(key, {
+    foreignSessionID: pending.foreignSessionID,
+    turnId: pending.turnId,
+    toolCall,
+    identity: pending.identity,
+    reply,
+    ...(detail === undefined ? {} : { detail }),
+  })
+  journal(runtime, { event: "settled", askId: pinnedAskId(key), toolCall, reply, ...(detail === undefined ? {} : { reason: detail.reason }) })
+  for (const waiter of pending.waiters) waiter({ reply, ...(detail === undefined ? {} : { detail }) })
+  settleIdle(runtime)
+}
+
+export const cancelTurnPermissions = (runtime: ProviderRuntime, foreignSessionID: string, childSessionID: string, turnId?: string): void => {
+  for (const [key, pending] of [...runtime.pendingByRequest.entries()]) {
+    if (pending.foreignSessionID === foreignSessionID && pending.childSessionID === childSessionID) {
+      settleRequest(runtime, key, "reject", turnCancelledDetail(runtime, pending.toolCall))
+    }
+  }
+  clearTurnSettledAsks(runtime, foreignSessionID, turnId)
+  releaseFsWaiters(runtime, childSessionID)
+}
+
+export const bridgePermission = async (runtime: ProviderRuntime, request: PermissionRequestParams, reGated = false): Promise<unknown> => {
+  const bridge = runtime.options.permissionBridge
+  const key = requestKeyFor(request)
+  const identity = askIdentityFor(request)
+  const askId = pinnedAskId(key)
+  const toolCall = bindingText(request.toolCall?.toolCallId) ?? ""
+  const routedSessionId = runtime.subagentSessionToParent.get(request.sessionId)?.parentForeignSessionId ?? request.sessionId
+  const childSessionID = runtime.foreignToChild.get(routedSessionId)
+  if (childSessionID === undefined) {
+    journal(runtime, { event: "orphan", askId, toolCall, foreignSession: request.sessionId })
+    return mapOutcome(runtime, "reject", request, askId, orphanDetail(runtime, toolCall, request.sessionId))
+  }
+  const validOptions = Array.isArray(request.options)
+    ? request.options.filter((opt) => {
+      const rec = bindingRecord(opt)
+      const id = bindingText(rec?.optionId) ?? bindingText(rec?.id)
+      return id !== undefined && id.trim() !== ""
+    })
+    : []
+  if (validOptions.length === 0) {
+    recordHostDecided(runtime, request)
+    journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: "malformed-options" })
+    return { outcome: "cancelled" as const }
+  }
+  const liveTurn = activePermissionTurn(runtime, routedSessionId, childSessionID)
+  if (runtime.closeStarted || liveTurn === undefined) {
+    const detail = runtime.closeStarted ? driverCloseDetail(runtime, toolCall) : turnCancelledDetail(runtime, toolCall)
+    surfaceOutcomeNote(runtime, key, identity, routedSessionId, detail)
+    return mapOutcome(runtime, "reject", request, askId, detail)
+  }
+  const turnId = String(liveTurn.turnId)
+  const noteIdentity = `${turnId}:${identity}`
+  const refuseInactive = (): unknown => {
+    const detail = runtime.closeStarted ? driverCloseDetail(runtime, toolCall) : turnCancelledDetail(runtime, toolCall)
+    surfaceOutcomeNote(runtime, key, noteIdentity, routedSessionId, detail)
+    return mapOutcome(runtime, "reject", request, askId, detail)
+  }
+  if (runtime.options.profile.dialect.isClarificationInteractionRequest?.(request) === true) {
+    const formBridge = runtime.options.formBridge
+    if (formBridge === undefined) {
+      recordHostDecided(runtime, request)
+      journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: "form-bridge-unavailable" })
+      return { outcome: "cancelled" as const }
+    }
+    if (liveTurn.signal?.aborted) return refuseInactive()
+    const rawTitle = bindingText(request.toolCall?.title)?.trim()
+    const title = rawTitle !== undefined && rawTitle !== "" ? rawTitle : "Choose an option"
+    const normalizedOptions = validOptions.map((opt) => {
+      const rec = bindingRecord(opt)
+      const optionId = (bindingText(rec?.optionId) ?? bindingText(rec?.id) ?? "").trim()
+      const rawName = bindingText(rec?.name)?.trim()
+      return { optionId, label: rawName !== undefined && rawName !== "" ? rawName : optionId }
+    })
+    const formAbort = new AbortController()
+    const onTurnAbort = (): void => { formAbort.abort(liveTurn.signal?.reason) }
+    if (liveTurn.signal !== undefined) {
+      if (liveTurn.signal.aborted) formAbort.abort(liveTurn.signal.reason)
+      else liveTurn.signal.addEventListener("abort", onTurnAbort, { once: true })
+    }
+    let formOutcome: Awaited<ReturnType<typeof formBridge.ask>>
+    try {
+      formOutcome = await formBridge.ask({
+        sessionID: childSessionID,
+        message: title,
+        requestedSchema: {
+          type: "object",
+          properties: {
+            choice: {
+              type: "string",
+              title,
+              oneOf: normalizedOptions.map((opt) => ({ const: opt.optionId, title: opt.label })),
+              enum: normalizedOptions.map((opt) => opt.optionId),
+            },
+          },
+          required: ["choice"],
+        },
+        signal: formAbort.signal,
+      })
+    } catch {
+      if (runtime.closeStarted || activePermissionTurn(runtime, routedSessionId, childSessionID, turnId) === undefined) {
+        return refuseInactive()
+      }
+      recordHostDecided(runtime, request)
+      journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: "form-ask-failed" })
+      return { outcome: "cancelled" as const }
+    } finally {
+      liveTurn.signal?.removeEventListener("abort", onTurnAbort)
+    }
+    if (runtime.closeStarted || activePermissionTurn(runtime, routedSessionId, childSessionID, turnId) === undefined) {
+      return refuseInactive()
+    }
+    if (formOutcome.action !== "accept") {
+      recordHostDecided(runtime, request)
+      journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: `form-${formOutcome.action}` })
+      return { outcome: "cancelled" as const }
+    }
+    const rawChoice = formOutcome.content["choice"] ?? Object.values(formOutcome.content)[0]
+    const answer = typeof rawChoice === "string" ? rawChoice.trim() : undefined
+    const exactMatch = answer === undefined ? undefined : normalizedOptions.find((opt) => opt.optionId === answer)
+    const labelMatches = answer === undefined ? [] : normalizedOptions.filter((opt) => opt.label === answer)
+    const matched = exactMatch ?? (labelMatches.length === 1 ? labelMatches[0] : undefined)
+    if (matched === undefined) {
+      recordHostDecided(runtime, request)
+      journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: "form-invalid-choice" })
+      return { outcome: "cancelled" as const }
+    }
+    journal(runtime, { event: "outcome", askId, toolCall, outcome: "selected", optionId: matched.optionId })
+    return { outcome: "selected" as const, optionId: matched.optionId }
+  }
+  if (bridge === undefined) {
+    const detail = unavailableDetail(runtime, toolCall)
+    surfaceOutcomeNote(runtime, key, noteIdentity, routedSessionId, detail)
+    return mapOutcome(runtime, "reject", request, askId, detail)
+  }
+  if (runtime.options.ensureWorkEvents !== undefined) {
+    const signal = liveTurn.signal
+    if (signal === undefined || signal.aborted) return refuseInactive()
+    try {
+      await interruptible(runtime.options.ensureWorkEvents(), signal)
+      signal.throwIfAborted()
+    } catch (error) {
+      if (signal.aborted || runtime.closeStarted) {
+        return refuseInactive()
+      }
+      const evidence = outageEvidence(error, bridge, undefined, "live")
+      const cls = journalOutage(runtime, {
+        reason: "permission-channel-unavailable",
+        askId, toolCall,
+        error, evidence,
+        fallback: "the host event channel was unreachable, absent, or failed",
+      })
+      const detail = channelUnavailableDetail(runtime, toolCall, error, evidence, cls)
+      surfaceOutcomeNote(runtime, key, noteIdentity, routedSessionId, detail)
+      return mapOutcome(runtime, "reject", request, askId, detail)
+    }
+    if (runtime.closeStarted || activePermissionTurn(runtime, routedSessionId, childSessionID, turnId) === undefined) {
+      return refuseInactive()
+    }
+  }
+  const settled = runtime.settledAsks.get(key)
+  if (settled !== undefined && settled.turnId === turnId && settled.identity === identity) {
+    if (runtime.closeStarted || activePermissionTurn(runtime, routedSessionId, childSessionID, turnId) === undefined) return refuseInactive()
+    journal(runtime, { event: "replayed", askId, toolCall, reply: settled.reply })
+    return mapOutcome(runtime, settled.reply, request, askId, settled.detail)
+  }
+  const existing = runtime.pendingByRequest.get(key)
+  if (existing !== undefined) {
+    if (existing.turnId === turnId && existing.identity === identity) {
+      journal(runtime, { event: "co-wait", askId, toolCall })
+      const verdict = await new Promise<NativeAskSettlement>((resolve) => existing.waiters.push(resolve))
+      if (verdict.reply !== "reject" && (runtime.closeStarted || activePermissionTurn(runtime, routedSessionId, childSessionID, turnId) === undefined)) {
+        return refuseInactive()
+      }
+      return mapOutcome(runtime, verdict.reply, request, askId, verdict.detail)
+    }
+    journal(runtime, { event: "re-gate", askId, toolCall })
+    await new Promise<NativeAskSettlement>((resolve) => existing.waiters.push(resolve))
+    if (runtime.closeStarted || activePermissionTurn(runtime, routedSessionId, childSessionID, turnId) === undefined) return refuseInactive()
+    return bridgePermission(runtime, request, true)
+  }
+  if (runtime.closeStarted || activePermissionTurn(runtime, routedSessionId, childSessionID, turnId) === undefined) {
+    return refuseInactive()
+  }
+  if (settled !== undefined && !reGated) journal(runtime, { event: "re-gate", askId, toolCall })
+  journal(runtime, {
+    event: "ask",
+    askId,
+    toolCall,
+    foreignSession: request.sessionId,
+    foreignRequestId: request.requestId,
+    childSession: childSessionID,
+    options: (request.options ?? []).map((o) => o.optionId ?? o.id).filter((id): id is string => id !== undefined),
+  })
+  const pending = {
+    foreignSessionID: routedSessionId,
+    childSessionID,
+    turnId,
+    toolCall,
+    identity,
+    waiters: [] as Array<(settled: NativeAskSettlement) => void>,
+    gateWaiters: new Map<string, (verdict: { readonly reply: "once" | "always" | "reject"; readonly source: "user" | "policy" }) => void>(),
+  }
+  runtime.pendingByRequest.set(key, pending)
+  const replyPromise = new Promise<NativeAskSettlement>((resolve) => pending.waiters.push(resolve))
+  runGates(runtime, key, bridge, request, childSessionID, turnId)
+  const verdict = await replyPromise
+  if (verdict.reply !== "reject" && (runtime.closeStarted || activePermissionTurn(runtime, routedSessionId, childSessionID, turnId) === undefined)) {
+    return refuseInactive()
+  }
+  return mapOutcome(runtime, verdict.reply, request, askId, verdict.detail)
+}
