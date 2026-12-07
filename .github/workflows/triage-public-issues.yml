@@ -1,0 +1,153 @@
+name: triage-public-issues
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: read
+  issues: write
+
+# Safe read-first public issue triage: applies deterministic triage labels and
+# posts a missing-diagnostics checklist when required fields are absent.
+# Untrusted issue text is bound strictly via `env:` (never interpolated with
+# `${{ }}` into shell or script code), never executes repo code, and NEVER
+# auto-closes issues.
+jobs:
+  triage:
+    if: github.repository == 'shynlee04/hmoc-steward-acp'
+    runs-on: ubuntu-latest
+    steps:
+      - name: label and check diagnostics checklist
+        uses: actions/github-script@v7
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        with:
+          script: |
+            const issueNumber = Number(process.env.ISSUE_NUMBER || "0")
+            if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) return
+
+            const title = String(process.env.ISSUE_TITLE || "")
+            const body = String(process.env.ISSUE_BODY || "")
+            const owner = context.repo.owner
+            const repo = context.repo.repo
+
+            const hasCompatSignal =
+              /^\[compat\]/i.test(title.trim()) ||
+              body.includes("### Conflict classification") ||
+              /\b(?:provider-collision|host-contract-missing|acp-protocol-incompatible|mode-uri-unrecognized|permission-hook-mismatch)\b/.test(
+                body,
+              )
+
+            const hasBugSignal =
+              !hasCompatSignal &&
+              (/^\[bug\]/i.test(title.trim()) || body.includes("### Steps to reproduce"))
+
+            const desiredLabels = ["needs-triage"]
+            if (hasCompatSignal) desiredLabels.push("compat-conflict")
+            else if (hasBugSignal) desiredLabels.push("bug")
+
+            const currentLabelsRes = await github.rest.issues.listLabelsOnIssue({
+              owner,
+              repo,
+              issue_number: issueNumber,
+            })
+            const existingNames = new Set(
+              currentLabelsRes.data
+                .map((l) => (typeof l === "string" ? l : l.name))
+                .filter((n) => typeof n === "string"),
+            )
+            const missingLabels = desiredLabels.filter((name) => !existingNames.has(name))
+            if (missingLabels.length > 0) {
+              await github.rest.issues.addLabels({
+                owner,
+                repo,
+                issue_number: issueNumber,
+                labels: missingLabels,
+              })
+            }
+
+            const extractSection = (headingPrefix) => {
+              const lines = body.split(/\r?\n/)
+              const start = lines.findIndex((line) =>
+                line.trim().toLowerCase().startsWith(headingPrefix.toLowerCase()),
+              )
+              if (start === -1) return ""
+              const collected = []
+              for (let i = start + 1; i < lines.length; i += 1) {
+                if (/^###\s+/.test(lines[i])) break
+                collected.push(lines[i])
+              }
+              return collected.join("\n").trim()
+            }
+
+            const isMissingValue = (value) => {
+              const cleaned = value.replace(/```[a-zA-Z0-9_-]*|```/g, "").trim()
+              return cleaned.length === 0 || cleaned === "_No response_"
+            }
+
+            const diagSection = extractSection("### Redacted diagnostics output")
+            const osSection = extractSection("### OS and architecture")
+            const openCodeSection = extractSection("### OpenCode CLI / Desktop version")
+            const harnessSection = extractSection("### Harness CLI / ACP binary version")
+
+            const hasDiagnostics =
+              !isMissingValue(diagSection) ||
+              (/"(?:stewardVersion|conflicts|harnesses|osArch|platform)"/.test(body) &&
+                body.includes("{"))
+
+            const missingItems = []
+            if (!hasDiagnostics) {
+              missingItems.push(
+                "- **Redacted diagnostics output**: run `npx hmoc-steward-acp --diagnostics` and paste the redacted output.",
+              )
+            }
+            if (isMissingValue(osSection) && !/\b(?:darwin|win32|linux)-(?:arm64|x64)\b|\bWSL\b/i.test(body)) {
+              missingItems.push(
+                "- **OS and architecture**: e.g. `darwin-arm64`, `darwin-x64`, `win32-x64`, `win32-arm64`, `linux-x64`, `linux-arm64`, or `WSL`.",
+              )
+            }
+            if (isMissingValue(openCodeSection) && !/opencode\s+v?\d+\.\d+\.\d+/i.test(body)) {
+              missingItems.push(
+                "- **OpenCode version**: output of `opencode --version` (or Desktop About version).",
+              )
+            }
+            if (isMissingValue(harnessSection) && hasCompatSignal) {
+              missingItems.push(
+                "- **Harness version**: affected Harness CLI / ACP binary version.",
+              )
+            }
+
+            if (missingItems.length === 0) return
+
+            const marker = "<!-- hmoc-public-triage-checklist -->"
+            const commentsRes = await github.rest.issues.listComments({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              per_page: 50,
+            })
+            if (commentsRes.data.some((c) => typeof c.body === "string" && c.body.includes(marker))) {
+              return
+            }
+
+            const commentBody = [
+              "> *This was generated by AI during triage.*",
+              "",
+              "Thanks for opening this issue. To help a maintainer reproduce and diagnose it quickly, please add any missing details below:",
+              "",
+              ...missingItems,
+              "",
+              "Please make sure any pasted logs or diagnostics are redacted and contain no raw API keys, auth tokens, or personal credentials. A maintainer will review this issue once details are available.",
+              "",
+              marker,
+            ].join("\n")
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number: issueNumber,
+              body: commentBody,
+            })

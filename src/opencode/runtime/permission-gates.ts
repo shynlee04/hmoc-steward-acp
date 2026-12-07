@@ -1,17 +1,17 @@
-import { type PermissionRequestParams, standardDialect } from "../../acp"
-import { bindingText, bindingRecord } from "../../core/native-binding"
+import type { PermissionRequestParams } from "../../acp"
+import { bindingText } from "../../core/native-binding"
 import { resolveCrossOsEnv } from "../../cross-os-platform"
 import { type ForeignPermissionOp, gateFloorAction, FOREIGN_ASK_TOKEN_META } from "../foreign-permission"
 import { type NativeAskResult, HostPermissionDeniedError } from "../host-permission"
-import { classifyForeignPermissionAction, NATIVE_NON_SPLIT_KINDS, type NativePermissionRule, decideForeignPermission } from "../../core/permission-policy"
-import type { ForeignToolFacts } from "../../wire-dialect"
+import {
+  type ForeignPermissionSpellings,
+  type NativePermissionRule,
+  decideForeignPermission,
+  normalizeForeignPermissionCall,
+} from "../../core/permission-policy"
 import type { NativePermissionBridge } from "../provider-types"
 import { journal } from "./journal"
-import {
-  representableActionSave,
-  representableExternalSave,
-  validateAndNormalizePathOperand,
-} from "./permission-operands"
+import { representableActionSave, representableExternalSave } from "./permission-operands"
 import {
   type NativeOutcomeDetail,
   driverCloseDetail,
@@ -25,15 +25,11 @@ import {
   unavailableDetail,
 } from "./permission-outcomes"
 import { activePermissionTurn, pinnedAskId, settleRequest, gateIdFor } from "./permission-requests"
+import { resolveVerifiedSubagentScope, type ResolvedPermissionTarget } from "./permission-router"
 import { readFreshRoleScope } from "./permissions-fs"
 import type { ProviderRuntime } from "./state"
 import { stat } from "node:fs/promises"
-import { relative, isAbsolute, sep, dirname, join } from "node:path"
-
-const insideBoundary = (runtime: ProviderRuntime, absolute: string): boolean => {
-  const rel = relative(runtime.options.cwd, absolute)
-  return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`))
-}
+import { dirname, join } from "node:path"
 
 const slash = (value: string): string => value.replaceAll("\\", "/")
 
@@ -45,8 +41,30 @@ const externalDirectory = async (absolute: string, declared?: "directory"): Prom
   return dirname(absolute)
 }
 
-const CTRL_CHAR_RE = /[\p{Cc}]/u
-const CMD_CTRL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0080-\u009F]/u
+const GATE_SPELLINGS: ForeignPermissionSpellings = {
+  command: ["command", "cmd", "CommandLine", "command_line", "commandLine", "Command"],
+  workdir: [
+    "workdir", "cwd", "Cwd", "working_directory", "workingDirectory",
+    "working_dir", "workingDir", "WorkingDir", "WorkingDirectory",
+  ],
+  path: [
+    "path", "file_path", "filePath", "Path", "TargetFile", "target_file", "targetFile",
+    "AbsolutePath", "absolute_path", "absolutePath", "notebook_path", "targetDirectory", "target_directory",
+    "SearchPath", "SearchDirectory", "search_directory", "DirectoryPath", "File", "directory", "Directory", "dir",
+  ],
+  paths: ["paths", "Paths"],
+  url: ["url", "Url", "URL", "uri", "Uri"],
+  pattern: ["pattern", "Pattern", "globPattern", "glob_pattern", "glob", "regex"],
+  query: ["query", "Query", "searchTerm", "search_term", "search_query", "searchQuery"],
+  patchText: ["patchText", "patch_text", "PatchText", "patch"],
+  mcpServer: [
+    "mcpServer", "mcp_server", "serverName", "server_name", "providerIdentifier",
+    "ServerName", "McpServer", "mcpServerName", "mcpConfigServerName", "mcp_server_name",
+  ],
+  mcpTool: [
+    "mcpTool", "mcp_tool", "toolName", "tool_name", "ToolName", "McpTool", "mcpToolName", "mcp_tool_name",
+  ],
+}
 
 export type PermissionGate = {
   readonly slug: "external_directory" | "action"
@@ -54,30 +72,19 @@ export type PermissionGate = {
   readonly resources: readonly string[]
   readonly save?: readonly string[]
   readonly op: ForeignPermissionOp
+  readonly forceAsk?: boolean
 }
 
 export type GatePlanResult =
   | { readonly kind: "planned"; readonly gates: readonly PermissionGate[] }
   | { readonly kind: "refused"; readonly reason: "malformed-operand"; readonly detail: string }
 
-export const planGates = async (runtime: ProviderRuntime, request: PermissionRequestParams): Promise<GatePlanResult> => {
+export const planGates = async (
+  runtime: ProviderRuntime,
+  request: PermissionRequestParams,
+  liveRules: readonly NativePermissionRule[] = [],
+): Promise<GatePlanResult> => {
   const env = resolveCrossOsEnv()
-  const rawContent = request.toolCall?.content
-  let callDiffs: unknown[] | undefined
-  if (rawContent !== undefined && rawContent !== null) {
-    if (!Array.isArray(rawContent)) {
-      return { kind: "refused", reason: "malformed-operand", detail: "toolCall.content must be an array" }
-    }
-    const diffs: unknown[] = []
-    for (const item of rawContent) {
-      const rec = bindingRecord(item)
-      if (rec === undefined) {
-        return { kind: "refused", reason: "malformed-operand", detail: "malformed toolCall.content block" }
-      }
-      if (rec.type === "diff") diffs.push(item)
-    }
-    if (diffs.length > 0) callDiffs = diffs
-  }
   const dialect = runtime.options.profile.dialect
   const routedSessionId = runtime.subagentSessionToParent.get(request.sessionId)?.parentForeignSessionId ?? request.sessionId
   const toolCallHint =
@@ -90,115 +97,60 @@ export const planGates = async (runtime: ProviderRuntime, request: PermissionReq
       ? request.toolCall.name
       : undefined
   const foreignName = dialect.updateMeta?.({ _meta: request.toolCall?._meta })?.toolName ?? directName ?? hintedName
-  const callArg = {
+  const nameHints = foreignName !== undefined
+    ? dialect.toolFacts?.({ name: foreignName, kind: request.toolCall?.kind, title: request.toolCall?.title, rawInput: {} })
+    : undefined
+  const toolRole = (foreignName === undefined ? undefined : dialect.toolRole?.(foreignName)) ?? nameHints?.toolRole
+  const mcpServerHint = toolCallHint?.mcpServer ?? nameHints?.mcpServer
+  const mcpToolHint = toolCallHint?.mcpTool ?? nameHints?.mcpTool
+  const normalized = normalizeForeignPermissionCall({
+    toolCallId: request.toolCall?.toolCallId,
     ...(foreignName === undefined ? {} : { name: foreignName }),
+    ...(toolRole === undefined ? {} : { toolRole }),
     kind: request.toolCall?.kind,
     title: request.toolCall?.title,
     rawInput: request.toolCall?.rawInput,
     locations: request.toolCall?.locations,
-    ...(callDiffs === undefined ? {} : { diffs: callDiffs }),
+    content: request.toolCall?.content,
+    ...(mcpServerHint === undefined ? {} : { mcpServerHint }),
+    ...(mcpToolHint === undefined ? {} : { mcpToolHint }),
+    permissionPrefix: runtime.options.profile.observation.permissionPrefix,
+    cwd: runtime.options.cwd,
+    env,
+    floor: runtime.permissionFloor,
+    rules: liveRules,
+    spellings: GATE_SPELLINGS,
+  })
+  if (normalized.kind === "refused") {
+    return { kind: "refused", reason: "malformed-operand", detail: normalized.detail }
   }
-  const parsedCall = (dialect.parseToolCall ?? standardDialect.parseToolCall)!(callArg)
-  if (!parsedCall.ok) {
-    return { kind: "refused", reason: "malformed-operand", detail: parsedCall.reason }
-  }
-  const facts: ForeignToolFacts =
-    dialect.parseToolCall === undefined && dialect.toolFacts !== undefined
-      ? dialect.toolFacts(callArg)
-      : parsedCall.facts
   const external: string[] = []
   const externalDirs: string[] = []
-  const resources: string[] = []
-  const rawResources: string[] = []
-  let pathOperandCount = 0
-  const fileUrl = facts.url !== undefined && /^\s*file:/i.test(facts.url) ? facts.url.trim() : undefined
-  const pathTargets = dialect.parseToolCall !== undefined
-    ? parsedCall.paths
-    : [...new Set([...(facts.path === undefined ? [] : [facts.path]), ...parsedCall.paths])]
-  const operands: ReadonlyArray<{ readonly value: string | undefined; readonly directory?: "directory" }> = [
-    ...pathTargets.map((value) => ({ value })),
-    ...(facts.workdir === undefined ? [] : [{ value: facts.workdir, directory: "directory" as const }]),
-    ...(fileUrl === undefined ? [] : [{ value: fileUrl }]),
-  ]
-  for (const operand of operands) {
-    if (operand.value === undefined) continue
-    const validated = validateAndNormalizePathOperand(operand.value, runtime.options.cwd, env)
-    if (!validated.ok) return { kind: "refused", reason: "malformed-operand", detail: validated.detail }
-    const absolute = validated.absolute
-    if (insideBoundary(runtime, absolute)) {
-      const rawRel = relative(runtime.options.cwd, absolute) || "."
-      if (operand.directory === undefined) {
-        pathOperandCount += 1
-        rawResources.push(rawRel)
-        resources.push(slash(rawRel))
-      }
-      continue
-    }
-    const extDir = await externalDirectory(absolute, operand.directory)
+  for (const ext of normalized.externalPaths) {
+    const extDir = await externalDirectory(ext.absolute, ext.isDirectory ? "directory" : undefined)
     externalDirs.push(extDir)
     external.push(slash(join(extDir, "*")))
-    if (operand.directory === undefined) {
-      pathOperandCount += 1
-      rawResources.push(absolute)
-      resources.push(slash(absolute))
-    }
   }
-  const rawKind = typeof request.toolCall?.kind === "string" && request.toolCall.kind.length > 0
-    ? request.toolCall.kind.toLowerCase()
-    : undefined
-  const isProtectedNative = rawKind !== undefined && NATIVE_NON_SPLIT_KINDS.has(rawKind)
-  const allowsMcpSplit = (rawKind === "read" && pathOperandCount === 0) || (!isProtectedNative && rawKind !== "fetch")
-  const mcpServer = facts.mcpServer ?? (allowsMcpSplit ? toolCallHint?.mcpServer : undefined)
-  const mcpTool = facts.mcpTool ?? (allowsMcpSplit ? toolCallHint?.mcpTool : undefined)
-  const classified = classifyForeignPermissionAction({
-    kind: request.toolCall?.kind,
-    mcpServer,
-    mcpTool,
-    url: facts.url,
-    pathOperandCount,
-    permissionPrefix: runtime.options.profile.observation.permissionPrefix,
-  })
-  if (allowsMcpSplit && (mcpServer !== undefined || mcpTool !== undefined) && classified.kind !== "mcp") {
-    return { kind: "refused", reason: "malformed-operand", detail: "MCP server/tool operand failed validation" }
-  }
-  if (!isProtectedNative) {
-    if (facts.url !== undefined && fileUrl === undefined && classified.kind !== "url") {
-      return { kind: "refused", reason: "malformed-operand", detail: "URL operand failed validation" }
-    }
-    if (rawKind === "fetch" && fileUrl === undefined && classified.kind !== "url") {
-      return { kind: "refused", reason: "malformed-operand", detail: "fetch ask carries no validated URL operand" }
-    }
-  }
-  if (facts.command !== undefined) {
-    if (facts.command.trim() === "" || CMD_CTRL_CHAR_RE.test(facts.command)) {
-      return { kind: "refused", reason: "malformed-operand", detail: "command operand failed validation" }
-    }
-    rawResources.push(facts.command)
-    resources.push(facts.command)
-  }
-  for (const operand of [facts.pattern, facts.query]) {
-    if (operand === undefined) continue
-    if (operand.trim() === "" || CTRL_CHAR_RE.test(operand)) {
-      return { kind: "refused", reason: "malformed-operand", detail: "search operand failed validation" }
-    }
-    rawResources.push(operand)
-    resources.push(operand)
-  }
-  if (rawKind === "execute" && facts.command === undefined) {
-    return { kind: "refused", reason: "malformed-operand", detail: "execute ask carries no validated command operand" }
-  }
-  if (
-    classified.kind !== "mcp" &&
-    (rawKind === "read" || rawKind === "edit" || rawKind === "write" || rawKind === "delete" || rawKind === "move") &&
-    pathOperandCount === 0
-  ) {
-    return { kind: "refused", reason: "malformed-operand", detail: `${rawKind} ask carries no validated path operand` }
-  }
-  if (rawKind === "search" && facts.pattern === undefined && facts.query === undefined) {
-    return { kind: "refused", reason: "malformed-operand", detail: "search ask carries no validated pattern or query operand" }
-  }
-  const op: ForeignPermissionOp = classified.op
   const plan: PermissionGate[] = []
+  if (normalized.kind === "ask-unsaveable") {
+    if (external.length > 0) {
+      plan.push({
+        slug: "external_directory",
+        action: "external_directory",
+        resources: [...new Set(external)],
+        op: "other",
+        forceAsk: true,
+      })
+    }
+    plan.push({
+      slug: "action",
+      action: normalized.action,
+      op: "other",
+      resources: normalized.resources,
+      forceAsk: true,
+    })
+    return { kind: "planned", gates: plan }
+  }
   if (external.length > 0) {
     const extSave = representableExternalSave([...new Set(externalDirs)], env.platform)
     plan.push({
@@ -206,37 +158,23 @@ export const planGates = async (runtime: ProviderRuntime, request: PermissionReq
       action: "external_directory",
       resources: [...new Set(external)],
       ...(extSave === undefined ? {} : { save: extSave }),
-      op,
+      op: normalized.op,
     })
   }
-  const uniqueResources = [...new Set(resources)]
-  const isFallback = classified.kind !== "mcp" && classified.kind !== "url" && uniqueResources.length === 0
-  const actionResources =
-    classified.kind === "mcp" || classified.kind === "url"
-      ? classified.resources
-      : isFallback
-        ? [bindingText(request.toolCall?.title) ?? bindingText(request.toolCall?.toolCallId) ?? "foreign tool call"]
-        : uniqueResources
-  const rawActionResources =
-    classified.kind === "mcp" || classified.kind === "url"
-      ? classified.resources
-      : isFallback
-        ? actionResources
-        : [...new Set(rawResources)]
   const actionSave = representableActionSave({
-    action: classified.action,
-    kind: classified.kind,
-    resources: actionResources,
-    rawResources: rawActionResources,
-    isFallback,
-    hasPatternOrQuery: facts.command !== undefined || facts.pattern !== undefined || facts.query !== undefined,
+    action: normalized.action,
+    kind: normalized.classificationKind,
+    resources: normalized.resources,
+    rawResources: normalized.rawResources,
+    isFallback: normalized.isFallback,
+    hasPatternOrQuery: normalized.hasPatternOrQuery,
     platform: env.platform,
   })
   plan.push({
     slug: "action",
-    action: classified.action,
-    op,
-    resources: actionResources,
+    action: normalized.action,
+    op: normalized.op,
+    resources: normalized.resources,
     ...(actionSave === undefined ? {} : { save: actionSave }),
   })
   return { kind: "planned", gates: plan }
@@ -267,6 +205,7 @@ export const runGates = (
   request: PermissionRequestParams,
   childSessionID: string,
   turnId: string,
+  subagentTarget?: Extract<ResolvedPermissionTarget, { readonly kind: "subagent" }>,
 ): void => {
   const toolCall = bindingText(request.toolCall?.toolCallId) ?? ""
   const metaKey = runtime.options.profile.observation.metaKey
@@ -276,35 +215,79 @@ export const runGates = (
     const optionId = option.optionId ?? option.id
     return [{ ...(optionId === undefined ? {} : { optionId }), ...warning }]
   })
-  const routedSessionId = runtime.subagentSessionToParent.get(request.sessionId)?.parentForeignSessionId ?? request.sessionId
+  const routedSessionId =
+    subagentTarget?.parentForeignSessionId ??
+    runtime.subagentSessionToParent.get(request.sessionId)?.parentForeignSessionId ??
+    request.sessionId
+  const isTurnLive = (): boolean => {
+    if (runtime.closeStarted) return false
+    if (subagentTarget !== undefined) {
+      return !subagentTarget.route.abortController.signal.aborted && runtime.permissionRouter.isRouteActive(subagentTarget.subagentSessionId)
+    }
+    return activePermissionTurn(runtime, routedSessionId, childSessionID, turnId) !== undefined
+  }
   const stopIfTurnDisarmed = (): boolean => {
-    if (activePermissionTurn(runtime, routedSessionId, childSessionID, turnId) !== undefined) return false
+    if (isTurnLive()) return false
     if (runtime.pendingByRequest.has(key)) {
       const detail = runtime.closeStarted ? driverCloseDetail(runtime, toolCall) : turnCancelledDetail(runtime, toolCall)
       settleRequest(runtime, key, "reject", detail)
     }
     return true
   }
+  const subagentSignal = subagentTarget?.route.abortController.signal
+  const onSubagentAbort = (): void => {
+    if (runtime.pendingByRequest.has(key)) {
+      const detail = runtime.closeStarted ? driverCloseDetail(runtime, toolCall) : turnCancelledDetail(runtime, toolCall)
+      settleRequest(runtime, key, "reject", detail)
+    }
+  }
+  if (subagentSignal !== undefined) {
+    if (subagentSignal.aborted) onSubagentAbort()
+    else subagentSignal.addEventListener("abort", onSubagentAbort, { once: true })
+  }
   void (async () => {
     try {
       if (stopIfTurnDisarmed()) return
-      const actingAgent = runtime.actingAgents.get(childSessionID)
-      if (actingAgent === undefined) {
-        const detail = unknownAgentContextDetail(runtime, toolCall, childSessionID)
-        journal(runtime, { event: "refuse", askId: pinnedAskId(key), toolCall, reason: detail.reason, childSession: childSessionID })
-        if (runtime.pendingByRequest.has(key)) settleRequest(runtime, key, "reject", detail)
-        return
-      }
-      const scope = await readFreshRoleScope(runtime.options.roleScope, { sessionID: childSessionID, agentID: actingAgent })
-      if (stopIfTurnDisarmed()) return
-      if (scope.kind === "unknown") {
-        const detail = unknownAgentContextDetail(runtime, toolCall, childSessionID, actingAgent, scope.reason)
-        journal(runtime, { event: "refuse", askId: pinnedAskId(key), toolCall, reason: detail.reason, agent: actingAgent, childSession: childSessionID, cause: scope.reason })
-        if (runtime.pendingByRequest.has(key)) settleRequest(runtime, key, "reject", detail)
-        return
+      let actingAgent: string | undefined
+      let scope: Awaited<ReturnType<typeof readFreshRoleScope>>
+      if (subagentTarget !== undefined) {
+        const verified = await resolveVerifiedSubagentScope(runtime, subagentTarget)
+        if (stopIfTurnDisarmed()) return
+        if (verified.kind === "unknown") {
+          const detail = unknownAgentContextDetail(runtime, toolCall, childSessionID, verified.agentID, verified.reason)
+          journal(runtime, {
+            event: "refuse",
+            askId: pinnedAskId(key),
+            toolCall,
+            reason: detail.reason,
+            ...(verified.agentID === undefined ? {} : { agent: verified.agentID }),
+            childSession: childSessionID,
+            cause: verified.reason,
+          })
+          if (runtime.pendingByRequest.has(key)) settleRequest(runtime, key, "reject", detail)
+          return
+        }
+        actingAgent = verified.agentID
+        scope = verified.scope
+      } else {
+        actingAgent = runtime.actingAgents.get(childSessionID)
+        if (actingAgent === undefined) {
+          const detail = unknownAgentContextDetail(runtime, toolCall, childSessionID)
+          journal(runtime, { event: "refuse", askId: pinnedAskId(key), toolCall, reason: detail.reason, childSession: childSessionID })
+          if (runtime.pendingByRequest.has(key)) settleRequest(runtime, key, "reject", detail)
+          return
+        }
+        scope = await readFreshRoleScope(runtime.options.roleScope, { sessionID: childSessionID, agentID: actingAgent })
+        if (stopIfTurnDisarmed()) return
+        if (scope.kind === "unknown") {
+          const detail = unknownAgentContextDetail(runtime, toolCall, childSessionID, actingAgent, scope.reason)
+          journal(runtime, { event: "refuse", askId: pinnedAskId(key), toolCall, reason: detail.reason, agent: actingAgent, childSession: childSessionID, cause: scope.reason })
+          if (runtime.pendingByRequest.has(key)) settleRequest(runtime, key, "reject", detail)
+          return
+        }
       }
       const liveRules: readonly NativePermissionRule[] = scope.kind === "resolved" ? scope.rules : []
-      const planned = await planGates(runtime, request)
+      const planned = await planGates(runtime, request, liveRules)
       if (stopIfTurnDisarmed()) return
       if (planned.kind === "refused") {
         const detail = malformedOperandDetail(runtime, toolCall, planned.detail)
@@ -330,6 +313,7 @@ export const runGates = (
           resources: gate.resources,
           op: gate.op,
           rules: liveRules,
+          ...(gate.forceAsk === true ? { forceAsk: true } : {}),
         })
         let result: NativeAskResult
         try {
@@ -407,6 +391,8 @@ export const runGates = (
         fallback: "the host permission endpoint was unreachable, absent, or failed",
       })
       if (runtime.pendingByRequest.has(key)) settleRequest(runtime, key, "reject", unavailableDetail(runtime, toolCall, error, evidence, cls))
+    } finally {
+      subagentSignal?.removeEventListener("abort", onSubagentAbort)
     }
   })()
 }

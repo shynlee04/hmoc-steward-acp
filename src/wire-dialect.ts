@@ -104,6 +104,7 @@ const ANTIGRAVITY_SPELLINGS: FactSpellings = {
     invoke_subagent: "subagent",
     run_workflow: "subagent",
     swarm: "subagent",
+    skill: "skill",
   },
 }
 
@@ -851,6 +852,11 @@ export const antigravityDialect: WireDialect = {
   },
   sessionVendorCatalog: decodeAntigravityVendorCatalog,
   acceptsUnadvertisedHttpMcp: true,
+  escapeSlashCommands: true,
+  toolRole: (name) =>
+    ANTIGRAVITY_SPELLINGS.toolRoles !== undefined && Object.hasOwn(ANTIGRAVITY_SPELLINGS.toolRoles, name)
+      ? ANTIGRAVITY_SPELLINGS.toolRoles[name]
+      : undefined,
   sessionSystemPromptMeta: (systemPrompt) => ({
     antigravity: { systemPrompt: { append: systemPrompt } },
   }),

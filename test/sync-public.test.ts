@@ -25,6 +25,7 @@ import {
   FORBIDDEN_PUBLIC_REPO_RE,
   PUBLIC_REPO_REQUIRED_DOCS,
   PUBLIC_REPO_REQUIRED_GITHUB,
+  PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES,
   PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL,
   PUBLIC_REPO_REQUIRED_ROOT,
   PUBLIC_REPO_REQUIRED_SCRIPTS,
@@ -327,6 +328,10 @@ describe.skipIf(!HAS_SYNC_SCRIPT)("REL-16 sync-public sync (public-source-manife
       rules: [
         "README.md",
         ".github/FUNDING.yml",
+        ".github/workflows/triage-public-issues.yml",
+        ".github/ISSUE_TEMPLATE/config.yml",
+        ".github/ISSUE_TEMPLATE/bug_report.yml",
+        ".github/ISSUE_TEMPLATE/harness_compat_conflict.yml",
         "skills/hmoc-steward-acp-onboarding/SKILL.md",
         "bin/",
         "src/",
@@ -338,6 +343,12 @@ describe.skipIf(!HAS_SYNC_SCRIPT)("REL-16 sync-public sync (public-source-manife
       files: {
         "README.md": "# committed readme\n",
         ".github/FUNDING.yml": "ko_fi: shynlee04\n",
+        ".github/workflows/triage-public-issues.yml": "name: triage-public-issues\n",
+        ".github/ISSUE_TEMPLATE/config.yml": "blank_issues_enabled: false\n",
+        ".github/ISSUE_TEMPLATE/bug_report.yml": "name: Bug report\n",
+        ".github/ISSUE_TEMPLATE/harness_compat_conflict.yml": "name: Harness conflict\n",
+        ".github/workflows/nightly-upstream-alignment.yml": "name: nightly-upstream-alignment\n",
+        "scripts/check-upstream-versions.ts": "export {}\n",
         "skills/hmoc-steward-acp-onboarding/SKILL.md": "---\nname: hmoc-steward-acp-onboarding\n---\n",
         "skills/system/run-workflow/SKILL.md": "# internal dev skill\n",
         "bin/hmoc-steward-acp.mjs": { content: "#!/usr/bin/env node\nconsole.log('0.7.0')\n", mode: 0o755 },
@@ -369,13 +380,19 @@ describe.skipIf(!HAS_SYNC_SCRIPT)("REL-16 sync-public sync (public-source-manife
     // HEAD-only extraction: committed bytes landed, dirty working tree ignored.
     expect(readFileSync(join(pub, "src/index.ts"), "utf8")).toBe("export const ok = true\n")
     expect(existsSync(join(pub, "src/uncommitted.ts"))).toBe(false)
-    // Allowlisted onboarding skill and FUNDING.yml landed.
+    // Allowlisted onboarding skill, FUNDING.yml, public triage workflow, and issue templates landed.
     expect(existsSync(join(pub, ".github/FUNDING.yml"))).toBe(true)
+    expect(existsSync(join(pub, ".github/workflows/triage-public-issues.yml"))).toBe(true)
+    expect(existsSync(join(pub, ".github/ISSUE_TEMPLATE/config.yml"))).toBe(true)
+    expect(existsSync(join(pub, ".github/ISSUE_TEMPLATE/bug_report.yml"))).toBe(true)
+    expect(existsSync(join(pub, ".github/ISSUE_TEMPLATE/harness_compat_conflict.yml"))).toBe(true)
     expect(existsSync(join(pub, "skills/hmoc-steward-acp-onboarding/SKILL.md"))).toBe(true)
     // Stale tracked files removed.
     expect(existsSync(join(pub, "docs/hosted-cli.md"))).toBe(false)
     expect(existsSync(join(pub, "legacy/obsolete.ts"))).toBe(false)
     // Excluded paths & non-allowlisted dev files omitted.
+    expect(existsSync(join(pub, ".github/workflows/nightly-upstream-alignment.yml"))).toBe(false)
+    expect(existsSync(join(pub, "scripts/check-upstream-versions.ts"))).toBe(false)
     expect(existsSync(join(pub, "src/AGENTS.md"))).toBe(false)
     expect(existsSync(join(pub, "src/core/GLOSSARY.md"))).toBe(false)
     expect(existsSync(join(pub, "src/.DS_Store"))).toBe(false)
@@ -451,9 +468,11 @@ describe.skipIf(!HAS_SYNC_SCRIPT)("REL-16 sync-public sync (public-source-manife
       "src/core/GLOSSARY.md",
       "skills/system/run-workflow/SKILL.md",
       "scripts/sync-public.sh",
+      "scripts/check-upstream-versions.ts",
       "docs/hosted-cli.md",
       "docs/vi/README.md",
       ".github/workflows/release-public.yml",
+      ".github/workflows/nightly-upstream-alignment.yml",
     ]) {
       const forbSrc = buildSourceRepoV3({
         rules: [forbidden],
@@ -540,6 +559,7 @@ describe.skipIf(!HAS_PUBLICIGNORE)("REL-16 .publicignore coverage (dev-repo boun
         .filter(([, type]) => type === "file")
         .map(([name]) => `.github/${name}`),
       ...[...PUBLIC_REPO_REQUIRED_WORKFLOWS].map((w) => `.github/workflows/${w}`),
+      ...[...PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES].map((t) => `.github/ISSUE_TEMPLATE/${t}`),
       ...[...PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR.entries()]
         .filter(([, type]) => type === "dir")
         .flatMap(([dir]) =>
@@ -550,7 +570,13 @@ describe.skipIf(!HAS_PUBLICIGNORE)("REL-16 .publicignore coverage (dev-repo boun
     ].sort()
     expect(exactFiles).toEqual(readbackExact)
     expect(exactFiles).toContain(".github/FUNDING.yml")
+    expect(exactFiles).toContain(".github/workflows/triage-public-issues.yml")
+    expect(exactFiles).toContain(".github/ISSUE_TEMPLATE/config.yml")
+    expect(exactFiles).toContain(".github/ISSUE_TEMPLATE/bug_report.yml")
+    expect(exactFiles).toContain(".github/ISSUE_TEMPLATE/harness_compat_conflict.yml")
     expect(exactFiles).toContain("skills/hmoc-steward-acp-onboarding/SKILL.md")
+    expect(exactFiles).not.toContain(".github/workflows/nightly-upstream-alignment.yml")
+    expect(exactFiles).not.toContain("scripts/check-upstream-versions.ts")
     expect(exactFiles).not.toContain(".publicignore")
     expect(exactFiles).not.toContain("docs/hosted-cli.md")
     expect(exactFiles).not.toContain("docs/vi/README.md")
@@ -643,12 +669,24 @@ describe.skipIf(!HAS_PUBLICIGNORE)("REL-16 .publicignore coverage (dev-repo boun
 
     for (const newPublic of [
       ".github/FUNDING.yml",
+      ".github/workflows/triage-public-issues.yml",
+      ".github/ISSUE_TEMPLATE/config.yml",
+      ".github/ISSUE_TEMPLATE/bug_report.yml",
+      ".github/ISSUE_TEMPLATE/harness_compat_conflict.yml",
       "docs/README.vi.md",
       "docs/agent-install.md",
       "docs/agent-install.vi.md",
       "skills/hmoc-steward-acp-onboarding/SKILL.md",
     ]) {
       expect(isExported(newPublic), `${newPublic} must be exported`).toBe(true)
+    }
+
+    for (const privateOnly of [
+      ".github/workflows/nightly-upstream-alignment.yml",
+      "scripts/check-upstream-versions.ts",
+    ]) {
+      expect(isExported(privateOnly), `${privateOnly} must never be exported`).toBe(false)
+      expect(FORBIDDEN_PUBLIC_REPO_RE.test(privateOnly), `${privateOnly} must match FORBIDDEN_PUBLIC_REPO_RE`).toBe(true)
     }
 
     const exportedTracked = tracked.filter(isExported)

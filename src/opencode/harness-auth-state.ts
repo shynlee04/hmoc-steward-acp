@@ -12,7 +12,7 @@
 // implicit index-signature requirement and drops straight into ctx.storage
 // — the same boundary convention SessionBinding uses.
 import { createScopedLockPool } from "../core/scoped-lock"
-import { pathFor } from "../cross-os-platform"
+import { isWindowsPlatform, pathFor } from "../cross-os-platform"
 import { isPlainRecord } from "../protocol/plain-record"
 import { sanitizeUrlsInText } from "./native-observation-format"
 
@@ -411,8 +411,11 @@ export const resolveIsolatedAccountMount = (input: {
   const { harnessId, accountDir } = input
   if (accountDir === undefined) return { ok: true, env: {} }
   const p = pathFor(input.platform)
+  const winEnv: Readonly<Record<string, string>> = isWindowsPlatform(input.platform)
+    ? { APPDATA: p.join(accountDir, "appdata"), LOCALAPPDATA: p.join(accountDir, "localappdata") }
+    : {}
   if (harnessId === "claude-acp") {
-    return { ok: true, env: { CLAUDE_CONFIG_DIR: accountDir } }
+    return { ok: true, env: { CLAUDE_CONFIG_DIR: accountDir, ...winEnv } }
   }
   if (harnessId === "github-copilot") {
     return {
@@ -421,6 +424,7 @@ export const resolveIsolatedAccountMount = (input: {
         COPILOT_HOME: accountDir,
         XDG_CONFIG_HOME: p.join(accountDir, "config"),
         XDG_DATA_HOME: p.join(accountDir, "data"),
+        ...winEnv,
       },
     }
   }
@@ -429,8 +433,10 @@ export const resolveIsolatedAccountMount = (input: {
       ok: true,
       env: {
         CURSOR_CONFIG_DIR: accountDir,
+        GROK_HOME: accountDir,
         XDG_CONFIG_HOME: p.join(accountDir, "config"),
         XDG_DATA_HOME: p.join(accountDir, "data"),
+        ...winEnv,
       },
     }
   }
@@ -440,6 +446,7 @@ export const resolveIsolatedAccountMount = (input: {
       env: {
         XDG_CONFIG_HOME: p.join(accountDir, "config"),
         XDG_DATA_HOME: p.join(accountDir, "data"),
+        ...winEnv,
       },
     }
   }
@@ -455,11 +462,11 @@ export const resolveIsolatedAccountMount = (input: {
       }
     }
     if (running === "agy-par") {
-      return { ok: true, env: { GEMINI_HOME: accountDir, AGY_ACP_FORCE_FILE_STORAGE: "1" } }
+      return { ok: true, env: { GEMINI_HOME: accountDir, AGY_ACP_FORCE_FILE_STORAGE: "1", ...winEnv } }
     }
     return {
       ok: true,
-      env: {},
+      env: { ...winEnv },
       extraArgs: ["--gemini-dir", accountDir, "--app-data-dir", "antigravity-acp"],
     }
   }
@@ -468,6 +475,7 @@ export const resolveIsolatedAccountMount = (input: {
     env: {
       XDG_CONFIG_HOME: p.join(accountDir, "config"),
       XDG_DATA_HOME: p.join(accountDir, "data"),
+      ...winEnv,
     },
   }
 }

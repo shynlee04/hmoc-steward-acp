@@ -7,6 +7,7 @@ export type SupportedTargetKey = "darwin-arm64" | "darwin-x64" | "linux-x64" | "
 export const SUPPORTED_TARGETS: readonly SupportedTargetKey[]
 export function isWindowsPlatform(platform?: string): boolean
 export function isDarwinPlatform(platform?: string): boolean
+export function isWslEnvironment(ctx?: CrossOsEnv): boolean
 export function resolveSupportedTarget(platform?: string, arch?: string): SupportedTargetKey | undefined
 // Fail-closed: undefined for any target outside SUPPORTED_TARGETS.
 export function platformOfTarget(target: string): "darwin" | "linux" | "win32" | undefined
@@ -246,6 +247,27 @@ export function extractFixedZipMembers(
   names: readonly string[],
   limits?: { readonly maxMemberBytes?: number; readonly maxTotalBytes?: number },
 ): ZipMember[]
+export interface TarGzExtractLimits {
+  readonly maxMemberBytes?: number
+  readonly maxTotalBytes?: number
+  readonly maxDecompressedBytes?: number
+  readonly expectedArchiveSha256?: string
+}
+export function extractFixedTarGzMembers(
+  archiveBytes: Uint8Array,
+  names: readonly string[],
+  limits?: TarGzExtractLimits,
+): ZipMember[]
+
+export interface AtomicRenameOptions {
+  readonly platform?: string
+  readonly ctx?: Partial<CrossOsEnv>
+  readonly maxAttempts?: number
+  readonly baseDelayMs?: number
+  readonly rename?: (src: string, dest: string) => void
+  readonly sleep?: (ms: number) => void
+}
+export function atomicRenameWithRetry(src: string, dest: string, options?: AtomicRenameOptions): void
 
 // ---- F8: subprocess spawn argv ----
 export function resolveCommandProcessor(ctx?: CrossOsEnv, io?: PlatformIo): string
@@ -291,10 +313,20 @@ export function signalProcess(pid: number, signal: number | NodeJS.Signals): voi
 // by this plugin's own record at a detached spawn; never a heuristic blast.
 export function signalProcessGroup(pgid: number, signal: number | NodeJS.Signals): void
 export function listProcessGroupMembers(pgid: number): Promise<readonly number[]>
-// POSIX `ps`-backed identity (lstart + verbatim command). Returns undefined
-// on win32 — the probe is unprobeable there, so win32 records reconcile as
-// "identity-unprobeable", never "identity-mismatch".
-export function probeProcessIdentity(pid: number): Promise<ProcessIdentity | undefined>
+export type ProbeCommandRunner = (
+  file: string,
+  args: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+) => Promise<{ readonly ok: boolean; readonly code?: string; readonly stdout: string }>
+// POSIX `ps`-backed identity (lstart + verbatim command) or Windows CIM
+// `Get-CimInstance Win32_Process`. Returns undefined when unavailable so
+// unprobeable records fail closed instead of signalling a reused pid.
+export function probeProcessIdentity(
+  pid: number,
+  env?: Readonly<Record<string, string | undefined>>,
+  platform?: string,
+  runCommand?: ProbeCommandRunner,
+): Promise<ProcessIdentity | undefined>
 export function terminateSubprocess(
   proc: SubprocessHandle,
   options?: {

@@ -96,6 +96,9 @@ const persistEvidenceRow = async (runtime: ProviderRuntime, row: CatalogEvidence
     const currentModel = scopedUpdates.length > 0 ? freshest.model?.current : (freshest.model?.current ?? prev?.currentModel)
     const thinking = scopedUpdates.length > 0 ? freshest.thinking?.choices : (freshest.thinking?.choices ?? prev?.thinking)
     const currentThinking = scopedUpdates.length > 0 ? freshest.thinking?.current : (freshest.thinking?.current ?? prev?.currentThinking)
+    const permissions = scopedUpdates.length > 0 ? freshest.permissions?.choices : (freshest.permissions?.choices ?? prev?.permissions)
+    const currentPermissions = scopedUpdates.length > 0 ? freshest.permissions?.current : (freshest.permissions?.current ?? prev?.currentPermissions)
+    const sessionAuthVerified = scopedUpdates.length > 0 ? freshest.sessionAuthVerified : (freshest.sessionAuthVerified ?? prev?.sessionAuthVerified)
     const catalog = scopedUpdates.length > 0 ? freshest.model?.catalog : (freshest.model?.catalog ?? prev?.catalog)
     const docAuthEpoch = sameBinaryCwdEpochAdvance ? row.authEpoch : prev?.authEpoch
     const doc: CatalogEvidence = {
@@ -111,6 +114,9 @@ const persistEvidenceRow = async (runtime: ProviderRuntime, row: CatalogEvidence
           ...(currentModel === undefined ? {} : { currentModel }),
           ...(thinking !== undefined && thinking.length > 0 ? { thinking } : {}),
           ...(currentThinking === undefined ? {} : { currentThinking }),
+          ...(permissions !== undefined && permissions.length > 0 ? { permissions } : {}),
+          ...(currentPermissions === undefined ? {} : { currentPermissions }),
+          ...(sessionAuthVerified === undefined ? {} : { sessionAuthVerified }),
           ...(catalog === undefined ? {} : { catalog }),
         }
         : {
@@ -119,6 +125,9 @@ const persistEvidenceRow = async (runtime: ProviderRuntime, row: CatalogEvidence
           ...(prev?.currentModel === undefined ? {} : { currentModel: prev.currentModel }),
           ...(prev?.thinking === undefined ? {} : { thinking: prev.thinking }),
           ...(prev?.currentThinking === undefined ? {} : { currentThinking: prev.currentThinking }),
+          ...(prev?.permissions === undefined ? {} : { permissions: prev.permissions }),
+          ...(prev?.currentPermissions === undefined ? {} : { currentPermissions: prev.currentPermissions }),
+          ...(prev?.sessionAuthVerified === undefined ? {} : { sessionAuthVerified: prev.sessionAuthVerified }),
           ...(prev?.catalog === undefined ? {} : { catalog: prev.catalog }),
         }),
       ...(prev?.modes === undefined ? {} : { modes: prev.modes }),
@@ -173,9 +182,12 @@ export const recordCatalogObservation = (
   if (vendorCatalogStatus === "malformed") {
     journal(runtime, { event: "catalog-evidence", outcome: "malformed-vendor-carrier", source, foreignSessionID })
   }
-  if (configOptions === undefined && vendorCatalog === undefined) return
+  const sessionAuthVerified =
+    (source === "session/new" || source === "session/load") && foreignSessionID.trim() !== ""
+  if (configOptions === undefined && vendorCatalog === undefined && !sessionAuthVerified) return
   const model = extractCatalogFacetEvidence(findCatalogFacet(configOptions, "model"))
   const thinking = extractCatalogFacetEvidence(findCatalogFacet(configOptions, "effort", runtime.options.profile))
+  const permissions = extractCatalogFacetEvidence(findCatalogFacet(configOptions, "permissions", runtime.options.profile))
   writeEvidenceRow(runtime, {
     source,
     observedAt,
@@ -191,7 +203,9 @@ export const recordCatalogObservation = (
     cwd: runtime.options.cwd,
     ...(model === undefined ? {} : { model }),
     ...(thinking === undefined ? {} : { thinking }),
+    ...(permissions === undefined ? {} : { permissions }),
     ...(vendorCatalog === undefined ? {} : { vendorCatalog }),
+    ...(sessionAuthVerified ? { sessionAuthVerified: true } : {}),
   })
 }
 

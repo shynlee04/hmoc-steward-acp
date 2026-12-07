@@ -179,6 +179,7 @@ export const planDelivery = (input: {
   readonly operator?: { readonly text: string; readonly digest: string }
   readonly operatorDelivery?: { readonly digest: string }
   readonly bridge?: BridgeContinuationPort
+  readonly escapeSlashCommands?: boolean
 }): DeliveryPlan => {
   const { stamp } = input
   const pairing = pairStampWire(stamp, input.prompt)
@@ -245,6 +246,7 @@ export const planDelivery = (input: {
         ...(catchUpRows.length === 0 ? {} : { transcript: catchUpRows }),
         pending,
         ...(latest === undefined ? {} : { latest }),
+        ...(input.escapeSlashCommands === undefined ? {} : { escapeSlashCommands: input.escapeSlashCommands }),
       }),
       ...continuations.map(bridgeResultBlock),
     ].join("\n\n"),
@@ -267,6 +269,7 @@ export const planSeed = (input: {
   readonly dispositions?: Readonly<Record<string, InputDisposition>>
   readonly requireHistory?: boolean
   readonly operator?: { readonly text: string; readonly digest: string }
+  readonly escapeSlashCommands?: boolean
 }): DeliveryPlan => {
   const { stamp } = input
   if (stamp.history === "invalid") {
@@ -350,7 +353,15 @@ export const planSeed = (input: {
   }
   return {
     kind: "deliver",
-    text: [...head, nativeDelivery({ transcript, pending, ...(latest === undefined ? {} : { latest }) })].join("\n\n"),
+    text: [
+      ...head,
+      nativeDelivery({
+        transcript,
+        pending,
+        ...(latest === undefined ? {} : { latest }),
+        ...(input.escapeSlashCommands === undefined ? {} : { escapeSlashCommands: input.escapeSlashCommands }),
+      }),
+    ].join("\n\n"),
     consumedInputs,
     roleDelivery: { agent: role.agent, digest },
     ...(pairing.baselineDiverged ? { baselineDiverged: true } : {}),

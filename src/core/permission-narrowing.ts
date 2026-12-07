@@ -1,8 +1,9 @@
 import {
   isCoveredByRule,
   patternsMayOverlap,
-  policyRestrictedClasses,
+  policyRestrictionFlags,
   tightenedScopeClasses,
+  type ClassRestrictionFlags,
   type ForeignPermissionFloor,
   type NativePermissionRule,
   type NativeRestrictionKind,
@@ -20,6 +21,7 @@ export interface NativeForeignCoverageChannel {
   readonly actions: readonly string[]
   readonly evidence: string
   readonly askMediation?: "host-owned"
+  readonly denyInterception?: boolean
 }
 
 export interface NativeForeignCoverage {
@@ -155,31 +157,50 @@ export const describeScopeCoverage = (coverage: NativeForeignCoverage | undefine
   return `${channelText}; execute-vs-named gap: a foreign "execute" tool call maps to the named "shell" class while unmapped vendor kinds become named classes no fs/terminal channel covers${notes}`
 }
 
-const channelCoversRestriction = (
-  channel: NativeForeignCoverageChannel,
+type RestrictionEntry = ClassRestrictionFlags | NativeRestrictionKind
+
+const toFlags = (entry: RestrictionEntry): ClassRestrictionFlags =>
+  typeof entry === "string" ? { hasDeny: entry === "deny", hasAsk: entry === "ask" } : entry
+
+const classCoveredByChannels = (
+  channels: readonly NativeForeignCoverageChannel[],
   klass: string,
-  kind: NativeRestrictionKind,
-): boolean =>
-  channel.actions.includes(klass) && (kind === "deny" || channel.askMediation === "host-owned")
+  entry: RestrictionEntry,
+): boolean => {
+  const flags = toFlags(entry)
+  const denyCovered =
+    !flags.hasDeny || channels.some((channel) => channel.actions.includes(klass) && channel.denyInterception !== false)
+  const askCovered =
+    !flags.hasAsk || channels.some((channel) => channel.actions.includes(klass) && channel.askMediation === "host-owned")
+  return denyCovered && askCovered
+}
+
+export const classesRequiringAskMediation = (
+  restricted: ReadonlyMap<string, RestrictionEntry>,
+): readonly string[] =>
+  [...restricted.entries()].filter(([, entry]) => toFlags(entry).hasAsk).map(([klass]) => klass)
 
 export const uncoveredRestrictions = (
-  restricted: ReadonlyMap<string, NativeRestrictionKind>,
+  restricted: ReadonlyMap<string, RestrictionEntry>,
   coverage: NativeForeignCoverage | undefined,
-): readonly string[] =>
-  [...restricted.entries()]
-    .filter(([klass, kind]) =>
-      !(coverage?.channels ?? []).some((channel) => channelCoversRestriction(channel, klass, kind)))
+): readonly string[] => {
+  const channels = coverage?.channels ?? []
+  return [...restricted.entries()]
+    .filter(([klass, entry]) => !classCoveredByChannels(channels, klass, entry))
     .map(([klass]) => klass)
+}
 
 export const coveredChannelIds = (
-  restricted: ReadonlyMap<string, NativeRestrictionKind>,
+  restricted: ReadonlyMap<string, RestrictionEntry>,
   coverage: NativeForeignCoverage | undefined,
 ): readonly string[] =>
   (coverage?.channels ?? [])
     .filter((channel) =>
       channel.actions.some((action) => {
-        const kind = restricted.get(action)
-        return kind !== undefined && channelCoversRestriction(channel, action, kind)
+        const entry = restricted.get(action)
+        if (entry === undefined) return false
+        const flags = toFlags(entry)
+        return (flags.hasDeny && channel.denyInterception !== false) || (flags.hasAsk && channel.askMediation === "host-owned")
       }))
     .map((channel) => channel.id)
 
@@ -199,7 +220,7 @@ export const evaluateFrozenContinuationScope = (input: {
   readonly frozen: NativeScopePolicy
   readonly fresh: NativeScopePolicy
   readonly freshAgent: string
-  readonly freshRestricted: ReadonlyMap<string, NativeRestrictionKind>
+  readonly freshRestricted: ReadonlyMap<string, RestrictionEntry>
   readonly coverage: NativeForeignCoverage | undefined
   readonly delegatedMode: string
   readonly harness: string
@@ -266,7 +287,7 @@ export const evaluateFrozenContinuationScope = (input: {
   }
 
   // The frozen policy remains the ceiling; its restrictions need active coverage again.
-  const frozenRestricted = policyRestrictedClasses(frozen, floor)
+  const frozenRestricted = policyRestrictionFlags(frozen, floor)
   const uncoveredFrozen = uncoveredRestrictions(frozenRestricted, coverage)
   if (uncoveredFrozen.length > 0) {
     return {

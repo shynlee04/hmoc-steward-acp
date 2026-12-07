@@ -30,6 +30,7 @@ export const evictForeignBinding = (runtime: ProviderRuntime, foreignSessionID: 
   runtime.toolBridges.delete(foreignSessionID)
   runtime.toolCallHints.delete(foreignSessionID)
   runtime.session?.client.clearToolCallFacts?.(foreignSessionID)
+  runtime.permissionRouter.abortParentSubagents(foreignSessionID)
   for (const [subId, route] of [...runtime.subagentSessionToParent.entries()]) {
     if (route.parentForeignSessionId === foreignSessionID) {
       runtime.subagentSessionToParent.delete(subId)
@@ -79,13 +80,11 @@ export const subagentTrackerFor = (runtime: ProviderRuntime, childSessionID: str
               }),
           }),
       ...(detachedChildPollMs === undefined ? {} : { detachedChildPollMs }),
-      onRegisterChildSession: (subagentSessionId, agentId) => {
-        runtime.subagentSessionToParent.set(subagentSessionId, { parentForeignSessionId: foreignSessionID, agentId })
+      onRegisterChildSession: (subagentSessionId, registration) => {
+        runtime.permissionRouter.registerChildSession(subagentSessionId, registration)
       },
       onUnregisterChildSession: (subagentSessionId) => {
-        if (runtime.subagentSessionToParent.get(subagentSessionId)?.parentForeignSessionId === foreignSessionID) {
-          runtime.subagentSessionToParent.delete(subagentSessionId)
-        }
+        runtime.permissionRouter.unregisterChildSession(subagentSessionId, foreignSessionID)
         runtime.session?.client.clearToolCallFacts?.(subagentSessionId)
       },
     })

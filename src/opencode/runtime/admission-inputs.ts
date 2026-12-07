@@ -73,6 +73,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   const { bound, switchCause, foreignResume, stampRead, call, key, release, childSessionID, signal, recoveryNote, switchVerdict, wireModel } = input
   const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
   const freshTrajectory = bound === undefined || switchCause !== undefined || foreignResume
+  const escapeSlashCommands = runtime.options.profile.dialect.escapeSlashCommands === true
   let plan: ReturnType<typeof planSeed>
   if (freshTrajectory) {
     const seed = planSeed({
@@ -81,6 +82,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
       priorCursor: bound?.consumedInputs ?? [],
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
       requireHistory: bound !== undefined,
+      escapeSlashCommands,
     })
     plan = seed.kind === "deliver" ? appendSeedBridgeResults(runtime, { key, bound, call, plan: seed }) : seed
   } else {
@@ -96,6 +98,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
       // bytes, never a live fold.
       ...(ownedBound?.operator === undefined ? {} : { operator: ownedBound.operator }),
       ...(ownedBound?.operatorDelivery === undefined ? {} : { operatorDelivery: ownedBound.operatorDelivery }),
+      escapeSlashCommands,
       // NBR-11: the next request's actual tool-result parts continue
       // only calls this binding's ledger still owns — unknown, stale,
       // duplicate or cross-binding identities deliver nothing.
@@ -319,6 +322,7 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
       requireHistory: bound !== undefined,
       operator: operatorSection,
+      escapeSlashCommands: runtime.options.profile.dialect.escapeSlashCommands === true,
     })
     if (withOperator.kind === "deliver") {
       const seededPlan = input.key !== undefined

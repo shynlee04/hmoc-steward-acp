@@ -17,7 +17,7 @@
 // never the test host's defaults. Real filesystem/process I/O rides the
 // injectable `io`/`PlatformIo` surface so deterministic coverage never
 // runs foreign commands or binaries.
-import { constants, existsSync } from "node:fs"
+import { constants, existsSync, renameSync } from "node:fs"
 import { homedir } from "node:os"
 import * as path from "node:path"
 import { pathToFileURL, fileURLToPath } from "node:url"
@@ -25,6 +25,7 @@ import {
   computeBytesSha256,
   computeFileSha256,
   errorCode,
+  extractFixedTarGzMembers,
   extractFixedZipMembers,
   ioOps,
   isLocalWorkspaceCwd,
@@ -53,6 +54,7 @@ import {
 export {
   computeBytesSha256,
   computeFileSha256,
+  extractFixedTarGzMembers,
   extractFixedZipMembers,
   isLocalWorkspaceCwd,
   listProcessGroupMembers,
@@ -75,6 +77,14 @@ export const SUPPORTED_TARGETS = Object.freeze([
 
 export const isWindowsPlatform = (platform = process.platform) => platform === "win32"
 export const isDarwinPlatform = (platform = process.platform) => platform === "darwin"
+
+export const isWslEnvironment = (ctx = resolveCrossOsEnv()) => {
+  if (ctx.platform !== "linux") return false
+  const distro = envVar(ctx.env, "WSL_DISTRO_NAME", "linux")
+  if (typeof distro === "string" && distro.trim() !== "") return true
+  const interop = envVar(ctx.env, "WSL_INTEROP", "linux")
+  return typeof interop === "string" && interop.trim() !== ""
+}
 
 export const resolveSupportedTarget = (platform = process.platform, arch = process.arch) => {
   const os = platform === "darwin" ? "darwin" : platform === "linux" ? "linux" : platform === "win32" ? "win32" : undefined
@@ -236,14 +246,22 @@ export const pathExtensions = (env, platform = process.platform) => {
   if (!isWindowsPlatform(platform)) return [""]
   const raw = envVar(env, "PATHEXT", platform)
   if (raw === undefined || raw.trim() === "") return [...DEFAULT_PATHEXT]
-  return raw
+  const parsed = raw
     .split(";")
     .map((ext) => ext.trim().toUpperCase())
     .filter((ext) => ext !== "")
+  // Prefer native executables and batch shims over PowerShell .PS1 shims.
+  return [
+    ...parsed.filter((ext) => ext !== ".PS1"),
+    ...parsed.filter((ext) => ext === ".PS1"),
+  ]
 }
 
-const hasRunnableExtension = (name, exts, platform) =>
-  !isWindowsPlatform(platform) || exts.some((ext) => name.toUpperCase().endsWith(ext))
+const hasRunnableExtension = (name, exts, platform) => {
+  if (!isWindowsPlatform(platform)) return true
+  const upper = name.toUpperCase()
+  return upper.endsWith(".PS1") || exts.some((ext) => upper.endsWith(ext))
+}
 
 // A path-shaped command resolves against cwd; Windows additionally appends
 // each PATHEXT suffix when the name carries no runnable extension.
@@ -389,6 +407,7 @@ export const verifyExecutableFile = (filePath, ctx = resolveCrossOsEnv(), io = u
   }
   if (hasMagic(head, [0x7f, 0x45, 0x4c, 0x46])) return { ok: true } // ELF
   if (MACHO_MAGICS.some((magic) => hasMagic(head, magic))) return { ok: true }
+  if (isWslEnvironment(ctx) && head.length >= 2 && head[0] === 0x4d && head[1] === 0x5a) return { ok: true }
   if (head.length >= 2 && head[0] === 0x23 && head[1] === 0x21) {
     const text = Buffer.from(head).toString("latin1")
     const end = text.indexOf("\n")
@@ -500,9 +519,44 @@ export const validateFileUriToPath = (raw, platform = process.platform) => {
   } catch { return { ok: false, detail: "unparseable file: URI operand" } }
 }
 
+const syncSleep = (ms) => {
+  if (ms <= 0) return
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+    return
+  } catch {
+    const until = Date.now() + ms
+    while (Date.now() < until) { }
+  }
+}
+
+const RETRYABLE_WIN_RENAME_CODES = new Set(["EPERM", "EBUSY"])
+
+export const atomicRenameWithRetry = (src, dest, options = {}) => {
+  const platform = options.ctx?.platform ?? options.platform ?? process.platform
+  const rename = options.rename ?? renameSync
+  if (!isWindowsPlatform(platform)) {
+    rename(src, dest)
+    return
+  }
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 6))
+  const baseDelayMs = Math.max(0, Math.floor(options.baseDelayMs ?? 15))
+  const sleep = options.sleep ?? syncSleep
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      rename(src, dest)
+      return
+    } catch (error) {
+      const code = errorCode(error)
+      if (!RETRYABLE_WIN_RENAME_CODES.has(code) || attempt >= maxAttempts) throw error
+      sleep(baseDelayMs * attempt)
+    }
+  }
+}
+
 // ---- F8-F11: subprocess spawn, termination, and version probes -----------
 
-const processDeps = { envVar, isTrustedSearchRoot, verifyExecutableFile }
+const processDeps = { envVar, isTrustedSearchRoot, splitPathList, verifyExecutableFile }
 
 export const resolveCommandProcessor = (ctx = resolveCrossOsEnv(), io = undefined) =>
   resolveCommandProcessorWith(ctx, io, processDeps)
@@ -510,14 +564,22 @@ export const resolveCommandProcessor = (ctx = resolveCrossOsEnv(), io = undefine
 export const normalizeSpawnArgv = (argv, ctx = resolveCrossOsEnv(), io = undefined, commandProcessor = undefined) =>
   normalizeSpawnArgvWith(argv, ctx, io, commandProcessor, processDeps)
 
-export const probeProcessIdentity = (pid, env = process.env, platform = process.platform) =>
-  probeProcessIdentityWithPlatform(pid, { platform, env })
+export const probeProcessIdentity = (pid, env = process.env, platform = process.platform, runCommand = undefined) =>
+  probeProcessIdentityWithPlatform(pid, { platform, env, runCommand })
 
-export const terminateSubprocess = (proc, options = {}) =>
-  terminateSubprocessWithPlatform(proc, {
-    ...options,
-    platform: options.ctx?.platform ?? options.platform ?? process.platform,
-  })
+export const terminateSubprocess = (proc, options = {}) => {
+  const platform = options.ctx?.platform ?? options.platform ?? process.platform
+  const env = options.ctx?.env ?? (platform === process.platform ? process.env : {})
+  return terminateSubprocessWithPlatform(
+    proc,
+    {
+      ...options,
+      platform,
+      env,
+    },
+    processDeps,
+  )
+}
 
 export const versionSpawn = (executable, argv = [], options = {}) =>
   versionSpawnWith(executable, argv, options, normalizeSpawnArgv, resolveCrossOsEnv)

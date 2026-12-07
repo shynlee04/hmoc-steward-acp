@@ -415,6 +415,20 @@ export const projectCatalogToProviderModels = (
           ? catalogEvidence.models
           : undefined
         : freshest.model?.choices ?? (hasCompleteRow ? undefined : catalogEvidence.models)
+  const currentModel: string | undefined =
+    catalogEvidence === undefined
+      ? undefined
+      : "status" in catalogEvidence
+        ? catalogEvidence.status === "fresh"
+          ? catalogEvidence.currentModel
+          : undefined
+        : freshest.model?.current ?? (hasCompleteRow ? undefined : catalogEvidence.currentModel)
+  const sessionAuthVerified: boolean =
+    catalogEvidence === undefined
+      ? false
+      : "status" in catalogEvidence
+        ? catalogEvidence.status === "fresh" && catalogEvidence.sessionAuthVerified === true
+        : (freshest.sessionAuthVerified ?? (hasCompleteRow ? false : catalogEvidence.sessionAuthVerified === true))
   const thinkingAdvertised: readonly string[] | undefined =
     catalogEvidence === undefined
       ? undefined
@@ -423,10 +437,6 @@ export const projectCatalogToProviderModels = (
           ? catalogEvidence.thinking
           : undefined
         : freshest.thinking?.choices ?? (hasCompleteRow ? undefined : catalogEvidence.thinking)
-  // Picker display names ride the same scope precedence as membership: the
-  // freshest in-scope model observation's catalog, else the document's
-  // pinned copy when no complete row supersedes it. Stale hints and
-  // out-of-scope rows contribute nothing.
   const catalogMetadata =
     catalogEvidence === undefined
       ? undefined
@@ -440,7 +450,18 @@ export const projectCatalogToProviderModels = (
     if (row.label !== undefined) labelByKey.set(row.key, row.label)
   }
 
-  if (modelsAdvertised === undefined || modelsAdvertised.length === 0) {
+  const hasAdvertisedList = modelsAdvertised !== undefined && modelsAdvertised.length > 0
+  const effectiveModels: readonly string[] = hasAdvertisedList
+    ? modelsAdvertised
+    : currentModel !== undefined && currentModel.trim() !== ""
+      ? [currentModel]
+      : []
+
+  if (effectiveModels.length === 0) {
+    if (sessionAuthVerified) {
+      models[sentinelModelId] = { ...sentinel, name: "Auto / Account default" }
+      return { providerId, sentinelModelId, models, catalogSustainable: true }
+    }
     return { providerId, sentinelModelId, models, catalogSustainable: false }
   }
   const sustainability = verifyHarnessCatalogSustainability({
@@ -448,7 +469,7 @@ export const projectCatalogToProviderModels = (
     catalog: {
       rawConfigOptions: [],
       otherOptions: new Map(),
-      model: { optionId: "model", values: [...modelsAdvertised], options: modelsAdvertised.map((value) => ({ value, name: value })) },
+      model: { optionId: "model", values: [...effectiveModels], options: effectiveModels.map((value) => ({ value, name: value })) },
       ...(thinkingAdvertised === undefined || thinkingAdvertised.length === 0
         ? {}
         : {

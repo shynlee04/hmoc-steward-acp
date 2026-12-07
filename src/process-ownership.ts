@@ -23,10 +23,10 @@
 //   ones it recorded.
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { randomUUID } from "node:crypto"
-import { join } from "node:path"
 import {
   isWindowsPlatform,
   listProcessGroupMembers,
+  pathFor,
   probeProcess,
   probeProcessGroup,
   probeProcessIdentity,
@@ -244,7 +244,14 @@ export const createProcessOwnership = (ports: ProcessOwnershipPorts = {}): Proce
   const pluginId = ports.pluginId ?? PLUGIN_ID
   const runId = ports.runId ?? randomUUID()
   const ctx = resolveCrossOsEnv(ports.ctx)
-  const storeDir = join(ports.dataDir ?? resolveOsDirs(ctx).data, pluginId, "owned-processes")
+  const baseDataDir = ports.dataDir ?? resolveOsDirs(ctx).data
+  // Preserve real host-POSIX scratch dirs when tests simulate win32 ctx on POSIX.
+  const storePath =
+    isWindowsPlatform(ctx.platform) &&
+    (ports.dataDir === undefined || !baseDataDir.startsWith("/") || baseDataDir.includes("\\"))
+      ? pathFor("win32")
+      : pathFor("posix")
+  const storeDir = storePath.join(baseDataDir, pluginId, "owned-processes")
   const ops: ProcessOwnershipOps = {
     probePid: ports.ops?.probePid ?? probeProcess,
     probeGroup: ports.ops?.probeGroup ?? probeProcessGroup,
@@ -252,7 +259,7 @@ export const createProcessOwnership = (ports: ProcessOwnershipPorts = {}): Proce
     signalGroup: ports.ops?.signalGroup ?? signalProcessGroup,
     listGroupMembers: ports.ops?.listGroupMembers ?? listProcessGroupMembers,
     listDescendants: ports.ops?.listDescendants,
-    processIdentity: ports.ops?.processIdentity ?? probeProcessIdentity,
+    processIdentity: ports.ops?.processIdentity ?? ((pid) => probeProcessIdentity(pid, ctx.env, ctx.platform)),
     runTaskkill: ports.ops?.runTaskkill,
   }
   const report =
@@ -264,7 +271,7 @@ export const createProcessOwnership = (ports: ProcessOwnershipPorts = {}): Proce
       const marker = { reap: "owned-process-reap", unverified: "owned-process-unverified" }[r.kind]
       console.error(`[${pluginId}] ${marker}: ${JSON.stringify(r)}`)
     })
-  const recordPath = (leaderPid: number) => join(storeDir, `${leaderPid}.json`)
+  const recordPath = (leaderPid: number) => storePath.join(storeDir, `${leaderPid}.json`)
 
   const identityProbeMs = ports.identityProbeMs ?? IDENTITY_PROBE_TIMEOUT_MS
   const probeIdentity = (pid: number): Promise<ProcessIdentity | undefined> =>
@@ -319,7 +326,7 @@ export const createProcessOwnership = (ports: ProcessOwnershipPorts = {}): Proce
     if (!existsSync(storeDir)) return result
     for (const file of readdirSync(storeDir)) {
       if (!file.endsWith(".json")) continue
-      const path = join(storeDir, file)
+      const path = storePath.join(storeDir, file)
       let record: OwnedProcessRecord | null = null
       try {
         record = asOwnedRecord(JSON.parse(readFileSync(path, "utf8"))) ?? null

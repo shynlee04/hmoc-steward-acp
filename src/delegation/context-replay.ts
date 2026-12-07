@@ -1,6 +1,10 @@
 import { Plugin } from "@opencode/plugin"
 import type { SessionContext } from "@opencode/plugin/promise/session"
+import { appendFileSync } from "node:fs"
+import { classifyDiagnosticFault, isUnsupportedOptionalHookError, redactDiagnosticText } from "../core/conflict-diagnostics.mjs"
+import { resolveCrossOsEnv, resolveHome } from "../cross-os-platform"
 import { QUARANTINED_HARNESS_METADATA, REGISTERED_PROFILES } from "../harness-profile"
+import { PLUGIN_ID } from "../process-ownership"
 import { isPlainRecord } from "../protocol/plain-record"
 
 type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
@@ -128,9 +132,33 @@ export const sanitizeCompactionReplay = (
   }
 }
 
+export interface OptionalReplayHookWarning {
+  readonly hook: "session.generate"
+  readonly severity: "recoverable"
+  readonly summary: string
+  readonly nextStep: string
+  readonly message: string
+}
+
+export interface RegisterContextReplayOptions {
+  readonly onOptionalHookUnavailable?: (warning: OptionalReplayHookWarning) => void
+}
+
+const journalOptionalHookWarning = (warning: OptionalReplayHookWarning): void => {
+  const logPath = process.env.ND_BRIDGE_LOG
+  if (logPath === undefined) return
+  try {
+    appendFileSync(logPath, `${JSON.stringify({ event: "optional-hook-absent", ...warning })}\n`)
+  } catch {}
+}
+
 // Every assembled request gets the same replay sanitization: primary turns,
-// title-independent generation, and compaction recovery.
-export const registerContextReplay = async (ctx: PluginContext): Promise<{ dispose(): Promise<void> }[]> => {
+// title-independent generation (degrading cleanly when an older host omits it),
+// and compaction recovery.
+export const registerContextReplay = async (
+  ctx: PluginContext,
+  options?: RegisterContextReplayOptions,
+): Promise<{ dispose(): Promise<void> }[]> => {
   const sanitize = (event: SessionContext): void => {
     try {
       sanitizeContextReplay(event)
@@ -145,7 +173,29 @@ export const registerContextReplay = async (ctx: PluginContext): Promise<{ dispo
   try {
     registrations.push(await ctx.session.hook("context", sanitize))
     registrations.push(await ctx.session.hook("compaction", sanitizeCompaction))
-    registrations.push(await ctx.session.hook("generate", sanitize))
+    try {
+      registrations.push(await ctx.session.hook("generate", sanitize))
+    } catch (error) {
+      if (!isUnsupportedOptionalHookError(error)) throw error
+      const osEnv = resolveCrossOsEnv()
+      const redactOpts = { homeDir: resolveHome(osEnv), env: osEnv.env, platform: osEnv.platform }
+      const detail = redactDiagnosticText(error instanceof Error ? error.message : String(error), redactOpts).slice(0, 240)
+      const verdict = classifyDiagnosticFault({
+        kind: "optional-hook-absent",
+        detail: `session.hook("generate"): ${detail}`,
+        ...redactOpts,
+      })
+      const warning: OptionalReplayHookWarning = {
+        hook: "session.generate",
+        severity: verdict.severity,
+        summary: verdict.summary,
+        nextStep: verdict.nextStep,
+        message: detail,
+      }
+      console.warn(`[${PLUGIN_ID}] optional session.hook("generate") unavailable — continuing without generate hook (${verdict.summary})`)
+      if (options?.onOptionalHookUnavailable !== undefined) options.onOptionalHookUnavailable(warning)
+      else journalOptionalHookWarning(warning)
+    }
     return registrations
   } catch (error) {
     for (const registration of registrations.splice(0).reverse()) {

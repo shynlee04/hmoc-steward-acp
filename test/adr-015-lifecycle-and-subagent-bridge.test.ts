@@ -1876,7 +1876,18 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
         agent: "build",
         action: "subagent",
         resources: ["executor"],
+        save: ["executor"],
+        source: {
+          type: "tool",
+          messageID: expect.stringMatching(/^hmoc_subagent:/),
+          id: expect.any(String),
+        },
       })
+      const sourceRec = permissionAsserts[0]?.["source"]
+      expect(typeof sourceRec === "object" && sourceRec !== null).toBe(true)
+      if (typeof sourceRec === "object" && sourceRec !== null) {
+        expect(Reflect.get(sourceRec, "messageID")).toBe(`hmoc_subagent:${String(Reflect.get(sourceRec, "id"))}`)
+      }
       expect(createdSessions).toHaveLength(0)
 
       // 2. Omitted model resolves from ctx.agent.get (preserving variant "max"); background=false awaits session.wait.

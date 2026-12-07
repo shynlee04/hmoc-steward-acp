@@ -314,6 +314,7 @@ export interface WireDialect {
   // Dialects backed by harnesses (such as Antigravity 1.5+) that accept HTTP MCP
   // servers on session/new / load / resume without advertising mcpCapabilities.http.
   readonly acceptsUnadvertisedHttpMcp?: boolean
+  readonly escapeSlashCommands?: boolean
   // Dialect-owned encoding of a canonical system prompt into session `_meta`.
   readonly sessionSystemPromptMeta?: (systemPrompt: string) => WireJsonObject
 }
@@ -777,7 +778,6 @@ const CTRL_CHAR_RE = /[\p{Cc}]/u
 // Permits \t, \n, \r in multiline shell commands while rejecting NUL/control/C1 escapes.
 const CMD_CTRL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0080-\u009F]/u
 const PATCH_TEXT_KEYS = ["patchText", "patch_text", "PatchText"] as const
-const CASE_SENSITIVE_KEYS = ["caseSensitive", "case_sensitive", "CaseSensitive"] as const
 
 const validateStringGroup = (
   input: Readonly<Record<string, unknown>>,
@@ -797,22 +797,6 @@ const validateStringGroup = (
   return seen.size > 1 ? `conflicting ${field} aliases` : undefined
 }
 
-const validateIntGroup = (
-  input: Readonly<Record<string, unknown>>,
-  field: string,
-  keys: readonly string[],
-  min: number,
-): string | undefined => {
-  const seen = new Set<number>()
-  for (const key of keys) {
-    const val = input[key]
-    if (val === undefined) continue
-    if (typeof val !== "number" || !Number.isSafeInteger(val) || val < min) return `invalid ${field} operand`
-    seen.add(val)
-  }
-  return seen.size > 1 ? `conflicting ${field} aliases` : undefined
-}
-
 const validateBoolGroup = (
   input: Readonly<Record<string, unknown>>,
   field: string,
@@ -826,34 +810,6 @@ const validateBoolGroup = (
     seen.add(val)
   }
   return seen.size > 1 ? `conflicting ${field} aliases` : undefined
-}
-
-const validateIncludeGroup = (
-  input: Readonly<Record<string, unknown>>,
-  keys: readonly string[],
-): string | undefined => {
-  const seen = new Set<string>()
-  for (const key of keys) {
-    const val = input[key]
-    if (val === undefined) continue
-    if (typeof val === "string") {
-      if (val.trim() === "") return "blank include operand"
-      if (CTRL_CHAR_RE.test(val)) return "control characters in include operand"
-      seen.add(val)
-      continue
-    }
-    if (Array.isArray(val)) {
-      const parts: string[] = []
-      for (const item of val) {
-        if (typeof item !== "string" || item.trim() === "" || CTRL_CHAR_RE.test(item)) return "invalid include operand"
-        parts.push(item)
-      }
-      if (parts.length > 0) seen.add(parts.join(", "))
-      continue
-    }
-    return "invalid include operand"
-  }
-  return seen.size > 1 ? "conflicting include aliases" : undefined
 }
 
 const validateMultiPathsGroup = (
@@ -890,18 +846,22 @@ export const parseToolCallFor = (spellings: FactSpellings, queryAsPattern: boole
     let input: Readonly<Record<string, unknown>> = {}
     if (call.rawInput !== undefined) {
       if (typeof call.rawInput === "string") {
-        let parsed: Record<string, unknown> | undefined
-        try {
-          parsed = asRecord(JSON.parse(call.rawInput))
-        } catch {
-          parsed = undefined
-        }
-        if (parsed !== undefined) {
-          input = parsed
-        } else if (isPatchTool && call.rawInput.trim() !== "" && !CMD_CTRL_CHAR_RE.test(call.rawInput)) {
+        if (call.rawInput.trim() === "") {
           input = {}
         } else {
-          return fail("rawInput is not a valid JSON object")
+          let parsed: Record<string, unknown> | undefined
+          try {
+            parsed = asRecord(JSON.parse(call.rawInput))
+          } catch {
+            parsed = undefined
+          }
+          if (parsed !== undefined) {
+            input = parsed
+          } else if (isPatchTool && !CMD_CTRL_CHAR_RE.test(call.rawInput)) {
+            input = {}
+          } else {
+            return fail("rawInput is not a valid JSON object")
+          }
         }
       } else {
         const plain = asRecord(call.rawInput)
@@ -946,27 +906,11 @@ export const parseToolCallFor = (spellings: FactSpellings, queryAsPattern: boole
       validateStringGroup(input, "recipient", spellings.recipient, { ctrl: CTRL_CHAR_RE }) ??
       validateStringGroup(input, "pattern", spellings.pattern ?? ["pattern"], { ctrl: CTRL_CHAR_RE }) ??
       validateStringGroup(input, "query", spellings.query, { ctrl: CTRL_CHAR_RE }) ??
-      validateIncludeGroup(input, spellings.include ?? ["include"]) ??
-      validateStringGroup(input, "id", ["id"], { ctrl: CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "skill", ["skill"], { ctrl: CTRL_CHAR_RE }) ??
       validateStringGroup(input, "subagentType", spellings.subagentType, { ctrl: CTRL_CHAR_RE }) ??
       validateStringGroup(input, "description", spellings.description, { ctrl: CMD_CTRL_CHAR_RE }) ??
       validateStringGroup(input, "prompt", spellings.prompt, { ctrl: CMD_CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "model", spellings.model, { ctrl: CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "oldString", spellings.oldString, { allowBlank: true }) ??
-      validateStringGroup(input, "newString", spellings.newString, { allowBlank: true }) ??
-      validateStringGroup(input, "content", spellings.content, { allowBlank: true }) ??
       validateStringGroup(input, "patchText", spellings.patchText ?? PATCH_TEXT_KEYS, { allowBlank: true }) ??
-      validateIntGroup(input, "lineStart", spellings.lineStart, 0) ??
-      validateIntGroup(input, "lineEnd", spellings.lineEnd, 1) ??
-      validateIntGroup(input, "timeout", spellings.timeout, 0) ??
-      validateIntGroup(input, "limit", spellings.limit ?? ["limit"], 1) ??
-      validateBoolGroup(input, "replaceAll", spellings.replaceAll) ??
-      validateBoolGroup(input, "background", spellings.background ?? ["background"]) ??
-      validateBoolGroup(input, "literal", ["literal"]) ??
-      validateBoolGroup(input, "caseSensitive", CASE_SENSITIVE_KEYS) ??
-      (spellings.caseInsensitive === undefined ? undefined : validateBoolGroup(input, "caseInsensitive", spellings.caseInsensitive)) ??
-      validateBoolGroup(input, "hidden", ["hidden"])
+      validateBoolGroup(input, "background", spellings.background ?? ["background"])
     if (err !== undefined) return fail(err)
     const facts = toolFactsFor(spellings, queryAsPattern)(call)
     const inputPath = firstString(input, spellings.path)

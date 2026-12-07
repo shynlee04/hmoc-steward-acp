@@ -1,0 +1,97 @@
+name: Bug report
+description: Report a runtime defect, permission bug, or installation issue in hmoc-steward-acp
+title: "[Bug]: "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in `hmoc-steward-acp`.
+        Please run `npx hmoc-steward-acp --diagnostics` and paste the **redacted** output below.
+        **Never paste raw API keys, auth tokens, passwords, or private emails.**
+
+  - type: dropdown
+    id: os_arch
+    attributes:
+      label: OS and architecture
+      description: Select the host platform where OpenCode and the Harness run.
+      options:
+        - darwin-arm64
+        - darwin-x64
+        - win32-x64
+        - win32-arm64
+        - linux-x64
+        - linux-arm64
+        - WSL (Windows Subsystem for Linux)
+    validations:
+      required: true
+
+  - type: input
+    id: opencode_version
+    attributes:
+      label: OpenCode CLI / Desktop version
+      description: Output of `opencode --version` or Desktop About version.
+      placeholder: "e.g. 2.4.5"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Harness
+      description: Which ACP Harness or surface is affected?
+      options:
+        - Devin (devin)
+        - Antigravity (antigravity)
+        - Claude Agent ACP (claude-acp)
+        - Cursor / Grok Build (cursor)
+        - GitHub Copilot (github-copilot)
+        - Multiple / Installer / Core
+    validations:
+      required: true
+
+  - type: input
+    id: harness_version
+    attributes:
+      label: Harness CLI / ACP binary version
+      description: Reported CLI or ACP server version (if applicable).
+      placeholder: "e.g. devin 3000.16.16, agy 1.5.25, copilot 1.0.121"
+    validations:
+      required: false
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Actual vs expected behavior
+      description: Describe what happened and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands or OpenCode session steps to reproduce the issue.
+      placeholder: |
+        1. Install or configure ...
+        2. Select provider/model ...
+        3. Run prompt ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics output (`npx hmoc-steward-acp --diagnostics`)
+      description: Paste the secret-redacted output of `npx hmoc-steward-acp --diagnostics`.
+      render: json
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I confirmed this report contains redacted diagnostics only and no raw API keys, auth tokens, or personal credentials.
+          required: true

@@ -17,6 +17,10 @@ export interface HarnessUiDescriptor {
   readonly signInGuidance: string
   readonly showFromSourceOption: boolean
   readonly defaultRuntimeVariant?: "cli" | "language-server"
+  readonly runtimeVariantLabels?: {
+    readonly description: string
+    readonly options: ReadonlyArray<{ readonly value: "cli" | "language-server"; readonly label: string }>
+  }
   readonly fallbackAccountLabel?: {
     readonly compact: string
     readonly detailed: string
@@ -87,8 +91,8 @@ export const HARNESS_UI_DESCRIPTORS: Readonly<Record<string, HarnessUiDescriptor
     defaultAuthKind: "oauth-browser",
     defaultAuthMethod: "oauth",
     authMethodOptions: [
-      { value: "oauth", label: "Cursor account (CLI login)" },
-      { value: "api-key", label: "Cursor API key" },
+      { value: "oauth", label: "Cursor / Grok Build account (CLI login)" },
+      { value: "api-key", label: "Cursor / xAI API key" },
       { value: "external", label: "Existing CLI session" },
     ],
     signInMethodTitle: "Vendor CLI OAuth",
@@ -109,6 +113,13 @@ export const HARNESS_UI_DESCRIPTORS: Readonly<Record<string, HarnessUiDescriptor
     signInGuidance: DEFAULT_SIGN_IN_GUIDANCE,
     showFromSourceOption: true,
     defaultRuntimeVariant: "cli",
+    runtimeVariantLabels: {
+      description: "Choose CLI (@github/copilot --acp) or Language Server (copilot-language-server --acp).",
+      options: [
+        { value: "cli", label: "Copilot CLI (@github/copilot --acp)" },
+        { value: "language-server", label: "Copilot Language Server (copilot-language-server --acp)" },
+      ],
+    },
   },
 }
 

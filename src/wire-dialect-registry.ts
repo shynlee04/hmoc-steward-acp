@@ -420,6 +420,7 @@ const CURSOR_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
   ls: "list",
   webSearch: "websearch",
   webFetch: "webfetch",
+  skill: "skill",
 }
 
 const CURSOR_SPELLINGS: FactSpellings = {
@@ -585,12 +586,13 @@ const enrichCursorFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
   }
 }
 
-const CURSOR_AUTH_RE = /\b(?:cursor_login|not authenticated|authentication required|authRequired|unauthorized|login required)\b/i
+const CURSOR_AUTH_RE = /(?:grok\.com|xai\.api_key|\b(?:cursor_login|cached_token|no auth method|not authenticated|authentication required|authRequired|unauthorized|login required)\b)/i
 
 export const cursorDialect: WireDialect = {
   id: "cursor",
-  displayName: "Cursor",
-  envPreserve: /^(?:CURSOR_|AGENT_CLI_)/i,
+  displayName: "Cursor / Grok Build",
+  envPreserve: /^(?:CURSOR_|AGENT_CLI_|GROK_|XAI_)/i,
+  defaultSpawnEnv: { GROK_DISABLE_AUTOUPDATER: "1" },
   clientCapabilities: () => ({ subagents: {} }),
   deferNamelessEditObservation: true,
   toolRole: (name) => (Object.hasOwn(CURSOR_TOOL_ROLES, name) ? CURSOR_TOOL_ROLES[name] : undefined),
@@ -604,7 +606,8 @@ export const cursorDialect: WireDialect = {
     const rec = asPlainRecord(update)
     if (rec === undefined) return {}
     const meta = asPlainRecord(rec._meta)
-    const cursorMeta = asPlainRecord(meta?.cursor)
+    const xaiMeta = asPlainRecord(meta?.["x.ai"])
+    const cursorMeta = asPlainRecord(meta?.cursor) ?? xaiMeta
     if (rec.sessionUpdate === "subagent_spawned") {
       const subagentSessionId = nonBlankString(rec.subagentSessionId)
       const agentId = nonBlankString(cursorMeta?.agentId) ?? subagentSessionId
@@ -644,7 +647,14 @@ export const cursorDialect: WireDialect = {
           : {}),
       }
     }
-    return {}
+    const xaiUsage = asPlainRecord(meta?.["x.ai/usage"]) ?? xaiMeta
+    return {
+      ...opt("toolName", nonBlankString(meta?.["x.ai/toolName"]) ?? nonBlankString(xaiMeta?.toolName)),
+      ...opt("cwd", nonBlankString(meta?.["x.ai/cwd"]) ?? nonBlankString(xaiMeta?.cwd)),
+      ...opt("inputTokens", asNumber(xaiUsage?.inputTokens)),
+      ...opt("outputTokens", asNumber(xaiUsage?.outputTokens)),
+      ...opt("cachedReadTokens", asNumber(xaiUsage?.cachedReadTokens)),
+    }
   },
   refineError: (input) => {
     const { combined, rawKind, userMessage } = collectDialectErrorText(input.message, input.data)

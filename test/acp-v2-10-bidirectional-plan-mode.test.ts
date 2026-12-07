@@ -169,6 +169,7 @@ const createScriptedHarness = (opts: {
   readonly store?: ReturnType<typeof memoryStore>
   readonly scopeProvider?: (agentID: string) => NativeRoleScope
   readonly root?: boolean
+  readonly extraAvailableModes?: readonly string[]
 }): ScriptedHarnessSetup => {
   const { entry, cwd, homePath } = opts
   const planModeId = declaredPlanModeOf(entry.profile) ?? "plan"
@@ -194,7 +195,7 @@ const createScriptedHarness = (opts: {
   }
 
   const availableModes = (): Array<{ readonly id: string; readonly name: string }> => {
-    const ids = new Set<string>([entry.initialBaselineMode, entry.profile.delegatedMode])
+    const ids = new Set<string>([entry.initialBaselineMode, entry.profile.delegatedMode, ...(opts.extraAvailableModes ?? [])])
     if (opts.advertisePlanMode !== false) ids.add(planModeId)
     else ids.delete(planModeId)
     return [...ids].map((id) => ({ id, name: id }))
@@ -571,6 +572,54 @@ describe("ACP-V2-10: Symmetric bidirectional build <-> plan mode projection acro
         expect(setup.promptCalls).toHaveLength(promptCountBefore)
       })
     }
+
+    test("devin: plan -> build under edit: allow + shell: ask preserves asking mode instead of overwriting with baselineModeId", async () => {
+      const dir = scratchDir("acp-v2-10-p2b-ask-")
+      const home = scratchDir("acp-v2-10-p2b-ask-home-")
+      const devinEntry = HARNESS_MATRIX[0]!
+      const setup = createScriptedHarness({
+        entry: devinEntry,
+        cwd: dir,
+        homePath: home,
+        advertisePlanMode: true,
+        extraAvailableModes: ["normal"],
+        scopeProvider: (agentID) =>
+          agentID === "plan"
+            ? planScope(home)
+            : {
+                kind: "resolved",
+                agent: agentID,
+                rules: [
+                  { action: "*", resource: "*", effect: "allow", provenance: "role-or-operator" },
+                  { action: "shell", resource: "*", effect: "ask", provenance: "session" },
+                ],
+                complete: true,
+              },
+      })
+      const sessionID = "ses_p2b_devin_shell_ask"
+      const m1 = userMsg("Plan first before shell ask")
+      const t1 = await runTurn({
+        setup,
+        entry: devinEntry,
+        sessionID,
+        agent: "plan",
+        messages: [m1],
+      })
+      expect(t1.error).toBe("")
+      expect(setup.currentMode()).toBe("plan")
+
+      setup.setModeCalls.length = 0
+      const t2 = await runTurn({
+        setup,
+        entry: devinEntry,
+        sessionID,
+        agent: "build",
+        messages: [m1, assistantMsg(t1.text), userMsg("Switch to build with shell: ask")],
+      })
+      expect(t2.error).toBe("")
+      expect(setup.setModeCalls.map((c) => c.modeId)).toEqual(["normal"])
+      expect(setup.currentMode()).toBe("normal")
+    })
 
     test("cross-harness switch devin (plan) -> antigravity (build) never asserts devin baselineModeId onto antigravity", async () => {
       const dir = scratchDir("acp-v2-10-xswitch-")

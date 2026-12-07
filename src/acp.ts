@@ -15,6 +15,7 @@ import {
   type AcpJsonObject,
   type AcpOptions,
   type AvailableCommand,
+  type ConfigOption,
   type InitializeResult,
   type LoadSessionResult,
   type NewSessionResult,
@@ -310,6 +311,56 @@ export class Acp {
     return {}
   }
 
+  private decodeFallbackModelsOption(record: Readonly<Record<string, unknown>> | undefined): ConfigOption | undefined {
+    const models = asRecord(record?.models)
+    if (models === undefined) return undefined
+    const rawCurrent = models.currentModelId
+    if (rawCurrent !== undefined && (typeof rawCurrent !== "string" || rawCurrent.trim() === "")) return undefined
+    const currentValue = typeof rawCurrent === "string" ? rawCurrent : undefined
+    const choices: Array<{ readonly value: string; readonly name: string; readonly description?: string }> = []
+    if (models.availableModels !== undefined) {
+      if (!Array.isArray(models.availableModels)) return undefined
+      const seen = new Set<string>()
+      for (const entry of models.availableModels) {
+        const rec = asRecord(entry)
+        const id = asString(rec?.modelId) ?? asString(rec?.id)
+        if (rec === undefined || id === undefined || id.trim() === "") return undefined
+        if (seen.has(id)) continue
+        seen.add(id)
+        const name = asString(rec.name)
+        const description = asString(rec.description)
+        choices.push({
+          value: id,
+          name: name !== undefined && name.trim() !== "" ? name : id,
+          ...(description === undefined ? {} : { description }),
+        })
+      }
+    }
+    if (currentValue === undefined && choices.length === 0) return undefined
+    return {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      ...(currentValue === undefined ? {} : { currentValue }),
+      options: choices,
+    }
+  }
+
+  private mergeSessionConfigOptions(
+    record: Readonly<Record<string, unknown>> | undefined,
+    decoded: ReturnType<typeof decodeConfigOptionsResponse>,
+  ): ReadonlyArray<ConfigOption> | undefined {
+    if (decoded.kind === "malformed") return undefined
+    const base = decoded.kind === "options" ? decoded.configOptions : undefined
+    if (base !== undefined && base.some((option) => option.id === "model" || option.category === "model")) {
+      return base
+    }
+    const fallbackModel = this.decodeFallbackModelsOption(record)
+    if (fallbackModel === undefined) return base
+    return base === undefined ? [fallbackModel] : [fallbackModel, ...base]
+  }
+
   async newSession(
     cwd: string,
     mcpServers?: ReadonlyArray<McpServerEntry>,
@@ -326,12 +377,12 @@ export class Acp {
       throw new Error(`${this.dialect.id} acp session/new returned no valid sessionId`)
     }
     const modes = parseSessionModes(record?.modes)
-    const decoded = decodeConfigOptionsResponse(record)
+    const configOptions = this.mergeSessionConfigOptions(record, decodeConfigOptionsResponse(record))
     const resultMeta = record?._meta === null ? null : acpJsonRecord(record?._meta)
     return {
       sessionId,
       ...(modes !== undefined ? { modes } : {}),
-      ...(decoded.kind === "options" ? { configOptions: decoded.configOptions } : {}),
+      ...(configOptions !== undefined ? { configOptions } : {}),
       ...this.decodeSessionVendorCatalog(record),
       ...(resultMeta === undefined ? {} : { _meta: resultMeta }),
     }
@@ -357,11 +408,11 @@ export class Acp {
       })
       const record = asRecord(raw)
       const modes = parseSessionModes(record?.modes)
-      const decoded = decodeConfigOptionsResponse(record)
+      const configOptions = this.mergeSessionConfigOptions(record, decodeConfigOptionsResponse(record))
       const resultMeta = record?._meta === null ? null : acpJsonRecord(record?._meta)
       return {
         ...(modes !== undefined ? { modes } : {}),
-        ...(decoded.kind === "options" ? { configOptions: decoded.configOptions } : {}),
+        ...(configOptions !== undefined ? { configOptions } : {}),
         ...this.decodeSessionVendorCatalog(record),
         ...(resultMeta === undefined ? {} : { _meta: resultMeta }),
       }

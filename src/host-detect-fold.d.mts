@@ -41,8 +41,11 @@ export const RUNTIME_HARNESS_IDS: readonly string[]
 export const DECLARED_ACP_VERSIONS: Readonly<Record<string, string>>
 export interface HarnessAcpResolution {
   readonly envOverride: string | null
+  readonly envOverrideAliases?: readonly string[]
   readonly optionBin: string | null
   readonly defaultCommand: string | null
+  readonly commands?: readonly string[]
+  readonly configAliases?: readonly string[]
   readonly homeFallback: readonly {
     readonly base: string
     readonly relPath: string

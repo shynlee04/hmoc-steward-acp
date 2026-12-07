@@ -74,6 +74,8 @@ export interface HostPermissionAsked {
   readonly requestID: string
   readonly gateId?: string
   readonly sourceMessageID?: string
+  readonly hostSaveAllowed?: boolean
+  readonly hostRequiredFresh?: boolean
 }
 
 export interface HostPermissionReply {
@@ -262,6 +264,8 @@ export interface NativeDelegationDriverOptions {
   readonly holdEmptySubagentSpawnAck?: boolean
   readonly antigravityChildPollMs?: number
   readonly foreignReplayUnattachedTimeoutMs?: number
+  readonly subagentAskGraceMs?: number
+  readonly subagentBootstrapWaitMs?: number
   // Evaluated at each grant mint, using host parentage to test the bound.
   readonly bridgeMaxDepth?: number | (() => number | undefined | Promise<number | undefined>)
   readonly bridgeCatalog?: (sessionID: string) => Promise<BridgeCatalog>

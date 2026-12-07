@@ -95,10 +95,10 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     const profile = RUNTIME_PROFILES.find((p) => p.id === "claude-acp")!
     expect(profile).toBe(claudeAcpProfile)
     expect(claudeAcpAdapter.id).toBe("claude-acp")
-    expect(profile.launch.acpVersion).toBe("0.114.0")
-    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.114.0"])
-    expect(profile.launch.argv("bunx")).toEqual(["bunx", "@agentclientprotocol/claude-agent-acp@0.114.0"])
-    expect(profile.copy.install).toContain("@agentclientprotocol/claude-agent-acp@0.114.0")
+    expect(profile.launch.acpVersion).toBe("0.115.0")
+    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.115.0"])
+    expect(profile.launch.argv("bunx")).toEqual(["bunx", "@agentclientprotocol/claude-agent-acp@0.115.0"])
+    expect(profile.copy.install).toContain("@agentclientprotocol/claude-agent-acp@0.115.0")
 
     // Legacy harnesses.claude option migrates to harnesses["claude-acp"] with deprecation warning,
     // and canonical harnesses["claude-acp"] wins regardless of object key order.
@@ -209,23 +209,23 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     await expect(unscopedEngine.listSessions()).rejects.toThrow(/no active workspace cwd/i)
   })
 
-  test("cursor: CS-SEC-03 download refusal, verified local stamp, delegatedMode agent, askingMode ask, dynamic thinkingFacet, and cwd list scope", async () => {
+  test("cursor: CS-SEC-03 download refusal, verified local stamp, delegatedMode agent, askingMode agent, dynamic thinkingFacet, and cwd list scope", async () => {
     const profile = RUNTIME_PROFILES.find((p) => p.id === "cursor")!
     expect(profile).toBe(cursorProfile)
     expect(cursorAdapter.id).toBe("cursor")
     expect(cursorAdapter.displayName).toBe("Cursor")
-    expect(profile.launch.acpVersion).toBe("2026.12.02")
+    expect(profile.launch.acpVersion).toBe("2026.12.04")
 
     // Unpinned update artifacts refuse fail-closed with CS-SEC-03.
     const updateRoot = makeTempDir("cursor-sec-")
     const updateOsEnv = resolveCrossOsEnv({ env: { XDG_DATA_HOME: updateRoot, HOME: updateRoot } })
     const installDir = resolveManagedArtifactDir(resolveOsDirs(updateOsEnv).data, PLUGIN_ID, "cursor", "managed-update", updateOsEnv.platform)
     mkdirSync(installDir, { recursive: true })
-    writeFileSync(join(installDir, "cursor-agent"), "#!/bin/sh\necho 2026.12.02\n")
+    writeFileSync(join(installDir, "cursor-agent"), "#!/bin/sh\necho 2026.12.04\n")
     chmodSync(join(installDir, "cursor-agent"), 0o755)
     writeFileSync(
       join(installDir, "manifest.json"),
-      JSON.stringify({ version: "2026.12.02", entryRelPath: "cursor-agent", sha256: "0".repeat(64) }),
+      JSON.stringify({ version: "2026.12.04", entryRelPath: "cursor-agent", sha256: "0".repeat(64) }),
     )
     const settingsStore = createProviderSettingsStore({ storage: hostStorage(), osEnv: updateOsEnv })
     const updatePort = createProductionUpdatePort({ acpBinary: {}, profiles: [profile], settingsStore, osEnv: updateOsEnv })
@@ -235,11 +235,11 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
 
     expect(profile.dialect).toBe(cursorDialect)
     expect(profile.delegatedMode).toBe("agent")
-    expect(profile.askingMode).toBe("ask")
+    expect(profile.askingMode).toBe("agent")
     expect(profile.thinkingFacet).toBeUndefined()
     expect(deriveDelegatedMode("allow", profile)).toEqual({ kind: "mode", mode: "agent", regime: "delegated" })
     expect(deriveDelegatedMode("deny", profile)).toEqual({ kind: "mode", mode: "agent", regime: "delegated" })
-    expect(deriveDelegatedMode("ask", profile)).toEqual({ kind: "mode", mode: "ask", regime: "asking" })
+    expect(deriveDelegatedMode("ask", profile)).toEqual({ kind: "mode", mode: "agent", regime: "asking" })
 
     // Verified local binary resolves with sha256 artifact identity stamp.
     const dir = makeTempDir("cursor-bin-")
@@ -268,21 +268,21 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     const profile = RUNTIME_PROFILES.find((p) => p.id === "github-copilot")!
     expect(profile).toBe(githubCopilotProfile)
     expect(githubCopilotAdapter.id).toBe("github-copilot")
-    expect(profile.launch.acpVersion).toBe("1.0.119")
-    expect(profile.copy.install).toContain("@github/copilot@1.0.119")
-    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@github/copilot@1.0.119", "--acp"])
+    expect(profile.launch.acpVersion).toBe("1.0.121")
+    expect(profile.copy.install).toContain("@github/copilot@1.0.121")
+    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@github/copilot@1.0.121", "--acp"])
     expect(profile.launch.variantCommand?.("cli")).toBe("copilot")
     expect(profile.launch.variantCommand?.("language-server")).toBe("copilot-language-server")
     expect(profile.launch.variantArgv?.("npx", "cli")).toEqual([
       "npx",
       "-y",
-      "@github/copilot@1.0.119",
+      "@github/copilot@1.0.121",
       "--acp",
     ])
     expect(profile.launch.variantArgv?.("npx", "language-server")).toEqual([
       "npx",
       "-y",
-      "@github/copilot-language-server@1.576.0",
+      "@github/copilot-language-server@1.577.0",
       "--acp",
     ])
     // Symlinked npx/bunx canonicalization matrix is covered in test/launch-resolution.test.ts.
@@ -345,7 +345,7 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     expect(devinDialect.id).toBe("devin")
   })
 
-  test("supply-chain domain helpers and pinned v0.114.0 archives live in harness-profile", () => {
+  test("supply-chain domain helpers and pinned v0.115.0 archives live in harness-profile", () => {
     expect(canonicalHarnessOptionId("claude")).toBe("claude-acp")
     expect(canonicalHarnessOptionId("devin")).toBe("devin")
     expect(isProprietaryClosedCli("devin")).toBe(true)
@@ -374,7 +374,7 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
       "linux-x86_64-musl",
     ])
     for (const target of Object.values(archives ?? {})) {
-      expect(target.archive).toContain("/v0.114.0/")
+      expect(target.archive).toContain("/v0.115.0/")
       expect(target.sha256).toMatch(/^[0-9a-f]{64}$/)
     }
     expect(cursorProfile.supplyChain?.autoDownloadAllowed).toBe(false)

@@ -12,7 +12,9 @@ import { emptyUsage } from "./runtime/language-stream"
 import { steerSettleDeadlineMs, isDriverIdleForAuthRecycle, closeDriver, forgetSession } from "./runtime/lifecycle"
 import { repliesDroppedDetail } from "./runtime/permission-outcomes"
 import { settleRequest } from "./runtime/permission-requests"
+import { handleHostPermissionReply } from "./runtime/permission-router"
 import { releaseFsWaiters } from "./runtime/permissions-fs"
+export { isLiteralWildcardSafe } from "./runtime/permission-operands"
 import {
   createSessionOwnershipRegistry,
   normalizeSteerSelection,
@@ -154,35 +156,7 @@ export const createNativeDelegationDriver = (
     },
     reconcilePendingPermissions: () =>
       runtime.options.permissionBridge?.reconcile?.() ?? Promise.resolve(),
-    hostPermissionReply: (reply) => {
-      runtime.options.permissionBridge?.observeReplied?.(reply)
-      const replyKind = reply.reply === "always" && reply.origin !== "user" ? "once" : reply.reply
-      const source: "user" | "policy" =
-        reply.origin === "policy" || reply.origin === "auto" || (reply.reply === "always" && reply.origin !== "user")
-          ? "policy"
-          : "user"
-      // A brokered client-fs assert waits on its own pinned id — the reply
-      // routes straight to the assert, not a foreign request key.
-      const fsWaiter = runtime.fsGateWaiters.get(reply.requestID)
-      if (fsWaiter !== undefined) {
-        if (reply.sessionID !== undefined && reply.sessionID !== fsWaiter.sessionID) return
-        journal(runtime, { event: "replied", requestID: reply.requestID, reply: replyKind })
-        runtime.fsGateWaiters.delete(reply.requestID)
-        fsWaiter.resolve(replyKind)
-        return
-      }
-      // Route by gate id to its owning request; a reply for an unknown,
-      // wrong-session, or already-settled gate is stale and ignored.
-      const key = runtime.pendingByGate.get(reply.requestID)
-      const pending = key === undefined ? undefined : runtime.pendingByRequest.get(key)
-      if (pending === undefined) return
-      if (reply.sessionID !== undefined && reply.sessionID !== pending.childSessionID) return
-      const waiter = pending.gateWaiters.get(reply.requestID)
-      if (waiter === undefined) return
-      journal(runtime, { event: "replied", requestID: reply.requestID, reply: replyKind })
-      runtime.pendingByGate.delete(reply.requestID)
-      waiter({ reply: replyKind, source })
-    },
+    hostPermissionReply: (reply) => handleHostPermissionReply(runtime, reply),
     ownsChild: (childSessionID) =>
       !runtime.deletedSessions.has(childSessionID) &&
       (runtime.inFlight.has(childSessionID) ||

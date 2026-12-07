@@ -912,37 +912,37 @@ describe("Phase 3D 1.2: Antigravity agy-primary + managed fallback across 4-OS m
           launch: claudeAcpProfile.launch,
           options: {},
           executable: realpathSync(npxCli),
-          argv: [realpathSync(npxCli), "-y", "@agentclientprotocol/claude-agent-acp@0.114.0"],
+          argv: [realpathSync(npxCli), "-y", "@agentclientprotocol/claude-agent-acp@0.115.0"],
         },
         {
           launch: claudeAcpProfile.launch,
           options: { optionBin: bunxLink },
           executable: realpathSync(bunBin),
-          argv: [realpathSync(bunBin), "x", "@agentclientprotocol/claude-agent-acp@0.114.0"],
+          argv: [realpathSync(bunBin), "x", "@agentclientprotocol/claude-agent-acp@0.115.0"],
         },
         {
           launch: claudeAcpProfile.launch,
           options: { optionBin: directBunx },
           executable: realpathSync(directBunx),
-          argv: [realpathSync(directBunx), "@agentclientprotocol/claude-agent-acp@0.114.0"],
+          argv: [realpathSync(directBunx), "@agentclientprotocol/claude-agent-acp@0.115.0"],
         },
         {
           launch: githubCopilotProfile.launch,
           options: { optionBin: npxLink, runtimeVariant: "language-server" as const },
           executable: realpathSync(npxCli),
-          argv: [realpathSync(npxCli), "-y", "@github/copilot-language-server@1.576.0", "--acp"],
+          argv: [realpathSync(npxCli), "-y", "@github/copilot-language-server@1.577.0", "--acp"],
         },
         {
           launch: githubCopilotProfile.launch,
           options: { optionBin: bunxLink, runtimeVariant: "cli" as const },
           executable: realpathSync(bunBin),
-          argv: [realpathSync(bunBin), "x", "@github/copilot@1.0.119", "--acp"],
+          argv: [realpathSync(bunBin), "x", "@github/copilot@1.0.121", "--acp"],
         },
         {
           launch: githubCopilotProfile.launch,
           options: { optionBin: directBunx, runtimeVariant: "language-server" as const },
           executable: realpathSync(directBunx),
-          argv: [realpathSync(directBunx), "@github/copilot-language-server@1.576.0", "--acp"],
+          argv: [realpathSync(directBunx), "@github/copilot-language-server@1.577.0", "--acp"],
         },
       ] as const
       for (const entry of matrix) {

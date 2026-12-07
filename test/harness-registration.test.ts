@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -148,18 +148,36 @@ describe("native Harness registration", () => {
     expect(hostDoubleCalls(host.context).hooks).toEqual([])
   })
 
-  test("an external canonical provider collides fail-closed and is never replaced", async () => {
-    const host = pluginHostDouble({})
-    cleanups.push(() => rmSync(host.context.location.directory, { recursive: true, force: true }))
-    const external = {
-      provider: { id: "devin", name: "External", package: "npm:external-provider" },
-      models: new Map([["external-model", { id: "external-model" }]]),
+  test("an external canonical provider collides without replacement: single collision isolates that harness, all-5 collision fails closed", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      const host = pluginHostDouble({})
+      cleanups.push(() => rmSync(host.context.location.directory, { recursive: true, force: true }))
+      const external = {
+        provider: { id: "devin", name: "External", package: "npm:external-provider" },
+        models: new Map([["external-model", { id: "external-model" }]]),
+      }
+      hostDoubleProviderBase(host.context).set("devin", external)
+      const cleanup = await plugin.setup(host.context)
+      if (typeof cleanup === "function") cleanups.push(cleanup)
+      expect(hostDoubleProviderBase(host.context).get("devin")).toBe(external)
+      expect(host.languages.has("devin")).toBe(false)
+      expect(host.languages.size).toBe(RUNTIME_PROFILES.length - 1)
+
+      const allBlocked = pluginHostDouble({})
+      cleanups.push(() => rmSync(allBlocked.context.location.directory, { recursive: true, force: true }))
+      for (const profile of RUNTIME_PROFILES) {
+        hostDoubleProviderBase(allBlocked.context).set(profile.provider, {
+          provider: { id: profile.provider, name: "External", package: "npm:external-provider" },
+          models: new Map([["external-model", { id: "external-model" }]]),
+        })
+      }
+      await expect(plugin.setup(allBlocked.context)).rejects.toThrow(/provider-collision.*devin.*external-provider/)
+      expect(allBlocked.languages.size).toBe(0)
+      expect(hostDoubleCalls(allBlocked.context).hooks).toEqual([])
+    } finally {
+      warnSpy.mockRestore()
     }
-    hostDoubleProviderBase(host.context).set("devin", external)
-    await expect(plugin.setup(host.context)).rejects.toThrow(/provider-collision.*devin.*external-provider/)
-    expect(hostDoubleProviderBase(host.context).get("devin")).toBe(external)
-    expect(host.languages.size).toBe(0)
-    expect(hostDoubleCalls(host.context).hooks).toEqual([])
   })
 
   test("OpenCode built-in github-copilot provider coexists untouched alongside Steward github-copilot-acp", async () => {
@@ -516,20 +534,20 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
     expect(devinProfile.effortSelection).toBe("encoded-tier-ladder")
 
     expect(claudeAcpAdapter.id).toBe("claude-acp")
-    expect(claudeAcpProfile.launch.acpVersion).toBe("0.114.0")
-    expect(claudeAcpProfile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.114.0"])
+    expect(claudeAcpProfile.launch.acpVersion).toBe("0.115.0")
+    expect(claudeAcpProfile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.115.0"])
 
-    expect(cursorProfile.launch.acpVersion).toBe("2026.12.02")
+    expect(cursorProfile.launch.acpVersion).toBe("2026.12.04")
     expect(cursorProfile.thinkingFacet).toBeUndefined()
-    expect(cursorProfile.askingMode).toBe("ask")
+    expect(cursorProfile.askingMode).toBe("agent")
     expect(cursorProfile.delegatedMode).toBe("agent")
 
-    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.119")
-    expect(githubCopilotProfile.launch.variantArgv?.("npx", "cli")).toEqual(["npx", "-y", "@github/copilot@1.0.119", "--acp"])
+    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.121")
+    expect(githubCopilotProfile.launch.variantArgv?.("npx", "cli")).toEqual(["npx", "-y", "@github/copilot@1.0.121", "--acp"])
     expect(githubCopilotProfile.launch.variantArgv?.("npx", "language-server")).toEqual([
       "npx",
       "-y",
-      "@github/copilot-language-server@1.576.0",
+      "@github/copilot-language-server@1.577.0",
       "--acp",
     ])
 
@@ -581,7 +599,7 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
     const copilotLs = resolveLaunch(githubCopilotProfile.launch, { optionBin: fakeNpx, runtimeVariant: "language-server" }, tmp, {})
     expect(copilotLs.outcome.kind).toBe("resolved")
     if (copilotLs.outcome.kind === "resolved") {
-      expect(copilotLs.outcome.argv.slice(1)).toEqual(["-y", "@github/copilot-language-server@1.576.0", "--acp"])
+      expect(copilotLs.outcome.argv.slice(1)).toEqual(["-y", "@github/copilot-language-server@1.577.0", "--acp"])
     }
   })
 })

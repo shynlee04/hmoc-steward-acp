@@ -1,0 +1,102 @@
+name: Harness or OpenCode compatibility conflict
+description: Report a compatibility conflict between hmoc-steward-acp, OpenCode V2, or an upstream ACP Harness
+title: "[Compat]: "
+labels: ["compat-conflict", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for **true compatibility conflicts** reported by `npx hmoc-steward-acp --diagnostics` or runtime startup:
+        `provider-collision`, `host-contract-missing`, `acp-protocol-incompatible`, `mode-uri-unrecognized`, or `permission-hook-mismatch`.
+
+        For missing CLI binaries, login/auth setup, or vendor quota limits, please check `docs/support.md` first.
+        **Never paste raw API keys, auth tokens, passwords, or private emails.**
+
+  - type: dropdown
+    id: conflict_kind
+    attributes:
+      label: Conflict classification
+      description: Match the conflict code emitted by `npx hmoc-steward-acp --diagnostics` or startup logs.
+      options:
+        - provider-collision
+        - host-contract-missing
+        - acp-protocol-incompatible
+        - mode-uri-unrecognized
+        - permission-hook-mismatch
+        - Other / Unknown
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os_arch
+    attributes:
+      label: OS and architecture
+      description: Select the host platform where the compatibility conflict occurs.
+      options:
+        - darwin-arm64
+        - darwin-x64
+        - win32-x64
+        - win32-arm64
+        - linux-x64
+        - linux-arm64
+        - WSL (Windows Subsystem for Linux)
+    validations:
+      required: true
+
+  - type: input
+    id: opencode_version
+    attributes:
+      label: OpenCode CLI / Desktop version
+      description: Output of `opencode --version` or Desktop About version.
+      placeholder: "e.g. 2.4.5"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: harness
+    attributes:
+      label: Affected Harness
+      description: Select the Harness reporting the compatibility conflict.
+      options:
+        - Devin (devin)
+        - Antigravity (antigravity)
+        - Claude Agent ACP (claude-acp)
+        - Cursor / Grok Build (cursor)
+        - GitHub Copilot (github-copilot)
+        - Multiple / Host Contract
+    validations:
+      required: true
+
+  - type: input
+    id: harness_version
+    attributes:
+      label: Harness CLI / ACP binary version
+      description: Exact Harness CLI or ACP server version observed when the conflict occurred.
+      placeholder: "e.g. grok 2.0.13, copilot 1.0.121, claude-agent-acp 0.115.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted diagnostics output (`npx hmoc-steward-acp --diagnostics`)
+      description: Paste the secret-redacted output of `npx hmoc-steward-acp --diagnostics`.
+      render: json
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Additional context
+      description: Optional redacted error message, conflicting plugin name, or recent upstream update note.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I confirmed this report contains redacted diagnostics only and no raw API keys, auth tokens, or personal credentials.
+          required: true

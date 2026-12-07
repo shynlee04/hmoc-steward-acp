@@ -1,5 +1,8 @@
 import { fileUriToPath, isWindowsPlatform, normalizePathSlashes, pathFor, workspaceIdentity } from "../cross-os-platform"
 import { wildcardMatch as scopeWildcardMatch } from "../host-wildcard-match.mjs"
+import { PROTECTED_PERMISSION_ANCHORS, stripStockDefaultHostEnvRules } from "./harness-permission-config"
+
+export { PROTECTED_PERMISSION_ANCHORS }
 
 export type NativePermissionRuleProvenance = "role-or-operator" | "host-availability" | "session"
 
@@ -12,6 +15,11 @@ export type NativePermissionRule = {
 }
 
 export type NativeRestrictionKind = "deny" | "ask"
+
+export interface ClassRestrictionFlags {
+  readonly hasDeny: boolean
+  readonly hasAsk: boolean
+}
 
 export type NativeScopePolicy =
   | {
@@ -30,7 +38,7 @@ export type NativeScopePolicy =
     readonly coverage?: readonly string[]
   }
 
-export const assertNever = (value: never, detail?: string): never => {
+export const assertNever = (_value: never, detail?: string): never => {
   throw new Error(`scope-admission: unreachable branch${detail === undefined ? "" : ` (${detail})`}`)
 }
 
@@ -56,9 +64,7 @@ export const scopeRuleEffect = (
 const SIDE_EFFECT_CLASSES = ["edit", "shell", "read", "grep", "webfetch", "external_directory"] as const
 
 const hasWildcardToken = (pattern: string): boolean => pattern.includes("*") || pattern.includes("?")
-
-const normalizeScopePattern = (pattern: string): string =>
-  pattern.replaceAll("\\", "/").replace(/\*+/g, "*")
+const normalizeScopePattern = (pattern: string): string => pattern.replaceAll("\\", "/").replace(/\*+/g, "*")
 
 // A match on the pattern as text cannot prove inclusion of its wildcard language.
 const scopePatternCovers = (targetPattern: string, coverPattern: string, platform?: string): boolean => {
@@ -102,9 +108,7 @@ const literalPrefix = (pattern: string): string => {
 export const patternsMayOverlap = (first: string, second: string): boolean => {
   const normA = normalizeScopePattern(first)
   const normB = normalizeScopePattern(second)
-  if (!hasWildcardToken(normA) && !hasWildcardToken(normB)) {
-    return normA.toLowerCase() === normB.toLowerCase()
-  }
+  if (!hasWildcardToken(normA) && !hasWildcardToken(normB)) return normA.toLowerCase() === normB.toLowerCase()
   const prefA = literalPrefix(normA)
   const prefB = literalPrefix(normB)
   return prefA.startsWith(prefB) || prefB.startsWith(prefA)
@@ -151,9 +155,13 @@ export const policyRestrictedClasses = (
   policy: NativeScopePolicy,
   floor: ForeignPermissionFloor,
 ): ReadonlyMap<string, NativeRestrictionKind> =>
-  policy.posture === "resolved"
-    ? admittedRestrictedClasses(policy.rules, floor)
-    : new Map<string, NativeRestrictionKind>()
+  policy.posture === "resolved" ? admittedRestrictedClasses(policy.rules, floor) : new Map<string, NativeRestrictionKind>()
+
+export const policyRestrictionFlags = (
+  policy: NativeScopePolicy,
+  floor: ForeignPermissionFloor,
+): ReadonlyMap<string, ClassRestrictionFlags> =>
+  policy.posture === "resolved" ? admittedClassRestrictionFlags(policy.rules, floor) : new Map<string, ClassRestrictionFlags>()
 
 export const tightenedScopeClasses = (
   frozen: NativeScopePolicy,
@@ -163,19 +171,14 @@ export const tightenedScopeClasses = (
   // Recompute both inventories so older persisted `denied` lists cannot hide a change.
   const frozenRestricted = policyRestrictedClasses(frozen, floor)
   const freshRestricted = policyRestrictedClasses(fresh, floor)
-  const tightened = new Set<string>(
-    [...freshRestricted.keys()].filter((klass) => !frozenRestricted.has(klass)),
-  )
+  const tightened = new Set<string>([...freshRestricted.keys()].filter((klass) => !frozenRestricted.has(klass)))
   const frozenIntent = frozen.rules.filter((rule) => rule.provenance !== "host-availability")
   const freshIntent = fresh.rules.filter((rule) => rule.provenance !== "host-availability")
   freshIntent.forEach((rule, index) => {
     if (rule.effect === "allow") return
     const freshEffect = rule.effect
     const freshTail = freshIntent.slice(index + 1)
-    const supersededInFresh = freshTail.some(
-      (later) => later.effect === "allow" && isCoveredByRule(rule.action, rule.resource, later, floor.platform),
-    )
-    if (supersededInFresh) return
+    if (freshTail.some((later) => later.effect === "allow" && isCoveredByRule(rule.action, rule.resource, later, floor.platform))) return
     const coveredByFrozen = frozenIntent.some((_, frozenIndex) =>
       frozenEntryCoversRestriction(freshEffect, rule, freshTail, frozenIntent, frozenIndex, floor.platform),
     )
@@ -184,29 +187,29 @@ export const tightenedScopeClasses = (
   return [...tightened]
 }
 
-// `ask` wins over `deny` here because an asking channel also intercepts denies.
-export const explicitRestrictedActionClasses = (
+const projectFlagsToKind = (flags: ReadonlyMap<string, ClassRestrictionFlags>): ReadonlyMap<string, NativeRestrictionKind> =>
+  new Map([...flags.entries()].map(([klass, entry]) => [klass, entry.hasDeny ? "deny" : "ask"]))
+
+export const explicitClassRestrictionFlags = (
   rules: readonly NativePermissionRule[],
-): ReadonlyMap<string, NativeRestrictionKind> => {
-  const intent = rules.filter((rule) => rule.provenance !== "host-availability")
-  const restricted = new Map<string, NativeRestrictionKind>()
+): ReadonlyMap<string, ClassRestrictionFlags> => {
+  const intent = stripStockDefaultHostEnvRules(rules.filter((rule) => rule.provenance !== "host-availability"))
+  const restricted = new Map<string, ClassRestrictionFlags>()
   const mark = (klass: string, kind: NativeRestrictionKind): void => {
-    if (restricted.get(klass) !== "ask") restricted.set(klass, kind)
+    const prev = restricted.get(klass)
+    restricted.set(klass, {
+      hasDeny: (prev?.hasDeny ?? false) || kind === "deny",
+      hasAsk: (prev?.hasAsk ?? false) || kind === "ask",
+    })
   }
   intent.forEach((rule, index) => {
     if (rule.effect === "allow") return
     const rest = intent.slice(index + 1)
-    const superseded = rest.some(
-      (later) => later.effect === "allow" && isCoveredByRule(rule.action, rule.resource, later),
-    )
-    if (superseded) return
+    if (rest.some((later) => isCoveredByRule(rule.action, rule.resource, later))) return
     if (normalizeScopePattern(rule.action) === "*") {
       mark("*", rule.effect)
       for (const klass of SIDE_EFFECT_CLASSES) {
-        const reopened = rest.some(
-          (later) => later.effect === "allow" && isCoveredByRule(klass, rule.resource, later),
-        )
-        if (!reopened) mark(klass, rule.effect)
+        if (!rest.some((later) => isCoveredByRule(klass, rule.resource, later))) mark(klass, rule.effect)
       }
       return
     }
@@ -215,61 +218,30 @@ export const explicitRestrictedActionClasses = (
   return restricted
 }
 
-// Without a whole-class allow, the host's unmatched-resource default adds an `ask`.
-export const restrictedActionClasses = (
+// `deny` strictly dominates `ask` in the single-kind projection so an `ask`
+// never overwrites an unsuperseded `deny` on the same class.
+export const explicitRestrictedActionClasses = (
   rules: readonly NativePermissionRule[],
-): ReadonlyMap<string, NativeRestrictionKind> => {
+): ReadonlyMap<string, NativeRestrictionKind> => projectFlagsToKind(explicitClassRestrictionFlags(rules))
+
+// Without a whole-class covering rule, the host's unmatched-resource default adds `hasAsk`.
+export const restrictedClassFlags = (
+  rules: readonly NativePermissionRule[],
+): ReadonlyMap<string, ClassRestrictionFlags> => {
   const intent = rules.filter((rule) => rule.provenance !== "host-availability")
-  const restricted = new Map(explicitRestrictedActionClasses(rules))
+  const restricted = new Map(explicitClassRestrictionFlags(rules))
   for (const klass of [...SIDE_EFFECT_CLASSES, "*"] as const) {
-    if (restricted.has(klass)) continue
-    const allowed = intent.some(
-      (rule) => rule.effect === "allow" && isCoveredByRule(klass, "*", rule),
-    )
-    if (!allowed) restricted.set(klass, "ask")
+    if (!intent.some((rule) => isCoveredByRule(klass, "*", rule))) {
+      const prev = restricted.get(klass)
+      restricted.set(klass, { hasDeny: prev?.hasDeny ?? false, hasAsk: true })
+    }
   }
   return restricted
 }
 
-// These anchors limit the floor, never the user's own rules. Credential file
-// patterns are deliberately file-exact where the parent also holds ordinary data.
-export const PROTECTED_PERMISSION_ANCHORS: readonly string[] = [
-  "**/.env",
-  "**/.env.*",
-  "**/.git",
-  "**/.git/**",
-  "**/.ssh",
-  "**/.ssh/**",
-  "**/.aws",
-  "**/.aws/**",
-  "**/.gnupg",
-  "**/.gnupg/**",
-  "**/.local/share/opencode/**",
-  "**/.config/opencode/**",
-  "**/.devin/**",
-  "**/.config/devin/**",
-  "**/.antigravity/**",
-  "**/.config/antigravity/**",
-  "**/.gemini",
-  "**/.gemini/**",
-  "**/.netrc",
-  "**/.git-credentials",
-  "**/.npmrc",
-  "**/.docker/config.json",
-  "**/.config/gh/hosts.yml",
-  "**/.kube/config",
-  "**/.vault-token",
-  "**/.pypirc",
-  "**/.config/gcloud/credentials.db",
-  "**/.config/gcloud/application_default_credentials.json",
-  "**/.azure/accessTokens.json", "**/.azure/msal_token_cache.json",
-  "**/hivemind-steward-oc-devin/provider-secrets.json", "**/hivemind-steward-oc-devin/accounts/**",
-  "**/Library/Application Support/opencode/**", "**/Library/Application Support/hivemind-steward-oc-devin/**",
-  "**/.claude", "**/.claude/**", "**/.claude.json", "**/.config/claude/**",
-  "**/.cursor", "**/.cursor/**", "**/.config/cursor/**",
-  "**/.copilot", "**/.copilot/**", "**/.config/copilot/**", "**/.config/github-copilot/**",
-  "**/.codex", "**/.codex/**", "**/.config/codex/**",
-]
+export const restrictedActionClasses = (
+  rules: readonly NativePermissionRule[],
+): ReadonlyMap<string, NativeRestrictionKind> => projectFlagsToKind(restrictedClassFlags(rules))
 
 export type ForeignPermissionReason =
   | "host-rule-allow"
@@ -296,21 +268,18 @@ export interface ForeignPermissionFloor {
 // A gate's title fallback is prose; it cannot acquire the project path allowance.
 const concretePath = (resource: string): string | undefined => {
   const normalized = resource.replaceAll("\\", "/").replace(/\/+$/, "")
-  if (normalized === "" || normalized.includes("*") || normalized.includes("?")) return undefined
-  if (/\s/.test(normalized)) return undefined
+  if (normalized === "" || normalized.includes("*") || normalized.includes("?") || /\s/.test(normalized)) return undefined
   return normalized
 }
 
-const foldPathCase = (value: string, platform?: string): string =>
-  isWindowsPlatform(platform) ? value.toLowerCase() : value
+const foldPathCase = (value: string, platform?: string): string => (isWindowsPlatform(platform) ? value.toLowerCase() : value)
 
 const decodeFileUriOperand = (resource: string, platform?: string): string => {
   const trimmed = resource.trim()
   if (!/^file:/i.test(trimmed)) return resource
   try {
     const parsed = new URL(trimmed)
-    if (parsed.protocol !== "file:") return resource
-    return fileUriToPath(parsed.href, platform)
+    return parsed.protocol === "file:" ? fileUriToPath(parsed.href, platform) : resource
   } catch {
     return resource
   }
@@ -318,20 +287,13 @@ const decodeFileUriOperand = (resource: string, platform?: string): string => {
 
 const underProjectSubtree = (cwd: string, resource: string, platform?: string): boolean => {
   const concrete = concretePath(resource)
-  if (concrete === undefined) return false
-  // A home-relative operand (`~`, `~/x`, `~otheruser/x`) names a user home
-  // entry, never the project root.
-  if (concrete.startsWith("~")) return false
-  // Any 2+ char `scheme:` operand (including single-slash `file:/etc/passwd`)
-  // is a URI, never a project-relative path; 1-char `C:\...` drive paths stay valid.
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(concrete)) return false
+  if (concrete === undefined || concrete.startsWith("~") || /^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(concrete)) return false
   const path = pathFor(platform)
   const root = path.resolve(cwd)
   // Resolve `..` before comparing: `/repo/../../etc/passwd` is `/etc/passwd`.
   const target = path.resolve(root, normalizePathSlashes(concrete, platform))
   const relative = path.relative(foldPathCase(root, platform), foldPathCase(target, platform))
-  return relative === "" ||
-    (relative !== ".." && !relative.startsWith("../") && !relative.startsWith("..\\") && !path.isAbsolute(relative))
+  return relative === "" || (relative !== ".." && !relative.startsWith("../") && !relative.startsWith("..\\") && !path.isAbsolute(relative))
 }
 
 // Collapse `.` / `..` lexically while keeping a leading `~` as the home marker.
@@ -351,9 +313,7 @@ const collapsedAnchorTail = (value: string): string[] => {
 const anchorCandidate = (cwd: string, resource: string, platform?: string): string => {
   const slashed = decodeFileUriOperand(resource, platform).replaceAll("\\", "/")
   if (slashed === "~") return "~"
-  if (slashed.startsWith("~/")) {
-    return ["~", ...collapsedAnchorTail(slashed.slice(2))].join("/")
-  }
+  if (slashed.startsWith("~/")) return ["~", ...collapsedAnchorTail(slashed.slice(2))].join("/")
   return workspaceIdentity(pathFor(platform).resolve(cwd, slashed), platform)
 }
 
@@ -364,18 +324,61 @@ const hitsProtectedAnchor = (anchors: readonly string[], cwd: string, resource: 
 
 const isFileAction = (action: string): boolean => action === "read" || action === "edit"
 
+const UNIVERSAL_RESOURCE_RE = /^(?:[A-Za-z]:\/|~\/|\.\/|\/)?(?:[*?]+\/)*[*?]+$/
+const UNIVERSAL_UNC_RESOURCE_RE = /^\/\/[^/]+(?:\/[^/]+)?\/(?:[*?]+\/)*[*?]+$/
+
+const isUniversalResourcePattern = (resource: string): boolean => {
+  const norm = normalizeScopePattern(resource).trim()
+  return norm !== "" && (UNIVERSAL_RESOURCE_RE.test(norm) || UNIVERSAL_UNC_RESOURCE_RE.test(norm))
+}
+
+export const hasExplicitNarrowProtectedAnchorAllow = (
+  rules: readonly NativePermissionRule[],
+  action: string,
+  resource: string,
+  platform?: string,
+): boolean => {
+  const winner = lastMatchingRule(rules, action, resource, platform)
+  return winner !== undefined && winner.effect === "allow" && !isUniversalResourcePattern(winner.resource)
+}
+
+export const decideProtectedAnchor = (input: {
+  readonly rules: readonly NativePermissionRule[]
+  readonly floor: ForeignPermissionFloor
+  readonly action: string
+  readonly resources: readonly string[]
+}): ForeignPermissionDecision | undefined => {
+  if (!isFileAction(input.action)) return undefined
+  let askDecision: ForeignPermissionDecision | undefined
+  for (const resource of input.resources) {
+    if (!hitsProtectedAnchor(input.floor.protected, input.floor.cwd, resource, input.floor.platform)) continue
+    const winner = lastMatchingRule(input.rules, input.action, resource, input.floor.platform)
+    if (winner?.effect === "deny") return { effect: "deny", reason: "host-deny" }
+    if (winner?.effect === "ask") {
+      askDecision ??= { effect: "ask", reason: "host-rule-ask" }
+      continue
+    }
+    if (hasExplicitNarrowProtectedAnchorAllow(input.rules, input.action, resource, input.floor.platform)) continue
+    return { effect: "deny", reason: "protected-anchor" }
+  }
+  return askDecision
+}
+
 const decideOneResource = (
-  input: {
-    readonly rules: readonly NativePermissionRule[]
-    readonly floor: ForeignPermissionFloor
-    readonly action: string
-  },
+  input: { readonly rules: readonly NativePermissionRule[]; readonly floor: ForeignPermissionFloor; readonly action: string },
   resource: string,
 ): ForeignPermissionDecision => {
   const rule = lastMatchingRule(input.rules, input.action, resource, input.floor.platform)
   if (rule !== undefined) {
     switch (rule.effect) {
       case "allow":
+        if (
+          isFileAction(input.action) &&
+          hitsProtectedAnchor(input.floor.protected, input.floor.cwd, resource, input.floor.platform) &&
+          isUniversalResourcePattern(rule.resource)
+        ) {
+          return { effect: "deny", reason: "protected-anchor" }
+        }
         return { effect: "allow", reason: "host-rule-allow" }
       case "deny":
         return { effect: "deny", reason: "host-deny" }
@@ -391,9 +394,7 @@ const decideOneResource = (
   if (input.action === "edit" && underProjectSubtree(input.floor.cwd, resource, input.floor.platform)) {
     return { effect: "allow", reason: "project-subtree" }
   }
-  if (input.action === "read" && input.floor.readGlobal) {
-    return { effect: "allow", reason: "global-read" }
-  }
+  if (input.action === "read" && input.floor.readGlobal) return { effect: "allow", reason: "global-read" }
   return { effect: "ask", reason: "no-permission-rule" }
 }
 
@@ -404,11 +405,12 @@ export const decideForeignPermission = (input: {
   readonly resources: readonly string[]
 }): ForeignPermissionDecision => {
   const decisions = input.resources.map((resource) => decideOneResource(input, resource))
-  const deny = decisions.find((decision) => decision.effect === "deny")
-  if (deny !== undefined) return deny
-  const ask = decisions.find((decision) => decision.effect === "ask")
-  if (ask !== undefined) return ask
-  return decisions[0] ?? { effect: "ask", reason: "no-permission-rule" }
+  return (
+    decisions.find((decision) => decision.effect === "deny") ??
+    decisions.find((decision) => decision.effect === "ask") ??
+    decisions[0] ??
+    { effect: "ask", reason: "no-permission-rule" }
+  )
 }
 
 export const foreignPermissionFloor = (cwd: string, platform?: string): ForeignPermissionFloor => ({
@@ -420,50 +422,42 @@ export const foreignPermissionFloor = (cwd: string, platform?: string): ForeignP
 
 const ADMISSION_PROBE_RESOURCE = "src/.hivemind-admission-probe"
 
-export const admittedRestrictedClasses = (
+export const admittedClassRestrictionFlags = (
   rules: readonly NativePermissionRule[],
   floor: ForeignPermissionFloor,
-): ReadonlyMap<string, NativeRestrictionKind> => {
-  const restricted = new Map<string, NativeRestrictionKind>()
-  for (const [klass, kind] of restrictedActionClasses(rules)) {
-    const floorAllows = decideForeignPermission({
-      rules: [],
-      floor,
-      action: klass,
-      resources: [ADMISSION_PROBE_RESOURCE],
-    })
+): ReadonlyMap<string, ClassRestrictionFlags> => {
+  const restricted = new Map<string, ClassRestrictionFlags>()
+  for (const [klass, flags] of restrictedClassFlags(rules)) {
+    const floorAllows = decideForeignPermission({ rules: [], floor, action: klass, resources: [ADMISSION_PROBE_RESOURCE] })
     if (floorAllows.effect !== "allow") {
-      restricted.set(klass, kind)
+      restricted.set(klass, flags)
       continue
     }
     // A class allowed by the floor only enters this inventory for a whole-class
     // restriction. Narrower rules still govern a vendor ask on the actual resource.
-    const classWide = decideForeignPermission({
-      rules,
-      floor,
-      action: klass,
-      resources: ["*"],
-    })
+    const classWide = decideForeignPermission({ rules, floor, action: klass, resources: ["*"] })
     if (classWide.reason === "host-deny" || classWide.reason === "host-rule-ask") {
-      restricted.set(klass, classWide.effect === "deny" ? "deny" : "ask")
+      restricted.set(klass, {
+        hasDeny: flags.hasDeny || classWide.effect === "deny",
+        hasAsk: flags.hasAsk || classWide.effect === "ask",
+      })
     }
   }
   return restricted
 }
 
+export const admittedRestrictedClasses = (
+  rules: readonly NativePermissionRule[],
+  floor: ForeignPermissionFloor,
+): ReadonlyMap<string, NativeRestrictionKind> => projectFlagsToKind(admittedClassRestrictionFlags(rules, floor))
+
 // The floor can filter out explicit restrictions; qualification needs both inventories.
 export const effectiveIntentRestrictions = (
   intent: { readonly posture: "resolved"; readonly rules: readonly NativePermissionRule[] } | { readonly posture: "unestablished" },
   floor: ForeignPermissionFloor,
-): {
-  readonly explicit: ReadonlyMap<string, NativeRestrictionKind>
-  readonly admitted: ReadonlyMap<string, NativeRestrictionKind>
-} =>
+): { readonly explicit: ReadonlyMap<string, NativeRestrictionKind>; readonly admitted: ReadonlyMap<string, NativeRestrictionKind> } =>
   intent.posture === "resolved"
-    ? {
-      explicit: explicitRestrictedActionClasses(intent.rules),
-      admitted: admittedRestrictedClasses(intent.rules, floor),
-    }
+    ? { explicit: explicitRestrictedActionClasses(intent.rules), admitted: admittedRestrictedClasses(intent.rules, floor) }
     : { explicit: new Map(), admitted: new Map() }
 
 export interface EffectiveEditRule {

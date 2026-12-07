@@ -77,7 +77,7 @@
 import { get as httpsGet } from "node:https"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import {
@@ -86,6 +86,15 @@ import {
   type VerifyOptions as SigstoreVerifyOptions,
 } from "sigstore"
 import { z } from "zod"
+import {
+  findExecutable,
+  isWindowsPlatform,
+  mergePlatformEnv,
+  normalizeSpawnArgv,
+  resolveCrossOsEnv,
+  type CrossOsEnv,
+  type PlatformIo,
+} from "../src/cross-os-platform.mjs"
 import {
   GATE_KEYS,
   isCleanNpmNotFound,
@@ -214,7 +223,12 @@ const GH_CREDENTIAL_KEYS = ["GH_TOKEN", "GITHUB_TOKEN"] as const
 
 function sanitizedBaseEnv(): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of [...NPM_CREDENTIAL_KEYS, ...GH_CREDENTIAL_KEYS]) delete base[key]
+  const blocked = new Set(
+    [...NPM_CREDENTIAL_KEYS, ...GH_CREDENTIAL_KEYS].map((key) => key.toUpperCase()),
+  )
+  for (const key of Object.keys(base)) {
+    if (blocked.has(key.toUpperCase())) delete base[key]
+  }
   return base
 }
 
@@ -235,16 +249,94 @@ function ghEnv(): Record<string, string> {
 export const READBACK_CMD_TIMEOUT_MS = 120_000
 export const READBACK_NPX_TIMEOUT_MS = 300_000
 
+/**
+ * Resolves `cmd` through the cross-OS executable seam (so bare `npx`/`npm`
+ * resolve to `npx.cmd`/`npm.cmd` via PATHEXT on Windows) and normalizes the
+ * spawn argv via `normalizeSpawnArgv` (wrapping `.cmd`/`.bat`/`.ps1` safely
+ * without `shell: true`). Missing executables pass through verbatim so
+ * `spawnSync` reports the exact ENOENT launch diagnostic.
+ */
+export function resolveReadbackSpawnArgv(
+  cmd: string,
+  args: readonly string[],
+  env: Readonly<Record<string, string | undefined>>,
+  ctxOverride?: CrossOsEnv,
+  io?: PlatformIo,
+): readonly string[] {
+  const ctx = ctxOverride ?? resolveCrossOsEnv({ env })
+  const search = findExecutable(cmd, process.cwd(), ctx, io ? { io } : undefined)
+  const resolvedCmd = search.resolved ?? cmd
+  return normalizeSpawnArgv([resolvedCmd, ...args], ctx, io)
+}
+
+export interface ReadbackSpawnSpec {
+  readonly command: string
+  readonly args: readonly string[]
+  readonly windowsVerbatimArguments: boolean
+}
+
+export interface BuildReadbackSpawnSpecOptions {
+  readonly env?: Readonly<Record<string, string | undefined>>
+  readonly ctx?: CrossOsEnv
+  readonly io?: PlatformIo
+}
+
+export function buildReadbackSpawnSpec(
+  cmd: string,
+  args: readonly string[],
+  options: BuildReadbackSpawnSpecOptions = {},
+): ReadbackSpawnSpec {
+  const env = options.env ?? options.ctx?.env ?? {}
+  const ctx = options.ctx ?? resolveCrossOsEnv({ env })
+  const spawnArgv = resolveReadbackSpawnArgv(cmd, args, env, ctx, options.io)
+  const command = spawnArgv[0] ?? cmd
+  if (
+    isWindowsPlatform(ctx.platform) &&
+    spawnArgv.length >= 5 &&
+    spawnArgv[1] === "/d" &&
+    spawnArgv[2] === "/s" &&
+    spawnArgv[3] === "/c"
+  ) {
+    // Match Node.js core child_process /s /c quoting so paths with spaces
+    // (e.g. "C:\Program Files\nodejs\npx.cmd") are not double-escaped by libuv.
+    return {
+      command,
+      args: ["/d", "/s", "/c", `"${spawnArgv.slice(4).join(" ")}"`],
+      windowsVerbatimArguments: true,
+    }
+  }
+  return {
+    command,
+    args: spawnArgv.slice(1),
+    windowsVerbatimArguments: false,
+  }
+}
+
 function runCmd(
   cmd: string,
   args: string[],
   env?: Record<string, string>,
   timeoutMs: number = READBACK_CMD_TIMEOUT_MS
 ): CmdResult {
-  const res = spawnSync(cmd, args, {
+  const mergedEnv = mergePlatformEnv(sanitizedBaseEnv(), env)
+  let spec: ReadbackSpawnSpec
+  try {
+    spec = buildReadbackSpawnSpec(cmd, args, { env: mergedEnv })
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    return {
+      status: 1,
+      stdout: "",
+      stderr: `verify-release-readback: ${cmd} failed to launch (${detail})\n`,
+      timedOut: false,
+    }
+  }
+  const res = spawnSync(spec.command, spec.args, {
     encoding: "utf8",
-    env: { ...sanitizedBaseEnv(), ...env },
+    env: mergedEnv,
     timeout: timeoutMs,
+    windowsHide: true,
+    windowsVerbatimArguments: spec.windowsVerbatimArguments,
   })
   const stderr = res.stderr ?? ""
   const spawnErr = res.error as NodeJS.ErrnoException | undefined
@@ -481,10 +573,20 @@ export const PUBLIC_REPO_REQUIRED_SCRIPTS = new Set([
 
 export const PUBLIC_REPO_REQUIRED_GITHUB = new Map<string, "file" | "dir">([
   ["workflows", "dir"],
+  ["ISSUE_TEMPLATE", "dir"],
   ["FUNDING.yml", "file"],
 ])
 
-export const PUBLIC_REPO_REQUIRED_WORKFLOWS = new Set(["ci.yml"])
+export const PUBLIC_REPO_REQUIRED_WORKFLOWS = new Set([
+  "ci.yml",
+  "triage-public-issues.yml",
+])
+
+export const PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES = new Set([
+  "config.yml",
+  "bug_report.yml",
+  "harness_compat_conflict.yml",
+])
 
 export const PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR = new Map<string, "file" | "dir">([
   ["hmoc-steward-acp-onboarding", "dir"],
@@ -495,7 +597,7 @@ export const PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL = new Map<string, "file" | "d
 ])
 
 export const FORBIDDEN_PUBLIC_REPO_RE =
-  /^(?:\.(?:publicignore|planning|audit|agents|opencode|obsidian|claude|codex|cursor|devin|copilot|augment|bob|crush|iflow|kiro|qoder|roo|trae|windsurf|zcode|hivemind-extracted|local-builds|worktree)|copilot|legacy|prototypes|verify-journeys|vendor|release|node_modules|dist|private)(?:\/|$)|^skills\/(?!hmoc-steward-acp-onboarding(?:\/SKILL\.md)?$)|^docs\/(?:owner-notes|agents|acp|antigravity|freebuff|teach-me|vi)(?:\/|$)|^docs\/hosted-cli\.md$|(?:^|\/)(?:AGENTS|GLOSSARY)\.md$|(?:^|\/)\.DS_Store$|^(?:CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|opencode\.jsonc?|skills-lock\.json|delta-install\.sh)$|^scripts\/(?:sync-public\.sh|fetch-devin-acp-docs\.ts|antigravity-acp-1\.4\.0-receipt\.json)$|^\.github\/workflows\/release-.*\.yml$|^session-|^(?:Obsidian Plugins\.canvas|Pasted image .*\.png|The Hivemind Ecosystem and Hierarchy\.md|The trajectory\.md|Untitled\.base|about-custom-tools\.md|guidelines-to-custom-tools\.md|hivemind-steward-oc-devin-dev\.code-workspace)$|\.log$/
+  /^(?:\.(?:publicignore|planning|audit|agents|opencode|obsidian|claude|codex|cursor|devin|copilot|augment|bob|crush|iflow|kiro|qoder|roo|trae|windsurf|zcode|hivemind-extracted|local-builds|worktree)|copilot|legacy|prototypes|verify-journeys|vendor|release|node_modules|dist|private)(?:\/|$)|^skills\/(?!hmoc-steward-acp-onboarding(?:\/SKILL\.md)?$)|^docs\/(?:owner-notes|agents|acp|antigravity|freebuff|teach-me|vi)(?:\/|$)|^docs\/hosted-cli\.md$|(?:^|\/)(?:AGENTS|GLOSSARY)\.md$|(?:^|\/)\.DS_Store$|^(?:CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|opencode\.jsonc?|skills-lock\.json|delta-install\.sh)$|^scripts\/(?:sync-public\.sh|fetch-devin-acp-docs\.ts|antigravity-acp-1\.4\.0-receipt\.json|check-upstream-versions\.ts)$|^\.github\/workflows\/(?:release-.*\.yml|nightly-upstream-alignment\.yml)$|^session-|^(?:Obsidian Plugins\.canvas|Pasted image .*\.png|The Hivemind Ecosystem and Hierarchy\.md|The trajectory\.md|Untitled\.base|about-custom-tools\.md|guidelines-to-custom-tools\.md|hivemind-steward-oc-devin-dev\.code-workspace)$|\.log$/
 
 const ghContentsEntrySchema = z.object({
   name: z.string().min(1),
@@ -627,6 +729,12 @@ export function verifyPublicRepo(opts: { repo: string; ghBin: string }): void {
   verifyExactPublicDir(opts.repo, "scripts", PUBLIC_REPO_REQUIRED_SCRIPTS, opts.ghBin)
   verifyTypedPublicDir(opts.repo, ".github", PUBLIC_REPO_REQUIRED_GITHUB, opts.ghBin)
   verifyExactPublicDir(opts.repo, ".github/workflows", PUBLIC_REPO_REQUIRED_WORKFLOWS, opts.ghBin)
+  verifyExactPublicDir(
+    opts.repo,
+    ".github/ISSUE_TEMPLATE",
+    PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES,
+    opts.ghBin,
+  )
   verifyTypedPublicDir(opts.repo, "skills", PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR, opts.ghBin)
   verifyTypedPublicDir(
     opts.repo,
@@ -1113,17 +1221,27 @@ export function assertPackageExists(pkg: string, npmBin: string): void {
   process.stdout.write(`verify-release-readback: npm package ${pkg} exists in the registry\n`)
 }
 
+export function buildNpxReadbackEnv(tempHome: string): Record<string, string> {
+  const npmCache = join(tempHome, "npm-cache")
+  return {
+    HOME: tempHome,
+    USERPROFILE: tempHome,
+    APPDATA: join(tempHome, "AppData", "Roaming"),
+    LOCALAPPDATA: join(tempHome, "AppData", "Local"),
+    npm_config_cache: npmCache,
+    NPM_CONFIG_CACHE: npmCache,
+  }
+}
+
 function verifyNpx(pkg: string, version: string): void {
   const tempHome = mkdtempSync(join(tmpdir(), "npx-readback-"))
   try {
-    // Fresh HOME AND a fresh npm cache: a cold install is the readback —
-    // cached bytes must never satisfy it. The printed output must equal the
-    // requested version exactly, not merely contain it.
-    const env = {
-      HOME: tempHome,
-      npm_config_cache: join(tempHome, "npm-cache"),
-      NPM_CONFIG_CACHE: join(tempHome, "npm-cache"),
-    }
+    // Fresh HOME/USERPROFILE/APPDATA/LOCALAPPDATA AND a fresh npm cache: a cold
+    // install is the readback — cached bytes must never satisfy it. The printed
+    // output must equal the requested version exactly, not merely contain it.
+    const env = buildNpxReadbackEnv(tempHome)
+    mkdirSync(env.APPDATA!, { recursive: true })
+    mkdirSync(env.LOCALAPPDATA!, { recursive: true })
     const argv = ["--yes", pkg, "--version"]
     const invoked = `npx ${argv.join(" ")}`
     const res = runCmd("npx", argv, env, READBACK_NPX_TIMEOUT_MS)

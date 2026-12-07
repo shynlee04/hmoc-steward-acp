@@ -11,7 +11,34 @@ export interface HostPermissionAskedInput {
   readonly requestID: string
   readonly gateId?: string
   readonly sourceMessageID?: string
+  readonly hostSaveAllowed?: boolean
+  readonly hostRequiredFresh?: boolean
 }
+
+export interface DirectAlwaysCustodyInput {
+  readonly evaluateObserved: boolean
+  readonly hostSaveAllowed: boolean
+  readonly hostRequiredFresh: boolean
+  readonly evaluateWitnessDisarmed: boolean
+  readonly autoResolved: boolean
+  readonly saveRequested: boolean
+  readonly reply?: HostPermissionReplyKind
+  readonly replyOrigin?: HostPermissionReplyOrigin
+}
+
+export const isNonUserPermissionReplyOrigin = (
+  origin: HostPermissionReplyOrigin | undefined,
+): boolean => origin === "policy" || origin === "auto"
+
+export const qualifiesForDirectAlways = (input: DirectAlwaysCustodyInput): boolean =>
+  input.evaluateObserved &&
+  input.hostSaveAllowed &&
+  !input.hostRequiredFresh &&
+  !input.evaluateWitnessDisarmed &&
+  !input.autoResolved &&
+  input.saveRequested &&
+  input.reply === "always" &&
+  !isNonUserPermissionReplyOrigin(input.replyOrigin)
 
 export interface HostPermissionRepliedInput {
   readonly sessionID?: string
@@ -39,11 +66,15 @@ export const parseHostPermissionAskedEvent = (data: unknown): HostPermissionAske
     : undefined
   const src = asPlainRecord(rec.source)
   const sourceMessageID = typeof src?.messageID === "string" && src.messageID !== "" ? src.messageID : undefined
+  const hostSaveAllowed = Array.isArray(rec.save) && rec.save.length > 0
+  const hostRequiredFresh = meta?.required === true
   return {
     sessionID,
     requestID,
     ...(gateId === undefined ? {} : { gateId }),
     ...(sourceMessageID === undefined ? {} : { sourceMessageID }),
+    hostSaveAllowed,
+    hostRequiredFresh,
   }
 }
 

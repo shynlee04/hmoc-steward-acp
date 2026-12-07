@@ -274,9 +274,6 @@ export class AcpError extends Error {
     this.code = code
     this.wireMessage = message
     this.data = data
-    this.permanentFailure = code === -32000 ? "authentication required"
-      : code === -32601 ? "unsupported operation"
-        : code === -32600 || code === -32602 ? "invalid request" : undefined
     this.operation = method === "initialize" ? "connect"
       : method === "session/new" ? "new"
         : method === "session/load" || method === "session/resume" ? "load"
@@ -288,9 +285,9 @@ export class AcpError extends Error {
         ? dialect.refineError({ code, message, data })
         : (data === undefined ? {} : dialect.errorData?.(data) ?? {})
     )
-    // Structured `dialect.errorData` kinds outrank generic RPC codes, whereas
-    // `dialect.refineError` (message/payload heuristics) never overrides
-    // authoritative `-32000` / `-32600..2` `codeClass`.
+    // Structured `dialect.errorData` kinds outrank generic RPC codes; `refineError`
+    // heuristics never override `-32600..2`, and override `-32000` strictly for `quota`
+    // so quota exhaustion never falsely writes `"signed-out"` or wipes catalog.
     const codeClass: FailureClass | undefined = code === -32000 ? "auth"
       : code === -32601 || code === -32600 || code === -32602 ? "invalid" : undefined
     if (refine.rawKind !== undefined) this.errorKind = refine.rawKind
@@ -298,10 +295,18 @@ export class AcpError extends Error {
     if (refine.lockHolderPid !== undefined) this.lockHolderPid = refine.lockHolderPid
     if (refine.loadFailure !== undefined) this.loadFailure = refine.loadFailure
     this.retryable = data?.["retryable"] === true || refine.retryable === true
-    const refinedClass = refinementOverride === undefined && codeClass !== undefined && dialect.refineError !== undefined
-      ? codeClass
-      : refine.failureClass ?? codeClass
+    const allowQuotaOn32000 = code === -32000 && refine.failureClass === "quota"
+    const refinedClass = allowQuotaOn32000
+      ? "quota"
+      : refinementOverride === undefined && codeClass !== undefined && dialect.refineError !== undefined
+        ? codeClass
+        : refine.failureClass ?? codeClass
     this.failureClass = refinedClass ?? (this.retryable ? "retryable" : "unknown")
+    this.permanentFailure = this.failureClass === "quota"
+      ? undefined
+      : code === -32000 ? "authentication required"
+        : code === -32601 ? "unsupported operation"
+          : code === -32600 || code === -32602 ? "invalid request" : undefined
     this.terminal = codeClass !== undefined || TERMINAL_FAILURE_CLASSES.has(this.failureClass)
   }
 

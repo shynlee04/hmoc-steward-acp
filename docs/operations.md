@@ -6,11 +6,11 @@ This reference explains how `hmoc-steward-acp` behaves during daily operation: w
 
 ## 1. Registration at plugin load
 
-At startup, the plugin verifies that the OpenCode V2 host exposes its required plugin hooks and session/permission APIs. If a required host capability is missing, registration refuses and names the missing capability.
+At startup, the plugin verifies that the OpenCode V2 host exposes its required plugin hooks and session/permission APIs. If a required host capability is missing, registration refuses and names the missing capability; missing optional hooks degrade cleanly with warnings.
 
 Once host checks pass, the plugin registers for each active Harness (`devin`, `antigravity`, `claude-acp`, `cursor`, and `github-copilot`):
 
-- **A native OpenCode provider:** `devin`, `antigravity`, `claude-acp`, `cursor`, and `github-copilot-acp` (OpenCode's built-in `github-copilot` HTTP provider stays untouched). Each provider publishes `nd-delegate` plus any model rows verified during startup discovery.
+- **A native OpenCode provider:** `devin`, `antigravity`, `claude-acp`, `cursor` (Cursor / Grok Build), and `github-copilot-acp` (OpenCode's built-in `github-copilot` HTTP provider stays untouched). Each provider publishes `nd-delegate` plus any model rows verified during startup discovery. If another plugin already owns one provider ID, only that colliding Harness is isolated while the remaining Harnesses stay active.
 - **A `subagent`-role delegate agent:** `devin-delegate`, `antigravity-delegate`, `claude-acp-delegate`, `cursor-delegate`, and `github-copilot-delegate`.
 - **Session and language hooks:** Route model prompts, retries, message history, compaction sync, and model resolution to the bound foreign ACP session.
 - **Selection validation on builtin `subagent`:** Refuses deprecated or unconfigured provider namespaces with the canonical provider name.
@@ -21,10 +21,10 @@ Optional native management views—TUI `/acp-harnesses` (command `steward.acp.ha
 
 Model references use `provider/model` or `provider/model#variant`. The provider prefix identifies the Harness provider, and the model ID matches the ID advertised by that ACP server.
 
-- **Published rows come from real server discovery.** Startup discovery opens one `session/new` per signed-in Harness, sends zero `session/prompt` frames, and caches the catalog only when the server returns real model data.
-- **Scoped cache invalidation.** Cached model rows are scoped to the Harness, resolved ACP executable, account session generation, and project directory. Changing executables or switching accounts withdraws stale rows instead of guessing.
-- **Effort appears as variants.** Advertised reasoning effort choices publish as `#variant` suffixes (for example `devin/swe-2-high#max`). There is no plugin-level thinking option.
-- **Foreign-default route.** `nd-delegate` delegates model choice to the foreign session and makes no capability claim beyond verified evidence. It is the sole published row when no live catalog is cached.
+- **Published rows come from real server discovery.** Startup discovery opens one `session/new` per signed-in Harness, sends zero `session/prompt` frames, and caches the catalog only when the server returns verified session or model evidence. Explicit post-auth discovery also runs when a Harness launches through its pinned `npx` fallback.
+- **Scoped cache invalidation.** Cached model rows are scoped to the Harness, resolved ACP executable, account session generation, and project directory. Changing executables or switching accounts withdraws stale rows instead of guessing; quota errors preserve the cached catalog instead of wiping it.
+- **Effort appears as variants.** Advertised reasoning effort choices publish as `#variant` suffixes (for example `devin/swe-2-high#max` or Cursor / Grok Build `reasoning_effort` variants). There is no plugin-level thinking option.
+- **Foreign-default route and Auto / Account default.** `nd-delegate` delegates model choice to the foreign session and makes no capability claim beyond verified evidence. Verified zero-model sessions such as Free GitHub Copilot `1.0.121` display `nd-delegate` as **"Auto / Account default"**; unverified or absent caches display **"Foreign-default route"**.
 
 Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip startup discovery for a single process.
 
@@ -35,20 +35,21 @@ Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip startup discovery for a single 
 - **Turn ownership and mid-turn queueing.** Active turns remain isolated from persisted session bindings; mid-turn prompt steers queue cleanly until the active turn settles, and switching Harnesses or native providers clears stale driver caches.
 - **Continuation.** Pass the child `sessionID` to resume the conversation. The driver re-attaches via `session/load` when supported by the Harness; if `session/load` is unsupported or the account/store mismatches, the binding stops with an explicit error instead of silently starting a new session.
 - **Cancellation.** Aborting a parent or child turn sends `session/cancel` to the bound foreign session and waits for settlement before releasing the turn lock.
-- **Internal Harness subagents.** When a Harness spawns its own internal child agents with verifiable parentage, Steward projects those child sessions under the OpenCode session tree so progress stays visible in the host UI.
+- **Internal Harness subagents.** When a Harness spawns its own internal child agents with verifiable parentage, Steward projects those child sessions under the OpenCode session tree so progress stays visible in the host UI and routes child permission asks onto the child session (bubbling directly to the root session even if the parent turn settles first).
 
 ## 4. Permissions and host policy
 
-- **OpenCode rules decide.** Every foreign `session/request_permission` prompt passes through OpenCode's permission pipeline. Configured rules, saved verdicts, and explicit denies remain enforced, and an explicit deny always wins.
-- **No plugin-level approval bypass.** There is no per-Harness approval bypass option; legacy permission-bypass keys refuse plugin load by name.
-- **Harness-owned native policies.** Unrestricted sessions use the selected executable's own global-plus-project policy in the session working directory.
+- **OpenCode rules decide.** Every foreign `session/request_permission` prompt passes through OpenCode's permission pipeline. Configured rules, per-project saved verdicts, protected credential anchors (`.env`, `.ssh`, `.aws`, and token stores), and explicit denies remain enforced, and an explicit deny always wins.
+- **Interactive asking and per-project `Allow always` persistence.** Interactive `ask` rules mediate across all five Harnesses (including GitHub Copilot's `allow_all: "off"` facet). Selecting **Allow always** persists in OpenCode's native per-project permission table for clean single shell commands (saved as exact literal commands with zero wildcards) and clean web fetch origins (`https://host/*`) when OpenCode's save and auto-approval policies allow it; compound shell commands and incomplete streaming asks stay ask-once.
+- **No plugin-level approval bypass.** There is no per-Harness approval bypass option; retired keys (such as permission-bypass or model/thinking keys) refuse plugin load by name.
+- **Harness-owned native policies.** Unrestricted sessions—including OpenCode's default stock `.env` prompt rules—preserve the selected executable's own global-plus-project policy in the session working directory while runtime protected-anchor checks still guard sensitive files.
 - **Enforce or refuse explicit host restrictions.** Host-configured capability restrictions are enforced before foreign execution or refused before sending a prompt.
 - **Honest tool settlement.** Foreign tool calls still open when a turn ends settle with an explicit missing-terminal error rather than fabricated results.
 
 ## 5. History, compaction, and restarts
 
 - **OpenCode owns the transcript.** Messages, tool parts, diffs, and checkpoints live in OpenCode. Context hooks project host messages, system prompts, and selected skill bodies into the bound foreign session.
-- **Compaction continuity.** When OpenCode compacts a session (`/compact`), compatible ACP peers synchronize in place. When compaction runs natively in OpenCode or on a cold peer, Steward detects the compaction boundary and rotates cleanly onto a fresh foreign session seeded with the compaction summary and post-compaction turns.
+- **Compaction continuity.** When OpenCode compacts a session (`/compact`), compatible ACP peers synchronize in place while preserving the active agent role. When compaction runs natively in OpenCode or on a cold peer, Steward detects the compaction boundary and rotates cleanly onto a fresh foreign session seeded with the compaction summary and post-compaction turns, re-evaluating fresh host permission rules on root turns.
 - **Bindings survive restarts.** Persisted bindings separate owned root/child trajectories from observed foreign child sessions. Account or store mismatches refuse with a named error instead of silently opening a replacement session.
 
 ## 6. Executable options and the MCP bridge
@@ -59,19 +60,19 @@ Active configuration keys under `harnesses.<id>` in `opencode.json`:
 |---|---|
 | `harnesses.devin.bin` | Explicit Devin ACP executable; outranks `DEVIN_BIN`. |
 | `harnesses.antigravity.bin` | Explicit Antigravity override. Resolution order: `AGY_ACP_BIN`, `harnesses.antigravity.bin`, `agy` on `PATH` or standard home locations (`agy acp`), then verified managed `agy_acp_server.{par,exe}` (`1.4.3`) fallback when `agy` is absent. |
-| `harnesses["claude-acp"].bin` | Explicit Claude Agent ACP override (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` outrank when env-first); legacy `harnesses.claude.bin` emits a startup warning and maps to `claude-acp`. |
-| `harnesses.cursor.bin` | Explicit Cursor ACP override (`CURSOR_AGENT_BIN` outranks when env-first). Unverified auto-downloads are refused. |
+| `harnesses["claude-acp"].bin` | Explicit Claude Agent ACP override (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` outrank when env-first; pinned `npx` fallback `@agentclientprotocol/claude-agent-acp@0.115.0`); legacy `harnesses.claude.bin` emits a startup warning and maps to `claude-acp`. |
+| `harnesses.cursor.bin` | Explicit Cursor / Grok Build ACP override (`CURSOR_AGENT_BIN` / `GROK_AGENT_BIN` outrank when env-first; `harnesses["grok-build"]` and `harnesses.grok` alias to `cursor`). Unverified auto-downloads are refused. |
 | `harnesses["github-copilot"].bin` | Explicit GitHub Copilot ACP override (`COPILOT_ACP_BIN` outranks when env-first). |
-| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (selects `@github/copilot@1.0.119 --acp` vs `@github/copilot-language-server@1.576.0 --acp` for `github-copilot`). |
+| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (selects `@github/copilot@1.0.121 --acp` vs `@github/copilot-language-server@1.577.0 --acp` for `github-copilot`). |
 | `harnesses.<id>.bridge` | `boolean \| "same-provider" \| "same-provider-auto"`, defaulting to `true` when omitted. Controls the loopback `opencode_subagent` MCP callback grant. |
 
 - An explicit `bin` override that fails to resolve fails alone without falling through to another binary.
-- With `bridge: true` (default), foreign sessions can call back into OpenCode agents across providers via builtin `subagent` with the `delegate` capability only; `"same-provider"` and `"same-provider-auto"` restrict targets to `"self"` and same-provider agents, and `false` disables callbacks fail-closed.
-- Unknown top-level option keys are ignored; inside `harnesses.<id>`, only `bin`, `bridge`, and `runtimeVariant` are active (`models` warns and is ignored; `harnesses.claude` warns and maps to `claude-acp`; any other key refuses plugin load by name).
+- With `bridge: true` (default), foreign sessions can call back into OpenCode agents across providers via builtin `subagent` with the `delegate` capability only; `"same-provider"` and `"same-provider-auto"` allow `"self"`, OpenCode native providers, and same-provider agents while refusing other foreign ACP harnesses, and `false` disables callbacks fail-closed.
+- Unknown top-level and non-retired future keys inside `harnesses.<id>` log a startup warning and are ignored; active keys are `bin`, `bridge`, and `runtimeVariant` (`models` warns and is ignored; `harnesses.claude` warns and maps to `claude-acp`; `harnesses["grok-build"]` and `harnesses.grok` map to `cursor`; retired keys (such as permission-bypass or model/thinking keys) still refuse plugin load by name).
 
 ## 7. Related guides
 
 - Installation, prerequisites, and `opencode/big-pickle` privacy guidance: [Quickstart tutorial](./quickstart.md) ([Vietnamese](./quickstart.vi.md))
-- Failure diagnosis, authentication, recovery, and platform limits: [Support and safety reference](./support.md) ([Vietnamese](./support.vi.md))
+- Failure diagnosis, `--diagnostics`, authentication, recovery, and platform limits: [Support and safety reference](./support.md) ([Vietnamese](./support.vi.md))
 - AI-assisted setup workflow: [Agent-assisted onboarding](./agent-install.md) ([Vietnamese](./agent-install.vi.md))
 - Overview and security model: [README](../README.md) · [Changelog](../CHANGELOG.md) · [Security](../SECURITY.md)

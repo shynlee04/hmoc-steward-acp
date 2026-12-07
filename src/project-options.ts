@@ -5,6 +5,8 @@ import {
   RUNTIME_PROFILES,
 } from "./harness-profile"
 import type { HarnessOptionKeys, HarnessProfile } from "./harness-profile"
+import { classifyDiagnosticFault } from "./core/conflict-diagnostics.mjs"
+import { isPlainRecord } from "./protocol/plain-record"
 
 export type HarnessBridgeOption = boolean | "same-provider"
 export type ResolvedBridgeMode = HarnessBridgeOption | "same-provider-auto"
@@ -37,34 +39,58 @@ const RETIRED_OPTION_KEYS: ReadonlySet<string> = new Set([
   "harness_rank",
 ])
 
+export const RETIRED_HARNESS_OPTION_KEYS: ReadonlySet<string> = new Set([
+  "thinking",
+  "enabled",
+  "permissionPolicy",
+  "permission_policy",
+  "approve",
+  "approval",
+  "model",
+  "slots",
+  "rank",
+  "defaultModel",
+  "defaultThinking",
+])
+
+const isRetiredHarnessOptionKey = (key: string): boolean =>
+  RETIRED_HARNESS_OPTION_KEYS.has(key) || key.startsWith("delegate_") || key.startsWith("harness_")
+
 const retiredOption = (key: string): Error =>
   new Error(`hmoc-steward-acp plugin option ${key} is retired — select provider/model#thinking_effort in OpenCode and configure only harness executable paths here`)
 
 const retiredIgnoredWarning = (key: string): string =>
   `hmoc-steward-acp plugin option ${key} is retired and ignored — select provider/model#thinking_effort in OpenCode`
 
+const unknownOptionWarning = (key: string): string => {
+  const verdict = classifyDiagnosticFault({ kind: "unknown-option-key", detail: key })
+  return `hmoc-steward-acp plugin option ${key} is unrecognized and ignored — ${verdict.nextStep}`
+}
+
 const parseHarnessOverlay = (id: string, raw: unknown, warnings: string[]): HarnessOptionOverlay => {
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+  if (!isPlainRecord(raw)) {
     throw new Error(`hmoc-steward-acp plugin option harnesses.${id} must be an object`)
   }
   const canonicalId = canonicalHarnessOptionId(id)
   if (canonicalId !== id) {
     warnings.push(`hmoc-steward-acp plugin option harnesses.${id} is deprecated — use harnesses[${JSON.stringify(canonicalId)}] instead`)
   }
-  const record = raw as Record<string, unknown>
-  for (const key of Object.keys(record)) {
+  for (const key of Object.keys(raw)) {
     if (key === "bin" || key === "bridge" || key === "runtimeVariant") continue
     if (key === "models") {
       warnings.push(retiredIgnoredWarning(`harnesses.${id}.models`))
       continue
     }
-    throw retiredOption(`harnesses.${id}.${key}`)
+    if (isRetiredHarnessOptionKey(key)) {
+      throw retiredOption(`harnesses.${id}.${key}`)
+    }
+    warnings.push(unknownOptionWarning(`harnesses.${id}.${key}`))
   }
-  const bin = record.bin
+  const bin = raw.bin
   if (bin !== undefined && (typeof bin !== "string" || bin.trim() === "")) {
     throw new Error(`hmoc-steward-acp plugin option harnesses.${id}.bin must be a non-empty string path`)
   }
-  const bridge = record.bridge
+  const bridge = raw.bridge
   if (
     bridge !== undefined &&
     typeof bridge !== "boolean" &&
@@ -75,7 +101,7 @@ const parseHarnessOverlay = (id: string, raw: unknown, warnings: string[]): Harn
       `hmoc-steward-acp plugin option harnesses.${id}.bridge must be a boolean, "same-provider", or "same-provider-auto"`,
     )
   }
-  const runtimeVariant = record.runtimeVariant
+  const runtimeVariant = raw.runtimeVariant
   if (runtimeVariant !== undefined && runtimeVariant !== "cli" && runtimeVariant !== "language-server") {
     throw new Error(
       `hmoc-steward-acp plugin option harnesses.${id}.runtimeVariant must be "cli" or "language-server"`,
@@ -98,6 +124,7 @@ export const parseSetupOptions = (
   for (const key of Object.keys(raw)) {
     if (key === "harnesses" || flatBinKeys.has(key)) continue
     if (RETIRED_OPTION_KEYS.has(key) || key.startsWith("delegate_") || key.startsWith("harness_")) throw retiredOption(key)
+    warnings.push(unknownOptionWarning(key))
   }
   for (const binKey of flatBinKeys) {
     if (!Object.hasOwn(raw, binKey)) continue
@@ -111,12 +138,12 @@ export const parseSetupOptions = (
     if (typeof value === "string" && value !== "") values[key] = value
   }
   const harnessesRaw = raw.harnesses
-  if (harnessesRaw !== undefined && (harnessesRaw === null || typeof harnessesRaw !== "object" || Array.isArray(harnessesRaw))) {
+  if (harnessesRaw !== undefined && !isPlainRecord(harnessesRaw)) {
     throw new Error("hmoc-steward-acp plugin option harnesses must be a record keyed by Harness id")
   }
   const parsedEntries = harnessesRaw === undefined
     ? undefined
-    : Object.entries(harnessesRaw as Record<string, unknown>).map(([id, entry]) => [id, parseHarnessOverlay(id, entry, warnings)] as const)
+    : Object.entries(harnessesRaw).map(([id, entry]) => [id, parseHarnessOverlay(id, entry, warnings)] as const)
   const harnesses = parsedEntries === undefined
     ? undefined
     : (() => {

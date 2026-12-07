@@ -18,6 +18,8 @@ import {
   HMOC_GATE_ID_META,
   HMOC_GATE_SOURCE_PREFIX,
   asPlainRecord,
+  isNonUserPermissionReplyOrigin,
+  qualifiesForDirectAlways,
   type HostPermissionAskedInput,
   type HostPermissionRepliedInput,
   type HostPermissionReplyKind,
@@ -28,8 +30,11 @@ export {
   HMOC_GATE_ID_META,
   HMOC_GATE_SOURCE_PREFIX,
   dispatchHostPermissionEvent,
+  isNonUserPermissionReplyOrigin,
   parseHostPermissionAskedEvent,
   parseHostPermissionRepliedEvent,
+  qualifiesForDirectAlways,
+  type DirectAlwaysCustodyInput,
   type HostPermissionAskedInput,
   type HostPermissionEventHandlers,
   type HostPermissionRepliedInput,
@@ -46,6 +51,7 @@ export interface HostPermissionEvaluateInput {
 export interface HostPermissionListedRequest {
   readonly id: string
   readonly sessionID: string
+  readonly save?: readonly string[]
   readonly source?: { readonly messageID?: string }
   readonly metadata?: Record<string, unknown>
 }
@@ -129,6 +135,7 @@ type GateCorrelationBase = {
   readonly sessionID: string
   readonly saveRequested: boolean
   readonly isolatedSourceMessageID: string
+  evaluateObserved: boolean
   autoResolved: boolean
   cancelRequested: boolean
 }
@@ -139,6 +146,8 @@ type GateCorrelationState =
       readonly kind: "asked"
       readonly hostRequestID: string
       readonly observedSourceMessageID?: string
+      readonly hostSaveAllowed: boolean
+      readonly hostRequiredFresh: boolean
       released: boolean
       releasePromise?: Promise<void>
       reply?: HostPermissionReplyKind
@@ -228,6 +237,8 @@ export const createHostPermissionBridge = (
     state: Extract<GateCorrelationState, { readonly kind: "awaiting-asked" }>,
     hostRequestID: string,
     observedSourceMessageID?: string,
+    hostSaveAllowed = false,
+    hostRequiredFresh = false,
   ): Extract<GateCorrelationState, { readonly kind: "asked" }> => {
     const askedState: Extract<GateCorrelationState, { readonly kind: "asked" }> = {
       kind: "asked",
@@ -235,10 +246,13 @@ export const createHostPermissionBridge = (
       sessionID: state.sessionID,
       saveRequested: state.saveRequested,
       isolatedSourceMessageID: state.isolatedSourceMessageID,
+      evaluateObserved: state.evaluateObserved,
       autoResolved: state.autoResolved,
       cancelRequested: state.cancelRequested,
       hostRequestID,
       ...(observedSourceMessageID === undefined ? {} : { observedSourceMessageID }),
+      hostSaveAllowed,
+      hostRequiredFresh,
       released: false,
     }
     gatesByNonce.set(nonce, askedState)
@@ -275,7 +289,14 @@ export const createHostPermissionBridge = (
         const state = gatesByNonce.get(nonce)
         if (state === undefined || state.sessionID !== sessionID) continue
         if (state.kind === "awaiting-asked") {
-          const asked = promoteToAsked(nonce, state, item.id, item.source?.messageID)
+          const asked = promoteToAsked(
+            nonce,
+            state,
+            item.id,
+            item.source?.messageID,
+            Array.isArray(item.save) && item.save.length > 0,
+            meta?.required === true,
+          )
           if (asked.cancelRequested) releases.push(releaseOnce(asked))
         } else if (state.cancelRequested && !state.released) {
           releases.push(releaseOnce(state))
@@ -316,6 +337,7 @@ export const createHostPermissionBridge = (
         sessionID: input.sessionID,
         saveRequested: Boolean(input.save && input.save.length > 0),
         isolatedSourceMessageID,
+        evaluateObserved: false,
         autoResolved: evaluateWitnessDisarmed,
         cancelRequested: false,
       }
@@ -341,17 +363,18 @@ export const createHostPermissionBridge = (
         if (current.reply === "reject") {
           return { kind: "decided", id: input.id, effect: "deny", source: "user" }
         }
-        const directAlways =
-          current.reply === "always" &&
-          current.replyOrigin === "user" &&
-          current.saveRequested &&
-          !evaluateWitnessDisarmed &&
-          !current.autoResolved
+        const directAlways = qualifiesForDirectAlways({
+          evaluateObserved: current.evaluateObserved,
+          hostSaveAllowed: current.hostSaveAllowed,
+          hostRequiredFresh: current.hostRequiredFresh,
+          evaluateWitnessDisarmed,
+          autoResolved: current.autoResolved,
+          saveRequested: current.saveRequested,
+          reply: current.reply,
+          replyOrigin: current.replyOrigin,
+        })
         const nonUserOrigin =
-          current.autoResolved ||
-          current.replyOrigin === "policy" ||
-          current.replyOrigin === "auto" ||
-          (current.reply === "always" && current.replyOrigin !== "user")
+          current.autoResolved || isNonUserPermissionReplyOrigin(current.replyOrigin)
         return {
           kind: "decided",
           id: input.id,
@@ -401,7 +424,14 @@ export const createHostPermissionBridge = (
       if (event.gateId === undefined) return
       const state = gatesByNonce.get(event.gateId)
       if (state === undefined || state.sessionID !== event.sessionID || state.kind !== "awaiting-asked") return
-      const askedState = promoteToAsked(event.gateId, state, event.requestID, event.sourceMessageID)
+      const askedState = promoteToAsked(
+        event.gateId,
+        state,
+        event.requestID,
+        event.sourceMessageID,
+        event.hostSaveAllowed === true,
+        event.hostRequiredFresh === true,
+      )
       if (askedState.cancelRequested) void releaseOnce(askedState)
     },
     observeReplied: (event) => {
@@ -413,7 +443,7 @@ export const createHostPermissionBridge = (
       if (state.reply !== undefined) return
       state.reply = event.reply
       state.replyOrigin = event.origin
-      if (event.reply === "always" && event.origin !== "user") state.autoResolved = true
+      if (event.reply === "always" && isNonUserPermissionReplyOrigin(event.origin)) state.autoResolved = true
       const waiter = state.resolveReply
       state.resolveReply = undefined
       waiter?.(event.reply)
@@ -425,6 +455,7 @@ export const createHostPermissionBridge = (
       const state = gatesByNonce.get(nonce)
       if (state === undefined) return
       if (event.sessionID !== undefined && event.sessionID !== state.sessionID) return
+      state.evaluateObserved = true
       if (event.effect === "allow") state.autoResolved = true
     },
     disarmEvaluateWitness: () => {

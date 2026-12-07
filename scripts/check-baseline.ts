@@ -1,20 +1,24 @@
 import { readFileSync, statSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { parse as parseJsonc, type ParseError } from "jsonc-parser"
 import { z } from "zod"
 // MH-28/S-11: tilde expansion, executable probing, realpath and SHA-256 all
 // ride the cross-OS seam — this checker re-implements none of them.
 import {
   computeFileSha256,
+  envVar,
   expandHomePath,
   findExecutable,
-  hasPathSeparator,
-  isAbsolutePathToken,
+  isWindowsPlatform,
+  normalizeSpawnArgv,
   pathFor,
   probeExecutableFile,
   realPathOf,
   resolveCrossOsEnv,
   resolveHome,
+  type CrossOsEnv,
+  type PlatformIo,
 } from "../src/cross-os-platform.mjs"
 
 const text = z.string().min(1)
@@ -58,12 +62,12 @@ export const developmentBaselineSchema = z.object({
   }
 })
 export type DevelopmentBaseline = z.infer<typeof developmentBaselineSchema>
-type Fact<T> = { kind: "known"; value: T } | { kind: "unknown"; reason: string }
+type Fact<T> = { kind: "known"; value: T } | { kind: "unknown"; reason: string } | { kind: "skipped"; reason: string }
 type Identity = { selected: string; realpath: string; sha256: string; platform: string }
 type Executable = { identity: Fact<Identity>; output: Fact<string> }
 type Pin = { declared: Fact<string>; lockedDeclaration: Fact<string>; locked: Fact<string>; installed: Fact<string> }
 type Bundle = { name: string; verdict: Fact<string>; pin: Fact<Record<string, string>> }
-type Observation = {
+export type Observation = {
   executables: Record<"opencode" | "agy" | "devin" | "tsgo", Executable>
   acp: Fact<Identity>
   acpSelection: Fact<string>
@@ -77,7 +81,17 @@ type Observation = {
   declarations: Record<string, Fact<string>>
   evidence: Fact<string>
 }
-type Check = { label: string; status: "aligned" | "blocked" | "unknown" | "skipped"; detail: string; remedy?: string }
+export type Check = { label: string; status: "aligned" | "blocked" | "unknown" | "skipped"; detail: string; remedy?: string }
+export interface BaselineCollectOptions {
+  readonly depsOnly?: boolean
+  readonly ctx?: CrossOsEnv
+  readonly io?: PlatformIo
+  readonly runCommand?: (argv: readonly string[], cwd: string) => string
+}
+export interface BaselineEvaluateOptions {
+  readonly depsOnly?: boolean
+  readonly ctx?: CrossOsEnv
+}
 
 function attempt<T>(fn: () => T): Fact<T> {
   try { return { kind: "known", value: fn() } }
@@ -90,31 +104,43 @@ function json(path: string): unknown {
   return value
 }
 const COMMAND_TIMEOUT = 5000, COMMAND_MAX_BUFFER = 65536
-function command(argv: string[], cwd: string): string {
-  const result = Bun.spawnSync(argv, { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: COMMAND_TIMEOUT, killSignal: "SIGKILL", maxBuffer: COMMAND_MAX_BUFFER })
+function defaultRunCommand(argv: readonly string[], cwd: string): string {
+  const result = Bun.spawnSync([...argv], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: COMMAND_TIMEOUT, killSignal: "SIGKILL", maxBuffer: COMMAND_MAX_BUFFER })
   if (!result.success) throw new Error(`${argv[0]} failed (exit ${result.exitCode}, signal ${result.signalCode ?? "none"}; ${COMMAND_TIMEOUT}ms timeout / ${COMMAND_MAX_BUFFER}-byte output limit)`)
   return result.stdout.toString().trim()
 }
-function identity(selected: string, root: string): Identity {
-  const ctx = resolveCrossOsEnv()
+function identity(selected: string, root: string, ctx: CrossOsEnv, io?: PlatformIo): Identity {
   const expanded = expandHomePath(selected, ctx)
-  // Absolute/path-shaped tokens resolve verbatim or against the check
-  // root; a bare command sweeps the host PATH through the seam's
-  // candidate+probe walk (which already proves executability).
-  const found = isAbsolutePathToken(expanded, ctx.platform)
-    ? expanded
-    : hasPathSeparator(expanded, ctx.platform)
-      ? pathFor(ctx.platform).resolve(root, expanded)
-      : findExecutable(expanded, root, ctx).resolved
-  if (found === undefined) throw new Error(`executable not found: ${selected}`)
-  const probe = probeExecutableFile(found, ctx)
+  // Route both explicit paths and bare commands through findExecutable so
+  // Windows PATHEXT shims (e.g. node_modules/.bin/tsgo -> tsgo.cmd) resolve.
+  const search = findExecutable(expanded, root, ctx, { io })
+  const found = search.resolved
+  if (found === undefined) {
+    const first = search.failures[0]
+    if (first !== undefined && first.reason !== "missing") {
+      throw new Error(`${first.target} is not executable (${first.reason})`, { cause: first.cause })
+    }
+    throw new Error(`executable not found: ${selected}`)
+  }
+  const probe = probeExecutableFile(found, ctx, io)
   if (!probe.ok) throw new Error(`${found} is not executable (${probe.reason})`, { cause: probe.cause })
-  const realpath = realPathOf(found, ctx)
-  return { selected: found, realpath, sha256: computeFileSha256(realpath), platform: `${ctx.platform}-${ctx.arch}` }
+  const realpath = realPathOf(found, ctx, io)
+  return { selected: found, realpath, sha256: computeFileSha256(realpath, io), platform: `${ctx.platform}-${ctx.arch}` }
 }
-function executable(selected: string, root: string): Executable {
-  const fact = attempt(() => identity(selected, root))
-  return { identity: fact, output: fact.kind === "known" ? attempt(() => command([fact.value.realpath, "--version"], root)) : fact }
+function executable(
+  selected: string,
+  root: string,
+  ctx: CrossOsEnv,
+  io: PlatformIo | undefined,
+  runCommand: (argv: readonly string[], cwd: string) => string,
+): Executable {
+  const fact = attempt(() => identity(selected, root, ctx, io))
+  return {
+    identity: fact,
+    output: fact.kind === "known"
+      ? attempt(() => runCommand(normalizeSpawnArgv([fact.value.realpath, "--version"], ctx, io), root))
+      : fact,
+  }
 }
 const packageSchema = z.object({ name: text.optional(), version: text.optional(), dependencies: z.record(text, text).optional(), devDependencies: z.record(text, text).optional(), peerDependencies: z.record(text, text).optional(), overrides: z.record(text, z.union([text, z.record(text, text)])).optional() })
 const lockSchema = z.object({ workspaces: z.record(z.string(), packageSchema), packages: z.record(text, z.array(z.unknown())) })
@@ -131,7 +157,18 @@ function declaration(pkg: z.infer<typeof packageSchema>, name: string): string {
   if (prod && dev && prod !== dev) throw new Error(`${name}: conflicting dependencies/devDependencies (${prod} / ${dev})`)
   return required(prod ?? dev, name)
 }
-function collect(root: string, manifest: DevelopmentBaseline, options: Map<string, string>): Observation {
+export function collectBaseline(
+  root: string,
+  manifest: DevelopmentBaseline,
+  options: Map<string, string>,
+  collectOpts: BaselineCollectOptions = {},
+): Observation {
+  const ctx = collectOpts.ctx ?? resolveCrossOsEnv()
+  const io = collectOpts.io
+  const runCommand = collectOpts.runCommand ?? defaultRunCommand
+  const depsOnly = collectOpts.depsOnly === true
+  const skippedVendor: Fact<Identity> = { kind: "skipped", reason: "--deps-only" }
+  const skippedExe: Executable = { identity: skippedVendor, output: { kind: "skipped", reason: "--deps-only" } }
   const pkg = attempt(() => packageSchema.parse(json(join(root, "package.json"))))
   const lock = attempt(() => lockSchema.parse(json(join(root, "bun.lock"))))
   const pins: Record<string, Pin> = {}
@@ -164,7 +201,9 @@ function collect(root: string, manifest: DevelopmentBaseline, options: Map<strin
         name: bundle.name,
         verdict: bundle.versionFrom === "bun"
           ? { kind: "unknown" as const, reason: "UNKNOWN-ECOSYSTEM: Bun runtime is not a lockfile package; runtime/types axes checked separately" }
-          : attempt(() => command(["sh", join(root, ".agents/skills/stack-synthesis/scripts/stack-freshness.sh"), bundle.name, root], root)),
+          : isWindowsPlatform(ctx.platform)
+            ? { kind: "skipped" as const, reason: "POSIX stack-freshness.sh skipped on win32; pin axes checked directly" }
+            : attempt(() => runCommand(["sh", join(root, ".agents/skills/stack-synthesis/scripts/stack-freshness.sh"), bundle.name, root], root)),
         pin: attempt(() => {
           const body = readFileSync(join(root, ".agents/skills", `stack-${bundle.name}`, "SKILL.md"), "utf8")
           const line = body.split("\n").find(line => line.startsWith("**Pin:**"))
@@ -180,40 +219,52 @@ function collect(root: string, manifest: DevelopmentBaseline, options: Map<strin
     const row = p.overrides?.[owner]
     return required(typeof row === "object" ? row[name] : undefined, `${owner}/${name}`)
   })
-  const acp = attempt(() => {
-    const ctx = resolveCrossOsEnv()
-    return identity(options.get("acp") ?? process.env.AGY_ACP_BIN ?? pathFor(ctx.platform).join(resolveHome(ctx), manifest.selectedAcp.relativeHomePath), root)
-  })
+  const acp: Fact<Identity> = depsOnly
+    ? skippedVendor
+    : attempt(() =>
+        identity(
+          options.get("acp") ?? envVar(ctx.env, "AGY_ACP_BIN", ctx.platform) ?? pathFor(ctx.platform).join(resolveHome(ctx), manifest.selectedAcp.relativeHomePath),
+          root,
+          ctx,
+          io,
+        ),
+      )
   return {
     executables: {
-      opencode: executable(options.get("host") ?? manifest.host.binary, root),
-      agy: executable(options.get("agy") ?? "agy", root),
-      devin: executable(options.get("devin") ?? process.env.DEVIN_BIN ?? "devin", root),
-      tsgo: executable(options.get("tsgo") ?? join(root, "node_modules/.bin/tsgo"), root),
+      opencode: depsOnly ? skippedExe : executable(options.get("host") ?? manifest.host.binary, root, ctx, io, runCommand),
+      agy: depsOnly ? skippedExe : executable(options.get("agy") ?? "agy", root, ctx, io, runCommand),
+      devin: depsOnly ? skippedExe : executable(options.get("devin") ?? envVar(ctx.env, "DEVIN_BIN", ctx.platform) ?? "devin", root, ctx, io, runCommand),
+      tsgo: executable(options.get("tsgo") ?? join(root, "node_modules/.bin/tsgo"), root, ctx, io, runCommand),
     },
     acp,
     acpSelection: attempt(() => {
       const source = readFileSync(join(root, "src/harness-antigravity.ts"), "utf8")
       return required(source.match(/export const ANTIGRAVITY_REGISTRY\s*=\s*{\s*version:\s*"([^"]+)"/)?.[1], "ANTIGRAVITY_REGISTRY.version literal (source syntax may need collector alignment)")
     }),
-    acpCompanions: Object.fromEntries(manifest.selectedAcp.companions.map(companion => [companion.name, fromFact(acp, selected => identity(join(dirname(selected.realpath), companion.name), root))])),
+    acpCompanions: Object.fromEntries(
+      manifest.selectedAcp.companions.map(companion => [
+        companion.name,
+        depsOnly ? skippedVendor : fromFact(acp, selected => identity(join(dirname(selected.realpath), companion.name), root, ctx, io)),
+      ]),
+    ),
     runtime: Bun.version,
     pins, hasAgentSkills, bundles, declarations,
     sourceSelected: sourcePath !== undefined,
-    evidence: attempt(() => {
-      const ctx = resolveCrossOsEnv()
-      const selected = manifest.selectedAcp
-      const receipt = z.object({ artifactLine: text, version: text, platform: text, registryCommit: text, archive: z.object({ sha256: digest }), members: z.array(z.object({ name: text, realpath: text, sha256: digest })) }).parse(json(resolve(root, selected.evidence)))
-      if (receipt.artifactLine !== selected.line || receipt.version !== selected.version || receipt.platform !== selected.platform || receipt.registryCommit !== selected.registryCommit || receipt.archive.sha256 !== selected.archiveSha256) throw new Error("local acquisition evidence does not match selected artifact/archive/registry")
-      for (const member of [{ name: "agy_acp_server.par", realpath: selected.realpath, sha256: selected.sha256 }, ...selected.companions]) {
-        if (!receipt.members.some(row => row.name === member.name && expandHomePath(row.realpath, ctx) === expandHomePath(member.realpath, ctx) && row.sha256 === member.sha256)) throw new Error(`local acquisition evidence member mismatch: ${member.name}`)
-      }
-      return "bound local acquisition receipt (not runtime proof)"
-    }),
+    evidence: depsOnly
+      ? { kind: "skipped", reason: "--deps-only" }
+      : attempt(() => {
+          const selected = manifest.selectedAcp
+          const receipt = z.object({ artifactLine: text, version: text, platform: text, registryCommit: text, archive: z.object({ sha256: digest }), members: z.array(z.object({ name: text, realpath: text, sha256: digest })) }).parse(json(resolve(root, selected.evidence)))
+          if (receipt.artifactLine !== selected.line || receipt.version !== selected.version || receipt.platform !== selected.platform || receipt.registryCommit !== selected.registryCommit || receipt.archive.sha256 !== selected.archiveSha256) throw new Error("local acquisition evidence does not match selected artifact/archive/registry")
+          for (const member of [{ name: "agy_acp_server.par", realpath: selected.realpath, sha256: selected.sha256 }, ...selected.companions]) {
+            if (!receipt.members.some(row => row.name === member.name && expandHomePath(row.realpath, ctx) === expandHomePath(member.realpath, ctx) && row.sha256 === member.sha256)) throw new Error(`local acquisition evidence member mismatch: ${member.name}`)
+          }
+          return "bound local acquisition receipt (not runtime proof)"
+        }),
     source: sourcePath ? attempt(() => {
       const path = resolve(root, sourcePath)
-      const head = command(["git", "-C", path, "rev-parse", "HEAD"], root)
-      const tag = command(["git", "-C", path, "rev-parse", `refs/tags/${manifest.host.source.tag}^{commit}`], root)
+      const head = runCommand(["git", "-C", path, "rev-parse", "HEAD"], root)
+      const tag = runCommand(["git", "-C", path, "rev-parse", `refs/tags/${manifest.host.source.tag}^{commit}`], root)
       if (tag !== manifest.host.source.commit) throw new Error(`source tag commit differs: ${tag}`)
       if (head !== tag) throw new Error(`source checkout HEAD ${head} differs from selected tag ${tag}`)
       return `tag ${manifest.host.source.tag} = ${tag}; checkout HEAD ${head}; installed-runtime equivalence unverified`
@@ -221,31 +272,46 @@ function collect(root: string, manifest: DevelopmentBaseline, options: Map<strin
   }
 }
 
-function evaluate(manifest: DevelopmentBaseline, facts: Observation): Check[] {
-  const ctx = resolveCrossOsEnv()
+export function evaluateBaseline(
+  manifest: DevelopmentBaseline,
+  facts: Observation,
+  evalOpts: BaselineEvaluateOptions = {},
+): Check[] {
+  const ctx = evalOpts.ctx ?? resolveCrossOsEnv()
+  const depsOnly = evalOpts.depsOnly === true
   const checks: Check[] = []
   const compare = (label: string, expected: string, observed: Fact<string>, remedy: string) => {
-    checks.push(observed.kind === "unknown"
-      ? { label, status: "unknown", detail: `${label}: unknown (${observed.reason})`, remedy }
-      : { label, status: observed.value === expected ? "aligned" : "blocked", detail: `${label}: expected ${expected}, observed ${observed.value}`, ...(observed.value === expected ? {} : { remedy }) })
+    checks.push(
+      observed.kind === "skipped"
+        ? { label, status: "skipped", detail: `${label}: skipped (${observed.reason})` }
+        : observed.kind === "unknown"
+          ? { label, status: "unknown", detail: `${label}: unknown (${observed.reason})`, remedy }
+          : { label, status: observed.value === expected ? "aligned" : "blocked", detail: `${label}: expected ${expected}, observed ${observed.value}`, ...(observed.value === expected ? {} : { remedy }) },
+    )
   }
   const known = (value: string): Fact<string> => ({ kind: "known", value })
   if (facts.sourceSelected) checks.push({ label: "selected source checkout", status: facts.source.kind === "known" ? "aligned" : "blocked", detail: facts.source.kind === "known" ? facts.source.value : facts.source.reason })
-  compare("local acquisition evidence", "bound local acquisition receipt (not runtime proof)", facts.evidence, "Restore the required local acquisition receipt and archive/member identity binding; existence is not runtime proof.")
+  if (!depsOnly) {
+    compare("local acquisition evidence", "bound local acquisition receipt (not runtime proof)", facts.evidence, "Restore the required local acquisition receipt and archive/member identity binding; existence is not runtime proof.")
+  } else {
+    checks.push({ label: "local vendor binaries", status: "skipped", detail: "local vendor binaries (opencode, agy, devin, antigravity-acp) & acquisition receipt: skipped (--deps-only)" })
+  }
   for (const [name, expected] of Object.entries(manifest.peerDeclarations)) compare(`${name} peer declaration`, expected, facts.declarations[`${name} peer declaration`] ?? { kind: "unknown", reason: "missing" }, "Restore the approved peer declaration exactly; managed pins are checked independently.")
   for (const [owner, deps] of Object.entries(manifest.overrides)) for (const [name, expected] of Object.entries(deps)) compare(`${owner}/${name} override`, expected, facts.declarations[`${owner}/${name} override`] ?? { kind: "unknown", reason: "missing" }, "Restore the approved nested override declaration exactly.")
   compare("Bun runtime", manifest.runtime.bun, known(facts.runtime), "Select the approved Bun runtime; do not infer runtime from bun-types.")
   compare("tsgo runtime", `Version ${manifest.runtime.tsgo}`, facts.executables.tsgo.output, "Restore the local @typescript/native-preview install; do not use bunx or a global compiler.")
-  for (const name of ["opencode", "agy", "devin"] as const) {
-    const expected = manifest.artifacts[name]
-    const observed = facts.executables[name]
-    const remedy = "Stop downstream probes; verify the selected artifact and official version evidence, then explicitly align pins/references/bundles and invalidate prior evidence. Never auto-update."
-    compare(`${name} version`, expected.versionOutput, observed.output, remedy)
-    const versionPattern = name === "opencode" ? /^opencode v(\S+)$/ : name === "devin" ? /^devin (\S+)(?: .*?)?$/ : /^(\S+)$/
-    compare(`${name} detected version`, expected.version, fromFact(observed.output, output => required(output.match(versionPattern)?.[1], "recognized --version output")), remedy)
-    for (const key of ["sha256", "platform", "realpath"] as const) {
-      const expectedValue = key === "realpath" ? expandHomePath(expected.realpath, ctx) : expected[key]
-      compare(`${name} ${key}`, expectedValue, fromFact(observed.identity, i => i[key]), remedy)
+  if (!depsOnly) {
+    for (const name of ["opencode", "agy", "devin"] as const) {
+      const expected = manifest.artifacts[name]
+      const observed = facts.executables[name]
+      const remedy = "Stop downstream probes; verify the selected artifact and official version evidence, then explicitly align pins/references/bundles and invalidate prior evidence. Never auto-update."
+      compare(`${name} version`, expected.versionOutput, observed.output, remedy)
+      const versionPattern = name === "opencode" ? /^opencode v(\S+)$/ : name === "devin" ? /^devin (\S+)(?: .*?)?$/ : /^(\S+)$/
+      compare(`${name} detected version`, expected.version, fromFact(observed.output, output => required(output.match(versionPattern)?.[1], "recognized --version output")), remedy)
+      for (const key of ["sha256", "platform", "realpath"] as const) {
+        const expectedValue = key === "realpath" ? expandHomePath(expected.realpath, ctx) : expected[key]
+        compare(`${name} ${key}`, expectedValue, fromFact(observed.identity, i => i[key]), remedy)
+      }
     }
   }
   compare("host baseline", manifest.host.version, known(manifest.artifacts.opencode.version), "Correct contradictory approved baseline metadata.")
@@ -260,17 +326,19 @@ function evaluate(manifest: DevelopmentBaseline, facts: Observation): Check[] {
     if (["@opencode/plugin", "@opencode/client", "@opencode/theme"].includes(name)) compare(`${name} host alignment`, manifest.host.version, known(expected), "Align the SDK/client/theme baseline to the selected host release.")
   }
   compare("tsgo package baseline", manifest.runtime.tsgo, known(manifest.dependencies["@typescript/native-preview"] ?? "unknown"), "Keep compiler package and executed compiler provenance separate and aligned.")
-  compare("antigravity-acp sha256", manifest.selectedAcp.sha256, fromFact(facts.acp, i => i.sha256), "Select the approved ACP artifact; agy CLI is not an ACP substitute. Do not install or probe automatically.")
   compare("antigravity-acp source selection", manifest.selectedAcp.version, facts.acpSelection, "Align the approved source selection before trusting the candidate; installed is not activated.")
-  for (const key of ["platform", "realpath"] as const) {
-    const expectedValue = key === "realpath" ? expandHomePath(manifest.selectedAcp.realpath, ctx) : manifest.selectedAcp[key]
-    compare(`antigravity-acp ${key}`, expectedValue, fromFact(facts.acp, i => i[key]), "Select the approved ACP artifact identity; never substitute the CLI companion.")
-  }
-  for (const companion of manifest.selectedAcp.companions) {
-    const observed = facts.acpCompanions[companion.name]!
-    for (const key of ["sha256", "realpath"] as const) {
-      const expectedValue = key === "realpath" ? expandHomePath(companion.realpath, ctx) : companion[key]
-      compare(`antigravity-acp ${companion.name} ${key}`, expectedValue, fromFact(observed, i => i[key]), "Restore the approved ACP bundle identity; a matching PAR alone does not attest its helper bytes.")
+  if (!depsOnly) {
+    compare("antigravity-acp sha256", manifest.selectedAcp.sha256, fromFact(facts.acp, i => i.sha256), "Select the approved ACP artifact; agy CLI is not an ACP substitute. Do not install or probe automatically.")
+    for (const key of ["platform", "realpath"] as const) {
+      const expectedValue = key === "realpath" ? expandHomePath(manifest.selectedAcp.realpath, ctx) : manifest.selectedAcp[key]
+      compare(`antigravity-acp ${key}`, expectedValue, fromFact(facts.acp, i => i[key]), "Select the approved ACP artifact identity; never substitute the CLI companion.")
+    }
+    for (const companion of manifest.selectedAcp.companions) {
+      const observed = facts.acpCompanions[companion.name]!
+      for (const key of ["sha256", "realpath"] as const) {
+        const expectedValue = key === "realpath" ? expandHomePath(companion.realpath, ctx) : companion[key]
+        compare(`antigravity-acp ${companion.name} ${key}`, expectedValue, fromFact(observed, i => i[key]), "Restore the approved ACP bundle identity; a matching PAR alone does not attest its helper bytes.")
+      }
     }
   }
   if (!facts.hasAgentSkills) {
@@ -298,18 +366,20 @@ function evaluate(manifest: DevelopmentBaseline, facts: Observation): Check[] {
 function main() {
   const options = new Map<string, string>()
   let asJson = false
+  let depsOnly = false
   for (let i = 2; i < process.argv.length; i++) {
     const arg = process.argv[i]!
     if (arg === "--json") { asJson = true; continue }
+    if (arg === "--deps-only") { depsOnly = true; continue }
     if (!["--root", "--host", "--tsgo", "--agy", "--devin", "--acp", "--source"].includes(arg)) throw new Error(`unknown argument: ${arg}`)
     const value = process.argv[++i]
     if (!value || value.startsWith("--") || options.has(arg.slice(2))) throw new Error(`missing or duplicate value: ${arg}`)
     options.set(arg.slice(2), value)
   }
-  const root = resolve(options.get("root") ?? dirname(dirname(import.meta.path)))
+  const root = resolve(options.get("root") ?? dirname(dirname(fileURLToPath(import.meta.url))))
   const manifest = developmentBaselineSchema.parse(json(join(root, "scripts/development-baseline.json")))
-  const facts = collect(root, manifest, options)
-  const checks = evaluate(manifest, facts)
+  const facts = collectBaseline(root, manifest, options, { depsOnly })
+  const checks = evaluateBaseline(manifest, facts, { depsOnly })
   const aligned = checks.every(check => check.status === "aligned" || check.status === "skipped")
   const notes = [
     "Alignment only: no compatibility, protocol, catalog, serving-setting, platform-support or UAT proof.",
@@ -319,6 +389,7 @@ function main() {
     `Foreign source verification: unknown (recorded evidence ${manifest.selectedAcp.evidence}; no network or engine contact).`,
     `Selected ${manifest.selectedAcp.line}: recorded version ${manifest.selectedAcp.version}; version not executed/observed by this gate; agy CLI is a separate artifact line. Available official update is unknown offline.`,
     "Bun runtime lockfile freshness: UNKNOWN-ECOSYSTEM (runtime is not a package); stack-bun uses the bun-types lockfile key and a separate runtime axis.",
+    ...(depsOnly ? ["Deps-only mode (--deps-only): local vendor binary identities (opencode, agy, devin, antigravity-acp) and acquisition receipts were skipped."] : []),
     ...(facts.hasAgentSkills ? [] : ["Stack skill bundles: skipped (.agents/skills unavailable in this checkout; freshness and pin checks require a dev checkout)."]),
   ]
   if (asJson) console.log(JSON.stringify({ status: aligned ? "aligned" : "blocked", root, checks, facts, notes }, null, 2))

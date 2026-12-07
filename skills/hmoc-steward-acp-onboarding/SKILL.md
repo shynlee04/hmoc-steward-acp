@@ -1,11 +1,11 @@
 ---
 name: hmoc-steward-acp-onboarding
-description: Install, verify, configure, and troubleshoot hmoc-steward-acp@0.7.0 in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor, and GitHub Copilot.
+description: Install, verify, configure, and troubleshoot hmoc-steward-acp@0.7.1 in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
 ---
 
 # hmoc-steward-acp onboarding
 
-Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp@0.7.0` inside OpenCode V2.
+Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp@0.7.1` inside OpenCode V2 across macOS, Linux, WSL, and Windows.
 
 ## 1. Check prerequisites first (read-only)
 
@@ -15,9 +15,16 @@ Run the built-in prerequisite check without modifying any files:
 npx hmoc-steward-acp --check
 ```
 
-Interpret exit codes accurately:
+For a secret-redacted environment and compatibility report (including a prefilled [Compatibility Conflict link](https://github.com/shynlee04/hmoc-steward-acp/issues/new?template=harness_compat_conflict.yml) only when a genuine host or ACP conflict is found):
+
+```bash
+npx hmoc-steward-acp --diagnostics
+npx hmoc-steward-acp --diagnostics --json
+```
+
+Interpret `--check` exit codes accurately:
 - `0`: OpenCode V2 (`>=2.1.4 <3`) and at least one active Harness executable resolved.
-- `1`: `opencode` is missing from `PATH` or is not a supported V2 release (V1 and V3 are unsupported). Ask the user to install or upgrade OpenCode V2 before continuing.
+- `1`: `opencode` is missing from `PATH` (and `~/.opencode/bin/opencode`) or is not a supported V2 release (V1 and V3 are unsupported). Ask the user to install or upgrade OpenCode V2 before continuing.
 - `2`: OpenCode V2 is present, but none of the five Harnesses resolved (`devin`, `antigravity`, `claude-acp`, `cursor`, `github-copilot`). Ask whether the user wants to install a Harness CLI first or pass `--force` to wire `opencode.json` anyway.
 - `3`: Invalid CLI flags or malformed `opencode.json` / `opencode.jsonc`.
 
@@ -27,7 +34,7 @@ Ask the user whether they want a global or project-local installation:
 
 - **Global OpenCode install (recommended):**
   ```bash
-  opencode plugin add hmoc-steward-acp@0.7.0
+  opencode plugin add hmoc-steward-acp@0.7.1
   ```
   Or wire `~/.config/opencode/opencode.json` with the installer:
   ```bash
@@ -41,6 +48,7 @@ Ask the user whether they want a global or project-local installation:
   - `--scope global|project`
   - `--project [dir]` (wires `<dir>/opencode.json`)
   - `--spec <spec>` (custom package spec when requested)
+  - `--diagnostics [--json]` (redacted diagnostic report)
   - `--force` (wire `opencode.json` even when no Harness CLI is detected)
   - `--version`
 
@@ -76,10 +84,11 @@ Only add `options.harnesses.<id>` when the user needs an explicit binary overrid
 ```
 
 Option rules:
-- Allowed keys inside `harnesses.<id>`: `bin`, `bridge` (`boolean | "same-provider" | "same-provider-auto"`, default `true`), and `runtimeVariant` (`"cli" | "language-server"` for `github-copilot`).
+- Active keys inside `harnesses.<id>`: `bin`, `bridge` (`boolean | "same-provider" | "same-provider-auto"`, default `true`), and `runtimeVariant` (`"cli" | "language-server"` for `github-copilot`).
+- `harnesses["grok-build"]` and `harnesses.grok` alias to `harnesses.cursor`.
 - `harnesses.claude` is deprecated (maps to `harnesses["claude-acp"]` with a warning).
-- `harnesses.<id>.models` is retired (logs a warning and is ignored).
-- Any other key inside `harnesses.<id>` refuses plugin load by name.
+- `harnesses.<id>.models` and unknown future non-retired keys log a warning and are ignored.
+- Retired keys (such as permission-bypass or model/thinking keys) and conflicting alias binary overrides still refuse plugin load by name.
 
 ## 4. Verify in OpenCode TUI or Desktop GUI
 
@@ -89,18 +98,19 @@ After wiring `opencode.json`, instruct the user to reload OpenCode configuration
 - **Desktop GUI:** Open **Settings** > **ACP Harnesses**.
 - **Sign-in per Harness:**
   - `devin`: `devin auth login`
-  - `antigravity`: `agy` sign-in, ACP `authenticate`, or `/connect`
+  - `antigravity`: `agy` sign-in, ACP `authenticate`, `GEMINI_API_KEY`, or `/connect`
   - `claude-acp`: `claude auth login` or `ANTHROPIC_API_KEY`
-  - `cursor`: `cursor-agent login` or `CURSOR_API_KEY`
-  - `github-copilot-acp`: GitHub Copilot OAuth or `COPILOT_GITHUB_TOKEN` / `GITHUB_TOKEN`
+  - `cursor` (Cursor / Grok Build): `grok login`, `cursor-agent login`, `XAI_API_KEY`, or `CURSOR_API_KEY`
+  - `github-copilot-acp`: GitHub Copilot OAuth or `COPILOT_GITHUB_TOKEN` / `GITHUB_TOKEN` (Free accounts without concrete models display **Auto / Account default** under `nd-delegate`)
 
 If the user is testing with the free `opencode/big-pickle` model, warn them explicitly: prompts and file context sent through `opencode/big-pickle` may be logged and retained by the endpoint provider, so they must not send proprietary, confidential, or secret code or credentials while using it.
 
 ## 5. Troubleshoot common issues
 
-- **Provider lists only `nd-delegate`:** Verify vendor sign-in, verify the executable resolves, and confirm `HMOC_STEWARD_STARTUP_DISCOVERY` is not `off`.
-- **`provider-collision` error:** Another plugin already registered that provider ID in the workspace; disable the conflicting plugin.
-- **Explicit `bin` or env override fails:** Fix or remove the invalid override (`DEVIN_BIN`, `AGY_ACP_BIN`, `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `CURSOR_AGENT_BIN`, `COPILOT_ACP_BIN`, or `harnesses.<id>.bin`), because explicit overrides never fall back.
+- **Provider lists only `nd-delegate`:** If labeled **Auto / Account default** (such as Free GitHub Copilot `1.0.121`), the account is signed in and ready to use. Otherwise verify vendor sign-in, verify the executable resolves, and confirm `HMOC_STEWARD_STARTUP_DISCOVERY` is not `off`.
+- **`provider-collision` error:** Another plugin already registered that provider ID in the workspace. Only the colliding Harness is skipped while the other Harnesses stay active; disable the conflicting plugin or run `npx hmoc-steward-acp --diagnostics`.
+- **Permissions and `Allow always`:** OpenCode rules govern all foreign asks (including subagent approvals). Choosing **Allow always** saves exact single shell commands (no wildcards) and web origins (`https://host/*`) per project in OpenCode when OpenCode's save policy allows it.
+- **Explicit `bin` or env override fails:** Fix or remove the invalid override (`DEVIN_BIN`, `AGY_ACP_BIN`, `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `CURSOR_AGENT_BIN` / `GROK_AGENT_BIN`, `COPILOT_ACP_BIN`, or `harnesses.<id>.bin`), because explicit overrides never fall back.
 - **Disable without uninstalling:** Add the frozen plugin ID removal selector to `opencode.json`:
   ```json
   { "plugins": ["-hivemind-steward-oc-devin"] }

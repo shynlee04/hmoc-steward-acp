@@ -83,6 +83,7 @@ export interface NativeIntegrationBridge {
 
 export interface NativeIntegrationBridgeDeps {
   readonly profiles: readonly HarnessProfile[]
+  readonly isExcluded?: (harnessId: string) => boolean
   readonly integration?: Partial<IntegrationDomain>
   readonly credential?: Partial<CredentialDomain>
   readonly storage: AuthStateStorage
@@ -116,10 +117,11 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
   const connectSecrets = new Map<string, Readonly<Record<string, string>>>()
   let disposed = false
 
+  const isExcluded = (harnessId: string): boolean => deps.isExcluded?.(harnessId) === true
   const connectCacheKey = (harnessId: string, accountId: string): string => `${harnessId}\0${accountId}`
   const harnessPrefix = (harnessId: string): string => `${harnessId}\0`
   const resolvedAccountEnv = (harnessId: string, accountId: string): Readonly<Record<string, string>> | undefined =>
-    connectSecrets.get(connectCacheKey(harnessId, accountId))
+    isExcluded(harnessId) ? undefined : connectSecrets.get(connectCacheKey(harnessId, accountId))
 
   const journalFailure = (row: Record<string, unknown>, error: unknown): void => {
     try {
@@ -213,11 +215,6 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
         },
         label: (cred) => stringProp(cred.metadata, "stewardLabel"),
       })
-      editor.method.update({
-        integrationID: profile.provider,
-        method: { id: EXTERNAL_METHOD_ID, type: "external", label: "Use vendor CLI login (agy)" },
-      })
-      return
     }
 
     const cliCommand = profile.launch.defaultCommand ?? profile.id
@@ -238,7 +235,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
   let transformRegistration: { dispose(): void | Promise<void> } | undefined
   if (typeof integration?.transform === "function") {
     transformRegistration = await integration.transform((editor) => {
-      for (const profile of deps.profiles) registerHarnessIntegration(editor, profile)
+      for (const profile of deps.profiles) if (!isExcluded(profile.id)) registerHarnessIntegration(editor, profile)
     })
   }
 
@@ -282,7 +279,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
   }
 
   const reconcileHarnessLocked = async (harnessId: string, preferOpenCodeActive = false): Promise<void> => {
-    if (disposed || integration === undefined) return
+    if (disposed || integration === undefined || isExcluded(harnessId)) return
     const profile = profileByHarness.get(harnessId)
     if (profile === undefined) return
     const info = await fetchIntegrationInfo(profile.provider)
@@ -406,10 +403,13 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
   }
 
   const reconcileHarness = (harnessId: string, preferOpenCodeActive = false): Promise<void> =>
-    withAuthHarnessLock(deps.storage, harnessId, () => reconcileHarnessLocked(harnessId, preferOpenCodeActive))
+    isExcluded(harnessId)
+      ? Promise.resolve()
+      : withAuthHarnessLock(deps.storage, harnessId, () => reconcileHarnessLocked(harnessId, preferOpenCodeActive))
 
   const reconcileAll = async (): Promise<void> => {
     for (const profile of deps.profiles) {
+      if (isExcluded(profile.id)) continue
       await reconcileHarness(profile.id, false).catch((error) => {
         journalFailure({ event: "reconcile-failed", harness: profile.id }, error)
       })
@@ -441,7 +441,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     const credentialId = stringProp(data, "credentialID")
     if (integrationId !== undefined) {
       const profile = profileByProvider.get(integrationId)
-      if (profile === undefined) return false
+      if (profile === undefined || isExcluded(profile.id)) return false
       if (eventType === "credential.switched" && isSuppressedSwitchEcho(integrationId, credentialId)) return true
       await reconcileHarness(profile.id, eventType === "credential.switched")
       return true
@@ -451,7 +451,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
   }
 
   const mirrorSwitchAccount = async (harnessId: string, accountId: string): Promise<void> => {
-    if (disposed || typeof credential?.activate !== "function") return
+    if (disposed || isExcluded(harnessId) || typeof credential?.activate !== "function") return
     const profile = profileByHarness.get(harnessId)
     if (profile === undefined) return
     const doc = await readAuthState(deps.storage, profile.id)

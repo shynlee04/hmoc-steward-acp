@@ -5,6 +5,7 @@ import { type readConsumedStamp, planSeed } from "../native-inputs"
 import type { SwitchVerdict } from "../native-switch"
 import type { NativeScopePolicy, NativeSessionParentage } from "../../core/permission-policy"
 import { observedServingVersion, safeRealPathOf } from "./engine-policy"
+import type { PermissionsFacetAssertion } from "./mode-settings"
 import type { CanonicalHarnessSession, NativeCreationPolicy, OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
 import type { AdmissionBindingCursor, connectAdmissionEngine } from "./admission-engine"
 import { appendSeedBridgeResults, prepareAdmissionSeed } from "./admission-inputs"
@@ -84,6 +85,9 @@ export const mintFreshTrajectoryPipeline = async (
     readonly cursor: AdmissionBindingCursor
     readonly serving: Awaited<ReturnType<typeof connectAdmissionEngine>>
     readonly qualifiesUnrestrictedPin?: (servingEngine: Pick<CanonicalHarnessSession, "provenance">) => boolean
+    readonly derivedRegime?: "delegated" | "asking" | "plan"
+    readonly assertedMode?: string
+    readonly askingPermissionsFacet?: PermissionsFacetAssertion
     readonly preservedBridgeCalls?: readonly string[]
     readonly pauseEffectsMessage?: string
     readonly initialBindingFields?: {
@@ -103,6 +107,7 @@ export const mintFreshTrajectoryPipeline = async (
       priorCursor: input.bound?.consumedInputs ?? [],
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
       requireHistory: input.bound !== undefined,
+      escapeSlashCommands: runtime.options.profile.dialect.escapeSlashCommands === true,
     })
     if (rawSeed.kind === "pause") {
       input.release()
@@ -184,6 +189,9 @@ export const mintFreshTrajectoryPipeline = async (
     ...(input.forkParentSessionID === undefined ? {} : { forkParentSessionID: input.forkParentSessionID }),
     serving: input.serving,
     ...(input.qualifiesUnrestrictedPin === undefined ? {} : { qualifiesUnrestrictedPin: input.qualifiesUnrestrictedPin }),
+    ...(input.derivedRegime === undefined ? {} : { derivedRegime: input.derivedRegime }),
+    ...(input.assertedMode === undefined ? {} : { assertedMode: input.assertedMode }),
+    ...(input.askingPermissionsFacet === undefined ? {} : { askingPermissionsFacet: input.askingPermissionsFacet }),
     ...(input.initialBindingFields === undefined ? {} : { initialBindingFields: input.initialBindingFields }),
   })
   return {

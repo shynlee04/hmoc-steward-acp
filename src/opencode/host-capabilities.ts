@@ -1,4 +1,9 @@
 import type { Plugin } from "@opencode/plugin"
+import {
+  createForeignPermissionMediator,
+  foreignAskRegistryFor,
+  type ForeignPermissionMediator,
+} from "./foreign-permission"
 import { createHostFormBridge, type HostFormBridge, type SessionFormDomain } from "./form-bridge"
 import { createWorkspaceGuard, type WorkspaceGuard, type WorkspaceGuardInput } from "./workspace-guard"
 
@@ -17,6 +22,7 @@ type HostCapabilityDeps<Bridge, Endpoint> = {
     readonly reply?: PermissionReply
     readonly list?: PermissionList
   }) => Bridge
+  readonly createForeignPermissionMediator?: () => ForeignPermissionMediator
   readonly resolveEndpoint: () => Promise<Endpoint | undefined>
   readonly workspace: WorkspaceGuardInput
 }
@@ -30,6 +36,7 @@ type HostCapabilities<Bridge, Endpoint> =
   | {
       readonly kind: "admitted"
       readonly permissionBridge: Bridge
+      readonly foreignPermissionMediator: ForeignPermissionMediator
       readonly formBridge?: HostFormBridge
       readonly resolveEndpoint: () => Promise<EndpointCapability<Endpoint>>
       readonly workspaceGuard: WorkspaceGuard
@@ -53,6 +60,13 @@ export function createHostCapabilities<Bridge extends object, Endpoint extends o
       ...(reply === undefined ? {} : { reply }),
       ...(list === undefined ? {} : { list }),
     }),
+    foreignPermissionMediator:
+      deps.createForeignPermissionMediator?.() ??
+      createForeignPermissionMediator({
+        cwd: deps.workspace.cwd,
+        platform: deps.workspace.platform,
+        registry: foreignAskRegistryFor(deps.workspace.cwd),
+      }),
     ...(formBridge === undefined ? {} : { formBridge }),
     resolveEndpoint: async () => {
       try {

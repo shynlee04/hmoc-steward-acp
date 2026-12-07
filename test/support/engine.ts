@@ -1,9 +1,10 @@
+import { fileURLToPath } from "node:url"
 import { Acp } from "../../src/acp"
 import type { AcpClientCapabilities, AcpEvents, UpdateMeta } from "../../src/acp"
 import { readArtifactIdentity, realPathOf } from "../../src/cross-os-platform"
 import { antigravityDialect, devinDialect, freebuffDialect, type WireDialect } from "../../src/wire-dialect"
 
-export const FAKE_BIN = new URL("../fake-acp.ts", import.meta.url).pathname
+export const FAKE_BIN = fileURLToPath(new URL("../fake-acp.ts", import.meta.url))
 
 export type FakeDialect = "devin" | "antigravity" | "freebuff"
 export const FAKE_DIALECTS: readonly FakeDialect[] = ["devin", "antigravity", "freebuff"]
@@ -37,7 +38,7 @@ export const fakeEngineSpawn =
       // exactly what the lane's acpBinary provenance reports.
       const launched = realPathOf(FAKE_BIN)
       return Acp.spawn({
-        argv: [FAKE_BIN, "acp"],
+        argv: [process.execPath, FAKE_BIN, "acp"],
         cwd: input.cwd,
         autoApprove: false,
         requestTimeoutMs: options.requestTimeoutMs ?? 5_000,

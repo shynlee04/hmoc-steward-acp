@@ -119,6 +119,7 @@ const projectedModelInfo = (
   promptCapabilities: PromptCapabilities | undefined,
   contextLimit: number,
   providerEnabled: boolean,
+  preserveVerifiedRouteName: boolean,
 ): ModelInfo => {
   const denyMode = profile.delegatedMode === "deny"
   const isRoute = row.id === profile.sentinelModel
@@ -126,7 +127,7 @@ const projectedModelInfo = (
     id: Model.ID.make(row.id),
     modelID: Model.ID.make(row.baseModelId),
     providerID: Provider.ID.make(row.providerID),
-    name: isRoute ? FOREIGN_DEFAULT_ROUTE_NAME : row.name,
+    name: isRoute && !preserveVerifiedRouteName ? FOREIGN_DEFAULT_ROUTE_NAME : row.name,
     capabilities: { tools: !denyMode && providerEnabled, input: [...advertisedInputModalities(promptCapabilities)], output: ["text"] },
     variants: row.variants.map((variant) => ({ id: Model.VariantID.make(variant.id) })),
     time: { released: 0 },
@@ -173,8 +174,10 @@ export const createCatalogPublisher = (deps: CatalogPublishDeps): CatalogPublish
     const scopedRows = publication?.evidence?.updates ?? []
     const operatorLimits = deps.catalog?.contextLimits?.()
     const providerEnabled = deps.enabled?.() ?? true
+    const projectedModels = Object.values(projected.models)
+    const preserveVerifiedRouteName = projected.catalogSustainable && projectedModels.length === 1
     publishedLimits.clear()
-    return Object.values(projected.models).map((row) => {
+    return projectedModels.map((row) => {
       const resolved = resolveCatalogContextLimit({
         modelId: row.id,
         scopedRows,
@@ -183,7 +186,7 @@ export const createCatalogPublisher = (deps: CatalogPublishDeps): CatalogPublish
       })
       const contextLimit = resolved?.tokens ?? 0
       publishedLimits.set(row.id, contextLimit)
-      return projectedModelInfo(row, profile, promptCapabilities, contextLimit, providerEnabled)
+      return projectedModelInfo(row, profile, promptCapabilities, contextLimit, providerEnabled, preserveVerifiedRouteName)
     })
   }
   let providerEditor: CatalogProviderEditor | undefined

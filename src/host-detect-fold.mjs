@@ -133,9 +133,9 @@ export const RUNTIME_HARNESS_IDS = Object.freeze([
 // pin (PATH resolution may select another version than the observed one).
 export const DECLARED_ACP_VERSIONS = Object.freeze({
   antigravity: "1.4.3",
-  "claude-acp": "0.114.0",
-  cursor: "2026.12.02",
-  "github-copilot": "1.0.119",
+  "claude-acp": "0.115.0",
+  cursor: "2026.12.04",
+  "github-copilot": "1.0.121",
 })
 
 // Per-harness acp-binary resolution — the same launch contract the
@@ -174,6 +174,7 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
     envOverrideAliases: Object.freeze(["CLAUDE_CODE_ACP"]),
     optionBin: "claude_bin",
     defaultCommand: "claude-agent-acp",
+    configAliases: Object.freeze(["claude"]),
     homeFallback: Object.freeze([
       Object.freeze({ base: "home", relPath: ".local/bin/claude-agent-acp", extensions: Object.freeze([".exe", ".cmd"]) }),
     ]),
@@ -181,10 +182,15 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
   }),
   cursor: Object.freeze({
     envOverride: "CURSOR_AGENT_BIN",
+    envOverrideAliases: Object.freeze(["GROK_AGENT_BIN"]),
     optionBin: "cursor_bin",
     defaultCommand: "cursor-agent",
+    commands: Object.freeze(["cursor-agent", "agent", "grok"]),
+    configAliases: Object.freeze(["grok-build", "grok"]),
     homeFallback: Object.freeze([
       Object.freeze({ base: "home", relPath: ".local/bin/cursor-agent", extensions: Object.freeze([".exe", ".cmd"]) }),
+      Object.freeze({ base: "home", relPath: ".grok/bin/agent-host", extensions: Object.freeze([".exe", ".cmd"]) }),
+      Object.freeze({ base: "home", relPath: ".local/bin/grok", extensions: Object.freeze([".exe", ".cmd"]) }),
     ]),
     managedInstall: false,
   }),

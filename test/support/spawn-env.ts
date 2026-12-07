@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
 
 // MH-25 shared spawn-env harness: the dedicated fixture path, the capture
 // readers and the ambient-env saver/restorer every spawn-boundary test
@@ -9,7 +10,7 @@ import { readFileSync } from "node:fs"
 // spawned `bun` process appending one {"env": process.env} row to the
 // capture file before answering the initialize handshake — the env the
 // boundary actually produced, never a simulated map.
-export const SPAWN_ENV_FIXTURE = new URL("../fixtures/spawn-env/env-capture.ts", import.meta.url).pathname
+export const SPAWN_ENV_FIXTURE = fileURLToPath(new URL("../fixtures/spawn-env/env-capture.ts", import.meta.url))
 
 // Read the last capture row the fixture appended — one row per spawned
 // child, so a test spawning several children into one file reads the

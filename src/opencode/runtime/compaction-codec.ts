@@ -1,3 +1,4 @@
+import type { SessionCompactionResult } from "@opencode/plugin/promise/session"
 import { asPlainRecord } from "../../protocol/plain-record"
 
 export interface StewardCompactionMetadata {
@@ -189,3 +190,39 @@ export const isCompactionSettlementObserved = (
   }
   return doneNotified
 }
+
+export const awaitRaceTimeout = async (promise: Promise<unknown>, ms: number): Promise<boolean> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timedOut = await Promise.race([
+    promise.then(() => false),
+    new Promise<true>((resolve) => {
+      timer = setTimeout(() => resolve(true), ms)
+    }),
+  ])
+  if (timer !== undefined) clearTimeout(timer)
+  return timedOut
+}
+
+export const buildCompactionSyncedResult = (input: {
+  readonly summary: string
+  readonly harness: string
+  readonly foreignSessionID: string
+  readonly pendingInputs: readonly { readonly id: string; readonly text: string }[]
+  readonly contextLimit?: number
+  readonly tokens?: SessionCompactionResult["tokens"]
+}): SessionCompactionResult => ({
+  summary: input.summary,
+  metadata: {
+    source: "native-delegation",
+    fold: "foreign-synced",
+    foreignSessionID: input.foreignSessionID,
+    stewardCompaction: {
+      mode: "in-place",
+      harness: input.harness,
+      foreignSessionID: input.foreignSessionID,
+    },
+    ...(input.pendingInputs.length > 0 ? { pendingInputs: [...input.pendingInputs] } : {}),
+    ...(input.contextLimit === undefined ? {} : { contextLimit: input.contextLimit }),
+  },
+  ...(input.tokens === undefined ? {} : { tokens: input.tokens }),
+})

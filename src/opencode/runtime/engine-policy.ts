@@ -6,6 +6,7 @@ import {
   type GovernedArtifactRefusalVerdict,
 } from "../../core/artifact-upgrade"
 import {
+  type ClassRestrictionFlags,
   type HarnessOwnedPolicyEvidence,
   type HarnessPolicyPin,
   type NativeRestrictionKind,
@@ -48,7 +49,7 @@ export class TrajectoryAdmissionRefusal extends Error {
 export const harnessPolicyEvidenceFor = (input: {
   readonly profile: HarnessProfile
   readonly declaredEvidence: HarnessOwnedPolicyEvidence | undefined
-  readonly explicitRestrictions: ReadonlyMap<string, NativeRestrictionKind>
+  readonly explicitRestrictions: ReadonlyMap<string, NativeRestrictionKind | ClassRestrictionFlags>
   readonly servingEngine: Pick<CanonicalHarnessSession, "provenance">
 }): HarnessOwnedPolicyEvidence | undefined => {
   if (input.declaredEvidence !== undefined) return input.declaredEvidence
@@ -345,7 +346,7 @@ export const verifyServingEngineCoverage = (
     ),
   )
   const servingVerdict = decideScopeAdmission({
-    floor: foreignPermissionFloor(runtime.options.cwd),
+    floor: foreignPermissionFloor(runtime.options.cwd, runtime.crossOsEnv.platform),
     scope,
     frozen,
     coverage: servingCoverage,

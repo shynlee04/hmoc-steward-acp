@@ -6,23 +6,22 @@ import {
   classifyPrimaryAgentTransition,
   evaluateVendorPlanModeStage,
   isPlanAgentScope,
-  withVendorPlanModeCoverage,
+  modeCandidateList,
 } from "../../core/mode-policy"
 import { evaluateGovernedArtifactUpgrade } from "../../core/artifact-upgrade"
 import {
   type NativeRoleScope,
   type NativeSessionParentage,
+  admittedClassRestrictionFlags,
+  classesRequiringAskMediation,
   classifyScopeRoleTransition,
   foreignPermissionFloor,
   effectiveEditRule,
-  type NativeForeignCoverage,
-  withAskingModeCoverage,
-  withBridgeSubagentCoverage,
   decideScopeAdmission,
   effectiveIntentRestrictions,
   harnessPolicyAdmission,
 } from "../../core/permission-policy"
-import { deriveDelegatedMode } from "../../harness-profile"
+import { deriveAskingPosture } from "../../harness-profile"
 import type { CanonicalHarnessSession, OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
 import {
   governedArtifactRefusalMessage,
@@ -36,6 +35,7 @@ import {
 import { bridgeCatalogNow, hasSameProviderCustomAgents, isBridgeEnabled } from "./bridge-grants"
 import { journal } from "./journal"
 import { interruptible, refusalStream } from "./language-stream"
+import { buildScopedCoverage, type PermissionsFacetAssertion } from "./mode-settings"
 import type { ProviderRuntime } from "./state"
 
 export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
@@ -100,37 +100,60 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
   const admissionFloor = foreignPermissionFloor(runtime.options.cwd, runtime.crossOsEnv.platform)
   const modeTransition = classifyPrimaryAgentTransition(ownedBound?.scopePolicy, scope)
   const modeSwitch = input.parentage?.kind !== "child" && modeTransition.kind !== "same-role"
+  const resetRootOnSwitch =
+    input.parentage?.kind !== "child" &&
+    (input.switchCause === "compaction" || input.switchCause === "model")
+  const effectiveFrozen = resetRootOnSwitch ? undefined : ownedBound?.scopePolicy
   const freshIntent =
     scope.kind === "resolved"
       ? { posture: "resolved" as const, agent: scope.agent, rules: scope.rules }
       : { posture: "unestablished" as const }
   const governingIntent =
-    !modeSwitch && ownedBound?.scopePolicy !== undefined
-      ? ownedBound.scopePolicy
+    !modeSwitch && effectiveFrozen !== undefined
+      ? effectiveFrozen
       : freshIntent
   const isChildRoleChange =
     input.parentage?.kind === "child" &&
-    ownedBound?.scopePolicy?.posture === "resolved" &&
+    effectiveFrozen?.posture === "resolved" &&
     scope.kind === "resolved" &&
-    ownedBound.scopePolicy.agent !== scope.agent
+    effectiveFrozen.agent !== scope.agent
   const isChildCandidateTightening =
     isChildRoleChange &&
-    ownedBound?.scopePolicy !== undefined &&
+    effectiveFrozen !== undefined &&
     scope.kind === "resolved" &&
     classifyScopeRoleTransition(
-      ownedBound.scopePolicy,
+      effectiveFrozen,
       { posture: "resolved", agent: scope.agent, rules: scope.rules, denied: [], complete: scope.complete !== false },
       admissionFloor,
     ) === "tightened"
-  const liveAvailableModes =
+  const liveCatalog =
     bound !== undefined && input.switchCause === undefined && runtime.attached.has(bound.foreignSessionID)
-      ? runtime.sessionCatalogs.get(bound.foreignSessionID)?.mode?.availableModeIds
+      ? runtime.sessionCatalogs.get(bound.foreignSessionID)
       : undefined
+  const liveAvailableModes = liveCatalog?.mode?.availableModeIds
+  const permissionMediationAvailable = runtime.options.permissionBridge !== undefined
+  type ResolvedIntentMode =
+    | {
+        readonly kind: "stopped"
+        readonly reason: string
+        readonly agent: string
+        readonly derivation: ReturnType<typeof effectiveEditRule> & { readonly policy: "frozen" | "fresh" }
+        readonly message: string
+      }
+    | {
+        readonly kind: "ok"
+        readonly isPlanTarget: boolean
+        readonly assertedMode: string
+        readonly modeCandidates: readonly string[]
+        readonly derivedRegime: "delegated" | "asking" | "plan"
+        readonly derivation: ReturnType<typeof effectiveEditRule> & { readonly policy: "frozen" | "fresh" }
+        readonly askingPermissionsFacet?: PermissionsFacetAssertion
+      }
   const resolveIntentMode = (
     intent: { readonly posture: "resolved"; readonly agent: string; readonly rules: readonly import("../../core/permission-policy").NativePermissionRule[] } | { readonly posture: "unestablished" },
     availableModes: readonly string[] | undefined,
     policyTag: "frozen" | "fresh",
-  ) => {
+  ): ResolvedIntentMode => {
     const targetPlan = isPlanAgentScope(intent)
     const editRule = effectiveEditRule(intent, admissionFloor)
     const derivation = { ...editRule, policy: policyTag } as const
@@ -138,12 +161,13 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
       const planStage = evaluateVendorPlanModeStage({
         harness: runtime.options.profile.id,
         planMode: runtime.options.profile.planMode,
-        permissionMediationAvailable: runtime.fsCapable && runtime.options.permissionBridge !== undefined,
+        ...(runtime.options.profile.planModes === undefined ? {} : { planModes: runtime.options.profile.planModes }),
+        permissionMediationAvailable: runtime.fsCapable && permissionMediationAvailable,
         ...(availableModes === undefined ? {} : { availableModeIds: availableModes }),
       })
       if (planStage.kind === "refused") {
         return {
-          kind: "stopped" as const,
+          kind: "stopped",
           reason: planStage.reason,
           agent: scope.kind === "resolved" ? scope.agent : roleAgent,
           derivation,
@@ -151,20 +175,25 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
         }
       }
       return {
-        kind: "ok" as const,
+        kind: "ok",
         isPlanTarget: true,
         assertedMode: planStage.planMode,
-        derivedRegime: "plan" as const,
+        modeCandidates: modeCandidateList(runtime.options.profile.planMode, runtime.options.profile.planModes),
+        derivedRegime: "plan",
         derivation,
       }
     }
+    const askClasses =
+      intent.posture === "resolved"
+        ? classesRequiringAskMediation(admittedClassRestrictionFlags(intent.rules, admissionFloor))
+        : []
     const derivedMode = scope.kind === "unknown"
-      ? deriveDelegatedMode("allow", runtime.options.profile)
-      : deriveDelegatedMode(editRule.edit, runtime.options.profile)
+      ? deriveAskingPosture({ edit: "allow", askClasses: [], permissionMediationAvailable: false, profile: runtime.options.profile })
+      : deriveAskingPosture({ edit: editRule.edit, askClasses, permissionMediationAvailable, profile: runtime.options.profile })
     if (derivedMode.kind === "refuse") {
       const agent = scope.kind === "resolved" ? scope.agent : roleAgent
       return {
-        kind: "stopped" as const,
+        kind: "stopped",
         reason: derivedMode.reason,
         agent,
         derivation,
@@ -174,17 +203,19 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
       }
     }
     return {
-      kind: "ok" as const,
+      kind: "ok",
       isPlanTarget: false,
       assertedMode: derivedMode.mode,
+      modeCandidates: derivedMode.modeCandidates,
       derivedRegime: derivedMode.regime,
       derivation,
+      ...(derivedMode.permissionsFacet === undefined ? {} : { askingPermissionsFacet: derivedMode.permissionsFacet }),
     }
   }
   const initialMode = resolveIntentMode(
     isChildCandidateTightening ? freshIntent : governingIntent,
     isChildCandidateTightening ? undefined : liveAvailableModes,
-    isChildCandidateTightening || modeSwitch || ownedBound?.scopePolicy === undefined ? "fresh" : "frozen",
+    isChildCandidateTightening || modeSwitch || effectiveFrozen === undefined ? "fresh" : "frozen",
   )
   if (initialMode.kind === "stopped") {
     release()
@@ -193,7 +224,9 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
   }
   let isPlanTarget = initialMode.isPlanTarget
   let assertedMode = initialMode.assertedMode
+  let modeCandidates = initialMode.modeCandidates
   let derivedRegime: "delegated" | "asking" | "plan" = initialMode.derivedRegime
+  let askingPermissionsFacet = initialMode.askingPermissionsFacet
   const modeDerivation = initialMode.derivation
   const liveBridgeCatalog =
     isBridgeEnabled(runtime.options.bridge) && runtime.options.bridgeCatalog !== undefined
@@ -214,31 +247,24 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     regime: "delegated" | "asking" | "plan",
     mode: string,
     availableModes: readonly string[] | undefined,
-  ) => (coverage: NativeForeignCoverage | undefined): NativeForeignCoverage | undefined => {
-    const withPlan = planTarget
-      ? withVendorPlanModeCoverage(coverage, {
-          harness: runtime.options.profile.id,
-          planMode: runtime.options.profile.planMode,
-          permissionMediationAvailable: runtime.fsCapable && runtime.options.permissionBridge !== undefined,
-          ...(availableModes === undefined ? {} : { availableModeIds: availableModes }),
-        })
-      : coverage
-    return withAskingModeCoverage(
-      withBridgeSubagentCoverage(withPlan, {
-        bridgeOptionEnabled:
-          runtime.options.bridge === true ||
-          runtime.options.bridge === "same-provider" ||
-          autoBridgeReady,
-        grantEnabled: ownedBound === undefined || ownedBound.bridge?.enabled === true,
-      }),
-      regime === "asking" ? { harness: runtime.options.profile.id, mode } : undefined,
-    )
-  }
+    permissionsFacet: PermissionsFacetAssertion | undefined,
+  ) =>
+    buildScopedCoverage(runtime, {
+      planTarget,
+      regime,
+      mode,
+      availableModes,
+      liveCatalog,
+      permissionsFacet,
+      autoBridgeReady,
+      grantEnabled: ownedBound === undefined || ownedBound.bridge?.enabled === true,
+    })
   let scopedCoverage = makeScopedCoverage(
     isPlanTarget,
     derivedRegime,
     assertedMode,
     isChildCandidateTightening ? undefined : liveAvailableModes,
+    askingPermissionsFacet,
   )
   const pinnedLaunch =
     ownedBound !== undefined && input.switchCause === undefined
@@ -270,7 +296,7 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
   const verdict = decideScopeAdmission({
     floor: admissionFloor,
     scope,
-    frozen: ownedBound?.scopePolicy,
+    frozen: effectiveFrozen,
     coverage: scopedCoverage(effectiveCoverage),
     delegatedMode: assertedMode,
     harness: runtime.options.profile.id,
@@ -303,9 +329,11 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     }
     isPlanTarget = rotatedMode.isPlanTarget
     assertedMode = rotatedMode.assertedMode
+    modeCandidates = rotatedMode.modeCandidates
     derivedRegime = rotatedMode.derivedRegime
+    askingPermissionsFacet = rotatedMode.askingPermissionsFacet
     effectiveModeDerivation = rotatedMode.derivation
-    scopedCoverage = makeScopedCoverage(isPlanTarget, derivedRegime, assertedMode, undefined)
+    scopedCoverage = makeScopedCoverage(isPlanTarget, derivedRegime, assertedMode, undefined, askingPermissionsFacet)
     effectivePinnedLaunch = undefined
     effectiveRequestedAccountId = activeAuthAccountId
     if (pinnedLaunch !== undefined || requestedAccountId !== activeAuthAccountId) {
@@ -451,6 +479,9 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     roleAgent,
     scope,
     assertedMode,
+    modeCandidates,
+    derivedRegime,
+    ...(askingPermissionsFacet === undefined ? {} : { askingPermissionsFacet }),
     modeDerivation: effectiveModeDerivation,
     scopedCoverage,
     preparedLaunch,

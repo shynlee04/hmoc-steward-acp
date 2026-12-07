@@ -1,11 +1,5 @@
-// Pre-turn catalog discovery (REQ-HM-05/06): the bounded startup owner that
-// observes a Harness's own session/new catalog before the first model prompt.
-// It reuses the proven doctor probe primitives, keeps one single-flight run
-// per normalized scope (Harness, artifact stamp, auth epoch, workspace),
-// writes scope-stamped CatalogEvidence only from a real carrier,
-// and records an honest receipt for every attempted outcome. It never sends a
-// prompt, starts a task or sign-in, passes MCP servers or writes a binding. It
-// attempts to close every owned engine and records teardown failures.
+// Pre-turn catalog discovery (REQ-HM-05/06): bounded startup observation of
+// session/new catalogs with zero prompts, sign-ins, MCP servers, or bindings.
 import type { ConfigOption, McpServerEntry, NewSessionResult } from "../acp"
 import { acpErrorFacts, catalogFacetFromMetadata, extractCarrierCatalogMetadata, extractCatalogFacetEvidence, findCatalogFacet } from "../acp-session-core"
 import type { EffortProfile } from "../acp-session-core"
@@ -99,14 +93,14 @@ interface SessionCatalogSnapshot {
   readonly currentMode: string | null
   readonly thinking: readonly string[]
   readonly currentThinking: string | null
+  readonly permissions: readonly string[]
+  readonly currentPermissions: string | null
+  readonly sessionAuthVerified: boolean
   readonly catalog?: CatalogMetadata
   readonly vendorCatalog?: SessionVendorCatalog
   readonly vendorCatalogStatus?: NewSessionResult["vendorCatalogStatus"]
 }
 
-// Facet resolution is the shared semantic lookup (MH-28): model and mode
-// by their semantic ids/categories, effort through the profile's declared
-// `effortOptionIds` then the wire category — no literal option ids here.
 const optionChoices = (option: ConfigOption | undefined): readonly string[] =>
   (option?.options ?? []).map((choice) => choice.value).filter((value) => value.length > 0)
 
@@ -115,14 +109,12 @@ export const extractSessionCatalog = (
   observedAt: string,
   profile?: EffortProfile,
 ): SessionCatalogSnapshot => {
-  // The top-level `_meta["freebuff/catalog"]` carrier is catalog evidence
-  // when configOptions omits the model facet (FB-03/E): the probe learns
-  // the same semantics the driver does, through the shared seam.
   const carrierCatalog = extractCarrierCatalogMetadata(session._meta)
   const modelOpt = findCatalogFacet(session.configOptions, "model")
   const modelFacet = extractCatalogFacetEvidence(modelOpt)
   const synthesized = modelFacet === undefined && carrierCatalog !== undefined ? catalogFacetFromMetadata(carrierCatalog) : undefined
   const thinkingOpt = findCatalogFacet(session.configOptions, "effort", profile)
+  const permissionsOpt = findCatalogFacet(session.configOptions, "permissions", profile)
   const modeOpt = findCatalogFacet(session.configOptions, "mode")
   const modesFromState = (session.modes?.availableModes ?? [])
     .map((entry) => entry.id)
@@ -139,6 +131,9 @@ export const extractSessionCatalog = (
     currentMode,
     thinking: optionChoices(thinkingOpt),
     currentThinking: thinkingOpt?.currentValue ?? null,
+    permissions: optionChoices(permissionsOpt),
+    currentPermissions: permissionsOpt?.currentValue ?? null,
+    sessionAuthVerified: session.sessionId.trim() !== "",
     ...(catalog === undefined ? {} : { catalog }),
     ...(session.vendorCatalog === undefined ? {} : { vendorCatalog: session.vendorCatalog }),
     ...(session.vendorCatalogStatus === undefined ? {} : { vendorCatalogStatus: session.vendorCatalogStatus }),
@@ -163,9 +158,6 @@ export const buildScopedCatalogEvidence = (input: {
     source: "session/new",
     observedAt: catalog.observedAt,
     foreignSessionID: catalog.foreignSessionID,
-    // The probe knows the complete scope — stamp the row with it so a
-    // document restamped to another scope keeps this observation honestly
-    // partitioned in the tail (MH-28 S-2/P-5).
     harness,
     acpBinary: stamp,
     authEpoch,
@@ -176,7 +168,11 @@ export const buildScopedCatalogEvidence = (input: {
     ...(catalog.thinking.length > 0 || catalog.currentThinking !== null
       ? { thinking: { choices: [...catalog.thinking], ...(catalog.currentThinking === null ? {} : { current: catalog.currentThinking }) } }
       : {}),
+    ...(catalog.permissions.length > 0 || catalog.currentPermissions !== null
+      ? { permissions: { choices: [...catalog.permissions], ...(catalog.currentPermissions === null ? {} : { current: catalog.currentPermissions }) } }
+      : {}),
     ...(catalog.vendorCatalog === undefined ? {} : { vendorCatalog: catalog.vendorCatalog }),
+    ...(catalog.sessionAuthVerified ? { sessionAuthVerified: true } : {}),
   }
   return {
     v: 1,
@@ -191,9 +187,9 @@ export const buildScopedCatalogEvidence = (input: {
     ...(catalog.currentMode === null ? {} : { currentMode: catalog.currentMode }),
     thinking: [...catalog.thinking],
     ...(catalog.currentThinking === null ? {} : { currentThinking: catalog.currentThinking }),
-    // The doc-level catalog mirrors the freshest observation's validated
-    // model-facet metadata only — a complete session/new carrying no
-    // catalog supersedes the prior doc's, never preserves it.
+    ...(catalog.permissions.length > 0 ? { permissions: [...catalog.permissions] } : {}),
+    ...(catalog.currentPermissions === null ? {} : { currentPermissions: catalog.currentPermissions }),
+    ...(catalog.sessionAuthVerified ? { sessionAuthVerified: true } : {}),
     ...(catalog.catalog === undefined ? {} : { catalog: catalog.catalog }),
     updates: [...priorUpdates, row].slice(-8),
   }
@@ -202,18 +198,10 @@ export const buildScopedCatalogEvidence = (input: {
 // --- Discovery receipt ------------------------------------------------------
 
 export type CatalogDiscoveryOutcome =
-  | "observed"
-  | "no-catalog"
-  | "auth-required"
-  | "launch-unresolved"
-  | "timeout"
-  | "failed"
+  | "observed" | "no-catalog" | "auth-required" | "launch-unresolved" | "timeout" | "failed"
 
 export type CatalogDiscoveryTeardown =
-  | "session-closed+process-closed"
-  | "process-closed"
-  | "not-spawned"
-  | "close-failed"
+  | "session-closed+process-closed" | "process-closed" | "not-spawned" | "close-failed"
 
 // Diagnostic only: a receipt never contributes a provider model row. Rows come
 // exclusively from the validated CatalogEvidence written from the same launch
@@ -488,17 +476,35 @@ const raceAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =>
     )
   })
 
+const URL_IN_TEXT_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"`)\]]+/gi
+const URL_SENSITIVE_PARAM_RE =
+  /(?:^|[_-])(?:token|key|secret|auth|password|passwd|pwd|sig|signature|credential|cred|session|sessionid|sid|jwt|bearer|code|oauth|apikey|api_key|access_token|refresh_token|id_token|client_secret|private_key)$|(?:access|refresh|id|auth|session|api|client|private)(?:Token|Key|Secret|Id|Signature|Credential)$|^(?:x-amz-(?:security-token|signature|credential))$/i
+
+const safeDecodeParamKey = (key: string): string => {
+  try { return decodeURIComponent(key) } catch { return key }
+}
+
+const scrubUrlSecrets = (text: string): string =>
+  text.replace(URL_IN_TEXT_RE, (raw) =>
+    raw
+      .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#\s]+@/i, "$1")
+      .replace(/([?&#])([^=&#\s]+)=([^&#\s]*)/g, (full, sep: string, key: string) =>
+        URL_SENSITIVE_PARAM_RE.test(safeDecodeParamKey(key).trim()) || URL_SENSITIVE_PARAM_RE.test(key.trim())
+          ? `${sep}${key}=REDACTED`
+          : full,
+      ),
+  )
+
 const errorDetail = (error: unknown): string => {
-  const message = error instanceof Error ? error.message : String(error)
+  const message = scrubUrlSecrets(error instanceof Error ? error.message : String(error))
   const normalized = message.replace(/\s+/g, " ").trim()
   return normalized.length > 300 ? `${normalized.slice(0, 297)}...` : normalized
 }
 
 const carrierPresent = (catalog: SessionCatalogSnapshot): boolean =>
-  catalog.models.length > 0 ||
-  catalog.currentModel !== null ||
-  catalog.catalog !== undefined ||
-  (catalog.vendorCatalog?.availableModelIds.length ?? 0) > 0
+  catalog.models.length > 0 || catalog.currentModel !== null || catalog.modes.length > 0 ||
+  catalog.permissions.length > 0 || catalog.currentPermissions !== null ||
+  catalog.catalog !== undefined || (catalog.vendorCatalog?.availableModelIds.length ?? 0) > 0
 
 const outcomeOfError = (error: unknown, deadline: DeadlineState): CatalogDiscoveryOutcome => {
   if (deadline.timedOut) return "timeout"
@@ -521,12 +527,8 @@ interface ProbeOwnership {
 }
 
 const newProbeOwnership = (): ProbeOwnership => ({
-  engineClosed: false,
-  spawnAttempted: false,
-  spawnRejected: false,
-  spawnUnconfirmed: false,
-  sessionClosed: false,
-  closeFailure: false,
+  engineClosed: false, spawnAttempted: false, spawnRejected: false,
+  spawnUnconfirmed: false, sessionClosed: false, closeFailure: false,
 })
 
 interface CatalogProbeRun {

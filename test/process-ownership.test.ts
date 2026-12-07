@@ -700,7 +700,7 @@ describe("process-ownership — record-only reaps and win32 record shapes (MH-46
     const ownership = createProcessOwnership({
       dataDir: dir,
       runId: "run-win",
-      ctx: { platform: "win32" },
+      ctx: { platform: "win32", env: { SystemRoot: "C:\\Windows" } },
       report: () => { },
       ops: {
         probePid: (pid) => (pid === 4242 && leaderAlive ? "alive" : "dead"),
@@ -723,7 +723,7 @@ describe("process-ownership — record-only reaps and win32 record shapes (MH-46
     const file = recordFile(dir, record)
 
     const receipt = await ownership.reapOwnedProcess({ record }, { graceMs: 200, settleMs: 100 })
-    expect(taskkills).toEqual([["taskkill", "/PID", "4242", "/T"]])
+    expect(taskkills).toEqual([["C:\\Windows\\System32\\taskkill.exe", "/PID", "4242", "/T"]])
     expect(groupSignals).toEqual([])
     expect(pidSignals).toEqual([])
     expect(receipt).toEqual({ cleared: true, escalated: false, survivors: [] })

@@ -1,10 +1,17 @@
 import type { ArtifactIdentity } from "../cross-os-platform"
 import { catalogBinaryStampEqual, type CatalogBinaryStamp } from "./catalog-evidence"
+import {
+  evaluateAskingCoverageSupport,
+  foreignToolKindHostAction,
+  harnessPermissionMetadataFor,
+  NATIVE_NON_SPLIT_KINDS,
+} from "./harness-permission-config"
 import { isPrimaryAgentModeSwitch } from "./mode-policy"
 import {
-  admittedRestrictedClasses,
+  admittedClassRestrictionFlags,
   assertNever,
   scopeRuleEffect,
+  type ClassRestrictionFlags,
   type ForeignPermissionFloor,
   type NativePermissionRule,
   type NativeRestrictionKind,
@@ -21,24 +28,60 @@ import {
 
 export { wildcardMatch as scopeWildcardMatch } from "../host-wildcard-match.mjs"
 export {
+  evaluateAskingCoverageSupport,
+  foreignToolKindHostAction,
+  HARNESS_PERMISSION_METADATA,
+  harnessPermissionMetadataFor,
+  INTERACTIVE_ASK_CLASSES,
+  isRejectedAskingMode,
+  isStockDefaultHostEnvRule,
+  NATIVE_NON_SPLIT_KINDS,
+  STOCK_DEFAULT_HOST_ENV_TRIPLET,
+  stripStockDefaultHostEnvRules,
+  type AskingCoverageSupportVerdict,
+  type HarnessAskingPosture,
+  type HarnessPermissionMetadata,
+  type HarnessPermissionsFacetConfig,
+} from "./harness-permission-config"
+export {
+  extractPatchPaths,
+  normalizeForeignPermissionCall,
+  validateAndNormalizePathOperand,
+  type ForeignPermissionCallInput,
+  type ForeignPermissionSpellings,
+  type NormalizedExternalPath,
+  type NormalizedForeignPermissionCall,
+  type PermissionRefusalReason,
+  type ValidatedPathOperand,
+} from "./permission-action"
+export {
+  admittedClassRestrictionFlags,
   assertNever,
   decideForeignPermission,
+  decideProtectedAnchor,
   effectiveEditRule,
   effectiveIntentRestrictions,
+  explicitClassRestrictionFlags,
   explicitRestrictedActionClasses,
   foreignPermissionFloor,
+  hasExplicitNarrowProtectedAnchorAllow,
   PROTECTED_PERMISSION_ANCHORS,
   restrictedActionClasses,
+  restrictedClassFlags,
   scopeRuleEffect,
 } from "./permission-coverage"
 export {
+  classesRequiringAskMediation,
   classifyScopeRoleTransition,
+  coveredChannelIds,
   narrowChildSessionPermissions,
+  uncoveredRestrictions,
   type NativeForeignCoverage,
   type NativeForeignCoverageChannel,
   type PlainPermissionRule,
 } from "./permission-narrowing"
 export type {
+  ClassRestrictionFlags,
   EffectiveEditRule,
   ForeignPermissionDecision,
   ForeignPermissionFloor,
@@ -98,8 +141,8 @@ export const harnessPolicyAdmission = (input: {
   readonly evidence: HarnessOwnedPolicyEvidence | undefined
   readonly engineStamp: CatalogBinaryStamp | undefined
   readonly target: { readonly kind: "new" } | { readonly kind: "binding"; readonly pin: HarnessPolicyPin | undefined }
-  readonly explicitRestrictions: ReadonlyMap<string, NativeRestrictionKind>
-  readonly admittedRestrictions: ReadonlyMap<string, NativeRestrictionKind>
+  readonly explicitRestrictions: ReadonlyMap<string, NativeRestrictionKind | ClassRestrictionFlags>
+  readonly admittedRestrictions: ReadonlyMap<string, NativeRestrictionKind | ClassRestrictionFlags>
 }): HarnessPolicyAdmission => {
   const { harness, evidence, engineStamp, target } = input
   const measured = evidence !== undefined && evidence.evidence.trim() !== "" && evidence.harness === harness
@@ -195,22 +238,6 @@ export const mergeEffectivePermissionRules = (
   return [...taggedAgent, ...taggedSession]
 }
 
-export const foreignToolKindHostAction = (kind: unknown, permissionPrefix: string): string => {
-  const ACTIONS: Record<string, string> = {
-    execute: "shell",
-    read: "read",
-    search: "grep",
-    fetch: "webfetch",
-    edit: "edit",
-    write: "edit",
-    delete: "edit",
-    move: "edit",
-  }
-  const name = typeof kind === "string" && kind.length > 0 ? kind : undefined
-  if (name === undefined) return `${permissionPrefix}tool`
-  return ACTIONS[name.toLowerCase()] ?? `${permissionPrefix}${name}`
-}
-
 export type ForeignPermissionActionClass =
   | { readonly kind: "mcp"; readonly action: string; readonly resources: readonly string[]; readonly op: "other" }
   | { readonly kind: "url"; readonly action: "webfetch"; readonly resources: readonly string[]; readonly op: "other" }
@@ -237,8 +264,6 @@ const validatedMcpToken = (raw: string | undefined): string | undefined => {
   if (trimmed === "" || DISALLOWED_MCP_TOKEN_CHARS.test(trimmed)) return undefined
   return trimmed
 }
-
-export const NATIVE_NON_SPLIT_KINDS: ReadonlySet<string> = new Set(["execute", "read", "search", "edit", "write", "delete", "move"])
 
 export const classifyForeignPermissionAction = (input: {
   readonly kind: unknown
@@ -302,26 +327,50 @@ export const foreignEffectVerdict = (
   }
 }
 
-// Vendor edit asks in the asserted asking mode reach the host's permission card.
-// Vendor behavior remains unproven until observed live.
+export interface AskingModeCoverageInput {
+  readonly harness: string
+  readonly mode: string
+  readonly actions?: readonly string[]
+  readonly availableModeIds?: readonly string[]
+  readonly permissionsFacet?: { readonly id: string; readonly value: string }
+  readonly permissionMediationAvailable?: boolean
+  readonly denyInterception?: boolean
+}
+
+// Only verified non-auto-approving, non-Q&A asking postures (or Copilot `allow_all: "off"`)
+// contribute host-owned ask mediation coverage.
 export const withAskingModeCoverage = (
   coverage: NativeForeignCoverage | undefined,
-  asking: { readonly harness: string; readonly mode: string } | undefined,
-): NativeForeignCoverage | undefined =>
-  asking === undefined
-    ? coverage
-    : {
-        channels: [
-          ...(coverage?.channels ?? []),
-          {
-            id: "asking-mode",
-            actions: ["edit"],
-            askMediation: "host-owned",
-            evidence: `${asking.harness} asserted asking mode ${asking.mode}: foreign edits raise session/request_permission, mediated by the host card (vendor behaviour unproven until observed live)`,
-          },
-        ],
-        ...(coverage?.notes === undefined ? {} : { notes: coverage.notes }),
-      }
+  asking: AskingModeCoverageInput | undefined,
+): NativeForeignCoverage | undefined => {
+  if (asking === undefined) return coverage
+  const meta = harnessPermissionMetadataFor(asking.harness)
+  const permissionsFacetValue =
+    meta?.permissionsFacet !== undefined && asking.permissionsFacet?.id === meta.permissionsFacet.id
+      ? asking.permissionsFacet.value
+      : undefined
+  const verdict = evaluateAskingCoverageSupport({
+    harness: asking.harness,
+    mode: asking.mode,
+    permissionMediationAvailable: asking.permissionMediationAvailable ?? true,
+    ...(asking.availableModeIds === undefined ? {} : { availableModeIds: asking.availableModeIds }),
+    ...(permissionsFacetValue === undefined ? {} : { permissionsFacetValue }),
+  })
+  if (verdict.kind !== "supported") return coverage
+  return {
+    channels: [
+      ...(coverage?.channels ?? []),
+      {
+        id: verdict.channelId,
+        actions: asking.actions ?? ["edit"],
+        askMediation: "host-owned",
+        ...(asking.denyInterception === undefined ? {} : { denyInterception: asking.denyInterception }),
+        evidence: verdict.evidence,
+      },
+    ],
+    ...(coverage?.notes === undefined ? {} : { notes: coverage.notes }),
+  }
+}
 
 export const BRIDGE_SUBAGENT_CHANNEL: NativeForeignCoverageChannel = {
   id: "hivemind-bridge",
@@ -392,8 +441,8 @@ export const decideScopeAdmission = (input: {
   }
   const freshRestricted =
     scope.kind === "resolved"
-      ? admittedRestrictedClasses(scope.rules, floor)
-      : new Map<string, NativeRestrictionKind>()
+      ? admittedClassRestrictionFlags(scope.rules, floor)
+      : new Map<string, ClassRestrictionFlags>()
   const fresh: NativeScopePolicy =
     scope.kind === "resolved"
       ? {

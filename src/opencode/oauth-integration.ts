@@ -7,6 +7,7 @@ import type { HarnessProfile } from "../harness-profile"
 import type { ProviderAccountView } from "../protocol/provider-rpc"
 import type { AuthAccountRecord, AuthStateStorage, AccountOwnership, AuthJournalSink, OAuthBinaryKind } from "./harness-auth-state"
 import { addOrActivateAccount, boundedJournalMessage, connectCredentialIdOf, ownershipOfCredential, readAuthState, removeAccountAndRecordSignOut, renameAccount as renameStoredAccount, resolveIsolatedAccountMount, switchActiveAccount, withAuthHarnessLock } from "./harness-auth-state"
+import { isLegacyAgyServerBinary, probeManualAccountAuth, resolveManualSignInCommand, type ManualAccountAuthProber } from "./oauth-login-probe"
 import type { ProviderSettingsStore } from "./provider-settings-store"
 
 export interface AuthSpawnResult {
@@ -135,15 +136,25 @@ const toAccountView = (record: AuthAccountRecord, activeAccountId: string | unde
 })
 
 export const isLegacyAgyServer = (binaryPath: string, platform: string): boolean =>
-  /^agy_acp_server/i.test(pathFor(platform).basename(binaryPath))
+  isLegacyAgyServerBinary(binaryPath, platform)
 
 export const canonicalApiKeyVar = (profile: HarnessProfile): string =>
   profile.accountIsolation?.canonicalEnvVar ??
   `${profile.id.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`
 
-const formatShellCmd = (env: Readonly<Record<string, string>>, cmd: readonly string[], platform: string): string => {
+const formatShellCmd = (
+  env: Readonly<Record<string, string>>,
+  cmd: readonly string[],
+  platform: string,
+  windowsShell: "powershell" | "cmd" = "powershell",
+): string => {
   const entries = Object.entries(env)
   if (isWindowsPlatform(platform)) {
+    if (windowsShell === "powershell") {
+      const qPs = (s: string): string => `'${s.replaceAll("'", "''")}'`
+      const pre = entries.length > 0 ? `${entries.map(([k, v]) => `$env:${k}=${qPs(v)}`).join("; ")}; ` : ""
+      return `${pre}& ${cmd.map(qPs).join(" ")}`
+    }
     const qWin = (s: string): string => (/[\s"&|<>^()]/.test(s) ? `"${s.replaceAll('"', '\\"')}"` : s)
     const pre = entries.length > 0 ? `${entries.map(([k, v]) => `set "${k}=${v}"`).join(" && ")} && ` : ""
     return `${pre}${cmd.map(qWin).join(" ")}`
@@ -151,29 +162,6 @@ const formatShellCmd = (env: Readonly<Record<string, string>>, cmd: readonly str
   const qPosix = (s: string): string => (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`)
   const pre = entries.length > 0 ? `${entries.map(([k, v]) => `${k}=${qPosix(v)}`).join(" ")} ` : ""
   return `${pre}${cmd.map(qPosix).join(" ")}`
-}
-
-const resolveSignInCommand = (
-  profile: HarnessProfile,
-  resolvedBin: string | null,
-  platform: string,
-): readonly string[] => {
-  const base = resolvedBin === null ? "" : pathFor(platform).basename(resolvedBin)
-  if (profile.id === "claude-acp") return ["claude", "auth", "login"]
-  if (profile.id === "github-copilot") {
-    if (resolvedBin !== null && /^copilot(?:\.(?:exe|cmd))?$/i.test(base)) {
-      return [resolvedBin, "auth", "login"]
-    }
-    const runner = profile.launch.argv("npx").filter((arg) => arg !== "--acp")
-    return [...runner, "auth", "login"]
-  }
-  if (profile.id === "antigravity") {
-    if (resolvedBin !== null && isLegacyAgyServer(resolvedBin, platform)) return [resolvedBin, "--login"]
-    if (resolvedBin !== null && /^agy(?:\.(?:exe|cmd))?$/i.test(base)) return [resolvedBin, "auth", "login"]
-    return ["agy", "auth", "login"]
-  }
-  const bin = resolvedBin ?? profile.launch.defaultCommand ?? profile.id
-  return [bin, ...(profile.signInAction?.args ?? ["auth", "login"])]
 }
 
 export const createOAuthIntegrationController = (deps: {
@@ -189,6 +177,7 @@ export const createOAuthIntegrationController = (deps: {
   readonly baseEnv?: NodeJS.ProcessEnv
   readonly spawnProcess?: AuthProcessSpawner
   readonly runAcpLogout?: AcpLogoutRunner
+  readonly probeManualAuth?: ManualAccountAuthProber
   readonly startTimeoutMs?: number
   readonly completeTimeoutMs?: number
   readonly bridgeJournal?: AuthJournalSink
@@ -199,6 +188,7 @@ export const createOAuthIntegrationController = (deps: {
     deps.accountsRoot ?? p.join(resolveOsDirs(osEnv).data, "hivemind-steward-oc-devin", "accounts")
   const spawner = deps.spawnProcess ?? defaultSpawner
   const acpLogout = deps.runAcpLogout ?? defaultAcpLogout
+  const verifyManualAuth = deps.probeManualAuth ?? probeManualAccountAuth
   const startTimeoutMs = deps.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS
   const completeTimeoutMs = deps.completeTimeoutMs ?? DEFAULT_COMPLETE_TIMEOUT_MS
 
@@ -232,6 +222,10 @@ export const createOAuthIntegrationController = (deps: {
     if (harnessId === "devin" || harnessId === "cursor" || harnessId === "github-copilot") {
       await mkdir(p.join(accountDir, "config"), { recursive: true, mode: 0o700 })
       await mkdir(p.join(accountDir, "data"), { recursive: true, mode: 0o700 })
+    }
+    if (isWindowsPlatform(osEnv.platform)) {
+      await mkdir(p.join(accountDir, "appdata"), { recursive: true, mode: 0o700 })
+      await mkdir(p.join(accountDir, "localappdata"), { recursive: true, mode: 0o700 })
     }
     return accountDir
   }
@@ -327,7 +321,7 @@ export const createOAuthIntegrationController = (deps: {
       return result
     }
     const resolvedBin = deps.resolveBinary(profile.id)
-    const effectiveCommand = resolveSignInCommand(profile, resolvedBin, osEnv.platform)
+    const effectiveCommand = await resolveManualSignInCommand(profile, resolvedBin, osEnv.platform)
     const mode: AuthStartResult["mode"] = input.methodId === "external" ? "external" : "command"
     const shouldIsolate = mode === "command" ? input.isolatedProfile !== false : input.isolatedProfile === true
     const accountDir = shouldIsolate ? await allocateAccountDir(profile.id, accountId) : undefined
@@ -346,10 +340,14 @@ export const createOAuthIntegrationController = (deps: {
       ...(accountDir === undefined ? {} : { accountDir }), markCommitted: () => { committed = true }, abortCleanup,
     })
     const mount = resolveIsolatedAccountMount({ harnessId: profile.id, accountDir, oauthBinaryKind, platform: osEnv.platform })
-    const cmdLine = formatShellCmd(mount.ok ? mount.env : {}, effectiveCommand, osEnv.platform)
+    const mountEnv = mount.ok ? mount.env : {}
+    const instructions = profile.signInAction?.instructions ?? (
+      isWindowsPlatform(osEnv.platform)
+        ? `Run in PowerShell: "${formatShellCmd(mountEnv, effectiveCommand, osEnv.platform, "powershell")}" (or in cmd.exe: "${formatShellCmd(mountEnv, effectiveCommand, osEnv.platform, "cmd")}"), then confirm completion.`
+        : `Run "${formatShellCmd(mountEnv, effectiveCommand, osEnv.platform)}" in your terminal, then confirm completion.`
+    )
     return {
-      attemptId, harnessId: profile.id, mode, status: "pending",
-      instructions: profile.signInAction?.instructions ?? `Run "${cmdLine}" in your terminal, then confirm completion.`,
+      attemptId, harnessId: profile.id, mode, status: "pending", instructions,
       ...(mode === "command" ? { command: effectiveCommand } : {}),
     }
   }
@@ -361,7 +359,26 @@ export const createOAuthIntegrationController = (deps: {
       throw new Error(`${profile.id}: no matching pending sign-in attempt "${input.attemptId}"`)
     }
     try {
-      if (pending.submitCode !== undefined) await pending.submitCode(input.codeOrRedirect ?? "")
+      if (pending.submitCode !== undefined) {
+        await pending.submitCode(input.codeOrRedirect ?? "")
+      } else {
+        const settingsEnv = await deps.settingsStore.resolveHarnessEnv(profile.id, deps.cwd)
+        const override = await deps.settingsStore
+          .getEffectiveOverride({ kind: "project", directory: deps.cwd }, profile.id)
+          .catch(() => undefined)
+        await verifyManualAuth({
+          profile,
+          resolvedBin: deps.resolveBinary(profile.id),
+          cwd: deps.cwd,
+          osEnv,
+          baseEnv: deps.baseEnv ?? process.env,
+          settingsEnv,
+          ...(pending.accountDir === undefined ? {} : { accountDir: pending.accountDir }),
+          oauthBinaryKind: pending.oauthBinaryKind,
+          ...(override?.runtimeVariant === undefined ? {} : { runtimeVariant: override.runtimeVariant }),
+          timeoutMs: startTimeoutMs,
+        })
+      }
       const record: AuthAccountRecord = {
         accountId: pending.accountId, label: pending.label, recordedAt: new Date().toISOString(), oauthBinaryKind: pending.oauthBinaryKind,
         ownership: pending.ownership,

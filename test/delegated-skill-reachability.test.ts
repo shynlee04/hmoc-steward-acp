@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { join, normalize, resolve } from "node:path"
 import { afterEach, describe, expect, test } from "bun:test"
 import { z } from "zod"
 import { resolveCrossOsEnv, resolveHome } from "../src/cross-os-platform"
@@ -117,10 +117,12 @@ function expandPolicyTemplate(
   template: string,
   vars: { readonly workspace: string; readonly home: string; readonly tmpDir: string },
 ): string {
-  return template
-    .replaceAll("${WORKSPACE}", vars.workspace)
-    .replaceAll("${HOME}", vars.home)
-    .replaceAll("${TMPDIR}", vars.tmpDir)
+  return normalize(
+    template
+      .replaceAll("${WORKSPACE}", vars.workspace)
+      .replaceAll("${HOME}", vars.home)
+      .replaceAll("${TMPDIR}", vars.tmpDir),
+  )
 }
 
 const AFFIRMATIVE_LEAD =

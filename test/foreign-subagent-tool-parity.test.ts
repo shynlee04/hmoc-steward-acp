@@ -1223,12 +1223,12 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
     }))
     const parentParts = await drainStream(parentRes.stream)
     expect(parentParts.filter(isToolCallPart).map((c) => c.toolName)).toEqual(["subagent"])
-    expect(askedPermissions.length).toBeGreaterThan(0)
-    expect(askedPermissions[0]?.sessionID).toBe(parentID)
-
     const childRows = [...sessions.values()].filter((row) => row.parentID === parentID)
     expect(childRows.length).toBe(1)
     const childID = String(childRows[0]?.id ?? "")
+    expect(childID.startsWith("ses_fsub")).toBe(true)
+    expect(askedPermissions.length).toBeGreaterThan(0)
+    expect(askedPermissions[0]?.sessionID).toBe(childID)
     const childReplay = await attachChildReplay({
       reg,
       profile: cursorProfile,
@@ -1859,7 +1859,7 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
     expect(askedPermissions).toEqual([
       { action: `${githubCopilotProfile.observation.permissionPrefix}mcp`, resources: ["context7/query-docs"] },
       { action: "webfetch", resources: ["https://example.com/"] },
-      { action: `${githubCopilotProfile.observation.permissionPrefix}other`, resources: ["after-prune"] },
+      { action: `${githubCopilotProfile.observation.permissionPrefix}other`, resources: ["gh_mcp_1"] },
     ])
   })
 

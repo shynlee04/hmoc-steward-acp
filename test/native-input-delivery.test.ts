@@ -2587,7 +2587,7 @@ describe("NBR-09 defect repairs", () => {
       ]),
     })
     const parts = await drive(driver, [userMsg("u1"), userMsg("u2")], options, { [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2-high#low" })
-    expect(errorText(parts)).toContain("unadvertised-model")
+    expect(errorText(parts)).toMatch(/thinking 'low'.*no-advertised-catalog/i)
     expect(sentMethods(log)).not.toContain("session/load")
     expect(sentMethods(log)).not.toContain("session/set_config_option")
     expect(sentMethods(log)).not.toContain("session/prompt")

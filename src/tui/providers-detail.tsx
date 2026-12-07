@@ -115,6 +115,17 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
             <span style={{ fg: baseColor() }}>{p().runtimeVariant ?? harnessUiDescriptor(p().harnessId).defaultRuntimeVariant ?? "cli"}</span>
           </text>
         </Show>
+        <Show when={p().discovery}>
+          {(disc) => (
+            <text fg={mutedColor()}>
+              {"Discovery: "}
+              <span style={{ fg: disc().outcome === "observed" ? okColor() : warnColor() }}>
+                {disc().outcome}
+              </span>
+              {disc().detail ? ` — ${disc().detail}` : ""}
+            </text>
+          )}
+        </Show>
         <text fg={mutedColor()}>
           {"Updates [u/U"}
           {canFromSource() ? "/f" : ""}

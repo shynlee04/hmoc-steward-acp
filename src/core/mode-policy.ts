@@ -3,6 +3,57 @@ import { scopeRuleEffect, type NativeScopePolicy } from "./permission-coverage"
 
 const VENDOR_PLAN_MODE_CHANNEL_ID = "vendor-plan-mode"
 
+export const ACP_SESSION_MODE_URI_PREFIX = "https://agentclientprotocol.com/protocol/session-modes#"
+
+export const normalizeModeIdSlug = (modeId: string): string => {
+  const trimmed = modeId.trim()
+  return trimmed.startsWith(ACP_SESSION_MODE_URI_PREFIX)
+    ? trimmed.slice(ACP_SESSION_MODE_URI_PREFIX.length)
+    : trimmed
+}
+
+export const modesMatch = (a: string, b: string): boolean => {
+  const left = a.trim()
+  const right = b.trim()
+  if (left === "" || right === "") return false
+  return left === right || normalizeModeIdSlug(left) === normalizeModeIdSlug(right)
+}
+
+export const modeCandidateList = (
+  primary: string | undefined,
+  candidates?: readonly string[],
+): readonly string[] => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of [...(candidates ?? []), ...(primary === undefined ? [] : [primary])]) {
+    const trimmed = raw.trim()
+    if (trimmed === "" || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
+export const resolveAdvertisedMode = (
+  advertisedModes: readonly string[],
+  candidates: string | readonly string[] | undefined,
+): string | undefined => {
+  if (candidates === undefined) return undefined
+  const list = typeof candidates === "string" ? modeCandidateList(candidates) : modeCandidateList(undefined, candidates)
+  for (const candidate of list) {
+    const exact = advertisedModes.find((mode) => mode.trim() === candidate)
+    if (exact !== undefined) return exact
+    const slugMatch = advertisedModes.find((mode) => modesMatch(mode, candidate))
+    if (slugMatch !== undefined) return slugMatch
+  }
+  return undefined
+}
+
+export const isModeMatching = (
+  modeId: string | undefined,
+  candidates: string | readonly string[] | undefined,
+): boolean => modeId !== undefined && resolveAdvertisedMode([modeId], candidates) !== undefined
+
 export interface PlanModeCoverageChannel {
   readonly id: string
   readonly actions: readonly string[]
@@ -114,14 +165,13 @@ export type VendorPlanModeStageVerdict =
 export const evaluateVendorPlanModeStage = (input: {
   readonly harness: string
   readonly planMode?: string
+  readonly planModes?: readonly string[]
   readonly permissionMediationAvailable: boolean
   readonly availableModeIds?: readonly string[]
 }): VendorPlanModeStageVerdict => {
-  const planMode =
-    typeof input.planMode === "string" && input.planMode.trim() !== ""
-      ? input.planMode.trim()
-      : undefined
-  if (planMode === undefined) {
+  const candidates = modeCandidateList(input.planMode, input.planModes)
+  const primaryPlanMode = candidates[0]
+  if (primaryPlanMode === undefined) {
     return {
       kind: "refused",
       reason: "plan-mode-undeclared",
@@ -138,18 +188,19 @@ export const evaluateVendorPlanModeStage = (input: {
     }
   }
   if (input.availableModeIds !== undefined) {
-    if (!input.availableModeIds.includes(planMode)) {
+    const matched = resolveAdvertisedMode(input.availableModeIds, candidates)
+    if (matched === undefined) {
       return {
         kind: "refused",
         reason: "plan-mode-unadvertised",
         detail:
           `${input.harness} live session availableModes [${input.availableModeIds.join(", ") || "none"}] ` +
-          `omits declared planMode "${planMode}"`,
+          `omits declared planMode "${primaryPlanMode}"`,
       }
     }
-    return { kind: "admitted", planMode, stage: "stage-2-verified" }
+    return { kind: "admitted", planMode: matched, stage: "stage-2-verified" }
   }
-  return { kind: "admitted", planMode, stage: "stage-1-pending-live" }
+  return { kind: "admitted", planMode: primaryPlanMode, stage: "stage-1-pending-live" }
 }
 
 export const withVendorPlanModeCoverage = (
@@ -157,6 +208,7 @@ export const withVendorPlanModeCoverage = (
   input: {
     readonly harness: string
     readonly planMode?: string
+    readonly planModes?: readonly string[]
     readonly permissionMediationAvailable: boolean
     readonly availableModeIds?: readonly string[]
   },

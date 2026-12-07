@@ -20,6 +20,7 @@ import { evictForeignBinding } from "./foreign-subagents"
 import { journal } from "./journal"
 import { stoppedError } from "./language-stream"
 import { mintFreshTrajectoryPipeline, resolveUpgradedHarnessPolicy } from "./mint-pipeline"
+import { verifyLiveAskingPosture, type PermissionsFacetAssertion } from "./mode-settings"
 import type { ProviderRuntime } from "./state"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 
@@ -66,6 +67,9 @@ interface BindAdmissionInput {
   readonly cursor: AdmissionBindingCursor
   readonly serving: Awaited<ReturnType<typeof connectAdmissionEngine>>
   readonly qualifiesUnrestrictedPin?: (servingEngine: Pick<CanonicalHarnessSession, "provenance">) => boolean
+  readonly derivedRegime?: "delegated" | "asking" | "plan"
+  readonly assertedMode?: string
+  readonly askingPermissionsFacet?: PermissionsFacetAssertion
 }
 
 type StoppedResult = ReturnType<typeof stoppedError>
@@ -315,7 +319,9 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
   }
   if (isPlanAgentScope(admittedPolicy)) {
     const stage2 = evaluateVendorPlanModeStage({
-      harness: runtime.options.profile.id, planMode: runtime.options.profile.planMode,
+      harness: runtime.options.profile.id,
+      planMode: runtime.options.profile.planMode,
+      ...(runtime.options.profile.planModes === undefined ? {} : { planModes: runtime.options.profile.planModes }),
       permissionMediationAvailable: runtime.fsCapable && runtime.options.permissionBridge !== undefined,
       availableModeIds: runtime.sessionCatalogs.get(bound.foreignSessionID)?.mode?.availableModeIds ?? [],
     })
@@ -323,6 +329,17 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
       release()
       journal(runtime, { event: "refused", reason: stage2.reason, session: childSessionID, agent: "plan", denied: ["edit"], uncovered: ["edit"] })
       return stoppedError(new Error(`native delegation: ${stage2.detail}`))
+    }
+  } else {
+    const askingStage2 = verifyLiveAskingPosture(runtime, bound.foreignSessionID, {
+      derivedRegime: input.derivedRegime,
+      assertedMode: input.assertedMode,
+      permissionsFacet: input.askingPermissionsFacet,
+    })
+    if (!askingStage2.ok) {
+      release()
+      journal(runtime, { event: "refused", reason: askingStage2.reason, session: childSessionID })
+      return stoppedError(new Error(`native delegation: ${askingStage2.detail}`))
     }
   }
 

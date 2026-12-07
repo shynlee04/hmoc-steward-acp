@@ -477,22 +477,35 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
           <div class="sacp-row-copy">
             <div class="sacp-row-title">Runtime variant</div>
             <div class="sacp-row-desc">
-              Choose between the standalone Copilot CLI (--acp) or the Copilot Language Server.
+              {descriptor().runtimeVariantLabels?.description ?? "Select the harness runtime backend."}
             </div>
           </div>
           <div class="sacp-row-control">
             <ctx.ui.Select<"cli" | "language-server">
               label="Runtime variant"
-              options={[
-                { value: "cli", label: "Copilot CLI" },
+              options={[...(descriptor().runtimeVariantLabels?.options ?? [
+                { value: "cli", label: "CLI" },
                 { value: "language-server", label: "Language Server" },
-              ]}
-              value={props.provider.runtimeVariant ?? "cli"}
+              ])]}
+              value={props.provider.runtimeVariant ?? descriptor().defaultRuntimeVariant ?? "cli"}
               disabled={props.busy}
               onChange={(value) => void props.onSetRuntimeVariant(props.provider.harnessId, value)}
             />
           </div>
         </div>
+      </Show>
+
+      <Show when={props.provider.discovery}>
+        {(disc) => (
+          <div class="sacp-row">
+            <div class="sacp-row-copy">
+              <div class="sacp-row-title">Catalog discovery</div>
+              <div class="sacp-row-desc">
+                {disc().detail ? `${disc().outcome} — ${disc().detail}` : disc().outcome}
+              </div>
+            </div>
+          </div>
+        )}
       </Show>
 
       <div class="sacp-row">

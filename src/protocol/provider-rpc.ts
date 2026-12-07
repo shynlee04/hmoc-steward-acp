@@ -32,6 +32,21 @@ export type ProviderUpdateState = {
   readonly message?: string
 }
 
+export type ProviderDiscoveryOutcome =
+  | "observed"
+  | "no-catalog"
+  | "auth-required"
+  | "launch-unresolved"
+  | "timeout"
+  | "failed"
+
+export type ProviderDiscoveryView = {
+  readonly outcome: ProviderDiscoveryOutcome
+  readonly attemptedAt: string
+  readonly observedAt?: string
+  readonly detail?: string
+}
+
 export type ProviderSummaryView = {
   readonly harnessId: string
   readonly providerId: string
@@ -46,6 +61,7 @@ export type ProviderSummaryView = {
   readonly accounts: readonly ProviderAccountView[]
   readonly env: readonly ProviderEnvEntryView[]
   readonly updateState: ProviderUpdateState
+  readonly discovery?: ProviderDiscoveryView
   readonly source?: "builtin" | "registry" | "local"
   readonly runtimeVariant?: "cli" | "language-server"
 }
@@ -134,6 +150,24 @@ const parseUpdateState = (v: unknown): Res<ProviderUpdateState> => {
   })
 }
 
+const parseDiscoveryView = (v: unknown): Res<ProviderDiscoveryView> => {
+  if (!isRec(v)) return fail("invalid discovery")
+  const o = v.outcome
+  const outcome: ProviderDiscoveryOutcome | undefined =
+    o === "observed" || o === "no-catalog" || o === "auth-required" || o === "launch-unresolved" || o === "timeout" || o === "failed"
+      ? o
+      : undefined
+  const attemptedAt = reqStr(v.attemptedAt)
+  if (!outcome || !attemptedAt) return fail("invalid discovery")
+  const observedAt = optStr(v, "observedAt"), detail = optStr(v, "detail")
+  return ok({
+    outcome,
+    attemptedAt,
+    ...(observedAt === undefined ? {} : { observedAt }),
+    ...(detail === undefined ? {} : { detail }),
+  })
+}
+
 const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
   if (!isRec(v) || typeof v.enabled !== "boolean") return fail("invalid provider summary")
   const harnessId = reqStr(v.harnessId), providerId = reqStr(v.providerId), displayName = reqStr(v.displayName)
@@ -146,6 +180,8 @@ const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
   const authStatus: ProviderSummaryView["authStatus"] | undefined =
     as === "signed-in" || as === "signed-out" || as === "unknown" || as === "external" ? as : undefined
   const accounts = parseArray(v.accounts, parseAccount, "accounts"), env = parseArray(v.env, parseEnvEntry, "env")
+  const discovery = v.discovery === undefined ? undefined : parseDiscoveryView(v.discovery)
+  if (discovery !== undefined && !discovery.ok) return discovery
   if (!harnessId || !providerId || !displayName || version === undefined || binaryPath === undefined || detectedBinaryPath === undefined || !bridge.ok || !updateState.ok || !authKind || !authStatus || !accounts.ok || !env.ok) {
     return fail("invalid provider summary")
   }
@@ -154,6 +190,7 @@ const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
   return ok({
     harnessId, providerId, displayName, version, enabled: v.enabled, binaryPath, detectedBinaryPath,
     bridgeMode: bridge.value, authKind, authStatus, accounts: accounts.value, env: env.value, updateState: updateState.value,
+    ...(discovery === undefined ? {} : { discovery: discovery.value }),
     ...(source === undefined ? {} : { source }),
     ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
   })

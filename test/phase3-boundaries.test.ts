@@ -456,10 +456,13 @@ describe("Phase 3 module boundaries", () => {
       ...sourceFiles(join(ROOT, "src", "harnesses")),
       ...[
         "artifact-upgrade.ts",
+        "conflict-diagnostics.mjs",
         "detached-subagent-watcher.ts",
         "harness-contract.ts",
+        "harness-permission-config.ts",
         "harness-session.ts",
         "mode-policy.ts",
+        "permission-action.ts",
         "permission-narrowing.ts",
         "permission-policy.ts",
         "permission-coverage.ts",

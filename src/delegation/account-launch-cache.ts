@@ -118,8 +118,7 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
     const { cached, accountDir } = resolveAccountCacheEntry(harnessId, accountId)
     if (cached === undefined || accountDir !== undefined) return true
     const secretEnv = effectiveSecretEnvFor(harnessId, accountId, cached)
-    if (secretEnv !== undefined && Object.keys(secretEnv).length > 0) return true
-    return cached.oauthBinaryKind !== "external"
+    return cached.oauthBinaryKind === "api-key" || (secretEnv !== undefined && Object.keys(secretEnv).length > 0)
   }
 
   const extraEnvFor = (harnessId: string, accountId?: string): Record<string, string> => {

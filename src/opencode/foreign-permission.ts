@@ -1,4 +1,4 @@
-import { decideForeignPermission, foreignPermissionFloor } from "../core/permission-policy"
+import { decideForeignPermission, decideProtectedAnchor, foreignPermissionFloor } from "../core/permission-policy"
 import type { ForeignPermissionReason, NativePermissionRule } from "../core/permission-policy"
 
 // MH-45 (REQ-HARN-29): the foreign-ask verification token. Every brokered
@@ -26,6 +26,9 @@ export interface ForeignAskStage {
   // The legacy delegate-approval fallback the driver staged for a residual
   // ask — never applied to a floor verdict and never to a configured deny.
   readonly policy?: "deny" | "allow"
+  // Staged for `ask-unsaveable` calls: downgrades a host `allow` to `ask`
+  // without ever upgrading a configured `deny`.
+  readonly forceAsk?: boolean
 }
 
 // ND-53 next evidence: the hook-entry witness lives on the ask's own staged
@@ -86,9 +89,21 @@ const denyMessage = (entry: ForeignAskStage, reason: ForeignPermissionReason): s
     : `the foreign ask for ${entry.action} on ${entry.resources.join(", ")} was denied (${reason})`
 }
 
+const sharedRegistriesByCwd = new Map<string, Map<string, ForeignAskStage>>()
+
+// Process-scoped per-cwd registry so staged tokens survive plugin reloads.
+export const foreignAskRegistryFor = (cwd: string): Map<string, ForeignAskStage> => {
+  let registry = sharedRegistriesByCwd.get(cwd)
+  if (registry === undefined) {
+    registry = new Map<string, ForeignAskStage>()
+    sharedRegistriesByCwd.set(cwd, registry)
+  }
+  return registry
+}
+
 export const createForeignPermissionMediator = (input: {
   readonly cwd: string
-  readonly platform?: "darwin" | "win32"
+  readonly platform?: string
   // The registry is process state, not generation state: a driver pinned by
   // a binding that survives a plugin reload still stages through its own
   // generation's bridge while only the newest generation's evaluate hook is
@@ -106,9 +121,6 @@ export const createForeignPermissionMediator = (input: {
     // effect guard and the tuple check so a host-decided or mismatched
     // evaluation still proves the hook entered.
     if (entry !== undefined) Reflect.set(entry, "witnessed", true)
-    // Configured denies and configured/hook-produced allows stand. A residual
-    // ask still cannot be upgraded past an explicit staged ask.
-    if (evaluation.effect !== "ask") return
     if (entry === undefined) return
     if (
       entry.sessionID !== evaluation.sessionID ||
@@ -116,6 +128,28 @@ export const createForeignPermissionMediator = (input: {
       entry.resources.length !== evaluation.resources.length ||
       !entry.resources.every((resource, index) => resource === evaluation.resources[index])
     ) return
+    if (evaluation.effect === "allow") {
+      const anchor = decideProtectedAnchor({
+        rules: entry.rules,
+        floor,
+        action: gateFloorAction(entry.action, entry.op),
+        resources: entry.resources,
+      })
+      if (anchor?.effect === "deny") {
+        evaluation.effect = "deny"
+        evaluation.message = denyMessage(entry, anchor.reason)
+        return
+      }
+      if (anchor?.effect === "ask") {
+        evaluation.effect = "ask"
+        return
+      }
+      if (entry.forceAsk === true) {
+        evaluation.effect = "ask"
+      }
+      return
+    }
+    if (evaluation.effect !== "ask") return
     const decision = decideForeignPermission({
       rules: entry.rules,
       floor,
@@ -127,6 +161,7 @@ export const createForeignPermissionMediator = (input: {
       evaluation.message = denyMessage(entry, decision.reason)
       return
     }
+    if (entry.forceAsk === true) return
     if (decision.effect === "allow" && floorAllowsOp(entry.op, decision.reason)) {
       evaluation.effect = "allow"
       return

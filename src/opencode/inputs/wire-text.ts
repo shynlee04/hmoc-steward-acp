@@ -478,6 +478,7 @@ export const collectFoldablePendingInputs = (
       fresh.push({ id: record.id, text: formatShellCommandText(record.command, outputText) })
       continue
     }
+    if (record.type === "skill") return "unsupported"
     if (record.type === "synthetic") {
       if (classifySyntheticRow(record, promotedChildIDs, suppressedNoticeIds) !== "deliverable-background") continue
       if (typeof record.text !== "string" || record.text === "") continue

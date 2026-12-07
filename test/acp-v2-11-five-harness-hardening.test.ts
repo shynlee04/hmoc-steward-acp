@@ -639,7 +639,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
 
       const expectedVars = [
         { harnessId: "claude-acp", canonicalVar: "ANTHROPIC_API_KEY", forbiddenVar: "CLAUDE_ACP_API_KEY" },
-        { harnessId: "cursor", canonicalVar: "CURSOR_API_KEY", forbiddenVar: "CURSOR_ACP_API_KEY" },
+        { harnessId: "cursor", canonicalVar: "XAI_API_KEY", forbiddenVar: "CURSOR_ACP_API_KEY" },
         { harnessId: "github-copilot", canonicalVar: "COPILOT_GITHUB_TOKEN", forbiddenVar: "GITHUB_COPILOT_API_KEY" },
         { harnessId: "devin", canonicalVar: "DEVIN_API_KEY", forbiddenVar: undefined },
         { harnessId: "antigravity", canonicalVar: "GEMINI_API_KEY", forbiddenVar: "ANTIGRAVITY_API_KEY" },
@@ -747,7 +747,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
 
       resolvedBins["github-copilot"] = null
       const copilotNpxCmd = await oauth.start({ harnessId: "github-copilot", methodId: "command" })
-      expect(copilotNpxCmd.command).toEqual(["npx", "-y", "@github/copilot@1.0.119", "auth", "login"])
+      expect(copilotNpxCmd.command).toEqual(["npx", "-y", "@github/copilot@1.0.121", "auth", "login"])
       await oauth.cancel({ harnessId: "github-copilot", attemptId: copilotNpxCmd.attemptId })
 
       const devinCmd = await oauth.start({ harnessId: "devin", methodId: "command" })

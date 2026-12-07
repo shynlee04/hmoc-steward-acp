@@ -21,6 +21,7 @@ import { createHash } from "node:crypto"
 import {
   chmodSync,
   copyFileSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -38,6 +39,7 @@ import {
 import { createRequire } from "node:module"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
+import { isWindowsPlatform } from "../src/cross-os-platform.mjs"
 
 const GENERATOR = "local-build.mjs/1"
 const SCHEMA = 1
@@ -56,8 +58,41 @@ class Blocked extends Error {}
 
 const sha256Bytes = (b) => createHash("sha256").update(b).digest("hex")
 const sha256File = (p) => sha256Bytes(readFileSync(p))
-const isInside = (root, abs) => abs === root || abs.startsWith(root + path.sep)
+const isInside = (root, abs, platform = undefined) => {
+  if (isWindowsPlatform(platform)) {
+    const r = path.win32.resolve(root).toLowerCase()
+    const a = path.win32.resolve(abs).toLowerCase()
+    if (a === r) return true
+    return r.endsWith("\\") ? a.startsWith(r) : a.startsWith(r + "\\")
+  }
+  const sepRoot = root.endsWith(path.sep) ? root : root + path.sep
+  return abs === root || abs.startsWith(sepRoot)
+}
 const fileMode = (st) => (st.mode & 0o777).toString(8)
+export const modesMatch = (actualMode, expectedMode, platform = undefined) =>
+  isWindowsPlatform(platform) ? true : actualMode === expectedMode
+
+export function linkNodeModules(checkout, target, bunLock, options = {}) {
+  const win = options.isWindows ?? isWindowsPlatform()
+  const nmSrc = path.join(checkout, "node_modules")
+  const nmDst = path.join(target, "node_modules")
+  const symlinkFn = options.symlink ?? symlinkSync
+  const copyFn = options.cp ?? cpSync
+  const resolvedTarget = realpathSoft(nmSrc) ?? path.resolve(nmSrc)
+  if (!win) {
+    symlinkFn(path.relative(target, nmSrc), nmDst)
+    return { kind: "symlink", mutable: true, target: resolvedTarget, identity: bunLock }
+  }
+  const absSrc = path.resolve(nmSrc)
+  try {
+    symlinkFn(absSrc, nmDst, "junction")
+    return { kind: "symlink", mutable: true, target: resolvedTarget, identity: bunLock }
+  } catch (err) {
+    if (err?.code !== "EPERM" && err?.code !== "EACCES") throw err
+    copyFn(absSrc, nmDst, { recursive: true })
+    return { kind: "copy", mutable: true, target: resolvedTarget, identity: bunLock }
+  }
+}
 const lstatSoft = (p) => {
   try {
     return lstatSync(p)
@@ -290,6 +325,7 @@ function gitField(checkout, args) {
     return execFileSync("git", ["-C", checkout, ...args], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
     }).trim()
   } catch {
     return null
@@ -367,10 +403,10 @@ function strictManifestProblems(manifest, dirName) {
     problems.push("manifest: external.node_modules missing")
   } else {
     if (nm.mutable !== true) problems.push("manifest: external.node_modules.mutable != true")
-    if (nm.kind !== "symlink" && nm.kind !== "absent") {
+    if (nm.kind !== "symlink" && nm.kind !== "copy" && nm.kind !== "absent") {
       problems.push(`manifest: external.node_modules.kind ${JSON.stringify(nm.kind)}`)
     }
-    if (nm.kind === "symlink" && (typeof nm.target !== "string" || !nm.target)) {
+    if ((nm.kind === "symlink" || nm.kind === "copy") && (typeof nm.target !== "string" || !nm.target)) {
       problems.push("manifest: external.node_modules.target invalid")
     }
     if (lockOk && nm.identity !== lock) {
@@ -402,6 +438,7 @@ function payloadProblems(target, manifest) {
   expected.set("MANIFEST.json", "file")
   const nmKind = manifest.external.node_modules.kind
   if (nmKind === "symlink") expected.set("node_modules", "link")
+  else if (nmKind === "copy") expected.set("node_modules", "dir")
 
   const actual = new Map()
   const walk = (rel, abs) => {
@@ -412,7 +449,7 @@ function payloadProblems(target, manifest) {
       if (lst.isSymbolicLink()) actual.set(cRel, "link")
       else if (lst.isDirectory()) {
         actual.set(cRel, "dir")
-        walk(cRel, cAbs)
+        if (!(nmKind === "copy" && cRel === "node_modules")) walk(cRel, cAbs)
       } else if (lst.isFile()) actual.set(cRel, "file")
       else actual.set(cRel, "other")
     }
@@ -431,7 +468,7 @@ function payloadProblems(target, manifest) {
     const lst = lstatSoft(abs)
     if (!lst || !lst.isFile()) continue // already reported via set diff
     if (sha256File(abs) !== f.sha256) problems.push(`payload bytes differ: ${f.path}`)
-    else if (fileMode(lst) !== f.mode) problems.push(`payload mode differs: ${f.path}`)
+    else if (!modesMatch(fileMode(lst), f.mode)) problems.push(`payload mode differs: ${f.path}`)
   }
 
   if (nmKind === "symlink") {
@@ -444,7 +481,11 @@ function payloadProblems(target, manifest) {
       // never match a recorded target.
       const base = realpathSoft(target) ?? target
       const resolved = realpathSoft(path.resolve(base, readlinkSync(nmAbs)))
-      if (resolved === null || resolved !== manifest.external.node_modules.target) {
+      const recorded = manifest.external.node_modules.target
+      const sameTarget =
+        resolved !== null &&
+        (isWindowsPlatform() ? resolved.toLowerCase() === recorded.toLowerCase() : resolved === recorded)
+      if (!sameTarget) {
         problems.push("node_modules: symlink target mismatch")
       }
     }
@@ -576,14 +617,11 @@ function cmdBuild(checkout, root) {
       const dst = path.join(target, f.path)
       mkdirSync(path.dirname(dst), { recursive: true })
       copyFileSync(path.join(checkout, f.path), dst)
-      chmodSync(dst, parseInt(f.mode, 8))
+      if (!isWindowsPlatform()) chmodSync(dst, parseInt(f.mode, 8))
     }
     const nmSrc = path.join(checkout, "node_modules")
     const external = existsSync(nmSrc)
-      ? (() => {
-          symlinkSync(path.relative(target, nmSrc), path.join(target, "node_modules"))
-          return { kind: "symlink", mutable: true, target: realpathSoft(nmSrc) ?? nmSrc, identity: bunLock }
-        })()
+      ? linkNodeModules(checkout, target, bunLock)
       : { kind: "absent", mutable: true, identity: bunLock }
     // Staged payload hash: copies must equal the captured manifest before
     // commit — corruption or wrong-mode copies publish nothing.
@@ -591,7 +629,7 @@ function cmdBuild(checkout, root) {
       if (STAGE_DELAY_MS) sleepSync(STAGE_DELAY_MS)
       const staged = path.join(target, f.path)
       const lst = lstatSync(staged)
-      if (sha256File(staged) !== f.sha256 || fileMode(lst) !== f.mode) {
+      if (sha256File(staged) !== f.sha256 || !modesMatch(fileMode(lst), f.mode)) {
         throw new Blocked(`staged copy mismatch: ${f.path}`)
       }
       touch()
@@ -606,7 +644,7 @@ function cmdBuild(checkout, root) {
       } catch {
         throw new Blocked(`source mutated during capture: ${f.path}`)
       }
-      if (sha256File(abs) !== f.sha256 || fileMode(st) !== f.mode) {
+      if (sha256File(abs) !== f.sha256 || !modesMatch(fileMode(st), f.mode)) {
         throw new Blocked(`source mutated during capture: ${f.path}`)
       }
       touch()
@@ -638,7 +676,7 @@ function cmdBuild(checkout, root) {
 }
 
 // check: read-only freshness gate over the config's plugin selection.
-function cmdCheck(checkout, root, configPath) {
+export function cmdCheck(checkout, root, configPath, options = {}) {
   if (!existsSync(configPath)) throw new Blocked(`config not found: ${configPath}`)
   let cfg
   try {
@@ -653,9 +691,13 @@ function cmdCheck(checkout, root, configPath) {
 
   // Realpath identity: classify selections by what they resolve to, while the
   // digest dir name itself is still verified logically via basename.
-  const checkoutReal = realpathSoft(checkout) ?? checkout
-  const cfgDirReal = realpathSoft(path.dirname(configPath)) ?? path.dirname(configPath)
-  const rootReal = realpathSoft(root) ?? root
+  const platform = options.platform
+  const win = isWindowsPlatform(platform)
+  const pathMod = win ? path.win32 : path
+  const resolveReal = options.realpath ?? ((target) => realpathSoft(target) ?? target)
+  const checkoutReal = resolveReal(checkout)
+  const cfgDirReal = resolveReal(path.dirname(configPath))
+  const rootReal = resolveReal(root)
 
   let current = null
   let sourceError = null
@@ -686,25 +728,28 @@ function cmdCheck(checkout, root, configPath) {
     if (spec.includes("://")) {
       return { plugin: raw, status: "unsupported", detail: "URL scheme not supported" }
     }
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(spec)) {
+    if (!/^[a-zA-Z]:[\\/]/.test(spec) && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(spec)) {
       // npm:, git: and other package specs: real plugins, just not ours.
       return { plugin: raw, status: "unrelated" }
     }
-    if (!path.isAbsolute(spec) && !spec.startsWith(".") && !spec.startsWith("~")) {
+    if (!pathMod.isAbsolute(spec) && !spec.startsWith(".") && !spec.startsWith("~")) {
       return { plugin: raw, status: "unrelated" }
     }
-    return classify(raw, path.resolve(cfgDirReal, spec))
+    return classify(raw, pathMod.resolve(cfgDirReal, spec))
   })
 
   function classify(raw, abs) {
-    const real = realpathSoft(abs) ?? abs
-    if (real === checkoutReal) {
+    const real = resolveReal(abs)
+    const sameCheckout = win
+      ? path.win32.resolve(real).toLowerCase() === path.win32.resolve(checkoutReal).toLowerCase()
+      : real === checkoutReal
+    if (sameCheckout) {
       candidates++
       return { plugin: raw, status: "source" }
     }
-    if (!isInside(rootReal, real)) return { plugin: raw, status: "unrelated" }
+    if (!isInside(rootReal, real, platform)) return { plugin: raw, status: "unrelated" }
     candidates++
-    if (!HEX64.test(path.basename(real)) || !lstatSoft(real)?.isDirectory()) {
+    if (!HEX64.test(pathMod.basename(real)) || !lstatSoft(real)?.isDirectory()) {
       return { plugin: raw, status: "unmanaged", detail: "not a digest snapshot dir" }
     }
     const manifest = loadManifest(real)
@@ -760,7 +805,7 @@ function diffFiles(manifestFiles, currentMap) {
     seen.add(f.path)
     const cur = currentMap.get(f.path)
     if (!cur) drift.push(`removed in source: ${f.path}`)
-    else if (cur.sha256 !== f.sha256 || cur.mode !== f.mode) drift.push(f.path)
+    else if (cur.sha256 !== f.sha256 || !modesMatch(cur.mode, f.mode)) drift.push(f.path)
   }
   for (const p of currentMap.keys()) if (!seen.has(p)) drift.push(`added in source: ${p}`)
   return drift
@@ -834,4 +879,9 @@ function main() {
   process.exit(result.code)
 }
 
-main()
+const isDirectRun =
+  process.argv[1] !== undefined &&
+  (realpathSoft(process.argv[1]) ?? path.resolve(process.argv[1])) ===
+    (realpathSoft(fileURLToPath(import.meta.url)) ?? fileURLToPath(import.meta.url))
+
+if (isDirectRun) main()

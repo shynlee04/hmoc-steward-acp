@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/shynlee04/hmoc-steward-acp/security/advisories/new
+    about: Please report security issues privately via GitHub Security Advisories instead of opening a public issue (see SECURITY.md).
+  - name: Setup, quickstart, and troubleshooting guides
+    url: https://github.com/shynlee04/hmoc-steward-acp#readme
+    about: Check the README, Quickstart, Operations, and Support guides before filing an issue.

@@ -37,6 +37,7 @@ import { evictForeignBinding } from "./foreign-subagents"
 import { journal } from "./journal"
 import { settleIdle } from "./lifecycle"
 import type { NativeAskSettlement, NativeOutcomeDetail } from "./permission-outcomes"
+import { createPermissionRouter, type PermissionRouter } from "./permission-router"
 import { createSessionOwnershipRegistry, type SessionOwnershipRegistry } from "./session-ownership"
 
 export type RuntimeSessionBridge = SessionBridge<
@@ -103,6 +104,7 @@ export class ProviderRuntime {
     readonly turnId: string
     readonly toolCall: string
     readonly identity: string
+    readonly isSubagent?: boolean
     readonly waiters: Array<(settled: NativeAskSettlement) => void>
     readonly gateWaiters: Map<string, (verdict: { readonly reply: "once" | "always" | "reject"; readonly source: "user" | "policy" }) => void>
   }>()
@@ -140,6 +142,7 @@ export class ProviderRuntime {
   readonly delegateModel: string
   readonly presentedErrors = new WeakSet<Error>()
   readonly switchSupport: ReturnType<typeof createSwitchSupport>
+  readonly permissionRouter: PermissionRouter
   readonly events: NativeDelegationEvents
   readonly ownershipRegistry: SessionOwnershipRegistry
   readonly activeOwnershipTurns = new Map<string, { readonly childSessionID: string; readonly turnId: string; readonly signal?: AbortSignal }>()
@@ -212,6 +215,7 @@ export class ProviderRuntime {
       writeEvidenceRow: (row) => writeEvidenceRow(this, row),
       evidenceQueue: () => this.evidenceQueue,
     })
+    this.permissionRouter = createPermissionRouter(this)
     this.events = buildEngineEvents(this)
     this.unregisterOwnershipEviction = this.ownershipRegistry.registerEvictionListener(
       options.profile.id,

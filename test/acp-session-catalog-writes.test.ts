@@ -439,11 +439,14 @@ describe("executeConfirmedConfigWrite — confirmedApplied reconciliation", () =
     ])
   })
 
-  test("rejects empty select options in decodeConfigOptionsResponse", () => {
+  test("accepts empty select options with non-empty currentValue in decodeConfigOptionsResponse", () => {
     const decoded = decodeConfigOptionsResponse({
       configOptions: [{ id: "model", name: "Model", type: "select", currentValue: "x", options: [] }],
     })
-    expect(decoded.kind).toBe("malformed")
+    expect(decoded).toEqual({
+      kind: "options",
+      configOptions: [{ id: "model", name: "Model", type: "select", currentValue: "x", options: [] }],
+    })
   })
 })
 

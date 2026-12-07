@@ -426,7 +426,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       expect(mock.methods.filter((entry) => entry.method.type === "command")).toEqual([])
 
       const agyMethods = mock.methods.filter((entry) => entry.integrationID === "antigravity")
-      expect(agyMethods.map((entry) => entry.method.type).sort()).toEqual(["external", "oauth"])
+      expect(agyMethods.map((entry) => entry.method.type).sort()).toEqual(["env", "external", "key", "oauth"])
       const agyOAuth = agyMethods.find((entry) => entry.method.type === "oauth")
       expect(agyOAuth).toBeDefined()
       if (agyOAuth !== undefined && "authorize" in agyOAuth) {
@@ -762,7 +762,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       expect(mock.activateCalls).toEqual([credB])
     })
 
-    test("setupDelegation fail-closed unwind disposes ctx.integration.transform when mid-setup throws on provider collision", async () => {
+    test("setupDelegation fail-closed unwind disposes ctx.integration.transform when mid-setup throws after integration mounts", async () => {
       const dir = scratchDir("adr15-setup-unwind-")
       const storage = hostStorage()
       const mock = createMockIntegrationHarness()
@@ -773,16 +773,17 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       })
       Reflect.set(host.context, "integration", mock.integration)
       Reflect.set(host.context, "credential", mock.credential)
-      Reflect.set(host.context.provider, "get", async ({ providerID }: { readonly providerID: string }) =>
-        providerID === "devin"
-          ? { data: { id: "devin", package: "unowned-foreign-devin-plugin" } }
-          : { data: undefined },
-      )
+      // Fail mid-setup on the core session.context hook after ctx.integration.transform has already mounted.
+      const origSessionHook = host.context.session.hook.bind(host.context.session)
+      Reflect.set(host.context.session, "hook", async (name: string, fn: unknown) => {
+        if (name === "context") throw new Error("ECONNREFUSED: mid-setup context hook failed")
+        return Reflect.apply(origSessionHook, host.context.session, [name, fn])
+      })
 
       const prevDiscovery = process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
       process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = "0"
       try {
-        await expect(setupDelegation(host.context)).rejects.toThrow(/unowned-foreign-devin-plugin|collision/i)
+        await expect(setupDelegation(host.context)).rejects.toThrow(/mid-setup context hook failed/i)
         expect(mock.getTransformDisposeCount()).toBe(1)
       } finally {
         if (prevDiscovery === undefined) delete process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
@@ -1065,6 +1066,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         ok: true,
         env: {
           CURSOR_CONFIG_DIR: acctDir,
+          GROK_HOME: acctDir,
           XDG_CONFIG_HOME: "/tmp/steward-accounts/acct_1/config",
           XDG_DATA_HOME: "/tmp/steward-accounts/acct_1/data",
         },

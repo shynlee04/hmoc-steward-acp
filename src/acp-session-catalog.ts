@@ -46,7 +46,7 @@ import type { ForeignOptionCatalog } from "./core/catalog-evidence"
 
 // --- Semantic facet lookup ---------------------------------------------------
 
-export type CatalogSemanticRole = "mode" | "model" | "effort"
+export type CatalogSemanticRole = "mode" | "model" | "effort" | "permissions"
 
 // The default effort-facet id preference order when a profile declares no
 // `effortOptionIds`: Antigravity 1.4.0's `thinking_level` first, then
@@ -56,7 +56,7 @@ export type CatalogSemanticRole = "mode" | "model" | "effort"
 export const DEFAULT_EFFORT_OPTION_IDS: readonly string[] = ["thinking_level", "thought_level", "thinking"]
 const EFFORT_CATEGORIES: ReadonlySet<string> = new Set(["thought_level", "thinking_level", "thinking"])
 
-export type EffortProfile = Pick<HarnessProfile, "effortOptionIds">
+export type EffortProfile = Pick<HarnessProfile, "effortOptionIds" | "permissionsFacet">
 
 /**
  * Resolve one semantic facet from a wire `configOptions` list. Returns the
@@ -74,6 +74,14 @@ export const findCatalogFacet = (
   }
   if (semanticRole === "model") {
     return options.find((option) => option.id === "model" || option.category === "model")
+  }
+  if (semanticRole === "permissions") {
+    const declaredId = profile?.permissionsFacet?.id
+    if (declaredId !== undefined) {
+      const byProfile = options.find((option) => option.id === declaredId)
+      if (byProfile !== undefined) return byProfile
+    }
+    return options.find((option) => option.category === "permissions" || option.id === "permissions" || option.id === "allow_all")
   }
   const ids = profile?.effortOptionIds ?? DEFAULT_EFFORT_OPTION_IDS
   for (const id of ids) {
@@ -102,6 +110,7 @@ export interface ForeignSessionCatalog {
   readonly mode?: ForeignModeCatalog
   readonly model?: ForeignOptionCatalog
   readonly thinking?: ForeignOptionCatalog
+  readonly permissions?: ForeignOptionCatalog
   readonly vendorCatalog?: SessionVendorCatalog
   // Every non-role facet the wire returned, keyed by option id — preserved
   // across full-response relearns so unrelated facets are never dropped.
@@ -143,8 +152,9 @@ const projectCatalog = (
   const modelFacet = findCatalogFacet(configOptions, "model", profile)
   const effortFacet = findCatalogFacet(configOptions, "effort", profile)
   const modeFacet = findCatalogFacet(configOptions, "mode", profile)
+  const permissionsFacet = findCatalogFacet(configOptions, "permissions", profile)
   const roleIds = new Set<string>(
-    [modelFacet?.id, effortFacet?.id, modeFacet?.id].filter((id): id is string => id !== undefined),
+    [modelFacet?.id, effortFacet?.id, modeFacet?.id, permissionsFacet?.id].filter((id): id is string => id !== undefined),
   )
   const otherOptions = new Map<string, ForeignOptionCatalog>()
   for (const option of configOptions ?? []) {
@@ -189,6 +199,7 @@ const projectCatalog = (
     ...(mode === undefined ? {} : { mode }),
     ...(model === undefined ? {} : { model }),
     ...(effortFacet === undefined ? {} : { thinking: optionCatalogOf(effortFacet) }),
+    ...(permissionsFacet === undefined ? {} : { permissions: optionCatalogOf(permissionsFacet) }),
     ...(resolvedVendorCatalog === undefined ? {} : { vendorCatalog: resolvedVendorCatalog }),
     otherOptions,
   }
@@ -331,9 +342,7 @@ const decodeOptionChoices = (
     return { ok: false, detail: `config option ${JSON.stringify(optionId)} options is not an array` }
   }
   const choices: ConfigOptionChoice[] = []
-  if (rawOptions.length === 0) {
-    return { ok: false, detail: `config option ${JSON.stringify(optionId)} options must not be empty` }
-  }
+  if (rawOptions.length === 0) return { ok: true, choices }
   const first = asRecord(rawOptions[0])
   if (first === undefined) {
     return { ok: false, detail: `config option ${JSON.stringify(optionId)} has a non-object choice` }

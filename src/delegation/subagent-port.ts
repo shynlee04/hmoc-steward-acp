@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import { mergeEffectivePermissionRules, narrowChildSessionPermissions } from "../core/permission-policy"
+import { resolveCrossOsEnv } from "../cross-os-platform"
 import { REGISTERED_PROFILES, type HarnessProfile } from "../harness-profile"
+import { isLiteralWildcardSafe } from "../opencode/provider-adapter"
 import type {
   OpenCodeSubagentAgentInfo,
   OpenCodeSubagentCallInput,
@@ -486,11 +488,15 @@ const executeViaSessionFallback = async (
   const parentAgent = typeof parentRow?.agent === "string" && parentRow.agent.length > 0 ? parentRow.agent : undefined
   const directory = directoryFromSessionRow(parentRow, ctx.location.directory)
   if (typeof ctx.permission?.assert === "function") {
+    const platform = resolveCrossOsEnv().platform
+    const save = isLiteralWildcardSafe(input.agent, platform) ? [input.agent] : undefined
     await ctx.permission.assert({
       sessionID: input.parentSessionID,
       ...(parentAgent === undefined ? {} : { agent: parentAgent }),
       action: "subagent",
       resources: [input.agent],
+      ...(save === undefined ? {} : { save }),
+      source: { type: "tool", messageID: `hmoc_subagent:${auth.callID}`, id: auth.callID },
     })
   }
   if (signal.aborted) {

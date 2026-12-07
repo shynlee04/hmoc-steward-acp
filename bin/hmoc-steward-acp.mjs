@@ -7,53 +7,25 @@
 //   npx hmoc-steward-acp --spec github:owner/repo --project .
 //
 // Exit codes: 0 ok · 1 opencode missing/not a supported v2 · 2 no usable Harness executable · 3 config error
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { applyEdits, findNodeAtLocation, modify, parse, parseTree } from "jsonc-parser"
-// Cross-platform behavior (PATH/PATHEXT sweep, executable probing, OS dir
-// roots, managed artifact layout, spec-declared fallback expansion,
-// bounded version spawning, desktop plist evidence) comes from the
-// platform seam — the installer is plain JS so it imports the .mjs,
-// never the TypeScript facade.
+// Cross-platform behavior comes from the shared plain-JS platform seam.
 import {
-  computeBytesSha256,
-  envVar,
-  expandFallbackCandidates,
-  expandHomePath,
-  fileUriToPath,
-  findExecutable,
-  hasPathSeparator,
-  isAbsolutePathToken,
-  platformOfTarget,
-  probeExecutableFile,
-  probeOpenCodeDesktop,
-  resolveCrossOsEnv,
-  resolveGlobalOpenCodeConfigDir,
-  resolveManagedAcpBinaryPath,
-  resolveManagedArtifactDir,
-  resolveOsDirs,
-  resolveSupportedTarget,
-  versionSpawn,
+  atomicRenameWithRetry, envVar, expandFallbackCandidates, expandHomePath, fileUriToPath, findExecutable,
+  hasPathSeparator, isAbsolutePathToken, isWindowsPlatform, isWslEnvironment, platformOfTarget,
+  probeExecutableFile, probeOpenCodeDesktop, resolveCrossOsEnv, resolveGlobalOpenCodeConfigDir, resolveHome,
+  resolveManagedAcpBinaryPath, resolveManagedArtifactDir, resolveOsDirs, resolveSupportedTarget, versionSpawn,
 } from "../src/cross-os-platform.mjs"
-// The detection fold's pure leaves — version-report parse, verdict
-// pairing, documented version surfaces, the shipped tested baselines and
-// the registered-harness tables (ids, declared pins, per-harness acp
-// resolution contract) — come from the shared plain-JS fold
-// (`src/host-detect-fold.mjs`), never a bin-local copy.
+// Detection fold pure leaves come from the shared plain-JS fold, never a bin-local copy.
 import {
-  ACP_VERSION_SURFACES,
-  CLI_VERSION_SURFACES,
-  DECLARED_ACP_VERSIONS,
-  HARNESS_ACP_RESOLUTION,
-  RUNTIME_HARNESS_IDS,
-  TESTED_BASELINES,
-  UNVERIFIED_SURFACE,
-  parseVersionReport,
-  verdictOf,
+  ACP_VERSION_SURFACES, CLI_VERSION_SURFACES, DECLARED_ACP_VERSIONS, HARNESS_ACP_RESOLUTION,
+  RUNTIME_HARNESS_IDS, TESTED_BASELINES, UNVERIFIED_SURFACE, parseVersionReport, verdictOf,
 } from "../src/host-detect-fold.mjs"
+import { formatDiagnosticsCliOutput, formatEditInvariantFailure } from "../src/core/conflict-diagnostics.mjs"
 
 const PKG = "hmoc-steward-acp"
-const VERSION = "0.7.0"
+const VERSION = "0.7.1"
 // The package's @opencode/plugin and @opencode/theme peer interval. Update
 // these bounds with package.json, not independently.
 const HOST_MIN_VERSION = { major: 2, minor: 1, patch: 4 }
@@ -83,10 +55,11 @@ const namePart = (target) => {
 }
 const family = (target) => (OLD_BASES.has(namePart(target)) ? "old" : NEW_BASES.has(namePart(target)) ? "new" : undefined)
 
-const USAGE = `Usage: npx ${PKG} [--scope global|project] [--project [dir]] [--spec <spec>] [--check] [--force] [--version]`
+const USAGE = `Usage: npx ${PKG} [--scope global|project] [--project [dir]] [--spec <spec>] [--check] [--diagnostics [--json]] [--force] [--version]`
 const HELP_LINES = [
   USAGE,
   `  --scope project is the same as --project alone (cwd); --project <dir> selects the directory.`,
+  `  --diagnostics emits a redacted compatibility report (--json for raw JSON) without modifying config.`,
   `  The entry is appended after existing plugins (legacy entries upgrade in place); --force wires even if no Harness CLI is detected.`,
 ]
 
@@ -96,54 +69,35 @@ const fail = (code, lines) => {
 }
 
 const parseArgs = (argv) => {
-  const parsed = {
-    version: false,
-    help: false,
-    check: false,
-    force: false,
-    spec: undefined,
-    scope: undefined,
-    project: false,
-    projectDir: undefined,
-  }
+  const parsed = { version: false, help: false, check: false, diagnostics: false, json: false, force: false, spec: undefined, scope: undefined, project: false, projectDir: undefined }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
-    if (arg === "--version" || arg === "-v") {
-      parsed.version = true
-    } else if (arg === "--help" || arg === "-h") {
-      parsed.help = true
-    } else if (arg === "--check") {
-      parsed.check = true
-    } else if (arg === "--force") {
-      parsed.force = true
-    } else if (arg === "--spec") {
-      const next = argv[i + 1]
+    if (arg === "--version" || arg === "-v") parsed.version = true
+    else if (arg === "--help" || arg === "-h") parsed.help = true
+    else if (arg === "--check") parsed.check = true
+    else if (arg === "--diagnostics") parsed.diagnostics = true
+    else if (arg === "--json") parsed.json = true
+    else if (arg === "--force") parsed.force = true
+    else if (arg === "--spec") {
+      const next = argv[++i]
       if (next === undefined || next.trim() === "" || next.startsWith("-")) {
         fail(3, [`[${PKG}] --spec requires a package spec value (npm name, github:owner/repo, path or URL).`])
       }
       parsed.spec = next
-      i++
     } else if (arg === "--scope") {
-      const next = argv[i + 1]
-      if (next !== "global" && next !== "project") {
-        fail(3, [`[${PKG}] --scope accepts "global" or "project".`])
-      }
+      const next = argv[++i]
+      if (next !== "global" && next !== "project") fail(3, [`[${PKG}] --scope accepts "global" or "project".`])
       parsed.scope = next
-      i++
     } else if (arg === "--project") {
       parsed.project = true
-      const next = argv[i + 1]
-      if (typeof next === "string" && !next.startsWith("-")) {
-        parsed.projectDir = next
-        i++
-      }
+      if (typeof argv[i + 1] === "string" && !argv[i + 1].startsWith("-")) parsed.projectDir = argv[++i]
     } else if (["preview", "apply", "--preview", "--apply"].includes(arg)) {
       fail(3, [`[${PKG}] ${arg} is retired; this installer only wires the plugin and checks prerequisites.`])
     } else {
-      const kind = arg.startsWith("-") ? "unknown option" : "unexpected argument"
-      fail(3, [`[${PKG}] ${kind}: ${arg}`, USAGE])
+      fail(3, [`[${PKG}] ${arg.startsWith("-") ? "unknown option" : "unexpected argument"}: ${arg}`, USAGE])
     }
   }
+  if (parsed.json && !parsed.diagnostics) fail(3, [`[${PKG}] --json requires --diagnostics.`, USAGE])
   return parsed
 }
 
@@ -163,12 +117,13 @@ if (cli.help) {
 // (explicit path vs PATH×PATHEXT sweep) probed permission-first, no content
 // read, no shell, ever.
 const hostCtx = resolveCrossOsEnv()
-const isExeFile = (p) => probeExecutableFile(p, hostCtx).ok
-const onPath = (bin) => findExecutable(bin, process.cwd(), hostCtx).resolved
+const safeTry = (fn, fallback) => {
+  try { return fn() } catch { return fallback }
+}
+const safeIsExeFile = (p) => safeTry(() => probeExecutableFile(p, hostCtx).ok, false)
+const safeOnPath = (bin) => safeTry(() => findExecutable(bin, process.cwd(), hostCtx).resolved, undefined)
 const resolveExe = (v) =>
-  v === "." || v === ".."
-    ? (isExeFile(path.resolve(v)) ? path.resolve(v) : undefined)
-    : findExecutable(v, process.cwd(), hostCtx).resolved
+  v === "." || v === ".." ? (safeIsExeFile(path.resolve(v)) ? path.resolve(v) : undefined) : safeOnPath(v)
 
 // Canonical-JSON comparison for boundary validation — objects compare
 // key-sorted, arrays in order.
@@ -199,8 +154,8 @@ const atomicConfigWrite = (file, updated) => {
   if (tmp === undefined) fail(3, [`[${PKG}] cannot allocate a temporary file next to ${file}.`])
   let renamed = false
   try {
-    if (mode !== undefined) chmodSync(tmp, mode & 0o777)
-    renameSync(tmp, file)
+    if (!isWindowsPlatform(hostCtx.platform) && mode !== undefined) chmodSync(tmp, mode & 0o777)
+    atomicRenameWithRetry(tmp, file, { ctx: hostCtx })
     renamed = true
   } finally {
     if (!renamed) rmSync(tmp, { force: true })
@@ -305,12 +260,16 @@ const harnessPosture = async (id, resolved, managedSelection = false) => {
   } else if (resolved === undefined) {
     detectedDetail = "unresolved-binary"
   } else {
-    const r = await versionSpawn(resolved, surface.argv, { ctx: hostCtx })
-    if (!r.ok) {
-      detectedDetail = r.reason
-    } else {
-      detected = parseVersionReport(r.stdout)
-      detectedDetail = detected === null ? "unparsed-report" : "probed"
+    try {
+      const r = await versionSpawn(resolved, surface.argv, { ctx: hostCtx })
+      if (!r.ok) {
+        detectedDetail = r.reason
+      } else {
+        detected = parseVersionReport(r.stdout)
+        detectedDetail = detected === null ? "unparsed-report" : "probed"
+      }
+    } catch {
+      detectedDetail = "probe-error"
     }
   }
   const spec = HARNESS_ACP_RESOLUTION[id]
@@ -326,36 +285,54 @@ const harnessPosture = async (id, resolved, managedSelection = false) => {
   return { path: resolved ?? null, detected, detectedDetail: detail, declared, testedBaseline, ...verdictOf({ detected, declared, testedBaseline }) }
 }
 
-const opencode = onPath("opencode")
-if (!opencode) {
+const OPENCODE_FALLBACKS = [
+  { base: "home", relPath: ".opencode/bin/opencode", extensions: [".exe", ".cmd", ".bat"] },
+  { base: "home", relPath: ".local/bin/opencode", extensions: [".exe", ".cmd", ".bat"] },
+  { base: "localAppData", relPath: "opencode/bin/opencode.exe" },
+  { base: "localAppData", relPath: "Microsoft/WindowsApps/opencode.exe" },
+]
+const opencode =
+  safeOnPath("opencode") ??
+  expandFallbackCandidates(OPENCODE_FALLBACKS, hostCtx).find((candidate) => safeIsExeFile(candidate))
+if (!opencode && !cli.diagnostics) {
   fail(1, [
-    `[${PKG}] opencode is not on PATH.`,
+    `[${PKG}] opencode is not on PATH (or ~/.opencode/bin/opencode).`,
     `This plugin requires OpenCode V2 (a V1 host cannot load the TUI entry).`,
     `Install OpenCode v2 first, then re-run this installer.`,
   ])
 }
-// The installed v2 host reports a vendor-prefixed `opencode v2.1.4`, not a
-// bare semver; the accepted shape stays bounded to that literal prefix so
-// arbitrary prose carrying digits still fails closed (FB041-BIN-1).
+// The installed v2 host reports a vendor-prefixed `opencode v2.1.4` (and may
+// carry semver prerelease/build tags or trailing status lines); anchor the
+// first non-empty line strictly so arbitrary prose carrying digits still fails
+// closed (FB041-BIN-1).
+const SEMVER_PRERELEASE = "(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
+const SEMVER_BUILD = "(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?"
+const HOST_VERSION_RE = new RegExp(`^(?:opencode[ \\t]+)?v?(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(${SEMVER_PRERELEASE})(${SEMVER_BUILD})$`)
 const parseHostVersion = (raw) => {
-  const match = /^(?:opencode[ \t]+)?v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(raw.trim())
-  if (match === null) return undefined
-  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) }
+  const line = String(raw ?? "").split(/\r?\n/).map((l) => l.trim()).find((l) => l !== "") ?? ""
+  const m = HOST_VERSION_RE.exec(line)
+  return m === null ? undefined : { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), prerelease: m[4] ? m[4].slice(1) : undefined, build: m[5] ? m[5].slice(1) : undefined }
 }
+const formatHostVersion = (v) => `${v.major}.${v.minor}.${v.patch}${v.prerelease ? `-${v.prerelease}` : ""}${v.build ? `+${v.build}` : ""}`
 const compareHostVersion = (a, b) => a.major - b.major || a.minor - b.minor || a.patch - b.patch
-const supportedHostVersion = (v) =>
-  v !== undefined && compareHostVersion(v, HOST_MIN_VERSION) >= 0 && v.major < HOST_MAX_MAJOR_EXCLUSIVE
+// Enforce SemVer >= 2.1.4 and < 3.0.0-0 (rejects 2.1.4-beta.1 and 3.0.0-rc.1; admits 2.4.6-rc.1).
+const supportedHostVersion = (v) => {
+  if (v === undefined || v.major >= HOST_MAX_MAJOR_EXCLUSIVE) return false
+  const cmp = compareHostVersion(v, HOST_MIN_VERSION)
+  return cmp > 0 || (cmp === 0 && v.prerelease === undefined)
+}
 
-const ver = await versionSpawn(opencode, ["--version"], { ctx: hostCtx })
+const ver = opencode ? await versionSpawn(opencode, ["--version"], { ctx: hostCtx }) : { ok: false, reason: "missing", stdout: "" }
 const reportedVersion = String(ver.stdout ?? "").trim()
 const hostVersion = ver.ok ? parseHostVersion(reportedVersion) : undefined
-if (!supportedHostVersion(hostVersion)) {
+if (!supportedHostVersion(hostVersion) && !cli.diagnostics) {
   const observation = ver.ok ? `reported "${reportedVersion}"` : `failed (${ver.reason})`
   fail(1, [
     `[${PKG}] opencode --version ${observation} — expected v2.1.4 or later v2.x (v3 is not supported).`,
     `Upgrade OpenCode to v2.1.4 or later within v2, then re-run this installer.`,
   ])
 }
+const hostVersionText = hostVersion !== undefined ? formatHostVersion(hostVersion) : null
 
 const spec = cli.spec ?? PKG
 if (cli.scope === "global" && cli.project) {
@@ -365,7 +342,7 @@ const projectScope = cli.project || cli.scope === "project"
 const scope =
   projectScope
     ? path.resolve(cli.projectDir !== undefined && cli.projectDir !== "" ? cli.projectDir : ".")
-    : resolveOsDirs(hostCtx).config
+    : resolveGlobalOpenCodeConfigDir(hostCtx)
 
 const candidates = [
   ...CONFIG_NAMES.map((n) => path.join(scope, n)),
@@ -382,20 +359,36 @@ const configPath =
     }
   }) ?? candidates[0]
 
-const text = existsSync(configPath) ? readFileSync(configPath, "utf8") : "{}"
+let configError
+let text = "{}"
+if (existsSync(configPath)) {
+  try {
+    text = readFileSync(configPath, "utf8")
+  } catch (error) {
+    if (!cli.diagnostics) throw error
+    const reason = error instanceof Error ? error.message : String(error)
+    configError = `unreadable config at ${configPath} (${reason})`
+  }
+}
 const errors = []
 const config = parse(text, errors, { allowTrailingComma: true })
-if (errors.length || typeof config !== "object" || config === null || Array.isArray(config)) {
-  fail(3, [
-    `[${PKG}] cannot safely edit ${configPath} (invalid JSONC).`,
-    `Add this entry manually: { "plugins": ["${spec}", ...] }`,
-  ])
+if (configError === undefined && (errors.length || typeof config !== "object" || config === null || Array.isArray(config))) {
+  configError = `invalid JSONC at ${configPath}`
+  if (!cli.diagnostics) {
+    fail(3, [
+      `[${PKG}] cannot safely edit ${configPath} (invalid JSONC).`,
+      `Add this entry manually: { "plugins": ["${spec}", ...] }`,
+    ])
+  }
 }
-const plugins = "plugins" in config ? config.plugins : undefined
+const plugins = configError === undefined && "plugins" in config ? config.plugins : undefined
 if (plugins !== undefined && !Array.isArray(plugins)) {
-  fail(3, [`[${PKG}] ${configPath} has a non-array "plugins" — fix or edit manually.`])
+  configError = `non-array "plugins" in ${configPath}`
+  if (!cli.diagnostics) {
+    fail(3, [`[${PKG}] ${configPath} has a non-array "plugins" — fix or edit manually.`])
+  }
 }
-const entries = plugins ?? []
+const entries = Array.isArray(plugins) ? plugins : []
 
 // Plugin-option overrides are explicit executable claims too. They ride on
 // this family's existing add entries — the nested `harnesses.<id>.bin`
@@ -452,8 +445,10 @@ for (const id of RUNTIME_HARNESS_IDS) {
   if (resolution === undefined) continue
   const envKeys = [resolution.envOverride, ...(resolution.envOverrideAliases ?? [])]
   for (const env of envKeys) {
-    if (env !== null && env !== undefined && process.env[env] !== undefined) {
-      claim(id, env, process.env[env])
+    if (env === null || env === undefined) continue
+    const val = envVar(hostCtx.env, env, hostCtx.platform)
+    if (val !== undefined) {
+      claim(id, env, val)
       break
     }
   }
@@ -478,21 +473,16 @@ for (const e of entries) {
     continue
   }
   for (const id of RUNTIME_HARNESS_IDS) {
-    const row = harnesses[id]
-    if (row !== undefined) {
+    const keys = new Set([id, ...(HARNESS_ACP_RESOLUTION[id]?.configAliases ?? []), ...(id === "claude-acp" ? ["claude"] : [])])
+    for (const key of keys) {
+      if (typeof key !== "string" || key === "") continue
+      const row = harnesses[key]
+      if (row === undefined) continue
       if (row === null || typeof row !== "object" || Array.isArray(row)) {
-        claim(id, `option harnesses.${id}`, row)
-        continue
+        claim(id, `option harnesses.${key}`, row)
+      } else {
+        claim(id, `option harnesses.${key}.bin`, row.bin)
       }
-      claim(id, `option harnesses.${id}.bin`, row.bin)
-    }
-    if (id === "claude-acp" && harnesses.claude !== undefined) {
-      const legacy = harnesses.claude
-      if (legacy === null || typeof legacy !== "object" || Array.isArray(legacy)) {
-        claim(id, "option harnesses.claude", legacy)
-        continue
-      }
-      claim(id, "option harnesses.claude.bin", legacy.bin)
     }
   }
 }
@@ -512,7 +502,7 @@ for (const c of claims) {
   if (resolved === undefined) invalidClaims.push(c)
   else resolvedClaim[c.harness] ??= resolved
 }
-if (invalidClaims.length) {
+if (invalidClaims.length && !cli.diagnostics) {
   fail(2, [
     ...invalidClaims.map((c) => `[${PKG}] ${c.label}=${JSON.stringify(c.bin)} is not a regular executable file.`),
     `Fix the override or remove it — --force cannot bypass an invalid explicit claim.`,
@@ -531,16 +521,21 @@ if (invalidClaims.length) {
 // so it must not be promoted as a launch-ready managedAgy fallback.
 const AGY_BINARY_NAME = { darwin: "agy_acp_server.par", win32: "agy_acp_server.exe" }
 const managedAgy = (() => {
-  const os = platformOfTarget(resolveSupportedTarget(hostCtx.platform, hostCtx.arch))
-  if (os === undefined || AGY_BINARY_NAME[os] === undefined) return undefined
-  const data = resolveOsDirs(hostCtx).data
-  const dir = resolveManagedArtifactDir(data, "hivemind-steward-oc-devin", "antigravity-acp", AGY_ACP_VERSION, os)
-  const p = resolveManagedAcpBinaryPath(dir, AGY_BINARY_NAME[os])
-  return isExeFile(p) ? p : undefined
+  try {
+    const os = platformOfTarget(resolveSupportedTarget(hostCtx.platform, hostCtx.arch))
+    if (os === undefined || AGY_BINARY_NAME[os] === undefined) return undefined
+    const data = resolveOsDirs(hostCtx).data
+    const dir = resolveManagedArtifactDir(data, "hivemind-steward-oc-devin", "antigravity-acp", AGY_ACP_VERSION, os)
+    const p = resolveManagedAcpBinaryPath(dir, AGY_BINARY_NAME[os])
+    return safeIsExeFile(p) ? p : undefined
+  } catch {
+    return undefined
+  }
 })()
 // Per-harness acp-binary resolution driven by the fold's declared launch
-// contract — explicit claim (env → option) → default PATH command →
-// declared home fallbacks → managed install fallback.
+// contract — explicit claim (env → option) → declared PATH commands →
+// declared home fallbacks → managed install fallback. A single harness probe
+// error warns without blocking healthy harnesses.
 const resolvedHarness = {}
 const managedHarness = {}
 for (const id of RUNTIME_HARNESS_IDS) {
@@ -550,25 +545,63 @@ for (const id of RUNTIME_HARNESS_IDS) {
   }
   const spec = HARNESS_ACP_RESOLUTION[id]
   if (spec === undefined) continue
-  if (typeof spec.defaultCommand === "string") {
-    resolvedHarness[id] =
-      onPath(spec.defaultCommand) ??
-      expandFallbackCandidates(spec.homeFallback ?? [], hostCtx).find((candidate) => isExeFile(candidate))
-  }
-  if (resolvedHarness[id] === undefined && spec.managedInstall === true) {
-    resolvedHarness[id] = managedAgy
-    managedHarness[id] = managedAgy !== undefined
+  try {
+    const commands =
+      Array.isArray(spec.commands) && spec.commands.length > 0
+        ? spec.commands.filter((cmd) => typeof cmd === "string" && cmd !== "")
+        : typeof spec.defaultCommand === "string" && spec.defaultCommand !== ""
+          ? [spec.defaultCommand]
+          : []
+    for (const cmd of commands) {
+      const found = safeOnPath(cmd)
+      if (found !== undefined) {
+        resolvedHarness[id] = found
+        break
+      }
+    }
+    if (resolvedHarness[id] === undefined) {
+      resolvedHarness[id] = expandFallbackCandidates(spec.homeFallback ?? [], hostCtx).find((candidate) =>
+        safeIsExeFile(candidate),
+      )
+    }
+    if (resolvedHarness[id] === undefined && spec.managedInstall === true) {
+      resolvedHarness[id] = managedAgy
+      managedHarness[id] = managedAgy !== undefined
+    }
+  } catch (error) {
+    console.error(`[${PKG}] warn: ${id} detection failed (${error instanceof Error ? error.message : String(error)}).`)
   }
 }
 const missing = RUNTIME_HARNESS_IDS.flatMap((id) => {
   if (resolvedHarness[id] !== undefined) return []
   const spec = HARNESS_ACP_RESOLUTION[id]
   const envLabel = spec?.envOverride ?? `${id.toUpperCase()}_BIN`
-  const cmdLabel = spec?.defaultCommand ?? id
+  const cmdLabel =
+    spec?.defaultCommand ?? (Array.isArray(spec?.commands) ? spec.commands[0] : undefined) ?? id
   return [
     `${id} (no ${envLabel}, no \`${cmdLabel}\` on PATH, no ~/.local/bin/${cmdLabel}${spec?.managedInstall === true ? ", no managed install" : ""})`,
   ]
 })
+if (cli.diagnostics) {
+  const harnesses = await Promise.all(
+    RUNTIME_HARNESS_IDS.map(async (id) => ({ id, ...(await harnessPosture(id, resolvedHarness[id], managedHarness[id] === true)) })),
+  )
+  const hostRange = `>=${HOST_MIN_VERSION.major}.${HOST_MIN_VERSION.minor}.${HOST_MIN_VERSION.patch} <${HOST_MAX_MAJOR_EXCLUSIVE}`
+  console.log(
+    formatDiagnosticsCliOutput(
+      {
+        package: { name: PKG, version: VERSION },
+        host: { platform: hostCtx.platform, arch: hostCtx.arch, target: resolveSupportedTarget(hostCtx.platform, hostCtx.arch) ?? "unsupported", isWsl: isWslEnvironment(hostCtx), nodeVersion: process.versions.node, bunVersion: process.versions.bun ?? null },
+        opencode: { resolved: opencode ?? null, detected: hostVersionText ?? (reportedVersion.replace(/\s+/g, " ").slice(0, 120) || null), supported: supportedHostVersion(hostVersion), range: hostRange, status: !opencode ? "missing" : supportedHostVersion(hostVersion) ? "supported" : "unsupported", desktop: probeOpenCodeDesktop(hostCtx) },
+        harnesses,
+        ...(configError === undefined ? {} : { configError }),
+        ...(invalidClaims.length === 0 ? {} : { invalidClaims: invalidClaims.map((c) => `${c.label}=${String(c.bin)}`) }),
+      },
+      { homeDir: resolveHome(hostCtx), env: hostCtx.env, platform: hostCtx.platform, json: cli.json },
+    ),
+  )
+  process.exit(0)
+}
 if (missing.length === RUNTIME_HARNESS_IDS.length && !cli.force) {
   fail(2, [
     `[${PKG}] no usable Harness executable found:`,
@@ -581,13 +614,13 @@ for (const m of missing) console.error(`[${PKG}] warn: no usable ${m}.`)
 
 if (cli.check) {
   const summary = RUNTIME_HARNESS_IDS.map((id) => `${id} ${resolvedHarness[id] ?? "(missing)"}`).join(" · ")
-  console.log(`[${PKG}] ok: opencode v${hostVersion.major}.${hostVersion.minor}.${hostVersion.patch} · ${summary}`)
+  console.log(`[${PKG}] ok: opencode v${hostVersionText} · ${summary}`)
   // Detection fold (REQ-SETUP-35/36): the same posture fields the journey
   // reports, composed over the shared spawn and plist primitives — no
   // second version-probe path.
   console.log(`[${PKG}] detection`)
   console.log(
-    `  terminal opencode: resolved=${opencode} detected=${hostVersion.major}.${hostVersion.minor}.${hostVersion.patch} status=supported (within >=${HOST_MIN_VERSION.major}.${HOST_MIN_VERSION.minor}.${HOST_MIN_VERSION.patch} <${HOST_MAX_MAJOR_EXCLUSIVE})`,
+    `  terminal opencode: resolved=${opencode} detected=${hostVersionText} status=supported (within >=${HOST_MIN_VERSION.major}.${HOST_MIN_VERSION.minor}.${HOST_MIN_VERSION.patch} <${HOST_MAX_MAJOR_EXCLUSIVE})`,
   )
   const desktop = probeOpenCodeDesktop(hostCtx)
   if (desktop.status === "evidence") {
@@ -763,14 +796,17 @@ for (const p of plans) {
   const editPath = p.kind === "add-object" ? ["plugins", p.i, "package"] : ["plugins", p.i]
   cur = applyEdits(cur, modify(cur, editPath, spec, FMT))
 }
+const failEditInvariant = () =>
+  fail(3, formatEditInvariantFailure({
+    packageName: PKG, configPath, platform: hostCtx.platform, arch: hostCtx.arch,
+    isWsl: isWslEnvironment(hostCtx), opencodeVersion: hostVersionText ?? undefined, homeDir: resolveHome(hostCtx),
+  }))
 if (dropped.size) {
   const treeErrors = []
   const tree = parseTree(cur, treeErrors, { allowTrailingComma: true })
   const pluginsNode = tree === undefined ? undefined : findNodeAtLocation(tree, ["plugins"])
   const children = pluginsNode?.children ?? []
-  if (treeErrors.length || children.length !== entries.length) {
-    fail(3, [`[${PKG}] internal edit validation failed — ${configPath} was left unchanged. Report this bug.`])
-  }
+  if (treeErrors.length || children.length !== entries.length) failEditInvariant()
   const commaBetween = (from, to) => {
     for (let i = from; i < to; i++) {
       if (cur[i] === "/" && cur[i + 1] === "/") {
@@ -832,7 +868,7 @@ if (dropped.size) {
       while (prevKept >= 0 && dropped.has(prevKept)) prevKept--
       if (prevKept >= 0) {
         const sep = commaBetween(children[prevKept].offset + children[prevKept].length, children[prevKept + 1].offset)
-        if (sep < 0) fail(3, [`[${PKG}] internal edit validation failed — ${configPath} was left unchanged. Report this bug.`])
+        if (sep < 0) failEditInvariant()
         spans.push([sep, sep + 1])
       }
       if (!tail.sawComma) {
@@ -843,7 +879,7 @@ if (dropped.size) {
       spans.push([start, tail.end])
       if (!tail.sawComma) {
         const sep = commaBetween(end, children[i + 1].offset)
-        if (sep < 0) fail(3, [`[${PKG}] internal edit validation failed — ${configPath} was left unchanged. Report this bug.`])
+        if (sep < 0) failEditInvariant()
         spans.push([sep, sep + 1])
       }
     }
@@ -878,7 +914,7 @@ if (!covered && !blocked) {
     }
   }
   if (appendTree === undefined || appendTree.type !== "object" || (pluginsNode !== undefined && pluginsNode.type !== "array")) {
-    fail(3, [`[${PKG}] internal edit validation failed — ${configPath} was left unchanged. Report this bug.`])
+    failEditInvariant()
   }
   cur =
     pluginsNode === undefined
@@ -910,7 +946,7 @@ if (cur !== text) {
     canon(checkPlugins) !== canon(expected) ||
     canon(checkMeta) !== canon(expectedMeta)
   ) {
-    fail(3, [`[${PKG}] internal edit validation failed — ${configPath} was left unchanged. Report this bug.`])
+    failEditInvariant()
   }
 }
 

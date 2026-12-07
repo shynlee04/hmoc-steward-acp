@@ -3423,8 +3423,16 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
 
   test("a host rule that names a protected anchor is the user's own decision and wins over the anchor deny", async () => {
     const mediator = createForeignPermissionMediator({ cwd: process.cwd() })
-    const bridge = hostPipelineBridge({ mediator, rules: [{ action: "read", resource: "**/.env", effect: "allow" }] })
-    const { driver, captured } = makeBridgeDriver({ store: memoryStore(), bridge })
+    const allowEnvRules: readonly NativePermissionRule[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "read", resource: "**/.env", effect: "allow" },
+    ]
+    const bridge = hostPipelineBridge({ mediator, rules: allowEnvRules })
+    const { driver, captured } = makeBridgeDriver({
+      store: memoryStore(),
+      bridge,
+      roleScope: async () => ({ kind: "resolved", agent: "build", rules: allowEnvRules }),
+    })
     await bindChild(driver)
 
     expect(await ask(captured.events, foreignAsk(FOREIGN, "call-anchor-allowed", { kind: "read", rawInput: { path: "config/.env" } })))
@@ -5492,7 +5500,7 @@ describe("Phase 3D Unit 1.5b: allow_always selection, save forwarding, multi-gat
       foreignAsk(FOREIGN, "call-once-always-only", { kind: "other", rawInput: { Url: "https://example.test/a" } }, alwaysOnly),
     )
     await waitFor(() => bridge.calls.length === 1, "first ask posted")
-    expect(bridge.calls[0]?.save).toEqual(["https://example.test/a"])
+    expect(bridge.calls[0]?.save).toEqual(["https://example.test/*"])
     driver.hostPermissionReply({ requestID: gateIdAt(bridge.calls, 0), reply: "once" })
     expect(await onceOnAlwaysOnly).toEqual({
       outcome: "error",
@@ -5506,22 +5514,19 @@ describe("Phase 3D Unit 1.5b: allow_always selection, save forwarding, multi-gat
       foreignAsk(FOREIGN, "call-always-always-only", { kind: "other", rawInput: { Url: "https://example.test/b" } }, alwaysOnly),
     )
     await waitFor(() => bridge.calls.length === 2, "second ask posted")
-    expect(bridge.calls[1]?.save).toEqual(["https://example.test/b"])
+    expect(bridge.calls[1]?.save).toEqual(["https://example.test/*"])
     driver.hostPermissionReply({ requestID: gateIdAt(bridge.calls, 1), reply: "always", origin: "user" })
     expect(await alwaysOnAlwaysOnly).toEqual({ outcome: "selected", optionId: "perm-always" })
 
-    // 2b. Ambiguous "always" without origin: "user" (or with origin: "auto") on allow_always-only card -> capped at "once" -> refuses closed with no-allow-once-option.
-    const ambigAlwaysOnAlwaysOnly = ask(
+    // 2b. OpenCode v2.4.5 omitted-origin "always" on allow_always-only card selects allow_always;
+    //     explicit origin: "auto" / "policy" stays capped at "once" -> refuses closed with no-allow-once-option.
+    const v245AlwaysOnAlwaysOnly = ask(
       captured.events,
       foreignAsk(FOREIGN, "call-ambig-always-only", { kind: "other", rawInput: { Url: "https://example.test/b2" } }, alwaysOnly),
     )
     await waitFor(() => bridge.calls.length === 3, "2b ask posted")
     driver.hostPermissionReply({ requestID: gateIdAt(bridge.calls, 2), reply: "always" })
-    expect(await ambigAlwaysOnAlwaysOnly).toEqual({
-      outcome: "error",
-      reason: "no-allow-once-option",
-      message: expect.any(String),
-    })
+    expect(await v245AlwaysOnAlwaysOnly).toEqual({ outcome: "selected", optionId: "perm-always" })
 
     const autoAlwaysOnAlwaysOnly = ask(
       captured.events,
@@ -5799,8 +5804,8 @@ describe("Phase 3D Unit 1.5d: preemptTurn, stream abort, driver close, early-can
 
     // Deliver evaluate witness + duplicated asked + always reply through dispatch-cell (emulating ctx.event.subscribe + work SSE).
     cell.deliverEvaluate({ sessionID: CHILD, metadata: { [HMOC_GATE_ID_META]: gateId }, effect: "ask" })
-    cell.deliverAsked({ sessionID: CHILD, requestID: "per_host_cell_1", gateId, sourceMessageID: `${HMOC_GATE_SOURCE_PREFIX}${gateId}` })
-    cell.deliverAsked({ sessionID: CHILD, requestID: "per_host_cell_1", gateId, sourceMessageID: `${HMOC_GATE_SOURCE_PREFIX}${gateId}` })
+    cell.deliverAsked({ sessionID: CHILD, requestID: "per_host_cell_1", gateId, sourceMessageID: `${HMOC_GATE_SOURCE_PREFIX}${gateId}`, hostSaveAllowed: true })
+    cell.deliverAsked({ sessionID: CHILD, requestID: "per_host_cell_1", gateId, sourceMessageID: `${HMOC_GATE_SOURCE_PREFIX}${gateId}`, hostSaveAllowed: true })
     resolveAssert?.()
     queueMicrotask(() => {
       cell.deliverReply({ sessionID: CHILD, requestID: "per_host_cell_1", reply: "always", origin: "user" })
@@ -5922,6 +5927,8 @@ describe("Phase 3D Unit 1.5d: preemptTurn, stream abort, driver close, early-can
           sessionID: "ses_pump",
           requestID: "per_host_pump_1",
           gateId: "per_nd_pump_1",
+          hostSaveAllowed: false,
+          hostRequiredFresh: false,
         }])
         expect(observedReplies).toEqual([{
           sessionID: "ses_pump",
@@ -6066,7 +6073,15 @@ describe("Phase 3D Unit 1.5d: preemptTurn, stream abort, driver close, early-can
 
 describe("Phase 3D Remediation Unit 1.5: operand refusal, wildcard-safe save, preemption window, reload custody, and options/turn-scoped replay", () => {
   test("Finding #2: malformed/ambiguous operands refuse closed with zero host cards, and wildcard/fallback/grep/shell/root scopes omit save", async () => {
-    const bridge = stubBridge((call) => ({ kind: "decided", id: call.id, effect: "allow", reply: "once", source: "policy" }))
+    const baseBridge = stubBridge((call) => ({ kind: "decided", id: call.id, effect: "allow", reply: "once", source: "policy" }))
+    let stageObserver: ((entry: { readonly forceAsk?: boolean; readonly op: string }) => void) | undefined
+    const bridge = {
+      ...baseBridge,
+      stage: (entry: { readonly forceAsk?: boolean; readonly op: string }) => {
+        stageObserver?.(entry)
+        return "tok_stage"
+      },
+    }
     const journal: Record<string, unknown>[] = []
     const { driver, captured } = makeBridgeDriver({
       profile: antigravityProfile,
@@ -6084,7 +6099,6 @@ describe("Phase 3D Remediation Unit 1.5: operand refusal, wildcard-safe save, pr
       foreignAsk(FOREIGN, "bad-nul", { kind: "read", rawInput: { Path: "/tmp/a\0b.txt" } }),
       foreignAsk(FOREIGN, "bad-url-cred", { kind: "fetch", rawInput: { Url: "https://user:pass@example.test/api" } }),
       foreignAsk(FOREIGN, "bad-url-js", { kind: "fetch", rawInput: { Url: "javascript:alert(1)" } }),
-      foreignAsk(FOREIGN, "bad-fetch-empty", { kind: "fetch", rawInput: {} }),
       foreignAsk(FOREIGN, "bad-mcp-star", { kind: "other", rawInput: { ServerName: "bad*srv", ToolName: "run" } }),
       foreignAsk(FOREIGN, "bad-mcp-slash", { kind: "other", rawInput: { ServerName: "srv", ToolName: "a\\b" } }),
       foreignAsk(FOREIGN, "bad-mcp-orphan", { kind: "other", rawInput: { ToolName: "only_tool" } }),
@@ -6094,6 +6108,18 @@ describe("Phase 3D Remediation Unit 1.5: operand refusal, wildcard-safe save, pr
     }
     expect(bridge.calls).toHaveLength(0)
     expect(journal.filter((r) => r.event === "refuse" && r.reason === "malformed-operand")).toHaveLength(malformedCases.length)
+
+    // Missing fetch operand degrades to interactive ask-unsaveable (save: undefined, forceAsk: true), never silent cancel.
+    const stagedFetch: Array<{ readonly forceAsk?: boolean; readonly op: string }> = []
+    stageObserver = (entry) => {
+      stagedFetch.push({ forceAsk: entry.forceAsk, op: entry.op })
+    }
+    expect(await ask(captured.events, foreignAsk(FOREIGN, "bad-fetch-empty", { kind: "fetch", rawInput: {} })))
+      .toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    expect(bridge.calls.at(-1)?.save).toBeUndefined()
+    expect(stagedFetch.at(-1)).toEqual({ forceAsk: true, op: "other" })
+    bridge.calls.length = 0
+    stageObserver = undefined
 
     // Wildcard/fallback/grep/shell/root scopes still ask, but MUST omit `save` so no widening rule can persist.
     const extWild = externalDir("hmoc-wild-a?b-")
@@ -6124,7 +6150,15 @@ describe("Phase 3D Remediation Unit 1.5: operand refusal, wildcard-safe save, pr
   })
 
   test("Item #2: complete operand validation refuses conflicting aliases, malformed JSON/locations/diffs, blank/control operands, missing native operands, and omits pre-slash save on POSIX backslashes", async () => {
-    const bridge = stubBridge((call) => ({ kind: "decided", id: call.id, effect: "allow", reply: "once", source: "policy" }))
+    const baseBridge = stubBridge((call) => ({ kind: "decided", id: call.id, effect: "allow", reply: "once", source: "policy" }))
+    let stageObserver: ((entry: { readonly forceAsk?: boolean; readonly op: string }) => void) | undefined
+    const bridge = {
+      ...baseBridge,
+      stage: (entry: { readonly forceAsk?: boolean; readonly op: string }) => {
+        stageObserver?.(entry)
+        return "tok_stage"
+      },
+    }
     const journal: Record<string, unknown>[] = []
     const { driver, captured } = makeBridgeDriver({
       profile: antigravityProfile,
@@ -6149,6 +6183,19 @@ describe("Phase 3D Remediation Unit 1.5: operand refusal, wildcard-safe save, pr
       foreignAsk(FOREIGN, "bad-ctrl-cmd", { kind: "execute", rawInput: { CommandLine: "echo\x07ok" } }),
       foreignAsk(FOREIGN, "bad-ctrl-pattern", { kind: "search", rawInput: { pattern: "foo\nbar" } }),
       foreignAsk(FOREIGN, "bad-blank-query", { kind: "search", rawInput: { query: "   " } }),
+    ]
+    for (const req of malformedCases) {
+      expect(await ask(captured.events, req)).toEqual({ outcome: "cancelled" })
+    }
+    expect(bridge.calls).toHaveLength(0)
+    expect(journal.filter((r) => r.event === "refuse" && r.reason === "malformed-operand")).toHaveLength(malformedCases.length)
+
+    // Missing operands on native kinds degrade to interactive ask-unsaveable (op: "other", save: undefined, forceAsk: true).
+    const stagedMissing: Array<{ readonly forceAsk?: boolean; readonly op: string }> = []
+    stageObserver = (entry) => {
+      stagedMissing.push({ forceAsk: entry.forceAsk, op: entry.op })
+    }
+    const missingOperandCases: readonly PermissionRequestParams[] = [
       foreignAsk(FOREIGN, "bad-missing-exec", { kind: "execute", title: "Run shell", rawInput: { path: "src/a.ts" } }),
       foreignAsk(FOREIGN, "bad-missing-read", { kind: "read", title: "Read file", rawInput: {} }),
       foreignAsk(FOREIGN, "bad-missing-edit", { kind: "edit", title: "Edit file", rawInput: {} }),
@@ -6157,11 +6204,14 @@ describe("Phase 3D Remediation Unit 1.5: operand refusal, wildcard-safe save, pr
       foreignAsk(FOREIGN, "bad-missing-move", { kind: "move", title: "Move file", rawInput: {} }),
       foreignAsk(FOREIGN, "bad-missing-search", { kind: "search", title: "Search files", rawInput: {} }),
     ]
-    for (const req of malformedCases) {
-      expect(await ask(captured.events, req)).toEqual({ outcome: "cancelled" })
+    for (const req of missingOperandCases) {
+      expect(await ask(captured.events, req)).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
     }
-    expect(bridge.calls).toHaveLength(0)
-    expect(journal.filter((r) => r.event === "refuse" && r.reason === "malformed-operand")).toHaveLength(malformedCases.length)
+    expect(bridge.calls).toHaveLength(missingOperandCases.length)
+    for (const call of bridge.calls) expect(call.save).toBeUndefined()
+    for (const stage of stagedMissing) expect(stage).toEqual({ forceAsk: true, op: "other" })
+    bridge.calls.length = 0
+    stageObserver = undefined
 
     // Pre-slash backslash check on POSIX: internal & external paths containing `\` normalize in `resources`
     // for display/Wildcard parity, yet MUST omit `save` on both `external_directory` and `action` gates.

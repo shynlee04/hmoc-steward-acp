@@ -514,5 +514,14 @@ describe("R2 history, replay & catch-up codecs", () => {
     expect(parsed.transcript).toEqual([{ id: "msg_t1", kind: "user", text: transcriptText }])
     expect(parsed.pending).toEqual([{ id: "msg_p1", kind: "user", text: slashText }])
     expect(parsed.latest).toBe("msg_p1")
+
+    const unescaped = nativeDelivery({
+      transcript: [{ id: "msg_t1", kind: "user", text: transcriptText }],
+      pending: [{ id: "msg_p1", kind: "user", text: slashText }],
+      latest: "msg_p1",
+      escapeSlashCommands: false,
+    })
+    expect(unescaped).not.toContain("\\/compact")
+    expect(unescaped).toContain("/compact")
   })
 })

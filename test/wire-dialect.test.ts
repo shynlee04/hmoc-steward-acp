@@ -1415,7 +1415,9 @@ describe("M2 dialect quota stop-reason seam, token tightening, and RPC codeClass
       ...standardDialect,
       refineError: () => ({ failureClass: "quota" as const, retryable: false }),
     }
-    expect(new AcpError(-32000, "auth", undefined, "session/prompt", customRefineDialect).failureClass).toBe("auth")
+    const quotaOn32000 = new AcpError(-32000, "quota", undefined, "session/prompt", customRefineDialect)
+    expect(quotaOn32000.failureClass).toBe("quota")
+    expect(quotaOn32000.permanentFailure).toBeUndefined()
     expect(new AcpError(-32602, "invalid", undefined, "session/prompt", customRefineDialect).failureClass).toBe("invalid")
   })
 

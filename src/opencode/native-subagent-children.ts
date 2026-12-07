@@ -10,15 +10,32 @@ import {
   mergeLaunchMetadata, resolveWireSubagentChildId, sanitizeSubagentOptional,
   subagentLaunchMetadata, subagentResultText, subagentTerminalState, trackUncorrelatedSubagent, wireSubagentParent,
   type ForeignSubagentLifecycleOptions, type ForeignSubagentTracker,
-  type ForeignSubagentTrackerDeps, type HeldSubagentOutcome, type SubagentLaunchMetadata, type SubagentTerminal,
+  type ForeignSubagentTrackerDeps as BaseForeignSubagentTrackerDeps,
+  type HeldSubagentOutcome, type SubagentLaunchMetadata, type SubagentTerminal,
 } from "./native-subagent-format"
+
+export interface ForeignSubagentChildSessionRegistration {
+  readonly parentForeignSessionId: string
+  readonly parentNativeSessionId: string
+  readonly childSessionID: string
+  readonly agentId: string
+  readonly bootstrapReady: Promise<boolean>
+  readonly abortController: AbortController
+}
+
+export type ForeignSubagentTrackerDeps = Omit<BaseForeignSubagentTrackerDeps, "onRegisterChildSession"> & {
+  readonly onRegisterChildSession?: (
+    subagentSessionId: string,
+    registration: ForeignSubagentChildSessionRegistration,
+  ) => void
+}
 
 export {
   foreignChildDigest, foreignChildPromptID, foreignChildSessionID, sameForeignSubagentBinding,
 } from "./native-subagent-format"
 export type {
   ForeignSubagentBindingMutation, ForeignSubagentBindingRead, ForeignSubagentRecord,
-  ForeignSubagentTracker, ForeignSubagentTrackerDeps, HeldSubagentOutcome, NativeForeignChildrenPort,
+  ForeignSubagentTracker, HeldSubagentOutcome, NativeForeignChildrenPort,
 } from "./native-subagent-format"
 
 export const createForeignSubagentTracker = (
@@ -34,6 +51,14 @@ export const createForeignSubagentTracker = (
   const seenProgress = new Map<string, Set<string>>()
   const childTools = new Map<string, ChildTool>()
   const journaledOrphans = new Set<string>()
+  const childControls = new WeakMap<
+    TrackedSubagent,
+    {
+      readonly abortController: AbortController
+      readonly bootstrapReady: Promise<boolean>
+      readonly settleBootstrap: (ready: boolean) => void
+    }
+  >()
   let heldSink: ((sourceToolCallId: string, outcome: HeldSubagentOutcome) => void) | undefined
   let detachedWatcher: DetachedSubagentWatcherPort | undefined
   let releasing: Promise<void> | undefined
@@ -51,13 +76,30 @@ export const createForeignSubagentTracker = (
   const isAborted = (t: { readonly replay: ForeignSubagentReplayChannel }): boolean =>
     releasing !== undefined || t.replay.terminalOutcome()?.kind === "parent-evicted"
 
-  const bootstrapCtx: ForeignSubagentBootstrapContext = { owner, foreignSessionID, deps, isAborted, log }
+  const bootstrapCtx: ForeignSubagentBootstrapContext = {
+    owner,
+    foreignSessionID,
+    deps,
+    isAborted,
+    log,
+    onSessionReady: (target, ready) => {
+      const found = tracked.get(target.toolCallId)
+      if (found !== undefined) childControls.get(found)?.settleBootstrap(ready)
+    },
+  }
 
   const ensure = (t: TrackedSubagent): void => run(t, () => ensureForeignSubagentChildSession(bootstrapCtx, t))
 
   const settleChild = (t: TrackedSubagent, state: SubagentTerminal, summary: string): void => {
     t.openTools.clear()
     t.paused = false
+    const control = childControls.get(t)
+    if (control !== undefined) {
+      control.settleBootstrap(false)
+      if (!control.abortController.signal.aborted) {
+        control.abortController.abort(new Error(`foreign subagent ${state}`))
+      }
+    }
     if (t.subagentSessionId !== undefined) deps.onUnregisterChildSession?.(t.subagentSessionId)
     t.replay.settle({ kind: state, summary })
     const nextStatus: "idle" | "failed" = state === "completed" ? "idle" : "failed"
@@ -101,6 +143,18 @@ export const createForeignSubagentTracker = (
       background: launch.background, extraMetadata: launch.extraMetadata,
       lifecycle: "running", openTools: new Set(), queue: Promise.resolve(),
     }
+    let bootstrapSettled = false
+    let resolveBootstrap!: (ready: boolean) => void
+    const bootstrapReady = new Promise<boolean>((resolve) => { resolveBootstrap = resolve })
+    childControls.set(t, {
+      abortController: new AbortController(),
+      bootstrapReady,
+      settleBootstrap: (ready) => {
+        if (bootstrapSettled) return
+        bootstrapSettled = true
+        resolveBootstrap(ready)
+      },
+    })
     tracked.set(toolCallId, t)
     const group = sourceChildren.get(sourceToolCallId) ?? new Set<TrackedSubagent>()
     sourceChildren.set(sourceToolCallId, group)
@@ -306,7 +360,17 @@ export const createForeignSubagentTracker = (
     if (meta.subagentSessionId !== undefined) {
       t.subagentSessionId = meta.subagentSessionId
       agentCalls.set(meta.subagentSessionId, t.toolCallId)
-      deps.onRegisterChildSession?.(meta.subagentSessionId, agentId ?? meta.subagentSessionId)
+      const control = childControls.get(t)
+      if (control !== undefined) {
+        deps.onRegisterChildSession?.(meta.subagentSessionId, {
+          parentForeignSessionId: foreignSessionID,
+          parentNativeSessionId: owner,
+          childSessionID: t.childID,
+          agentId: agentId ?? meta.subagentSessionId,
+          bootstrapReady: control.bootstrapReady,
+          abortController: control.abortController,
+        })
+      }
     }
     if (meta.subagentPaused === true) t.paused = true
   }
@@ -340,6 +404,14 @@ export const createForeignSubagentTracker = (
     detachedWatcher?.stop()
     for (const t of tracked.values()) {
       t.openTools.clear()
+      const control = childControls.get(t)
+      if (control !== undefined) {
+        control.settleBootstrap(false)
+        if (!control.abortController.signal.aborted) {
+          control.abortController.abort(new Error("foreign subagent tracker released"))
+        }
+      }
+      if (t.subagentSessionId !== undefined) deps.onUnregisterChildSession?.(t.subagentSessionId)
       if (!t.replay.isSettled()) {
         t.replay.settle({ kind: "parent-evicted" })
         deps.replay.markTerminalPersisted(t.childID)

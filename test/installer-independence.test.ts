@@ -14,6 +14,7 @@ import { INSTALLER_TIMEOUT_MS } from "./support/timeouts"
 
 const INSTALLER = fileURLToPath(new URL("../bin/hmoc-steward-acp.mjs", import.meta.url))
 const AGY_CMD = process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par"
+const HAS_MANAGED_AGY_MANIFEST = antigravityProfile.launch.managedManifest?.(process.platform, process.arch) !== undefined
 // The frozen internal plugin registration id (src/delegation/server.ts
 // PLUGIN_ID): minus-prefixed plugin entries are ID/wildcard remove
 // directives on this host, never install-family specs.
@@ -145,7 +146,7 @@ describe("REL-01 installer", () => {
       bugs: { url: string }
     }
     expect(pkg.name).toBe("hmoc-steward-acp")
-    expect(pkg.version).toBe("0.7.0")
+    expect(pkg.version).toBe("0.7.1")
     expect(pkg.bin).toEqual({ "hmoc-steward-acp": "bin/hmoc-steward-acp.mjs" })
     expect(pkg.repository.url).toBe("git+https://github.com/shynlee04/hmoc-steward-acp.git")
     expect(pkg.homepage).toBe("https://github.com/shynlee04/hmoc-steward-acp#readme")
@@ -201,14 +202,14 @@ describe("REL-01 installer", () => {
     }
   }, INSTALLER_TIMEOUT_MS)
 
-  test("installer-version-flag: --version prints 0.7.0 and exits 0 before any prerequisite check", () => {
+  test("installer-version-flag: --version prints 0.7.1 and exits 0 before any prerequisite check", () => {
     const f = fixture("version")
     try {
       // PATH holds nothing at all — no opencode, no devin — so any prerequisite
       // work before the flag would fail the run.
       const r = run(["--version"], envFor(f))
       expect(r.code).toBe(0)
-      expect(r.out.trim()).toBe("0.7.0")
+      expect(r.out.trim()).toBe("0.7.1")
     } finally {
       f.cleanup()
     }
@@ -319,7 +320,9 @@ describe("REL-01 installer", () => {
       expect(pluginsOf(config)).toEqual(["hmoc-steward-acp"])
       expect(r.out + r.err).not.toContain("Pass --force")
 
-      // Managed install under XDG_DATA_HOME satisfies Antigravity alone when `agy` is absent.
+      // Managed install under XDG_DATA_HOME satisfies Antigravity alone on targets with a measured
+      // per-member manifest (macOS/Windows); archive-only targets (Linux 1.5.2) fail closed until
+      // `agy` or `AGY_ACP_BIN` is present, matching runtime `verifyManagedSelection`.
       const agySrc = readFileSync(fileURLToPath(new URL("../src/harness-antigravity.ts", import.meta.url)), "utf8")
       const agyVersion = agySrc.match(/version: "([^"]+)"/)?.[1]
       expect(agyVersion).toBe("1.4.3")
@@ -330,20 +333,31 @@ describe("REL-01 installer", () => {
       const f2 = { ...f, project: join(f.root, "project2") }
       mkdirSync(f2.project)
       const r2 = run(["--project", f2.project], envFor(f))
-      expect(r2.code).toBe(0)
-      expect(pluginsOf(join(f2.project, "opencode.json"))).toEqual(["hmoc-steward-acp"])
       const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
       const antigravityRow = (resolved: string, suffix: string): RegExp =>
         new RegExp(`^[^\\n]*harness antigravity acpBinary: resolved=${escapeRegExp(resolved)}[^\\n]*${escapeRegExp(suffix)}[^\\n]*$`, "m")
 
-      const checkManaged = run(["--check", "--project", f2.project], envFor(f))
-      expect(checkManaged.code).toBe(0)
-      expect(checkManaged.out).toMatch(antigravityRow(managedExe, "declared=1.4.3 tested=1.4.3 verdict=consistent"))
+      if (HAS_MANAGED_AGY_MANIFEST) {
+        expect(r2.code).toBe(0)
+        expect(pluginsOf(join(f2.project, "opencode.json"))).toEqual(["hmoc-steward-acp"])
+        const checkManaged = run(["--check", "--project", f2.project], envFor(f))
+        expect(checkManaged.code).toBe(0)
+        expect(checkManaged.out).toMatch(antigravityRow(managedExe, "declared=1.4.3 tested=1.4.3 verdict=consistent"))
+      } else {
+        expect(r2.code).toBe(2)
+        expect(existsSync(join(f2.project, "opencode.json"))).toBe(false)
+      }
 
-      // `~/.local/bin/agy` takes precedence over managed `agy_acp_server` and never borrows the managed 1.4.3 pin.
+      // `~/.local/bin/agy` satisfies Antigravity on every platform, takes precedence over managed
+      // `agy_acp_server`, and never borrows the managed 1.4.3 pin.
       const localBin = join(f.home, ".local", "bin")
       mkdirSync(localBin, { recursive: true })
       const homeAgy = exe(localBin, "agy")
+      if (!HAS_MANAGED_AGY_MANIFEST) {
+        const rHomeInstall = run(["--project", f2.project], envFor(f))
+        expect(rHomeInstall.code).toBe(0)
+        expect(pluginsOf(join(f2.project, "opencode.json"))).toEqual(["hmoc-steward-acp"])
+      }
       const checkHomeAgy = run(["--check", "--project", f2.project], envFor(f))
       expect(checkHomeAgy.code).toBe(0)
       expect(checkHomeAgy.out).toMatch(antigravityRow(homeAgy, "declared=null tested=null verdict=unverified"))
@@ -380,8 +394,13 @@ describe("REL-01 installer", () => {
       mkdirSync(managed, { recursive: true })
       exe(managed, AGY_CMD)
       const r = run(["--project", f.project], envFor(f))
-      expect(r.code).toBe(0)
-      expect(pluginsOf(join(f.project, "opencode.json"))).toEqual(["hmoc-steward-acp"])
+      if (HAS_MANAGED_AGY_MANIFEST) {
+        expect(r.code).toBe(0)
+        expect(pluginsOf(join(f.project, "opencode.json"))).toEqual(["hmoc-steward-acp"])
+      } else {
+        expect(r.code).toBe(2)
+        expect(antigravityProfile.launch.managedInstallFor?.(envFor(f), undefined)).toBeUndefined()
+      }
     } finally {
       f.cleanup()
     }
@@ -438,8 +457,11 @@ describe("REL-01 installer", () => {
           string,
           {
             envOverride: string | null
+            envOverrideAliases?: readonly string[]
             optionBin: string | null
             defaultCommand: string | null
+            commands?: readonly string[]
+            configAliases?: readonly string[]
             homeFallback: readonly { base: string; relPath: string }[]
             managedInstall: boolean
           }
@@ -452,8 +474,11 @@ describe("REL-01 installer", () => {
       const spec = fold.HARNESS_ACP_RESOLUTION[profile.id]
       expect(spec, profile.id).toBeDefined()
       expect(spec?.envOverride).toBe(profile.launch.envOverride)
+      expect(spec?.envOverrideAliases ?? []).toEqual(profile.launch.envOverrideAliases ?? [])
       expect(spec?.optionBin).toBe(profile.options.bin ?? null)
       expect(spec?.defaultCommand).toBe(profile.launch.defaultCommand ?? null)
+      expect(spec?.commands ?? []).toEqual(profile.launch.commands ?? [])
+      expect(spec?.configAliases ?? []).toEqual(profile.configAliases ?? [])
       expect((spec?.homeFallback ?? []).map((s) => `${s.base} ${s.relPath}`)).toEqual(
         (profile.launch.homeFallback ?? []).map((s) => `${s.base} ${s.relPath}`),
       )
@@ -541,7 +566,7 @@ describe("REL-01 installer", () => {
       const agyExe = exe(f.root, AGY_CMD)
       const ourBuild = join(f.root, "ourbuild")
       mkdirSync(ourBuild)
-      writeFileSync(join(ourBuild, "package.json"), JSON.stringify({ name: "hmoc-steward-acp", version: "0.7.0" }))
+      writeFileSync(join(ourBuild, "package.json"), JSON.stringify({ name: "hmoc-steward-acp", version: "0.7.1" }))
       const config = join(f.project, "opencode.json")
       const missing = join(f.root, "absent-agy")
       const dir = join(f.root, "a-directory")

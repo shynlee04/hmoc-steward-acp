@@ -1,5 +1,5 @@
 import { splitCompositeSelection } from "../../core/model-ref"
-import { isPlanAgentScope, isPrimaryExecuteAgent, planModeWriteAuthorized } from "../../core/mode-policy"
+import { isModeMatching, isPlanAgentScope, isPrimaryExecuteAgent, modeCandidateList, planModeWriteAuthorized } from "../../core/mode-policy"
 import { currentSettingsView, isOwnedTrajectoryBinding } from "../../core/native-binding"
 import { resolveHome } from "../../cross-os-platform"
 import type { effectiveEditRule, NativeForeignCoverage, NativeRoleScope, NativeSessionParentage } from "../../core/permission-policy"
@@ -11,7 +11,7 @@ import { persistBinding } from "./binding-storage"
 import { verifyServingEngineCoverage } from "./engine-policy"
 import type { RetryInvocation } from "./engine-retry"
 import { recordSelection, journal } from "./journal"
-import { assertBypass } from "./mode-settings"
+import { assertBypass, type PermissionsFacetAssertion } from "./mode-settings"
 import { normalizeSteerSelection } from "./session-ownership"
 import { type ProviderRuntime, resolveCatalogDefaultEffort } from "./state"
 import { turnStream } from "./turn-stream"
@@ -59,6 +59,9 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
   readonly scope: NativeRoleScope
   readonly scopedCoverage: (coverage: NativeForeignCoverage | undefined) => NativeForeignCoverage | undefined
   readonly assertedMode: string
+  readonly modeCandidates?: readonly string[]
+  readonly derivedRegime?: "delegated" | "asking" | "plan"
+  readonly askingPermissionsFacet?: PermissionsFacetAssertion
   readonly explicitModel: string | undefined
   readonly requestedModel: string | undefined
   readonly childSessionID: string
@@ -101,14 +104,23 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
     isPlanAgentScope(ownedBound?.scopePolicy) &&
     sent.scopePolicy?.posture === "resolved" &&
     isPrimaryExecuteAgent(sent.scopePolicy.agent)
+  const planCandidates = modeCandidateList(runtime.options.profile.planMode, runtime.options.profile.planModes)
   const restoreBaseline =
-    ownedBound?.baselineModeId !== undefined && ownedBound.baselineModeId !== runtime.options.profile.planMode
+    ownedBound?.baselineModeId !== undefined && !isModeMatching(ownedBound.baselineModeId, planCandidates)
       ? ownedBound.baselineModeId
       : undefined
+  const restoringBaseline =
+    restoreFromPlan &&
+    (input.serving.harnessOwnedPolicy || (input.derivedRegime !== "asking" && modeDerivation.edit === "allow"))
   const targetAssertedMode =
-    restoreFromPlan && (input.serving.harnessOwnedPolicy || modeDerivation.edit === "allow")
+    restoringBaseline
       ? (restoreBaseline ?? runtime.options.profile.delegatedMode)
       : assertedMode
+  const targetModeCandidates = restoringBaseline
+    ? (restoreBaseline !== undefined
+        ? [restoreBaseline]
+        : modeCandidateList(runtime.options.profile.delegatedMode, runtime.options.profile.delegatedModes))
+    : input.modeCandidates
   const allowPlanWrite = planModeWriteAuthorized(
     sent.scopePolicy,
     resolveHome(runtime.crossOsEnv),
@@ -127,6 +139,8 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
   // prompt.
   const policy = await assertBypass(runtime, session, hostSessionId, foreignSessionID, targetAssertedMode, input.serving.harnessOwnedPolicy, {
     forceModeRestore: restoreFromPlan,
+    ...(targetModeCandidates === undefined ? {} : { modeCandidates: targetModeCandidates }),
+    ...(input.askingPermissionsFacet === undefined ? {} : { permissionsFacet: input.askingPermissionsFacet }),
   })
   signal.throwIfAborted()
   runtime.options.workspaceGuard?.setPlanWriteAllowed?.(foreignSessionID, allowPlanWrite)

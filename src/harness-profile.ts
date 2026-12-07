@@ -4,6 +4,12 @@
 // the profile objects they are handed. A profile is data plus small
 // adapters; shared driver logic never moves in here.
 import type { HarnessEngine } from "./engine-port"
+import {
+  HARNESS_PERMISSION_METADATA,
+  harnessPermissionMetadataFor,
+  type HarnessPermissionsFacetConfig,
+} from "./core/harness-permission-config"
+import { modeCandidateList, resolveAdvertisedMode } from "./core/mode-policy"
 import type { LaunchSpec } from "./launch-resolution"
 import { cwdScopedSessionListBoundary } from "./session-list-scope"
 import type { WireDialect } from "./wire-dialect"
@@ -56,16 +62,24 @@ export interface HarnessProfile {
   readonly launch: LaunchSpec
   readonly dialect: WireDialect
   readonly delegatedMode: string
+  // Ordered candidate vendor mode IDs (bare slugs or full ACP mode URIs) for
+  // delegated execution, interactive asking, and read-only planning.
+  readonly delegatedModes?: readonly string[]
   // REQ-NDEL-06 2026-11-12: the advertised vendor mode under which each
   // foreign edit raises `session/request_permission`, asserted when the
   // Role agent's effective `edit` rule is `ask`. Declared only where the
   // vendor mode catalog evidences such a mode; absent refuses `edit: ask`.
   readonly askingMode?: string
+  readonly askingModes?: readonly string[]
   // ADR-014 (ADR-C): the advertised vendor read-only/planning mode ID,
   // admitted as pre-action `edit` coverage (`vendor-plan-mode`) only after
   // two-stage proof (profile declaration + live `availableModeIds` check)
   // paired with `session/request_permission` mediation.
   readonly planMode?: string
+  readonly planModes?: readonly string[]
+  // First-class ACP `category: "permissions"` config option (e.g. Copilot
+  // `allow_all`) whose `askingValue` enforces interactive ask mediation.
+  readonly permissionsFacet?: HarnessPermissionsFacetConfig
   // REQ-HM-08 (MH-87): this Harness decides and executes its own tools, and
   // the selected executable's own permission policy governs a new
   // conversation. Undeclared keeps the legacy delegated-mode assertion for a
@@ -202,18 +216,34 @@ export interface HarnessModelFamily {
 // appear in the foreign-advertised mode catalog before any mode write —
 // the same visible refusal the driver performs today, parameterized on the
 // profile so no Harness literal survives in shared code.
+export const resolveProfileMode = (
+  advertisedModes: readonly string[],
+  primary: string | undefined,
+  candidates?: readonly string[],
+): string | undefined => resolveAdvertisedMode(advertisedModes, modeCandidateList(primary, candidates))
+
 export const assertDelegatedMode = (
   profile: HarnessProfile,
   advertisedModes: readonly string[],
   mode: string,
 ): void => {
-  if (!advertisedModes.includes(mode)) {
+  if (resolveAdvertisedMode(advertisedModes, mode) === undefined) {
     throw new Error(`foreign session does not advertise ${mode} mode`)
   }
 }
 
 export type DelegatedModeDerivation =
   | { readonly kind: "mode"; readonly mode: string; readonly regime: "delegated" | "asking" }
+  | { readonly kind: "refuse"; readonly reason: "edit-ask-without-asking-mode" }
+
+export type AskingPostureDerivation =
+  | {
+    readonly kind: "mode"
+    readonly mode: string
+    readonly regime: "delegated" | "asking"
+    readonly modeCandidates: readonly string[]
+    readonly permissionsFacet?: { readonly id: string; readonly value: string }
+  }
   | { readonly kind: "refuse"; readonly reason: "edit-ask-without-asking-mode" }
 
 // `deny` keeps the delegated mode: scope admission owns the pre-prompt
@@ -235,6 +265,58 @@ export const deriveDelegatedMode = (
       throw new Error(`unknown effective edit rule ${String(unreachable)}`)
     }
   }
+}
+
+export const deriveAskingPosture = (input: {
+  readonly edit: "allow" | "ask" | "deny"
+  readonly askClasses: readonly string[]
+  readonly permissionMediationAvailable: boolean
+  readonly profile: Pick<
+    HarnessProfile,
+    "id" | "delegatedMode" | "delegatedModes" | "askingMode" | "askingModes" | "permissionsFacet"
+  >
+}): AskingPostureDerivation => {
+  const { edit, askClasses, permissionMediationAvailable, profile } = input
+  const meta = harnessPermissionMetadataFor(profile.id)
+  const delegatedCandidates = modeCandidateList(profile.delegatedMode, profile.delegatedModes ?? meta?.delegatedModes)
+  const needsAnyAsk = permissionMediationAvailable && askClasses.length > 0
+  const needsEditAsk = edit === "ask"
+  if (!needsAnyAsk && !needsEditAsk) {
+    return { kind: "mode", mode: profile.delegatedMode, regime: "delegated", modeCandidates: delegatedCandidates }
+  }
+  const facet = profile.permissionsFacet ?? meta?.permissionsFacet
+  if (facet !== undefined) {
+    const mode = profile.askingMode ?? profile.delegatedMode
+    const modeCandidates = modeCandidateList(mode, profile.askingModes ?? profile.delegatedModes ?? meta?.delegatedModes)
+    return {
+      kind: "mode",
+      mode,
+      regime: "asking",
+      modeCandidates,
+      permissionsFacet: { id: facet.id, value: facet.askingValue },
+    }
+  }
+  if (profile.askingMode !== undefined) {
+    const modeCandidates = modeCandidateList(profile.askingMode, profile.askingModes ?? meta?.askingModes)
+    return { kind: "mode", mode: profile.askingMode, regime: "asking", modeCandidates }
+  }
+  if (meta?.askingPosture.kind === "default-interactive") {
+    return { kind: "mode", mode: profile.delegatedMode, regime: "asking", modeCandidates: delegatedCandidates }
+  }
+  if (needsEditAsk) return { kind: "refuse", reason: "edit-ask-without-asking-mode" }
+  return { kind: "mode", mode: profile.delegatedMode, regime: "delegated", modeCandidates: delegatedCandidates }
+}
+
+const permissionModesFor = (id: string) => {
+  const meta = HARNESS_PERMISSION_METADATA[id]
+  return meta === undefined
+    ? {}
+    : {
+      delegatedModes: meta.delegatedModes,
+      planModes: meta.planModes,
+      ...(meta.askingModes.length > 0 ? { askingModes: meta.askingModes } : {}),
+      ...(meta.permissionsFacet === undefined ? {} : { permissionsFacet: meta.permissionsFacet }),
+    }
 }
 
 export const devinProfile: HarnessProfile = {
@@ -266,6 +348,7 @@ export const devinProfile: HarnessProfile = {
   delegatedMode: "accept-edits",
   askingMode: "normal",
   planMode: "plan",
+  ...permissionModesFor("devin"),
   // REQ-HM-08 (MH-87): a new unrestricted conversation keeps the selected
   // executable's own permission posture (`~/.config/devin/` global plus
   // project `.devin/` granularity). Steward writes no mode unless an explicit
@@ -304,12 +387,12 @@ export const devinProfile: HarnessProfile = {
   },
 }
 
-const CLAUDE_ACP_VERSION = "0.114.0"
+const CLAUDE_ACP_VERSION = "0.115.0"
 const CLAUDE_ACP_PACKAGE = `@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSION}`
-const CURSOR_ACP_VERSION = "2026.12.02"
-const COPILOT_CLI_VERSION = "1.0.119"
+const CURSOR_ACP_VERSION = "2026.12.04"
+const COPILOT_CLI_VERSION = "1.0.121"
 const COPILOT_CLI_PACKAGE = `@github/copilot@${COPILOT_CLI_VERSION}`
-const COPILOT_LS_PACKAGE = "@github/copilot-language-server@1.576.0"
+const COPILOT_LS_PACKAGE = "@github/copilot-language-server@1.577.0"
 
 const commandBasenameLower = (bin: string): string => (bin.split(/[\\/]/).pop() ?? "").toLowerCase()
 
@@ -368,8 +451,11 @@ export const claudeAcpProfile: HarnessProfile = {
   },
   dialect: claudeAcpDialect,
   delegatedMode: "default",
+  delegatedModes: ["auto", "default"],
   askingMode: "default",
+  askingModes: ["default"],
   planMode: "plan",
+  planModes: ["plan"],
   harnessOwnedPolicy: true,
   modelFacet: true,
   thinkingFacet: true,
@@ -389,33 +475,33 @@ export const claudeAcpProfile: HarnessProfile = {
     pinnedArchives: {
       "darwin-aarch64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.114.0/claude-agent-acp-darwin-arm64.zip",
-        sha256: "d4067e15c865a7a1fdd0025bfd1623201378b7eae678402e2393c5a6a11aa508",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-darwin-arm64.zip",
+        sha256: "5aa6e9aa68b68a4e6a450442e886fb066fe5b50f4c964b5879a47027e1d407ce",
       },
       "darwin-x86_64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.114.0/claude-agent-acp-darwin-x64.zip",
-        sha256: "8c31a27c7f9a1784b557dbee3bccdd5c38727c58e94cebe95bda0b5b195c61b9",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-darwin-x64.zip",
+        sha256: "600ba844bff70f9736c156fe1a4e7dccf144050d4e2d853a0f29e289dd0ee88a",
       },
       "linux-aarch64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.114.0/claude-agent-acp-linux-arm64.tar.gz",
-        sha256: "bca4bd38c506ee625bb9b596c97cd943618ea242df36bd8d4a781b9c6a0179a0",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-linux-arm64.tar.gz",
+        sha256: "551a8407b52ccc475aee66c3e6bda66fe386aa0f6f364781830d6d5203c33a9f",
       },
       "linux-x86_64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.114.0/claude-agent-acp-linux-x64.tar.gz",
-        sha256: "330fdfdccb85218f0d301589cb0743a40685578092b7fc67e21601bc6a017ad1",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-linux-x64.tar.gz",
+        sha256: "1548a88e466df76b3db429c3da0cb68fd39148ad55a5e8d857a20ab809076a81",
       },
       "linux-aarch64-musl": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.114.0/claude-agent-acp-linux-arm64-musl.tar.gz",
-        sha256: "301ee7421c0a87f5936549f4f8ca08326ba3739fdcb12339ff235a7efbd72ac5",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-linux-arm64-musl.tar.gz",
+        sha256: "31d28fd9803e76c930b81cd6ee5d952e16041489d45a2c1c583b9deab6a00784",
       },
       "linux-x86_64-musl": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.114.0/claude-agent-acp-linux-x64-musl.tar.gz",
-        sha256: "05c2258785f93ae65b7b7f24a7a6ff3d93ac8049c1cc62f3021c2ad06614f045",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-linux-x64-musl.tar.gz",
+        sha256: "92405cef603e45cf97f204a1db98c7aa31cf0c536fa15d142621fac26a819266",
       },
     },
   },
@@ -440,48 +526,61 @@ export const cursorProfile: HarnessProfile = {
   internalAgent: "cursor-delegate",
   badge: "Cursor · ",
   options: { bin: "cursor_bin" },
+  configAliases: ["grok-build", "grok"],
   launch: {
     envOverride: "CURSOR_AGENT_BIN",
+    envOverrideAliases: ["GROK_AGENT_BIN"],
     precedence: "env-first",
     acpVersion: CURSOR_ACP_VERSION,
     defaultCommand: "cursor-agent",
-    commands: ["cursor-agent", "agent"],
+    commands: ["cursor-agent", "agent", "grok"],
     homeFallback: [
       { base: "home", relPath: ".local/bin/cursor-agent", extensions: [".exe", ".cmd"] },
+      { base: "home", relPath: ".grok/bin/agent-host", extensions: [".exe", ".cmd"] },
+      { base: "home", relPath: ".local/bin/grok", extensions: [".exe", ".cmd"] },
     ],
-    cliCompanion: { command: "cursor-agent", homeFallback: [{ base: "home", relPath: ".local/bin/cursor-agent" }] },
+    cliCompanion: {
+      command: "cursor-agent",
+      homeFallback: [
+        { base: "home", relPath: ".local/bin/cursor-agent" },
+        { base: "home", relPath: ".grok/bin/agent-host" },
+        { base: "home", relPath: ".local/bin/grok" },
+      ],
+    },
     argv: (bin) => [bin, "acp"],
   },
   dialect: cursorDialect,
   delegatedMode: "agent",
-  askingMode: "ask",
+  askingMode: "agent",
   planMode: "plan",
+  ...permissionModesFor("cursor"),
+  askingModes: ["agent", "default"],
   harnessOwnedPolicy: true,
   modelFacet: true,
   parameterizedModelPicker: true,
-  effortOptionIds: ["effort", "thought_level", "thinking"],
+  effortOptionIds: ["reasoning_effort", "effort", "thought_level", "thinking"],
   engineBoundary: cwdScopedSessionListBoundary("cursor engine has no active workspace cwd for session/list"),
   observation: { tool: "cursor-observation", metaKey: "cursor", permissionPrefix: "cursor-" },
   pluginSignIn: true,
-  accountIsolation: { canonicalEnvVar: "CURSOR_API_KEY", envVars: ["CURSOR_API_KEY"] },
+  accountIsolation: { canonicalEnvVar: "XAI_API_KEY", envVars: ["CURSOR_API_KEY", "XAI_API_KEY"] },
   signInAction: { args: ["login"] },
   supplyChain: {
     autoDownloadAllowed: false,
     proprietaryClosedCli: true,
     supportsOpenSourceUpdate: false,
     unverifiedDownloadRefusal:
-      "CS-SEC-03: Cursor upstream ACP registry omits archive sha256; install cursor-agent locally or pin an operator-verified digest receipt.",
+      "CS-SEC-03: Cursor / Grok Build upstream ACP registry omits archive sha256; install cursor-agent or grok locally or pin an operator-verified digest receipt.",
   },
   copy: {
-    signIn: "cursor-agent login",
-    signOut: "cursor-agent logout",
-    install: "install Cursor CLI (cursor-agent) or set CURSOR_AGENT_BIN",
-    providerName: "Cursor (native delegation)",
-    modelName: "Cursor delegate (foreign session default)",
+    signIn: "grok login (or cursor-agent login)",
+    signOut: "grok logout (or cursor-agent logout)",
+    install: "install Cursor / Grok Build CLI (cursor-agent / grok) or set CURSOR_AGENT_BIN / GROK_AGENT_BIN",
+    providerName: "Cursor / Grok Build (native delegation)",
+    modelName: "Cursor / Grok Build delegate (foreign session default)",
     agentDescription:
-      "Delegate a task to Cursor: runs it in a native Cursor ACP session (the foreign session's own default model) and streams the result back as this child session.",
+      "Delegate a task to Cursor / Grok Build: runs it in a native Cursor / Grok Build ACP session (the foreign session's own default model) and streams the result back as this child session.",
     toolDescription:
-      "Delegate a task to Cursor in a genuine native child session. Foreground (default) waits for its result; background returns promptly and the host notifies the parent when it finishes. Continue using the returned OpenCode child sessionID, never a Cursor session ID. Independent tasks may overlap in either mode.",
+      "Delegate a task to Cursor / Grok Build in a genuine native child session. Foreground (default) waits for its result; background returns promptly and the host notifies the parent when it finishes. Continue using the returned OpenCode child sessionID, never a Cursor session ID. Independent tasks may overlap in either mode.",
   },
 }
 
@@ -512,6 +611,8 @@ export const githubCopilotProfile: HarnessProfile = {
   delegatedMode: "default",
   askingMode: "default",
   planMode: "plan",
+  ...permissionModesFor("github-copilot"),
+  askingModes: HARNESS_PERMISSION_METADATA["github-copilot"]!.delegatedModes,
   harnessOwnedPolicy: true,
   modelFacet: true,
   thinkingFacet: true,

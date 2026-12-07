@@ -23,6 +23,7 @@ import {
   composeWorkflowIdentityUri,
   PUBLIC_REPO_REQUIRED_DOCS,
   PUBLIC_REPO_REQUIRED_GITHUB,
+  PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES,
   PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL,
   PUBLIC_REPO_REQUIRED_ROOT,
   PUBLIC_REPO_REQUIRED_SCRIPTS,
@@ -31,6 +32,8 @@ import {
 } from "../scripts/verify-release-readback"
 import { copyScanSecretsFixture } from "./support/scan-secrets-fixture"
 import { RELEASE_PIPELINE_TIMEOUT_MS } from "./support/timeouts"
+
+const RELEASE_PIPELINE_LONG_TIMEOUT_MS = RELEASE_PIPELINE_TIMEOUT_MS * 2
 
 const REPO_ROOT = process.cwd()
 const RELEASE_GATE = join(REPO_ROOT, "scripts/release-gate.ts")
@@ -283,6 +286,9 @@ it("readback credential fence: ambient npm/GitHub tokens reach no readback child
     const workflowsJson = JSON.stringify(
       [...PUBLIC_REPO_REQUIRED_WORKFLOWS].map((name) => ({ name, type: "file" }))
     )
+    const issueTemplatesJson = JSON.stringify(
+      [...PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES].map((name) => ({ name, type: "file" }))
+    )
     const skillsJson = JSON.stringify(
       [...PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR.entries()].map(([name, type]) => ({ name, type }))
     )
@@ -306,6 +312,11 @@ it("readback credential fence: ambient npm/GitHub tokens reach no readback child
           type: "blob",
           mode: "100644",
         })),
+        ...[...PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES].map((t) => ({
+          path: `.github/ISSUE_TEMPLATE/${t}`,
+          type: "blob",
+          mode: "100644",
+        })),
         { path: "skills", type: "tree", mode: "040000" },
         { path: "skills/hmoc-steward-acp-onboarding", type: "tree", mode: "040000" },
         { path: "skills/hmoc-steward-acp-onboarding/SKILL.md", type: "blob", mode: "100644" },
@@ -321,7 +332,7 @@ it("readback credential fence: ambient npm/GitHub tokens reach no readback child
     )
     writeFileSync(
       join(stubDir, "gh"),
-      `#!/bin/sh\n${ENV_DUMP(log)}case "$*" in\n  *contents/.github/workflows*) echo '${workflowsJson}' ;;\n  *contents/.github*) echo '${githubJson}' ;;\n  *contents/skills/hmoc-steward-acp-onboarding*) echo '${onboardingSkillJson}' ;;\n  *contents/skills*) echo '${skillsJson}' ;;\n  *contents/scripts*) echo '${scriptsJson}' ;;\n  *contents/docs*) echo '${docsJson}' ;;\n  *git/trees/HEAD*) echo '${treeJson}' ;;\n  *) echo '${rootJson}' ;;\nesac\nexit 0\n`
+      `#!/bin/sh\n${ENV_DUMP(log)}case "$*" in\n  *contents/.github/workflows*) echo '${workflowsJson}' ;;\n  *contents/.github/ISSUE_TEMPLATE*) echo '${issueTemplatesJson}' ;;\n  *contents/.github*) echo '${githubJson}' ;;\n  *contents/skills/hmoc-steward-acp-onboarding*) echo '${onboardingSkillJson}' ;;\n  *contents/skills*) echo '${skillsJson}' ;;\n  *contents/scripts*) echo '${scriptsJson}' ;;\n  *contents/docs*) echo '${docsJson}' ;;\n  *git/trees/HEAD*) echo '${treeJson}' ;;\n  *) echo '${rootJson}' ;;\nesac\nexit 0\n`
     )
     for (const bin of ["npm", "npx", "gh"]) {
       execFileSync("chmod", ["+x", join(stubDir, bin)])
@@ -369,10 +380,10 @@ it("readback credential fence: ambient npm/GitHub tokens reach no readback child
         expect(leaked(block, "GITHUB_TOKEN")).toBeNull()
       }
     }
-    // The fence was exercised on every real leg: eight gh api calls (root,
-    // docs, scripts, .github, workflows, skills, onboarding skill, recursive
-    // tree), one npm view, one cold npx install — never a skipped success.
-    expect(calls.map(binOf).sort()).toEqual(["gh", "gh", "gh", "gh", "gh", "gh", "gh", "gh", "npm", "npx"])
+    // The fence was exercised on every real leg: nine gh api calls (root,
+    // docs, scripts, .github, workflows, ISSUE_TEMPLATE, skills, onboarding
+    // skill, recursive tree), one npm view, one cold npx install — never a skipped success.
+    expect(calls.map(binOf).sort()).toEqual(["gh", "gh", "gh", "gh", "gh", "gh", "gh", "gh", "gh", "npm", "npx"])
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
@@ -1160,10 +1171,14 @@ exec ${JSON.stringify(realGit)} "$@"
     expect(ci).toContain("bun run check:fast")
     expect(typeof checkFast === "string" ? checkFast : "").toContain("bun run typecheck")
     expect(ci).toContain("npm pack --dry-run")
+    expect(ci).toContain("bun run check-baseline -- --deps-only")
     expect(ci).not.toContain("NPM_TOKEN")
     expect(ci).not.toContain("npm publish")
     expect(ci).not.toContain("id-token")
-    expect(ci.match(/runs-on: \S+/g)).toEqual(["runs-on: macos-15", "runs-on: macos-15"])
+    expect(ci.match(/runs-on: [^\n]+/g)).toEqual(["runs-on: ${{ matrix.os }}", "runs-on: macos-15"])
+    expect(ci).toContain("macos-15")
+    expect(ci).toContain("ubuntu-latest")
+    expect(ci).toContain("windows-latest")
     expect(ci).not.toContain("macos-14")
 
     if (!existsSync(relPath)) return
@@ -1180,13 +1195,17 @@ exec ${JSON.stringify(realGit)} "$@"
     // protection gate that does not exist.
     expect(rel).not.toContain("environment: release")
     expect(rel).not.toMatch(/^\s*environment:/m)
-    // Runner contract: every release job pins the currently supported
-    // label — upstream retired macos-14 (actions/runner-images#13518).
-    expect(rel.match(/runs-on: \S+/g)).toEqual([
+    // Runner contract: verify and single-writer publish stay on macos-15 while
+    // readback fans out across macos-15, ubuntu-latest, and windows-latest —
+    // upstream retired macos-14 (actions/runner-images#13518).
+    expect(rel.match(/runs-on: [^\n]+/g)).toEqual([
       "runs-on: macos-15",
       "runs-on: macos-15",
-      "runs-on: macos-15",
+      "runs-on: ${{ matrix.os }}",
     ])
+    expect(rel).toContain("ubuntu-latest")
+    expect(rel).toContain("windows-latest")
+    expect(rel).toContain("shell: bash")
     expect(rel).not.toContain("macos-14")
     expect(rel).toContain(`bun-version: ${approvedBunRuntime()}`)
     expect(rel).toContain("actions/upload-artifact@v4")
@@ -1242,6 +1261,7 @@ exec ${JSON.stringify(realGit)} "$@"
       ...([
         ".github/workflows/release-public.yml",
         ".github/workflows/release-readback.yml",
+        ".github/workflows/nightly-upstream-alignment.yml",
       ].filter((rel) => existsSync(join(REPO_ROOT, rel)))),
     ]
     for (const rel of workflows) {
@@ -1322,6 +1342,7 @@ exec ${JSON.stringify(realGit)} "$@"
       const keepScripts = [...PUBLIC_REPO_REQUIRED_SCRIPTS].map((name) => ({ name, type: "file" }))
       const keepGithub = [...PUBLIC_REPO_REQUIRED_GITHUB.entries()].map(([name, type]) => ({ name, type }))
       const keepWorkflows = [...PUBLIC_REPO_REQUIRED_WORKFLOWS].map((name) => ({ name, type: "file" }))
+      const keepIssueTemplates = [...PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES].map((name) => ({ name, type: "file" }))
       const keepSkills = [...PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR.entries()].map(([name, type]) => ({ name, type }))
       const keepOnboardingSkill = [...PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL.entries()].map(([name, type]) => ({ name, type }))
       const baseTreeEntries = [
@@ -1339,6 +1360,11 @@ exec ${JSON.stringify(realGit)} "$@"
           type: "blob",
           mode: "100644",
         })),
+        ...[...PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES].map((t) => ({
+          path: `.github/ISSUE_TEMPLATE/${t}`,
+          type: "blob",
+          mode: "100644",
+        })),
         { path: "skills", type: "tree", mode: "040000" },
         { path: "skills/hmoc-steward-acp-onboarding", type: "tree", mode: "040000" },
         { path: "skills/hmoc-steward-acp-onboarding/SKILL.md", type: "blob", mode: "100644" },
@@ -1351,6 +1377,7 @@ exec ${JSON.stringify(realGit)} "$@"
           scripts?: unknown[]
           github?: unknown[]
           workflows?: unknown[]
+          issueTemplates?: unknown[]
           skills?: unknown[]
           onboardingSkill?: unknown[]
           tree?: { truncated: boolean; tree: unknown[] }
@@ -1362,6 +1389,7 @@ exec ${JSON.stringify(realGit)} "$@"
         const scriptsJson = JSON.stringify(opts.scripts ?? keepScripts)
         const githubJson = JSON.stringify(opts.github ?? keepGithub)
         const workflowsJson = JSON.stringify(opts.workflows ?? keepWorkflows)
+        const issueTemplatesJson = JSON.stringify(opts.issueTemplates ?? keepIssueTemplates)
         const skillsJson = JSON.stringify(opts.skills ?? keepSkills)
         const onboardingSkillJson = JSON.stringify(opts.onboardingSkill ?? keepOnboardingSkill)
         const treeJson = JSON.stringify(opts.tree ?? { truncated: false, tree: baseTreeEntries })
@@ -1372,6 +1400,10 @@ if [ "$1" = "api" ]; then
   case "$2" in
     */contents/.github/workflows) cat <<'STUBEOF'
 ${workflowsJson}
+STUBEOF
+      exit 0 ;;
+    */contents/.github/ISSUE_TEMPLATE) cat <<'STUBEOF'
+${issueTemplatesJson}
 STUBEOF
       exit 0 ;;
     */contents/.github) cat <<'STUBEOF'
@@ -1525,14 +1557,33 @@ exit 1
       expect(truncRes.status).toBe(1)
       expect(truncRes.stderr).toMatch(/truncated/i)
 
+      // A missing or unexpected issue template violates the boundary.
+      const ghMissingTemplate = writeGhStub("gh-missing-template.sh", {
+        issueTemplates: keepIssueTemplates.slice(1),
+      })
+      const missingTmplRes = readback([
+        "--gh-bin",
+        ghMissingTemplate,
+        "--repo",
+        "owner/repo",
+        "--version",
+        "0.1.0",
+        "--skip-npm",
+        "--skip-npx",
+      ])
+      expect(missingTmplRes.status).toBe(1)
+      expect(missingTmplRes.stderr).toMatch(/missing required files/i)
+
       // Forbidden paths in the recursive tree fail closed (including skills/system/*,
-      // internal dev docs, nested GLOSSARY.md, and nested AGENTS.md).
+      // internal dev docs, nested GLOSSARY.md, nested AGENTS.md, and private nightly workflows/scripts).
       for (const [label, forbiddenPath] of [
         ["skills-system", "skills/system/run-workflow/SKILL.md"],
         ["project-md", "PROJECT.md"],
         ["contributing-md", "CONTRIBUTING.md"],
         ["core-glossary-md", "src/core/GLOSSARY.md"],
         ["src-agents-md", "src/AGENTS.md"],
+        ["nightly-wf", ".github/workflows/nightly-upstream-alignment.yml"],
+        ["upstream-script", "scripts/check-upstream-versions.ts"],
       ] as const) {
         const ghForbiddenNested = writeGhStub(`gh-forbidden-${label}.sh`, {
           tree: {
@@ -2784,7 +2835,7 @@ exit 1
     } finally {
       rmSync(work, { recursive: true, force: true })
     }
-  }, RELEASE_PIPELINE_TIMEOUT_MS)
+  }, RELEASE_PIPELINE_LONG_TIMEOUT_MS)
 
   it("release-readback-registry-visibility-wait: bounded retries only on clean npm E404, truthful attempt accounting", () => {
     const work = tempDir("rel16-registry-wait")
@@ -3256,7 +3307,11 @@ exit 0
     expect(rb).toContain("gh run download")
     expect(rb).toContain("release-payload")
     expect(rb).toContain("scripts/verify-release-readback.ts")
-    expect(rb.match(/runs-on: \S+/g)).toEqual(["runs-on: macos-15"])
+    expect(rb.match(/runs-on: [^\n]+/g)).toEqual(["runs-on: ${{ matrix.os }}"])
+    expect(rb).toContain("macos-15")
+    expect(rb).toContain("ubuntu-latest")
+    expect(rb).toContain("windows-latest")
+    expect(rb).toContain("shell: bash")
     expect(rb).not.toContain("macos-14")
     expect(rb).toContain(`bun-version: ${approvedBunRuntime()}`)
 

@@ -310,7 +310,7 @@ describe("cross-os-platform F3: executable candidate search and Devin fallbacks"
 describe("cross-os-platform F4: executable verification", () => {
   const dir = mkdtempSync(join(tmpdir(), "mh28-verify-"))
 
-  test("POSIX: probe preserves permission semantics (X_OK, regular file, symlink evidence)", () => {
+  test.skipIf(isWindowsPlatform())("POSIX: probe preserves permission semantics (X_OK, regular file, symlink evidence)", () => {
     const mac = ctxFor("darwin-arm64", {})
     const ok = join(dir, "ok.sh")
     writeFileSync(ok, "#!/bin/sh\nexit 0\n")
@@ -329,7 +329,7 @@ describe("cross-os-platform F4: executable verification", () => {
     expect(probeExecutableFile(join(dir, "loop"), mac)).toMatchObject({ ok: false, reason: "symlink_loop" })
   })
 
-  test("POSIX: verify recognizes Mach-O/ELF/shebang and rejects malformed headers and empties", () => {
+  test.skipIf(isWindowsPlatform())("POSIX: verify recognizes Mach-O/ELF/shebang and rejects malformed headers and empties", () => {
     const mac = ctxFor("darwin-arm64", {})
     const script = join(dir, "verify.sh")
     writeFileSync(script, "#!/bin/sh\nexit 0\n")
@@ -512,12 +512,12 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     const taskkills: string[][] = []
     await terminateSubprocess(proc, {
       graceMs: 20,
-      ctx: { platform: "win32" },
+      ctx: { platform: "win32", env: { SystemRoot: "C:\\Windows" } },
       runTaskkill: async (argv) => { taskkills.push([...argv]) },
     })
     expect(taskkills).toEqual([
-      ["taskkill", "/PID", "4242", "/T"],
-      ["taskkill", "/PID", "4242", "/T", "/F"],
+      ["C:\\Windows\\System32\\taskkill.exe", "/PID", "4242", "/T"],
+      ["C:\\Windows\\System32\\taskkill.exe", "/PID", "4242", "/T", "/F"],
     ])
     expect(calls).toEqual([undefined])
   })
@@ -550,7 +550,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
       graceMs: 20,
       stageMs: 25,
       settleMs: 15,
-      ctx: { platform: "win32" },
+      ctx: { platform: "win32", env: { SystemRoot: "C:\\Windows" } },
       // The injected op NEVER settles — the hang the finding names. Under
       // the unfixed await-per-stage shape this call never returned.
       runTaskkill: (argv) => {
@@ -560,8 +560,8 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     })
     // Both stages still ran — graceful /T then exactly one /T /F escalation.
     expect(taskkills).toEqual([
-      ["taskkill", "/PID", "4242", "/T"],
-      ["taskkill", "/PID", "4242", "/T", "/F"],
+      ["C:\\Windows\\System32\\taskkill.exe", "/PID", "4242", "/T"],
+      ["C:\\Windows\\System32\\taskkill.exe", "/PID", "4242", "/T", "/F"],
     ])
     expect(calls).toEqual([undefined])
     // Worst case = stageMs + graceMs + stageMs + settleMs (~85ms here), never
@@ -726,14 +726,14 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     const taskkills: string[][] = []
     const pending = terminateSubprocess(proc, {
       graceMs: 200,
-      ctx: { platform: "win32" },
+      ctx: { platform: "win32", env: { SystemRoot: "C:\\Windows" } },
       runTaskkill: async (argv) => { taskkills.push([...argv]) },
     })
     resolveExit(0)
     const receipt = await pending
     // Graceful /T ran; the clean exit must return before the /F
     // escalation and its direct proc.kill().
-    expect(taskkills).toEqual([["taskkill", "/PID", "4242", "/T"]])
+    expect(taskkills).toEqual([["C:\\Windows\\System32\\taskkill.exe", "/PID", "4242", "/T"]])
     expect(calls).toEqual([])
     expect(receipt).toEqual({ cleared: true, escalated: false, survivors: [] })
   })

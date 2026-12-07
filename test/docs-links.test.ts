@@ -7,6 +7,7 @@ import {
   FORBIDDEN_PUBLIC_REPO_RE,
   PUBLIC_REPO_REQUIRED_DOCS,
   PUBLIC_REPO_REQUIRED_GITHUB,
+  PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES,
   PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL,
   PUBLIC_REPO_REQUIRED_ROOT,
   PUBLIC_REPO_REQUIRED_SCRIPTS,
@@ -253,9 +254,10 @@ function extractMarkdownLinks(sourceFile: string, markdown: string): MarkdownLin
 }
 
 // The full-source public repository keep set (public-source-manifest-v3):
-// exact allowlisted root files, docs/, scripts/, .github/ (FUNDING.yml +
-// workflows/ci.yml), skills/hmoc-steward-acp-onboarding/SKILL.md, and
-// bin/ + src/ + test/ subtrees excluding AGENTS.md, GLOSSARY.md, and .DS_Store.
+// exact allowlisted root files, docs/, scripts/, .github/ (FUNDING.yml,
+// workflows/{ci,triage-public-issues}.yml, and ISSUE_TEMPLATE/*.yml),
+// skills/hmoc-steward-acp-onboarding/SKILL.md, and bin/ + src/ + test/
+// subtrees excluding AGENTS.md, GLOSSARY.md, and .DS_Store.
 function isKeptInPublicRepo(relPath: string): boolean {
   if (FORBIDDEN_PUBLIC_REPO_RE.test(relPath)) return false
   if (PUBLIC_REPO_REQUIRED_ROOT.get(relPath) === "file") return true
@@ -264,6 +266,9 @@ function isKeptInPublicRepo(relPath: string): boolean {
   if (relPath.startsWith("scripts/")) return PUBLIC_REPO_REQUIRED_SCRIPTS.has(relPath.slice(8))
   if (relPath.startsWith(".github/workflows/")) {
     return PUBLIC_REPO_REQUIRED_WORKFLOWS.has(relPath.slice(".github/workflows/".length))
+  }
+  if (relPath.startsWith(".github/ISSUE_TEMPLATE/")) {
+    return PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES.has(relPath.slice(".github/ISSUE_TEMPLATE/".length))
   }
   if (relPath.startsWith(".github/")) {
     return PUBLIC_REPO_REQUIRED_GITHUB.get(relPath.slice(".github/".length)) === "file"
@@ -295,12 +300,13 @@ function parsePackageFilesAllowlist(files: readonly string[]): (relPath: string)
   }
 }
 
-function changelog070Section(changelog: string): string {
-  const start = changelog.indexOf("## 0.7.0")
+function changelogReleaseSection(changelog: string, version: string): string {
+  const heading = `## ${version}`
+  const start = changelog.indexOf(heading)
   if (start === -1) return ""
   const afterStart = changelog.slice(start)
-  const nextRelease = afterStart.slice(8).search(/^## \d+\.\d+\.\d+/m)
-  return nextRelease === -1 ? afterStart : afterStart.slice(0, nextRelease + 8)
+  const nextRelease = afterStart.slice(heading.length).search(/^## \d+\.\d+\.\d+/m)
+  return nextRelease === -1 ? afterStart : afterStart.slice(0, nextRelease + heading.length)
 }
 
 describe("REL-04 essential user documentation language policy", () => {
@@ -568,7 +574,7 @@ describe("REL-04 essential user documentation language policy", () => {
     expect(totalCheckedLinks).toBeGreaterThan(20)
   })
 
-  test("docs-shipped-surface-names: user docs and CHANGELOG 0.7.0 carry zero internal dev jargon and name only shipped tools and providers", () => {
+  test("docs-shipped-surface-names: user docs and active CHANGELOG releases carry zero internal dev jargon and name only shipped tools and providers", () => {
     const FORBIDDEN_TOKENS = [
       "delegate-antigravity",
       "hivemind-children",
@@ -587,6 +593,8 @@ describe("REL-04 essential user documentation language policy", () => {
       "ADR-014",
       "ADR-015",
       "ADR-016",
+      "ADR-017",
+      "ADR-17",
       "REQ-REL-",
       "ACP-V2-",
       "STEWARD_PROVIDER_RPC",
@@ -597,11 +605,22 @@ describe("REL-04 essential user documentation language policy", () => {
       "stewardCompaction",
       "ses_fsub",
       "CS-SEC-03",
+      "CS-ARCH-",
+      "CS-SEAM-",
+      "CS-TYPE-",
+      "Wave A",
+      "Wave B",
+      "Wave C",
+      "Wave D",
+      "Wave E",
+      "Wave F",
     ] as const
 
     const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8")
     const changelog = readFileSync(join(REPO_ROOT, "CHANGELOG.md"), "utf8")
-    const changelog070 = changelog070Section(changelog)
+    const changelogCurrent = changelogReleaseSection(changelog, PKG.version)
+    expect(changelogCurrent.length, `CHANGELOG.md must contain a ## ${PKG.version} section`).toBeGreaterThan(0)
+    const changelog070 = changelogReleaseSection(changelog, "0.7.0")
     expect(changelog070.length, "CHANGELOG.md must contain a ## 0.7.0 section").toBeGreaterThan(0)
 
     const violations: string[] = []
@@ -628,6 +647,7 @@ describe("REL-04 essential user documentation language policy", () => {
       }
     }
     for (const jargon of INTERNAL_DEV_JARGON) {
+      expect(changelogCurrent, `CHANGELOG.md ## ${PKG.version} contains internal dev jargon ${jargon}`).not.toContain(jargon)
       expect(changelog070, `CHANGELOG.md ## 0.7.0 contains internal dev jargon ${jargon}`).not.toContain(jargon)
     }
 

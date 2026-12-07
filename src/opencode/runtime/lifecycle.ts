@@ -113,6 +113,7 @@ export const evictSessionMaps = (runtime: ProviderRuntime, sessionID: string): v
 
 export const forgetSession = async (runtime: ProviderRuntime, sessionID: string): Promise<void> => {
   runtime.deletedSessions.add(sessionID)
+  runtime.permissionRouter.abortByNativeSession(sessionID)
   await closeSessionMcpBridge(runtime, sessionID)
   await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${sessionID}`)
   for (const [key, pending] of [...runtime.pendingByRequest.entries()]) {
@@ -217,6 +218,7 @@ export const isDriverIdleForAuthRecycle = (runtime: ProviderRuntime): boolean =>
   !runtime.foreignReplayChannels.hasPendingOrActive() &&
   runtime.pendingByRequest.size === 0 &&
   runtime.fsGateWaiters.size === 0 &&
+  !runtime.permissionRouter.hasPending() &&
   runtime.options.permissionBridge?.hasPending?.() !== true
 
 export const settleIdle = (runtime: ProviderRuntime): void => {
@@ -229,6 +231,7 @@ export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
   if (runtime.closePromise !== undefined) return runtime.closePromise
   runtime.closeStarted = true
   // Publish non-admission and settle open asks / cancel streams synchronously before any await.
+  runtime.permissionRouter.disposeAll()
   for (const [key, pending] of [...runtime.pendingByRequest.entries()]) settleRequest(runtime, key, "reject", driverCloseDetail(runtime, pending.toolCall))
   releaseFsWaiters(runtime)
   const replayDrained = runtime.foreignReplayChannels.disposeAll()

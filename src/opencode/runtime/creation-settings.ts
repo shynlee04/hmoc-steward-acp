@@ -238,95 +238,131 @@ export const admitInitSettings = async (
     const sessionCatalog = runtime.sessionCatalogs.get(foreignSessionID)
     const advertisedModels = sessionCatalog?.model?.values
     if (advertisedModels === undefined) return reject("model", requested ?? selection.id, "no-advertised-catalog")
-    const effortChoices = resolveSessionEffortChoices({
-      profile: runtime.options.profile,
-      advertisedModelIds: advertisedModels,
-      currentModelId: sessionCatalog?.model?.currentValue,
-      currentThinkingValues: sessionCatalog?.thinking?.values,
-      vendorCatalog: sessionCatalog?.vendorCatalog,
-      requestedModelId: selection.id,
-      requestedVariant: selection.variant,
-    })
-    const outcome = resolveModelSelection(
-      runtime.options.profile,
-      selection.id,
-      selection.variant,
-      advertisedModels,
-      effortChoices,
-    )
-    if (outcome.kind === "unsupported") {
-      if (outcome.reason === "unknown-effort" || outcome.reason === "unadvertised-effort") {
-        const targetChoices = effortChoices(selection.id)
-        const reason =
-          outcome.reason === "unadvertised-effort" && targetChoices === undefined
-            ? "no-advertised-catalog"
-            : outcome.reason
-        return reject("thinking", selection.variant ?? selection.id, reason, targetChoices)
+    const immutableCurrent =
+      advertisedModels.length === 0
+        ? sessionCatalog?.model?.currentValue
+        : undefined
+    if (immutableCurrent !== undefined && selection.id === immutableCurrent) {
+      const desiredEffort = selection.variant ?? policy?.thinking
+      if (desiredEffort !== undefined) {
+        const thinking = runtime.sessionCatalogs.get(foreignSessionID)?.thinking
+        if (thinking === undefined || !thinking.values.includes(desiredEffort)) {
+          return reject(
+            "thinking",
+            desiredEffort,
+            thinking === undefined ? "no-advertised-catalog" : "not-advertised",
+            thinking?.values,
+          )
+        }
       }
-      return reject("model", selection.id, outcome.reason, advertisedModels)
+      repairReadback("model", immutableCurrent)
+      updatePostWriteCurrent("model", immutableCurrent)
+      const receipt: FrozenFacetReceipt = {
+        ...buildFacetReceipt(immutableCurrent, immutableCurrent),
+        requested: selection.id,
+      }
+      receipts.model = receipt
+      applied.model = immutableCurrent
+      journal(runtime, {
+        event: "model",
+        childSession: childSessionID,
+        foreignSession: foreignSessionID,
+        requested: immutableCurrent,
+        effective: immutableCurrent,
+        applied: false,
+      })
+      if (desiredEffort !== undefined) await settleEffort(desiredEffort)
+    } else {
+      const effortChoices = resolveSessionEffortChoices({
+        profile: runtime.options.profile,
+        advertisedModelIds: advertisedModels,
+        currentModelId: sessionCatalog?.model?.currentValue,
+        currentThinkingValues: sessionCatalog?.thinking?.values,
+        vendorCatalog: sessionCatalog?.vendorCatalog,
+        requestedModelId: selection.id,
+        requestedVariant: selection.variant,
+      })
+      const outcome = resolveModelSelection(
+        runtime.options.profile,
+        selection.id,
+        selection.variant,
+        advertisedModels,
+        effortChoices,
+      )
+      if (outcome.kind === "unsupported") {
+        if (outcome.reason === "unknown-effort" || outcome.reason === "unadvertised-effort") {
+          const targetChoices = effortChoices(selection.id)
+          const reason =
+            outcome.reason === "unadvertised-effort" && targetChoices === undefined
+              ? "no-advertised-catalog"
+              : outcome.reason
+          return reject("thinking", selection.variant ?? selection.id, reason, targetChoices)
+        }
+        return reject("model", selection.id, outcome.reason, advertisedModels)
+      }
+      const target = outcome.wireModelId
+      const model = modelCatalog()
+      if (model === undefined) return reject("model", selection.id, "no-advertised-catalog")
+      const previous = model.currentValue ?? null
+      let confirmed = target
+      let wrote = false
+      if (model.currentValue !== target) {
+        wrote = true
+        const observed = await write(model.optionId, target)
+        if (observed === undefined) {
+          await onPartialApplied?.({
+            receipts: { model: buildFacetReceipt(target, undefined) },
+          })
+          return reject("model", selection.id, "unconfirmed", modelCatalog()?.values)
+        }
+        if (observed !== target) {
+          await onPartialApplied?.({
+            model: observed,
+            receipts: { model: buildFacetReceipt(target, observed) },
+          })
+          return reject("model", selection.id, `misconfirmed (observed '${observed}')`, modelCatalog()?.values)
+        }
+        confirmed = observed
+        const desiredEffort =
+          outcome.effortClaim?.kind === "facet" ||
+          (outcome.effortClaim?.kind === "id-encoded" && runtime.sessionCatalogs.get(foreignSessionID)?.thinking !== undefined)
+            ? outcome.effortClaim.value
+            : outcome.effortClaim === undefined
+              ? policy?.thinking
+              : undefined
+        const postModelThinking = runtime.sessionCatalogs.get(foreignSessionID)?.thinking?.currentValue
+        if (postModelThinking !== undefined && (desiredEffort === undefined || postModelThinking !== desiredEffort)) {
+          recordModelDefaultEffort(runtime, foreignSessionID, confirmed, postModelThinking)
+        }
+      }
+      repairReadback("model", confirmed)
+      updatePostWriteCurrent("model", confirmed)
+      const receipt: FrozenFacetReceipt = {
+        ...buildFacetReceipt(target, confirmed),
+        requested: selection.id,
+        ...modelReceiptExtras(outcome),
+      }
+      receipts.model = receipt
+      applied.model = confirmed
+      journal(runtime, {
+        event: "model",
+        childSession: childSessionID,
+        foreignSession: foreignSessionID,
+        requested: target,
+        effective: confirmed,
+        applied: wrote,
+        ...(wrote ? { confirmed: true, appliedState: receipt.appliedState, previous } : {}),
+        ...modelReceiptExtras(outcome),
+      })
+      if (outcome.effortClaim?.kind === "facet") await settleEffort(outcome.effortClaim.value)
+      else if (outcome.effortClaim?.kind === "id-encoded") {
+        // An explicit id-encoded effort settles on the selected session's own
+        // live facet after the model write's relearn. A facetless row carries
+        // its tier in the id alone (no invented write); a live facet that
+        // cannot express the request keeps the strict refusal.
+        if (runtime.sessionCatalogs.get(foreignSessionID)?.thinking !== undefined) await settleEffort(outcome.effortClaim.value)
+      } else if (outcome.effortClaim === undefined && policy?.thinking !== undefined) await settleEffort(policy.thinking)
     }
-    const target = outcome.wireModelId
-    const model = modelCatalog()
-    if (model === undefined) return reject("model", selection.id, "no-advertised-catalog")
-    const previous = model.currentValue ?? null
-    let confirmed = target
-    let wrote = false
-    if (model.currentValue !== target) {
-      wrote = true
-      const observed = await write(model.optionId, target)
-      if (observed === undefined) {
-        await onPartialApplied?.({
-          receipts: { model: buildFacetReceipt(target, undefined) },
-        })
-        return reject("model", selection.id, "unconfirmed", modelCatalog()?.values)
-      }
-      if (observed !== target) {
-        await onPartialApplied?.({
-          model: observed,
-          receipts: { model: buildFacetReceipt(target, observed) },
-        })
-        return reject("model", selection.id, `misconfirmed (observed '${observed}')`, modelCatalog()?.values)
-      }
-      confirmed = observed
-      const desiredEffort =
-        outcome.effortClaim?.kind === "facet" ||
-        (outcome.effortClaim?.kind === "id-encoded" && runtime.sessionCatalogs.get(foreignSessionID)?.thinking !== undefined)
-          ? outcome.effortClaim.value
-          : outcome.effortClaim === undefined
-            ? policy?.thinking
-            : undefined
-      const postModelThinking = runtime.sessionCatalogs.get(foreignSessionID)?.thinking?.currentValue
-      if (postModelThinking !== undefined && (desiredEffort === undefined || postModelThinking !== desiredEffort)) {
-        recordModelDefaultEffort(runtime, foreignSessionID, confirmed, postModelThinking)
-      }
-    }
-    repairReadback("model", confirmed)
-    updatePostWriteCurrent("model", confirmed)
-    const receipt: FrozenFacetReceipt = {
-      ...buildFacetReceipt(target, confirmed),
-      requested: selection.id,
-      ...modelReceiptExtras(outcome),
-    }
-    receipts.model = receipt
-    applied.model = confirmed
-    journal(runtime, {
-      event: "model",
-      childSession: childSessionID,
-      foreignSession: foreignSessionID,
-      requested: target,
-      effective: confirmed,
-      applied: wrote,
-      ...(wrote ? { confirmed: true, appliedState: receipt.appliedState, previous } : {}),
-      ...modelReceiptExtras(outcome),
-    })
-    if (outcome.effortClaim?.kind === "facet") await settleEffort(outcome.effortClaim.value)
-    else if (outcome.effortClaim?.kind === "id-encoded") {
-      // An explicit id-encoded effort settles on the selected session's own
-      // live facet after the model write's relearn. A facetless row carries
-      // its tier in the id alone (no invented write); a live facet that
-      // cannot express the request keeps the strict refusal.
-      if (runtime.sessionCatalogs.get(foreignSessionID)?.thinking !== undefined) await settleEffort(outcome.effortClaim.value)
-    } else if (outcome.effortClaim === undefined && policy?.thinking !== undefined) await settleEffort(policy.thinking)
   } else {
     const fresh = modelCatalog()
     if (fresh !== undefined) {

@@ -1,5 +1,93 @@
 # Changelog
 
+## 0.7.1 — 2026-12-07
+
+Patch release aligning **Cursor / Grok Build** unified hosts, **GitHub Copilot
+`1.0.121`** Free account discovery and permission modes, normalized
+cross-harness interactive permission asking with per-project **Allow always**
+persistence, front-facing subagent permission routing, six-target cross-OS and
+WSL hardening, graceful startup fault isolation, secret-redacted
+`npx hmoc-steward-acp --diagnostics`, and updated upstream pins
+(`@agentclientprotocol/sdk@2.12.1`, `@agentclientprotocol/claude-agent-acp@0.115.0`,
+`cursor@2026.12.04` / Grok Build `2.x`, `@github/copilot@1.0.121`, and
+`@github/copilot-language-server@1.577.0`) while keeping OpenCode `2.4.5` and
+OpenTUI `0.9.13` alignment intact.
+Non-attested release candidate; interactive owner acceptance remains pending.
+
+### Added
+
+- **Unified Cursor / Grok Build host support:** Keeps the `cursor` provider and
+  `cursor-delegate` agent backward-compatible while resolving unified Grok Build
+  binaries (`cursor-agent`, `agent`, `grok`, `~/.grok/bin/agent-host`),
+  `GROK_AGENT_BIN` / `CURSOR_AGENT_BIN`, `harnesses.grok-build` and
+  `harnesses.grok` config aliases, `GROK_HOME` account isolation, `grok.com` /
+  `XAI_API_KEY` authentication, `reasoning_effort` variants, and automatic
+  `grok login` vs `cursor-agent login` sign-in guidance.
+- **GitHub Copilot `1.0.121` Free account & mode URI support:** Authenticated
+  Copilot accounts that do not advertise concrete model rows now report as
+  signed in and publish **Auto / Account default** (`nd-delegate`) without
+  fabricating model IDs; supports full ACP session-mode URIs (`#agent`, `#plan`,
+  `#autopilot`) and Copilot's interactive `allow_all` permission setting.
+- **Secret-redacted `--diagnostics` and compatibility issue reporting:** Added
+  `npx hmoc-steward-acp --diagnostics` (with optional `--json`) to export a
+  token- and path-redacted environment summary that separates true OpenCode /
+  ACP compatibility conflicts from missing CLIs, sign-in state, or quota limits
+  and links true conflicts directly to the Compatibility Conflict GitHub issue
+  form.
+- **Antigravity API key sign-in:** Added `GEMINI_API_KEY` key and environment
+  methods alongside OAuth and CLI sign-in in OpenCode `/connect`.
+
+### Changed
+
+- **Normalized cross-harness interactive permissions and per-project persistence:**
+  - Stock OpenCode `v2.4.5` default `.env` protection rules no longer force
+    unrestricted sessions out of each Harness's own global-plus-project policy,
+    while live protected-anchor checks still guard `.env`, SSH, and credential
+    files even under blanket allow rules.
+  - Interactive `ask` rules mediate through OpenCode permission cards across all
+    five Harnesses (asserting Copilot `allow_all: "off"` or each Harness's
+    verified asking mode; never misrouting coding turns into read-only Q&A
+    `ask` modes).
+  - Approving **Allow always** on OpenCode `v2.4.5` persists per-project inside
+    OpenCode's native permission store and forwards `allow_always` cleanly when
+    OpenCode permits saving (exact single clean shell commands without wildcard
+    widening, plus web origins `https://host/*`), while honoring OpenCode's
+    save/auto restriction flags and keeping compound shell commands ask-once.
+- **Graceful startup fault isolation:** A provider ID collision now isolates
+  only the colliding Harness while mounting the remaining Harnesses cleanly;
+  optional host hooks degrade with a warning when absent, and unknown future
+  option keys warn-and-ignore while retired unsafe keys continue to refuse load.
+- **Updated upstream pins:** Bumped `@agentclientprotocol/sdk` to `2.12.1`
+  (holding `@opentui/core` and `@opentui/solid` at `0.9.13` to match OpenCode
+  `2.4.5`), `@agentclientprotocol/claude-agent-acp` to `0.115.0`, Cursor / Grok
+  Build to `2026.12.04`, `@github/copilot` to `1.0.121`, and
+  `@github/copilot-language-server` to `1.577.0`.
+
+### Fixed
+
+- **Quota vs sign-in separation and post-auth discovery:** Vendor `-32000`
+  quota exhaustion no longer overwrites sign-in state or wipes cached catalogs;
+  explicit post-auth discovery now refreshes catalogs even when a Harness runs
+  through pinned `npx`, and manual sign-in verifies with a zero-prompt probe
+  before marking an account signed in.
+- **Permission normalization and streaming asks:** Benign incomplete streaming
+  permission payloads and extra vendor metadata fields now prompt interactively
+  instead of cancelling silently, `apply_patch` payloads validate every target
+  path against workspace and protected-anchor boundaries, and conflicting path
+  aliases, credentialed URLs, or malformed operands stay refused closed.
+- **Subagent permission routing and compaction continuity:** Permission prompts
+  from correlated internal subagents now route cleanly to their child session
+  (bubbling to the active OpenCode root session and surviving parent turn
+  settlement), `/compact` preserves the active mode agent and refreshes root
+  permission intent, and the loopback MCP bridge keeps connections alive during
+  long interactive permission waits.
+- **Input handling and cross-OS portability:** Preserved skill inputs on
+  foldable turns, scoped leading-slash escaping strictly to Antigravity so POSIX
+  paths remain intact on Devin, Claude Agent ACP, Cursor, and Copilot, and
+  hardened Windows `.ps1` shims, hidden consoles, process-tree cleanup,
+  `APPDATA`/`LOCALAPPDATA` account isolation, WSL executables, bounded
+  `.tar.gz` extraction, and prerelease OpenCode version checks.
+
 ## 0.7.0 — 2026-12-06
 
 Minor release introducing five-harness OpenCode native provider parity

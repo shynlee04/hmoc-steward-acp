@@ -1759,8 +1759,8 @@ describe("permission bridge (REQ-NDEL-06)", () => {
     await Bun.sleep(0)
     expect(bridge.calls).toHaveLength(3)
     driver.hostPermissionReply({ requestID: bridge.calls[2]!.id, reply: "always" })
-    expect(await shellAlways).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
-    expect(journal.filter((e) => e.event === "outcome").map((e) => e.optionId)).toEqual(["perm-allow-once", "perm-allow-always", "perm-allow-once"])
+    expect(await shellAlways).toEqual({ outcome: "selected", optionId: "perm-allow-always" })
+    expect(journal.filter((e) => e.event === "outcome").map((e) => e.optionId)).toEqual(["perm-allow-once", "perm-allow-always", "perm-allow-always"])
   })
 
   test("a reject-only foreign option set answers the inexpressible-allow error even when the host allows it (foreign-deny-wins)", async () => {
@@ -3364,7 +3364,7 @@ describe("conservative recovery (ND-18)", () => {
         expect(errorText(owner)).toContain("predates consumed-input tracking")
         expect(calls).toEqual([`load:${FOREIGN}`])
         expect(effects).toEqual([])
-        expect([...store.data.keys()]).toEqual([`bindings/${CHILD}`])
+        expect([...store.data.keys()].filter((k) => !k.startsWith("catalog-evidence/"))).toEqual([`bindings/${CHILD}`])
         expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
           ...seed,
           phase: "acknowledged",
@@ -3724,7 +3724,7 @@ describe("conservative recovery (ND-18)", () => {
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
       ...sentBinding, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "recovered" },
     })
-    expect([...store.data.keys()]).toEqual([`bindings/${CHILD}`])
+    expect([...store.data.keys()].filter((k) => !k.startsWith("catalog-evidence/"))).toEqual([`bindings/${CHILD}`])
     expect(sentMethods(logA)).toEqual(["initialize", "session/load"])
     expect(sentMethods(logB)).toEqual([])
     expect([...sentParams(logA, "session/load"), ...sentParams(logB, "session/load")].map((params) => params.sessionId)).toEqual([FOREIGN])
@@ -8007,7 +8007,7 @@ describe("derived delegated mode (ND-57, REQ-NDEL-06 2026-11-12)", () => {
       ["devin", "delegated:accept-edits", "asking:normal", "delegated:accept-edits"],
       ["antigravity", "delegated:default", "asking:default", "delegated:default"],
       ["claude-acp", "delegated:default", "asking:default", "delegated:default"],
-      ["cursor", "delegated:agent", "asking:ask", "delegated:agent"],
+      ["cursor", "delegated:agent", "asking:agent", "delegated:agent"],
       ["github-copilot", "delegated:default", "asking:default", "delegated:default"],
     ])
   })

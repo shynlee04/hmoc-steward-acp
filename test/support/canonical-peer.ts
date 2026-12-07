@@ -5,9 +5,10 @@ import { once } from "node:events"
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
-const SDK_PEER = new URL("../fixtures/acp-sdk-peer.ts", import.meta.url).pathname
-const FAKE_PEER = new URL("../fake-acp.ts", import.meta.url).pathname
+const SDK_PEER = fileURLToPath(new URL("../fixtures/acp-sdk-peer.ts", import.meta.url))
+const FAKE_PEER = fileURLToPath(new URL("../fake-acp.ts", import.meta.url))
 
 export interface PeerProcess {
   readonly child: ChildProcessWithoutNullStreams

@@ -74,7 +74,7 @@ describe("installer native-only surface", () => {
   test("version and help expose wiring and checks without envelope or Settings commands", () => {
     const version = run(["--version"], envFor(fixture("version")))
     expect(version.code).toBe(0)
-    expect(version.out.trim()).toBe("0.7.0")
+    expect(version.out.trim()).toBe("0.7.1")
 
     const f = fixture("help")
     try {

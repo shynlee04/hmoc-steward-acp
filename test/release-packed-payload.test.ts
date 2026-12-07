@@ -657,7 +657,7 @@ describe("REL-05 / REL-06 Unit 2(b): release-gate packed-artifact production pay
       dependencies?: Record<string, string>
     }
     expect(rootPkg.name).toBe("hmoc-steward-acp")
-    expect(rootPkg.version).toBe("0.7.0")
+    expect(rootPkg.version).toBe("0.7.1")
     expect(Object.keys(rootPkg.dependencies ?? {}).sort()).toEqual(["@opencode/client", "diff", "jsonc-parser"])
 
     // 1. Exercise full cmdVerify -> pack_smoke on the staged candidate (including ./tui.tsx):
@@ -1043,7 +1043,7 @@ export default Plugin.define({
     }
     const binPath = join(stageBadVer, "bin", "hmoc-steward-acp.mjs")
     const origBin = readFileSync(binPath, "utf8")
-    const wrongVerBin = origBin.replace('const VERSION = "0.7.0"', 'const VERSION = "0.0.9-wrong"')
+    const wrongVerBin = origBin.replace('const VERSION = "0.7.1"', 'const VERSION = "0.0.9-wrong"')
     expect(wrongVerBin).not.toBe(origBin)
     writeFileSync(binPath, wrongVerBin)
 
@@ -1079,7 +1079,7 @@ export default Plugin.define({
     // exactly what a dependency-less worktree lane shows the artifact probes.
     const res = runPackedPayloadSeamWithoutDeps(extractDir, {
       name: "hmoc-steward-acp",
-      version: "0.7.0",
+      version: "0.7.1",
     })
 
     expect(res.ok).toBe(false)

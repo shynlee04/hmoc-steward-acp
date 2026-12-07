@@ -1,13 +1,21 @@
 import { evaluateCatalogEvidenceScope } from "../core/catalog-evidence"
 import { runCatalogDiscovery, startupDiscoveryCandidates, startupDiscoveryEnabled } from "../core/discovery"
-import type { CatalogDiscoveryStorage, StartupDiscoveryProfile } from "../core/discovery"
+import type { CatalogDiscoveryPreparedEngine, CatalogDiscoveryStorage, StartupDiscoveryProfile } from "../core/discovery"
 import { catalogEvidenceKey, parseCatalogEvidence } from "../acp-session-core"
 import type { CatalogEvidence } from "../acp-session-core"
-import type { prepareProfileEngine } from "../engine-launch"
 import type { HarnessProfile } from "../harness-profile"
 import type { AcpBinaryProvenance } from "../launch-resolution"
 import { boundedJournalMessage, readAuthState, type AuthStateDocument } from "../opencode/harness-auth-state"
-import type { ProviderRegistrations } from "./provider-registrations"
+
+export interface PostAuthDiscoveryRegistrations {
+  byHarness(harnessId: string): {
+    readonly cell: { observeAuthEpoch(authEpoch: number): Promise<void> }
+    readonly registration: {
+      observeCatalog(doc: CatalogEvidence): Promise<void>
+      invalidateCatalog(): Promise<void>
+    }
+  } | undefined
+}
 
 export interface PostAuthDiscoveryDeps {
   readonly pluginId: string
@@ -15,7 +23,7 @@ export interface PostAuthDiscoveryDeps {
   readonly launchEnv: NodeJS.ProcessEnv
   readonly profiles: readonly HarnessProfile[]
   readonly storage: CatalogDiscoveryStorage
-  readonly providerRegistrations: ProviderRegistrations
+  readonly providerRegistrations: PostAuthDiscoveryRegistrations
   readonly liveAuthEpoch: Record<string, number>
   readonly signIn: Record<string, "signed-in" | "signed-out">
   readonly startupCatalog: Record<string, CatalogEvidence>
@@ -24,7 +32,11 @@ export interface PostAuthDiscoveryDeps {
   readonly syncAccountLaunchCache: (harnessId: string, recorded: AuthStateDocument | undefined) => Promise<void>
   readonly refreshAcpBinary: (profile: HarnessProfile) => AcpBinaryProvenance
   readonly resolveLiveEnabled: (harnessId: string) => boolean
-  readonly preparedEngineFor: (profile: HarnessProfile) => ReturnType<typeof prepareProfileEngine>
+  readonly preparedEngineFor: (profile: HarnessProfile) => (input: {
+    readonly cwd: string
+    readonly events: Record<string, never>
+    readonly accountId?: string
+  }) => CatalogDiscoveryPreparedEngine
   readonly bridgeJournal?: (entry: Record<string, unknown>) => void
 }
 
@@ -104,8 +116,7 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
 
   const canScheduleDiscovery = (harnessId: string): boolean =>
     startupDiscoveryEnabled(deps.launchEnv) &&
-    deps.resolveLiveEnabled(harnessId) &&
-    deps.acpBinary[harnessId]?.packageRunnerFallback !== true
+    deps.resolveLiveEnabled(harnessId)
 
   const schedule = (profile: HarnessProfile, authEpoch: number): void => {
     if (disposed) return

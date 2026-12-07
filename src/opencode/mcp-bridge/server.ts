@@ -14,9 +14,20 @@ import {
 
 const MAX_BODY_BYTES = 1_048_576
 const BODY_READ_TIMEOUT_MS = 15_000
+const TCP_KEEPALIVE_MS = 15_000
+const DEFAULT_SSE_KEEPALIVE_MS = 15_000
 const MCP_PATH = "/mcp"
 const MCP_PROTOCOL_VERSION = "2024-11-05"
 const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"])
+
+const negotiateEventStream = (acceptHeader: string | string[] | undefined): boolean => {
+  const raw = Array.isArray(acceptHeader) ? acceptHeader.join(",") : (acceptHeader ?? "")
+  const mediaTypes = raw
+    .split(",")
+    .map((entry) => entry.split(/;/)[0]?.trim().toLowerCase() ?? "")
+    .filter((entry) => entry !== "")
+  return mediaTypes.includes("text/event-stream") && !mediaTypes.includes("application/json")
+}
 
 interface JsonRpcRequest {
   readonly id?: string | number | null
@@ -102,9 +113,17 @@ const parseJsonRpcRequest = (raw: unknown): JsonRpcRequest | undefined => {
   }
 }
 
-export const startSessionMcpBridge = async (ctx: SubagentToolContext): Promise<SessionMcpBridge> => {
+export interface SessionMcpBridgeOptions {
+  readonly sseKeepaliveMs?: number
+}
+
+export const startSessionMcpBridge = async (
+  ctx: SubagentToolContext,
+  options?: SessionMcpBridgeOptions,
+): Promise<SessionMcpBridge> => {
   const token = randomBytes(32).toString("hex")
   const handleSubagent = createOpenCodeSubagentHandler(ctx)
+  const sseKeepaliveMs = options?.sseKeepaliveMs ?? DEFAULT_SSE_KEEPALIVE_MS
   const sockets = new Set<Socket>()
   const inFlightAborts = new Set<AbortController>()
   let foregroundInFlight = 0
@@ -245,19 +264,73 @@ export const startSessionMcpBridge = async (ctx: SubagentToolContext): Promise<S
           return
         }
         const isForeground = isPlainRecord(params?.arguments) && params.arguments.background === false
+        const useSse = negotiateEventStream(req.headers.accept)
+        req.setTimeout(0)
+        res.setTimeout(0)
+        req.socket?.setKeepAlive(true, TCP_KEEPALIVE_MS)
         const callAbort = new AbortController()
         inFlightAborts.add(callAbort)
+        let sseKeepaliveTimer: ReturnType<typeof setInterval> | undefined
+        const clearKeepalive = (): void => {
+          if (sseKeepaliveTimer !== undefined) {
+            clearInterval(sseKeepaliveTimer)
+            sseKeepaliveTimer = undefined
+          }
+        }
         const onResClose = (): void => {
+          clearKeepalive()
           if (!res.writableFinished) {
             callAbort.abort(new Error("MCP client connection closed"))
           }
         }
         res.on("close", onResClose)
         if (isForeground) foregroundInFlight += 1
+        if (useSse && !res.writableEnded && !res.destroyed) {
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache",
+            connection: "keep-alive",
+          })
+          res.flushHeaders?.()
+          if (sseKeepaliveMs > 0 && !res.writableEnded && !res.destroyed && !callAbort.signal.aborted) {
+            sseKeepaliveTimer = setInterval(() => {
+              if (res.writableEnded || res.destroyed) {
+                clearKeepalive()
+                return
+              }
+              res.write(": keepalive\n\n")
+            }, sseKeepaliveMs)
+            sseKeepaliveTimer.unref?.()
+          }
+        }
         try {
           const result = await handleSubagent(params?.arguments, callAbort.signal)
-          writeJson(res, 200, { jsonrpc: "2.0", id: rpc.id, result })
+          clearKeepalive()
+          if (useSse) {
+            if (!res.writableEnded && !res.destroyed) {
+              res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result })}\n\n`)
+            }
+          } else {
+            writeJson(res, 200, { jsonrpc: "2.0", id: rpc.id, result })
+          }
+        } catch (toolError) {
+          clearKeepalive()
+          if (useSse && res.headersSent) {
+            if (!res.writableEnded && !res.destroyed) {
+              const message = toolError instanceof Error ? toolError.message : String(toolError)
+              res.end(
+                `event: message\ndata: ${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpc.id,
+                  error: { code: -32603, message: `Internal error: ${message}` },
+                })}\n\n`,
+              )
+            }
+            return
+          }
+          throw toolError
         } finally {
+          clearKeepalive()
           if (isForeground) foregroundInFlight = Math.max(0, foregroundInFlight - 1)
           res.off("close", onResClose)
           inFlightAborts.delete(callAbort)
@@ -287,6 +360,7 @@ export const startSessionMcpBridge = async (ctx: SubagentToolContext): Promise<S
   const server = createServer((req, res) => {
     void handleRequest(req, res)
   })
+  server.requestTimeout = 0
   server.headersTimeout = 10_000
   server.keepAliveTimeout = 5_000
 

@@ -1,7 +1,5 @@
-// Persisted catalog-evidence documents: strict decode of the stored record,
-// the binary/auth/workspace stamps it carries, and the freshness and scope
-// verdicts readers apply. Leaf module of the shared ACP seam: ACP standard
-// types, the cross-OS path identity and the vendor catalog shape only.
+// Persisted catalog-evidence documents: strict decode, binary/auth/workspace
+// stamps, and freshness/scope verdicts.
 import type { ConfigOption, ConfigOptionChoice } from "../acp"
 import type { SessionVendorCatalog } from "../wire-dialect"
 import { workspaceIdentity } from "../cross-os-platform"
@@ -80,9 +78,9 @@ export type CatalogEvidenceObservation = {
   readonly cwd?: string
   readonly model?: CatalogFacetEvidence
   readonly thinking?: CatalogFacetEvidence
+  readonly permissions?: CatalogFacetEvidence
   readonly vendorCatalog?: SessionVendorCatalog
-  // The token ceiling the selected artifact verifiably reported on a
-  // context-overflow rejection.
+  readonly sessionAuthVerified?: boolean
   readonly contextLimit?: {
     readonly model: string
     readonly tokens: number
@@ -125,6 +123,9 @@ export type CatalogHintSummary = {
   readonly currentMode?: string
   readonly thinking?: readonly string[]
   readonly currentThinking?: string
+  readonly permissions?: readonly string[]
+  readonly currentPermissions?: string
+  readonly sessionAuthVerified?: boolean
   readonly catalog?: CatalogMetadata
 }
 
@@ -141,8 +142,10 @@ export type CatalogEvidence = {
   readonly currentMode?: string
   readonly thinking?: readonly string[]
   readonly currentThinking?: string
+  readonly permissions?: readonly string[]
+  readonly currentPermissions?: string
+  readonly sessionAuthVerified?: boolean
   readonly catalog?: CatalogMetadata
-  // Bounded chronological tail — oldest first, newest last.
   readonly updates: readonly CatalogEvidenceObservation[]
 }
 
@@ -161,26 +164,11 @@ const asEpochMs = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined
 
 const CATALOG_METADATA_TOP_KEYS: ReadonlySet<string> = new Set([
-  "fetchId",
-  "version",
-  "issuedAt",
-  "refreshAt",
-  "recommendedKey",
-  "fallbackKey",
-  "sections",
-  "rows",
+  "fetchId", "version", "issuedAt", "refreshAt", "recommendedKey", "fallbackKey", "sections", "rows",
 ])
-
 const CATALOG_METADATA_SECTION_KEYS: ReadonlySet<string> = new Set(["id", "label", "tooltip"])
-
 const CATALOG_METADATA_ROW_KEYS: ReadonlySet<string> = new Set([
-  "key",
-  "label",
-  "access",
-  "opensAt",
-  "efforts",
-  "defaultEffort",
-  "reasoningEffort",
+  "key", "label", "access", "opensAt", "efforts", "defaultEffort", "reasoningEffort",
 ])
 
 // --- Catalog metadata -------------------------------------------------------
@@ -429,9 +417,13 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
   if (rawModes !== undefined && !isStringArray(rawModes)) return undefined
   const rawThinking = record.thinking
   if (rawThinking !== undefined && !isStringArray(rawThinking)) return undefined
+  const rawPermissions = record.permissions
+  if (rawPermissions !== undefined && !isStringArray(rawPermissions)) return undefined
   if (record.currentModel !== undefined && asNonEmptyString(record.currentModel) === undefined) return undefined
   if (record.currentMode !== undefined && asNonEmptyString(record.currentMode) === undefined) return undefined
   if (record.currentThinking !== undefined && asNonEmptyString(record.currentThinking) === undefined) return undefined
+  if (record.currentPermissions !== undefined && asNonEmptyString(record.currentPermissions) === undefined) return undefined
+  if (record.sessionAuthVerified !== undefined && typeof record.sessionAuthVerified !== "boolean") return undefined
   let catalog: CatalogMetadata | undefined
   if (record.catalog !== undefined) {
     catalog = parseCatalogMetadata(record.catalog)
@@ -487,28 +479,24 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
     }
     let model: CatalogFacetEvidence | undefined
     let thinking: CatalogFacetEvidence | undefined
+    let permissions: CatalogFacetEvidence | undefined
     let vendorCatalog: SessionVendorCatalog | undefined
-    if (entry.model !== undefined) {
-      model = parseFacet(entry.model)
-      if (model === undefined) return undefined
-    }
-    if (entry.thinking !== undefined) {
-      thinking = parseFacet(entry.thinking)
-      if (thinking === undefined) return undefined
-    }
+    if (entry.model !== undefined && (model = parseFacet(entry.model)) === undefined) return undefined
+    if (entry.thinking !== undefined && (thinking = parseFacet(entry.thinking)) === undefined) return undefined
+    if (entry.permissions !== undefined && (permissions = parseFacet(entry.permissions)) === undefined) return undefined
     if (entry.vendorCatalog !== undefined) {
       if (source !== "session/new" && source !== "session/load") return undefined
-      vendorCatalog = parseSessionVendorCatalog(entry.vendorCatalog)
-      if (vendorCatalog === undefined) return undefined
+      if ((vendorCatalog = parseSessionVendorCatalog(entry.vendorCatalog)) === undefined) return undefined
+    }
+    if (entry.sessionAuthVerified !== undefined) {
+      if (typeof entry.sessionAuthVerified !== "boolean") return undefined
+      if (entry.sessionAuthVerified && source !== "session/new" && source !== "session/load") return undefined
     }
     let contextLimit: { readonly model: string; readonly tokens: number } | undefined
     if (entry.contextLimit !== undefined) {
       const limit = asPlainRecord(entry.contextLimit)
       const limitModel = asNonEmptyString(limit?.model)
-      if (
-        limitModel === undefined ||
-        typeof limit?.tokens !== "number" || !Number.isSafeInteger(limit.tokens) || limit.tokens <= 0
-      ) return undefined
+      if (limitModel === undefined || typeof limit?.tokens !== "number" || !Number.isSafeInteger(limit.tokens) || limit.tokens <= 0) return undefined
       contextLimit = { model: limitModel, tokens: limit.tokens }
     }
     updates.push({
@@ -522,7 +510,9 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
       ...(rowCwd === undefined ? {} : { cwd: rowCwd }),
       ...(model === undefined ? {} : { model }),
       ...(thinking === undefined ? {} : { thinking }),
+      ...(permissions === undefined ? {} : { permissions }),
       ...(vendorCatalog === undefined ? {} : { vendorCatalog }),
+      ...(typeof entry.sessionAuthVerified === "boolean" ? { sessionAuthVerified: entry.sessionAuthVerified } : {}),
       ...(contextLimit === undefined ? {} : { contextLimit }),
     })
   }
@@ -539,6 +529,9 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
     ...(record.currentMode === undefined ? {} : { currentMode: asString(record.currentMode)! }),
     ...(rawThinking === undefined ? {} : { thinking: [...rawThinking] }),
     ...(record.currentThinking === undefined ? {} : { currentThinking: asString(record.currentThinking)! }),
+    ...(rawPermissions === undefined ? {} : { permissions: [...rawPermissions] }),
+    ...(record.currentPermissions === undefined ? {} : { currentPermissions: asString(record.currentPermissions)! }),
+    ...(typeof record.sessionAuthVerified === "boolean" ? { sessionAuthVerified: record.sessionAuthVerified } : {}),
     ...(catalog === undefined ? {} : { catalog }),
     updates,
   }
@@ -563,33 +556,14 @@ const sameArtifactIdentity = (a: ArtifactIdentity | undefined, b: ArtifactIdenti
 
 // --- Artifact and workspace identity ----------------------------------------
 
-/**
- * The scope comparison's workspace identity delegates to the cross-OS seam:
- * the OS owner establishes canonical filesystem identity — win32 folds
- * separator spellings and drive-letter case so `C:\proj` ≡ `c:/proj`, while
- * POSIX keeps a backslash a literal filename byte so `/repo\secret` and
- * `/repo/secret` stay the distinct directories they really are. Callers with
- * a stronger platform identity (e.g. macOS `/var` ↔ `/private/var` realpath)
- * may still supply their own normalizer via `normalizeCwd`; the platform
- * argument names the target the workspace lives on and defaults to the host.
- */
 export const normalizeWorkspaceIdentity = (cwd: string, platform?: string): string =>
   workspaceIdentity(cwd, platform)
 
-// Two binary stamps agree only when path, version and the frozen artifact
-// identity all match — the row/document scope check's binary half.
 export const catalogBinaryStampEqual = (a: CatalogBinaryStamp, b: CatalogBinaryStamp): boolean =>
   a.path === b.path && (a.version ?? null) === (b.version ?? null) && sameArtifactIdentity(a.identity, b.identity)
 
 // --- Scope membership and freshness -----------------------------------------
 
-/**
- * The scope expectation a row's stamp is evaluated against: every supplied
- * field constrains membership; a caller that leaves a field undefined
- * imposes no such boundary, and a caller that cannot name its own binary
- * path (`acpBinary.path === null`) can never prove binary scope — a
- * stamped row carrying one is provably foreign on that field.
- */
 export interface CatalogRowScopeExpectation {
   readonly harness?: string
   readonly acpBinary?: {
@@ -602,17 +576,9 @@ export interface CatalogRowScopeExpectation {
 }
 
 /**
- * The two catalog-evidence scope lenses. PROVIDER CATALOG scope —
- * (harness, selected executable identity/version, auth/account epoch) —
- * governs provider-inventory membership across workspaces. WORKSPACE
- * OBSERVATION scope — (harness, acpBinary, authEpoch, cwd) — stays strict
- * for execution, catalog health, setup/doctor reporting, session history,
- * permissions and scope admission. `cwd` remains on every persisted
- * evidence stamp as provenance; it is removed only from provider-inventory
- * membership matching and never becomes globally optional. Every evaluator,
- * projection and capability-record caller declares its lens explicitly —
- * there is no ambient default, and the provider lens never upgrades
- * workspace health or execution admission.
+ * Two explicit scope lenses (no ambient default): `provider-catalog` matches
+ * `(harness, acpBinary, authEpoch)` for cross-workspace inventory while keeping
+ * `cwd` as provenance; `workspace-observation` joins `cwd` strictly for execution/health.
  */
 export type CatalogScopeKind = "provider-catalog" | "workspace-observation"
 
@@ -674,20 +640,16 @@ export const catalogMembershipExpectation = (
   }
 }
 
-/**
- * The shared row-scope verdict: `in-scope` only when every constrained
- * expected field is carried AND matched; `foreign-scope` when any carried
- * field provably differs — mismatchedFields names every provable mismatch,
- * all acpBinary subfields included; `unknown-scope` when no provable
- * mismatch exists but a constrained field is uncarried. Foreign outranks
- * unknown: a row stamped for another context is never laundered into
- * "unprovable".
- */
 export type CatalogRowScopeVerdict =
   | { readonly kind: "in-scope" }
   | { readonly kind: "foreign-scope"; readonly mismatchedFields: readonly CatalogScopeMismatchField[] }
   | { readonly kind: "unknown-scope" }
 
+/**
+ * Evaluates a row/document stamp against expected fields: `in-scope` only when
+ * every constrained field is carried and matches; `foreign-scope` outranks
+ * `unknown-scope` so a foreign-stamped row is never laundered into unprovable.
+ */
 export const classifyRowScope = (
   stamped: {
     readonly harness?: string
@@ -734,15 +696,6 @@ export const classifyRowScope = (
   return unprovable ? { kind: "unknown-scope" } : { kind: "in-scope" }
 }
 
-/**
- * Whether an observation row provably belongs to `scope`. Every scope field
- * the caller supplies must be carried and matched by the row — a missing
- * row field is unprovable and never in scope; a scope field the caller
- * leaves undefined is unconstrained (a document without a stamp imposes no
- * such boundary). The reader always supplies the full expected scope, so a
- * harness/binary/epoch/cwd-mismatched or scopeless row is filtered for the
- * active scope while remaining honest in the append-only tail.
- */
 export const catalogEvidenceRowInScope = (
   row: CatalogEvidenceObservation,
   scope: CatalogRowScopeExpectation,
@@ -798,28 +751,35 @@ export const isCompleteCatalogObservationRow = (
 ): boolean => COMPLETE_OBSERVATION_SOURCES.has(row.source)
 
 /**
- * The freshest catalog evidence in a chronological observation tail (oldest
- * first, newest last): the newest row carrying each facet wins, but never
- * past the newest COMPLETE observation — a complete row reporting no effort
- * facet means the catalog has none, not that an older row's effort survives.
- * Writers refresh a document's top-level catalog arrays from this; readers
- * prefer it over top-level fields so a pinned first-write snapshot never
- * masks a fresher same-scope observation.
+ * Scans a chronological observation tail (oldest first) for the newest facet values
+ * and `sessionAuthVerified`, stopping at the newest COMPLETE observation so an absent
+ * facet on a complete catalog supersedes older rows rather than inheriting stale choices.
  */
 export const freshestCatalogFacetEvidence = (
   updates: readonly CatalogEvidenceObservation[],
-): { readonly model?: CatalogFacetEvidence; readonly thinking?: CatalogFacetEvidence } => {
+): {
+  readonly model?: CatalogFacetEvidence
+  readonly thinking?: CatalogFacetEvidence
+  readonly permissions?: CatalogFacetEvidence
+  readonly sessionAuthVerified?: boolean
+} => {
   let model: CatalogFacetEvidence | undefined
   let thinking: CatalogFacetEvidence | undefined
-  for (let index = updates.length - 1; index >= 0 && (model === undefined || thinking === undefined); index--) {
+  let permissions: CatalogFacetEvidence | undefined
+  let sessionAuthVerified: boolean | undefined
+  for (let index = updates.length - 1; index >= 0; index--) {
     const row = updates[index]!
     model ??= row.model
     thinking ??= row.thinking
+    permissions ??= row.permissions
+    sessionAuthVerified ??= row.sessionAuthVerified
     if (isCompleteCatalogObservationRow(row)) break
   }
   return {
     ...(model === undefined ? {} : { model }),
     ...(thinking === undefined ? {} : { thinking }),
+    ...(permissions === undefined ? {} : { permissions }),
+    ...(sessionAuthVerified === undefined ? {} : { sessionAuthVerified }),
   }
 }
 
@@ -897,6 +857,9 @@ export const evaluateCatalogEvidenceScope = (
   const currentMode = parsed.currentMode
   const thinking = freshest.thinking?.choices ?? (hasCompleteRow ? undefined : parsed.thinking)
   const currentThinking = freshest.thinking?.current ?? (hasCompleteRow ? undefined : parsed.currentThinking)
+  const permissions = freshest.permissions?.choices ?? (hasCompleteRow ? undefined : parsed.permissions)
+  const currentPermissions = freshest.permissions?.current ?? (hasCompleteRow ? undefined : parsed.currentPermissions)
+  const sessionAuthVerified = freshest.sessionAuthVerified ?? (hasCompleteRow ? undefined : parsed.sessionAuthVerified)
   const catalog = freshest.model?.catalog ?? (hasCompleteRow ? undefined : parsed.catalog)
 
   return {
@@ -909,6 +872,9 @@ export const evaluateCatalogEvidenceScope = (
     ...(currentMode === undefined ? {} : { currentMode }),
     ...(thinking === undefined ? {} : { thinking: [...thinking] }),
     ...(currentThinking === undefined ? {} : { currentThinking }),
+    ...(permissions === undefined ? {} : { permissions: [...permissions] }),
+    ...(currentPermissions === undefined ? {} : { currentPermissions }),
+    ...(sessionAuthVerified === undefined ? {} : { sessionAuthVerified }),
     ...(catalog === undefined ? {} : { catalog }),
   }
 }

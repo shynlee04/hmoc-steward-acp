@@ -2010,4 +2010,147 @@ describe("Provider settings TUI/GUI surfaces & CJS bundle (R4)", () => {
       harness.dispose()
     }
   })
+
+  test("m-3: ProvidersDetailPane renders catalog discovery states across driven TUI frames and ProvidersRuntimeSection renders runtimeVariantLabels & discovery in GUI", async () => {
+    const rpcCalls: Array<{ readonly method: string; readonly input: unknown }> = []
+    const base = sampleProviders()
+    const providers: ProviderSummaryView[] = [
+      base[0]!,
+      {
+        ...base[1]!,
+        discovery: {
+          outcome: "observed",
+          attemptedAt: "2026-12-07T10:00:00.000Z",
+          observedAt: "2026-12-07T10:00:00.000Z",
+        },
+      },
+      {
+        ...base[2]!,
+        discovery: {
+          outcome: "auth-required",
+          attemptedAt: "2026-12-07T10:00:00.000Z",
+          detail: "run copilot auth login",
+        },
+      },
+    ]
+    const rpcClient = createMockStewardRpcClient(providers, rpcCalls)
+    let ctxHost: ReturnType<typeof createTestContext> | undefined
+
+    // 1. TUI ProvidersDetailPane driven-frame assertions (absent, observed, auth-required + detail).
+    const rendered = await testRender(
+      () => {
+        ctxHost = createTestContext(useRenderer(), "/tmp/tui-proj", {
+          client: {
+            rpc: (definition: { readonly id: string }) => {
+              expect(definition.id).toBe(STEWARD_PROVIDER_RPC.id)
+              return rpcClient
+            },
+          },
+          promptAnswer: () => "",
+          confirmAnswer: true,
+        })
+        return ctxHost.dialogPortal()
+      },
+      { width: 120, height: 36 },
+    )
+    cleanups.push(() => {
+      if (!rendered.renderer.isDestroyed) rendered.renderer.destroy()
+    })
+
+    try {
+      await tick(rendered)
+      await tuiPlugin.setup(ctxHost!.context)
+      ctxHost!.dispatch("steward.acp.harnesses")
+
+      const agyFrame = await untilFrame(rendered, (f) => f.includes("Runtime · Antigravity"))
+      expect(agyFrame).not.toContain("Discovery:")
+
+      rendered.mockInput.pressArrow("down")
+      const devinFrame = await untilFrame(rendered, (f) => f.includes("Runtime · Devin") && f.includes("Discovery: observed"))
+      expect(devinFrame).toContain("Discovery: observed")
+      expect(devinFrame).not.toContain("Discovery: observed —")
+
+      rendered.mockInput.pressArrow("down")
+      const copilotFrame = await untilFrame(
+        rendered,
+        (f) => f.includes("Runtime · GitHub Copilot") && f.includes("run copilot auth login"),
+      )
+      expect(copilotFrame).toContain("Discovery: auth-required — run copilot auth login")
+      expect(copilotFrame).toContain("Runtime variant [m]: cli")
+    } finally {
+      rendered.renderer.destroy()
+    }
+
+    // 2. GUI ProvidersRuntimeSection rendered assertions for runtimeVariantLabels, fallback labels, and Catalog discovery.
+    const guiRpcCalls: Array<{ readonly method: string; readonly input: unknown }> = []
+    const guiProviders: ProviderSummaryView[] = [
+      {
+        ...base[2]!,
+        discovery: {
+          outcome: "auth-required",
+          attemptedAt: "2026-12-07T10:00:00.000Z",
+          detail: "run copilot auth login",
+        },
+      },
+      {
+        harnessId: "custom-acp",
+        providerId: "custom-acp",
+        displayName: "Custom ACP",
+        enabled: true,
+        version: "1.0.0",
+        runtimeVariant: "cli",
+        binaryPath: "/usr/local/bin/custom-acp",
+        detectedBinaryPath: "/usr/local/bin/custom-acp",
+        bridgeMode: true,
+        authKind: "external",
+        authStatus: "external",
+        accounts: [],
+        env: [],
+        updateState: { status: "idle" },
+        discovery: {
+          outcome: "observed",
+          attemptedAt: "2026-12-07T10:00:00.000Z",
+          observedAt: "2026-12-07T10:00:00.000Z",
+        },
+      },
+    ]
+    const guiRpc = createMockStewardRpcClient(guiProviders, guiRpcCalls)
+    const harness = await mountGuiBundleHarness({
+      servers: [{ id: "srv_local", name: "Local OpenCode", rpcClient: guiRpc }],
+      cleanups,
+    })
+
+    try {
+      const copilotText = harness.textChunks.join(" ")
+      expect(copilotText).toContain("Choose CLI (@github/copilot --acp) or Language Server (copilot-language-server --acp).")
+      expect(copilotText).toContain("Catalog discovery")
+      expect(copilotText).toContain("auth-required — run copilot auth login")
+
+      const variantSelect = harness.selects.get("Runtime variant")
+      expect(variantSelect).toBeDefined()
+      expect(variantSelect!.getOptions()).toEqual([
+        { value: "cli", label: "Copilot CLI (@github/copilot --acp)" },
+        { value: "language-server", label: "Copilot Language Server (copilot-language-server --acp)" },
+      ])
+      variantSelect!.onChange?.("language-server")
+      await harness.flush(30)
+      expect(guiRpcCalls).toContainEqual({
+        method: "providers.setRuntimeVariant",
+        input: { scope: { kind: "global" }, harnessId: "github-copilot", runtimeVariant: "language-server" },
+      })
+
+      // Switching to a provider without custom runtimeVariantLabels uses fallback description and CLI / Language Server labels.
+      const customCard = harness.findClickableCard("Custom ACP")
+      expect(customCard).toBeDefined()
+      customCard!()
+      await harness.flush(30)
+      expect(harness.textChunks.join(" ")).toContain("Select the harness runtime backend.")
+      expect(harness.selects.get("Runtime variant")?.getOptions()).toEqual([
+        { value: "cli", label: "CLI" },
+        { value: "language-server", label: "Language Server" },
+      ])
+    } finally {
+      harness.dispose()
+    }
+  })
 })

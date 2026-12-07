@@ -252,7 +252,10 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
             if (reason === "steer") streamState.preemptedForSteer = true
             // ADR-15A: a stop (not a steer preemption) batches every in-flight
             // foreground MCP call of this session before the wire cancel.
-            if (reason !== "steer") cancelSessionMcpBridgeInFlight(runtime, activeTurn.hostSessionId, activeTurn.childSessionID)
+            if (reason !== "steer") {
+              cancelSessionMcpBridgeInFlight(runtime, activeTurn.hostSessionId, activeTurn.childSessionID)
+              runtime.permissionRouter.abortParentSubagents(activeTurn.sent.foreignSessionID)
+            }
             disarmForeignTurn()
             cancelTurnPermissions(runtime, activeTurn.sent.foreignSessionID, activeTurn.childSessionID, turnId)
             if (!wasAttemptSettled) {
@@ -337,6 +340,7 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     // immediately, before the wire cancel path runs.
     const reason = turn.retry.signal.reason
     cancelSessionMcpBridgeInFlight(runtime, turn.hostSessionId, turn.childSessionID, reason instanceof Error ? reason : undefined)
+    runtime.permissionRouter.abortParentSubagents(activeTurn.sent.foreignSessionID)
     usageTracker.dispose()
     disarmForeignTurn()
     cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID, turnId)
@@ -362,6 +366,7 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
       // ADR-15A: a host stream cancel unblocks in-flight foreground MCP calls
       // before awaiting the foreign `session/cancel`.
       cancelSessionMcpBridgeInFlight(runtime, turn.hostSessionId, turn.childSessionID)
+      runtime.permissionRouter.abortParentSubagents(activeTurn.sent.foreignSessionID)
       disarmForeignTurn()
       cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID, turnId)
       if (!wasAttemptSettled) {

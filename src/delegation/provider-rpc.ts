@@ -9,6 +9,7 @@ import {
   isCompleteCatalogObservationRow,
   normalizeWorkspaceIdentity,
 } from "../core/catalog-evidence"
+import { catalogDiscoveryKey, parseCatalogDiscoveryReceipt } from "../core/discovery"
 import {
   computeBytesSha256,
   isWindowsPlatform,
@@ -29,6 +30,7 @@ import {
 } from "../harness-profile"
 import { resolveLaunch, type AcpBinaryProvenance } from "../launch-resolution"
 import { readAuthState } from "../opencode/harness-auth-state"
+import { sanitizeUrlsInText } from "../opencode/native-observation-format"
 import type { OAuthIntegrationController } from "../opencode/oauth-integration"
 import type { CustomProviderRecord, ProviderSettingsStore } from "../opencode/provider-settings-store"
 import { PLUGIN_ID } from "../process-ownership"
@@ -37,6 +39,7 @@ import {
   STEWARD_PROVIDER_RPC,
   type ProviderAccountView,
   type ProviderBridgeMode,
+  type ProviderDiscoveryView,
   type ProviderScope,
   type ProviderSummaryView,
   type ProviderUpdateState,
@@ -388,7 +391,12 @@ export const registerStewardProviderRpc = async (
       const obs = parsed.updates[i]!
       if (!isCompleteCatalogObservationRow(obs)) continue
       if (!catalogEvidenceRowInScope(obs, expectedScope, normalizeCwd)) continue
-      return (obs.model?.choices.length ?? 0) > 0 || (obs.vendorCatalog?.availableModelIds.length ?? 0) > 0
+      return (
+        (obs.model?.choices.length ?? 0) > 0 ||
+        obs.model?.current !== undefined ||
+        (obs.vendorCatalog?.availableModelIds.length ?? 0) > 0 ||
+        obs.sessionAuthVerified === true
+      )
     }
     return false
   }
@@ -444,6 +452,17 @@ export const registerStewardProviderRpc = async (
       binaryPath === null && deps.acpBinary[profile.id]?.packageRunnerFallback === true,
     )
     const env = await deps.settingsStore.listEnvViews(scope, profile.id)
+    const rawDiscovery = await deps.storage.get(catalogDiscoveryKey(profile.id)).catch(() => undefined)
+    const parsedDiscovery = parseCatalogDiscoveryReceipt(rawDiscovery)
+    const discoveryDetail = parsedDiscovery?.detail === undefined ? undefined : sanitizeUrlsInText(parsedDiscovery.detail)
+    const discovery: ProviderDiscoveryView | undefined = parsedDiscovery === undefined
+      ? undefined
+      : {
+          outcome: parsedDiscovery.outcome,
+          attemptedAt: parsedDiscovery.attemptedAt,
+          ...(parsedDiscovery.observedAt === undefined ? {} : { observedAt: parsedDiscovery.observedAt }),
+          ...(discoveryDetail === undefined ? {} : { detail: discoveryDetail }),
+        }
     const runtimeVariant = deps.resolveRuntimeVariantFor?.(profile, override.runtimeVariant)
       ?? override.runtimeVariant
       ?? defaultRuntimeVariantFor(profile.id)
@@ -463,6 +482,7 @@ export const registerStewardProviderRpc = async (
       accounts,
       env,
       updateState: updateStates.get(profile.id) ?? { status: "idle" },
+      ...(discovery === undefined ? {} : { discovery }),
       source: "builtin",
       ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
     }

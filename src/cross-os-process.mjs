@@ -116,33 +116,57 @@ const parseWindowsProcessIdentity = (raw) => {
   return startedAt.length > 0 ? { startedAt, command } : undefined
 }
 
-export const probeProcessIdentityFor = async (pid, win, env = {}) => {
+const winEnvValue = (env, name) => {
+  if (env === undefined || env === null) return undefined
+  if (env[name] !== undefined) return env[name]
+  const upper = name.toUpperCase()
+  for (const key of Object.keys(env)) if (key.toUpperCase() === upper) return env[key]
+  return undefined
+}
+
+const isWinDriveRoot = (dir) => typeof dir === "string" && /^[A-Za-z]:[\\/]/.test(dir.trim())
+
+export const probeProcessIdentityFor = async (pid, win, env = {}, runCommand = runProbeCommand) => {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined
   if (win) {
     const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue; if ($p) { @{ c = $p.CreationDate.ToUniversalTime().ToString("o"); l = $p.CommandLine; p = $p.ExecutablePath } | ConvertTo-Json -Compress }`
     const psArgs = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]
-    for (const shell of ["powershell.exe", "powershell", "pwsh"]) {
-      const res = await runProbeCommand(shell, psArgs, env)
-      if (res.ok) {
-        const parsed = parseWindowsProcessIdentity(res.stdout)
-        if (parsed !== undefined) return parsed
-        break
+    const psShells = ["pwsh.exe", "pwsh", "powershell.exe", "powershell"]
+    for (const key of ["SystemRoot", "windir"]) {
+      const root = winEnvValue(env, key)
+      if (isWinDriveRoot(root)) {
+        psShells.push(path.win32.join(path.win32.normalize(root.trim()), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
       }
-      if (res.code !== "ENOENT") break
     }
-    const wmicArgs = ["process", "where", `ProcessId=${pid}`, "get", "CreationDate,CommandLine", "/format:list"]
-    for (const wmic of ["wmic", "wmic.exe"]) {
-      const res = await runProbeCommand(wmic, wmicArgs, env)
+    const seenShells = new Set()
+    let ranPowerShell = false
+    for (const shell of psShells) {
+      const fold = shell.toLowerCase()
+      if (seenShells.has(fold)) continue
+      seenShells.add(fold)
+      const res = await runCommand(shell, psArgs, env)
       if (res.ok) {
         const parsed = parseWindowsProcessIdentity(res.stdout)
         if (parsed !== undefined) return parsed
-        break
+        if (res.stdout.trim() === "") {
+          ranPowerShell = true
+          break
+        }
+        continue
       }
-      if (res.code !== "ENOENT") break
+      if (res.code !== "ENOENT") continue
+    }
+    if (!ranPowerShell) {
+      const wmicArgs = ["process", "where", `ProcessId=${pid}`, "get", "CreationDate,CommandLine", "/format:list"]
+      for (const wmic of ["wmic.exe", "wmic"]) {
+        const res = await runCommand(wmic, wmicArgs, env)
+        if (res.ok) return parseWindowsProcessIdentity(res.stdout)
+        if (res.code !== "ENOENT") break
+      }
     }
     return undefined
   }
-  const res = await runProbeCommand(
+  const res = await runCommand(
     "ps",
     ["-p", String(pid), "-o", "lstart=,command="],
     { ...env, LC_ALL: "C", LANG: "C" },
@@ -181,10 +205,68 @@ export const resolveCommandProcessorWith = (ctx, io, deps) => {
   throw new Error("Windows command processor (cmd.exe) could not be verified from ComSpec, SystemRoot, or windir")
 }
 
+const isTrustedPowerShellPath = (candidate, isTrustedSearchRoot) => {
+  if (!isTrustedSearchRoot(candidate, "win32")) return undefined
+  const normalized = path.win32.normalize(candidate.trim())
+  const base = path.win32.basename(normalized).toLowerCase()
+  return base === "pwsh.exe" || base === "powershell.exe" ? normalized : undefined
+}
+
+const resolvePowerShellProcessorWith = (ctx, io, deps) => {
+  const winCtx = { ...ctx, platform: "win32" }
+  const candidates = []
+  const pathRaw = deps.envVar(ctx.env, "PATH", "win32") ?? ""
+  const pathDirs = typeof deps.splitPathList === "function" ? deps.splitPathList(pathRaw, "win32") : []
+  for (const dir of pathDirs) {
+    if (deps.isTrustedSearchRoot(dir, "win32")) {
+      candidates.push(path.win32.join(path.win32.normalize(dir.trim()), "pwsh.exe"))
+    }
+  }
+  const programFiles = deps.envVar(ctx.env, "ProgramFiles", "win32")
+  if (programFiles !== undefined && deps.isTrustedSearchRoot(programFiles, "win32")) {
+    candidates.push(path.win32.join(path.win32.normalize(programFiles.trim()), "PowerShell", "7", "pwsh.exe"))
+  }
+  for (const key of ["SystemRoot", "windir"]) {
+    const root = deps.envVar(ctx.env, key, "win32")
+    if (root !== undefined && deps.isTrustedSearchRoot(root, "win32")) {
+      candidates.push(path.win32.join(path.win32.normalize(root.trim()), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
+    }
+  }
+  for (const dir of pathDirs) {
+    if (deps.isTrustedSearchRoot(dir, "win32")) {
+      candidates.push(path.win32.join(path.win32.normalize(dir.trim()), "powershell.exe"))
+    }
+  }
+  const seen = new Set()
+  for (const candidate of candidates) {
+    const fold = candidate.toLowerCase()
+    if (seen.has(fold)) continue
+    seen.add(fold)
+    if (deps.verifyExecutableFile(candidate, winCtx, io).ok) return candidate
+  }
+  throw new Error("Windows PowerShell processor (pwsh.exe / powershell.exe) could not be verified")
+}
+
 export const normalizeSpawnArgvWith = (argv, ctx, io, commandProcessor, deps) => {
   if (!isWindows(ctx.platform)) return argv
   const command = argv[0]
-  if (command === undefined || !/\.(cmd|bat)$/i.test(command)) return argv
+  if (command === undefined) return argv
+  if (/\.ps1$/i.test(command)) {
+    for (const arg of argv) {
+      if (arg.includes("\0")) {
+        throw new Error("Windows PowerShell argument contains disallowed null control character")
+      }
+    }
+    if (commandProcessor !== undefined) {
+      const normalized = isTrustedPowerShellPath(commandProcessor, deps.isTrustedSearchRoot)
+      if (normalized === undefined || !deps.verifyExecutableFile(normalized, { ...ctx, platform: "win32" }, io).ok) {
+        throw new Error("Pinned Windows PowerShell processor (pwsh.exe / powershell.exe) could not be verified")
+      }
+      return [normalized, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ...argv]
+    }
+    return [resolvePowerShellProcessorWith(ctx, io, deps), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ...argv]
+  }
+  if (!/\.(cmd|bat)$/i.test(command)) return argv
   const safeArgv = escapeCmdArgv(argv)
   if (commandProcessor !== undefined) {
     const normalized = isTrustedCommandProcessorPath(commandProcessor, deps.isTrustedSearchRoot)
@@ -218,9 +300,40 @@ const boundedAwait = (op, ms, fallback, { holdDeadline = false, onSettle } = {})
 
 const defaultRunTaskkill = async (argv) => {
   const { execFile } = await import("node:child_process")
-  await new Promise((resolve, reject) => {
-    execFile(argv[0], argv.slice(1), (error) => (error === null ? resolve(undefined) : reject(error)))
+  return await new Promise((resolve, reject) => {
+    execFile(argv[0], argv.slice(1), { windowsHide: true }, (error, stdout, stderr) => {
+      if (error === null) {
+        resolve({ exitCode: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") })
+        return
+      }
+      const code = typeof error.code === "number" ? error.code : undefined
+      if (code === 128 || /\bnot found\b/i.test(String(stderr ?? error.message ?? ""))) {
+        resolve({ exitCode: code ?? 128, notFound: true, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") })
+        return
+      }
+      reject(error)
+    })
   })
+}
+
+const isTaskkillProcessGone = (value) => {
+  if (value === null || typeof value !== "object") return false
+  if (value.notFound === true) return true
+  if (value.code === 128 || value.exitCode === 128 || value.status === 128) return true
+  const msg = [value.stderr, value.message].filter((s) => typeof s === "string").join("\n")
+  return /\bnot found\b/i.test(msg)
+}
+
+const resolveTaskkillExecutable = (env, deps) => {
+  const lookup = typeof deps?.envVar === "function" ? (key) => deps.envVar(env, key, "win32") : (key) => winEnvValue(env, key)
+  const trusted = typeof deps?.isTrustedSearchRoot === "function" ? (dir) => deps.isTrustedSearchRoot(dir, "win32") : isWinDriveRoot
+  for (const key of ["SystemRoot", "windir"]) {
+    const root = lookup(key)
+    if (root !== undefined && trusted(root)) {
+      return path.win32.join(path.win32.normalize(root.trim()), "System32", "taskkill.exe")
+    }
+  }
+  return "taskkill.exe"
 }
 
 const defaultListDescendants = async (pid) => {
@@ -308,7 +421,7 @@ export const probeProcessIdentity = (pid, options = {}) => {
   if (typeof options.platform !== "string") {
     throw new Error("probeProcessIdentity requires an explicit platform")
   }
-  return probeProcessIdentityFor(pid, isWindows(options.platform), options.env ?? process.env)
+  return probeProcessIdentityFor(pid, isWindows(options.platform), options.env ?? process.env, options.runCommand)
 }
 
 const exitedAlreadySettled = (proc) =>
@@ -320,7 +433,7 @@ const exitedAlreadySettled = (proc) =>
     Promise.resolve().then(() => false),
   ])
 
-export const terminateSubprocess = async (proc, options = {}) => {
+export const terminateSubprocess = async (proc, options = {}, deps = undefined) => {
   const graceMs = options.graceMs ?? 500
   const stageMs = options.stageMs ?? 5_000
   const settleMs = options.settleMs ?? graceMs
@@ -328,6 +441,7 @@ export const terminateSubprocess = async (proc, options = {}) => {
   if (typeof platform !== "string") {
     throw new Error("terminateSubprocess requires an explicit platform")
   }
+  const env = options.env ?? options.ctx?.env ?? {}
   const runTaskkill = options.runTaskkill ?? defaultRunTaskkill
   const listDescendants = options.listDescendants ?? defaultListDescendants
   const signalPid = options.signalPid ?? signalProcess
@@ -368,14 +482,34 @@ export const terminateSubprocess = async (proc, options = {}) => {
       }
       return { cleared: false, escalated: !settled, survivors: [], reason: "unobserved" }
     }
-    await boundedAwait(() => runTaskkill(["taskkill", "/PID", String(proc.pid), "/T"]), stageMs, undefined)
+    const taskkillExe = resolveTaskkillExecutable(env, deps)
+    const invokeTaskkill = (argv) =>
+      boundedAwait(
+        async () => {
+          try {
+            const result = await runTaskkill(argv)
+            return isTaskkillProcessGone(result)
+          } catch (error) {
+            return isTaskkillProcessGone(error)
+          }
+        },
+        stageMs,
+        false,
+      )
+    const firstGone = await invokeTaskkill([taskkillExe, "/PID", String(proc.pid), "/T"])
+    if (firstGone) {
+      await boundedAwait(() => proc.exited, Math.min(graceMs, 50), EXIT_GRACE_TIMEOUT)
+      if (probePid(proc.pid) !== "alive") return { cleared: true, escalated: false, survivors: [] }
+    }
     const settled = (await boundedAwait(() => proc.exited, graceMs, EXIT_GRACE_TIMEOUT)) !== EXIT_GRACE_TIMEOUT
     if (settled) return { cleared: true, escalated: false, survivors: [] }
-    await boundedAwait(() => runTaskkill(["taskkill", "/PID", String(proc.pid), "/T", "/F"]), stageMs, undefined)
-    try {
-      proc.kill()
-    } catch { }
-    await boundedAwait(() => proc.exited, settleMs, false)
+    const secondGone = await invokeTaskkill([taskkillExe, "/PID", String(proc.pid), "/T", "/F"])
+    if (!secondGone) {
+      try {
+        proc.kill()
+      } catch { }
+    }
+    await boundedAwait(() => proc.exited, secondGone ? Math.min(settleMs, 50) : settleMs, false)
     if (probePid(proc.pid) === "alive") {
       return { cleared: false, escalated: true, survivors: [proc.pid], reason: "survivors" }
     }
@@ -501,7 +635,7 @@ const defaultVersionRunner = async (argv, timeoutMs) => {
   return await new Promise((resolve) => {
     let child
     try {
-      child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "ignore"] })
+      child = spawn(argv[0], argv.slice(1), { stdio: ["ignore", "pipe", "ignore"], windowsHide: true })
     } catch (error) {
       resolve({ exitCode: null, stdout: "", failed: error })
       return

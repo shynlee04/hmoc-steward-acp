@@ -9,24 +9,43 @@ on:
 permissions:
   contents: read
 
-# Fast deterministic gate. The full repository test suite is deliberately not run
-# here: the gate runs typecheck, structural boundary/link/quarantine suites, secret
-# scanning over `src`, and `npm pack --dry-run` to validate the bytes that actually
-# ship. Behaviour UAT happens on a real machine against the packed or published
-# artifact. Publishing itself has exactly one canonical path:
-# .github/workflows/release-public.yml — this file never publishes.
+# Fast deterministic 3-OS gate. Runs typecheck, structural boundary/link/quarantine
+# suites, secret scanning over `src`, baseline dependency alignment (`--deps-only`),
+# OS-scoped behavioral suites, and `npm pack --dry-run`. Behaviour UAT happens on a
+# real machine against the packed or published artifact. Publishing itself has
+# exactly one canonical path: .github/workflows/release-public.yml — this file
+# never publishes. Every GitHub expression stays outside `run:` blocks.
 jobs:
   verify:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - run: bun install --frozen-lockfile
+      - name: install dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
       - name: fast deterministic gate
+        shell: bash
         run: bun run check:fast
+      - name: baseline dependency alignment
+        shell: bash
+        run: bun run check-baseline -- --deps-only
+      - name: cross-OS, installer, fake-ACP, and journey suites (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bun test test/cross-os-platform.test.ts test/process-ownership.test.ts test/acp-v2-17-cross-os-portability.test.ts test/acp.test.ts test/installer-independence.test.ts test/journeys/
+      - name: cross-OS, core, protocol, and workflow suites (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bun test test/cross-os-platform.test.ts test/process-ownership.test.ts test/acp-v2-17-cross-os-portability.test.ts test/core/ test/protocol/ test/acp-v2-19-ci-and-nightly-workflows.test.ts
       - name: build the shipped payload
+        shell: bash
         run: npm pack --dry-run
 
   release-suites:
@@ -36,6 +55,9 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
-      - run: bun install --frozen-lockfile
+      - name: install dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
       - name: release pipeline, diagnostics, launch resolution, and packed payload suites
+        shell: bash
         run: bun test test/release-pipeline.test.ts test/release-gate-diagnostics.test.ts test/launch-resolution.test.ts test/release-packed-payload.test.ts

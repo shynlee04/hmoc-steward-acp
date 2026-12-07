@@ -2,7 +2,7 @@
 
 English is canonical. See also the [Vietnamese agent-assisted onboarding guide](./agent-install.vi.md).
 
-Use this guide when you want an AI coding assistant—or a quick copy-paste prompt inside OpenCode—to check prerequisites, install `hmoc-steward-acp`, wire `opencode.json`, and verify your Harness setup safely. Documentation for `0.7.0`.
+Use this guide when you want an AI coding assistant—or a quick copy-paste prompt inside OpenCode—to check prerequisites, install `hmoc-steward-acp`, wire `opencode.json`, and verify your Harness setup safely. Documentation for `0.7.1`.
 
 ## 1. Option A: Drop in the onboarding skill
 
@@ -13,11 +13,11 @@ If your assistant supports `SKILL.md` skills, copy [skills/hmoc-steward-acp-onbo
 If you are starting from a fresh assistant session without installing the skill file, paste this prompt verbatim:
 
 ```text
-Help me install and verify hmoc-steward-acp@0.7.0 for OpenCode V2 using only verified commands and flags:
-1. Run `npx hmoc-steward-acp --check` first (read-only) and summarize my OpenCode V2 version and which of the five Harnesses (`devin`, `antigravity`, `claude-acp`, `cursor`, `github-copilot`) were detected.
-2. Ask whether I want a global install (`opencode plugin add hmoc-steward-acp@0.7.0` or `npx hmoc-steward-acp`) or a project-local install (`npx hmoc-steward-acp --project .`), and pass `--force` only if I confirm wiring before installing a Harness CLI.
-3. Never write API keys, tokens, or unknown keys into `opencode.json`. Inside `plugins[].options.harnesses.<id>`, only `bin`, `bridge` (`boolean | "same-provider" | "same-provider-auto"`), and `runtimeVariant` (`"cli" | "language-server"`) are allowed.
-4. After wiring, remind me to reload OpenCode configuration and open `/acp-harnesses` (TUI) or Settings > ACP Harnesses (Desktop GUI) to verify sign-in and models.
+Help me install and verify hmoc-steward-acp@0.7.1 for OpenCode V2 using only verified commands and flags:
+1. Run `npx hmoc-steward-acp --check` first (read-only) and summarize my OpenCode V2 version and which of the five Harnesses (`devin`, `antigravity`, `claude-acp`, `cursor` / Grok Build, `github-copilot`) were detected. If a compatibility conflict appears, also run `npx hmoc-steward-acp --diagnostics` for a redacted summary.
+2. Ask whether I want a global install (`opencode plugin add hmoc-steward-acp@0.7.1` or `npx hmoc-steward-acp`) or a project-local install (`npx hmoc-steward-acp --project .`), and pass `--force` only if I confirm wiring before installing a Harness CLI.
+3. Never write API keys, tokens, or retired keys (such as permission-bypass or model/thinking keys) into `opencode.json`. Inside `plugins[].options.harnesses.<id>`, active keys are `bin`, `bridge` (`boolean | "same-provider" | "same-provider-auto"`), and `runtimeVariant` (`"cli" | "language-server"`).
+4. After wiring, remind me to reload OpenCode configuration and open `/acp-harnesses` (TUI) or Settings > ACP Harnesses (Desktop GUI) to verify sign-in and models (including Auto / Account default for Free GitHub Copilot).
 ```
 
 ## 3. Verified installer and option reference
@@ -26,13 +26,14 @@ The assistant should rely strictly on these verified commands and flags:
 
 ```bash
 npx hmoc-steward-acp --check         # read-only check of OpenCode V2 and Harness binaries
-opencode plugin add hmoc-steward-acp@0.7.0
+npx hmoc-steward-acp --diagnostics   # redacted diagnostic report (add --json for JSON)
+opencode plugin add hmoc-steward-acp@0.7.1
 npx hmoc-steward-acp                 # verify prerequisites and wire global opencode.json
 npx hmoc-steward-acp --project .     # wire <dir>/opencode.json for the current project
 npx hmoc-steward-acp --force         # wire opencode.json even when no Harness CLI is detected yet
 ```
 
-Supported flags: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--force`, and `--version`.
+Supported flags: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--diagnostics [--json]`, `--force`, and `--version`.
 
 When an executable override or bridge mode is required, configure only active keys inside `opencode.json`:
 
@@ -63,11 +64,11 @@ When an executable override or bridge mode is required, configure only active ke
 > **Data privacy notice for free `opencode/big-pickle` endpoints:** If you drive your setup or coding session with the free no-login `opencode/big-pickle` model, prompts, file context, and completions may be logged and retained by the endpoint provider for model evaluation and training. Do **not** submit confidential, proprietary, regulated, or secret source code, customer data, or credentials while using `opencode/big-pickle`.
 
 - Never paste API keys, OAuth tokens, or passwords into `opencode.json` plugin options.
-- Sign in through each Harness's official flow (`devin auth login`, `agy`, `claude auth login`, `cursor-agent login`, or GitHub Copilot OAuth) or via `/acp-harnesses` and OpenCode `/connect`.
+- Sign in through each Harness's official flow (`devin auth login`, `agy`, `claude auth login`, `grok login` / `cursor-agent login`, or GitHub Copilot OAuth) or via `/acp-harnesses` and OpenCode `/connect`.
 
 ## 5. Related guides
 
 - Step-by-step installation and first delegated turn: [Quickstart tutorial](./quickstart.md) ([Vietnamese](./quickstart.vi.md))
-- Daily behavior, child sessions, and options: [Operations guide](./operations.md) ([Vietnamese](./operations.vi.md))
-- Troubleshooting and safety boundaries: [Support and safety reference](./support.md) ([Vietnamese](./support.vi.md))
+- Daily behavior, child sessions, permissions, and options: [Operations guide](./operations.md) ([Vietnamese](./operations.vi.md))
+- Troubleshooting, `--diagnostics`, and safety boundaries: [Support and safety reference](./support.md) ([Vietnamese](./support.vi.md))
 - Overview and security model: [README](../README.md) · [Security](../SECURITY.md)

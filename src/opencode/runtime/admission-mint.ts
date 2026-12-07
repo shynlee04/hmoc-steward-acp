@@ -1,7 +1,7 @@
 import { isOwnedTrajectoryBinding } from "../../core/native-binding"
 import { readAuthState, recordAuthState } from "../harness-auth-state"
 import type { planSeed, readConsumedStamp } from "../native-inputs"
-import { evaluateVendorPlanModeStage, isPlanAgentScope, isPrimaryModeAgent } from "../../core/mode-policy"
+import { evaluateVendorPlanModeStage, isModeMatching, isPlanAgentScope, isPrimaryModeAgent, modeCandidateList } from "../../core/mode-policy"
 import { assertNever, type NativeScopePolicy, type NativeSessionParentage } from "../../core/permission-policy"
 import type { CanonicalHarnessSession, NativeCreationPolicy, OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
 import type { AdmissionBindingCursor, connectAdmissionEngine } from "./admission-engine"
@@ -19,6 +19,7 @@ import { evictForeignBinding } from "./foreign-subagents"
 import { journal } from "./journal"
 import { interruptible } from "./language-stream"
 import { closeSessionMcpBridge, openRuntimeSessionMcpBridge } from "./mcp-bridge-session"
+import { verifyLiveAskingPosture, type PermissionsFacetAssertion } from "./mode-settings"
 import { failoverInitOnQuota } from "./quota-failover"
 import { promptProjection } from "./request-markers"
 import type { ProviderRuntime } from "./state"
@@ -52,6 +53,9 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
   readonly forkParentSessionID?: string
   readonly serving: Awaited<ReturnType<typeof connectAdmissionEngine>>
   readonly qualifiesUnrestrictedPin?: (servingEngine: Pick<CanonicalHarnessSession, "provenance">) => boolean
+  readonly derivedRegime?: "delegated" | "asking" | "plan"
+  readonly assertedMode?: string
+  readonly askingPermissionsFacet?: PermissionsFacetAssertion
   readonly initialBindingFields?: {
     readonly currentModeAgent?: string
     readonly lastSyncedBarrierID?: string
@@ -175,39 +179,37 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
     runtime.enforcedScopes.delete(created.sessionId)
   }
   learnSession(runtime, created.sessionId, createdObs, "session/new")
-  const captureBaselineMode =
-    runtime.options.profile.planMode !== undefined &&
-    (parentage.kind === "root" || isPrimaryModeAgent(admittedPolicy))
-  const rawBaselineModeId = captureBaselineMode
-    ? runtime.sessionCatalogs.get(created.sessionId)?.mode?.currentModeId
+  const planCandidates = modeCandidateList(runtime.options.profile.planMode, runtime.options.profile.planModes)
+  const rawBaseline = planCandidates.length > 0 && (parentage.kind === "root" || isPrimaryModeAgent(admittedPolicy))
+    ? runtime.sessionCatalogs.get(created.sessionId)?.mode?.currentModeId?.trim()
     : undefined
-  const trimmedBaseline =
-    rawBaselineModeId !== undefined && rawBaselineModeId.trim() !== "" ? rawBaselineModeId.trim() : undefined
+  const trimmedBaseline = rawBaseline ? rawBaseline : undefined
   const delegatedFallback = runtime.options.profile.delegatedMode.trim()
   const baselineModeId =
-    trimmedBaseline !== undefined &&
-    isPlanAgentScope(admittedPolicy) &&
-    trimmedBaseline === runtime.options.profile.planMode
-      ? (delegatedFallback !== "" ? delegatedFallback : undefined)
+    trimmedBaseline !== undefined && isPlanAgentScope(admittedPolicy) && isModeMatching(trimmedBaseline, planCandidates)
+      ? (delegatedFallback || undefined)
       : trimmedBaseline
   if (isPlanAgentScope(admittedPolicy)) {
     const stage2 = evaluateVendorPlanModeStage({
       harness: runtime.options.profile.id,
       planMode: runtime.options.profile.planMode,
+      ...(runtime.options.profile.planModes === undefined ? {} : { planModes: runtime.options.profile.planModes }),
       permissionMediationAvailable: runtime.fsCapable && runtime.options.permissionBridge !== undefined,
       availableModeIds: runtime.sessionCatalogs.get(created.sessionId)?.mode?.availableModeIds ?? [],
     })
     if (stage2.kind === "refused") {
       runtime.sessionBridge?.unbind(hostSessionId, created.sessionId)
-      journal(runtime, {
-        event: "refused",
-        reason: stage2.reason,
-        session: childSessionID,
-        agent: "plan",
-        denied: ["edit"],
-        uncovered: ["edit"],
-      })
+      journal(runtime, { event: "refused", reason: stage2.reason, session: childSessionID, agent: "plan", denied: ["edit"], uncovered: ["edit"] })
       throw new TrajectoryAdmissionRefusal(`native delegation: ${stage2.detail}`, "plan-mode-refused")
+    }
+  } else {
+    const askingStage2 = verifyLiveAskingPosture(runtime, created.sessionId, {
+      derivedRegime: input.derivedRegime, assertedMode: input.assertedMode, permissionsFacet: input.askingPermissionsFacet,
+    })
+    if (!askingStage2.ok) {
+      runtime.sessionBridge?.unbind(hostSessionId, created.sessionId)
+      journal(runtime, { event: "refused", reason: askingStage2.reason, session: childSessionID })
+      throw new TrajectoryAdmissionRefusal(`native delegation: ${askingStage2.detail}`, "scope-refused")
     }
   }
   let recoveredEpoch: number | undefined

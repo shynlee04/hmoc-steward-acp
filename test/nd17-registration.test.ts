@@ -354,18 +354,28 @@ describe("ND-17 self-registration", () => {
     expect(journaled()).not.toMatch(/drift/i)
   })
 
-  test("an existing devin provider with a non-aisdk package is an external collision, never adopted", async () => {
-    const npmProvider: ProviderRow = {
-      provider: { ...consumerProvider.provider, package: "@ai-sdk/openai-compatible" },
-      models: consumerProvider.models,
+  test("an existing devin provider with a non-aisdk package is isolated as an external collision, never adopted, while healthy siblings mount", async () => {
+    const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      const npmProvider: ProviderRow = {
+        provider: { ...consumerProvider.provider, package: "@ai-sdk/openai-compatible" },
+        models: consumerProvider.models,
+      }
+      const host = hostDouble({ providers: [npmProvider] })
+      await runSetup(host)
+      // The external record is untouched, no Steward hooks/models replace devin,
+      // and the remaining 4 healthy providers mount cleanly.
+      expect(host.providers.get("devin")).toBe(npmProvider)
+      expect(host.providerAdds).toEqual(allProviderAdds.filter((id) => id !== "devin"))
+      expect(host.agents.has("devin-delegate")).toBe(false)
+      const warned = warnSpy.mock.calls.flat().map(String).join("\n")
+      expect(warned).toMatch(
+        /provider-collision: Provider ID "devin" \(required by Harness "devin"\) is already owned by an external provider/,
+      )
+      expect(warned).toContain("harness_compat_conflict.yml")
+    } finally {
+      warnSpy.mockRestore()
     }
-    const host = hostDouble({ providers: [npmProvider] })
-    await expect(runSetup(host)).rejects.toThrow(
-      /provider-collision: Provider ID "devin" \(required by Harness "devin"\) is already owned by an external provider/,
-    )
-    // The external record is untouched and no Steward Provider was added.
-    expect(host.providers.get("devin")).toBe(npmProvider)
-    expect(host.providerAdds).toEqual([])
   })
 })
 
@@ -737,30 +747,37 @@ describe("MH-51 foreign-default route on the published provider seam", () => {
     // REQ-HARN-33 supersedes consumer-wins with an explicit ownership
     // collision: the external record is kept and no Steward hook or model
     // projection is installed on it.
-    test("a nonconforming consumer record on the canonical Provider is an ownership collision, never overwritten", async () => {
-      const dir = mkdtempSync(join(tmpdir(), "mh63-"))
-      const bin = fakeBin(dir)
-      const acpBinary = acpStamp(bin, dir)
-      const staticBlock: ProviderRow = {
-        provider: { id: "devin", name: "Devin", activation: "auto", package: "" },
-        models: new Map([["fixture-one", { id: "fixture-one", providerID: "devin", name: "fixture-one" }]]),
+    test("a nonconforming consumer record on the canonical Provider is isolated as an ownership collision, never overwritten", async () => {
+      const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
+      try {
+        const dir = mkdtempSync(join(tmpdir(), "mh63-"))
+        const bin = fakeBin(dir)
+        const acpBinary = acpStamp(bin, dir)
+        const staticBlock: ProviderRow = {
+          provider: { id: "devin", name: "Devin", activation: "auto", package: "" },
+          models: new Map([["fixture-one", { id: "fixture-one", providerID: "devin", name: "fixture-one" }]]),
+        }
+        const host = hostDouble({
+          directory: dir,
+          providers: [staticBlock],
+          options: { harnesses: { devin: { bin } } },
+          storage: new Map([["catalog-evidence/devin", devinEvidence(dir, acpBinary)]]),
+        })
+        await runSetup(host)
+        // Even with fresh provider-scope evidence stored, no `models.set`
+        // ran on the colliding provider; healthy sibling providers still mount.
+        const row = host.providers.get("devin")!
+        expect(row).toBe(staticBlock)
+        expect([...row.models.keys()]).toEqual(["fixture-one"])
+        expect(host.providerAdds).toEqual(allProviderAdds.filter((id) => id !== "devin"))
+        const warned = warnSpy.mock.calls.flat().map(String).join("\n")
+        expect(warned).toMatch(
+          /provider-collision: Provider ID "devin" \(required by Harness "devin"\) is already owned by an external provider with no package/,
+        )
+        expect(warned).toContain("harness_compat_conflict.yml")
+      } finally {
+        warnSpy.mockRestore()
       }
-      const host = hostDouble({
-        directory: dir,
-        providers: [staticBlock],
-        options: { harnesses: { devin: { bin } } },
-        storage: new Map([["catalog-evidence/devin", devinEvidence(dir, acpBinary)]]),
-      })
-      await expect(runSetup(host)).rejects.toThrow(
-        /provider-collision: Provider ID "devin" \(required by Harness "devin"\) is already owned by an external provider with no package/,
-      )
-      // Even with fresh provider-scope evidence stored, no `models.set`
-      // ran — a consumer record's inventory is never the registration's
-      // to rewrite, and the sibling Provider is not registered either.
-      const row = host.providers.get("devin")!
-      expect(row).toBe(staticBlock)
-      expect([...row.models.keys()]).toEqual(["fixture-one"])
-      expect(host.providerAdds).toEqual([])
     })
   })
 })

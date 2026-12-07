@@ -6,6 +6,8 @@ import type { CanonicalHarnessSession, NativeDelegationDriver, OwnedTrajectoryBi
 import { cleanPersistedOwnedBinding, PENDING_SWITCH_PREFIX, readSessionBindingDocument } from "./binding-format"
 import { persistBinding, readSessionBinding } from "./binding-storage"
 import {
+  awaitRaceTimeout,
+  buildCompactionSyncedResult,
   decodeCompactionChunkText,
   decodeCompactionSummary,
   isCompactionSettlementObserved,
@@ -70,18 +72,6 @@ const dispatchForeignCompaction = async (
   if (capability.kind === "acp-native") return client.compactSession!(foreignSessionID, signal)
   await client.prompt({ sessionId: foreignSessionID, prompt: [{ type: "text", text: capability.command }] }, signal)
   return client.settleTurn(foreignSessionID)
-}
-
-const awaitRaceTimeout = async (promise: Promise<unknown>, ms: number): Promise<boolean> => {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timedOut = await Promise.race([
-    promise.then(() => false),
-    new Promise<true>((resolve) => {
-      timer = setTimeout(() => resolve(true), ms)
-    }),
-  ])
-  if (timer !== undefined) clearTimeout(timer)
-  return timedOut
 }
 
 const dispatchAndAwaitCompaction = async (input: {
@@ -346,7 +336,11 @@ export const runSyncedCompaction = async (
   const settled = new Promise<void>((resolve) => { resolveSettled = resolve })
   let resolveLock!: () => void
   const lock = new Promise<void>((resolve) => { resolveLock = resolve })
-  const modeAgent = runtime.actingAgents.get(input.sessionID) ?? runtime.options.profile.internalAgent
+  const modeAgent =
+    runtime.actingAgents.get(input.sessionID) ??
+    bound.currentModeAgent ??
+    runtime.options.profile.internalAgent
+  runtime.actingAgents.set(input.sessionID, modeAgent)
   const boundView = currentSettingsView(bound)
   const transportRef =
     boundView.currentTransportRef ?? boundView.creationTransportRef ?? boundView.creationApplied?.model ?? ""
@@ -457,22 +451,14 @@ export const runSyncedCompaction = async (
       journal(runtime, { event: "compaction-synced", session: input.sessionID, foreignSession: foreignSessionID, capability: capability.kind })
       result = {
         kind: "synced",
-        result: {
+        result: buildCompactionSyncedResult({
           summary: dispatched.summary,
-          metadata: {
-            source: "native-delegation",
-            fold: "foreign-synced",
-            foreignSessionID,
-            stewardCompaction: {
-              mode: "in-place",
-              harness: bound.harness,
-              foreignSessionID,
-            },
-            ...(input.pendingInputs.length > 0 ? { pendingInputs: [...input.pendingInputs] } : {}),
-            ...(contextLimit === undefined ? {} : { contextLimit }),
-          },
+          harness: bound.harness,
+          foreignSessionID,
+          pendingInputs: input.pendingInputs,
+          ...(contextLimit === undefined ? {} : { contextLimit }),
           ...(tokens === undefined ? {} : { tokens }),
-        },
+        }),
       }
     } finally {
       runtime.ownershipRegistry.endTurn(input.sessionID, runtime.options.profile.id, compactionTurnId)

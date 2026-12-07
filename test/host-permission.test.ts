@@ -174,6 +174,7 @@ describe("host permission bridge", () => {
       requestID: "per_host_1",
       gateId: nonceAlways,
       sourceMessageID: `${HMOC_GATE_SOURCE_PREFIX}${nonceAlways}`,
+      hostSaveAllowed: true,
     })
     // Duplicate asked and cross-session asked are ignored.
     bridge.observeAsked({ sessionID: "ses_child", requestID: "per_host_dup", gateId: nonceAlways })
@@ -265,8 +266,8 @@ describe("host permission bridge", () => {
 
     bridge.observeEvaluate({ sessionID: "ses_child", metadata: { [HMOC_GATE_ID_META]: nonces[0] }, effect: "ask" })
     bridge.observeEvaluate({ sessionID: "ses_child", metadata: { [HMOC_GATE_ID_META]: nonces[1] }, effect: "ask" })
-    bridge.observeAsked({ sessionID: "ses_child", requestID: "per_host_a", gateId: nonces[0] })
-    bridge.observeAsked({ sessionID: "ses_child", requestID: "per_host_b", gateId: nonces[1] })
+    bridge.observeAsked({ sessionID: "ses_child", requestID: "per_host_a", gateId: nonces[0], hostSaveAllowed: true })
+    bridge.observeAsked({ sessionID: "ses_child", requestID: "per_host_b", gateId: nonces[1], hostSaveAllowed: true })
 
     // Settle askA first; its finally block MUST NOT remove askB's tracking.
     bridge.observeReplied({ sessionID: "ses_child", requestID: "per_host_a", reply: "once" })
@@ -391,15 +392,20 @@ describe("host permission bridge", () => {
     expect(parseHostPermissionAskedEvent({
       id: "per_host_1",
       sessionID: "ses_1",
+      save: ["src/a.ts"],
       metadata: { [HMOC_GATE_ID_META]: "per_nd_1" },
     })).toEqual({
       sessionID: "ses_1",
       requestID: "per_host_1",
       gateId: "per_nd_1",
+      hostSaveAllowed: true,
+      hostRequiredFresh: false,
     })
     expect(parseHostPermissionAskedEvent({ id: "per_host_2", sessionID: "ses_1" })).toEqual({
       sessionID: "ses_1",
       requestID: "per_host_2",
+      hostSaveAllowed: false,
+      hostRequiredFresh: false,
     })
     expect(parseHostPermissionAskedEvent({ id: "", sessionID: "ses_1" })).toBeUndefined()
     expect(parseHostPermissionAskedEvent(null)).toBeUndefined()
@@ -441,7 +447,7 @@ describe("host permission bridge", () => {
     )).toBe(true)
     expect(dispatchHostPermissionEvent({ type: "session.updated", data: {} }, {})).toBe(false)
     expect(seen).toEqual([
-      { sessionID: "ses_h", requestID: "per_h", gateId: "n1" },
+      { sessionID: "ses_h", requestID: "per_h", gateId: "n1", hostSaveAllowed: false, hostRequiredFresh: false },
       { sessionID: "ses_h", requestID: "per_h", reply: "always" },
     ])
   })
@@ -482,7 +488,7 @@ describe("host permission bridge", () => {
     })
     const directNonce = correlationFrom(latestMeta)
     bridge.observeEvaluate({ sessionID: "ses_child", metadata: { [HMOC_GATE_ID_META]: directNonce }, effect: "ask" })
-    bridge.observeAsked({ sessionID: "ses_child", requestID: "per_host_direct", gateId: directNonce })
+    bridge.observeAsked({ sessionID: "ses_child", requestID: "per_host_direct", gateId: directNonce, hostSaveAllowed: true })
     bridge.observeEvaluate({ sessionID: "ses_child", metadata: { [HMOC_GATE_ID_META]: directNonce }, effect: "ask" })
     bridge.observeReplied({ sessionID: "ses_child", requestID: "per_host_direct", reply: "always", origin: "user" })
     resolveAssert?.()
@@ -502,20 +508,37 @@ describe("host permission bridge", () => {
     resolveAssert?.()
     expect(await noSavePending).toEqual({ kind: "decided", id: "per_nosave", effect: "allow", reply: "once", source: "user" })
 
-    // 4. Ambiguous "always" without origin === "user" (even with evaluate("ask")) -> capped at "once" with source: "policy".
-    const ambigPending = bridge.ask({
-      id: "per_ambig",
+    // 4. OpenCode v2.4.5 omitted origin grants directAlways when causal custody holds
+    //    (evaluateObserved && hostSaveAllowed && !hostRequiredFresh && !autoResolved && saveRequested),
+    //    and downgrades to "once" when hostSaveAllowed === false (experimental.permission.save: deny)
+    //    or hostRequiredFresh === true (experimental.tool.auto: deny).
+    const v245Pending = bridge.ask({
+      id: "per_v245",
       sessionID: "ses_child",
       action: "read",
       resources: ["c.ts"],
       save: ["c.ts"],
     })
-    const ambigNonce = correlationFrom(latestMeta)
-    bridge.observeEvaluate({ sessionID: "ses_child", metadata: { [HMOC_GATE_ID_META]: ambigNonce }, effect: "ask" })
-    bridge.observeAsked({ sessionID: "ses_child", requestID: "per_host_ambig", gateId: ambigNonce })
-    bridge.observeReplied({ sessionID: "ses_child", requestID: "per_host_ambig", reply: "always" })
+    const v245Nonce = correlationFrom(latestMeta)
+    bridge.observeEvaluate({ sessionID: "ses_child", metadata: { [HMOC_GATE_ID_META]: v245Nonce }, effect: "ask" })
+    bridge.observeAsked({ sessionID: "ses_child", requestID: "per_host_v245", gateId: v245Nonce, hostSaveAllowed: true })
+    bridge.observeReplied({ sessionID: "ses_child", requestID: "per_host_v245", reply: "always" })
     resolveAssert?.()
-    expect(await ambigPending).toEqual({ kind: "decided", id: "per_ambig", effect: "allow", reply: "once", source: "policy" })
+    expect(await v245Pending).toEqual({ kind: "decided", id: "per_v245", effect: "allow", reply: "always", source: "user" })
+
+    const noHostSavePending = bridge.ask({
+      id: "per_no_host_save",
+      sessionID: "ses_child",
+      action: "read",
+      resources: ["c2.ts"],
+      save: ["c2.ts"],
+    })
+    const noHostSaveNonce = correlationFrom(latestMeta)
+    bridge.observeEvaluate({ sessionID: "ses_child", metadata: { [HMOC_GATE_ID_META]: noHostSaveNonce }, effect: "ask" })
+    bridge.observeAsked({ sessionID: "ses_child", requestID: "per_host_nosave_denied", gateId: noHostSaveNonce, hostSaveAllowed: false })
+    bridge.observeReplied({ sessionID: "ses_child", requestID: "per_host_nosave_denied", reply: "always" })
+    resolveAssert?.()
+    expect(await noHostSavePending).toEqual({ kind: "decided", id: "per_no_host_save", effect: "allow", reply: "once", source: "user" })
 
     // 5. Explicit auto/policy origin receiving "always" -> capped at "once" with source: "policy".
     for (const origin of ["auto", "policy"] as const) {

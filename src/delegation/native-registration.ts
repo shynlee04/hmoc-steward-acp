@@ -102,10 +102,24 @@ export const nativeProviderPackage = (): string =>
 export const stewardOwnsProvider = (profile: HarnessProfile, record: { readonly package?: string }): boolean =>
   record.package === nativeProviderPackage()
 
-export const providerCollisionError = (pluginId: string, profile: HarnessProfile, owner: string): Error =>
-  new Error(
-    `${pluginId} provider-collision: Provider ID "${profile.provider}" (required by Harness "${profile.id}") is already owned by ${owner === "" ? "an external provider with no package" : `an external provider (package ${JSON.stringify(owner)})`} — refusing to replace it or install Steward hooks on it`,
-  )
+export class ProviderCollisionError extends Error {
+  readonly harness: string
+  readonly provider: string
+  readonly owner: string
+
+  constructor(pluginId: string, profile: HarnessProfile, owner: string) {
+    super(
+      `${pluginId} provider-collision: Provider ID "${profile.provider}" (required by Harness "${profile.id}") is already owned by ${owner === "" ? "an external provider with no package" : `an external provider (package ${JSON.stringify(owner)})`} — refusing to replace it or install Steward hooks on it`,
+    )
+    this.name = "ProviderCollisionError"
+    this.harness = profile.id
+    this.provider = profile.provider
+    this.owner = owner
+  }
+}
+
+export const providerCollisionError = (pluginId: string, profile: HarnessProfile, owner: string): ProviderCollisionError =>
+  new ProviderCollisionError(pluginId, profile, owner)
 
 const harnessRef = (profile: HarnessProfile): Readonly<ModelRef> => ({
   providerID: Provider.ID.make(profile.provider),
