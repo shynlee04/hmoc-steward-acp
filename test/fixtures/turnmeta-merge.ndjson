@@ -1,8 +1,0 @@
-{"direction":"send","msg":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"test","version":"0"}}}}
-{"direction":"recv","msg":{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"devin","version":"0.0.0"}}}}
-{"direction":"send","msg":{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"meta-guard","cwd":"/repo","mcpServers":[]}}}
-{"direction":"recv","msg":{"jsonrpc":"2.0","method":"_cognition.ai/agent_stopped","params":{"sessionId":"meta-guard","cause":"end_turn","stats":{"requestId":"req-a","outputTokens":10,"totalTimeMs":100}}}}
-{"direction":"recv","msg":{"jsonrpc":"2.0","method":"_cognition.ai/turn_stats","params":{"sessionId":"meta-guard","turnRequestId":"req-a","responseDimensions":[{"label":"Model","kind":{"type":"metric","value":"SWE-2"}}]}}}
-{"direction":"recv","msg":{"jsonrpc":"2.0","method":"_cognition.ai/agent_stopped","params":{"sessionId":"meta-guard","cause":"end_turn","stats":{"requestId":"req-b","outputTokens":20,"totalTimeMs":200}}}}
-{"direction":"recv","msg":{"jsonrpc":"2.0","method":"_cognition.ai/turn_stats","params":{"sessionId":"meta-guard","responseDimensions":[{"label":"Input tokens","kind":{"type":"metric","value":5}}]}}}
-{"direction":"recv","msg":{"jsonrpc":"2.0","id":2,"result":{"sessionId":"meta-guard","configOptions":[]}}}

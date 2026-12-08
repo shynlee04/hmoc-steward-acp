@@ -41,7 +41,7 @@ export const ANTIGRAVITY_REGISTRY = {
   platforms: {
     "darwin-aarch64": {
       cmd: "./agy_acp_server.par",
-      args: [] as readonly string[],
+      args: [],
       archive: "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.4.3-darwin-arm64.zip",
       sha256: "c57db0a9b8b712daa9c3c17cdb990a61842ea569f279e8bd79d7aa85a303b20b",
       members: [
@@ -51,7 +51,7 @@ export const ANTIGRAVITY_REGISTRY = {
     },
     "darwin-x86_64": {
       cmd: "./agy_acp_server.par",
-      args: [] as readonly string[],
+      args: [],
       archive: "https://dl.google.com/agy-extensions/releases/macos/agy-acp-server-1.4.3-darwin-x86_64.zip",
       sha256: "9392dbbdad7f0663dbfb5a0bf641297b0cf80d2ee9cd2d49a616bbbc7378731d",
       members: [
@@ -62,7 +62,7 @@ export const ANTIGRAVITY_REGISTRY = {
     "linux-x86_64": {
       version: "1.5.2",
       cmd: "./agy_acp_server.par",
-      args: ["--uid="] as readonly string[],
+      args: ["--uid="],
       archive: "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-x86_64.zip",
       sha256: "99dd8612450805011619d7b8447ce374c289e00549d8557f36790e1dd6256852",
       verificationLevel: "archive" as const,
@@ -70,14 +70,14 @@ export const ANTIGRAVITY_REGISTRY = {
     "linux-aarch64": {
       version: "1.5.2",
       cmd: "./agy_acp_server.par",
-      args: ["--uid="] as readonly string[],
+      args: ["--uid="],
       archive: "https://dl.google.com/agy-extensions/releases/linux/agy-acp-server-1.5.2-linux-arm64.zip",
       sha256: "e729e05ef54ef0763e48900032466b47fa7c9939cde257f93ba49410ab577acb",
       verificationLevel: "archive" as const,
     },
     "windows-x86_64": {
       cmd: "./agy_acp_server.exe",
-      args: [] as readonly string[],
+      args: [],
       archive: "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.4.3-windows-x86_64.zip",
       sha256: "54c2e16378d9a4952e1da70e355f3c33c4f284308d6de48ab3e6e34a127bd325",
       members: [
@@ -87,7 +87,7 @@ export const ANTIGRAVITY_REGISTRY = {
     },
     "windows-aarch64": {
       cmd: "./agy_acp_server.exe",
-      args: [] as readonly string[],
+      args: [],
       archive: "https://dl.google.com/agy-extensions/releases/windows/agy-acp-server-1.4.3-windows-arm64.zip",
       sha256: "fcd46431ad33d3b510ce0b98fe7b43d095bd8b3f1c363ee2d57faa7ee981c7bb",
       members: [

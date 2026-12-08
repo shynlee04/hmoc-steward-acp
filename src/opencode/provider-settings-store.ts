@@ -1,6 +1,8 @@
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import {
+  assertHostPlatformFs,
   computeBytesSha256,
+  isHostPlatformFs,
   pathFor,
   resolveCrossOsEnv,
   resolveOsDirs,
@@ -26,7 +28,7 @@ const RESERVED_ENV_KEYS: ReadonlySet<string> = new Set([
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 const SAFE_HARNESS_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
-export const DEFAULT_RESERVED_HARNESS_IDS: ReadonlySet<string> = new Set([
+const DEFAULT_RESERVED_HARNESS_IDS: ReadonlySet<string> = new Set([
   "antigravity", "antigravity-native", "devin", "devin-native",
   "claude-acp", "claude-native", "claude", "cursor", "cursor-native", "github-copilot", "github-copilot-acp", "freebuff", "freebuff-native",
 ])
@@ -77,7 +79,7 @@ export interface SecretStore {
 const scopeHash = (directory: string, platform?: string): string =>
   computeBytesSha256(new TextEncoder().encode(workspaceIdentity(directory, platform)))
 
-export const providerSettingsStorageKey = (scope: ProviderScope, platform?: string): string =>
+const providerSettingsStorageKey = (scope: ProviderScope, platform?: string): string =>
   scope.kind === "global"
     ? PROVIDER_SETTINGS_GLOBAL_KEY
     : `${PROVIDER_SETTINGS_PROJECT_PREFIX}${scopeHash(scope.directory, platform)}`
@@ -88,7 +90,7 @@ const secretEntryKey = (scope: ProviderScope, envScope: ProviderEnvScope, key: s
   return `${scopePart}\0${targetPart}\0${key}`
 }
 
-export const validateEnvKey = (key: string): string => {
+const validateEnvKey = (key: string): string => {
   const trimmed = key.trim()
   if (!ENV_KEY_RE.test(trimmed)) {
     throw new Error(`Invalid environment variable name "${key}": must match [A-Za-z_][A-Za-z0-9_]*`)
@@ -152,7 +154,7 @@ const parseStoredEnvMeta = (v: unknown): StoredEnvMetaRecord | undefined => {
 
 const emptyDoc = (): ProviderSettingsDocument => ({ v: 1, overrides: {}, customProviders: [], env: [] })
 
-export const parseProviderSettingsDocument = (raw: unknown): ProviderSettingsDocument => {
+const parseProviderSettingsDocument = (raw: unknown): ProviderSettingsDocument => {
   if (!isPlainRecord(raw) || raw.v !== 1) return emptyDoc()
   const overrides: Record<string, ProviderOverrideRecord> = {}
   if (isPlainRecord(raw.overrides)) {
@@ -192,6 +194,7 @@ export const createFileSecretStore = (
   const filePath = explicitPath ?? p.join(resolveOsDirs(osEnv).data, "hivemind-steward-oc-devin", "provider-secrets.json")
 
   const readMap = async (): Promise<Record<string, string>> => {
+    if (!isHostPlatformFs(osEnv.platform)) return {}
     try {
       const raw: unknown = JSON.parse(await readFile(filePath, "utf8"))
       if (!isPlainRecord(raw) || raw.v !== 1 || !isPlainRecord(raw.entries)) return {}
@@ -203,6 +206,7 @@ export const createFileSecretStore = (
     } catch { return {} }
   }
   const writeMap = async (entries: Record<string, string>): Promise<void> => {
+    assertHostPlatformFs(osEnv.platform, "createFileSecretStore")
     await mkdir(p.dirname(filePath), { recursive: true, mode: 0o700 })
     const tmp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
     await writeFile(tmp, JSON.stringify({ v: 1, entries }, null, 2) + "\n", { encoding: "utf8", mode: 0o600 })
@@ -236,15 +240,6 @@ export const createFileSecretStore = (
         delete entries[key]
         await writeMap(entries)
       }),
-  }
-}
-
-export const createMemorySecretStore = (): SecretStore => {
-  const map = new Map<string, string>()
-  return {
-    get: async (key) => map.get(key),
-    set: async (key, value) => { map.set(key, value) },
-    remove: async (key) => { map.delete(key) },
   }
 }
 

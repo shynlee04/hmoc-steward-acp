@@ -243,24 +243,42 @@ function manifestInputs(checkout, { missing = null, buildRoot = null } = {}) {
   // negation that matches nothing or would remove an always-shipped entry is
   // a declaration defect, never a silent no-op.
   const forcedSet = new Set(forced.map((entry) => normalizeDeclared(checkout, entry).rel))
+  const isPublicCheckout =
+    !existsSync(path.join(checkout, "AGENTS.md")) &&
+    !existsSync(path.join(checkout, ".publicignore"))
   for (const raw of excluded) {
-    const { rel } = normalizeDeclared(checkout, raw.replace(/\/+$/, ""))
-    const prefix = `${rel}/`
-    const forcedHit = [...forcedSet].find((entry) => entry === rel || entry.startsWith(prefix))
+    if (typeof raw !== "string" || raw.length === 0 || raw.includes("\\")) {
+      throw new Blocked(`unsafe declared exclusion: ${JSON.stringify(raw)}`)
+    }
+    const trimmed = raw.replace(/\/+$/, "")
+    let rel
+    let matches
+    let isDevAgentsExclusion
+    if (trimmed.startsWith("**/")) {
+      const base = trimmed.slice(3)
+      if (!base || base.includes("/") || base === "." || base === ".." || /[*?]/.test(base)) {
+        throw new Blocked(`unsafe declared exclusion: !${raw}`)
+      }
+      rel = `**/${base}`
+      matches = (entry) => path.posix.basename(entry) === base
+      isDevAgentsExclusion = base === "AGENTS.md" || base === "GLOSSARY.md"
+    } else {
+      rel = normalizeDeclared(checkout, trimmed).rel
+      const prefix = `${rel}/`
+      matches = (entry) => entry === rel || entry.startsWith(prefix)
+      isDevAgentsExclusion = /^src\/(?:.+\/)?(?:AGENTS|GLOSSARY)\.md$/.test(rel)
+    }
+    const forcedHit = [...forcedSet].find(matches)
     if (forcedHit !== undefined) {
       throw new Blocked(`declared exclusion removes a forced runtime entry: !${rel} -> ${forcedHit}`)
     }
     let removed = 0
     for (const key of [...map.keys()]) {
-      if (key === rel || key.startsWith(prefix)) {
+      if (matches(key)) {
         map.delete(key)
         removed++
       }
     }
-    const isPublicCheckout =
-      !existsSync(path.join(checkout, "AGENTS.md")) &&
-      !existsSync(path.join(checkout, ".publicignore"))
-    const isDevAgentsExclusion = /^src\/(?:.+\/)?(?:AGENTS|GLOSSARY)\.md$/.test(rel)
     if (removed === 0 && !(isPublicCheckout && isDevAgentsExclusion)) {
       throw new Blocked(`declared exclusion matches nothing: !${rel}`)
     }
@@ -716,6 +734,13 @@ export function cmdCheck(checkout, root, configPath, options = {}) {
     else if (raw && typeof raw === "object" && typeof raw.package === "string") spec = raw.package
     else return { plugin: raw, status: "error", detail: "invalid plugin entry type" }
 
+    if (spec === "~" || spec.startsWith("~/") || (win && spec.startsWith("~\\"))) {
+      return {
+        plugin: raw,
+        status: "unsupported",
+        detail: "home-relative path excluded from direct snapshot checks; use an absolute path, a ./ or ../ path relative to the config, or a file:// URL",
+      }
+    }
     if (/^file:/i.test(spec)) {
       let abs
       try {
@@ -732,7 +757,8 @@ export function cmdCheck(checkout, root, configPath, options = {}) {
       // npm:, git: and other package specs: real plugins, just not ours.
       return { plugin: raw, status: "unrelated" }
     }
-    if (!pathMod.isAbsolute(spec) && !spec.startsWith(".") && !spec.startsWith("~")) {
+    const isExplicitRelative = spec.startsWith("./") || spec.startsWith("../")
+    if (!pathMod.isAbsolute(spec) && !isExplicitRelative) {
       return { plugin: raw, status: "unrelated" }
     }
     return classify(raw, pathMod.resolve(cfgDirReal, spec))

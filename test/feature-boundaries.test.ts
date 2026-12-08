@@ -46,7 +46,6 @@ const FOUNDATION = new Set([
   "session-list-scope",
   "wire-dialect",
   "wire-dialect-core",
-  "wire-dialect-freebuff",
   "wire-dialect-registry",
   "workspace-exclusion",
 ])
@@ -92,7 +91,6 @@ const PHASE2_V1_WIRE_TARGETS = new Set([
   "src/acp-model-selection.ts",
   "src/wire-dialect.ts",
   "src/wire-dialect-core.ts",
-  "src/wire-dialect-freebuff.ts",
   "src/wire-dialect-registry.ts",
 ])
 
@@ -709,7 +707,7 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
     expect(proseViolations).toEqual([])
   })
 
-  test("feature-boundary-quarantined-legacy-inventory: all 9 sources and 26 tests/fixtures exist under legacy/, stay absent from src/ and test/, and default discovery is scoped to test/", () => {
+  test("feature-boundary-quarantined-legacy-inventory: all 10 sources and 26 tests/fixtures exist under legacy/, stay absent from src/ and test/, and default discovery is scoped to test/", () => {
     const quarantinedSources = [
       "src/freebuff-auth.ts",
       "src/freebuff-checkpoints.ts",
@@ -718,6 +716,7 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
       "src/freebuff-session.ts",
       "src/freebuff-worker.ts",
       "src/harness-freebuff.ts",
+      "src/wire-dialect-freebuff.ts",
       "src/harness-claude.ts",
       "src/harness-cursor.ts",
     ]
@@ -757,6 +756,7 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
       "legacy/harnesses/freebuff/freebuff-session.ts",
       "legacy/harnesses/freebuff/freebuff-worker.ts",
       "legacy/harnesses/freebuff/harness-freebuff.ts",
+      "legacy/harnesses/freebuff/wire-dialect-freebuff.ts",
       "legacy/harnesses/claude/harness-claude.ts",
       "legacy/harnesses/cursor/harness-cursor.ts",
     ]

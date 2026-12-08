@@ -1,5 +1,10 @@
 import { decideForeignPermission, decideProtectedAnchor, foreignPermissionFloor } from "../core/permission-policy"
-import type { ForeignPermissionReason, NativePermissionRule } from "../core/permission-policy"
+import type {
+  ForeignPermissionDecision,
+  ForeignPermissionFloor,
+  ForeignPermissionReason,
+  NativePermissionRule,
+} from "../core/permission-policy"
 
 // MH-45 (REQ-HARN-29): the foreign-ask verification token. Every brokered
 // gate POST carries one minted id on the create metadata; the evaluate hook
@@ -29,6 +34,10 @@ export interface ForeignAskStage {
   // Staged for `ask-unsaveable` calls: downgrades a host `allow` to `ask`
   // without ever upgrading a configured `deny`.
   readonly forceAsk?: boolean
+  // Staged on Mode-B parent-card fallback: host pre-evaluation ran on the
+  // parent presentation session, so staged narrowed child rules govern even
+  // when `evaluation.effect === "allow"` (child deny -> deny; child ask -> ask).
+  readonly enforceStagedScope?: boolean
 }
 
 // ND-53 next evidence: the hook-entry witness lives on the ask's own staged
@@ -71,11 +80,51 @@ export interface ForeignPermissionMediator {
 // The action a staged gate's floor evaluates under: `external_directory`
 // boundary globs take the paired op's semantic action so a verified read
 // floors them under global-read while a write or unknown op keeps the card.
-export const gateFloorAction = (action: string, op: ForeignPermissionOp): string =>
+const gateFloorAction = (action: string, op: ForeignPermissionOp): string =>
   action === "external_directory" ? (op === "read" ? "read" : "edit") : action
 
 const floorAllowsOp = (op: ForeignPermissionOp, reason: ForeignPermissionReason): boolean =>
   (reason === "project-subtree" && op === "write") || (reason === "global-read" && op === "read")
+
+export const decideStagedScope = (input: {
+  readonly rules: readonly NativePermissionRule[]
+  readonly floor: ForeignPermissionFloor
+  readonly action: string
+  readonly op: ForeignPermissionOp
+  readonly resources: readonly string[]
+}): ForeignPermissionDecision => {
+  const floorAction = gateFloorAction(input.action, input.op)
+  const floorDecision = decideForeignPermission({
+    rules: input.rules,
+    floor: input.floor,
+    action: floorAction,
+    resources: input.resources,
+  })
+  if (input.action === floorAction) return floorDecision
+  const directDecision = decideForeignPermission({
+    rules: input.rules,
+    floor: input.floor,
+    action: input.action,
+    resources: input.resources,
+  })
+  if (directDecision.effect === "deny") return directDecision
+  const anchor = decideProtectedAnchor({
+    rules: input.rules,
+    floor: input.floor,
+    action: floorAction,
+    resources: input.resources,
+  })
+  if (anchor?.effect === "deny") return anchor
+  if (floorDecision.effect === "deny" && input.op !== "other") return floorDecision
+  if (directDecision.effect === "ask") {
+    return directDecision.reason === "no-permission-rule" &&
+      floorDecision.effect === "allow" &&
+      floorAllowsOp(input.op, floorDecision.reason)
+      ? floorDecision
+      : directDecision
+  }
+  return anchor ?? directDecision
+}
 
 // CS-DBG-01: the hook advertises the fact that produced the deny. A staged
 // host rule can now decide it, so only the floor's own anchor keeps the
@@ -129,18 +178,26 @@ export const createForeignPermissionMediator = (input: {
       !entry.resources.every((resource, index) => resource === evaluation.resources[index])
     ) return
     if (evaluation.effect === "allow") {
-      const anchor = decideProtectedAnchor({
-        rules: entry.rules,
-        floor,
-        action: gateFloorAction(entry.action, entry.op),
-        resources: entry.resources,
-      })
-      if (anchor?.effect === "deny") {
+      const override = entry.enforceStagedScope === true
+        ? decideStagedScope({
+            rules: entry.rules,
+            floor,
+            action: entry.action,
+            op: entry.op,
+            resources: entry.resources,
+          })
+        : decideProtectedAnchor({
+            rules: entry.rules,
+            floor,
+            action: gateFloorAction(entry.action, entry.op),
+            resources: entry.resources,
+          })
+      if (override?.effect === "deny") {
         evaluation.effect = "deny"
-        evaluation.message = denyMessage(entry, anchor.reason)
+        evaluation.message = denyMessage(entry, override.reason)
         return
       }
-      if (anchor?.effect === "ask") {
+      if (override?.effect === "ask") {
         evaluation.effect = "ask"
         return
       }
@@ -150,10 +207,11 @@ export const createForeignPermissionMediator = (input: {
       return
     }
     if (evaluation.effect !== "ask") return
-    const decision = decideForeignPermission({
+    const decision = decideStagedScope({
       rules: entry.rules,
       floor,
-      action: gateFloorAction(entry.action, entry.op),
+      action: entry.action,
+      op: entry.op,
       resources: entry.resources,
     })
     if (decision.effect === "deny") {

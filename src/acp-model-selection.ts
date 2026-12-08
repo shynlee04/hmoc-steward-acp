@@ -477,63 +477,6 @@ const resolveModelSelectionOutcome = (
     : { kind: "unsupported", reason: "unadvertised-model", requestedEffort: explicitEffort }
 }
 
-export type ReconciledCatalogModelTarget =
-  | {
-    readonly ok: true
-    // The encoded-tier grammar stem the resolved id participates in —
-    // `<stem>` of `<stem>-<tier>` — so the caller's session-level
-    // thinking-facet check still applies across sibling tier rows. It is
-    // grammar data, never a declared family.
-    readonly grammarStem?: string
-    readonly wireModelId: string
-    readonly effectiveEffort?: string
-  }
-  | {
-    readonly ok: false
-    readonly reason: ModelSelectionUnsupportedReason
-  }
-
-// The stale-config verdict's reconcile surface (delegation setup steps):
-// the same `resolveModelSelection` ladder, projected onto the legacy
-// `wireModelId`/`effectiveEffort` shape. `grammarStem` is set whenever the
-// id participates in the encoded-tier grammar so the caller's global
-// thinking-facet check still applies; `effectiveEffort` carries only a
-// facet-path effort — an id-encoded tier needs no facet membership proof.
-export const reconcileCatalogModelWithEffort = (
-  profile: Pick<HarnessProfile, "effortVocabulary" | "effortSelection" | "documentedModelAliases" | "parameterizedModelPicker">,
-  requestedModelId: string,
-  explicitEffort: string | undefined,
-  advertisedModelIds: readonly string[],
-  advertisedThinkingChoices?: readonly string[],
-): ReconciledCatalogModelTarget => {
-  const outcome = resolveModelSelection(
-    profile,
-    requestedModelId,
-    explicitEffort,
-    advertisedModelIds,
-    advertisedThinkingChoices,
-  )
-  if (outcome.kind === "unsupported") return { ok: false, reason: outcome.reason }
-  const split =
-    profile.effortSelection === "strict-facet" || profile.effortVocabulary === undefined
-      ? undefined
-      : splitEncodedTier(requestedModelId, profile.effortVocabulary)
-  const grammarStem =
-    profile.effortSelection === "strict-facet"
-      ? undefined
-      : split !== undefined || outcome.kind !== "exact"
-        ? split === undefined
-          ? requestedModelId
-          : split.stem
-        : undefined
-  return {
-    ok: true,
-    ...(grammarStem === undefined ? {} : { grammarStem }),
-    wireModelId: outcome.wireModelId,
-    ...(outcome.effortViaFacet === undefined ? {} : { effectiveEffort: outcome.effortViaFacet }),
-  }
-}
-
 // --- MCP server sanitization & forwarding (WF-20) ------------------------------
 
 // Wire-shape MCP server entries. Stdio entries carry `command`; remote
@@ -686,10 +629,11 @@ export const resolveSanitizedMcpServers = (
     }
     let args: readonly string[] = []
     if (record.args !== undefined) {
-      if (!Array.isArray(record.args) || !record.args.every((arg) => typeof arg === "string")) {
+      const rawArgs = record.args
+      if (!Array.isArray(rawArgs) || !rawArgs.every((arg): arg is string => typeof arg === "string")) {
         return { kind: "invalid", detail: `mcpServers entry ${JSON.stringify(name)} args is not a string array` }
       }
-      args = record.args as readonly string[]
+      args = rawArgs
     }
     const env = pairsFrom(record.env, "env")
     if (env === "invalid") return { kind: "invalid", detail: `mcpServers entry ${JSON.stringify(name)} has invalid env` }
@@ -776,61 +720,3 @@ export const classifySessionLoadError = (error: unknown): SessionLoadErrorClassi
     message: facts === undefined ? message : (facts.userMessage ?? facts.wireMessage ?? message),
   }
 }
-
-// --- Normalized tool targets ----------------------------------------------------
-
-/**
- * One pass over a tool_call(-_update)-shaped event's path claims:
- * `locations` entries (records `{path}` or bare strings) win first, then
- * caller-supplied fallbacks (dialect `facts.path`, diff block paths).
- * Every extracted path is normalized through `normalize` (default:
- * slash + drive-letter normalization) and deduped preserving order;
- * `existing` targets keep precedence. Malformed entries skip, never
- * iterate. No rawInput/query guessing — the wire's own claims only.
- */
-export const extractNormalizedToolTargets = (
-  event: { readonly locations?: ReadonlyArray<unknown> },
-  candidates?: ReadonlyArray<string | undefined>,
-  existing?: ReadonlyArray<string>,
-  normalize: (path: string) => string = normalizeToolTargetPath,
-): string[] => {
-  const seen = new Set<string>()
-  const out: string[] = []
-  const push = (path: string | undefined): void => {
-    if (path === undefined || path === "") return
-    const normalized = normalize(path)
-    if (normalized === "" || seen.has(normalized)) return
-    seen.add(normalized)
-    out.push(normalized)
-  }
-  for (const path of existing ?? []) push(path)
-  if (Array.isArray(event.locations)) {
-    for (const location of event.locations) {
-      if (typeof location === "string") {
-        push(location)
-        continue
-      }
-      const record = asRecord(location)
-      push(typeof record?.path === "string" ? record.path : undefined)
-    }
-  }
-  for (const candidate of candidates ?? []) push(candidate)
-  return out
-}
-
-// Backslashes fold to `/` unconditionally — the TUI displays and matches
-// POSIX-style targets on every host platform.
-const toForwardSlashes = (value: string): string => value.replaceAll("\\", "/")
-
-/**
- * The default tool-target path normalizer: Windows backslashes fold to
- * `/` and a drive-letter prefix folds lowercase so `C:\repo\x` and
- * `c:/repo/x` dedupe to one display target.
- */
-export const normalizeToolTargetPath = (path: string): string => {
-  const slashed = toForwardSlashes(path)
-  return /^[A-Za-z]:\//.test(slashed) ? slashed[0]!.toLowerCase() + slashed.slice(1) : slashed
-}
-
-// Re-exported so consumers of this module can type event sinks without a
-// second import of the wire module.

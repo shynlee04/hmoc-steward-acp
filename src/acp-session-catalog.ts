@@ -18,7 +18,7 @@
 //     co-observed that model — never `<model>#<effort>` composite rows.
 //   - `resolveSanitizedMcpServers` (explicit caller-supplied MCP transport
 //     only — never a host scrape).
-//   - `classifySessionLoadError` and `extractNormalizedToolTargets`.
+//   - `classifySessionLoadError`.
 //
 // The persisted `CatalogEvidence` document family lives in
 // `src/core/catalog-evidence.ts` and is re-exported here for existing
@@ -265,15 +265,13 @@ export interface AcpErrorFacts {
   readonly loadFailure?: "not-found"
 }
 
-const VALID_FAILURE_CLASSES: ReadonlySet<FailureClass> = new Set<FailureClass>([
-  ...TERMINAL_FAILURE_CLASSES,
-  "retryable",
-  "unknown",
-])
+const VALID_FAILURE_CLASS_MAP: ReadonlyMap<string, FailureClass> = new Map<string, FailureClass>(
+  ([...TERMINAL_FAILURE_CLASSES, "retryable", "unknown"] as const).map((klass) => [klass, klass] as const),
+)
 
 const asFailureClass = (value: unknown): FailureClass | undefined => {
   const raw = asString(value)
-  return raw !== undefined && VALID_FAILURE_CLASSES.has(raw as FailureClass) ? (raw as FailureClass) : undefined
+  return raw === undefined ? undefined : VALID_FAILURE_CLASS_MAP.get(raw)
 }
 
 export const acpErrorFacts = (error: unknown): AcpErrorFacts | undefined => {

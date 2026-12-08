@@ -228,7 +228,7 @@ export type CreationAppliedChannel = {
   readonly drifted?: readonly FacetDrift[]
 }
 
-export const appliedStateOf = (requested: string, confirmed: string | undefined): AppliedState =>
+const appliedStateOf = (requested: string, confirmed: string | undefined): AppliedState =>
   confirmed === undefined ? "applied-unconfirmed" : confirmed === requested ? "confirmed" : "misconfirmed"
 
 export const buildFacetReceipt = (requested: string, confirmed: string | undefined): FrozenFacetReceipt => ({
@@ -415,15 +415,19 @@ const isNonEmptyString = (value: unknown): value is string =>
 const isAppliedState = (value: unknown): value is AppliedState =>
   value === "confirmed" || value === "applied-unconfirmed" || value === "misconfirmed"
 
-const RECEIPT_SUBSTITUTIONS: ReadonlySet<string> = new Set([
-  "tier-override",
-  "nearest-higher",
-  "nearest-lower",
-  "same-model-facet",
-  "nearest-higher-facet",
-  "nearest-lower-facet",
+const RECEIPT_SUBSTITUTIONS: ReadonlyMap<string, ReceiptSubstitution> = new Map<string, ReceiptSubstitution>([
+  ["tier-override", "tier-override"],
+  ["nearest-higher", "nearest-higher"],
+  ["nearest-lower", "nearest-lower"],
+  ["same-model-facet", "same-model-facet"],
+  ["nearest-higher-facet", "nearest-higher-facet"],
+  ["nearest-lower-facet", "nearest-lower-facet"],
 ])
-const RECEIPT_ALIAS_SOURCES: ReadonlySet<string> = new Set(["encoded-effort-normalization", "observed-alias", "documented-vendor-mapping"])
+const RECEIPT_ALIAS_SOURCES: ReadonlyMap<string, ReceiptAliasSource> = new Map<string, ReceiptAliasSource>([
+  ["encoded-effort-normalization", "encoded-effort-normalization"],
+  ["observed-alias", "observed-alias"],
+  ["documented-vendor-mapping", "documented-vendor-mapping"],
+])
 
 const decodeFacetReceipt = (raw: unknown): { readonly ok: true; readonly value?: FrozenFacetReceipt } | { readonly ok: false } => {
   if (raw === undefined) return { ok: true }
@@ -432,6 +436,8 @@ const decodeFacetReceipt = (raw: unknown): { readonly ok: true; readonly value?:
   if (raw.applied !== undefined && !isNonEmptyString(raw.applied)) return { ok: false }
   if (raw.appliedState === "applied-unconfirmed" && raw.applied !== undefined) return { ok: false }
   if (raw.appliedState !== "applied-unconfirmed" && raw.applied === undefined) return { ok: false }
+  const substitution = typeof raw.substitution === "string" ? RECEIPT_SUBSTITUTIONS.get(raw.substitution) : undefined
+  const aliasSource = typeof raw.aliasSource === "string" ? RECEIPT_ALIAS_SOURCES.get(raw.aliasSource) : undefined
   // MH-61 extras decode per-field: a legacy or forward-written row keeps
   // decoding when a field is absent or unverifiable — a receipt never
   // fails on extras it cannot prove, and a dropped extra is never
@@ -444,12 +450,8 @@ const decodeFacetReceipt = (raw: unknown): { readonly ok: true; readonly value?:
       appliedState: raw.appliedState,
       ...(isNonEmptyString(raw.actualWireId) ? { actualWireId: raw.actualWireId } : {}),
       ...(isNonEmptyString(raw.resolvedEffort) ? { resolvedEffort: raw.resolvedEffort } : {}),
-      ...(typeof raw.substitution === "string" && RECEIPT_SUBSTITUTIONS.has(raw.substitution)
-        ? { substitution: raw.substitution as ReceiptSubstitution }
-        : {}),
-      ...(typeof raw.aliasSource === "string" && RECEIPT_ALIAS_SOURCES.has(raw.aliasSource)
-        ? { aliasSource: raw.aliasSource as ReceiptAliasSource }
-        : {}),
+      ...(substitution === undefined ? {} : { substitution }),
+      ...(aliasSource === undefined ? {} : { aliasSource }),
     },
   }
 }

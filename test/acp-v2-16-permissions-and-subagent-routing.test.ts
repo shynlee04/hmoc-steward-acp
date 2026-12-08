@@ -3,8 +3,14 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { LanguageModelV3CallOptions, LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
-import type { AcpEvents, PermissionRequestParams, SessionUpdate, UpdateMeta } from "../src/acp"
+import { AcpError, type AcpEvents, type PermissionRequestParams, type SessionUpdate, type UpdateMeta } from "../src/acp"
 import type { HarnessEngine, SpawnEngine } from "../src/engine-port"
+import {
+  mergeEffectivePermissionRules,
+  narrowChildSessionPermissions,
+  scopeRuleEffect,
+  type NativePermissionRule,
+} from "../src/core/permission-policy"
 import {
   devinProfile,
   githubCopilotProfile,
@@ -976,8 +982,9 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
   const createModeBHarness = (opts: {
     readonly cwd: string
     readonly createChild?: (input: Parameters<NativeForeignChildrenPort["create"]>[0]) => ReturnType<NativeForeignChildrenPort["create"]>
-    readonly roleScope?: (input: { readonly sessionID: string; readonly agentID: string }) => Promise<NativeRoleScope>
+    readonly roleScope?: ((input: { readonly sessionID: string; readonly agentID: string }) => Promise<NativeRoleScope>) | null
     readonly bridge: NativePermissionBridge
+    readonly foreignCoverage?: Parameters<typeof createNativeDelegationDriver>[0]["foreignCoverage"]
     readonly subagentAskGraceMs?: number
     readonly subagentBootstrapWaitMs?: number
     readonly ensureWorkEvents?: () => Promise<void>
@@ -1033,13 +1040,18 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
       spawnEngine,
       foreignChildren,
       permissionBridge: opts.bridge,
+      ...(opts.foreignCoverage === undefined ? {} : { foreignCoverage: opts.foreignCoverage }),
       ...(opts.ensureWorkEvents === undefined ? {} : { ensureWorkEvents: opts.ensureWorkEvents }),
       ...(opts.subagentAskGraceMs === undefined ? {} : { subagentAskGraceMs: opts.subagentAskGraceMs }),
       ...(opts.subagentBootstrapWaitMs === undefined ? {} : { subagentBootstrapWaitMs: opts.subagentBootstrapWaitMs }),
-      roleScope: opts.roleScope ?? (async ({ agentID }) =>
-        agentID === "build"
-          ? { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
-          : { kind: "unknown", agent: agentID, reason: `unknown OpenCode agent "${agentID}"` }),
+      ...(opts.roleScope === null
+        ? {}
+        : {
+            roleScope: opts.roleScope ?? (async ({ agentID }) =>
+              agentID === "build" || agentID === devinProfile.internalAgent
+                ? { kind: "resolved", agent: agentID, rules: [{ action: "*", resource: "*", effect: "allow" }] }
+                : { kind: "unknown", agent: agentID, reason: `unknown OpenCode agent "${agentID}"` }),
+          }),
     })
     drivers.push(driver)
 
@@ -1106,8 +1118,8 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
       },
       roleScope: async ({ sessionID, agentID }) => {
         scopeCalls.push({ sessionID, agentID })
-        if (agentID === "build") {
-          return { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
+        if (agentID === "build" || agentID === devinProfile.internalAgent) {
+          return { kind: "resolved", agent: agentID, rules: [{ action: "*", resource: "*", effect: "allow" }] }
         }
         return { kind: "unknown", agent: agentID, reason: `agent "${agentID}" not found` }
       },
@@ -1130,15 +1142,15 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
     // Must still wait on bootstrapReady before asserting on ses_fsub*!
     expect(askCalls).toHaveLength(0)
 
-    // 3. Complete ses_fsub* creation -> ask posts directly on ses_fsub* with verified OpenCode agent "build" (never "ag_b_1"!).
+    // 3. Complete ses_fsub* creation -> ask posts directly on ses_fsub* with verified child agent (never "ag_b_1"!).
     releaseCreate?.()
     for (let i = 0; i < 100 && askCalls.length === 0; i += 1) await Bun.sleep(5)
     expect(askCalls).toHaveLength(1)
     const posted = askCalls[0]!
     expect(posted.sessionID.startsWith("ses_fsub")).toBe(true)
-    expect(posted.agent).toBe("build")
-    // Verified roleScope was evaluated against ses_fsub* so narrowed child session.permissions apply!
-    expect(scopeCalls.some((c) => c.sessionID === posted.sessionID && c.agentID === "build")).toBe(true)
+    expect(posted.agent).toBe(devinProfile.internalAgent)
+    // Verified roleScope was evaluated against ses_fsub* with internalAgent so child + narrowed session.permissions apply!
+    expect(scopeCalls.some((c) => c.sessionID === posted.sessionID && c.agentID === devinProfile.internalAgent)).toBe(true)
 
     // 4. Parent turn settles NORMALLY -> subagent ask MUST survive parent settle and keep driver non-idle!
     turn.release()
@@ -1151,12 +1163,173 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
     expect(await askPromise).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
   })
 
+  test("bootstrapped Mode-B subagent prioritizes internalAgent over broader parentActing so child shell deny/ask rules are enforced", async () => {
+    const runBootstrappedCase = async (cfg: {
+      readonly label: string
+      readonly parentAgent: string
+      readonly parentRules: readonly NativePermissionRule[]
+      readonly childAgentRules: readonly NativePermissionRule[] | undefined
+      readonly replyOnce?: boolean
+    }) => {
+      const cwd = tempWorkspace(`acp-v2-16-boot-child-${cfg.label}-`)
+      const mediator = createForeignPermissionMediator({ cwd, platform: "linux" })
+      const sessions = new Map<string, { readonly agent?: string; readonly permissions: readonly NativePermissionRule[] }>()
+      const agentCatalog = new Map<string, readonly NativePermissionRule[]>([
+        [cfg.parentAgent, cfg.parentRules],
+        ...(cfg.childAgentRules === undefined ? [] : [[devinProfile.internalAgent, cfg.childAgentRules] as const]),
+      ])
+      const scopeCalls: Array<{ readonly sessionID: string; readonly agentID: string }> = []
+      const askCalls: Array<{
+        readonly id: string
+        readonly sessionID: string
+        readonly agent?: string
+        readonly evaluatedEffect: string
+      }> = []
+      const bridge: NativePermissionBridge = {
+        stage: (staged) => mediator.stage(staged),
+        unstage: (token) => mediator.unstage(token),
+        evaluateWitnessed: (token) => mediator.evaluateWitnessed(token),
+        ask: async (input) => {
+          const session = sessions.get(input.sessionID)
+          const effectiveAgent = input.agent ?? session?.agent
+          const agentRules = effectiveAgent === undefined ? [] : (agentCatalog.get(effectiveAgent) ?? [])
+          const merged = mergeEffectivePermissionRules(agentRules, session?.permissions ?? [])
+          const evaluation: ForeignPermissionEvaluation = {
+            sessionID: input.sessionID,
+            agent: effectiveAgent,
+            action: input.action,
+            resources: [...input.resources],
+            metadata: input.metadata,
+            effect: scopeRuleEffect(merged, input.action, input.resources[0] ?? "*"),
+          }
+          mediator.evaluate(evaluation)
+          askCalls.push({
+            id: input.id,
+            sessionID: input.sessionID,
+            agent: input.agent,
+            evaluatedEffect: evaluation.effect,
+          })
+          if (evaluation.effect === "deny") {
+            return { kind: "decided", id: input.id, effect: "deny", source: "policy" }
+          }
+          if (evaluation.effect === "ask") {
+            return { kind: "asked", id: input.id }
+          }
+          return { kind: "decided", id: input.id, effect: "allow", reply: "once", source: "policy" }
+        },
+      }
+      const h = createModeBHarness({
+        cwd,
+        bridge,
+        createChild: async (input) => {
+          const narrowed = narrowChildSessionPermissions({
+            parentHasAgent: true,
+            parentRules: cfg.parentRules,
+            childHasAgent: cfg.childAgentRules !== undefined,
+            childAgentRules: cfg.childAgentRules ?? [],
+          })
+          sessions.set(input.id, {
+            ...(input.agent === undefined ? {} : { agent: input.agent }),
+            permissions: narrowed,
+          })
+          return { id: input.id, parentID: input.parentID, title: input.title, metadata: input.metadata }
+        },
+        roleScope: async ({ sessionID, agentID }) => {
+          scopeCalls.push({ sessionID, agentID })
+          const agentRules = agentCatalog.get(agentID)
+          if (agentRules === undefined) return { kind: "unestablished" }
+          const sessionPermissions = sessions.get(sessionID)?.permissions ?? []
+          return {
+            kind: "resolved",
+            agent: agentID,
+            rules: mergeEffectivePermissionRules(agentRules, sessionPermissions),
+          }
+        },
+      })
+      const turn = await h.startActiveTurn(undefined, cfg.parentAgent)
+      scopeCalls.length = 0
+      h.emitSubagentSpawned(`foreign-sub-${cfg.label}`, `ag_${cfg.label}`, `call_${cfg.label}`)
+      const askPromise = h.getEvents().onPermission!({
+        sessionId: `foreign-sub-${cfg.label}`,
+        toolCall: { toolCallId: `tc_${cfg.label}`, kind: "execute", title: "Sub shell", rawInput: { command: "echo test" } },
+        options: ALLOW_OPTIONS,
+      })
+      if (cfg.replyOnce) {
+        for (let i = 0; i < 100 && askCalls.length === 0; i += 1) await Bun.sleep(5)
+        expect(askCalls).toHaveLength(1)
+        if (askCalls[0]!.evaluatedEffect === "ask") {
+          h.driver.hostPermissionReply({ sessionID: askCalls[0]!.sessionID, requestID: askCalls[0]!.id, reply: "once" })
+        }
+      }
+      const outcome = await askPromise
+      turn.release()
+      await turn.done
+      return { outcome, askCalls, scopeCalls }
+    }
+
+    const broadParent: readonly NativePermissionRule[] = [{ action: "*", resource: "*", effect: "allow" }]
+    const denyChild = await runBootstrappedCase({
+      label: "deny",
+      parentAgent: "build",
+      parentRules: broadParent,
+      childAgentRules: [
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "shell", resource: "*", effect: "deny" },
+      ],
+    })
+    expect(denyChild.outcome).toEqual({ outcome: "cancelled" })
+    expect(denyChild.askCalls).toHaveLength(1)
+    expect(denyChild.askCalls[0]?.sessionID.startsWith("ses_fsub")).toBe(true)
+    expect(denyChild.askCalls[0]?.agent).toBe(devinProfile.internalAgent)
+    expect(denyChild.askCalls[0]?.evaluatedEffect).toBe("deny")
+    expect(denyChild.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent])
+
+    const askChild = await runBootstrappedCase({
+      label: "ask",
+      parentAgent: "build",
+      parentRules: broadParent,
+      childAgentRules: [
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "shell", resource: "*", effect: "ask" },
+      ],
+      replyOnce: true,
+    })
+    expect(askChild.outcome).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    expect(askChild.askCalls).toHaveLength(1)
+    expect(askChild.askCalls[0]?.sessionID.startsWith("ses_fsub")).toBe(true)
+    expect(askChild.askCalls[0]?.agent).toBe(devinProfile.internalAgent)
+    expect(askChild.askCalls[0]?.evaluatedEffect).toBe("ask")
+    expect(askChild.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent])
+
+    const unestablishedFallback = await runBootstrappedCase({
+      label: "unest-child",
+      parentAgent: "reviewer",
+      parentRules: [
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "shell", resource: "*", effect: "ask" },
+      ],
+      childAgentRules: undefined,
+      replyOnce: true,
+    })
+    expect(unestablishedFallback.outcome).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    expect(unestablishedFallback.askCalls).toHaveLength(1)
+    expect(unestablishedFallback.askCalls[0]?.sessionID.startsWith("ses_fsub")).toBe(true)
+    expect(unestablishedFallback.askCalls[0]?.agent).toBe("reviewer")
+    expect(unestablishedFallback.askCalls[0]?.evaluatedEffect).toBe("ask")
+    expect(unestablishedFallback.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent, "reviewer"])
+  })
+
   test("Mode-B subagent ask falls back to parent session only when bootstrap fails", async () => {
     const cwd = tempWorkspace("acp-v2-16-sub-fallback-")
-    const askCalls: Array<{ readonly id: string; readonly sessionID: string; readonly agent?: string }> = []
+    const askCalls: Array<{
+      readonly id: string
+      readonly sessionID: string
+      readonly agent?: string
+      readonly save?: readonly string[]
+    }> = []
     const bridge: NativePermissionBridge = {
       ask: async (input) => {
-        askCalls.push({ id: input.id, sessionID: input.sessionID, agent: input.agent })
+        askCalls.push({ id: input.id, sessionID: input.sessionID, agent: input.agent, save: input.save })
         return { kind: "decided", id: input.id, effect: "allow", reply: "once", source: "user" }
       },
     }
@@ -1164,6 +1337,22 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
       cwd,
       bridge,
       createChild: async () => { throw new Error("session create failed") },
+      roleScope: async ({ agentID }) => {
+        if (agentID === "build") {
+          return { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
+        }
+        if (agentID === devinProfile.internalAgent) {
+          return {
+            kind: "resolved",
+            agent: devinProfile.internalAgent,
+            rules: [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "shell", resource: "*", effect: "ask" },
+            ],
+          }
+        }
+        return { kind: "unknown", agent: agentID, reason: `unknown OpenCode agent "${agentID}"` }
+      },
     })
     const turn = await h.startActiveTurn()
     h.emitSubagentSpawned("foreign-sub-fail", "ag_fail", "call_sub_fail")
@@ -1175,9 +1364,713 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
     expect(outcome).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
     expect(askCalls).toHaveLength(1)
     expect(askCalls[0]?.sessionID).toBe("ses_root_sub")
-    expect(askCalls[0]?.agent).toBe("build")
+    expect(askCalls[0]?.agent).toBe(devinProfile.internalAgent)
+    expect(askCalls[0]?.save).toBeUndefined()
     turn.release()
     await turn.done
+  })
+
+  test("Mode-B fallback enforces narrowed child deny, keeps verified child ask interactive without parent save, refuses policy auto-allow, and fails closed when child authority is missing", async () => {
+    // 1. Broad parent (`build`, *:* allow) + narrow child (`devin-delegate`, shell: deny) + createChild failure:
+    //    child deny stays denied (never interactive allow; production mediator also flips parent allow -> deny).
+    const denyDir = tempWorkspace("acp-v2-16-fallback-deny-")
+    const denyAskCalls: Array<{ readonly sessionID: string; readonly agent?: string }> = []
+    const denyJournal: Array<Record<string, unknown>> = []
+    const denyMediator = createForeignPermissionMediator({ cwd: denyDir, platform: "linux" })
+    const denyBridge: NativePermissionBridge = {
+      stage: (staged) => denyMediator.stage(staged),
+      unstage: (token) => denyMediator.unstage(token),
+      evaluateWitnessed: (token) => denyMediator.evaluateWitnessed(token),
+      ask: async (input) => {
+        denyAskCalls.push({ sessionID: input.sessionID, agent: input.agent })
+        const evaluation: ForeignPermissionEvaluation = {
+          sessionID: input.sessionID,
+          agent: input.agent,
+          action: input.action,
+          resources: [...input.resources],
+          metadata: input.metadata,
+          effect: "allow",
+        }
+        denyMediator.evaluate(evaluation)
+        if (evaluation.effect === "deny") {
+          return { kind: "decided", id: input.id, effect: "deny", source: "policy" }
+        }
+        return { kind: "decided", id: input.id, effect: "allow", reply: "once", source: "policy" }
+      },
+    }
+    const denyDriver = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd: denyDir,
+      storage: memoryStore(),
+      sessionParentage: rootParentage,
+      permissionBridge: denyBridge,
+      bridgeJournal: (entry) => { denyJournal.push(entry) },
+      foreignChildren: {
+        create: async () => { throw new Error("child bootstrap failed") },
+        prompt: async () => {},
+      },
+      roleScope: async ({ agentID }) => {
+        if (agentID === "build") {
+          return { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
+        }
+        if (agentID === devinProfile.internalAgent) {
+          return {
+            kind: "resolved",
+            agent: devinProfile.internalAgent,
+            rules: [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "shell", resource: "*", effect: "deny" },
+            ],
+          }
+        }
+        return { kind: "unestablished" }
+      },
+      spawnEngine: async (input) => {
+        denyEvents = input.events
+        let prompts = 0
+        return {
+          alive: true,
+          newSession: async () => ({
+            sessionId: "foreign-deny-root",
+            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+          }),
+          loadSession: async () => ({
+            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+          }),
+          listSessions: async () => ({ sessions: [] }),
+          prompt: async () => {
+            prompts += 1
+            if (prompts === 1) return { stopReason: "end_turn", text: "", thoughts: "" }
+            denyPromptStarted = true
+            await new Promise<void>((resolve) => { releaseDenyPrompt = resolve })
+            return { stopReason: "end_turn", text: "done", thoughts: "" }
+          },
+          cancel: async () => { releaseDenyPrompt?.() },
+          setMode: async () => ({}),
+          setConfigOption: async () => ({}),
+          close: async () => { releaseDenyPrompt?.() },
+        }
+      },
+    })
+    let denyEvents: AcpEvents | undefined
+    let denyPromptStarted = false
+    let releaseDenyPrompt: (() => void) | undefined
+    drivers.push(denyDriver)
+
+    expect((await collectStream((await denyDriver.doStream(primaryCall(devinProfile, "ses_fb_deny", [userMsg("bind")], "build"))).stream)).error).toBeUndefined()
+    const denyTurnDone = collectStream(
+      (await denyDriver.doStream(primaryCall(devinProfile, "ses_fb_deny", [userMsg("bind"), { role: "assistant", content: [] }, userMsg("spawn")], "build"))).stream,
+    )
+    for (let i = 0; i < 100 && !denyPromptStarted; i += 1) await Bun.sleep(5)
+    expect(denyPromptStarted).toBe(true)
+
+    denyEvents!.onUpdate?.(
+      "foreign-deny-root",
+      { sessionUpdate: "subagent_spawned" },
+      {
+        subagentSessionId: "foreign-sub-deny",
+        subagentId: "ag_deny",
+        subagentToolCallId: "call_deny",
+        subagentStarted: { agentId: "ag_deny", title: "Sub deny", isBackground: true },
+      },
+    )
+    const denyOutcome = await denyEvents!.onPermission!({
+      sessionId: "foreign-sub-deny",
+      toolCall: { toolCallId: "tc_fb_deny", kind: "execute", title: "Sub shell", rawInput: { command: "echo blocked" } },
+      options: ALLOW_OPTIONS,
+    })
+    expect(denyOutcome).toEqual({ outcome: "cancelled" })
+    expect(denyAskCalls).toHaveLength(0)
+    expect(denyJournal.some((entry) => entry.event === "outcome" && entry.reason === "host-deny")).toBe(true)
+    releaseDenyPrompt?.()
+    await denyTurnDone
+
+    // 2. Broad parent (`build`, *:* allow) + narrow child (`devin-delegate`, shell: ask) + createChild failure:
+    //    child ask stays interactive on parent presentation card with save: undefined, enforceStagedScope: true,
+    //    forceAsk: true; mediator flips parent allow -> ask; user reply resolves perm-allow-once (never saves parent grant);
+    //    unasked policy-origin allow is refused fail-closed.
+    const askDir = tempWorkspace("acp-v2-16-fallback-ask-")
+    const askMediator = createForeignPermissionMediator({ cwd: askDir, platform: "linux" })
+    const stagedEntries: ForeignAskStage[] = []
+    const askCalls: Array<{
+      readonly id: string
+      readonly sessionID: string
+      readonly agent?: string
+      readonly save?: readonly string[]
+      readonly evaluatedEffect: string
+    }> = []
+    const askBridge: NativePermissionBridge = {
+      stage: (staged) => {
+        stagedEntries.push(staged)
+        return askMediator.stage(staged)
+      },
+      unstage: (token) => askMediator.unstage(token),
+      evaluateWitnessed: (token) => askMediator.evaluateWitnessed(token),
+      ask: async (input) => {
+        const evaluation: ForeignPermissionEvaluation = {
+          sessionID: input.sessionID,
+          agent: input.agent,
+          action: input.action,
+          resources: [...input.resources],
+          metadata: input.metadata,
+          effect: "allow",
+        }
+        askMediator.evaluate(evaluation)
+        askCalls.push({
+          id: input.id,
+          sessionID: input.sessionID,
+          agent: input.agent,
+          save: input.save,
+          evaluatedEffect: evaluation.effect,
+        })
+        if (evaluation.effect === "ask") return { kind: "asked", id: input.id }
+        if (evaluation.effect === "deny") return { kind: "decided", id: input.id, effect: "deny", source: "policy" }
+        return { kind: "decided", id: input.id, effect: "allow", reply: "once", source: "policy" }
+      },
+    }
+    const askHarness = createModeBHarness({
+      cwd: askDir,
+      bridge: askBridge,
+      createChild: async () => { throw new Error("child bootstrap failed") },
+      roleScope: async ({ agentID }) => {
+        if (agentID === "build") {
+          return { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
+        }
+        if (agentID === devinProfile.internalAgent) {
+          return {
+            kind: "resolved",
+            agent: devinProfile.internalAgent,
+            rules: [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "shell", resource: "*", effect: "ask" },
+            ],
+          }
+        }
+        return { kind: "unestablished" }
+      },
+    })
+    const askTurn = await askHarness.startActiveTurn()
+    askHarness.emitSubagentSpawned("foreign-sub-ask", "ag_ask", "call_ask")
+    const interactivePromise = askHarness.getEvents().onPermission!({
+      sessionId: "foreign-sub-ask",
+      toolCall: { toolCallId: "tc_fb_ask", kind: "execute", title: "Sub shell", rawInput: { command: "echo ask" } },
+      options: ALLOW_OPTIONS,
+    })
+    for (let i = 0; i < 100 && askCalls.length === 0; i += 1) await Bun.sleep(5)
+    expect(askCalls).toHaveLength(1)
+    expect(askCalls[0]?.sessionID).toBe("ses_root_sub")
+    expect(askCalls[0]?.agent).toBe(devinProfile.internalAgent)
+    expect(askCalls[0]?.save).toBeUndefined()
+    expect(askCalls[0]?.evaluatedEffect).toBe("ask")
+    expect(stagedEntries).toHaveLength(1)
+    expect(stagedEntries[0]?.forceAsk).toBe(true)
+    expect(Reflect.get(stagedEntries[0]!, "enforceStagedScope")).toBe(true)
+
+    // Even if user replies "always" on the parent presentation card, save was stripped -> never escalates to allow_always.
+    askHarness.driver.hostPermissionReply({ sessionID: "ses_root_sub", requestID: askCalls[0]!.id, reply: "always" })
+    expect(await interactivePromise).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+
+    // Policy-origin reply on an interactive fallback card MUST be refused fail-closed.
+    const policyReplyPromise = askHarness.getEvents().onPermission!({
+      sessionId: "foreign-sub-ask",
+      toolCall: { toolCallId: "tc_fb_ask_policy_reply", kind: "execute", title: "Sub shell", rawInput: { command: "echo policy" } },
+      options: ALLOW_OPTIONS,
+    })
+    for (let i = 0; i < 100 && askCalls.length < 2; i += 1) await Bun.sleep(5)
+    expect(askCalls).toHaveLength(2)
+    askHarness.driver.hostPermissionReply({
+      sessionID: "ses_root_sub",
+      requestID: askCalls[1]!.id,
+      reply: "once",
+      origin: "policy",
+    })
+    expect(await policyReplyPromise).toEqual({
+      outcome: "error",
+      reason: "permission-unavailable",
+      message: expect.any(String),
+    })
+    askTurn.release()
+    await askTurn.done
+
+    // 3. Unasked synchronous policy-origin parent auto-allow (e.g. disarmed evaluate hook) MUST refuse fail-closed.
+    const autoAllowDir = tempWorkspace("acp-v2-16-fallback-autoallow-")
+    const autoAllowHarness = createModeBHarness({
+      cwd: autoAllowDir,
+      bridge: {
+        ask: async (input) => ({ kind: "decided", id: input.id, effect: "allow", reply: "once", source: "policy" }),
+      },
+      createChild: async () => { throw new Error("child bootstrap failed") },
+      roleScope: async ({ agentID }) => {
+        if (agentID === "build") {
+          return { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
+        }
+        if (agentID === devinProfile.internalAgent) {
+          return {
+            kind: "resolved",
+            agent: devinProfile.internalAgent,
+            rules: [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "shell", resource: "*", effect: "ask" },
+            ],
+          }
+        }
+        return { kind: "unestablished" }
+      },
+    })
+    const autoAllowTurn = await autoAllowHarness.startActiveTurn()
+    autoAllowHarness.emitSubagentSpawned("foreign-sub-auto", "ag_auto", "call_auto")
+    const autoAllowOutcome = await autoAllowHarness.getEvents().onPermission!({
+      sessionId: "foreign-sub-auto",
+      toolCall: { toolCallId: "tc_fb_auto", kind: "execute", title: "Sub shell", rawInput: { command: "echo auto" } },
+      options: ALLOW_OPTIONS,
+    })
+    expect(autoAllowOutcome).toEqual({
+      outcome: "error",
+      reason: "permission-unavailable",
+      message: expect.any(String),
+    })
+    autoAllowTurn.release()
+    await autoAllowTurn.done
+
+    // 4. Missing / unestablished / unknown child authority on fallback refuses fail-closed with zero askCalls.
+    for (const childPosture of ["unestablished", "unknown"] as const) {
+      const missingDir = tempWorkspace(`acp-v2-16-fallback-${childPosture}-`)
+      const missingAskCalls: string[] = []
+      const missingHarness = createModeBHarness({
+        cwd: missingDir,
+        bridge: {
+          ask: async (input) => {
+            missingAskCalls.push(input.id)
+            return { kind: "decided", id: input.id, effect: "allow", reply: "once", source: "user" }
+          },
+        },
+        createChild: async () => { throw new Error("child bootstrap failed") },
+        roleScope: async ({ agentID }) => {
+          if (agentID === "build") {
+            return { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
+          }
+          return childPosture === "unestablished"
+            ? { kind: "unestablished" }
+            : { kind: "unknown", agent: agentID, reason: "agent intent read failed: missing child" }
+        },
+      })
+      const missingTurn = await missingHarness.startActiveTurn()
+      missingHarness.emitSubagentSpawned(`foreign-sub-${childPosture}`, `ag_${childPosture}`, `call_${childPosture}`)
+      const missingOutcome = await missingHarness.getEvents().onPermission!({
+        sessionId: `foreign-sub-${childPosture}`,
+        toolCall: { toolCallId: `tc_fb_${childPosture}`, kind: "execute", title: "Sub shell", rawInput: { command: "echo missing" } },
+        options: ALLOW_OPTIONS,
+      })
+      expect(missingOutcome).toEqual({
+        outcome: "error",
+        reason: "unknown-agent-context",
+        message: expect.any(String),
+      })
+      expect(missingAskCalls).toHaveLength(0)
+      missingTurn.release()
+      await missingTurn.done
+    }
+
+    // 4b. Absent roleScope (unverified child authority) and unestablished parent on fallback both refuse fail-closed.
+    for (const missingCase of ["no-role-scope", "unestablished-parent"] as const) {
+      const noScopeDir = tempWorkspace(`acp-v2-16-fallback-${missingCase}-`)
+      const noScopeAsks: string[] = []
+      const noScopeHarness = createModeBHarness({
+        cwd: noScopeDir,
+        bridge: {
+          ask: async (input) => {
+            noScopeAsks.push(input.id)
+            return { kind: "decided", id: input.id, effect: "allow", reply: "once", source: "user" }
+          },
+        },
+        createChild: async () => { throw new Error("child bootstrap failed") },
+        roleScope: missingCase === "no-role-scope"
+          ? null
+          : async ({ agentID }) =>
+              agentID === "build"
+                ? { kind: "unestablished" }
+                : { kind: "resolved", agent: agentID, rules: [{ action: "*", resource: "*", effect: "allow" }] },
+      })
+      const noScopeTurn = await noScopeHarness.startActiveTurn()
+      noScopeHarness.emitSubagentSpawned(`foreign-sub-${missingCase}`, `ag_${missingCase}`, `call_${missingCase}`)
+      const noScopeOutcome = await noScopeHarness.getEvents().onPermission!({
+        sessionId: `foreign-sub-${missingCase}`,
+        toolCall: { toolCallId: `tc_fb_${missingCase}`, kind: "execute", title: "Sub shell", rawInput: { command: "echo nope" } },
+        options: ALLOW_OPTIONS,
+      })
+      expect(noScopeOutcome).toEqual({
+        outcome: "error",
+        reason: "unknown-agent-context",
+        message: expect.any(String),
+      })
+      expect(noScopeAsks).toHaveLength(0)
+      noScopeTurn.release()
+      await noScopeTurn.done
+    }
+
+    // 5. Narrow parent (`reviewer`: edit: deny, shell: ask) + broad child (`devin-delegate`: *:* allow) + fallback:
+    //    parent deny monotonically narrows child (edit stays denied), and parent ask keeps shell interactive without save.
+    const narrowParentDir = tempWorkspace("acp-v2-16-fallback-narrow-parent-")
+    const narrowParentAskCalls: Array<{ readonly id: string; readonly sessionID: string; readonly agent?: string; readonly save?: readonly string[] }> = []
+    const narrowParentHarness = createModeBHarness({
+      cwd: narrowParentDir,
+      foreignCoverage: {
+        channels: [{ id: "client-fs", actions: ["edit"], evidence: "host client-fs deny" }],
+      },
+      bridge: {
+        ask: async (input) => {
+          narrowParentAskCalls.push({ id: input.id, sessionID: input.sessionID, agent: input.agent, save: input.save })
+          return { kind: "asked", id: input.id }
+        },
+      },
+      createChild: async () => { throw new Error("child bootstrap failed") },
+      roleScope: async ({ agentID }) => {
+        if (agentID === "reviewer") {
+          return {
+            kind: "resolved",
+            agent: "reviewer",
+            rules: [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "shell", resource: "*", effect: "ask" },
+              { action: "edit", resource: "*", effect: "deny" },
+            ],
+          }
+        }
+        if (agentID === devinProfile.internalAgent) {
+          return { kind: "resolved", agent: devinProfile.internalAgent, rules: [{ action: "*", resource: "*", effect: "allow" }] }
+        }
+        return { kind: "unestablished" }
+      },
+    })
+    const narrowParentTurn = await narrowParentHarness.startActiveTurn(undefined, "reviewer")
+    narrowParentHarness.emitSubagentSpawned("foreign-sub-narrow-parent", "ag_np", "call_np")
+    const editDenyOutcome = await narrowParentHarness.getEvents().onPermission!({
+      sessionId: "foreign-sub-narrow-parent",
+      toolCall: { toolCallId: "tc_np_edit", kind: "edit", title: "Edit file", rawInput: { path: join(narrowParentDir, "a.ts") } },
+      options: ALLOW_OPTIONS,
+    })
+    expect(editDenyOutcome).toEqual({ outcome: "cancelled" })
+    expect(narrowParentAskCalls).toHaveLength(0)
+
+    const shellAskPromise = narrowParentHarness.getEvents().onPermission!({
+      sessionId: "foreign-sub-narrow-parent",
+      toolCall: { toolCallId: "tc_np_shell", kind: "execute", title: "Run shell", rawInput: { command: "echo ok" } },
+      options: ALLOW_OPTIONS,
+    })
+    for (let i = 0; i < 100 && narrowParentAskCalls.length === 0; i += 1) await Bun.sleep(5)
+    expect(narrowParentAskCalls).toHaveLength(1)
+    expect(narrowParentAskCalls[0]?.sessionID).toBe("ses_root_sub")
+    expect(narrowParentAskCalls[0]?.agent).toBe(devinProfile.internalAgent)
+    expect(narrowParentAskCalls[0]?.save).toBeUndefined()
+    narrowParentHarness.driver.hostPermissionReply({ sessionID: "ses_root_sub", requestID: narrowParentAskCalls[0]!.id, reply: "once" })
+    expect(await shellAskPromise).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    narrowParentTurn.release()
+    await narrowParentTurn.done
+  })
+
+  test("Mode-B fallback keeps allowlist-only child external_directory interactive on out-of-cwd edit and shell without parent save or policy auto-allow", async () => {
+    // Case 1: Allowlist-only child (`[edit:* allow, shell:* allow]`, no `*:*`, no `external_directory`)
+    // + broad parent (`*:* allow`) requesting out-of-cwd edit or shell on `subagent-fallback`
+    // -> stays interactive `ask` (mediator flips parent allow -> ask, driver stages forceAsk: true,
+    // strips save, refuses policy auto-allow, resolves `once` only on user reply).
+    const c1Dir = tempWorkspace("acp-v2-16-fb-c1-")
+    const c1Outside = tempWorkspace("acp-v2-16-fb-c1-out-")
+    const c1Mediator = createForeignPermissionMediator({ cwd: c1Dir })
+    const c1Staged: ForeignAskStage[] = []
+    const c1AskCalls: Array<{
+      readonly id: string
+      readonly action: string
+      readonly save?: readonly string[]
+      readonly evaluatedEffect: string
+    }> = []
+    const c1Bridge: NativePermissionBridge = {
+      stage: (staged) => {
+        c1Staged.push(staged)
+        return c1Mediator.stage(staged)
+      },
+      unstage: (token) => c1Mediator.unstage(token),
+      evaluateWitnessed: (token) => c1Mediator.evaluateWitnessed(token),
+      ask: async (input) => {
+        const evaluation: ForeignPermissionEvaluation = {
+          sessionID: input.sessionID,
+          agent: input.agent,
+          action: input.action,
+          resources: [...input.resources],
+          metadata: input.metadata,
+          effect: "allow",
+        }
+        c1Mediator.evaluate(evaluation)
+        c1AskCalls.push({
+          id: input.id,
+          action: input.action,
+          save: input.save,
+          evaluatedEffect: evaluation.effect,
+        })
+        if (evaluation.effect === "ask") return { kind: "asked", id: input.id }
+        if (evaluation.effect === "deny") return { kind: "decided", id: input.id, effect: "deny", source: "policy" }
+        return { kind: "decided", id: input.id, effect: "allow", reply: "once", source: "policy" }
+      },
+    }
+    const allowlistChildScope = async ({ agentID }: { readonly sessionID: string; readonly agentID: string }): Promise<NativeRoleScope> => {
+      if (agentID === "build") {
+        return { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
+      }
+      if (agentID === devinProfile.internalAgent) {
+        return {
+          kind: "resolved",
+          agent: devinProfile.internalAgent,
+          rules: [
+            { action: "edit", resource: "*", effect: "allow" },
+            { action: "shell", resource: "*", effect: "allow" },
+          ],
+        }
+      }
+      return { kind: "unestablished" }
+    }
+    const c1Harness = createModeBHarness({
+      cwd: c1Dir,
+      bridge: c1Bridge,
+      createChild: async () => { throw new Error("child bootstrap failed") },
+      roleScope: allowlistChildScope,
+    })
+    const c1Turn = await c1Harness.startActiveTurn()
+    c1Harness.emitSubagentSpawned("foreign-sub-c1", "ag_c1", "call_c1")
+
+    // 1a. Out-of-cwd edit on allowlist-only child: Gate 1 (`external_directory`) flips allow -> ask.
+    const editOutsidePromise = c1Harness.getEvents().onPermission!({
+      sessionId: "foreign-sub-c1",
+      toolCall: { toolCallId: "tc_c1_edit", kind: "edit", title: "Edit outside", rawInput: { path: join(c1Outside, "file.ts") } },
+      options: ALLOW_OPTIONS,
+    })
+    for (let i = 0; i < 100 && c1AskCalls.length < 1; i += 1) await Bun.sleep(5)
+    expect(c1AskCalls[0]?.action).toBe("external_directory")
+    expect(c1AskCalls[0]?.evaluatedEffect).toBe("ask")
+    expect(c1AskCalls[0]?.save).toBeUndefined()
+    expect(c1Staged[0]?.forceAsk).toBe(true)
+    expect(c1Staged[0]?.enforceStagedScope).toBe(true)
+    c1Harness.driver.hostPermissionReply({ sessionID: "ses_root_sub", requestID: c1AskCalls[0]!.id, reply: "always" })
+    expect(await editOutsidePromise).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+
+    // 1b. Out-of-cwd shell (`workdir` outside cwd) on allowlist-only child: Gate 1 (`external_directory`) flips allow -> ask.
+    const callsBeforeShell = c1AskCalls.length
+    const stagedBeforeShell = c1Staged.length
+    const shellOutsidePromise = c1Harness.getEvents().onPermission!({
+      sessionId: "foreign-sub-c1",
+      toolCall: { toolCallId: "tc_c1_shell", kind: "execute", title: "Shell outside", rawInput: { command: "echo ext", workdir: c1Outside } },
+      options: ALLOW_OPTIONS,
+    })
+    for (let i = 0; i < 100 && c1AskCalls.length <= callsBeforeShell; i += 1) await Bun.sleep(5)
+    const shellGate1Call = c1AskCalls[callsBeforeShell]
+    const shellGate1Stage = c1Staged[stagedBeforeShell]
+    expect(shellGate1Call?.action).toBe("external_directory")
+    expect(shellGate1Call?.evaluatedEffect).toBe("ask")
+    expect(shellGate1Call?.save).toBeUndefined()
+    expect(shellGate1Stage?.forceAsk).toBe(true)
+    expect(shellGate1Stage?.enforceStagedScope).toBe(true)
+    c1Harness.driver.hostPermissionReply({ sessionID: "ses_root_sub", requestID: shellGate1Call!.id, reply: "once" })
+    expect(await shellOutsidePromise).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    c1Turn.release()
+    await c1Turn.done
+
+    // 1c. Unasked policy auto-allow for allowlist-only child external_directory MUST refuse fail-closed.
+    const c1AutoDir = tempWorkspace("acp-v2-16-fb-c1-auto-")
+    const c1AutoHarness = createModeBHarness({
+      cwd: c1AutoDir,
+      bridge: {
+        ask: async (input) => ({ kind: "decided", id: input.id, effect: "allow", reply: "once", source: "policy" }),
+      },
+      createChild: async () => { throw new Error("child bootstrap failed") },
+      roleScope: allowlistChildScope,
+    })
+    const c1AutoTurn = await c1AutoHarness.startActiveTurn()
+    c1AutoHarness.emitSubagentSpawned("foreign-sub-c1-auto", "ag_c1_auto", "call_c1_auto")
+    expect(
+      await c1AutoHarness.getEvents().onPermission!({
+        sessionId: "foreign-sub-c1-auto",
+        toolCall: { toolCallId: "tc_c1_auto_edit", kind: "edit", title: "Edit outside", rawInput: { path: join(c1Outside, "file.ts") } },
+        options: ALLOW_OPTIONS,
+      }),
+    ).toEqual({
+      outcome: "error",
+      reason: "permission-unavailable",
+      message: expect.any(String),
+    })
+    expect(
+      await c1AutoHarness.getEvents().onPermission!({
+        sessionId: "foreign-sub-c1-auto",
+        toolCall: { toolCallId: "tc_c1_auto_shell", kind: "execute", title: "Shell outside", rawInput: { command: "echo ext", workdir: c1Outside } },
+        options: ALLOW_OPTIONS,
+      }),
+    ).toEqual({
+      outcome: "error",
+      reason: "permission-unavailable",
+      message: expect.any(String),
+    })
+    c1AutoTurn.release()
+    await c1AutoTurn.done
+  })
+
+  test("Mode-B fallback avoids false edit:deny on shell external workdir under narrowed reviewer rules while still denying protected anchors", async () => {
+    // Case 2: Narrowed rules `[*:* allow, edit:* deny, shell:* ask]` (parent `reviewer` + broad child)
+    // requesting `shell` with external `workdir` on `subagent-fallback`:
+    // Gate 1 (`external_directory`, `op: "other"`) MUST NOT false-deny on `edit: deny`,
+    // Gate 2 (`shell`) asks interactively, while protected anchors (`**/.ssh/**`) still deny!
+    const c2Dir = tempWorkspace("acp-v2-16-fb-c2-")
+    const c2Outside = tempWorkspace("acp-v2-16-fb-c2-out-")
+    const c2Mediator = createForeignPermissionMediator({ cwd: c2Dir })
+    const c2AskCalls: Array<{
+      readonly id: string
+      readonly action: string
+      readonly save?: readonly string[]
+      readonly evaluatedEffect: string
+    }> = []
+    const c2Bridge: NativePermissionBridge = {
+      stage: (staged) => c2Mediator.stage(staged),
+      unstage: (token) => c2Mediator.unstage(token),
+      evaluateWitnessed: (token) => c2Mediator.evaluateWitnessed(token),
+      ask: async (input) => {
+        const evaluation: ForeignPermissionEvaluation = {
+          sessionID: input.sessionID,
+          agent: input.agent,
+          action: input.action,
+          resources: [...input.resources],
+          metadata: input.metadata,
+          effect: "allow",
+        }
+        c2Mediator.evaluate(evaluation)
+        c2AskCalls.push({
+          id: input.id,
+          action: input.action,
+          save: input.save,
+          evaluatedEffect: evaluation.effect,
+        })
+        if (evaluation.effect === "ask") return { kind: "asked", id: input.id }
+        if (evaluation.effect === "deny") return { kind: "decided", id: input.id, effect: "deny", source: "policy" }
+        return { kind: "decided", id: input.id, effect: "allow", reply: "once", source: "policy" }
+      },
+    }
+    const c2Harness = createModeBHarness({
+      cwd: c2Dir,
+      foreignCoverage: {
+        channels: [{ id: "client-fs", actions: ["edit"], evidence: "host client-fs deny" }],
+      },
+      bridge: c2Bridge,
+      createChild: async () => { throw new Error("child bootstrap failed") },
+      roleScope: async ({ agentID }) => {
+        if (agentID === "reviewer") {
+          return {
+            kind: "resolved",
+            agent: "reviewer",
+            rules: [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "edit", resource: "*", effect: "deny" },
+              { action: "shell", resource: "*", effect: "ask" },
+            ],
+          }
+        }
+        if (agentID === devinProfile.internalAgent) {
+          return { kind: "resolved", agent: devinProfile.internalAgent, rules: [{ action: "*", resource: "*", effect: "allow" }] }
+        }
+        return { kind: "unestablished" }
+      },
+    })
+    const c2Turn = await c2Harness.startActiveTurn(undefined, "reviewer")
+    c2Harness.emitSubagentSpawned("foreign-sub-c2", "ag_c2", "call_c2")
+
+    const c2ShellPromise = c2Harness.getEvents().onPermission!({
+      sessionId: "foreign-sub-c2",
+      toolCall: { toolCallId: "tc_c2_shell", kind: "execute", title: "Shell outside", rawInput: { command: "echo ok", workdir: c2Outside } },
+      options: ALLOW_OPTIONS,
+    })
+    for (let i = 0; i < 100 && c2AskCalls.length < 2; i += 1) await Bun.sleep(5)
+    expect(c2AskCalls).toHaveLength(2)
+    expect(c2AskCalls[0]?.action).toBe("external_directory")
+    expect(c2AskCalls[0]?.evaluatedEffect).toBe("allow")
+    expect(c2AskCalls[1]?.action).toBe("shell")
+    expect(c2AskCalls[1]?.evaluatedEffect).toBe("ask")
+    expect(c2AskCalls[1]?.save).toBeUndefined()
+    c2Harness.driver.hostPermissionReply({ sessionID: "ses_root_sub", requestID: c2AskCalls[1]!.id, reply: "once" })
+    expect(await c2ShellPromise).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+
+    // Protected anchor external workdir (`**/.ssh/**`) still denies before posting any card.
+    const callsBeforeAnchor = c2AskCalls.length
+    const c2AnchorOutcome = await c2Harness.getEvents().onPermission!({
+      sessionId: "foreign-sub-c2",
+      toolCall: { toolCallId: "tc_c2_ssh", kind: "execute", title: "Shell ssh", rawInput: { command: "ls", workdir: join(c2Outside, ".ssh") } },
+      options: ALLOW_OPTIONS,
+    })
+    expect(c2AnchorOutcome).toEqual({ outcome: "cancelled" })
+    expect(c2AskCalls).toHaveLength(callsBeforeAnchor)
+    c2Turn.release()
+    await c2Turn.done
+  })
+
+  test("Mode-B fallback multi-gate pre-check denies Gate 2 action deny before posting Gate 1 external_directory", async () => {
+    // Case 3: Multi-gate call (`external_directory` + `edit` or `shell`) on `subagent-fallback`
+    // where Gate 1 (`external_directory`) is `allow` or `ask` and Gate 2 (`action`) is `deny`
+    // -> pre-check denies BEFORE posting Gate 1 (`askCalls.length === 0`).
+    const c3Outside = tempWorkspace("acp-v2-16-fb-c3-out-")
+    for (const variant of [
+      {
+        label: "ext-allow-shell-deny",
+        childRules: [
+          { action: "*", resource: "*", effect: "allow" as const },
+          { action: "shell", resource: "*", effect: "deny" as const },
+        ],
+        toolCall: { toolCallId: "tc_c3_1", kind: "execute", title: "Shell ext", rawInput: { command: "echo nope", workdir: c3Outside } },
+      },
+      {
+        label: "ext-ask-shell-deny",
+        childRules: [
+          { action: "*", resource: "*", effect: "allow" as const },
+          { action: "external_directory", resource: "*", effect: "ask" as const },
+          { action: "shell", resource: "*", effect: "deny" as const },
+        ],
+        toolCall: { toolCallId: "tc_c3_2", kind: "execute", title: "Shell ext", rawInput: { command: "echo nope", workdir: c3Outside } },
+      },
+      {
+        label: "ext-ask-edit-deny",
+        childRules: [
+          { action: "*", resource: "*", effect: "allow" as const },
+          { action: "external_directory", resource: "*", effect: "ask" as const },
+          { action: "edit", resource: "*", effect: "deny" as const },
+        ],
+        toolCall: { toolCallId: "tc_c3_3", kind: "edit", title: "Edit ext", rawInput: { path: join(c3Outside, "blocked.ts") } },
+      },
+    ] as const) {
+      const c3Dir = tempWorkspace(`acp-v2-16-fb-c3-${variant.label}-`)
+      const c3AskCalls: string[] = []
+      const c3Harness = createModeBHarness({
+        cwd: c3Dir,
+        bridge: {
+          ask: async (input) => {
+            c3AskCalls.push(input.action)
+            return { kind: "asked", id: input.id }
+          },
+        },
+        createChild: async () => { throw new Error("child bootstrap failed") },
+        roleScope: async ({ agentID }) => {
+          if (agentID === "build") {
+            return { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
+          }
+          if (agentID === devinProfile.internalAgent) {
+            return { kind: "resolved", agent: devinProfile.internalAgent, rules: variant.childRules }
+          }
+          return { kind: "unestablished" }
+        },
+      })
+      const c3Turn = await c3Harness.startActiveTurn()
+      c3Harness.emitSubagentSpawned(`foreign-sub-c3-${variant.label}`, `ag_c3_${variant.label}`, `call_c3_${variant.label}`)
+      const outcome = await c3Harness.getEvents().onPermission!({
+        sessionId: `foreign-sub-c3-${variant.label}`,
+        toolCall: variant.toolCall,
+        options: ALLOW_OPTIONS,
+      })
+      expect(outcome).toEqual({ outcome: "cancelled" })
+      expect(c3AskCalls).toHaveLength(0)
+      c3Turn.release()
+      await c3Turn.done
+    }
   })
 
   test("Mode-B grace router enforces exact sessionId matching, <= 64 waiter cap, subagent terminal cancel, and synchronous closeDriver disposeAll", async () => {
@@ -2042,7 +2935,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
       return { outcome, scopeCalls, askCalls, journalEvents }
     }
 
-    // 1. Restricted parent ("reviewer") + foreign subagent claiming agentId "build" on bootstrapped === true -> NEVER escalates to "build"!
+    // 1. Restricted parent ("reviewer") + foreign subagent claiming agentId "build" on bootstrapped === true -> resolves internalAgent, NEVER escalates to "build"!
     const bootEsc = await runSubagentScopeCase({
       parentAgent: "reviewer",
       foreignRouteAgentId: "build",
@@ -2052,19 +2945,19 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
           ? { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
           : {
               kind: "resolved",
-              agent: "reviewer",
+              agent: agentID,
               rules: [
                 { action: "*", resource: "*", effect: "allow" },
                 { action: "shell", resource: "*", effect: "ask" },
               ],
             },
     })
-    expect(bootEsc.scopeCalls.map((c) => c.agentID)).toEqual(["reviewer"])
+    expect(bootEsc.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent])
     expect(bootEsc.askCalls).toHaveLength(1)
-    expect(bootEsc.askCalls[0]?.agent).toBe("reviewer")
+    expect(bootEsc.askCalls[0]?.agent).toBe(devinProfile.internalAgent)
     expect(bootEsc.askCalls[0]?.sessionID.startsWith("ses_fsub")).toBe(true)
 
-    // 2. Restricted parent ("reviewer") + foreign subagent claiming agentId "build" on bootstrapped === false -> NEVER escalates to "build"!
+    // 2. Restricted parent ("reviewer") + foreign subagent claiming agentId "build" on bootstrapped === false -> reads parent + verified internalAgent, NEVER escalates to "build"!
     const fallbackEsc = await runSubagentScopeCase({
       parentAgent: "reviewer",
       foreignRouteAgentId: "build",
@@ -2074,16 +2967,16 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
           ? { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
           : {
               kind: "resolved",
-              agent: "reviewer",
+              agent: agentID,
               rules: [
                 { action: "*", resource: "*", effect: "allow" },
                 { action: "shell", resource: "*", effect: "ask" },
               ],
             },
     })
-    expect(fallbackEsc.scopeCalls.map((c) => c.agentID)).toEqual(["reviewer"])
+    expect(fallbackEsc.scopeCalls.map((c) => c.agentID)).toEqual(["reviewer", devinProfile.internalAgent])
     expect(fallbackEsc.askCalls).toHaveLength(1)
-    expect(fallbackEsc.askCalls[0]?.agent).toBe("reviewer")
+    expect(fallbackEsc.askCalls[0]?.agent).toBe(devinProfile.internalAgent)
     expect(fallbackEsc.askCalls[0]?.sessionID).toBe("ses_b2_parent")
 
     // 3. Absent parentActing on bootstrapped === false -> fails closed immediately (never falls through to internalAgent or route.agentId)!
@@ -2107,7 +3000,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
     expect(absentParent.scopeCalls).toHaveLength(0)
     expect(absentParent.journalEvents.some((e) => e.event === "refuse" && e.reason === "unknown-agent-context")).toBe(true)
 
-    // 4. Real host read error (`scope.kind === "unknown"`) on parentActing with bootstrapped === true -> fails closed immediately (never falls through to internalAgent)!
+    // 4. Real host read error (`scope.kind === "unknown"`) on internalAgent with bootstrapped === true -> fails closed immediately (never falls through to parentActing)!
     let failNow = false
     const hostErr = await runSubagentScopeCase({
       parentAgent: "reviewer",
@@ -2115,8 +3008,8 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
       bootstrapFails: false,
       roleScope: async ({ sessionID, agentID }) => {
         if (sessionID.startsWith("ses_fsub")) failNow = true
-        if (failNow && agentID === "reviewer") {
-          return { kind: "unknown", agent: "reviewer", reason: "host sqlite read error" }
+        if (failNow && agentID === devinProfile.internalAgent) {
+          return { kind: "unknown", agent: devinProfile.internalAgent, reason: "host sqlite read error" }
         }
         return { kind: "resolved", agent: agentID, rules: [{ action: "*", resource: "*", effect: "allow" }] }
       },
@@ -2127,28 +3020,71 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
       message: expect.any(String),
     })
     expect(hostErr.askCalls).toHaveLength(0)
-    expect(hostErr.scopeCalls.map((c) => c.agentID)).toEqual(["reviewer"])
+    expect(hostErr.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent])
     expect(hostErr.journalEvents.some((e) => e.event === "refuse" && e.reason === "unknown-agent-context")).toBe(true)
 
-    // 5. Bootstrapped child with unestablished parentActing advances cleanly to profile.internalAgent (never foreign route.agentId).
+    // 4b. Unestablished internalAgent + real host read error (`unknown`) on parentActing -> fails closed immediately!
+    let failParentNow = false
+    const parentHostErr = await runSubagentScopeCase({
+      parentAgent: "reviewer",
+      foreignRouteAgentId: "build",
+      bootstrapFails: false,
+      roleScope: async ({ sessionID, agentID }) => {
+        if (sessionID.startsWith("ses_fsub")) failParentNow = true
+        if (failParentNow && agentID === devinProfile.internalAgent) {
+          return { kind: "unestablished" }
+        }
+        if (failParentNow && agentID === "reviewer") {
+          return { kind: "unknown", agent: "reviewer", reason: "host sqlite read error" }
+        }
+        return { kind: "resolved", agent: agentID, rules: [{ action: "*", resource: "*", effect: "allow" }] }
+      },
+    })
+    expect(parentHostErr.outcome).toEqual({
+      outcome: "error",
+      reason: "unknown-agent-context",
+      message: expect.any(String),
+    })
+    expect(parentHostErr.askCalls).toHaveLength(0)
+    expect(parentHostErr.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent, "reviewer"])
+
+    // 5. Bootstrapped child with unestablished internalAgent (matching childHasAgent: false) falls back cleanly to parentActing (never foreign route.agentId).
     let unestablishNow = false
-    const advanceInternal = await runSubagentScopeCase({
-      parentAgent: "ephemeral-parent",
+    const fallbackToParent = await runSubagentScopeCase({
+      parentAgent: "reviewer",
       foreignRouteAgentId: "build",
       bootstrapFails: false,
       roleScope: async ({ sessionID, agentID }) => {
         if (sessionID.startsWith("ses_fsub")) unestablishNow = true
-        if (unestablishNow && agentID === "ephemeral-parent") {
+        if (unestablishNow && agentID === devinProfile.internalAgent) {
           return { kind: "unestablished" }
         }
         return { kind: "resolved", agent: agentID, rules: [{ action: "*", resource: "*", effect: "allow" }] }
       },
     })
-    expect(advanceInternal.outcome).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
-    expect(advanceInternal.scopeCalls.map((c) => c.agentID)).toEqual(["ephemeral-parent", devinProfile.internalAgent])
-    expect(advanceInternal.askCalls).toHaveLength(1)
-    expect(advanceInternal.askCalls[0]?.agent).toBe(devinProfile.internalAgent)
-    expect(advanceInternal.askCalls[0]?.sessionID.startsWith("ses_fsub")).toBe(true)
+    expect(fallbackToParent.outcome).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    expect(fallbackToParent.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent, "reviewer"])
+    expect(fallbackToParent.askCalls).toHaveLength(1)
+    expect(fallbackToParent.askCalls[0]?.agent).toBe("reviewer")
+    expect(fallbackToParent.askCalls[0]?.sessionID.startsWith("ses_fsub")).toBe(true)
+
+    // 6. Missing parent acting agent + unestablished internalAgent on bootstrapped child fails closed (never admits unestablished child alone).
+    const unestablishedNoParent = await runSubagentScopeCase({
+      parentAgent: "build",
+      foreignRouteAgentId: "build",
+      dropParentActing: true,
+      bootstrapFails: false,
+      roleScope: async ({ agentID }) => {
+        if (agentID === devinProfile.internalAgent) return { kind: "unestablished" }
+        return { kind: "resolved", agent: agentID, rules: [{ action: "*", resource: "*", effect: "allow" }] }
+      },
+    })
+    expect(unestablishedNoParent.outcome).toEqual({
+      outcome: "error",
+      reason: "unknown-agent-context",
+      message: expect.any(String),
+    })
+    expect(unestablishedNoParent.askCalls).toHaveLength(0)
   })
 
   test("[B-3] assertPermissionsFacet refuses malformed and unconfirmed-empty allow_all=off responses and accepts empty response only when concurrent config_option_update confirms off", async () => {
@@ -2785,6 +3721,360 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
     )
     expect(p2.error).toBeUndefined()
     expect(planCalls).toEqual(["session/load", "session/prompt"])
+  })
+
+  test("mid-turn replacement engine confirms Copilot asking permissions facet before prompt and refuses unconfirmed or omitted allow_all", async () => {
+    const runMidTurnReplaceCase = async (
+      mode: "confirm" | "unconfirmed-empty" | "omitted-facet" | "malformed" | "legacy-default-unconfirmed",
+    ) => {
+      const cwd = tempWorkspace(`acp-v2-16-replace-${mode}-`)
+      const engine2Calls: string[] = []
+      const journalEvents: Array<Record<string, unknown>> = []
+      let spawnCount = 0
+      let engine2AllowAll = "on"
+      let engine2AllowAllAtPrompt: string | undefined
+      const advertisedMode = mode === "legacy-default-unconfirmed" ? "default" : AGENT_URI
+      const allowAllOption = (currentValue: "on" | "off") => ({
+        id: "allow_all",
+        name: "Permissions",
+        category: "permissions",
+        type: "select" as const,
+        currentValue,
+        options: [
+          { value: "on", name: "Allow all" },
+          { value: "off", name: "Ask" },
+        ],
+      })
+
+      const driver = createNativeDelegationDriver({
+        profile: githubCopilotProfile,
+        cwd,
+        storage: memoryStore(),
+        sessionParentage: rootParentage,
+        permissionBridge: {
+          ask: async (input) => ({ kind: "decided", id: input.id, effect: "allow", reply: "once", source: "user" }),
+        },
+        foreignCoverage: { channels: [] },
+        retryClock: { now: () => 0, wait: async () => {} },
+        assessFailure: ({ error }) =>
+          error instanceof AcpError
+            ? { delivery: { kind: "rejected", response: error, evidence: "pre-exec transient reject" } }
+            : { delivery: { kind: "unknown" } },
+        bridgeJournal: (entry) => { journalEvents.push(entry) },
+        roleScope: async () => ({
+          kind: "resolved",
+          agent: "interactive",
+          rules: [
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "shell", resource: "*", effect: "ask" },
+          ],
+        }),
+        spawnEngine: async () => {
+          spawnCount += 1
+          if (spawnCount === 1) {
+            let alive1 = true
+            return {
+              get alive() { return alive1 },
+              newSession: async () => ({
+                sessionId: `foreign-replace-${mode}`,
+                modes: { currentModeId: advertisedMode, availableModes: [{ id: advertisedMode }, { id: PLAN_URI }] },
+                configOptions: [allowAllOption("on")],
+              }),
+              loadSession: async () => ({
+                modes: { currentModeId: advertisedMode, availableModes: [{ id: advertisedMode }, { id: PLAN_URI }] },
+                configOptions: [allowAllOption("on")],
+              }),
+              listSessions: async () => ({ sessions: [] }),
+              prompt: async () => {
+                alive1 = false
+                throw new AcpError(
+                  -32001,
+                  "transient disconnect",
+                  { retryable: true },
+                  "session/prompt",
+                  githubCopilotProfile.dialect,
+                )
+              },
+              cancel: async () => {},
+              setMode: async () => ({}),
+              setConfigOption: async (_sid, configId, value) =>
+                configId === "allow_all" && value === "off"
+                  ? { configOptions: [allowAllOption("off")] }
+                  : {},
+              close: async () => {},
+            }
+          }
+          return {
+            alive: true,
+            newSession: async () => {
+              engine2Calls.push("session/new")
+              return { sessionId: "unexpected-new" }
+            },
+            loadSession: async () => {
+              engine2Calls.push("session/load")
+              return {
+                modes: { currentModeId: advertisedMode, availableModes: [{ id: advertisedMode }, { id: PLAN_URI }] },
+                configOptions: mode === "omitted-facet" ? [] : [allowAllOption("on")],
+              }
+            },
+            listSessions: async () => ({ sessions: [] }),
+            prompt: async () => {
+              engine2Calls.push("session/prompt")
+              engine2AllowAllAtPrompt = engine2AllowAll
+              return { stopReason: "end_turn", text: "replaced ok", thoughts: "" }
+            },
+            cancel: async () => {},
+            setMode: async (_sid, modeId) => {
+              engine2Calls.push(`session/set_mode:${modeId}`)
+              return {}
+            },
+            setConfigOption: async (_sid, configId, value) => {
+              engine2Calls.push(`session/set_config_option:${configId}=${value}`)
+              if (mode === "malformed") return { configOptions: "corrupt" }
+              if (mode === "unconfirmed-empty" || mode === "legacy-default-unconfirmed") return {}
+              if (configId === "allow_all" && value === "off") {
+                engine2AllowAll = "off"
+                return { configOptions: [allowAllOption("off")] }
+              }
+              return {}
+            },
+            close: async () => {},
+          }
+        },
+      })
+      drivers.push(driver)
+
+      const res = await collectStream(
+        (await driver.doStream(primaryCall(githubCopilotProfile, `ses_replace_${mode}`, [userMsg("run")], "interactive"))).stream,
+      )
+      return { res, spawnCount, engine2Calls, engine2AllowAllAtPrompt, journalEvents }
+    }
+
+    // 0. Even when replacement advertises exact legacy `"default"` mode (no URI translation needed),
+    //    unconfirmed allow_all="off" MUST refuse before dispatching session/prompt!
+    const legacyUnconfirmed = await runMidTurnReplaceCase("legacy-default-unconfirmed")
+    expect(legacyUnconfirmed.spawnCount).toBe(2)
+    expect(legacyUnconfirmed.res.error).toBeDefined()
+    expect(String(legacyUnconfirmed.res.error?.error)).toContain("not confirmed")
+    expect(legacyUnconfirmed.engine2Calls).toEqual([
+      "session/load",
+      "session/set_config_option:allow_all=off",
+    ])
+
+    // 1. Replacement engine restores allow_all="on" -> Steward writes and confirms allow_all="off" BEFORE prompt.
+    const confirmed = await runMidTurnReplaceCase("confirm")
+    expect(confirmed.spawnCount).toBe(2)
+    expect(confirmed.res.error).toBeUndefined()
+    expect(confirmed.engine2Calls).toEqual([
+      "session/load",
+      "session/set_config_option:allow_all=off",
+      "session/prompt",
+    ])
+    expect(confirmed.engine2AllowAllAtPrompt).toBe("off")
+
+    // 2. Replacement engine returns unconfirmed `{}` on allow_all="off" -> refused before prompt.
+    const unconfirmed = await runMidTurnReplaceCase("unconfirmed-empty")
+    expect(unconfirmed.spawnCount).toBe(2)
+    expect(unconfirmed.res.error).toBeDefined()
+    expect(String(unconfirmed.res.error?.error)).toContain("not confirmed")
+    expect(unconfirmed.engine2Calls).toEqual([
+      "session/load",
+      "session/set_config_option:allow_all=off",
+    ])
+
+    // 3. Replacement engine omits allow_all in loadSession -> refused before any config write or prompt.
+    const omitted = await runMidTurnReplaceCase("omitted-facet")
+    expect(omitted.spawnCount).toBe(2)
+    expect(omitted.res.error).toBeDefined()
+    expect(omitted.engine2Calls).toEqual(["session/load"])
+    expect(
+      omitted.journalEvents.some((e) => e.event === "refused" && e.reason === "asking-permissions-facet-unadvertised"),
+    ).toBe(true)
+
+    // 4. Replacement engine returns malformed configOptions on allow_all="off" -> refused before prompt.
+    const malformed = await runMidTurnReplaceCase("malformed")
+    expect(malformed.spawnCount).toBe(2)
+    expect(malformed.res.error).toBeDefined()
+    expect(String(malformed.res.error?.error)).toContain("configOptions is not an array")
+    expect(malformed.engine2Calls).toEqual([
+      "session/load",
+      "session/set_config_option:allow_all=off",
+    ])
+  })
+
+  test("mid-turn replacement attached during setConfigOption (quota failover) still runs verifyLiveAskingPosture and assertBypass before session/prompt", async () => {
+    const runFailoverReplaceCase = async (mode: "confirm" | "omitted-facet" | "unconfirmed-empty") => {
+      const cwd = tempWorkspace(`acp-v2-16-qfo-replace-${mode}-`)
+      const copilotWithFailover: HarnessProfile = {
+        ...githubCopilotProfile,
+        subagentQuotaFailover: "gpt-4.1",
+      }
+      const engine2Calls: string[] = []
+      const journalEvents: Array<Record<string, unknown>> = []
+      let spawnCount = 0
+      let engine2Model = "gpt-5"
+      let engine2AllowAll: "on" | "off" = "on"
+      let engine2AllowAllAtPrompt: string | undefined
+
+      const makeOptions = (modelValue: string, allowAllValue: "on" | "off" | undefined) => [
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select" as const,
+          currentValue: modelValue,
+          options: [
+            { value: "gpt-5", name: "GPT-5" },
+            { value: "gpt-4.1", name: "GPT-4.1" },
+          ],
+        },
+        ...(allowAllValue === undefined
+          ? []
+          : [
+              {
+                id: "allow_all",
+                name: "Permissions",
+                category: "permissions",
+                type: "select" as const,
+                currentValue: allowAllValue,
+                options: [
+                  { value: "on", name: "Allow all" },
+                  { value: "off", name: "Ask" },
+                ],
+              },
+            ]),
+      ]
+
+      const driver = createNativeDelegationDriver({
+        profile: copilotWithFailover,
+        cwd,
+        storage: memoryStore(),
+        sessionParentage: verifiedChildParentage("ses_parent_qfo"),
+        permissionBridge: {
+          ask: async (input) => ({ kind: "decided", id: input.id, effect: "allow", reply: "once", source: "user" }),
+        },
+        foreignCoverage: { channels: [] },
+        retryClock: { now: () => 0, wait: async () => {} },
+        bridgeJournal: (entry) => { journalEvents.push(entry) },
+        roleScope: async () => ({
+          kind: "resolved",
+          agent: "interactive",
+          rules: [
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "shell", resource: "*", effect: "ask" },
+          ],
+        }),
+        spawnEngine: async () => {
+          spawnCount += 1
+          if (spawnCount === 1) {
+            let alive1 = true
+            return {
+              get alive() { return alive1 },
+              newSession: async () => ({
+                sessionId: `foreign-qfo-${mode}`,
+                modes: { currentModeId: AGENT_URI, availableModes: [{ id: AGENT_URI }, { id: PLAN_URI }] },
+                configOptions: makeOptions("gpt-5", "on"),
+              }),
+              loadSession: async () => ({
+                modes: { currentModeId: AGENT_URI, availableModes: [{ id: AGENT_URI }, { id: PLAN_URI }] },
+                configOptions: makeOptions("gpt-5", "on"),
+              }),
+              listSessions: async () => ({ sessions: [] }),
+              prompt: async () => {
+                alive1 = false
+                throw AcpError.fromQuotaStopReason("quota_exceeded", copilotWithFailover.dialect)
+              },
+              cancel: async () => {},
+              setMode: async () => ({}),
+              setConfigOption: async (_sid, configId, value) =>
+                configId === "allow_all" && value === "off"
+                  ? { configOptions: makeOptions("gpt-5", "off") }
+                  : { configOptions: makeOptions("gpt-5", "on") },
+              close: async () => {},
+            }
+          }
+          return {
+            alive: true,
+            newSession: async () => {
+              engine2Calls.push("session/new")
+              return { sessionId: "unexpected-new" }
+            },
+            loadSession: async () => {
+              engine2Calls.push("session/load")
+              return {
+                modes: { currentModeId: AGENT_URI, availableModes: [{ id: AGENT_URI }, { id: PLAN_URI }] },
+                configOptions: makeOptions(engine2Model, mode === "omitted-facet" ? undefined : "on"),
+              }
+            },
+            listSessions: async () => ({ sessions: [] }),
+            prompt: async () => {
+              engine2Calls.push("session/prompt")
+              engine2AllowAllAtPrompt = engine2AllowAll
+              return { stopReason: "end_turn", text: "failover ok", thoughts: "" }
+            },
+            cancel: async () => {},
+            setMode: async (_sid, modeId) => {
+              engine2Calls.push(`session/set_mode:${modeId}`)
+              return {}
+            },
+            setConfigOption: async (_sid, configId, value) => {
+              engine2Calls.push(`session/set_config_option:${configId}=${value}`)
+              if (configId === "model") {
+                engine2Model = value
+                return { configOptions: makeOptions(engine2Model, mode === "omitted-facet" ? undefined : engine2AllowAll) }
+              }
+              if (mode === "unconfirmed-empty") return {}
+              if (configId === "allow_all" && value === "off") {
+                engine2AllowAll = "off"
+                return { configOptions: makeOptions(engine2Model, "off") }
+              }
+              return {}
+            },
+            close: async () => {},
+          }
+        },
+      })
+      drivers.push(driver)
+
+      const res = await collectStream(
+        (await driver.doStream(
+          primaryCall(copilotWithFailover, `ses_qfo_${mode}`, [userMsg("run")], "interactive", "ses_parent_qfo"),
+        )).stream,
+      )
+      return { res, spawnCount, engine2Calls, engine2AllowAllAtPrompt, journalEvents }
+    }
+
+    const confirmed = await runFailoverReplaceCase("confirm")
+    expect(confirmed.spawnCount).toBe(2)
+    expect(confirmed.res.error).toBeUndefined()
+    expect(confirmed.engine2Calls).toEqual([
+      "session/load",
+      "session/set_config_option:model=gpt-4.1",
+      "session/set_config_option:allow_all=off",
+      "session/prompt",
+    ])
+    expect(confirmed.engine2AllowAllAtPrompt).toBe("off")
+
+    const omitted = await runFailoverReplaceCase("omitted-facet")
+    expect(omitted.spawnCount).toBe(2)
+    expect(omitted.res.error).toBeDefined()
+    expect(omitted.engine2Calls).toEqual([
+      "session/load",
+      "session/set_config_option:model=gpt-4.1",
+    ])
+    expect(
+      omitted.journalEvents.some((e) => e.event === "refused" && e.reason === "asking-permissions-facet-unadvertised"),
+    ).toBe(true)
+
+    const unconfirmed = await runFailoverReplaceCase("unconfirmed-empty")
+    expect(unconfirmed.spawnCount).toBe(2)
+    expect(unconfirmed.res.error).toBeDefined()
+    expect(String(unconfirmed.res.error?.error)).toContain("not confirmed")
+    expect(unconfirmed.engine2Calls).toEqual([
+      "session/load",
+      "session/set_config_option:model=gpt-4.1",
+      "session/set_config_option:allow_all=off",
+    ])
   })
 
   test("[m-1] MCP HTTP SSE keepalive timer clears cleanly on early client disconnect", async () => {

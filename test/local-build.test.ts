@@ -202,7 +202,9 @@ describe("local-build build", () => {
 
   test.each([
     { files: ["index.ts", "src", "bin", "provider.mjs", "!index.ts"], diagnostic: "declared exclusion removes a forced runtime entry: !index.ts -> index.ts" },
+    { files: ["index.ts", "src", "bin", "provider.mjs", "!**/index.ts"], diagnostic: "declared exclusion removes a forced runtime entry: !**/index.ts -> index.ts" },
     { files: ["index.ts", "src", "bin", "provider.mjs", "!missing.ts"], diagnostic: "declared exclusion matches nothing: !missing.ts" },
+    { files: ["index.ts", "src", "bin", "provider.mjs", "!**/missing.md"], diagnostic: "declared exclusion matches nothing: !**/missing.md" },
   ])("local-build files-negation: refuses $diagnostic", ({ files, diagnostic }) => {
     const base = mkdtempSync(join(tmpdir(), "lb-"))
     try {
@@ -212,6 +214,45 @@ describe("local-build build", () => {
       expect(result.err).toContain("blocked")
       expect(result.err).toContain(diagnostic)
       expect(existsSync(join(dir, ".local-builds"))).toBe(false)
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  }, LOCAL_BUILD_TIMEOUT_MS)
+
+  test("local-build files-negation: !**/<basename> excludes nested docs and honors public-checkout zero-match exemption", () => {
+    const base = mkdtempSync(join(tmpdir(), "lb-"))
+    try {
+      const files = ["index.ts", "src", "bin", "provider.mjs", "!**/AGENTS.md", "!**/GLOSSARY.md"]
+      const privateDir = makeCheckout(base, "co-private", { files })
+      writeFileSync(join(privateDir, ".publicignore"), "# format: public-source-manifest-v3\n")
+      mkdirSync(join(privateDir, "src", "deep", "sub"), { recursive: true })
+      writeFileSync(join(privateDir, "src", "AGENTS.md"), "# top src agents\n")
+      writeFileSync(join(privateDir, "src", "deep", "sub", "AGENTS.md"), "# nested agents\n")
+      writeFileSync(join(privateDir, "src", "deep", "sub", "GLOSSARY.md"), "# nested glossary\n")
+      writeFileSync(join(privateDir, "src", "deep", "sub", "keep.ts"), "export const keep = 1\n")
+
+      const built = buildOk(privateDir)
+      const snap = join(privateDir, ".local-builds", built.digest)
+      const manifest = JSON.parse(readFileSync(join(snap, "MANIFEST.json"), "utf8"))
+      const paths = manifest.files.map((f: { path: string }) => f.path)
+      expect(paths).toContain("src/deep/sub/keep.ts")
+      expect(paths).not.toContain("src/AGENTS.md")
+      expect(paths).not.toContain("src/deep/sub/AGENTS.md")
+      expect(paths).not.toContain("src/deep/sub/GLOSSARY.md")
+      expect(existsSync(join(snap, "src", "deep", "sub", "AGENTS.md"))).toBe(false)
+      expect(existsSync(join(snap, "src", "deep", "sub", "GLOSSARY.md"))).toBe(false)
+
+      // In a private checkout carrying .publicignore, zero-match !**/AGENTS.md refuses.
+      const privateEmpty = makeCheckout(base, "co-private-empty", { files })
+      writeFileSync(join(privateEmpty, ".publicignore"), "# format: public-source-manifest-v3\n")
+      const privateEmptyRes = run(["build", "--checkout", privateEmpty], privateEmpty)
+      expect(privateEmptyRes.code).toBe(2)
+      expect(privateEmptyRes.err).toContain("declared exclusion matches nothing: !**/AGENTS.md")
+
+      // In a public checkout (no root AGENTS.md or .publicignore), zero-match !**/AGENTS.md and !**/GLOSSARY.md pass.
+      const publicDir = makeCheckout(base, "co-public", { files })
+      const publicBuilt = buildOk(publicDir)
+      expect(publicBuilt.status).toBe("created")
     } finally {
       rmSync(base, { recursive: true, force: true })
     }
@@ -661,6 +702,100 @@ describe("local-build check", () => {
       const un = run(["check", "--checkout", dir], dir)
       expect(un.code).toBe(1)
       expect(out(un).entries[0].status).toBe("unmanaged")
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  }, LOCAL_BUILD_TIMEOUT_MS)
+
+  test("home-relative plugin specs do not count as direct snapshot selections", () => {
+    const base = mkdtempSync(join(tmpdir(), "lb-"))
+    try {
+      const checkout = makeCheckout(base, "~")
+      const { digest } = buildOk(checkout)
+      const homeRelative = `~/.local-builds/${digest}`
+      const snapshot = join(checkout, ".local-builds", digest)
+      const configPath = join(base, "opencode.json")
+      const check = (plugins: unknown[]) => {
+        writeFileSync(configPath, JSON.stringify({ plugins }))
+        return run(["check", "--checkout", checkout, "--config", configPath], base)
+      }
+
+      for (const spec of ["~", homeRelative, "~/missing-snapshot"]) {
+        const result = check([spec])
+        expect(result.code).toBe(1)
+        expect(out(result)).toMatchObject({
+          status: "drift",
+          candidates: 0,
+          entries: [{ plugin: spec, status: "unsupported", detail: expect.stringContaining("absolute path") }],
+        })
+      }
+
+      const homeEntry = { package: homeRelative, options: {} }
+      for (const direct of [snapshot, `./${homeRelative}`, pathToFileURL(snapshot).href]) {
+        const result = check([direct, homeEntry, "some-npm-plugin"])
+        expect(result.code).toBe(0)
+        expect(out(result)).toMatchObject({
+          status: "clean",
+          candidates: 1,
+          entries: [
+            { plugin: direct, status: "fresh" },
+            { plugin: homeEntry, status: "unsupported" },
+            { plugin: "some-npm-plugin", status: "unrelated" },
+          ],
+        })
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true })
+    }
+  }, LOCAL_BUILD_TIMEOUT_MS)
+
+  test("bare dot-prefixed plugin specs do not count as direct snapshot selections (opencode localSource parity)", () => {
+    const base = mkdtempSync(join(tmpdir(), "lb-"))
+    try {
+      const checkout = makeCheckout(base, "co")
+      const { digest } = buildOk(checkout)
+      const configPath = join(checkout, "opencode.json")
+      const check = (plugins: unknown[]) => {
+        writeFileSync(configPath, JSON.stringify({ plugins }))
+        return run(["check", "--checkout", checkout, "--config", configPath], checkout)
+      }
+
+      const bareDot = `.local-builds/${digest}`
+      const bareResult = check([bareDot])
+      expect(bareResult.code).toBe(1)
+      expect(out(bareResult)).toMatchObject({
+        status: "drift",
+        candidates: 0,
+        entries: [{ plugin: bareDot, status: "unrelated" }],
+      })
+
+      const explicitRel = `./.local-builds/${digest}`
+      const explicitResult = check([explicitRel, bareDot])
+      expect(explicitResult.code).toBe(0)
+      expect(out(explicitResult)).toMatchObject({
+        status: "clean",
+        candidates: 1,
+        entries: [
+          { plugin: explicitRel, status: "fresh" },
+          { plugin: bareDot, status: "unrelated" },
+        ],
+      })
+
+      const bareDotSource = check(["."])
+      expect(bareDotSource.code).toBe(1)
+      expect(out(bareDotSource)).toMatchObject({
+        status: "drift",
+        candidates: 0,
+        entries: [{ plugin: ".", status: "unrelated" }],
+      })
+
+      const explicitDotSource = check(["./"])
+      expect(explicitDotSource.code).toBe(0)
+      expect(out(explicitDotSource)).toMatchObject({
+        status: "clean",
+        candidates: 1,
+        entries: [{ plugin: "./", status: "source" }],
+      })
     } finally {
       rmSync(base, { recursive: true, force: true })
     }

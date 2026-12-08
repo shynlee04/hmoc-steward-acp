@@ -292,11 +292,37 @@ function isKeptInPublicRepo(relPath: string): boolean {
   return false
 }
 
+function matchesPackageFilePattern(relPath: string, pattern: string): boolean {
+  const cleanPattern = pattern.replace(/^\.\//, "").replace(/\/+$/, "")
+  if (cleanPattern === "") return false
+  if (cleanPattern.startsWith("**/")) {
+    const suffix = cleanPattern.slice(3)
+    if (suffix === "") return false
+    return (
+      relPath === suffix ||
+      relPath.endsWith(`/${suffix}`) ||
+      relPath.startsWith(`${suffix}/`) ||
+      relPath.includes(`/${suffix}/`)
+    )
+  }
+  return relPath === cleanPattern || relPath.startsWith(`${cleanPattern}/`)
+}
+
 function parsePackageFilesAllowlist(files: readonly string[]): (relPath: string) => boolean {
-  const normalized = files.map((entry) => entry.replace(/^\.\//, "").replace(/\/+$/, ""))
+  const includes: string[] = []
+  const excludes: string[] = []
+  for (const entry of files) {
+    if (entry.startsWith("!")) {
+      excludes.push(entry.slice(1))
+    } else {
+      includes.push(entry)
+    }
+  }
   return (relPath: string) => {
-    if (relPath === "package.json") return true
-    return normalized.some((entry) => relPath === entry || relPath.startsWith(`${entry}/`))
+    const cleanRel = relPath.replace(/^\.\//, "").replace(/\/+$/, "")
+    if (cleanRel === "package.json") return true
+    if (!includes.some((pattern) => matchesPackageFilePattern(cleanRel, pattern))) return false
+    return !excludes.some((pattern) => matchesPackageFilePattern(cleanRel, pattern))
   }
 }
 
@@ -389,6 +415,7 @@ describe("REL-04 essential user documentation language policy", () => {
       files?: string[]
     }
     const pkgFiles = pkgRaw.files ?? []
+    const isIncludedInNpm = parsePackageFilesAllowlist(pkgFiles)
 
     expect(existsSync(join(REPO_ROOT, "docs/vi/README.md")), "retired docs/vi/README.md must be removed").toBe(false)
     expect(
@@ -414,17 +441,33 @@ describe("REL-04 essential user documentation language policy", () => {
     ]) {
       expect(pkgFiles, `${excluded} must stay outside package.json files`).not.toContain(excluded)
       expect(
-        pkgFiles
-          .filter((entry) => !entry.startsWith("!"))
-          .some((entry) => {
-            const clean = entry.replace(/^\.\//, "").replace(/\/+$/, "")
-            return (excluded === clean || excluded.startsWith(`${clean}/`)) &&
-              !pkgFiles.includes(`!${excluded}`)
-          }),
+        isIncludedInNpm(excluded),
         `${excluded} must not be uncovered inside package.json files`,
       ).toBe(false)
       expect(PUBLIC_REPO_REQUIRED_ROOT.has(excluded), `${excluded} must stay outside PUBLIC_REPO_REQUIRED_ROOT`).toBe(false)
       expect(isKeptInPublicRepo(excluded), `${excluded} must resolve outside the public repo keep set`).toBe(false)
+    }
+
+    for (const negated of [
+      "src/protocol/v2-transport.ts",
+      "src/protocol/negotiate.ts",
+      "src/protocol/v2-request-bridge.ts",
+      "src/protocol/v2-permission.ts",
+      "src/protocol/v1-permission.ts",
+      "src/opencode/AGENTS.md",
+      "src/AGENTS.md",
+      "src/core/GLOSSARY.md",
+    ]) {
+      expect(
+        isIncludedInNpm(negated),
+        `${negated} must be excluded by package.json files negations`,
+      ).toBe(false)
+    }
+    for (const allowed of ["package.json", "README.md", "src/acp.ts", "src/protocol/canonical.ts"]) {
+      expect(
+        isIncludedInNpm(allowed),
+        `${allowed} must remain admitted by package.json files`,
+      ).toBe(true)
     }
   })
 
@@ -745,8 +788,9 @@ describe("REL-04 essential user documentation language policy", () => {
     }
   })
 
-  test("docs-dynamic-version-parity: package.json, installer CLI, and user docs share the exact same version pins", () => {
-    const semverRe = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
+  test("docs-dynamic-version-parity: package.json, installer CLI, and all 12 shipped user docs share the exact same version pins", () => {
+    const semverFragment = "\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?"
+    const semverRe = new RegExp(`^${semverFragment}$`)
     expect(PKG.version).toMatch(semverRe)
 
     const installerSrc = readFileSync(join(REPO_ROOT, "bin/hmoc-steward-acp.mjs"), "utf8")
@@ -754,51 +798,98 @@ describe("REL-04 essential user documentation language policy", () => {
     expect(installerMatch, "bin/hmoc-steward-acp.mjs must define const VERSION").not.toBeNull()
     expect(installerMatch?.[1]).toBe(PKG.version)
 
-    const versionedDocSpecs = [
-      {
-        file: "README.md",
-        headerPattern: /Documentation for `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
-      },
-      {
-        file: "docs/quickstart.md",
-        headerPattern: /Documentation for `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
-      },
-      {
-        file: "docs/agent-install.md",
-        headerPattern: /Documentation for `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
-      },
-      {
-        file: "docs/README.vi.md",
-        headerPattern: /Tài liệu cho `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
-      },
-      {
-        file: "docs/quickstart.vi.md",
-        headerPattern: /Tài liệu cho `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
-      },
-      {
-        file: "docs/agent-install.vi.md",
-        headerPattern: /Tài liệu cho `(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)`/,
-      },
-      {
-        file: "skills/hmoc-steward-acp-onboarding/SKILL.md",
-        headerPattern: undefined,
-      },
-    ] as const
+    const docsRequiringInstallPin: ReadonlySet<string> = new Set([
+      "README.md",
+      "docs/README.vi.md",
+      "docs/quickstart.md",
+      "docs/quickstart.vi.md",
+      "docs/support.md",
+      "docs/support.vi.md",
+      "docs/agent-install.md",
+      "docs/agent-install.vi.md",
+      "skills/hmoc-steward-acp-onboarding/SKILL.md",
+    ])
+    const enVersionHeaderDocs: ReadonlySet<string> = new Set([
+      "README.md",
+      "docs/quickstart.md",
+      "docs/operations.md",
+      "docs/support.md",
+      "docs/agent-install.md",
+    ])
+    const viDocsSet: ReadonlySet<string> = new Set(VIETNAMESE_DOCS.map((doc) => doc.file))
 
-    for (const { file, headerPattern } of versionedDocSpecs) {
+    const pinRe = new RegExp(`${PKG.name}@(${semverFragment})`, "g")
+    const enDocVersionRe = new RegExp(`Documentation for \`(${semverFragment})\``, "g")
+    const viDocVersionRe = new RegExp(`Tài liệu cho \`(${semverFragment})\``, "g")
+    const viSyncBannerRe = new RegExp(`phiên bản \`(${semverFragment})\``)
+
+    for (const file of ALL_DOC_FILES) {
       const content = readFileSync(join(REPO_ROOT, file), "utf8")
-      if (headerPattern !== undefined) {
-        const headerMatch = headerPattern.exec(content)
-        expect(headerMatch, `${file} must state its documented version`).not.toBeNull()
-        expect(headerMatch?.[1], `${file} documented version must match package.json`).toBe(PKG.version)
-      }
 
-      const pinRe = new RegExp(`${PKG.name}@(\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)`, "g")
       const pins = [...content.matchAll(pinRe)].map((match) => match[1])
-      expect(pins.length, `${file} must carry at least one ${PKG.name}@<version> install pin`).toBeGreaterThanOrEqual(1)
+      if (docsRequiringInstallPin.has(file)) {
+        expect(pins.length, `${file} must carry at least one ${PKG.name}@<version> install pin`).toBeGreaterThanOrEqual(1)
+      }
       for (const pin of pins) {
         expect(pin, `${file} install pin ${PKG.name}@${pin} must match package.json ${PKG.version}`).toBe(PKG.version)
       }
+
+      const enVersions = [...content.matchAll(enDocVersionRe)].map((match) => match[1])
+      if (enVersionHeaderDocs.has(file)) {
+        expect(enVersions.length, `${file} must carry Documentation for \`<version>\``).toBeGreaterThanOrEqual(1)
+      }
+      for (const ver of enVersions) {
+        expect(ver, `${file} Documentation for version must match package.json`).toBe(PKG.version)
+      }
+
+      const viVersions = [...content.matchAll(viDocVersionRe)].map((match) => match[1])
+      if (viDocsSet.has(file)) {
+        expect(viVersions.length, `${file} must carry Tài liệu cho \`<version>\``).toBeGreaterThanOrEqual(1)
+        const topLines = content.split("\n").slice(0, 12).join("\n")
+        const syncMatch = viSyncBannerRe.exec(topLines)
+        expect(syncMatch, `${file} top-of-file sync banner must state phiên bản \`<version>\``).not.toBeNull()
+        expect(syncMatch?.[1], `${file} top-of-file sync banner version must match package.json`).toBe(PKG.version)
+      }
+      for (const ver of viVersions) {
+        expect(ver, `${file} Tài liệu cho version must match package.json`).toBe(PKG.version)
+      }
+    }
+
+    const badgeSpecs = [
+      { file: "README.md", altLabel: "npm version" },
+      { file: "docs/README.vi.md", altLabel: "Phiên bản npm" },
+    ] as const
+    const badgeUrlRe = new RegExp(`https://img\\.shields\\.io/badge/npm-(${semverFragment})-`, "g")
+    for (const { file, altLabel } of badgeSpecs) {
+      const content = readFileSync(join(REPO_ROOT, file), "utf8")
+      const badgeUrls = [...content.matchAll(badgeUrlRe)].map((match) => match[1])
+      expect(badgeUrls.length, `${file} must include shields.io npm badge`).toBeGreaterThanOrEqual(1)
+      for (const ver of badgeUrls) {
+        expect(ver, `${file} shields.io npm badge URL version must match package.json`).toBe(PKG.version)
+      }
+
+      const altRe = new RegExp(`alt="${altLabel} (${semverFragment})"`, "g")
+      const altVersions = [...content.matchAll(altRe)].map((match) => match[1])
+      expect(altVersions.length, `${file} must include npm badge alt text`).toBeGreaterThanOrEqual(1)
+      for (const ver of altVersions) {
+        expect(ver, `${file} npm badge alt text version must match package.json`).toBe(PKG.version)
+      }
+    }
+
+    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8")
+    const alignedMatches = [...readme.matchAll(new RegExp(`aligned with \`(${semverFragment})\``, "g"))].map((m) => m[1])
+    expect(alignedMatches.length, "README.md must declare Vietnamese guide alignment version").toBeGreaterThanOrEqual(1)
+    for (const ver of alignedMatches) {
+      expect(ver, "README.md aligned with version must match package.json").toBe(PKG.version)
+    }
+
+    const security = readFileSync(join(REPO_ROOT, "SECURITY.md"), "utf8")
+    const securityMatches = [
+      ...security.matchAll(new RegExp(`\`(${semverFragment})\` ships to npm as a non-attested release`, "g")),
+    ].map((m) => m[1])
+    expect(securityMatches.length, "SECURITY.md must state the current release version").toBeGreaterThanOrEqual(1)
+    for (const ver of securityMatches) {
+      expect(ver, "SECURITY.md release notice version must match package.json").toBe(PKG.version)
     }
   })
 })

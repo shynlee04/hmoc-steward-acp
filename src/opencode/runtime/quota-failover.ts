@@ -52,7 +52,7 @@ export const isQuotaStopReason = (dialect: WireDialect, stopReason: string | und
 export const quotaStopReasonError = (runtime: ProviderRuntime, stopReason: string): AcpError =>
   AcpError.fromQuotaStopReason(stopReason, runtime.options.profile.dialect)
 
-export const failoverNote = (fromModel: string, toTarget: string): string =>
+const failoverNote = (fromModel: string, toTarget: string): string =>
   `[failover] model "${fromModel}" reported quota/credit exhaustion — failed over to "${toTarget}"`
 
 const resolveTarget = (
@@ -80,7 +80,7 @@ const resolveTarget = (
   }
 }
 
-export const isQuotaFailure = (error: unknown): error is AcpError =>
+const isQuotaFailure = (error: unknown): error is AcpError =>
   error instanceof AcpError && error.failureClass === "quota"
 
 type FailoverRollback =

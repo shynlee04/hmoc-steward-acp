@@ -688,21 +688,6 @@ export const providerPrefixesOf = (
   profile: Pick<HarnessProfile, "provider" | "historicalProviders">,
 ): readonly string[] => providerIDsOf(profile).map((providerID) => `${providerID}/`)
 
-// Strip a declared provider prefix from a STORED selection (a configured
-// model slot, a document value). Historical aliases name the same Harness, so
-// they strip identically — a stored value is read compatibility, never a new
-// selection. Foreign prefixes, the bare provider name and an empty tail pass
-// through verbatim so the catalog decides what is advertised.
-export const stripStoredProviderPrefix = (
-  slot: string,
-  profile: Pick<HarnessProfile, "provider" | "historicalProviders">,
-): string => {
-  for (const prefix of providerPrefixesOf(profile)) {
-    if (slot.startsWith(prefix) && slot.length > prefix.length) return slot.slice(prefix.length)
-  }
-  return slot
-}
-
 export type HistoricalProviderOwner = Pick<HarnessProfile, "id" | "provider" | "historicalProviders">
 
 // Whether `providerID` names a historical alias of an active or quarantined

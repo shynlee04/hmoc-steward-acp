@@ -20,7 +20,7 @@ const isWindows = (platform) => platform === "win32"
 //   only % and ! stay expanded, so the wrapper breaks out of quotes around them
 //   ("^%", "^!"). Outside the quotes (after an embedded `"`) every metacharacter is
 //   caret-escaped, so `a"&calc.exe` can never split the command line.
-export const escapeCmdArgv = (argv) =>
+const escapeCmdArgv = (argv) =>
   argv.map((arg) => {
     if (/[\0\r\n]/.test(arg)) {
       throw new Error("Windows cmd.exe argument contains disallowed control character")
@@ -126,7 +126,7 @@ const winEnvValue = (env, name) => {
 
 const isWinDriveRoot = (dir) => typeof dir === "string" && /^[A-Za-z]:[\\/]/.test(dir.trim())
 
-export const probeProcessIdentityFor = async (pid, win, env = {}, runCommand = runProbeCommand) => {
+const probeProcessIdentityFor = async (pid, win, env = {}, runCommand = runProbeCommand) => {
   if (!Number.isSafeInteger(pid) || pid <= 1) return undefined
   if (win) {
     const script = `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue; if ($p) { @{ c = $p.CreationDate.ToUniversalTime().ToString("o"); l = $p.CommandLine; p = $p.ExecutablePath } | ConvertTo-Json -Compress }`

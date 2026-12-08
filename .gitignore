@@ -35,3 +35,6 @@ Screenshot *.png
 flag.ts
 pid.ts
 cfg.mdx
+
+# Generated stack-synthesis repomix index snapshots (rebuilt by stack-sync.sh)
+.agents/skills/stack-*/source/*.xml

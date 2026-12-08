@@ -4,13 +4,20 @@ import {
   findCatalogFacet,
   type ForeignSessionCatalog,
 } from "../../acp-session-core"
-import { modeCandidateList, withVendorPlanModeCoverage } from "../../core/mode-policy"
+import {
+  isModeMatching,
+  isPlanAgentScope,
+  isPrimaryExecuteAgent,
+  modeCandidateList,
+  withVendorPlanModeCoverage,
+} from "../../core/mode-policy"
 import {
   evaluateAskingCoverageSupport,
   INTERACTIVE_ASK_CLASSES,
   withAskingModeCoverage,
   withBridgeSubagentCoverage,
   type NativeForeignCoverage,
+  type NativeScopePolicy,
 } from "../../core/permission-policy"
 import { assertDelegatedMode, resolveProfileMode, type HarnessProfile } from "../../harness-profile"
 import { recordCatalogObservation } from "./catalog-evidence"
@@ -24,7 +31,54 @@ export interface PermissionsFacetAssertion {
   readonly value: string
 }
 
-export const livePermissionsFacetOf = (
+interface BypassAssertionTarget {
+  readonly restoreFromPlan: boolean
+  readonly targetAssertedMode: string
+  readonly targetModeCandidates: readonly string[] | undefined
+}
+
+export const resolveBypassAssertionTarget = (input: {
+  readonly freshTrajectory: boolean
+  readonly priorScopePolicy: NativeScopePolicy | undefined
+  readonly priorBaselineModeId: string | undefined
+  readonly currentAgent: string | undefined
+  readonly profile: Pick<HarnessProfile, "planMode" | "planModes" | "delegatedMode" | "delegatedModes">
+  readonly harnessOwnedPolicy: boolean
+  readonly assertedMode: string
+  readonly modeCandidates?: readonly string[]
+  readonly derivedRegime?: "delegated" | "asking" | "plan"
+  readonly modeDerivation?: { readonly edit: "allow" | "ask" | "deny" }
+}): BypassAssertionTarget => {
+  const restoreFromPlan =
+    !input.freshTrajectory &&
+    isPlanAgentScope(input.priorScopePolicy) &&
+    input.currentAgent !== undefined &&
+    isPrimaryExecuteAgent(input.currentAgent)
+  const planCandidates = modeCandidateList(input.profile.planMode, input.profile.planModes)
+  const delegatedCandidates = modeCandidateList(input.profile.delegatedMode, input.profile.delegatedModes)
+  const restoreBaseline =
+    input.priorBaselineModeId !== undefined && !isModeMatching(input.priorBaselineModeId, planCandidates)
+      ? input.priorBaselineModeId
+      : undefined
+  const restoringBaseline =
+    restoreFromPlan &&
+    (input.harnessOwnedPolicy ||
+      (input.derivedRegime !== "asking" &&
+        (input.modeDerivation !== undefined
+          ? input.modeDerivation.edit === "allow"
+          : isModeMatching(input.assertedMode, delegatedCandidates))))
+  return {
+    restoreFromPlan,
+    targetAssertedMode: restoringBaseline
+      ? (restoreBaseline ?? input.profile.delegatedMode)
+      : input.assertedMode,
+    targetModeCandidates: restoringBaseline
+      ? (restoreBaseline !== undefined ? [restoreBaseline] : delegatedCandidates)
+      : input.modeCandidates,
+  }
+}
+
+const livePermissionsFacetOf = (
   catalog: ForeignSessionCatalog | undefined,
   profile: HarnessProfile,
 ): { readonly optionId: string; readonly currentValue?: string; readonly values: readonly string[] } | undefined => {

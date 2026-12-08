@@ -115,6 +115,89 @@ describe("native harness options", () => {
     expect(parsed.otherKeys).toEqual(["unrelated"])
     expect(parsed.values).toEqual({ unrelated: "value", devin_bin: "/devin" })
   })
+
+  test("rejects credential-shaped top-level and harness-scoped keys fail-closed while allowing benign future keys", () => {
+    const topLevelCredKeys = [
+      "apiKey",
+      "api_key",
+      "accessToken",
+      "access_token",
+      "authToken",
+      "auth_token",
+      "oauthToken",
+      "oauth_token",
+      "token",
+      "password",
+      "passwd",
+      "secret",
+      "clientSecret",
+      "client_secret",
+      "privateKey",
+      "private_key",
+      "DEVIN_API_KEY",
+      "COPILOT_GITHUB_TOKEN",
+      "APP_SECRET",
+      "DB_PASSWORD",
+      "USER_PASSWD",
+      "SSH_PRIVATE_KEY",
+      "devinApiKey",
+      "googleAccessToken",
+      "serviceAuthToken",
+      "vendorOauthToken",
+      "vendorOAuthToken",
+      "appClientSecret",
+      "sshPrivateKey",
+      "adminPassword",
+      "webhookSecret",
+      "githubToken",
+      "copilotGithubToken",
+      "bearerToken",
+      "apiToken",
+      "secretKey",
+      "secret_key",
+      "SECRET_KEY",
+      "awsSecretAccessKey",
+      "devinAPIKey",
+    ]
+    for (const key of topLevelCredKeys) {
+      expect(() => parseSetupOptions({ [key]: "dummy-value" })).toThrow(
+        `hmoc-steward-acp plugin option ${key} looks like a credential — do not store credentials in opencode.json; configure harness-scoped credentials via /acp-harnesses or vendor CLI sign-in`,
+      )
+    }
+
+    const nestedCredKeys: ReadonlyArray<readonly [string, string]> = [
+      ["devin", "apiKey"],
+      ["devin", "DEVIN_API_KEY"],
+      ["cursor", "token"],
+      ["antigravity", "clientSecret"],
+      ["claude", "password"],
+      ["github-copilot", "auth_token"],
+      ["devin", "sshPrivateKey"],
+    ]
+    for (const [harnessId, key] of nestedCredKeys) {
+      expect(() => parseSetupOptions({ harnesses: { [harnessId]: { [key]: "dummy-value" } } })).toThrow(
+        `hmoc-steward-acp plugin option harnesses.${harnessId}.${key} looks like a credential — do not store credentials in opencode.json; configure harness-scoped credentials via /acp-harnesses or vendor CLI sign-in`,
+      )
+    }
+
+    const benign = parseSetupOptions({
+      futureTopLevelFlag: true,
+      experimentalHint: "beta",
+      maxTokens: 4096,
+      hotkey: "ctrl+k",
+      harnesses: {
+        devin: {
+          futureTimeoutMs: 5000,
+          experimentalMode: "fast",
+        },
+        cursor: {
+          futureOption: { nested: true },
+        },
+      },
+    })
+    expect(benign.otherKeys).toEqual(["experimentalHint", "futureTopLevelFlag", "hotkey", "maxTokens"])
+    expect(benign.warnings.length).toBeGreaterThanOrEqual(7)
+  })
 })
 
 describe("plugin.setup deprecated option warnings and best-effort bridgeJournal", () => {

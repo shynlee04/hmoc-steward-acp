@@ -1,3 +1,5 @@
+// Phase 4 fixture/conformance-only ACP v2 Preview module — excluded from npm
+// payloads until REQ-HM-02 live v2 activation; active vendor runtime uses ACP v1.
 import type {
   PermissionOption,
   RequestPermissionRequest,
@@ -56,7 +58,7 @@ const toSubject = (subject: RequestPermissionRequest["subject"]): CanonicalPermi
   return { ...subject }
 }
 
-export const toCanonicalV2PermissionRequest = (
+const toCanonicalV2PermissionRequest = (
   params: RequestPermissionRequest,
   requestId?: string | number,
 ): CanonicalPermissionRequest => ({

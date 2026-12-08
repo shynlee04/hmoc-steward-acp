@@ -1,7 +1,8 @@
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, test } from "bun:test"
+import { isHostPlatformFs } from "../src/cross-os-platform"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { devinProfile } from "../src/harness-profile"
 import { startSessionMcpBridge } from "../src/opencode/mcp-bridge/server"
@@ -434,15 +435,21 @@ describe("FS containment hardening, MCP bridge validation, and OAuth stream/quot
         storage: { get: async (k) => kv.get(k), set: async (k, v) => { kv.set(k, v) } },
       })
       const storage = { get: async (k: string) => kv.get(k), set: async (k: string, v: unknown) => { kv.set(k, v) } }
+      const posixCrossOs = !isHostPlatformFs("linux")
+      const posixRoot = posixCrossOs ? "/tmp/oauth-linux-test" : dir
+      const posixFsCalls: { readonly mkdir: string[]; readonly rm: string[] } = { mkdir: [], rm: [] }
       const ctrl = createOAuthIntegrationController({
         profiles: [antigravityProfile, devinProfile],
         storage,
         settingsStore,
-        cwd: dir,
-        accountsRoot: join(dir, "accounts"),
+        cwd: posixRoot,
+        accountsRoot: posixCrossOs ? `${posixRoot}/accounts` : join(dir, "accounts"),
         resolveBinary: () => "agy",
         onAuthChanged: async () => undefined,
-        osEnv: { platform: "linux", arch: "x64", env: { HOME: dir, XDG_CONFIG_HOME: dir, XDG_DATA_HOME: dir }, homedir: dir },
+        osEnv: { platform: "linux", arch: "x64", env: { HOME: posixRoot, XDG_CONFIG_HOME: posixRoot, XDG_DATA_HOME: posixRoot }, homedir: posixRoot },
+        ...(posixCrossOs
+          ? { fs: { mkdir: async (d) => { posixFsCalls.mkdir.push(d) }, rm: async (d) => { posixFsCalls.rm.push(d) } } }
+          : {}),
         spawnProcess: () => ({
           stdout: stream,
           stderr: new ReadableStream({ start(c) { c.close() } }),
@@ -454,7 +461,14 @@ describe("FS containment hardening, MCP bridge validation, and OAuth stream/quot
       expect(started.url).toBe("https://accounts.example.com/o/oauth2/v2/auth?client_id=abc&scope=openid%20email")
       await ctrl.dispose()
       expect(killed).toBe(true)
+      if (posixCrossOs) {
+        expect(posixFsCalls.mkdir).toHaveLength(1)
+        expect(posixFsCalls.rm).toEqual(posixFsCalls.mkdir.slice(0, 1))
+      }
 
+      const cwdBefore = new Set(readdirSync(process.cwd()))
+      const winMkdirs: string[] = []
+      const winRms: string[] = []
       const winCtrl = createOAuthIntegrationController({
         profiles: [
           {
@@ -469,11 +483,23 @@ describe("FS containment hardening, MCP bridge validation, and OAuth stream/quot
         resolveBinary: () => "C:\\Program Files\\Devin\\devin.exe",
         onAuthChanged: async () => undefined,
         osEnv: { platform: "win32", arch: "x64", env: { USERPROFILE: "C:\\Users\\u", LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local" }, homedir: "C:\\Users\\u" },
+        fs: { mkdir: async (d) => { winMkdirs.push(d) }, rm: async (d) => { winRms.push(d) } },
       })
       const winStart = await winCtrl.start({ harnessId: "devin" })
       expect(winStart.instructions).toContain('set "XDG_CONFIG_HOME=C:\\Accounts\\devin\\')
       expect(winStart.instructions).toContain('"C:\\Program Files\\Devin\\devin.exe" auth login --label "a b"')
+      expect(winMkdirs).toHaveLength(5)
+      expect(winMkdirs[0]).toMatch(/^C:\\Accounts\\devin\\acct_/)
+      expect(winMkdirs.slice(1)).toEqual([
+        `${winMkdirs[0]}\\config`,
+        `${winMkdirs[0]}\\data`,
+        `${winMkdirs[0]}\\appdata`,
+        `${winMkdirs[0]}\\localappdata`,
+      ])
       await winCtrl.dispose()
+      expect(winRms).toEqual(winMkdirs.slice(0, 1))
+      const leakedInCwd = readdirSync(process.cwd()).filter((entry) => !cwdBefore.has(entry) && entry.includes("\\"))
+      expect(leakedInCwd).toEqual([])
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

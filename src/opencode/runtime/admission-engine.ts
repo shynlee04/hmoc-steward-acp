@@ -1,6 +1,5 @@
 import type { PromptOutcome } from "../../acp"
 import { settingsRefusalMessage } from "../../continuation-provenance"
-import { isPlanAgentScope, isPrimaryExecuteAgent } from "../../core/mode-policy"
 import { isOwnedTrajectoryBinding } from "../../core/native-binding"
 import type { NativeRoleScope, NativeForeignCoverage, NativeSessionParentage } from "../../core/permission-policy"
 import type { PreparedEngineLaunch } from "../../engine-launch"
@@ -10,8 +9,14 @@ import { attachForeignSession } from "./binding-attach"
 import { resolvePinnedArtifactLaunch, verifyServingEngineCoverage } from "./engine-policy"
 import { type RetryInvocation, SessionRestoreError } from "./engine-retry"
 import { ensureSession, unwrapBridge, type RuntimeServingSession } from "./engine-session"
+import { journal } from "./journal"
 import { interruptible } from "./language-stream"
-import { assertBypass } from "./mode-settings"
+import {
+  assertBypass,
+  resolveBypassAssertionTarget,
+  verifyLiveAskingPosture,
+  type PermissionsFacetAssertion,
+} from "./mode-settings"
 import type { ProviderRuntime } from "./state"
 
 export interface AdmissionBindingCursor {
@@ -33,6 +38,10 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
   readonly childSessionID: string
   readonly scope: NativeRoleScope
   readonly assertedMode: string
+  readonly modeCandidates?: readonly string[]
+  readonly derivedRegime?: "delegated" | "asking" | "plan"
+  readonly modeDerivation?: { readonly edit: "allow" | "ask" | "deny" }
+  readonly askingPermissionsFacet?: PermissionsFacetAssertion
   readonly scopedCoverage: (coverage: NativeForeignCoverage | undefined) => NativeForeignCoverage | undefined
   readonly cursor: AdmissionBindingCursor
 }) => {
@@ -60,6 +69,8 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
   const initialLaunch = rotatingFresh ? undefined : (input.pinnedLaunch ?? launchFor(ownedBound))
   const effectiveAccountId = rotatingFresh ? input.requestedAccountId : accountFor(ownedBound)
   let base = await interruptible(ensureSession(runtime, retry, initialLaunch, preparedLaunch, effectiveAccountId), signal)
+  let trackedBase = base
+  const restoredWithoutBypass = new Set<string>()
   let harnessOwnedPolicy = verifyServingPolicy(base, rotatingFresh ? undefined : ownedBound)
   verifyServingEngineCoverage(
     runtime,
@@ -74,6 +85,10 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
   let physicalPromptInFlight = false
 
   const restoreOnReplacedBase = async (hostSessionId: string, sid: string, requireBypass: boolean): Promise<void> => {
+    if (base !== trackedBase) {
+      trackedBase = base
+      restoredWithoutBypass.clear()
+    }
     // MH-26: a mid-turn re-attach is still a fresh attach — a marked or
     // newly-refused load cannot feed a retried prompt.
     const marked = runtime.refusedForeign.get(sid)
@@ -87,61 +102,81 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     if (claimOwner !== undefined && claimOwner !== childSessionID) {
       throw new SessionRestoreError(new Error(`native delegation: foreign session ${sid} is owned by child ${claimOwner} on this engine — refusing to route ${childSessionID}'s write into another child's session`))
     }
-    if (runtime.attached.has(sid)) {
+    const alreadyAttached = runtime.attached.has(sid)
+    if (alreadyAttached) {
       if (claimOwner === undefined) {
         throw new SessionRestoreError(new Error(`native delegation: foreign session ${sid} is attached without an ownership claim — refusing to route ${childSessionID}'s write`))
       }
-      return
+      if (!requireBypass || !restoredWithoutBypass.has(sid)) {
+        return
+      }
     }
     const priorOwned = cursor.prior !== undefined && isOwnedTrajectoryBinding(cursor.prior) ? cursor.prior : undefined
-    if (priorOwned === undefined) {
-      throw new SessionRestoreError(
-        new Error(`native delegation: foreign session ${sid} cannot be restored mid-turn without an owned trajectory binding`),
-      )
-    }
     try {
-      const restored = await attachForeignSession({
-        runtime,
-        binding: priorOwned,
-        sessionID: childSessionID,
-        session: base,
-        hostSessionId,
-        allowNeverPromptedFallback: false,
-        driftJournalTag: "load",
-        ...(priorOwned.operator?.text === undefined ? {} : { systemPrompt: priorOwned.operator.text }),
-      })
-      if (restored.kind === "error") {
-        throw restored.error
-      }
-      if (restored.kind === "rotate-fresh") {
-        throw new Error(`native delegation: foreign session ${sid} returned ${restored.reason} during mid-turn restore`)
-      }
-      if (restored.kind === "replay-rejected") {
-        throw new Error(`native delegation: foreign session ${sid} replay rejected (${restored.reason}) during mid-turn restore`)
-      }
-      if (restored.verdict?.kind === "refused") {
-        throw new Error(settingsRefusalMessage(childSessionID, sid, restored.verdict.drifts, input.parentage?.kind))
-      }
-      // SET-16: a mid-turn re-attach landing unconfirmed pauses the
-      // retried write/prompt too — the sticky mark the caller's next
-      // admission resolves was already set inside attachForeignSession.
-      if (restored.verdict?.kind === "unconfirmed") {
-        throw new Error(`native delegation: continuation paused — ${actorLabel} ${childSessionID} bound foreign session ${sid} cannot confirm its frozen settings before this prompt; resolve the pause on the next call`)
+      if (!alreadyAttached) {
+        if (priorOwned === undefined) {
+          throw new Error(`native delegation: foreign session ${sid} cannot be restored mid-turn without an owned trajectory binding`)
+        }
+        const restored = await attachForeignSession({
+          runtime,
+          binding: priorOwned,
+          sessionID: childSessionID,
+          session: base,
+          hostSessionId,
+          allowNeverPromptedFallback: false,
+          driftJournalTag: "load",
+          ...(priorOwned.operator?.text === undefined ? {} : { systemPrompt: priorOwned.operator.text }),
+        })
+        if (restored.kind === "error") {
+          throw restored.error
+        }
+        if (restored.kind === "rotate-fresh") {
+          throw new Error(`native delegation: foreign session ${sid} returned ${restored.reason} during mid-turn restore`)
+        }
+        if (restored.kind === "replay-rejected") {
+          throw new Error(`native delegation: foreign session ${sid} replay rejected (${restored.reason}) during mid-turn restore`)
+        }
+        // Track restored sessions on this base until asking-posture and bypass checks succeed.
+        restoredWithoutBypass.add(sid)
+        if (restored.verdict?.kind === "refused") {
+          throw new Error(settingsRefusalMessage(childSessionID, sid, restored.verdict.drifts, input.parentage?.kind))
+        }
+        // SET-16: a mid-turn re-attach landing unconfirmed pauses the
+        // retried write/prompt too — the sticky mark the caller's next
+        // admission resolves was already set inside attachForeignSession.
+        if (restored.verdict?.kind === "unconfirmed") {
+          throw new Error(`native delegation: continuation paused — ${actorLabel} ${childSessionID} bound foreign session ${sid} cannot confirm its frozen settings before this prompt; resolve the pause on the next call`)
+        }
       }
       if (requireBypass) {
-        const restoreFromPlan =
-          !rotatingFresh &&
-          isPlanAgentScope(priorOwned.scopePolicy) &&
-          scope.kind === "resolved" &&
-          isPrimaryExecuteAgent(scope.agent)
-        const restoreBaseline =
-          priorOwned.baselineModeId !== undefined && priorOwned.baselineModeId !== runtime.options.profile.planMode
-            ? priorOwned.baselineModeId
-            : undefined
-        const targetAssertedMode =
-          restoreFromPlan && (harnessOwnedPolicy || assertedMode === runtime.options.profile.delegatedMode)
-            ? (restoreBaseline ?? runtime.options.profile.delegatedMode)
-            : assertedMode
+        const { restoreFromPlan, targetAssertedMode, targetModeCandidates } = resolveBypassAssertionTarget({
+          freshTrajectory: rotatingFresh,
+          priorScopePolicy: priorOwned?.scopePolicy,
+          priorBaselineModeId: priorOwned?.baselineModeId,
+          currentAgent: scope.kind === "resolved" ? scope.agent : undefined,
+          profile: runtime.options.profile,
+          harnessOwnedPolicy,
+          assertedMode,
+          modeCandidates: input.modeCandidates,
+          derivedRegime: input.derivedRegime,
+          modeDerivation: input.modeDerivation,
+        })
+        if (input.derivedRegime === "asking") {
+          const askingCheck = verifyLiveAskingPosture(runtime, sid, {
+            derivedRegime: input.derivedRegime,
+            assertedMode: targetAssertedMode,
+            ...(input.askingPermissionsFacet === undefined ? {} : { permissionsFacet: input.askingPermissionsFacet }),
+          })
+          if (!askingCheck.ok) {
+            journal(runtime, {
+              event: "refused",
+              reason: askingCheck.reason,
+              session: childSessionID,
+              foreignSession: sid,
+            })
+            throw new Error(`native delegation: ${askingCheck.detail}`)
+          }
+        }
         await assertBypass(
           runtime,
           {
@@ -153,8 +188,13 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
           sid,
           targetAssertedMode,
           harnessOwnedPolicy,
-          ...(restoreFromPlan ? [{ forceModeRestore: true }] : []),
+          {
+            ...(restoreFromPlan ? { forceModeRestore: true } : {}),
+            ...(targetModeCandidates === undefined ? {} : { modeCandidates: targetModeCandidates }),
+            ...(input.askingPermissionsFacet === undefined ? {} : { permissionsFacet: input.askingPermissionsFacet }),
+          },
         )
+        restoredWithoutBypass.delete(sid)
       }
     } catch (error) {
       throw new SessionRestoreError(error)

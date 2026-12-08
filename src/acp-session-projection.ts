@@ -7,6 +7,7 @@ import {
   freshestCatalogFacetEvidence,
   isCompleteCatalogObservationRow,
   parseCatalogEvidence,
+  resolveCatalogContextLimit,
   type CatalogEvidence,
   type CatalogEvidenceObservation,
   type CatalogEvidenceScopeExpectation,
@@ -140,8 +141,7 @@ export interface ProjectedProviderModel {
   // never a doc-level effort list projected onto every model.
   readonly availableEffortVariants: ReadonlyArray<string>
   readonly variants: ReadonlyArray<{ readonly id: string }>
-  // Freshest in-scope learned context bound (tokens); absent = unproven,
-  // the publisher names unknown rather than inventing a window (ND-51).
+  // Absent when no context bound is proven (ND-51).
   readonly contextLimit?: number
   // `deprecated` marks a superseded carrier compat row — resolvable for
   // persisted wire-id refs, never a picker row (MH-63/decision-144).
@@ -367,21 +367,12 @@ export const projectCatalogToProviderModels = (
   catalogEvidence?: CatalogEvidence | CatalogHintSummary | undefined,
   options?: {
     readonly sentinelModelId?: string
+    readonly operatorContextLimits?: Readonly<Record<string, number>>
   },
 ): ProjectCatalogToProviderModelsResult => {
   const sentinelModelId = options?.sentinelModelId ?? profile.sentinelModel
   const providerId = profile.provider
   const models: Record<string, ProjectedProviderModel> = {}
-  const sentinel: ProjectedProviderModel = {
-    id: sentinelModelId,
-    providerID: providerId,
-    name: profile.copy.modelName,
-    baseModelId: sentinelModelId,
-    availableEffortVariants: [],
-    variants: [],
-    status: "active",
-  }
-  models[sentinelModelId] = sentinel
 
   // Normalize the evidence input: a CatalogHintSummary comes pre-evaluated;
   // a raw CatalogEvidence document counts as observed when it carries a
@@ -405,6 +396,26 @@ export const projectCatalogToProviderModels = (
         ? { cwd: catalogEvidence.cwd }
         : {}),
     }))
+  const resolveContextLimit = (modelId: string, operatorFallbackModelId?: string): number | undefined =>
+    resolveCatalogContextLimit({
+      modelId,
+      scopedRows,
+      operatorLimits: options?.operatorContextLimits,
+      fallbackModelId: operatorFallbackModelId,
+    })?.tokens
+  const sentinelLimit = resolveContextLimit(sentinelModelId, profile.sentinelModel)
+  const sentinel: ProjectedProviderModel = {
+    id: sentinelModelId,
+    providerID: providerId,
+    name: profile.copy.modelName,
+    baseModelId: sentinelModelId,
+    availableEffortVariants: [],
+    variants: [],
+    ...(sentinelLimit === undefined ? {} : { contextLimit: sentinelLimit }),
+    status: "active",
+  }
+  models[sentinelModelId] = sentinel
+
   const hasCompleteRow = scopedRows.some(isCompleteCatalogObservationRow)
   const freshest = freshestCatalogFacetEvidence(scopedRows)
   const modelsAdvertised: readonly string[] | undefined =
@@ -493,15 +504,6 @@ export const projectCatalogToProviderModels = (
     ? foldPerModelEffortEvidence(profile, scopedRows, catalogMetadata)
     : new Map<string, ReadonlyArray<string>>()
 
-  // ND-51: learned context bounds ride the same scopedRows rule as effort
-  // variants — only rows provably in the document's scope contribute, and
-  // the tail is chronological so the freshest bound per model wins.
-  const contextLimitByModel = new Map<string, number>()
-  for (const row of scopedRows) {
-    if (row.contextLimit === undefined) continue
-    contextLimitByModel.set(row.contextLimit.model, row.contextLimit.tokens)
-  }
-
   // The human label for an observed row. A catalog-provided label always
   // wins; an unlabeled clean `<stem>-<tier>` carrier row derives its
   // FAMILY label from the stem under this harness's verified effort
@@ -517,7 +519,7 @@ export const projectCatalogToProviderModels = (
 
   const buildAdvertisedModelEntry = (modelId: string): ProjectedProviderModel => {
     const efforts = effortByModel.get(modelId) ?? []
-    const contextLimit = contextLimitByModel.get(modelId)
+    const contextLimit = resolveContextLimit(modelId)
     return {
       id: modelId,
       providerID: providerId,
@@ -568,6 +570,7 @@ export const projectCatalogToProviderModels = (
     const stem = familyStemByCarrier.get(modelId)
     models[modelId] = stem === undefined ? entry : { ...entry, status: "deprecated" }
     if (stem !== undefined && models[stem] === undefined) {
+      const stemLimit = resolveContextLimit(stem)
       models[stem] = {
         id: stem,
         providerID: providerId,
@@ -575,7 +578,7 @@ export const projectCatalogToProviderModels = (
         baseModelId: stem,
         availableEffortVariants: entry.availableEffortVariants,
         variants: entry.variants,
-        ...(entry.contextLimit === undefined ? {} : { contextLimit: entry.contextLimit }),
+        ...(stemLimit === undefined ? {} : { contextLimit: stemLimit }),
         status: "active",
       }
     }

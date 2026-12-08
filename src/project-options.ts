@@ -53,6 +53,53 @@ export const RETIRED_HARNESS_OPTION_KEYS: ReadonlySet<string> = new Set([
   "defaultThinking",
 ])
 
+const CREDENTIAL_EXACT_KEYS: ReadonlySet<string> = new Set([
+  "apikey",
+  "api_key",
+  "api-key",
+  "accesstoken",
+  "access_token",
+  "access-token",
+  "authtoken",
+  "auth_token",
+  "auth-token",
+  "oauthtoken",
+  "oauth_token",
+  "oauth-token",
+  "refreshtoken",
+  "refresh_token",
+  "refresh-token",
+  "token",
+  "password",
+  "passwd",
+  "secret",
+  "secretkey",
+  "secret_key",
+  "secret-key",
+  "clientsecret",
+  "client_secret",
+  "client-secret",
+  "privatekey",
+  "private_key",
+  "private-key",
+])
+
+const CREDENTIAL_DELIMITED_SUFFIX =
+  /(?:^|[_-])(?:api[_-]?key|secret[_-]?(?:access[_-]?)?key|access[_-]?token|auth[_-]?token|oauth[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|token|secret|password|passwd)$/i
+
+const CREDENTIAL_CAMEL_SUFFIX =
+  /(?:(?:Api|API)Key|Secret(?:Access)?Key|ClientSecret|PrivateKey|Password|Passwd|Secret|Token)$/
+
+const isCredentialShapedOptionKey = (key: string): boolean =>
+  CREDENTIAL_EXACT_KEYS.has(key.toLowerCase()) ||
+  CREDENTIAL_DELIMITED_SUFFIX.test(key) ||
+  CREDENTIAL_CAMEL_SUFFIX.test(key)
+
+const credentialOption = (key: string): Error =>
+  new Error(
+    `hmoc-steward-acp plugin option ${key} looks like a credential — do not store credentials in opencode.json; configure harness-scoped credentials via /acp-harnesses or vendor CLI sign-in`,
+  )
+
 const isRetiredHarnessOptionKey = (key: string): boolean =>
   RETIRED_HARNESS_OPTION_KEYS.has(key) || key.startsWith("delegate_") || key.startsWith("harness_")
 
@@ -77,6 +124,9 @@ const parseHarnessOverlay = (id: string, raw: unknown, warnings: string[]): Harn
   }
   for (const key of Object.keys(raw)) {
     if (key === "bin" || key === "bridge" || key === "runtimeVariant") continue
+    if (isCredentialShapedOptionKey(key)) {
+      throw credentialOption(`harnesses.${id}.${key}`)
+    }
     if (key === "models") {
       warnings.push(retiredIgnoredWarning(`harnesses.${id}.models`))
       continue
@@ -123,6 +173,7 @@ export const parseSetupOptions = (
   const flatBinKeys = new Set(Object.values(scope.optionKeys).flatMap((keys) => keys.bin === undefined ? [] : [keys.bin]))
   for (const key of Object.keys(raw)) {
     if (key === "harnesses" || flatBinKeys.has(key)) continue
+    if (isCredentialShapedOptionKey(key)) throw credentialOption(key)
     if (RETIRED_OPTION_KEYS.has(key) || key.startsWith("delegate_") || key.startsWith("harness_")) throw retiredOption(key)
     warnings.push(unknownOptionWarning(key))
   }
@@ -193,16 +244,16 @@ export const parseSetupOptions = (
 
 const policyScopeFor = (
   profiles: readonly Pick<HarnessProfile, "id" | "options" | "defaultRank">[],
-): PolicyScope => ({
-  registered: profiles.map((profile) => profile.id),
-  defaultRank: profiles.filter((profile) => profile.defaultRank !== false).map((profile) => profile.id),
-  optionKeys: Object.freeze(
-    Object.assign(
-      Object.create(null) as Record<string, HarnessOptionKeys>,
-      Object.fromEntries(profiles.map((profile) => [profile.id, profile.options] as const)),
-    ),
-  ),
-})
+): PolicyScope => {
+  const optionKeys: Record<string, HarnessOptionKeys> = {}
+  Object.setPrototypeOf(optionKeys, null)
+  for (const profile of profiles) optionKeys[profile.id] = profile.options
+  return {
+    registered: profiles.map((profile) => profile.id),
+    defaultRank: profiles.filter((profile) => profile.defaultRank !== false).map((profile) => profile.id),
+    optionKeys: Object.freeze(optionKeys),
+  }
+}
 
 export const DECLARED_POLICY_SCOPE: PolicyScope = policyScopeFor([
   ...REGISTERED_PROFILES,

@@ -4,10 +4,12 @@ import { join } from "node:path"
 import {
   FOREIGN_ASK_TOKEN_META,
   createForeignPermissionMediator,
+  decideStagedScope,
   type ForeignAskStage,
   type ForeignPermissionEvaluation,
   type ForeignPermissionOp,
 } from "../src/opencode/foreign-permission"
+import { foreignPermissionFloor } from "../src/core/permission-policy"
 
 // MH-45 (REQ-HARN-29): the evaluate hook behind the brokered foreign ask.
 // Every mutation the hook makes is gated on a live token whose staged
@@ -344,5 +346,242 @@ describe("MH-45 broker: the foreign-permission evaluate hook answers only verifi
 
     mediator.evaluate(evaluationFor(polluted, pollutedToken))
     expect(mediator.evaluateWitnessed(pollutedToken)).toBe(true)
+  })
+
+  test("enforceStagedScope flips host allow to child deny/ask while direct root asks keep host allow intact", () => {
+    const mediator = createForeignPermissionMediator({ cwd })
+
+    // Child deny beats parent allow AND beats forceAsk.
+    const childDeny = stage({
+      sessionID: "ses_parent_card",
+      agent: "devin-delegate",
+      action: "shell",
+      resources: ["echo blocked"],
+      op: "other",
+      rules: [
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "shell", resource: "*", effect: "deny" },
+      ],
+      enforceStagedScope: true,
+      forceAsk: true,
+    })
+    const denyEval = evaluationFor(childDeny, mediator.stage(childDeny), { effect: "allow" })
+    mediator.evaluate(denyEval)
+    expect(denyEval.effect).toBe("deny")
+    expect(denyEval.message).toBe("the host permission rules deny shell on echo blocked (host rule)")
+
+    // Child ask downgrades parent allow -> ask.
+    const childAsk = stage({
+      sessionID: "ses_parent_card",
+      agent: "devin-delegate",
+      action: "shell",
+      resources: ["echo ask"],
+      op: "other",
+      rules: [
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "shell", resource: "*", effect: "ask" },
+      ],
+      enforceStagedScope: true,
+    })
+    const askEval = evaluationFor(childAsk, mediator.stage(childAsk), { effect: "allow" })
+    mediator.evaluate(askEval)
+    expect(askEval.effect).toBe("ask")
+
+    // Child external_directory deny flips parent allow -> deny.
+    const extDeny = stage({
+      sessionID: "ses_parent_card",
+      agent: "devin-delegate",
+      action: "external_directory",
+      resources: [`${join(homedir(), "ext")}/*`],
+      op: "write",
+      rules: [
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "external_directory", resource: "*", effect: "deny" },
+      ],
+      enforceStagedScope: true,
+    })
+    const extDenyEval = evaluationFor(extDeny, mediator.stage(extDeny), { effect: "allow" })
+    mediator.evaluate(extDenyEval)
+    expect(extDenyEval.effect).toBe("deny")
+
+    // Control: direct root ask (enforceStagedScope unset) preserves host PermissionTable allow.
+    const directRoot = stage({
+      sessionID: "ses_root",
+      action: "shell",
+      resources: ["echo allowed-by-table"],
+      op: "other",
+      rules: [{ action: "shell", resource: "*", effect: "ask" }],
+    })
+    const rootEval = evaluationFor(directRoot, mediator.stage(directRoot), { effect: "allow" })
+    mediator.evaluate(rootEval)
+    expect(rootEval.effect).toBe("allow")
+  })
+
+  test("enforceStagedScope and decideStagedScope preserve unmatched external_directory ask for allowlist-only children and avoid edit:deny false-denial on op=other while still denying protected anchors", () => {
+    const mediator = createForeignPermissionMediator({ cwd })
+    const floor = foreignPermissionFloor(cwd)
+    const outsideGlob = [`${join(homedir(), "acp-v2-16-outside")}/*`]
+    const sshGlob = [`${join(homedir(), ".ssh")}/*`]
+
+    // 1. Allowlist-only child (`[edit:* allow, shell:* allow]`, no `*:*`, no `external_directory`):
+    //    unmatched external_directory stays `ask` for write and other ops (never auto-allowed by `edit:* allow`).
+    const allowlistRules = [
+      { action: "edit", resource: "*", effect: "allow" as const },
+      { action: "shell", resource: "*", effect: "allow" as const },
+    ]
+    for (const op of ["write", "other"] as const) {
+      const staged = stage({
+        sessionID: "ses_parent_card",
+        agent: "devin-delegate",
+        action: "external_directory",
+        resources: outsideGlob,
+        op,
+        rules: allowlistRules,
+        enforceStagedScope: true,
+      })
+      const evaluation = evaluationFor(staged, mediator.stage(staged), { effect: "allow" })
+      mediator.evaluate(evaluation)
+      expect(evaluation.effect).toBe("ask")
+    }
+
+    // Allowlist-only `read:* allow` (no `*:*`, no `external_directory`) also never auto-allows unmatched external_directory;
+    // empty rules (`[]`) still allow via the global-read floor when `op === "read"`.
+    const readAllowlist = stage({
+      sessionID: "ses_parent_card",
+      agent: "devin-delegate",
+      action: "external_directory",
+      resources: outsideGlob,
+      op: "read",
+      rules: [{ action: "read", resource: "*", effect: "allow" }],
+      enforceStagedScope: true,
+    })
+    const readAllowlistEval = evaluationFor(readAllowlist, mediator.stage(readAllowlist), { effect: "allow" })
+    mediator.evaluate(readAllowlistEval)
+    expect(readAllowlistEval.effect).toBe("ask")
+
+    expect(
+      decideStagedScope({
+        rules: [],
+        floor,
+        action: "external_directory",
+        op: "read",
+        resources: outsideGlob,
+      }),
+    ).toEqual({ effect: "allow", reason: "global-read" })
+
+    // 2. Narrowed reviewer rules (`[*:* allow, edit:* deny, shell:* ask]`):
+    //    `external_directory` with `op: "other"` on a non-anchor path MUST NOT false-deny on `edit:* deny`,
+    //    while `op: "write"` still denies and protected anchors (`~/.ssh/*`) stay denied.
+    const reviewerRules = [
+      { action: "*", resource: "*", effect: "allow" as const },
+      { action: "edit", resource: "*", effect: "deny" as const },
+      { action: "shell", resource: "*", effect: "ask" as const },
+    ]
+    const shellExternal = stage({
+      sessionID: "ses_parent_card",
+      agent: "devin-delegate",
+      action: "external_directory",
+      resources: outsideGlob,
+      op: "other",
+      rules: reviewerRules,
+      enforceStagedScope: true,
+    })
+    const shellExternalEval = evaluationFor(shellExternal, mediator.stage(shellExternal), { effect: "allow" })
+    mediator.evaluate(shellExternalEval)
+    expect(shellExternalEval.effect).toBe("allow")
+
+    const writeExternal = stage({
+      sessionID: "ses_parent_card",
+      agent: "devin-delegate",
+      action: "external_directory",
+      resources: outsideGlob,
+      op: "write",
+      rules: reviewerRules,
+      enforceStagedScope: true,
+    })
+    const writeExternalEval = evaluationFor(writeExternal, mediator.stage(writeExternal), { effect: "allow" })
+    mediator.evaluate(writeExternalEval)
+    expect(writeExternalEval.effect).toBe("deny")
+
+    // Protected anchors stay denied even on `op: "other"` (both with `*:* allow` and allowlist-only `edit:* deny`).
+    expect(
+      decideStagedScope({
+        rules: reviewerRules,
+        floor,
+        action: "external_directory",
+        op: "other",
+        resources: sshGlob,
+      }).effect,
+    ).toBe("deny")
+    expect(
+      decideStagedScope({
+        rules: [
+          { action: "edit", resource: "*", effect: "deny" },
+          { action: "shell", resource: "*", effect: "ask" },
+        ],
+        floor,
+        action: "external_directory",
+        op: "other",
+        resources: sshGlob,
+      }).effect,
+    ).toBe("deny")
+
+    // Parity with mediator protected-anchor handling when `directDecision.effect === "allow"`:
+    expect(
+      decideStagedScope({
+        rules: [{ action: "*", resource: "*", effect: "allow" }],
+        floor,
+        action: "external_directory",
+        op: "other",
+        resources: sshGlob,
+      }),
+    ).toEqual({ effect: "deny", reason: "protected-anchor" })
+    expect(
+      decideStagedScope({
+        rules: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "edit", resource: "*", effect: "ask" },
+        ],
+        floor,
+        action: "external_directory",
+        op: "other",
+        resources: sshGlob,
+      }),
+    ).toEqual({ effect: "ask", reason: "host-rule-ask" })
+  })
+
+  test("enforceStagedScope lets staged external_directory deny override a protected-anchor ask when evaluation starts as allow", () => {
+    const mediator = createForeignPermissionMediator({ cwd, platform: "linux" })
+    const sshResources = ["/home/user/.ssh/*"]
+    const rules = [
+      { action: "read", resource: "**/.ssh/*", effect: "ask" as const },
+      { action: "external_directory", resource: "*", effect: "deny" as const },
+    ]
+
+    const staged = stage({
+      sessionID: "ses_parent_card",
+      agent: "devin-delegate",
+      action: "external_directory",
+      resources: sshResources,
+      op: "read",
+      rules,
+      enforceStagedScope: true,
+    })
+    const enforcedEval = evaluationFor(staged, mediator.stage(staged), { effect: "allow" })
+    mediator.evaluate(enforcedEval)
+    expect(enforcedEval.effect).toBe("deny")
+    expect(enforcedEval.message).toBe("the host permission rules deny external_directory on /home/user/.ssh/* (host rule)")
+
+    // Without enforceStagedScope, standalone protected-anchor handling still downgrades host allow -> ask.
+    const direct = stage({
+      sessionID: "ses_root",
+      action: "external_directory",
+      resources: sshResources,
+      op: "read",
+      rules,
+    })
+    const directEval = evaluationFor(direct, mediator.stage(direct), { effect: "allow" })
+    mediator.evaluate(directEval)
+    expect(directEval.effect).toBe("ask")
   })
 })

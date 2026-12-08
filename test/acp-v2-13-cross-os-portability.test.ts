@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import {
+  isHostPlatformFs,
   normalizeSpawnArgv,
   probeProcessIdentity,
   resolveCrossOsEnv,
@@ -615,15 +616,18 @@ process.exit(0);
 
       const spawnEnvs: Array<Readonly<Record<string, string>>> = []
       const logoutCalls: Array<readonly string[]> = []
+      const darwinCrossOs = !isHostPlatformFs("darwin")
+      const darwinAccountsRoot = darwinCrossOs ? "/tmp/acp-v2-13-macos/accounts" : join(dir, "accounts")
       const oauth = createOAuthIntegrationController({
         profiles: [antigravityProfile],
         storage: kv,
         settingsStore,
-        cwd: dir,
+        cwd: darwinCrossOs ? "/tmp/acp-v2-13-macos" : dir,
         resolveBinary: () => "/Applications/Antigravity.app/Contents/MacOS/agy",
         onAuthChanged: async () => {},
         osEnv,
-        accountsRoot: join(dir, "accounts"),
+        accountsRoot: darwinAccountsRoot,
+        ...(darwinCrossOs ? { fs: { mkdir: async () => {}, rm: async () => {} } } : {}),
         spawnProcess: ({ env }) => {
           spawnEnvs.push(env)
           return {

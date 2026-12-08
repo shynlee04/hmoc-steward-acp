@@ -134,7 +134,7 @@ export const finishedStream = (raw: string, providerMetadata?: SharedV3ProviderM
 // Closes without finish or error so SessionStep skips Step.Ended
 // (time.completed) and empty text/tool parts, preserving SubagentReport's
 // lastAssistantAfter for nested subagent answers and suppressing empty wakes.
-export const silentNoopStream = (): ReadableStream<LanguageModelV3StreamPart> =>
+const silentNoopStream = (): ReadableStream<LanguageModelV3StreamPart> =>
   new ReadableStream({
     start: (controller) => {
       controller.enqueue({ type: "stream-start", warnings: [] })

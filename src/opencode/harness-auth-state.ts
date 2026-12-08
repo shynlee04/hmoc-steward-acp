@@ -64,8 +64,8 @@ export type AuthStateDocument = {
   readonly accounts?: readonly AuthAccountRecord[]
 }
 
-export const AUTH_STATE_PREFIX = "auth-state/"
-export const authStateKey = (harnessId: string): string => `${AUTH_STATE_PREFIX}${harnessId}`
+const AUTH_STATE_PREFIX = "auth-state/"
+const authStateKey = (harnessId: string): string => `${AUTH_STATE_PREFIX}${harnessId}`
 
 // Tier 1 serializes whole auth workflows (start/complete/logout/reconcile)
 // per Harness; Tier 2 serializes the KV read-merge-write itself. Callers

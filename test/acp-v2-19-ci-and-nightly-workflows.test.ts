@@ -170,6 +170,11 @@ describe("ACP-V2-19 Slice 1: 3-OS CI matrix, public issue forms, and safe public
     expect(relRunsOn).toBe("macos-15")
 
     const runSteps = collectRunSteps(wf)
+    const releaseSuiteRuns = runSteps
+      .filter((s) => s.job === "release-suites")
+      .map((s) => s.run)
+      .join("\n")
+    expect(releaseSuiteRuns).toContain("test/sync-public.test.ts")
     const verifySteps = runSteps.filter((s) => s.job === "verify")
     for (const step of runSteps) {
       expect(step.run, `ci.yml step '${step.name}' must never interpolate \${{ }} inside run`).not.toContain("${{")
@@ -344,27 +349,45 @@ describe("ACP-V2-19 Slice 1: 3-OS CI matrix, public issue forms, and safe public
 })
 
 describe("ACP-V2-19 Slice 2: upstream version alignment checker and nightly workflow", () => {
+  function readBaselineString(pathSegments: readonly string[]): string {
+    let cursor: unknown = JSON.parse(readFileSync(join(REPO_ROOT, "scripts", "development-baseline.json"), "utf8"))
+    for (const seg of pathSegments) {
+      if (typeof cursor !== "object" || cursor === null || !(seg in cursor)) {
+        throw new Error(`missing baseline path: ${pathSegments.join(".")}`)
+      }
+      cursor = Reflect.get(cursor, seg)
+    }
+    if (typeof cursor !== "string" || cursor.length === 0) {
+      throw new Error(`invalid baseline string at: ${pathSegments.join(".")}`)
+    }
+    return cursor
+  }
+
   function alignedFetchFixture(overrides: Readonly<Record<string, { readonly ok: boolean; readonly status: number; readonly text: string }>> = {}) {
+    const opencodeVersion = readBaselineString(["artifacts", "opencode", "version"])
+    const agyVersion = readBaselineString(["artifacts", "agy", "version"])
+    const devinVersion = readBaselineString(["artifacts", "devin", "version"])
+    const agyAcpVersion = readBaselineString(["selectedAcp", "version"])
     const defaults: Record<string, { readonly ok: boolean; readonly status: number; readonly text: string }> = {
       "https://api.github.com/repos/anomalyco/opencode/releases/latest": {
         ok: true,
         status: 200,
-        text: JSON.stringify({ tag_name: "v2.4.5" }),
+        text: JSON.stringify({ tag_name: `v${opencodeVersion}` }),
       },
       "https://registry.npmjs.org/%40opencode%2Fplugin/latest": {
         ok: true,
         status: 200,
-        text: JSON.stringify({ name: "@opencode/plugin", version: "2.4.5" }),
+        text: JSON.stringify({ name: "@opencode/plugin", version: opencodeVersion }),
       },
       "https://registry.npmjs.org/%40opencode%2Fclient/latest": {
         ok: true,
         status: 200,
-        text: JSON.stringify({ name: "@opencode/client", version: "2.4.5" }),
+        text: JSON.stringify({ name: "@opencode/client", version: opencodeVersion }),
       },
       "https://registry.npmjs.org/%40opencode%2Ftheme/latest": {
         ok: true,
         status: 200,
-        text: JSON.stringify({ name: "@opencode/theme", version: "2.4.5" }),
+        text: JSON.stringify({ name: "@opencode/theme", version: opencodeVersion }),
       },
       "https://registry.npmjs.org/%40opentui%2Fcore/latest": {
         ok: true,
@@ -384,17 +407,17 @@ describe("ACP-V2-19 Slice 2: upstream version alignment checker and nightly work
       "https://docs.devin.ai/cli/changelog/stable.md": {
         ok: true,
         status: 200,
-        text: "# Changelog (Stable)\n\n**v3000.16.16**\n\nDecember 3, 2026\n",
+        text: `# Changelog (Stable)\n\n**v${devinVersion}**\n\nDecember 3, 2026\n`,
       },
       "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest": {
         ok: true,
         status: 200,
-        text: JSON.stringify({ tag_name: "v1.5.25" }),
+        text: JSON.stringify({ tag_name: `v${agyVersion}` }),
       },
       "https://raw.githubusercontent.com/agentclientprotocol/registry/main/antigravity-acp/agent.json": {
         ok: true,
         status: 200,
-        text: JSON.stringify({ id: "antigravity-acp", version: "1.4.3", distribution: { binary: {} } }),
+        text: JSON.stringify({ id: "antigravity-acp", version: agyAcpVersion, distribution: { binary: {} } }),
       },
       "https://registry.npmjs.org/%40agentclientprotocol%2Fclaude-agent-acp/latest": {
         ok: true,
@@ -749,6 +772,20 @@ describe("ACP-V2-19 Slice 3: cross-OS release readback, Windows spawn/env harden
     expect(releasePublicText).toContain("${{ runner.temp }}/payload/gate-failures/*.log")
     expect(releasePublicText).not.toMatch(/release-gate-diagnostics[\s\S]*?package\.tgz/)
     expect(releasePublicText).not.toMatch(/release-gate-diagnostics[\s\S]*?candidate-tree/)
+    expect(releasePublicText).toContain("public-sha:")
+    expect(releasePublicText).toContain("release-publish-receipt")
+    expect(releasePublicText).toContain("--public-repo shynlee04/hmoc-steward-acp")
+    expect(releasePublicText).toContain("--pinned-npx")
+
+    const releaseReadbackText = readFileSync(join(REPO_ROOT, ".github/workflows/release-readback.yml"), "utf8")
+    expect(releaseReadbackText).toContain("public-sha:")
+    expect(releaseReadbackText).toContain("public-tree-sha:")
+    expect(releaseReadbackText).toContain("fetch-depth: 0")
+    expect(releaseReadbackText).toContain("release-publish-receipt")
+    expect(releaseReadbackText).toContain("--pinned-npx")
+    expect(releaseReadbackText).toContain("--public-sha")
+    expect(releaseReadbackText).toContain("--public-tree-sha")
+    expect(releaseReadbackText).toContain("--root")
   })
 
   test("verify-release-readback normalizes Windows .cmd/.ps1 spawns across 4 OS targets and isolates HOME/USERPROFILE/APPDATA/LOCALAPPDATA for npx", async () => {
@@ -951,8 +988,8 @@ describe("ACP-V2-19 Slice 3: cross-OS release readback, Windows spawn/env harden
     }
 
     const syncScript = readFileSync(SYNC_PUBLIC_SCRIPT_PATH, "utf8")
-    expect(syncScript).toContain("nightly-upstream-alignment\\.yml")
-    expect(syncScript).toContain("check-upstream-versions\\.ts")
+    expect(syncScript).toContain("computeCandidatePublicProjection")
+    expect(syncScript).toContain("scripts/release-gate.ts")
   })
 
   test("triage-public-issues.yml script executes safely: labels compat/bug, comments with AI banner only when diagnostics missing, and never closes", async () => {

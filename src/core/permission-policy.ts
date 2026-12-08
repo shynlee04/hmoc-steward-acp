@@ -2,9 +2,7 @@ import type { ArtifactIdentity } from "../cross-os-platform"
 import { catalogBinaryStampEqual, type CatalogBinaryStamp } from "./catalog-evidence"
 import {
   evaluateAskingCoverageSupport,
-  foreignToolKindHostAction,
   harnessPermissionMetadataFor,
-  NATIVE_NON_SPLIT_KINDS,
 } from "./harness-permission-config"
 import { isPrimaryAgentModeSwitch } from "./mode-policy"
 import {
@@ -236,72 +234,6 @@ export const mergeEffectivePermissionRules = (
   const taggedSession = (sessionRules ?? []).map((rule): NativePermissionRule =>
     rule.provenance === undefined ? { ...rule, provenance: "session" } : rule)
   return [...taggedAgent, ...taggedSession]
-}
-
-export type ForeignPermissionActionClass =
-  | { readonly kind: "mcp"; readonly action: string; readonly resources: readonly string[]; readonly op: "other" }
-  | { readonly kind: "url"; readonly action: "webfetch"; readonly resources: readonly string[]; readonly op: "other" }
-  | { readonly kind: "tool"; readonly action: string; readonly op: "read" | "write" | "other" }
-
-const DISALLOWED_WHITESPACE_OR_CTRL = /[\s\p{Cc}]/u
-const DISALLOWED_MCP_TOKEN_CHARS = /[*?/\\\s\p{Cc}]/u
-
-const validatedHttpUrl = (raw: string | undefined): string | undefined => {
-  if (raw === undefined || raw === "" || DISALLOWED_WHITESPACE_OR_CTRL.test(raw)) return undefined
-  try {
-    const parsed = new URL(raw)
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined
-    if (parsed.username !== "" || parsed.password !== "") return undefined
-    return parsed.href
-  } catch {
-    return undefined
-  }
-}
-
-const validatedMcpToken = (raw: string | undefined): string | undefined => {
-  if (raw === undefined) return undefined
-  const trimmed = raw.trim()
-  if (trimmed === "" || DISALLOWED_MCP_TOKEN_CHARS.test(trimmed)) return undefined
-  return trimmed
-}
-
-export const classifyForeignPermissionAction = (input: {
-  readonly kind: unknown
-  readonly mcpServer?: string
-  readonly mcpTool?: string
-  readonly url?: string
-  readonly pathOperandCount?: number
-  readonly permissionPrefix: string
-}): ForeignPermissionActionClass => {
-  const normalizedKind = typeof input.kind === "string" && input.kind.length > 0 ? input.kind.toLowerCase() : undefined
-  const isProtectedNativeKind = normalizedKind !== undefined && NATIVE_NON_SPLIT_KINDS.has(normalizedKind)
-  const allowReadMcpSplit = normalizedKind === "read" && (input.pathOperandCount ?? 0) === 0
-  if ((!isProtectedNativeKind || allowReadMcpSplit) && normalizedKind !== "fetch") {
-    const server = validatedMcpToken(input.mcpServer)
-    if (server !== undefined) {
-      const tool = validatedMcpToken(input.mcpTool)
-      if (input.mcpTool === undefined || tool !== undefined) {
-        return {
-          kind: "mcp",
-          action: `${input.permissionPrefix}mcp`,
-          resources: [tool !== undefined ? `${server}/${tool}` : server],
-          op: "other",
-        }
-      }
-    }
-  }
-  if (!isProtectedNativeKind) {
-    const url = validatedHttpUrl(input.url)
-    if (url !== undefined) {
-      return { kind: "url", action: "webfetch", resources: [url], op: "other" }
-    }
-  }
-  const action =
-    normalizedKind === "fetch" && input.url !== undefined && /^file:/i.test(input.url.trim())
-      ? `${input.permissionPrefix}other`
-      : foreignToolKindHostAction(input.kind, input.permissionPrefix)
-  const op = action === "read" ? "read" : action === "edit" ? "write" : "other"
-  return { kind: "tool", action, op }
 }
 
 export const foreignEffectVerdict = (

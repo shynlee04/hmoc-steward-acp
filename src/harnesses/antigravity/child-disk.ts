@@ -83,7 +83,7 @@ const errorCode = (error: unknown): string | undefined =>
     ? error.code
     : undefined
 
-export const antigravityManagedPathStatus = async (
+const antigravityManagedPathStatus = async (
   rootReal: string,
   segments: readonly string[],
   kind: "file" | "directory",

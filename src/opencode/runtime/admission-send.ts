@@ -1,5 +1,5 @@
 import { splitCompositeSelection } from "../../core/model-ref"
-import { isModeMatching, isPlanAgentScope, isPrimaryExecuteAgent, modeCandidateList, planModeWriteAuthorized } from "../../core/mode-policy"
+import { planModeWriteAuthorized } from "../../core/mode-policy"
 import { currentSettingsView, isOwnedTrajectoryBinding } from "../../core/native-binding"
 import { resolveHome } from "../../cross-os-platform"
 import type { effectiveEditRule, NativeForeignCoverage, NativeRoleScope, NativeSessionParentage } from "../../core/permission-policy"
@@ -11,7 +11,7 @@ import { persistBinding } from "./binding-storage"
 import { verifyServingEngineCoverage } from "./engine-policy"
 import type { RetryInvocation } from "./engine-retry"
 import { recordSelection, journal } from "./journal"
-import { assertBypass, type PermissionsFacetAssertion } from "./mode-settings"
+import { assertBypass, resolveBypassAssertionTarget, type PermissionsFacetAssertion } from "./mode-settings"
 import { normalizeSteerSelection } from "./session-ownership"
 import { type ProviderRuntime, resolveCatalogDefaultEffort } from "./state"
 import { turnStream } from "./turn-stream"
@@ -99,28 +99,18 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
   // ruleset this admission proved.
   runtime.enforcedScopes.set(foreignSessionID, sent.scopePolicy?.rules ?? [])
   const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
-  const restoreFromPlan =
-    !freshTrajectory &&
-    isPlanAgentScope(ownedBound?.scopePolicy) &&
-    sent.scopePolicy?.posture === "resolved" &&
-    isPrimaryExecuteAgent(sent.scopePolicy.agent)
-  const planCandidates = modeCandidateList(runtime.options.profile.planMode, runtime.options.profile.planModes)
-  const restoreBaseline =
-    ownedBound?.baselineModeId !== undefined && !isModeMatching(ownedBound.baselineModeId, planCandidates)
-      ? ownedBound.baselineModeId
-      : undefined
-  const restoringBaseline =
-    restoreFromPlan &&
-    (input.serving.harnessOwnedPolicy || (input.derivedRegime !== "asking" && modeDerivation.edit === "allow"))
-  const targetAssertedMode =
-    restoringBaseline
-      ? (restoreBaseline ?? runtime.options.profile.delegatedMode)
-      : assertedMode
-  const targetModeCandidates = restoringBaseline
-    ? (restoreBaseline !== undefined
-        ? [restoreBaseline]
-        : modeCandidateList(runtime.options.profile.delegatedMode, runtime.options.profile.delegatedModes))
-    : input.modeCandidates
+  const { restoreFromPlan, targetAssertedMode, targetModeCandidates } = resolveBypassAssertionTarget({
+    freshTrajectory,
+    priorScopePolicy: ownedBound?.scopePolicy,
+    priorBaselineModeId: ownedBound?.baselineModeId,
+    currentAgent: sent.scopePolicy?.posture === "resolved" ? sent.scopePolicy.agent : undefined,
+    profile: runtime.options.profile,
+    harnessOwnedPolicy: input.serving.harnessOwnedPolicy,
+    assertedMode,
+    modeCandidates: input.modeCandidates,
+    derivedRegime: input.derivedRegime,
+    modeDerivation,
+  })
   const allowPlanWrite = planModeWriteAuthorized(
     sent.scopePolicy,
     resolveHome(runtime.crossOsEnv),

@@ -24,11 +24,11 @@ import {
 import { makeCredentialAccountId } from "../src/opencode/native-integration-reconcile"
 import { createOAuthIntegrationController } from "../src/opencode/oauth-integration"
 import {
-  createMemorySecretStore,
   createProviderSettingsStore,
   type ProviderSettingsStore,
   type SecretStore,
 } from "../src/opencode/provider-settings-store"
+import { createMemorySecretStore } from "./support/memory-secret-store"
 import { STEWARD_PROVIDER_RPC } from "../src/protocol/provider-rpc"
 
 type IntegrationDomain = NonNullable<NativeIntegrationBridgeDeps["integration"]>
@@ -169,8 +169,6 @@ const createFixture = async (options?: { readonly failSecretCleanup?: boolean; r
   const root = scratchDir("wave3a-auth-")
   const storage = memoryStorage(options?.lockScope)
   const osEnv = resolveCrossOsEnv({
-    platform: "darwin",
-    arch: "arm64",
     homedir: root,
     env: { PATH: process.env.PATH ?? "" },
   })

@@ -20,7 +20,7 @@
 import { constants, existsSync, renameSync } from "node:fs"
 import { homedir } from "node:os"
 import * as path from "node:path"
-import { pathToFileURL, fileURLToPath } from "node:url"
+import { fileURLToPath } from "node:url"
 import {
   computeBytesSha256,
   computeFileSha256,
@@ -106,6 +106,35 @@ export const resolveCrossOsEnv = (overrides = {}) => ({
 // The target's lexical path module — win32 targets get Windows semantics
 // regardless of the host running this code.
 export const pathFor = (platform = process.platform) => (isWindowsPlatform(platform) ? path.win32 : path.posix)
+
+export const normalizePlatformRoot = (value, platform = process.platform) => {
+  const p = pathFor(platform)
+  const norm = p.normalize(value)
+  return norm !== p.parse(norm).root && norm.endsWith(p.sep) ? norm.slice(0, -1) : norm
+}
+
+export const isStrictPathDescendant = (candidate, root, platform = process.platform) => {
+  const p = pathFor(platform)
+  const normCandidate = normalizePlatformRoot(candidate, platform)
+  const normRoot = normalizePlatformRoot(root, platform)
+  const cmp = (v) => (isWindowsPlatform(platform) ? v.toLowerCase() : v)
+  if (cmp(p.parse(normCandidate).root) !== cmp(p.parse(normRoot).root)) return false
+  const candidateCmp = cmp(normCandidate)
+  const rootCmp = cmp(normRoot)
+  const prefix = rootCmp.endsWith(p.sep) ? rootCmp : `${rootCmp}${p.sep}`
+  return candidateCmp !== rootCmp && candidateCmp.startsWith(prefix)
+}
+
+export const isHostPlatformFs = (platform = process.platform) =>
+  isWindowsPlatform(platform) === isWindowsPlatform(process.platform)
+
+export const assertHostPlatformFs = (platform, caller) => {
+  if (!isHostPlatformFs(platform)) {
+    throw new Error(
+      `${caller}: simulated cross-OS platform "${platform}" on host "${process.platform}" requires an explicit fs port`,
+    )
+  }
+}
 
 // Windows environment keys are case-insensitive (PATH/Path/path); other
 // platforms read exactly.
@@ -473,24 +502,10 @@ export const resolveManagedArtifactDir = (dataDir, pluginId, artifactId, version
 export const resolveManagedAcpBinaryPath = (installDir, binaryName) =>
   `${installDir}${installDir.includes("\\") ? "\\" : "/"}${binaryName}`
 
-// ---- F10: file URI <-> path conversion ------------------------------------
+// ---- F10: file URI -> path conversion -------------------------------------
 
-// RFC 8089 conversion that is correct for the TARGET platform, not just the
-// host: POSIX paths ride node:url verbatim; a win32 target's drive-letter
-// and UNC paths convert by hand (separators flipped, drive colon literal,
-// per-segment percent-encoding so `#`/`?`/spaces never corrupt the URI).
-export const filePathToUri = (filePath, platform = process.platform) => {
-  if (!isWindowsPlatform(platform)) return pathToFileURL(filePath).href
-  const slashed = filePath.replaceAll("\\", "/")
-  const encoded = slashed
-    .split("/")
-    .map((seg, i) => (i === 0 && /^[a-zA-Z]:$/.test(seg) ? seg : encodeURIComponent(seg)))
-    .join("/")
-  return slashed.startsWith("//") ? `file:${encoded}` : `file:///${encoded.replace(/^\/+/, "")}`
-}
-
-// Inverse of filePathToUri; non-`file://` input passes through unchanged —
-// one entry point for "URI or path" fields.
+// Decodes file:// URIs to OS paths; non-`file://` input passes through
+// unchanged — one entry point for "URI or path" fields.
 export const fileUriToPath = (uriOrPath, platform = process.platform) => {
   if (!uriOrPath.startsWith("file://")) return uriOrPath
   if (!isWindowsPlatform(platform)) return fileURLToPath(uriOrPath)

@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/hmoc-steward-acp"><img src="https://img.shields.io/badge/npm-0.7.1-CB3837?style=for-the-badge&logo=npm&logoColor=white" alt="npm version 0.7.1" /></a>
+  <a href="https://www.npmjs.com/package/hmoc-steward-acp"><img src="https://img.shields.io/badge/npm-0.7.2-CB3837?style=for-the-badge&logo=npm&logoColor=white" alt="npm version 0.7.2" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=for-the-badge" alt="MIT License" /></a>
   <a href="https://opencode.ai"><img src="https://img.shields.io/badge/OpenCode_V2-%3E%3D2.1.4_%3C3-111827?style=for-the-badge" alt="OpenCode V2 compatible" /></a>
   <a href="https://www.youtube.com/@Elecosys"><img src="https://img.shields.io/badge/YouTube-%40Elecosys-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="YouTube @Elecosys" /></a>
@@ -21,14 +21,14 @@
 
 `hmoc-steward-acp` turns five ACP coding agents — **Devin**, **Antigravity**, **Claude Agent ACP**, **Cursor / Grok Build**, and **GitHub Copilot** — into native OpenCode V2 providers across macOS, Linux, WSL, and Windows. Pick any Harness model directly in OpenCode or delegate tasks to child sessions while OpenCode keeps your transcripts, diffs, tool outputs, and permission approvals in one place.
 
-> **Language:** English is canonical ([Vietnamese](./docs/README.vi.md)). Documentation for `0.7.1`.
+> **Language:** English is canonical ([Vietnamese](./docs/README.vi.md)). Documentation for `0.7.2`.
 
 ## Quick install
 
 Install globally with OpenCode:
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.7.1
+opencode plugin add hmoc-steward-acp@0.7.2
 ```
 
 Or run the bundled installer to verify OpenCode V2 and Harness executables, inspect diagnostics, and write `opencode.json`:
@@ -40,7 +40,7 @@ npx hmoc-steward-acp --check         # read-only prerequisite and version report
 npx hmoc-steward-acp --diagnostics   # redacted diagnostic report (add --json for JSON)
 ```
 
-Useful installer flags: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--diagnostics [--json]`, `--force` (wire `opencode.json` even when no Harness CLI is detected yet), and `--version`. For manual project wiring, add `"hmoc-steward-acp@0.7.1"` to the `plugins` array in `<repo>/opencode.json`.
+Useful installer flags: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--diagnostics [--json]`, `--force` (wire `opencode.json` even when no Harness CLI is detected yet), and `--version`. For manual project wiring, add `"hmoc-steward-acp@0.7.2"` to the `plugins` array in `<repo>/opencode.json`.
 
 New to OpenCode or setting up with an AI assistant? Follow the [Agent-assisted onboarding guide](./docs/agent-install.md) or load [skills/hmoc-steward-acp-onboarding/SKILL.md](./skills/hmoc-steward-acp-onboarding/SKILL.md) into your assistant.
 
@@ -110,7 +110,7 @@ Each active Harness registers as an OpenCode provider with isolated environment 
 - `harnesses.<id>.bin` sets an explicit executable path or command and fails closed without falling through if unresolved.
 - `harnesses.<id>.bridge` accepts `boolean | "same-provider" | "same-provider-auto"` (default `true`, cross-provider `subagent` callbacks enabled; `"same-provider"` and `"same-provider-auto"` allow `"self"`, OpenCode native providers, and same-provider agents while refusing other foreign ACP harnesses; `false` disables callbacks).
 - `harnesses.<id>.runtimeVariant` accepts `"cli"` or `"language-server"` for `github-copilot`.
-- Inside `harnesses.<id>`, `bin`, `bridge`, and `runtimeVariant` are active options. `harnesses.claude` warns and maps to `harnesses["claude-acp"]`, `harnesses["grok-build"]` and `harnesses.grok` map to `harnesses.cursor`, the retired `models` key and unknown future keys log a startup warning and are ignored, and retired keys (such as permission-bypass or model/thinking keys) refuse plugin load by name.
+- Inside `harnesses.<id>`, `bin`, `bridge`, and `runtimeVariant` are active options. `harnesses.claude` (maps to `harnesses["claude-acp"]`), `harnesses["grok-build"]`, and `harnesses.grok` (map to `harnesses.cursor`) emit a deprecation warning and map to their canonical IDs, the retired `models` key and unknown future keys log a startup warning and are ignored, and known credential-shaped keys alongside retired keys (such as permission-bypass or model/thinking keys) refuse plugin load by name.
 
 ### 6. Host-mediated permissions, per-project persistence, and diagnostics
 
@@ -140,7 +140,7 @@ To disable the plugin without uninstalling it, exclude its frozen plugin registr
 
 ## Vietnamese documentation
 
-English is canonical, and all five Vietnamese guides stay aligned with `0.7.1`:
+English is canonical, and all five Vietnamese guides stay aligned with `0.7.2`:
 
 - [Vietnamese README](./docs/README.vi.md)
 - [Vietnamese Quickstart guide](./docs/quickstart.vi.md)
@@ -150,7 +150,7 @@ English is canonical, and all five Vietnamese guides stay aligned with `0.7.1`:
 
 ## Distribution and repository scope
 
-Install `hmoc-steward-acp` from npm (`opencode plugin add hmoc-steward-acp@0.7.1` or `npx hmoc-steward-acp`). The GitHub repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) is a product distribution and end-user documentation repository. It is **not** open for external developer contributions or pull requests.
+Install `hmoc-steward-acp` from npm (`opencode plugin add hmoc-steward-acp@0.7.2` or `npx hmoc-steward-acp`). The GitHub repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) is a product distribution and end-user documentation repository. It is **not** open for external developer contributions or pull requests.
 
 ## Sponsorship, referrals, and channels
 

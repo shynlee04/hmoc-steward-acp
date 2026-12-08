@@ -40,6 +40,7 @@ export const REGISTERED_HARNESS_IDS: readonly string[]
 export const RUNTIME_HARNESS_IDS: readonly string[]
 export const DECLARED_ACP_VERSIONS: Readonly<Record<string, string>>
 export interface HarnessAcpResolution {
+  readonly precedence: "configured-first" | "env-first"
   readonly envOverride: string | null
   readonly envOverrideAliases?: readonly string[]
   readonly optionBin: string | null

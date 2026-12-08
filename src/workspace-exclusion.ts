@@ -128,19 +128,3 @@ export class WorkspaceExcludedError extends Error {
     this.exclusion = exclusion
   }
 }
-
-export const workspaceExclusionLine = (exclusion: WorkspaceExclusion): string =>
-  JSON.stringify({
-    feature: "workspace-exclusion",
-    segment: exclusion.segment,
-    identity: exclusion.identity,
-    remedy: `Open OpenCode from a workspace outside ${exclusion.segment}; Steward refuses to load inside a protected root, so no provider, agent, hook or tool registration happens there.`,
-  })
-
-export const workspaceUnknownLine = (): string =>
-  JSON.stringify({
-    feature: "workspace-exclusion",
-    reason: "no usable serving location",
-    remedy:
-      "Open OpenCode from a workspace whose location the host reports; without a provable serving location there is no workspace Steward can serve.",
-  })

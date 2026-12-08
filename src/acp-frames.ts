@@ -274,6 +274,29 @@ export const requireAcpJsonRecord = (value: unknown, label: string): AcpJsonObje
 // subtree boundary (promptCapabilities._meta, loadSession-adjacent blocks,
 // ...) without touching unknown standard fields. Key paths and value
 // shapes are collected so a caller can still name the extensions.
+const stripVendorMetaObject = (
+  value: AcpJsonObject,
+  path: string,
+  found: { key: string; shape: "record" | "array" | "scalar" }[],
+): AcpJsonObject => {
+  const out: AcpJsonObject = {}
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === "_meta") {
+      if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
+        for (const [metaKey, metaValue] of Object.entries(entry)) {
+          found.push({
+            key: `${path}._meta.${metaKey}`,
+            shape: metaValue !== null && typeof metaValue === "object" ? (Array.isArray(metaValue) ? "array" : "record") : "scalar",
+          })
+        }
+      }
+      continue
+    }
+    out[key] = stripVendorMeta(entry, `${path}.${key}`, found)
+  }
+  return out
+}
+
 const stripVendorMeta = (
   value: AcpJson,
   path: string,
@@ -281,23 +304,7 @@ const stripVendorMeta = (
 ): AcpJson => {
   if (Array.isArray(value)) return value.map((entry) => stripVendorMeta(entry, path, found))
   if (value !== null && typeof value === "object") {
-    const out: AcpJsonObject = {}
-    for (const [key, entry] of Object.entries(value)) {
-      if (key === "_meta") {
-        if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
-          for (const metaKey of Object.keys(entry)) {
-            const metaValue = (entry as AcpJsonObject)[metaKey]
-            found.push({
-              key: `${path}._meta.${metaKey}`,
-              shape: metaValue !== null && typeof metaValue === "object" ? (Array.isArray(metaValue) ? "array" : "record") : "scalar",
-            })
-          }
-        }
-        continue
-      }
-      out[key] = stripVendorMeta(entry, `${path}.${key}`, found)
-    }
-    return out
+    return stripVendorMetaObject(value, path, found)
   }
   return value
 }
@@ -309,7 +316,7 @@ export const parseInitializeResult = (raw: unknown): InitializeResult | undefine
   const rawCapabilities = acpJsonRecord(record.agentCapabilities)
   const capabilitiesMeta: { key: string; shape: "record" | "array" | "scalar" }[] = []
   const agentCapabilities =
-    rawCapabilities === undefined ? undefined : (stripVendorMeta(rawCapabilities, "agentCapabilities", capabilitiesMeta) as AcpJsonObject)
+    rawCapabilities === undefined ? undefined : stripVendorMetaObject(rawCapabilities, "agentCapabilities", capabilitiesMeta)
   const meta = acpJsonRecord(record._meta)
   const authMethods = Array.isArray(record.authMethods)
     ? record.authMethods.flatMap((entry): InitializeAuthMethod[] => {

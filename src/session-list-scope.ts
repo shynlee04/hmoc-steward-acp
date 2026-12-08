@@ -26,7 +26,9 @@ export const cwdScopedSessionListBoundary =
             }
           }
           const value = Reflect.get(target, property)
-          return typeof value === "function" ? (value as (...args: never[]) => unknown).bind(target) : value
+          return typeof value === "function"
+            ? (...args: readonly unknown[]): unknown => Reflect.apply(value, target, args)
+            : value
         },
       })
 

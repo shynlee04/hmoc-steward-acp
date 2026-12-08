@@ -18,11 +18,11 @@ import {
 import { devinProfile, type HarnessProfile } from "../src/harness-profile"
 import { claudeFixtureProfile } from "./support/profile"
 import { antigravityProfile } from "../src/harness-antigravity"
-import { cursorFixtureProfile, freebuffFixtureProfile } from "./support/profile"
+import { cursorFixtureProfile, freebuffFixtureDialect, freebuffFixtureProfile } from "./support/profile"
 import { prepareProfileEngine, spawnProfileEngine } from "../src/engine-launch"
 import { delegationEngineHooks } from "../src/session-list-scope"
 import { AcpError } from "../src/acp"
-import { devinDialect, freebuffDialect, standardDialect } from "../src/wire-dialect"
+import { devinDialect, standardDialect } from "../src/wire-dialect"
 import { DEVIN_WIRE } from "./support/dialect-fixtures"
 import { simulatedNativeIds } from "./support/native-inputs"
 import { verifiedChildParentage } from "./support/parentage"
@@ -407,9 +407,9 @@ describe("E3 matrix — expired-session", () => {
   })
 
   test("freebuff: an unvalidated worker class never becomes one — the dialect's own class outranks the -32000 code map", () => {
-    const quota = new AcpError(-32000, "admission gate", { failureClass: "quota" }, "session/prompt", freebuffDialect)
+    const quota = new AcpError(-32000, "admission gate", { failureClass: "quota" }, "session/prompt", freebuffFixtureDialect)
     expect(quota.failureClass).toBe("quota")
-    const bogus = new AcpError(-32001, "x", { failureClass: "not-a-class" }, "session/prompt", freebuffDialect)
+    const bogus = new AcpError(-32001, "x", { failureClass: "not-a-class" }, "session/prompt", freebuffFixtureDialect)
     expect(bogus.failureClass).toBe("unknown")
   })
 })

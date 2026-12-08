@@ -5,7 +5,8 @@ import { join } from "node:path"
 import type { JSONValue, LanguageModelV3CallOptions, LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { AcpEvents, LoadSessionResult, NewSessionResult, SessionUpdate, UpdateMeta } from "../src/acp"
 import type { DetachedSubagentWatcherEvent } from "../src/core/detached-subagent-watcher"
-import { classifyForeignPermissionAction, type NativeRoleScope } from "../src/core/permission-policy"
+import { normalizeForeignPermissionCall, type NativeRoleScope } from "../src/core/permission-policy"
+import { resolveCrossOsEnv } from "../src/cross-os-platform"
 import { createDispatchCell } from "../src/delegation/dispatch-cell"
 import {
   handleChildSteerPrompt,
@@ -2195,18 +2196,21 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       }
     })
 
-    test("Act On #5: classifyForeignPermissionAction refuses kind='read' MCP split when pathOperandCount > 0", () => {
+    test("Act On #5: normalizeForeignPermissionCall refuses kind='read' MCP split when path operands are present", () => {
+      const cwd = "/workspace/project"
+      const env = resolveCrossOsEnv({ platform: "linux", arch: "x64", env: { HOME: "/home/dev" } })
       // Control: kind='read' with zero path operands splits cleanly to MCP.
       expect(
-        classifyForeignPermissionAction({
+        normalizeForeignPermissionCall({
           kind: "read",
-          mcpServer: "context7",
-          mcpTool: "query-docs",
-          pathOperandCount: 0,
+          rawInput: { mcpServer: "context7", mcpTool: "query-docs" },
           permissionPrefix: "antigravity_",
+          cwd,
+          env,
         }),
-      ).toEqual({
-        kind: "mcp",
+      ).toMatchObject({
+        kind: "normalized",
+        classificationKind: "mcp",
         action: "antigravity_mcp",
         resources: ["context7/query-docs"],
         op: "other",
@@ -2214,17 +2218,33 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
 
       // Hardened: kind='read' carrying a filesystem path operand MUST NOT split to MCP.
       expect(
-        classifyForeignPermissionAction({
+        normalizeForeignPermissionCall({
           kind: "read",
-          mcpServer: "context7",
-          mcpTool: "query-docs",
-          pathOperandCount: 1,
+          rawInput: { path: "src/app.ts", mcpServer: "context7", mcpTool: "query-docs" },
           permissionPrefix: "antigravity_",
+          cwd,
+          env,
         }),
-      ).toEqual({
-        kind: "tool",
+      ).toMatchObject({
+        kind: "refused",
+        reason: "native-kind-shadowing",
+      })
+      expect(
+        normalizeForeignPermissionCall({
+          kind: "read",
+          rawInput: { path: "src/app.ts" },
+          mcpServerHint: "context7",
+          mcpToolHint: "query-docs",
+          permissionPrefix: "antigravity_",
+          cwd,
+          env,
+        }),
+      ).toMatchObject({
+        kind: "normalized",
+        classificationKind: "tool",
         action: "read",
         op: "read",
+        resources: ["src/app.ts"],
       })
     })
 

@@ -36,7 +36,7 @@ const FALLBACK_AUTH_OPTIONS: readonly HarnessAuthMethodOption[] = [
   { value: "external", label: "Existing CLI session" },
 ]
 
-export const HARNESS_UI_DESCRIPTORS: Readonly<Record<string, HarnessUiDescriptor>> = {
+const HARNESS_UI_DESCRIPTORS: Readonly<Record<string, HarnessUiDescriptor>> = {
   antigravity: {
     harnessId: "antigravity",
     glyph: "▲",

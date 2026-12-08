@@ -1,12 +1,11 @@
 import type { PermissionRequestParams } from "../../acp"
 import { bindingText } from "../../core/native-binding"
 import { resolveCrossOsEnv } from "../../cross-os-platform"
-import { type ForeignPermissionOp, gateFloorAction, FOREIGN_ASK_TOKEN_META } from "../foreign-permission"
+import { type ForeignPermissionOp, decideStagedScope, FOREIGN_ASK_TOKEN_META } from "../foreign-permission"
 import { type NativeAskResult, HostPermissionDeniedError } from "../host-permission"
 import {
   type ForeignPermissionSpellings,
   type NativePermissionRule,
-  decideForeignPermission,
   normalizeForeignPermissionCall,
 } from "../../core/permission-policy"
 import type { NativePermissionBridge } from "../provider-types"
@@ -25,7 +24,7 @@ import {
   unavailableDetail,
 } from "./permission-outcomes"
 import { activePermissionTurn, pinnedAskId, settleRequest, gateIdFor } from "./permission-requests"
-import { resolveVerifiedSubagentScope, type ResolvedPermissionTarget } from "./permission-router"
+import { resolveVerifiedSubagentScope, type SubagentPermissionTarget } from "./permission-router"
 import { readFreshRoleScope } from "./permissions-fs"
 import type { ProviderRuntime } from "./state"
 import { stat } from "node:fs/promises"
@@ -79,7 +78,7 @@ export type GatePlanResult =
   | { readonly kind: "planned"; readonly gates: readonly PermissionGate[] }
   | { readonly kind: "refused"; readonly reason: "malformed-operand"; readonly detail: string }
 
-export const planGates = async (
+const planGates = async (
   runtime: ProviderRuntime,
   request: PermissionRequestParams,
   liveRules: readonly NativePermissionRule[] = [],
@@ -181,10 +180,11 @@ export const planGates = async (
 }
 
 const gateFloorDecision = (runtime: ProviderRuntime, gate: PermissionGate, rules: readonly NativePermissionRule[]) =>
-  decideForeignPermission({
+  decideStagedScope({
     rules,
     floor: runtime.permissionFloor,
-    action: gateFloorAction(gate.action, gate.op),
+    action: gate.action,
+    op: gate.op,
     resources: gate.resources,
   })
 
@@ -205,7 +205,7 @@ export const runGates = (
   request: PermissionRequestParams,
   childSessionID: string,
   turnId: string,
-  subagentTarget?: Extract<ResolvedPermissionTarget, { readonly kind: "subagent" }>,
+  subagentTarget?: SubagentPermissionTarget,
 ): void => {
   const toolCall = bindingText(request.toolCall?.toolCallId) ?? ""
   const metaKey = runtime.options.profile.observation.metaKey
@@ -296,11 +296,25 @@ export const runGates = (
         return
       }
       const plan = planned.gates
+      const isSubagentFallback = subagentTarget?.kind === "subagent-fallback"
+      if (isSubagentFallback) {
+        for (const gate of plan) {
+          if (gateFloorDecision(runtime, gate, liveRules).effect === "deny") {
+            settleRequest(runtime, key, "reject", denyDetailFor(runtime, gate, toolCall, liveRules))
+            return
+          }
+        }
+      }
       let allGatesExplicitAlways = plan.length > 0
       for (const gate of plan) {
         if (stopIfTurnDisarmed()) return
         const pending = runtime.pendingByRequest.get(key)
         if (pending === undefined) return
+        const fallbackDecision = isSubagentFallback ? gateFloorDecision(runtime, gate, liveRules) : undefined
+        const effectiveSave = isSubagentFallback ? undefined : gate.save
+        const fallbackRequiresInteractive =
+          isSubagentFallback && (gate.forceAsk === true || fallbackDecision?.effect !== "allow")
+        const stageForceAsk = gate.forceAsk === true || fallbackRequiresInteractive
         const gateId = gateIdFor(`${key}:${pending.identity}`, gate.slug, turnId)
         const gateReply = new Promise<{ readonly reply: "once" | "always" | "reject"; readonly source: "user" | "policy" }>((resolveReply) => {
           pending.gateWaiters.set(gateId, resolveReply)
@@ -313,7 +327,8 @@ export const runGates = (
           resources: gate.resources,
           op: gate.op,
           rules: liveRules,
-          ...(gate.forceAsk === true ? { forceAsk: true } : {}),
+          ...(isSubagentFallback ? { enforceStagedScope: true } : {}),
+          ...(stageForceAsk ? { forceAsk: true } : {}),
         })
         let result: NativeAskResult
         try {
@@ -323,7 +338,7 @@ export const runGates = (
             agent: actingAgent,
             action: gate.action,
             resources: gate.resources,
-            ...(gate.save === undefined ? {} : { save: gate.save }),
+            ...(effectiveSave === undefined ? {} : { save: effectiveSave }),
             metadata: {
               [`${runtime.options.profile.observation.metaKey}.bridge`]: "native-delegation",
               [`${runtime.options.profile.observation.metaKey}.foreignSession`]: request.sessionId,
@@ -353,7 +368,12 @@ export const runGates = (
           if (token !== undefined) bridge.unstage?.(token)
         }
         if (stopIfTurnDisarmed()) return
-        if (result.kind === "decided" && result.effect === "allow") {
+        const rejectedPolicyAutoAllow =
+          fallbackRequiresInteractive &&
+          result.kind === "decided" &&
+          result.effect === "allow" &&
+          result.source !== "user"
+        if (result.kind === "decided" && result.effect === "allow" && !rejectedPolicyAutoAllow) {
           journal(runtime, { event: "allow", askId: gateId, gate: gate.slug, toolCall, reason: allowReasonFor(runtime, gate, liveRules) })
         }
         const resolved =
@@ -369,13 +389,27 @@ export const runGates = (
         runtime.pendingByGate.delete(gateId)
         pending.gateWaiters.delete(gateId)
         if (stopIfTurnDisarmed() || !runtime.pendingByRequest.has(key)) return
+        if (fallbackRequiresInteractive && verdict !== "reject" && resolved.source !== "user") {
+          const detail = unavailableDetail(runtime, toolCall)
+          journal(runtime, {
+            event: "refuse",
+            askId: gateId,
+            gate: gate.slug,
+            toolCall,
+            reason: detail.reason,
+            childSession: childSessionID,
+            cause: "subagent-fallback-policy-auto-allow",
+          })
+          settleRequest(runtime, key, "reject", detail)
+          return
+        }
         if (verdict === "reject") {
           const detail = resolved.source !== "user" ? denyDetailFor(runtime, gate, toolCall, liveRules) : undefined
           settleRequest(runtime, key, "reject", detail)
           return
         }
         const gateExplicitAlways =
-          Boolean(gate.save && gate.save.length > 0) &&
+          Boolean(effectiveSave && effectiveSave.length > 0) &&
           verdict === "always" &&
           resolved.source === "user"
         if (!gateExplicitAlways) allGatesExplicitAlways = false

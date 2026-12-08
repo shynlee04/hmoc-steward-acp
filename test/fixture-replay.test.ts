@@ -16,7 +16,7 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-describe("fixture replay (dev-only — captured sessions stay out of the public export)", () => {
+describe("fixture replay (synthetic transcript)", () => {
   test("replay mode replays transcript.ndjson recv-frames in order (E16 pass-through)", async () => {
     const kinds: string[] = []
     const notifications: string[] = []

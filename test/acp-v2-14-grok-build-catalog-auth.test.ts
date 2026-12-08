@@ -2,7 +2,7 @@
 // facet support, zero-model & -32000 quota auth-catalog recovery, isolated login
 // probe, and cross-cutting input/tool-role/UI parity.
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Acp, AcpError } from "../src/acp"
@@ -27,7 +27,7 @@ import {
   resolveAdvertisedMode,
   withVendorPlanModeCoverage,
 } from "../src/core/mode-policy"
-import { resolveCrossOsEnv } from "../src/cross-os-platform"
+import { isHostPlatformFs, isStrictPathDescendant, isWindowsPlatform, normalizePlatformRoot, resolveCrossOsEnv } from "../src/cross-os-platform"
 import { createAccountLaunchCache } from "../src/delegation/account-launch-cache"
 import { createCatalogPublisher } from "../src/delegation/catalog-publish"
 import { createPostAuthDiscoveryScheduler, type PostAuthDiscoveryRegistrations } from "../src/delegation/post-auth-discovery"
@@ -49,12 +49,13 @@ import {
   readAuthState,
   resolveIsolatedAccountMount,
 } from "../src/opencode/harness-auth-state"
-import { createNativeIntegrationBridge } from "../src/opencode/native-integration-bridge"
+import { createNativeIntegrationBridge, type NativeIntegrationBridgeDeps } from "../src/opencode/native-integration-bridge"
 import { collectFoldablePendingInputs, planDelivery, planSeed } from "../src/opencode/native-inputs"
 import { nativeDelivery } from "../src/opencode/inputs/pairing"
 import { createOAuthIntegrationController } from "../src/opencode/oauth-integration"
 import { probeManualAccountAuth } from "../src/opencode/oauth-login-probe"
-import { createMemorySecretStore, createProviderSettingsStore } from "../src/opencode/provider-settings-store"
+import { createFileSecretStore, createProviderSettingsStore } from "../src/opencode/provider-settings-store"
+import { createMemorySecretStore } from "./support/memory-secret-store"
 import { recordCatalogObservation } from "../src/opencode/runtime/catalog-evidence"
 import { admitInitSettings } from "../src/opencode/runtime/creation-settings"
 import { ProviderRuntime } from "../src/opencode/runtime/state"
@@ -1357,6 +1358,7 @@ describe("ACP-V2-14 Pillar 3B: Strict account isolation, Windows APPDATA/PowerSh
     const settingsStore = createProviderSettingsStore({ storage, secretStore: createMemorySecretStore(), osEnv })
 
     let activeBin: string = symlinkedCursor
+    const darwinCrossOs = !isHostPlatformFs("darwin")
     const oauth = createOAuthIntegrationController({
       profiles: [cursorProfile],
       storage,
@@ -1364,6 +1366,7 @@ describe("ACP-V2-14 Pillar 3B: Strict account isolation, Windows APPDATA/PowerSh
       cwd: dir,
       accountsRoot: join(dir, "accounts"),
       osEnv,
+      ...(darwinCrossOs ? { fs: { mkdir: async () => {}, rm: async () => {} } } : {}),
       resolveBinary: () => activeBin,
       onAuthChanged: async () => {},
     })
@@ -1383,11 +1386,14 @@ describe("ACP-V2-14 Pillar 3B: Strict account isolation, Windows APPDATA/PowerSh
     await oauth.cancel({ harnessId: "cursor", attemptId: legacyStart.attemptId })
 
     // Windows PowerShell + cmd.exe formatting through public oauth.start(...) with platform:"win32".
+    const cwdBefore = new Set(readdirSync(process.cwd()))
+    const winMkdirs: string[] = []
+    const winRms: string[] = []
     const winOsEnv = resolveCrossOsEnv({
       platform: "win32",
       arch: "x64",
-      homedir: dir,
-      env: { PATH: process.env.PATH ?? "", APPDATA: join(dir, "AppData"), LOCALAPPDATA: join(dir, "LocalAppData") },
+      homedir: "C:\\Users\\dev",
+      env: { PATH: process.env.PATH ?? "", APPDATA: "C:\\Users\\dev\\AppData", LOCALAPPDATA: "C:\\Users\\dev\\LocalAppData" },
     })
     const winStorage = hostStorage()
     const winSettingsStore = createProviderSettingsStore({
@@ -1399,9 +1405,10 @@ describe("ACP-V2-14 Pillar 3B: Strict account isolation, Windows APPDATA/PowerSh
       profiles: [cursorProfile],
       storage: winStorage,
       settingsStore: winSettingsStore,
-      cwd: dir,
-      accountsRoot: join(dir, "acct's"),
+      cwd: "C:\\Repo",
+      accountsRoot: "C:\\Users\\dev\\acct's",
       osEnv: winOsEnv,
+      fs: { mkdir: async (d) => { winMkdirs.push(d) }, rm: async (d) => { winRms.push(d) } },
       resolveBinary: () => "C:\\Program Files\\Grok\\grok.exe",
       onAuthChanged: async () => {},
     })
@@ -1415,7 +1422,182 @@ describe("ACP-V2-14 Pillar 3B: Strict account isolation, Windows APPDATA/PowerSh
     expect(winStart.instructions).toContain('(or in cmd.exe: "')
     expect(winStart.instructions).toContain('set "GROK_HOME=')
     expect(winStart.instructions).toContain('&& "C:\\Program Files\\Grok\\grok.exe" login")')
+    expect(winMkdirs[0]).toMatch(/^C:\\Users\\dev\\acct's\\cursor\\acct_/)
+    expect(winMkdirs.slice(1)).toEqual([
+      `${winMkdirs[0]}\\config`,
+      `${winMkdirs[0]}\\data`,
+      `${winMkdirs[0]}\\appdata`,
+      `${winMkdirs[0]}\\localappdata`,
+    ])
     await winOauth.cancel({ harnessId: "cursor", attemptId: winStart.attemptId })
+    expect(winRms).toEqual(winMkdirs.slice(0, 1))
+    expect(readdirSync(process.cwd()).filter((entry) => !cwdBefore.has(entry) && entry.includes("\\"))).toEqual([])
+  })
+
+  test("simulated cross-OS oauth, bridge, and file secret store refuse host fs writes without an explicit fs port, and path helpers enforce strict descendants across UNC/drive/case roots", async () => {
+    const cwdBefore = new Set(readdirSync(process.cwd()))
+    const foreignPlatform = isWindowsPlatform(process.platform) ? "linux" : "win32"
+    const foreignOsEnv = resolveCrossOsEnv({
+      platform: foreignPlatform,
+      arch: "x64",
+      homedir: foreignPlatform === "win32" ? "C:\\Users\\dev" : "/home/dev",
+      env: foreignPlatform === "win32"
+        ? { PATH: "", APPDATA: "C:\\Users\\dev\\AppData", LOCALAPPDATA: "C:\\Users\\dev\\LocalAppData" }
+        : { PATH: "", HOME: "/home/dev" },
+    })
+    const storage = hostStorage()
+    const settingsStore = createProviderSettingsStore({
+      storage,
+      secretStore: createMemorySecretStore(),
+      osEnv: foreignOsEnv,
+    })
+
+    // 1. Omitting `fs` on a simulated cross-OS platform fails closed before creating any host cwd entry.
+    const unguarded = createOAuthIntegrationController({
+      profiles: [cursorProfile],
+      storage,
+      settingsStore,
+      cwd: foreignPlatform === "win32" ? "C:\\Repo" : "/repo",
+      accountsRoot: foreignPlatform === "win32" ? "C:\\Accounts" : "/accounts",
+      osEnv: foreignOsEnv,
+      resolveBinary: () => (foreignPlatform === "win32" ? "C:\\bin\\grok.exe" : "/usr/bin/grok"),
+      onAuthChanged: async () => {},
+    })
+    await expect(unguarded.start({ harnessId: "cursor", methodId: "oauth" })).rejects.toThrow(
+      /simulated cross-OS platform .* requires an explicit fs port/,
+    )
+
+    // 2. File secret store refuses simulated cross-OS set fail-closed and no-ops get/remove cleanly.
+    const crossSecretStore = createFileSecretStore(undefined, foreignOsEnv)
+    await expect(crossSecretStore.set("cursor/apiKey", "secret")).rejects.toThrow(
+      /simulated cross-OS platform .* requires an explicit fs port/,
+    )
+    expect(await crossSecretStore.get("cursor/apiKey")).toBeUndefined()
+    await expect(crossSecretStore.remove("cursor/apiKey")).resolves.toBeUndefined()
+
+    // 3. Sibling native-integration-bridge refuses simulated cross-OS isolated dir creation without fs port, and succeeds with one.
+    const bridgeStorage = hostStorage()
+    const bridgeSettings = createProviderSettingsStore({
+      storage: bridgeStorage,
+      secretStore: createMemorySecretStore(),
+      osEnv: foreignOsEnv,
+    })
+    type BridgeIntegration = NonNullable<NativeIntegrationBridgeDeps["integration"]>
+    type BridgeInfo = Awaited<ReturnType<NonNullable<BridgeIntegration["get"]>>>["data"]
+    type BridgeConn = BridgeInfo["connections"][number]
+    type BridgeCredConn = Extract<BridgeConn, { readonly type: "credential" }>
+    type BridgeCredId = BridgeCredConn["id"]
+    type BridgeIntId = BridgeInfo["id"]
+    type BridgeLocDir = Awaited<ReturnType<NonNullable<BridgeIntegration["get"]>>>["location"]["directory"]
+    const isBridgeCredId = (v: string): v is BridgeCredId => v.length > 0
+    const isBridgeIntId = (v: string): v is BridgeIntId => v.length > 0
+    const isBridgeLocDir = (v: string): v is BridgeLocDir => v.length > 0
+    const rawCredId = "cred_cross_os_1"
+    const rawIntId = "devin"
+    const rawLoc = "/tmp/cross-os-mock"
+    if (!isBridgeCredId(rawCredId) || !isBridgeIntId(rawIntId) || !isBridgeLocDir(rawLoc)) {
+      throw new Error("invalid bridge fixture ids")
+    }
+    const crossConn: BridgeCredConn = { type: "credential", id: rawCredId, label: "Cross Key", method: "key" }
+    const crossIntegration: BridgeIntegration = {
+      transform: async () => ({ dispose: async () => {} }),
+      get: async () => ({
+        data: { id: rawIntId, name: "Devin", methods: [], connections: [crossConn] },
+        location: { directory: rawLoc },
+      }),
+      connection: {
+        active: async () => crossConn,
+        resolve: async () => ({ type: "key", key: "cross-os-key", metadata: { isolatedProfile: true } }),
+        status: async () => {},
+      },
+    }
+    const bridgeOauth = createOAuthIntegrationController({
+      profiles: [devinProfile],
+      storage: bridgeStorage,
+      settingsStore: bridgeSettings,
+      cwd: foreignPlatform === "win32" ? "C:\\Repo" : "/repo",
+      accountsRoot: foreignPlatform === "win32" ? "C:\\Accounts" : "/accounts",
+      osEnv: foreignOsEnv,
+      fs: { mkdir: async () => {}, rm: async () => {} },
+      resolveBinary: () => null,
+      onAuthChanged: async () => {},
+    })
+    const unguardedBridge = await createNativeIntegrationBridge({
+      profiles: [devinProfile],
+      integration: crossIntegration,
+      storage: bridgeStorage,
+      settingsStore: bridgeSettings,
+      oauth: bridgeOauth,
+      resolveBinary: () => null,
+      onReconciled: async () => {},
+      osEnv: foreignOsEnv,
+    })
+    activeCleanups.push(() => unguardedBridge.dispose())
+    await expect(unguardedBridge.reconcileHarness("devin", true)).rejects.toThrow(
+      /simulated cross-OS platform .* requires an explicit fs port/,
+    )
+    const bridgeMkdirs: string[] = []
+    const guardedBridge = await createNativeIntegrationBridge({
+      profiles: [devinProfile],
+      integration: crossIntegration,
+      storage: bridgeStorage,
+      settingsStore: bridgeSettings,
+      oauth: bridgeOauth,
+      resolveBinary: () => null,
+      onReconciled: async () => {},
+      osEnv: foreignOsEnv,
+      fs: { mkdir: async (d) => { bridgeMkdirs.push(d) }, rm: async () => {} },
+    })
+    activeCleanups.push(() => guardedBridge.dispose())
+    await guardedBridge.reconcileHarness("devin", true)
+    expect(bridgeMkdirs.length).toBeGreaterThanOrEqual(3)
+
+    // 4. normalizePlatformRoot and isStrictPathDescendant preserve UNC, extended-drive, and drive roots while blocking self-delete and traversal.
+    expect(normalizePlatformRoot("/", "linux")).toBe("/")
+    expect(normalizePlatformRoot("///", "linux")).toBe("/")
+    expect(normalizePlatformRoot("/accounts/", "linux")).toBe("/accounts")
+    expect(normalizePlatformRoot("C:\\", "win32")).toBe("C:\\")
+    expect(normalizePlatformRoot("C:/", "win32")).toBe("C:\\")
+    expect(normalizePlatformRoot("C:/Accounts/", "win32")).toBe("C:\\Accounts")
+    expect(normalizePlatformRoot("\\\\server\\share\\", "win32")).toBe("\\\\server\\share\\")
+    expect(normalizePlatformRoot("//server/share///", "win32")).toBe("\\\\server\\share\\")
+    expect(normalizePlatformRoot("\\\\?\\C:\\", "win32")).toBe("\\\\?\\C:\\")
+    expect(isStrictPathDescendant("c:\\ACCOUNTS\\cursor\\acct_1", "C:/Accounts/", "win32")).toBe(true)
+    expect(isStrictPathDescendant("C:\\Accounts", "C:\\Accounts", "win32")).toBe(false)
+    expect(isStrictPathDescendant("C:\\Accounts\\devin\\..", "C:\\Accounts", "win32")).toBe(false)
+    expect(isStrictPathDescendant("C:\\Accounts2\\devin\\acct_1", "C:\\Accounts", "win32")).toBe(false)
+    expect(isStrictPathDescendant("\\\\server\\share\\acct_1", "\\\\server\\share\\", "win32")).toBe(true)
+    expect(isStrictPathDescendant("\\\\server\\share\\", "\\\\server\\share\\", "win32")).toBe(false)
+
+    // 5. Windows accountsRoot with forward slashes and trailing separator normalizes cleanly for removeDirSafe.
+    const slashMkdirs: string[] = []
+    const slashRms: string[] = []
+    const slashWinEnv = resolveCrossOsEnv({
+      platform: "win32",
+      arch: "x64",
+      homedir: "C:\\Users\\dev",
+      env: { PATH: "", APPDATA: "C:\\Users\\dev\\AppData", LOCALAPPDATA: "C:\\Users\\dev\\LocalAppData" },
+    })
+    const slashOauth = createOAuthIntegrationController({
+      profiles: [cursorProfile],
+      storage: hostStorage(),
+      settingsStore: createProviderSettingsStore({
+        storage: hostStorage(),
+        secretStore: createMemorySecretStore(),
+        osEnv: slashWinEnv,
+      }),
+      cwd: "C:\\Repo",
+      accountsRoot: "C:/Accounts/",
+      osEnv: slashWinEnv,
+      fs: { mkdir: async (d) => { slashMkdirs.push(d) }, rm: async (d) => { slashRms.push(d) } },
+      resolveBinary: () => "C:\\bin\\grok.exe",
+      onAuthChanged: async () => {},
+    })
+    const started = await slashOauth.start({ harnessId: "cursor", methodId: "oauth" })
+    await slashOauth.cancel({ harnessId: "cursor", attemptId: started.attemptId })
+    expect(slashMkdirs[0]).toMatch(/^C:\\Accounts\\cursor\\acct_/)
+    expect(slashRms).toEqual(slashMkdirs.slice(0, 1))
+    expect(readdirSync(process.cwd()).filter((entry) => !cwdBefore.has(entry))).toEqual([])
   })
 
   test("completeLocked verifies manual sign-in via real zero-prompt ACP initialize + session/new probe under isolated env before committing signed-in", async () => {

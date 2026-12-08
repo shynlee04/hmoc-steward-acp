@@ -1,7 +1,7 @@
 # Hướng dẫn bắt đầu nhanh (Quickstart)
 
 > [!NOTE]
-> English is canonical ([quickstart.md](./quickstart.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.7.1`.
+> English is canonical ([quickstart.md](./quickstart.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.7.2`.
 
 Hướng dẫn này đưa bạn từ bản cài OpenCode V2 đến lượt chạy đầu tiên với `hmoc-steward-acp`: kiểm tra điều kiện tiên quyết, cài plugin, chọn model dưới `devin`, `antigravity`, `claude-acp`, `cursor`, hoặc `github-copilot-acp`, và giao tác vụ đầu tiên.
 
@@ -16,7 +16,7 @@ Bạn có thể sử dụng bất kỳ tập con nào trong năm Harness hoạt 
 | **Devin** | `devin` | `harnesses.devin.bin`, `DEVIN_BIN`, rồi `devin` trên `PATH` hoặc vị trí cài chuẩn (`devin acp`) | `devin auth login` |
 | **Antigravity** | `antigravity` | `AGY_ACP_BIN`, `harnesses.antigravity.bin`, `agy` trên `PATH` hoặc vị trí chuẩn (`agy acp`), rồi bản dự phòng `agy_acp_server.par` (macOS) hoặc `agy_acp_server.exe` (Windows) `1.4.3` đã kiểm chứng khi thiếu `agy` (Linux chỉ cung cấp gói tải `1.5.2` cấp archive chưa đo digest từng thành phần; đặt `AGY_ACP_BIN` hoặc `harnesses.antigravity.bin` trên Linux) | Đăng nhập Antigravity CLI, ACP `authenticate`, `GEMINI_API_KEY`, hoặc `/connect` |
 | **Claude Agent ACP** | `claude-acp` | `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `harnesses["claude-acp"].bin`, `claude-agent-acp` trên `PATH` hoặc `~/.local/bin/claude-agent-acp`, hoặc `npx -y @agentclientprotocol/claude-agent-acp@0.115.0` | `claude auth login` hoặc `ANTHROPIC_API_KEY` theo Harness |
-| **Cursor / Grok Build** | `cursor` | `CURSOR_AGENT_BIN` / `GROK_AGENT_BIN`, `harnesses.cursor.bin` (alias `harnesses.grok-build` / `harnesses.grok`), rồi `cursor-agent`, `agent`, `grok`, hoặc `~/.grok/bin/agent-host` cục bộ (`2026.12.04` / Grok Build `2.x`, không tự tải gói chưa kiểm chứng) | `grok login`, `cursor-agent login`, hoặc `XAI_API_KEY` / `CURSOR_API_KEY` theo Harness |
+| **Cursor / Grok Build** | `cursor` | `CURSOR_AGENT_BIN` / `GROK_AGENT_BIN`, `harnesses.cursor.bin` (alias `harnesses["grok-build"]` / `harnesses.grok`), rồi `cursor-agent`, `agent`, `grok`, hoặc `~/.grok/bin/agent-host` cục bộ (`2026.12.04` / Grok Build `2.x`, không tự tải gói chưa kiểm chứng) | `grok login`, `cursor-agent login`, hoặc `XAI_API_KEY` / `CURSOR_API_KEY` theo Harness |
 | **GitHub Copilot** | `github-copilot-acp` | `COPILOT_ACP_BIN`, `harnesses["github-copilot"].bin`, rồi `copilot --acp` cục bộ hoặc `npx` ghim phiên bản (`@github/copilot@1.0.121`, hoặc `@github/copilot-language-server@1.577.0` với `runtimeVariant: "language-server"`) | GitHub Copilot OAuth hoặc `COPILOT_GITHUB_TOKEN` / `GITHUB_TOKEN` theo Harness |
 
 Ba quy tắc phân giải tệp thực thi:
@@ -27,10 +27,10 @@ Ba quy tắc phân giải tệp thực thi:
 
 ## 2. Cài đặt hmoc-steward-acp
 
-Tài liệu cho `0.7.1`. Cài đặt plugin toàn cục qua OpenCode:
+Tài liệu cho `0.7.2`. Cài đặt plugin toàn cục qua OpenCode:
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.7.1
+opencode plugin add hmoc-steward-acp@0.7.2
 ```
 
 Hoặc chạy trình cài đặt đi kèm để kiểm tra OpenCode V2 cùng các Harness, xuất chẩn đoán đã ẩn bí mật và tự động cấu hình `opencode.json`:
@@ -39,11 +39,11 @@ Hoặc chạy trình cài đặt đi kèm để kiểm tra OpenCode V2 cùng cá
 npx hmoc-steward-acp                 # kiểm tra điều kiện và ghi ~/.config/opencode/opencode.json
 npx hmoc-steward-acp --project .     # ghi <dir>/opencode.json cho dự án hiện tại
 npx hmoc-steward-acp --check         # báo cáo điều kiện và phiên bản, không ghi tệp
-npx hmoc-steward-acp --diagnostics   # báo cáo môi trường & tương thích đã ẩn bí mật
+npx hmoc-steward-acp --diagnostics   # báo cáo môi trường & tương thích đã ẩn bí mật (thêm --json cho đầu ra máy đọc)
 npx hmoc-steward-acp --force         # ghi opencode.json ngay cả khi chưa cài CLI Harness nào
 ```
 
-Để cài thủ công cho riêng một dự án, thêm `"hmoc-steward-acp@0.7.1"` vào mảng `plugins` trong `<repo>/opencode.json`. Giữ nguyên các plugin sẵn có và thay thế mục cũ khi nâng cấp thay vì thêm bản trùng.
+Để cài thủ công cho riêng một dự án, thêm `"hmoc-steward-acp@0.7.2"` vào mảng `plugins` trong `<repo>/opencode.json`. Giữ nguyên các plugin sẵn có và thay thế mục cũ khi nâng cấp thay vì thêm bản trùng.
 
 ## 3. Chạy thử lần đầu với model miễn phí opencode/big-pickle
 
@@ -110,7 +110,7 @@ Khi tệp thực thi nằm ngoài `PATH`, hoặc khi bạn muốn chỉnh cầu 
 - `harnesses.<id>.bridge` nhận `boolean | "same-provider" | "same-provider-auto"` (mặc định `true`, cho phép gọi ngược `subagent` xuyên provider).
 - `harnesses.<id>.runtimeVariant` chọn `"cli"` hoặc `"language-server"` cho `github-copilot`.
 
-Bạn cũng có thể kiểm tra và chỉnh đường dẫn, tài khoản và biến môi trường trực quan qua `/acp-harnesses` trong TUI hoặc **Settings** > **ACP Harnesses** trong Desktop GUI. Bên trong `harnesses.<id>`, các khóa hoạt động là `bin`, `bridge` và `runtimeVariant` (`harnesses.grok-build` và `harnesses.grok` ánh xạ sang `harnesses.cursor`); `models` và khóa mới chưa ngừng hỗ trợ chỉ ghi cảnh báo rồi bỏ qua, `harnesses.claude` cảnh báo và ánh xạ sang `harnesses["claude-acp"]`, còn các khóa đã ngừng hỗ trợ (như khóa bỏ qua quyền hoặc khóa chọn model/thinking) vẫn làm từ chối nạp plugin kèm tên khóa.
+Bạn cũng có thể kiểm tra và chỉnh đường dẫn, tài khoản và biến môi trường trực quan qua `/acp-harnesses` trong TUI hoặc **Settings** > **ACP Harnesses** trong Desktop GUI. Bên trong `harnesses.<id>`, các khóa hoạt động là `bin`, `bridge` và `runtimeVariant`; `harnesses.claude` (ánh xạ sang `harnesses["claude-acp"]`), `harnesses["grok-build"]` và `harnesses.grok` (ánh xạ sang `harnesses.cursor`) phát cảnh báo ngừng khuyến nghị và ánh xạ về ID chuẩn, `models` và khóa mới chưa ngừng hỗ trợ chỉ ghi cảnh báo rồi bỏ qua, còn các khóa có dạng thông tin xác thực đã biết cùng các khóa đã ngừng hỗ trợ (như khóa bỏ qua quyền hoặc khóa chọn model/thinking) đều làm từ chối nạp plugin kèm tên khóa.
 
 ## 7. Tài liệu liên quan
 

@@ -2,14 +2,15 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync, chmodSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { computeBytesSha256, readArtifactIdentity, realPathOf, resolveCrossOsEnv, resolveManagedArtifactDir, resolveOsDirs } from "../src/cross-os-platform"
+import { computeBytesSha256, isHostPlatformFs, pathFor, readArtifactIdentity, realPathOf, resolveCrossOsEnv, resolveManagedArtifactDir, resolveOsDirs } from "../src/cross-os-platform"
 import { setupDelegation } from "../src/delegation/server"
 import { createProductionUpdatePort, registerStewardProviderRpc, type StewardProviderRpcDeps } from "../src/delegation/provider-rpc"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { claudeAcpProfile, devinProfile, githubCopilotProfile } from "../src/harness-profile"
 import type { HarnessProfile } from "../src/harness-profile"
 import { createOAuthIntegrationController } from "../src/opencode/oauth-integration"
-import { createMemorySecretStore, createProviderSettingsStore } from "../src/opencode/provider-settings-store"
+import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
+import { createMemorySecretStore } from "./support/memory-secret-store"
 import { PLUGIN_ID } from "../src/process-ownership"
 import { STEWARD_PROVIDER_RPC, type ProviderBridgeMode } from "../src/protocol/provider-rpc"
 import { FAKE_BIN } from "./support/engine"
@@ -579,7 +580,8 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
           },
         ],
       })
-      if (input.platform !== "win32") {
+      const useMemFs = input.platform === "win32" || !isHostPlatformFs(input.platform)
+      if (!useMemFs) {
         mkdirSync(join(input.accountsRoot, "antigravity", "acct_keychain"), { recursive: true })
       }
       const osEnv = resolveCrossOsEnv({
@@ -594,6 +596,7 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
         osEnv,
       })
       const logoutArgvs: Array<readonly string[]> = []
+      const removedDirs: string[] = []
       const epochs: number[] = []
       const oauth = createOAuthIntegrationController({
         profiles: [antigravityProfile],
@@ -602,6 +605,7 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
         cwd: dir,
         accountsRoot: input.accountsRoot,
         osEnv,
+        ...(useMemFs ? { fs: { mkdir: async () => {}, rm: async (d) => { removedDirs.push(d) } } } : {}),
         resolveBinary: () => input.binaryPath,
         onAuthChanged: async (_h, epoch) => {
           epochs.push(epoch)
@@ -615,56 +619,60 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
         expect(signedOut).toBe(true)
         expect(epochs.length).toBe(1)
         expect(epochs[0]).toBeGreaterThan(1)
-        return logoutArgvs
+        return { logoutArgvs, removedDirs, useMemFs }
       } finally {
         await oauth.dispose()
       }
     }
 
-    const darwinAgyRoot = join(dir, "darwin-agy")
-    const darwinAgyCalls = await runLogoutCheck({
+    const darwinAgyRoot = isHostPlatformFs("darwin") ? join(dir, "darwin-agy") : "/tmp/darwin-agy"
+    const darwinAgy = await runLogoutCheck({
       platform: "darwin",
       arch: "arm64",
       binaryPath: "/opt/bin/agy",
       accountsRoot: darwinAgyRoot,
-      homedir: dir,
+      homedir: isHostPlatformFs("darwin") ? dir : "/tmp/home",
     })
-    expect(darwinAgyCalls).toEqual([])
-    expect(existsSync(join(darwinAgyRoot, "antigravity", "acct_keychain"))).toBe(false)
+    expect(darwinAgy.logoutArgvs).toEqual([])
+    if (darwinAgy.useMemFs) expect(darwinAgy.removedDirs).toEqual([pathFor("darwin").join(darwinAgyRoot, "antigravity", "acct_keychain")])
+    else expect(existsSync(join(darwinAgyRoot, "antigravity", "acct_keychain"))).toBe(false)
 
-    const darwinCustomRoot = join(dir, "darwin-custom")
-    const darwinCustomCalls = await runLogoutCheck({
+    const darwinCustomRoot = isHostPlatformFs("darwin") ? join(dir, "darwin-custom") : "/tmp/darwin-custom"
+    const darwinCustom = await runLogoutCheck({
       platform: "darwin",
       arch: "arm64",
       binaryPath: FAKE_BIN,
       accountsRoot: darwinCustomRoot,
-      homedir: dir,
+      homedir: isHostPlatformFs("darwin") ? dir : "/tmp/home",
     })
-    expect(darwinCustomCalls).toEqual([])
-    expect(existsSync(join(darwinCustomRoot, "antigravity", "acct_keychain"))).toBe(false)
+    expect(darwinCustom.logoutArgvs).toEqual([])
+    if (darwinCustom.useMemFs) expect(darwinCustom.removedDirs).toEqual([pathFor("darwin").join(darwinCustomRoot, "antigravity", "acct_keychain")])
+    else expect(existsSync(join(darwinCustomRoot, "antigravity", "acct_keychain"))).toBe(false)
 
-    const linuxRoot = join(dir, "linux-agy")
-    const linuxCalls = await runLogoutCheck({
+    const linuxRoot = isHostPlatformFs("linux") ? join(dir, "linux-agy") : "/tmp/linux-agy"
+    const linux = await runLogoutCheck({
       platform: "linux",
       arch: "x64",
       binaryPath: "/usr/local/bin/agy",
       accountsRoot: linuxRoot,
-      homedir: dir,
+      homedir: isHostPlatformFs("linux") ? dir : "/tmp/home",
     })
-    expect(linuxCalls).toHaveLength(1)
-    expect(linuxCalls[0]).toContain("--gemini-dir")
-    expect(existsSync(join(linuxRoot, "antigravity", "acct_keychain"))).toBe(false)
+    expect(linux.logoutArgvs).toHaveLength(1)
+    expect(linux.logoutArgvs[0]).toContain("--gemini-dir")
+    if (linux.useMemFs) expect(linux.removedDirs).toEqual([pathFor("linux").join(linuxRoot, "antigravity", "acct_keychain")])
+    else expect(existsSync(join(linuxRoot, "antigravity", "acct_keychain"))).toBe(false)
 
-    const win32Calls = await runLogoutCheck({
+    const win32Result = await runLogoutCheck({
       platform: "win32",
       arch: "x64",
       binaryPath: "C:\\bin\\agy.exe",
       accountsRoot: "C:\\Users\\tester\\accounts",
       homedir: "C:\\Users\\tester",
     })
-    expect(win32Calls).toHaveLength(1)
-    expect(win32Calls[0]).toContain("--gemini-dir")
-    expect(win32Calls[0]).toContain("C:\\Users\\tester\\accounts\\antigravity\\acct_keychain")
+    expect(win32Result.logoutArgvs).toHaveLength(1)
+    expect(win32Result.logoutArgvs[0]).toContain("--gemini-dir")
+    expect(win32Result.logoutArgvs[0]).toContain("C:\\Users\\tester\\accounts\\antigravity\\acct_keychain")
+    expect(win32Result.removedDirs).toEqual(["C:\\Users\\tester\\accounts\\antigravity\\acct_keychain"])
   })
 
   test("progressive fallback when ctx.rpc, ctx.integration, and ctx.credential are absent", async () => {

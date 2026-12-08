@@ -58,7 +58,7 @@ const fallbackSanitizeUrl = (raw: string): string =>
 
 // Strips userinfo credentials and redacts sensitive query/fragment parameters
 // across authority-bearing schemes while leaving clean URLs verbatim.
-export const sanitizeUrl = (raw: string): string => {
+const sanitizeUrl = (raw: string): string => {
   const trimmed = raw.trim()
   if (trimmed === "") return raw
   let parsed: URL

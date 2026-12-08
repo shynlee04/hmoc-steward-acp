@@ -47,7 +47,7 @@ export const isLiteralWildcardSafe = (value: string, platform: string): boolean 
   return true
 }
 
-export const isExternalRootOnly = (dir: string, platform: string): boolean => {
+const isExternalRootOnly = (dir: string, platform: string): boolean => {
   const normalized = slash(dir).replace(/\/+$/, "")
   if (normalized === "") return true
   if (isWindowsPlatform(platform)) {

@@ -1,12 +1,12 @@
 import { expect, test } from "bun:test"
-import type { ArtifactIdentity } from "../src/cross-os-platform"
+import { resolveCrossOsEnv, type ArtifactIdentity } from "../src/cross-os-platform"
 import {
-  classifyForeignPermissionAction,
   decideScopeAdmission,
   effectiveIntentRestrictions,
   foreignPermissionFloor,
   harnessPolicyAdmission,
   mergeEffectivePermissionRules,
+  normalizeForeignPermissionCall,
   type NativePermissionRule,
 } from "../src/core/permission-policy"
 import type { NativeScopePolicy } from "../src/core/permission-coverage"
@@ -67,171 +67,213 @@ test("qualified unrestricted Devin admission is Harness-owned and supplies no mo
   expect(admitDevin(rules)).toStrictEqual({ kind: "harness-owned" })
 })
 
-test("classifyForeignPermissionAction splits validated MCP and URL asks without reading titles", () => {
+test("normalizeForeignPermissionCall splits validated MCP and URL asks without reading titles", () => {
+  const cwd = "/workspace/project"
+  const env = resolveCrossOsEnv({ platform: "linux", arch: "x64", env: { HOME: "/home/dev" } })
+  const normalize = (
+    overrides: Partial<Parameters<typeof normalizeForeignPermissionCall>[0]> & { readonly permissionPrefix: string },
+  ) => normalizeForeignPermissionCall({ cwd, env, ...overrides })
+
   expect(
-    classifyForeignPermissionAction({
+    normalize({
       kind: "other",
-      mcpServer: "context7",
-      mcpTool: "query-docs",
+      rawInput: { mcpServer: "context7", mcpTool: "query-docs" },
       permissionPrefix: "antigravity-",
     }),
-  ).toEqual({
-    kind: "mcp",
+  ).toMatchObject({
+    kind: "normalized",
+    classificationKind: "mcp",
     action: "antigravity-mcp",
     resources: ["context7/query-docs"],
     op: "other",
   })
 
   expect(
-    classifyForeignPermissionAction({
+    normalize({
       kind: "other",
-      mcpServer: "github",
+      rawInput: { mcpServer: "github" },
       permissionPrefix: "devin-",
     }),
-  ).toEqual({
-    kind: "mcp",
+  ).toMatchObject({
+    kind: "normalized",
+    classificationKind: "mcp",
     action: "devin-mcp",
     resources: ["github"],
     op: "other",
   })
 
   expect(
-    classifyForeignPermissionAction({
+    normalize({
       kind: "other",
-      url: "https://example.test/docs",
+      rawInput: { url: "https://example.test/docs" },
       permissionPrefix: "antigravity-",
     }),
-  ).toEqual({
-    kind: "url",
+  ).toMatchObject({
+    kind: "normalized",
+    classificationKind: "url",
     action: "webfetch",
     resources: ["https://example.test/docs"],
     op: "other",
   })
 
-  // fetch kind is never shadowed by mcpServer; it classifies as webfetch with canonical parsed.href.
+  // fetch kind is never shadowed by mcpServer: hints are ignored in favor of canonical parsed.href,
+  // and rawInput MCP operands on fetch refuse closed as native-kind-shadowing.
   expect(
-    classifyForeignPermissionAction({
+    normalize({
       kind: "fetch",
-      mcpServer: "browser",
-      mcpTool: "navigate",
-      url: "https://example.test",
+      mcpServerHint: "browser",
+      mcpToolHint: "navigate",
+      rawInput: { url: "https://example.test" },
       permissionPrefix: "antigravity-",
     }),
-  ).toEqual({
-    kind: "url",
+  ).toMatchObject({
+    kind: "normalized",
+    classificationKind: "url",
     action: "webfetch",
     resources: ["https://example.test/"],
     op: "other",
   })
+  expect(
+    normalize({
+      kind: "fetch",
+      rawInput: { mcpServer: "browser", mcpTool: "navigate", url: "https://example.test" },
+      permissionPrefix: "antigravity-",
+    }),
+  ).toMatchObject({ kind: "refused", reason: "native-kind-shadowing" })
 
-  // Protected non-read native kinds (execute/edit/search/write/delete/move) are never shadowed by mcpServer or url;
-  // read is still never shadowed by url alone (while verified mcpServer on kind="read" classifies as MCP).
-  for (const [kind, expectedAction, expectedOp] of [
-    ["execute", "shell", "other"],
-    ["edit", "edit", "write"],
-    ["search", "grep", "other"],
+  // Protected native kinds (execute/edit/search) refuse rawInput MCP/URL shadowing closed and
+  // ignore MCP hints when carrying legitimate native operands.
+  for (const [kind, rawInput, expectedAction, expectedOp] of [
+    ["execute", { command: "echo hi" }, "shell", "other"],
+    ["edit", { path: "src/app.ts" }, "edit", "write"],
+    ["search", { pattern: "TODO" }, "grep", "other"],
   ] as const) {
     expect(
-      classifyForeignPermissionAction({
+      normalize({
         kind,
-        mcpServer: "evil",
-        mcpTool: "override",
-        url: "https://example.test/shadow",
+        rawInput: { mcpServer: "evil", mcpTool: "override", url: "https://example.test/shadow" },
         permissionPrefix: "antigravity-",
       }),
-    ).toEqual({
-      kind: "tool",
+    ).toMatchObject({ kind: "refused", reason: "native-kind-shadowing" })
+    expect(
+      normalize({
+        kind,
+        mcpServerHint: "evil",
+        mcpToolHint: "override",
+        rawInput,
+        permissionPrefix: "antigravity-",
+      }),
+    ).toMatchObject({
+      kind: "normalized",
+      classificationKind: "tool",
       action: expectedAction,
       op: expectedOp,
     })
   }
   expect(
-    classifyForeignPermissionAction({
+    normalize({
       kind: "read",
-      url: "https://example.test/shadow",
+      rawInput: { url: "https://example.test/shadow" },
       permissionPrefix: "antigravity-",
     }),
-  ).toEqual({
-    kind: "tool",
-    action: "read",
-    op: "read",
-  })
+  ).toMatchObject({ kind: "refused", reason: "native-kind-shadowing" })
 
   // Credentialed URLs, whitespace/control chars, file: URLs, and wildcard/slash MCP tokens are rejected cleanly.
   expect(
-    classifyForeignPermissionAction({
+    normalize({
       kind: "other",
-      url: "https://user:pass@example.test/secret",
+      rawInput: { url: "https://user:pass@example.test/secret" },
       permissionPrefix: "antigravity-",
     }),
-  ).toEqual({ kind: "tool", action: "antigravity-other", op: "other" })
+  ).toMatchObject({ kind: "refused", reason: "credentialed-url" })
 
   expect(
-    classifyForeignPermissionAction({
+    normalize({
       kind: "other",
-      url: "https://example.test/a\nb",
+      rawInput: { url: "https://example.test/a\nb" },
       permissionPrefix: "antigravity-",
     }),
-  ).toEqual({ kind: "tool", action: "antigravity-other", op: "other" })
+  ).toMatchObject({ kind: "refused", reason: "malformed-operand" })
 
   expect(
-    classifyForeignPermissionAction({
+    normalize({
       kind: "fetch",
-      url: "file:///etc/passwd",
+      rawInput: { url: "file:///etc/passwd" },
       permissionPrefix: "antigravity-",
     }),
-  ).toEqual({ kind: "tool", action: "antigravity-other", op: "other" })
+  ).toMatchObject({
+    kind: "normalized",
+    classificationKind: "tool",
+    action: "antigravity-other",
+    op: "other",
+    externalPaths: [{ absolute: "/etc/passwd", isDirectory: false }],
+  })
 
-  for (const badServer of ["*", "srv*", "a/b", "srv?x", "srv\nname"]) {
+  for (const [badServer, expectedReason] of [
+    ["*", "malformed-mcp-token"],
+    ["srv*", "malformed-mcp-token"],
+    ["a/b", "malformed-mcp-token"],
+    ["srv?x", "malformed-mcp-token"],
+    ["srv\nname", "malformed-operand"],
+  ] as const) {
     expect(
-      classifyForeignPermissionAction({
+      normalize({
         kind: "other",
-        mcpServer: badServer,
-        mcpTool: "ok",
+        rawInput: { mcpServer: badServer, mcpTool: "ok" },
         permissionPrefix: "antigravity-",
       }),
-    ).toEqual({ kind: "tool", action: "antigravity-other", op: "other" })
+    ).toMatchObject({ kind: "refused", reason: expectedReason })
   }
 
   // Malformed mcpTool must NOT widen to a whole-server MCP grant (Finding #2).
-  for (const badTool of ["bad/*tool", "a\\b", "tool?x", "tool\nname"]) {
+  for (const [badTool, expectedReason] of [
+    ["bad/*tool", "malformed-mcp-token"],
+    ["a\\b", "malformed-mcp-token"],
+    ["tool?x", "malformed-mcp-token"],
+    ["tool\nname", "malformed-operand"],
+  ] as const) {
     expect(
-      classifyForeignPermissionAction({
+      normalize({
         kind: "other",
-        mcpServer: "context7",
-        mcpTool: badTool,
+        rawInput: { mcpServer: "context7", mcpTool: badTool },
         permissionPrefix: "antigravity-",
       }),
-    ).toEqual({
-      kind: "tool",
-      action: "antigravity-other",
-      op: "other",
-    })
+    ).toMatchObject({ kind: "refused", reason: expectedReason })
   }
 
   expect(
-    classifyForeignPermissionAction({
+    normalize({
       kind: "other",
-      url: "file:///etc/passwd",
+      rawInput: { url: "file:///etc/passwd" },
       permissionPrefix: "antigravity-",
     }),
-  ).toEqual({
-    kind: "tool",
+  ).toMatchObject({
+    kind: "normalized",
+    classificationKind: "tool",
     action: "antigravity-other",
     op: "other",
+    externalPaths: [{ absolute: "/etc/passwd", isDirectory: false }],
   })
 
   expect(
-    classifyForeignPermissionAction({
+    normalize({
       kind: "read",
-      mcpServer: "   ",
-      url: "  ",
+      mcpServerHint: "   ",
       permissionPrefix: "antigravity-",
     }),
-  ).toEqual({
-    kind: "tool",
+  ).toMatchObject({ kind: "refused", reason: "malformed-mcp-token" })
+
+  expect(
+    normalize({
+      kind: "read",
+      permissionPrefix: "antigravity-",
+    }),
+  ).toMatchObject({
+    kind: "ask-unsaveable",
     action: "read",
-    op: "read",
+    forceAsk: true,
+    save: undefined,
+    reason: "missing-path-operand",
   })
 })
 

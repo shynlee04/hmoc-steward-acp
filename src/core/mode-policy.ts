@@ -5,7 +5,7 @@ const VENDOR_PLAN_MODE_CHANNEL_ID = "vendor-plan-mode"
 
 export const ACP_SESSION_MODE_URI_PREFIX = "https://agentclientprotocol.com/protocol/session-modes#"
 
-export const normalizeModeIdSlug = (modeId: string): string => {
+const normalizeModeIdSlug = (modeId: string): string => {
   const trimmed = modeId.trim()
   return trimmed.startsWith(ACP_SESSION_MODE_URI_PREFIX)
     ? trimmed.slice(ACP_SESSION_MODE_URI_PREFIX.length)

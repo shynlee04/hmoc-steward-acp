@@ -43,6 +43,7 @@ import type {
   ProcessReapReceipt,
   SubprocessHandle,
 } from "./cross-os-platform"
+import { asPlainRecord } from "./protocol/plain-record"
 
 export const PLUGIN_ID = "hivemind-steward-oc-devin"
 
@@ -134,9 +135,12 @@ export interface OwnedProcessReconcileResult {
   readonly unverified: readonly { readonly file: string; readonly record: OwnedProcessRecord | null }[]
 }
 
+const isStringArray = (value: unknown): value is readonly string[] =>
+  Array.isArray(value) && value.every((entry) => typeof entry === "string")
+
 const asOwnedRecord = (raw: unknown): OwnedProcessRecord | undefined => {
-  if (raw === null || typeof raw !== "object") return undefined
-  const r = raw as Record<string, unknown>
+  const r = asPlainRecord(raw)
+  if (r === undefined) return undefined
   if (r.version !== 1) return undefined
   if (typeof r.ownerRunId !== "string" || r.ownerRunId === "") return undefined
   if (typeof r.harness !== "string" || r.harness === "") return undefined
@@ -147,10 +151,13 @@ const asOwnedRecord = (raw: unknown): OwnedProcessRecord | undefined => {
   }
   if (r.leaderStartedAt !== null && typeof r.leaderStartedAt !== "string") return undefined
   if (r.leaderCommand !== null && typeof r.leaderCommand !== "string") return undefined
-  if (!Array.isArray(r.argv) || !r.argv.every((a) => typeof a === "string")) return undefined
+  const argv = r.argv
+  if (!isStringArray(argv)) return undefined
   if (typeof r.startedAt !== "string") return undefined
-  if (r.hostPid !== undefined && (typeof r.hostPid !== "number" || !Number.isSafeInteger(r.hostPid) || r.hostPid <= 1)) return undefined
-  if (r.hostGeneration !== undefined && (typeof r.hostGeneration !== "string" || r.hostGeneration === "")) return undefined
+  const hostPid = r.hostPid
+  if (hostPid !== undefined && (typeof hostPid !== "number" || !Number.isSafeInteger(hostPid) || hostPid <= 1)) return undefined
+  const hostGeneration = r.hostGeneration
+  if (hostGeneration !== undefined && (typeof hostGeneration !== "string" || hostGeneration === "")) return undefined
   return {
     version: 1,
     ownerRunId: r.ownerRunId,
@@ -159,10 +166,10 @@ const asOwnedRecord = (raw: unknown): OwnedProcessRecord | undefined => {
     processGroupId: r.processGroupId,
     leaderStartedAt: r.leaderStartedAt,
     leaderCommand: r.leaderCommand,
-    argv: r.argv as readonly string[],
+    argv,
     startedAt: r.startedAt,
-    hostPid: r.hostPid as number | undefined,
-    hostGeneration: r.hostGeneration as string | undefined,
+    hostPid,
+    hostGeneration,
   }
 }
 
@@ -237,8 +244,13 @@ const READ_REFUSAL_CODES: ReadonlySet<string> = new Set([
 // one that reuses this host pid) gets a fresh one. This is the discriminator
 // between a live sibling generation's records and a previous run's orphans.
 const HOST_GENERATION_KEY = Symbol.for(`${PLUGIN_ID}.host-generation`)
-const hostGeneration = (): string =>
-  ((globalThis as Record<symbol, string | undefined>)[HOST_GENERATION_KEY] ??= randomUUID())
+const hostGeneration = (): string => {
+  const existing = Reflect.get(globalThis, HOST_GENERATION_KEY)
+  if (typeof existing === "string") return existing
+  const minted = randomUUID()
+  Reflect.set(globalThis, HOST_GENERATION_KEY, minted)
+  return minted
+}
 
 export const createProcessOwnership = (ports: ProcessOwnershipPorts = {}): ProcessOwnership => {
   const pluginId = ports.pluginId ?? PLUGIN_ID
@@ -322,7 +334,10 @@ export const createProcessOwnership = (ports: ProcessOwnershipPorts = {}): Proce
   }
 
   const sweep = async (): Promise<OwnedProcessReconcileResult> => {
-    const result = { reaped: [] as OwnedProcessRecord[], uncleared: [] as OwnedProcessRecord[], unverified: [] as { file: string; record: OwnedProcessRecord | null }[] }
+    const reaped: OwnedProcessRecord[] = []
+    const uncleared: OwnedProcessRecord[] = []
+    const unverified: { file: string; record: OwnedProcessRecord | null }[] = []
+    const result = { reaped, uncleared, unverified }
     if (!existsSync(storeDir)) return result
     for (const file of readdirSync(storeDir)) {
       if (!file.endsWith(".json")) continue

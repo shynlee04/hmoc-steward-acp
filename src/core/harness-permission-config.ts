@@ -272,7 +272,7 @@ const modeSlug = (mode: string): string => {
   return (hash === -1 ? trimmed : trimmed.slice(hash + 1)).toLowerCase()
 }
 
-export const modeIdMatchesCandidate = (actual: string, candidate: string): boolean => {
+const modeIdMatchesCandidate = (actual: string, candidate: string): boolean => {
   const a = actual.trim()
   const c = candidate.trim()
   if (a === "" || c === "") return false

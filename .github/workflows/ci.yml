@@ -58,6 +58,6 @@ jobs:
       - name: install dependencies
         shell: bash
         run: bun install --frozen-lockfile
-      - name: release pipeline, diagnostics, launch resolution, and packed payload suites
+      - name: release pipeline, public boundary, diagnostics, launch resolution, and packed payload suites
         shell: bash
-        run: bun test test/release-pipeline.test.ts test/release-gate-diagnostics.test.ts test/launch-resolution.test.ts test/release-packed-payload.test.ts
+        run: bun test test/release-pipeline.test.ts test/sync-public.test.ts test/release-gate-diagnostics.test.ts test/launch-resolution.test.ts test/release-packed-payload.test.ts

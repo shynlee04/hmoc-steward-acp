@@ -25,7 +25,7 @@ import {
 import { formatDiagnosticsCliOutput, formatEditInvariantFailure } from "../src/core/conflict-diagnostics.mjs"
 
 const PKG = "hmoc-steward-acp"
-const VERSION = "0.7.1"
+const VERSION = "0.7.2"
 // The package's @opencode/plugin and @opencode/theme peer interval. Update
 // these bounds with package.json, not independently.
 const HOST_MIN_VERSION = { major: 2, minor: 1, patch: 4 }
@@ -392,11 +392,12 @@ const entries = Array.isArray(plugins) ? plugins : []
 
 // Plugin-option overrides are explicit executable claims too. They ride on
 // this family's existing add entries — the nested `harnesses.<id>.bin`
-// facets plus the legacy flat `antigravity_bin` alias.
-const claims = []
-const claim = (harness, label, raw) => {
+// facets plus the legacy flat `<harness>_bin` aliases.
+const envClaims = []
+const optionClaims = []
+const addClaim = (target, harness, label, raw) => {
   if (raw === undefined) return
-  claims.push({ harness, label, bin: raw })
+  target.push({ harness, label, bin: raw })
 }
 // A path-spelled package spec may still load THIS plugin — a
 // `.local-builds/<sha>` snapshot, a `file:` spec this installer itself
@@ -448,7 +449,7 @@ for (const id of RUNTIME_HARNESS_IDS) {
     if (env === null || env === undefined) continue
     const val = envVar(hostCtx.env, env, hostCtx.platform)
     if (val !== undefined) {
-      claim(id, env, val)
+      addClaim(envClaims, id, env, val)
       break
     }
   }
@@ -459,48 +460,56 @@ for (const e of entries) {
   const options = e.options
   if (options === undefined) continue
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
-    claim("antigravity", "option options", options)
+    addClaim(optionClaims, "antigravity", "option options", options)
     continue
+  }
+  const harnesses = options.harnesses
+  if (harnesses !== undefined) {
+    if (harnesses === null || typeof harnesses !== "object" || Array.isArray(harnesses)) {
+      addClaim(optionClaims, "antigravity", "option harnesses", harnesses)
+    } else {
+      for (const id of RUNTIME_HARNESS_IDS) {
+        const keys = new Set([id, ...(HARNESS_ACP_RESOLUTION[id]?.configAliases ?? []), ...(id === "claude-acp" ? ["claude"] : [])])
+        for (const key of keys) {
+          if (typeof key !== "string" || key === "") continue
+          const row = harnesses[key]
+          if (row === undefined) continue
+          if (row === null || typeof row !== "object" || Array.isArray(row)) {
+            addClaim(optionClaims, id, `option harnesses.${key}`, row)
+          } else {
+            addClaim(optionClaims, id, `option harnesses.${key}.bin`, row.bin)
+          }
+        }
+      }
+    }
   }
   for (const id of RUNTIME_HARNESS_IDS) {
     const alias = HARNESS_ACP_RESOLUTION[id]?.optionBin
-    if (alias !== null && alias !== undefined) claim(id, `option ${alias}`, options[alias])
-  }
-  const harnesses = options.harnesses
-  if (harnesses === undefined) continue
-  if (harnesses === null || typeof harnesses !== "object" || Array.isArray(harnesses)) {
-    claim("antigravity", "option harnesses", harnesses)
-    continue
-  }
-  for (const id of RUNTIME_HARNESS_IDS) {
-    const keys = new Set([id, ...(HARNESS_ACP_RESOLUTION[id]?.configAliases ?? []), ...(id === "claude-acp" ? ["claude"] : [])])
-    for (const key of keys) {
-      if (typeof key !== "string" || key === "") continue
-      const row = harnesses[key]
-      if (row === undefined) continue
-      if (row === null || typeof row !== "object" || Array.isArray(row)) {
-        claim(id, `option harnesses.${key}`, row)
-      } else {
-        claim(id, `option harnesses.${key}.bin`, row.bin)
-      }
-    }
+    if (alias !== null && alias !== undefined) addClaim(optionClaims, id, `option ${alias}`, options[alias])
   }
 }
 
 // Every explicit claim must resolve. An invalid override — missing,
 // non-executable, a directory, or a set-but-wrong-typed option value —
 // fails closed; it is an operator error to fix, never something --force
-// papers over.
+// papers over. Valid claims resolve in each harness's declared precedence
+// order (`configured-first` vs `env-first`).
 const resolvedClaim = {}
 const invalidClaims = []
-for (const c of claims) {
-  if (typeof c.bin !== "string" || c.bin === "") {
-    invalidClaims.push(c)
-    continue
+for (const id of RUNTIME_HARNESS_IDS) {
+  const envFor = envClaims.filter((c) => c.harness === id)
+  const optFor = optionClaims.filter((c) => c.harness === id)
+  const precedence = HARNESS_ACP_RESOLUTION[id]?.precedence ?? "env-first"
+  const ordered = precedence === "configured-first" ? [...optFor, ...envFor] : [...envFor, ...optFor]
+  for (const c of ordered) {
+    if (typeof c.bin !== "string" || c.bin === "") {
+      invalidClaims.push(c)
+      continue
+    }
+    const resolved = resolveExe(c.bin)
+    if (resolved === undefined) invalidClaims.push(c)
+    else resolvedClaim[c.harness] ??= resolved
   }
-  const resolved = resolveExe(c.bin)
-  if (resolved === undefined) invalidClaims.push(c)
-  else resolvedClaim[c.harness] ??= resolved
 }
 if (invalidClaims.length && !cli.diagnostics) {
   fail(2, [
@@ -533,7 +542,7 @@ const managedAgy = (() => {
   }
 })()
 // Per-harness acp-binary resolution driven by the fold's declared launch
-// contract — explicit claim (env → option) → declared PATH commands →
+// contract — explicit claim (per-harness precedence) → declared PATH commands →
 // declared home fallbacks → managed install fallback. A single harness probe
 // error warns without blocking healthy harnesses.
 const resolvedHarness = {}
@@ -964,5 +973,5 @@ if (cur === text) {
 
 console.log(`[${PKG}] next: activate with the "Reload configuration" action (location.reload) or \`opencode reload\` — the same host operation, no service restart for config writes (unwatched local dependencies may still need one).`)
 console.log(
-  `[${PKG}] auth if prompted: devin (\`devin auth login\`), antigravity (\`agy\` / OpenCode /connect), claude-acp (\`claude auth login\`), cursor (\`cursor-agent login\`), github-copilot-acp (\`copilot auth login\`).`,
+  `[${PKG}] auth if prompted: devin (\`devin auth login\`), antigravity (\`agy\` / OpenCode /connect), claude-acp (\`claude auth login\`), cursor (\`grok login\` / \`cursor-agent login\`), github-copilot-acp (\`copilot auth login\`).`,
 )

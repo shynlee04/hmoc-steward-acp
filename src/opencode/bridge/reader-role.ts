@@ -115,9 +115,11 @@ const READER_DEFECT_DETAIL: Readonly<Record<ReaderDefect, string>> = {
   "resource-scope": "a grant reaches outside the declared reference roots",
 }
 
+const READER_DEFECT_DETAIL_MAP: ReadonlyMap<string, string> = new Map(Object.entries(READER_DEFECT_DETAIL))
+
 export const readerOutcomeNote = (reason: string, target?: BridgeTarget, detail?: string): string => {
   const remedy = READER_REMEDY[reason] ?? "the reference request was refused before dispatch"
-  const defect = detail !== undefined ? ` (${READER_DEFECT_DETAIL[detail as ReaderDefect] ?? detail})` : ""
+  const defect = detail !== undefined ? ` (${READER_DEFECT_DETAIL_MAP.get(detail) ?? detail})` : ""
   const targetText = target?.kind === "agent" ? ` for agent:${target.agent}` : ""
   return `[bridge] ${REFERENCE_ROOTS_UNAVAILABLE}: ${reason}${targetText}${defect} — ${remedy}`
 }

@@ -26,6 +26,10 @@
 //   --dist-tag <tag>        npm dist-tag (default: latest)
 //   --npm-bin <path>        npm executable (default: npm)
 //   --tag-remote <name>     Optional dev-remote tag binding (refs/tags/v<ver>)
+//   --public-repo <o/r>     Optional public mirror repository (owner/repo) for
+//                           prepublish exact (path, blob OID, mode) parity check
+//   --public-sha <40-hex>   Optional public mirror commit SHA (paired with --public-repo)
+//   --gh-bin <path>         gh executable for public mirror verification (default: gh)
 //   --receipt <file>        Publish receipt output (default: <payload>/publish-receipt.json)
 //
 // Exit codes: 0 pass | 1 gate failure / prerequisite stop | 2 usage/boundary.
@@ -152,6 +156,36 @@ export type ReleaseManifestV2 = z.infer<typeof releaseManifestV2Schema>
 
 export const releaseManifestSchema = z.union([releaseManifestV2Schema, releaseManifestV1Schema])
 export type ReleaseManifest = z.infer<typeof releaseManifestSchema>
+
+export const publicMirrorReceiptSchema = z.object({
+  repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+  commit_sha: shaHex,
+  tree_sha: shaHex,
+  file_count: z.number().int().positive(),
+})
+export type PublicMirrorReceipt = z.infer<typeof publicMirrorReceiptSchema>
+
+export const publishReceiptSchema = z.object({
+  format: z.literal("publish-receipt-v1"),
+  dry_run: z.boolean(),
+  package: z.object({ name: z.string().min(1), version: semver }),
+  candidate_sha: shaHex,
+  authorize_sha: shaHex.optional(),
+  dist_tag: z.string().min(1),
+  tarball: manifestTarballSchema,
+  attestation_mode: z.literal("non-attested"),
+  runtime_envelope: z.enum(["pending", "pass", "fail"]),
+  uat: z.enum(["pending", "pass", "fail"]),
+  public_mirror: publicMirrorReceiptSchema.optional(),
+  workflow_run: z
+    .object({
+      id: z.string().min(1),
+      attempt: z.string().min(1).optional(),
+    })
+    .optional(),
+  published_at: z.string().optional(),
+})
+export type PublishReceipt = z.infer<typeof publishReceiptSchema>
 
 /** The mode a manifest declares — v1 manifests are attested by construction. */
 export function manifestAttestationPolicy(manifest: ReleaseManifest): AttestationPolicy {
@@ -287,18 +321,33 @@ function outputLimitDiagnostic(cmd: string, args: string[]): string {
 }
 
 /**
- * The process environment every gate child starts from, with the two ambient
- * npm credential variables stripped. Only an explicit `env` argument on
- * `runCmd` can reintroduce a token, and only the live `npm publish` child
- * passes one — every view/git/install/pack/scanner child runs token-free even
- * when the caller's own environment carries them.
+ * The process environment every gate child starts from, with ambient npm and
+ * GitHub credential variables stripped. Only an explicit `env` argument on
+ * `runCmd` can reintroduce a token: live `npm publish` receives only
+ * `NODE_AUTH_TOKEN`, and `gh` mirror parity calls receive only `GH_TOKEN` /
+ * `GITHUB_TOKEN`. Every view/git/install/pack/scanner child runs token-free.
  */
-const AMBIENT_CREDENTIAL_KEYS = ["NODE_AUTH_TOKEN", "NPM_TOKEN"] as const
+const NPM_CREDENTIAL_KEYS = ["NODE_AUTH_TOKEN", "NPM_TOKEN"] as const
+const GH_CREDENTIAL_KEYS = ["GH_TOKEN", "GITHUB_TOKEN"] as const
 
 function sanitizedBaseEnv(): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of AMBIENT_CREDENTIAL_KEYS) delete base[key]
+  const blocked = new Set(
+    [...NPM_CREDENTIAL_KEYS, ...GH_CREDENTIAL_KEYS].map((key) => key.toUpperCase()),
+  )
+  for (const key of Object.keys(base)) {
+    if (blocked.has(key.toUpperCase())) delete base[key]
+  }
   return base
+}
+
+function ghEnv(): Record<string, string> {
+  const env: Record<string, string> = {}
+  for (const key of GH_CREDENTIAL_KEYS) {
+    const value = process.env[key]
+    if (value !== undefined) env[key] = value
+  }
+  return env
 }
 
 export function runCmd(
@@ -576,6 +625,9 @@ const KNOWN_FLAGS = new Set([
   "dist-tag",
   "npm-bin",
   "tag-remote",
+  "public-repo",
+  "public-sha",
+  "gh-bin",
   "receipt",
 ])
 const BOOLEAN_FLAGS = new Set(["require-main", "dry-run"])
@@ -965,7 +1017,7 @@ export function initCandidateRepo(dest: string, commitSha: string, root: string)
 
 function bindEvidence(doc: Evidence | undefined, sha: string): Evidence {
   if (!doc) return { state: "pending" }
-  const bound = doc.candidate_sha === sha
+  const bound = doc.candidate_sha?.toLowerCase() === sha.toLowerCase()
   const state: Evidence["state"] = !bound
     ? "pending"
     : doc.state === "pass"
@@ -1020,7 +1072,7 @@ function collectModuleEntries(
   return { bins, modules: [...modules] }
 }
 
-const CANONICAL_RUNTIME_FILES = [
+export const CANONICAL_RUNTIME_FILES = [
   "index.ts",
   "native-delegate-provider.mjs",
   "tui.tsx",
@@ -1043,15 +1095,15 @@ const CANONICAL_RUNTIME_FILES = [
   "skills/hmoc-steward-acp-onboarding/SKILL.md",
 ] as const
 
-const FORBIDDEN_PACKED_PATH_RE =
-  /^(?:node_modules|test|scripts|\.github|\.planning|\.audit|\.agents|\.devin|\.claude|\.opencode|verify-journeys|prototypes|legacy|docs\/(?:acp|agents|antigravity|freebuff|owner-notes|teach-me|vi))(?:\/|$)|^skills(?:$|\/(?!hmoc-steward-acp-onboarding\/SKILL\.md$))|(?:^|\/)(?:AGENTS|GLOSSARY)\.md$|^(?:CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|opencode\.jsonc?|skills-lock\.json|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|\.gitignore|\.publicignore|bun\.lock|bunfig\.toml|tsconfig\.json)$|^docs\/hosted-cli\.md$/
+export const FORBIDDEN_PACKED_PATH_RE =
+  /^(?:node_modules|test|scripts|\.github|\.planning|\.audit|\.agents|\.devin|\.claude|\.opencode|\.kiro|\.obsidian|\.codex|\.cursor|\.copilot|\.windsurf|\.qoder|\.zcode|\.roo|\.trae|\.augment|\.bob|\.crush|\.iflow|verify-journeys|prototypes|legacy|docs\/(?:acp|agents|antigravity|freebuff|owner-notes|teach-me|vi))(?:\/|$)|^skills(?:$|\/(?!hmoc-steward-acp-onboarding\/SKILL\.md$))|(?:^|\/)(?:AGENTS|GLOSSARY)\.md$|(?:^|\/)\.DS_Store$|\.log$|^(?:CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|opencode\.jsonc?|skills-lock\.json|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|\.gitignore|\.publicignore|bun\.lock|bunfig\.toml|tsconfig\.json)$|^docs\/hosted-cli\.md$/
 
 // A quarantined surface must not ship at all: `legacy/` is a directory, and the
 // named setup, doctor, Settings, custom-delegation and policy modules must not
 // reappear at their retired active paths. A stale build or widened `files` list
 // cannot use either route to revive ACP-V2-01B quarantine.
 const QUARANTINED_ACTIVE_PATH_RE =
-  /^(?:legacy|src\/settings-(?:page\.tsx|contract\.ts|rpc\.ts)|src\/delegation\/(?:hivemind-doctor|setup-(?:steps|probe|tool-registration)|settings-(?:doc|setup)|harness-install|delegate-(?:tool|config|selector)|child-inventory|admission-ledger|native-consent|native-creation-slot|permission-envelope)\.(?:ts|mjs|d\.mts)|src\/(?:creation-slots|retired-policy)\.ts|src\/permission-envelope\.(?:ts|mjs|d\.mts))(?:\/|$)/
+  /^(?:legacy|src\/settings-(?:page\.tsx|contract\.ts|rpc\.ts)|src\/delegation\/(?:hivemind-doctor|setup-(?:steps|probe|tool-registration)|settings-(?:doc|setup)|harness-install|delegate-(?:tool|config|selector)|child-inventory|admission-ledger|native-consent|native-creation-slot|permission-envelope)\.(?:ts|mjs|d\.mts)|src\/(?:creation-slots|retired-policy|wire-dialect-freebuff)\.ts|src\/permission-envelope\.(?:ts|mjs|d\.mts))(?:\/|$)/
 
 function listExtractedRelativeFiles(root: string): string[] {
   const out: string[] = []
@@ -1080,6 +1132,15 @@ function isAllowedRuntimeFile(relPath: string, allowedList: readonly string[]): 
 // `files` negations are the candidate's own payload boundary: npm removes
 // those paths from the tarball, so a packed artifact carrying one has
 // escaped its declaration (REQ-HM-18 quarantine uses this shape).
+export function matchesDeclaredExclusion(relPath: string, exclusion: string): boolean {
+  if (exclusion.startsWith("**/")) {
+    const base = exclusion.slice(3)
+    if (base.length === 0 || base.includes("/") || /[*?]/.test(base)) return false
+    return relPath === base || relPath.endsWith(`/${base}`)
+  }
+  return relPath === exclusion || relPath.startsWith(`${exclusion}/`)
+}
+
 function declaredExclusions(files: readonly string[] | undefined): string[] {
   return (files ?? [])
     .filter((entry) => entry.startsWith("!"))
@@ -1088,7 +1149,7 @@ function declaredExclusions(files: readonly string[] | undefined): string[] {
 }
 
 function declaredExcludedPresent(extracted: readonly string[], exclusions: readonly string[]): string[] {
-  return extracted.filter((rel) => exclusions.some((entry) => rel === entry || rel.startsWith(`${entry}/`)))
+  return extracted.filter((rel) => exclusions.some((entry) => matchesDeclaredExclusion(rel, entry)))
 }
 
 export interface PackedPayloadCheckOptions {
@@ -1191,8 +1252,9 @@ function firstUnresolvableDependency(pkgDir: string, pkg: PackageJson): string |
  * a custom delegation tool, a Settings RPC contract or a custom TUI page is
  * instrumented: the server probe records provider, agent, hook, tool, command,
  * skill and rpc registrations, and the TUI probe records page, slot, panel and
- * keymap-layer contributions. The native product registers exactly two
- * providers, two agents and host hooks, and nothing else.
+ * keymap-layer contributions. The native product registers exactly five
+ * providers, five agents, host hooks, and the allowlisted provider RPC/TUI
+ * command surface, and nothing else.
  *
  * `HMOC_STEWARD_STARTUP_DISCOVERY=0` keeps the probe off vendor processes: it
  * proves what setup registers, not what a live ACP peer would answer.
@@ -1214,7 +1276,7 @@ const commands = [];
 const skills = [];
 const rpc = [];
 const dispose = await plugin.setup({
-  app: { name: "opencode", version: "2.4.2" },
+  app: { name: "opencode", version: "2.4.5" },
   location: { directory: process.cwd() },
   options: {},
   storage: {
@@ -1302,7 +1364,7 @@ try {
   const cleanup = await tuiPlugin.setup({
     options: {},
     location: { directory: process.cwd() },
-    app: { version: "2.4.2", channel: "test" },
+    app: { version: "2.4.5", channel: "test" },
     renderer: {},
     client: {},
     data: {},
@@ -1590,9 +1652,9 @@ export function verifyPackedTarballBinModes(
  * 4. Every declared `bin` entry prints exact `package.version` on `--version`.
  * 5. Every declared module entry imports cleanly under Bun (using `@opentui/solid/preload`
  *    when `.tsx` entries are imported and `@opentui/solid` is installed).
- * 6. The packed plugin registers exactly the two native providers, the two
- *    native agents and the native language/session hooks, with no custom tool,
- *    command, skill, RPC contract or TUI page.
+ * 6. The packed plugin registers exactly five providers, five agents, and the
+ *    native language/session hooks, with no custom tool, command, skill,
+ *    unallowlisted RPC contract, or custom TUI page.
  */
 export function verifyPackedArtifactPayload(
   extractDir: string,
@@ -1837,7 +1899,7 @@ if (!added.some((item) => item.reg === "settings-page" && item.id === "steward-a
         ]
         if (customSurfaces.length > 0) {
           diagnostics.push(
-            `release-gate: packed plugin registered custom surfaces: ${customSurfaces.join(", ")}; setup must register no custom tool, command, skill or RPC`
+            `release-gate: packed plugin registered custom surfaces: ${customSurfaces.join(", ")}; setup must register no custom tool, command, skill, or unallowlisted RPC`
           )
           smoke = false
         }
@@ -2005,7 +2067,7 @@ export function cmdVerify(flags: Record<string, string | boolean>): void {
     // --- pack + extract + artifact gates --------------------------------------
     const packDest = join(tempDir, "pack")
     mkdirSync(packDest, { recursive: true })
-    const packRes = runCmd("npm", ["pack", "--pack-destination", packDest], gatedDir)
+    const packRes = runCmd(npmBin, ["pack", "--pack-destination", packDest], gatedDir)
     let tarballOut: string | null = null
     let extractDir: string | null = null
     if (packRes.status !== 0) {
@@ -2105,6 +2167,465 @@ export function cmdVerify(flags: Record<string, string | boolean>): void {
 }
 
 // ---------------------------------------------------------------------------
+// Public mirror projection & exact (path, blob OID, mode) parity
+// ---------------------------------------------------------------------------
+
+export const FORBIDDEN_PUBLIC_REPO_RE =
+  /^(?:\.(?:publicignore|planning|audit|agents|opencode|obsidian|claude|codex|cursor|devin|copilot|augment|bob|crush|iflow|kiro|qoder|roo|trae|windsurf|zcode|hivemind-extracted|local-builds|worktree)|copilot|legacy|prototypes|verify-journeys|vendor|release|node_modules|dist|private)(?:\/|$)|^skills(?:$|\/(?!hmoc-steward-acp-onboarding\/SKILL\.md$))|^docs\/(?:owner-notes|agents|acp|antigravity|freebuff|teach-me|vi)(?:\/|$)|^docs\/hosted-cli\.md$|(?:^|\/)(?:AGENTS|GLOSSARY)\.md$|(?:^|\/)\.DS_Store$|^(?:CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|opencode\.jsonc?|skills-lock\.json|delta-install\.sh)$|^scripts\/(?:sync-public\.sh|fetch-devin-acp-docs\.ts|antigravity-acp-1\.4\.0-receipt\.json|check-upstream-versions\.ts)$|^\.github\/workflows\/(?:release-.*\.yml|nightly-upstream-alignment\.yml)$|^session-|^(?:Obsidian Plugins\.canvas|Pasted image .*\.png|The Hivemind Ecosystem and Hierarchy\.md|The trajectory\.md|Untitled\.base|about-custom-tools\.md|guidelines-to-custom-tools\.md|hivemind-steward-oc-devin-dev\.code-workspace)$|\.log$/
+
+const ALLOWED_PUBLIC_SKILL_TREES = new Set(["skills", "skills/hmoc-steward-acp-onboarding"])
+
+const PUBLIC_REPO_RE = /^[\w.-]+\/[\w.-]+$/
+const PUBLIC_ALLOWED_SUBTREES = new Set(["bin/", "src/", "test/"])
+
+export type PublicRegularFileMode = "100644" | "100755"
+
+export interface PublicProjectedBlob {
+  readonly sha: string
+  readonly mode: PublicRegularFileMode
+}
+
+export interface PublicTreeApiEntry {
+  readonly path: string
+  readonly type: string
+  readonly mode?: string
+  readonly sha?: string
+}
+
+export type PublicTreeParityDiff =
+  | { readonly ok: true; readonly fileCount: number }
+  | {
+      readonly ok: false
+      readonly missing: readonly string[]
+      readonly extra: readonly string[]
+      readonly blobMismatches: readonly string[]
+      readonly modeMismatches: readonly string[]
+      readonly forbidden: readonly string[]
+      readonly nonRegular: readonly string[]
+      readonly malformed: readonly string[]
+    }
+
+function isPublicRegularMode(mode: string | undefined): mode is PublicRegularFileMode {
+  return mode === "100644" || mode === "100755"
+}
+
+function isForbiddenPublicBlobPath(path: string): boolean {
+  return FORBIDDEN_PUBLIC_REPO_RE.test(path)
+}
+
+export function isForbiddenPublicTreeEntry(entry: Pick<PublicTreeApiEntry, "path" | "type">): boolean {
+  if (entry.type === "tree" && ALLOWED_PUBLIC_SKILL_TREES.has(entry.path)) return false
+  return FORBIDDEN_PUBLIC_REPO_RE.test(entry.path)
+}
+
+function parsePublicManifestV3(manifestText: string): {
+  readonly exactFiles: readonly string[]
+  readonly subtrees: readonly string[]
+  readonly nameExclusions: ReadonlySet<string>
+  readonly exactExclusions: ReadonlySet<string>
+} {
+  const lines = manifestText.split(/\r?\n/)
+  const hasV3 = lines.some((line) => line.trim() === "# format: public-source-manifest-v3")
+  if (!hasV3) {
+    if (manifestText.includes("# format: public-allowlist-v1")) {
+      fail1(".publicignore is the retired v1 format — public-source-manifest-v3 is required")
+    }
+    if (manifestText.includes("# format: public-allowlist-v2")) {
+      fail1(".publicignore is the retired v2 format — public-source-manifest-v3 is required")
+    }
+    fail1(".publicignore lacks the 'format: public-source-manifest-v3' marker")
+  }
+
+  const exactFiles: string[] = []
+  const subtrees: string[] = []
+  const nameExclusions = new Set<string>()
+  const exactExclusions = new Set<string>()
+
+  for (const rawLine of lines) {
+    const stripped = rawLine.replace(/#.*$/, "").trim()
+    if (!stripped) continue
+    if (/\s/.test(stripped) || stripped.includes("\\") || stripped.includes(":")) {
+      fail1(`invalid public manifest allowlist rule: ${stripped}`)
+    }
+    if (stripped.startsWith("!")) {
+      const body = stripped.slice(1)
+      if (body === "**/AGENTS.md" || body === "**/GLOSSARY.md" || body === "**/.DS_Store") {
+        nameExclusions.add(body.slice(3))
+        continue
+      }
+      if (
+        !body.startsWith("/") &&
+        !body.endsWith("/") &&
+        !/[*?[\]]/.test(body) &&
+        !body.includes("//") &&
+        !body.split("/").some((seg) => seg === "" || seg === "." || seg === "..") &&
+        (body.startsWith("bin/") || body.startsWith("src/") || body.startsWith("test/"))
+      ) {
+        exactExclusions.add(body)
+        continue
+      }
+      fail1(
+        `v3 exclusion rule refused (only !**/AGENTS.md, !**/GLOSSARY.md, !**/.DS_Store, or exact !<subtree>/<path> allowed): ${stripped}`
+      )
+    }
+    if (stripped.endsWith("/")) {
+      if (!PUBLIC_ALLOWED_SUBTREES.has(stripped)) {
+        fail1(
+          `v3 admits subtree rules only for bin/, src/, test/ — directory rule refused: ${stripped}`
+        )
+      }
+      subtrees.push(stripped)
+      continue
+    }
+    if (
+      stripped.startsWith("/") ||
+      stripped.includes("//") ||
+      /[*?[\]]/.test(stripped) ||
+      stripped.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
+    ) {
+      fail1(`invalid public manifest allowlist rule: ${stripped}`)
+    }
+    exactFiles.push(stripped)
+  }
+
+  if (exactFiles.length === 0 && subtrees.length === 0) {
+    fail1(".publicignore contains no allow rules")
+  }
+  return { exactFiles, subtrees, nameExclusions, exactExclusions }
+}
+
+/**
+ * Compute the exact public-source-manifest-v3 blob projection (`path -> { sha, mode }`)
+ * from a committed candidate revision (never the working tree).
+ */
+export function computeCandidatePublicProjection(
+  rootDir: string,
+  commitSha: string
+): Map<string, PublicProjectedBlob> {
+  const manifestBuf = fileAtCommit(rootDir, commitSha, ".publicignore")
+  if (manifestBuf === null) {
+    fail1(`candidate ${commitSha} does not commit .publicignore — public projection is unverifiable`)
+  }
+  const { exactFiles, subtrees, nameExclusions, exactExclusions } = parsePublicManifestV3(
+    manifestBuf.toString("utf8")
+  )
+
+  const listing = git(rootDir, ["ls-tree", "-r", "-z", "--full-tree", commitSha])
+  if (listing.status !== 0) {
+    fail1(`git ls-tree failed for ${commitSha}: ${listing.stderr.trim()}`)
+  }
+
+  const committed = new Map<string, { readonly mode: string; readonly type: string; readonly sha: string }>()
+  for (const rec of listing.stdout.split("\0")) {
+    if (!rec) continue
+    const tab = rec.indexOf("\t")
+    if (tab === -1) fail1(`malformed git ls-tree record: ${rec}`)
+    const meta = rec.slice(0, tab).split(" ")
+    const mode = meta[0] ?? ""
+    const type = meta[1] ?? ""
+    const oid = meta[2] ?? ""
+    const relPath = rec.slice(tab + 1)
+    if (!shaHex.safeParse(oid).success) {
+      fail1(`malformed git ls-tree object id for ${relPath}: ${oid}`)
+    }
+    committed.set(relPath, { mode, type, sha: oid.toLowerCase() })
+  }
+
+  const selected = new Map<string, PublicProjectedBlob>()
+  const admitBlob = (relPath: string, entry: { readonly mode: string; readonly type: string; readonly sha: string }): void => {
+    if (entry.type !== "blob" || !isPublicRegularMode(entry.mode)) {
+      fail1(
+        `public projection path is not a regular file at ${commitSha} (symlink/gitlink refused): ${relPath} (${entry.mode} ${entry.type})`
+      )
+    }
+    if (isForbiddenPublicBlobPath(relPath)) {
+      fail1(`forbidden public path refused by FORBIDDEN_PUBLIC_REPO_RE: ${relPath}`)
+    }
+    selected.set(relPath, { sha: entry.sha, mode: entry.mode })
+  }
+
+  for (const relPath of exactFiles) {
+    const entry = committed.get(relPath)
+    if (!entry) {
+      fail1(`allowlisted public source path missing at ${commitSha}: ${relPath}`)
+    }
+    admitBlob(relPath, entry)
+  }
+
+  for (const sub of subtrees) {
+    for (const [relPath, entry] of committed) {
+      if (!relPath.startsWith(sub)) continue
+      const slash = relPath.lastIndexOf("/")
+      const base = slash === -1 ? relPath : relPath.slice(slash + 1)
+      if (nameExclusions.has(base) || exactExclusions.has(relPath)) continue
+      admitBlob(relPath, entry)
+    }
+  }
+
+  if (selected.size === 0) {
+    fail1(`resolved public projection for ${commitSha} is empty`)
+  }
+
+  const sorted = new Map<string, PublicProjectedBlob>()
+  for (const key of [...selected.keys()].sort()) {
+    const value = selected.get(key)
+    if (value) sorted.set(key, value)
+  }
+  return sorted
+}
+
+/**
+ * Pure exact `(path, blob OID, mode)` parity comparator between a candidate's
+ * committed public-source-manifest-v3 projection and a GitHub recursive git tree.
+ */
+export function comparePublicTreeProjection(
+  expected: ReadonlyMap<string, PublicProjectedBlob>,
+  actual: readonly PublicTreeApiEntry[]
+): PublicTreeParityDiff {
+  const missing: string[] = []
+  const extra: string[] = []
+  const blobMismatches: string[] = []
+  const modeMismatches: string[] = []
+  const forbidden: string[] = []
+  const nonRegular: string[] = []
+  const malformed: string[] = []
+
+  const actualBlobs = new Map<string, PublicProjectedBlob>()
+  for (const entry of actual) {
+    if (entry.type === "commit" || entry.mode === "160000" || entry.mode === "120000") {
+      nonRegular.push(`${entry.path}(${entry.mode ?? entry.type})`)
+      continue
+    }
+    if (entry.type === "tree") {
+      if (isForbiddenPublicTreeEntry(entry)) {
+        forbidden.push(entry.path)
+      }
+      continue
+    }
+    if (entry.type !== "blob") {
+      nonRegular.push(`${entry.path}(${entry.type})`)
+      continue
+    }
+    if (isForbiddenPublicBlobPath(entry.path)) {
+      forbidden.push(entry.path)
+    }
+    if (
+      entry.sha === undefined ||
+      !shaHex.safeParse(entry.sha).success ||
+      !isPublicRegularMode(entry.mode)
+    ) {
+      malformed.push(`${entry.path}(mode=${entry.mode ?? "missing"},sha=${entry.sha ?? "missing"})`)
+      continue
+    }
+    if (actualBlobs.has(entry.path)) {
+      malformed.push(`${entry.path}(duplicate)`)
+      continue
+    }
+    actualBlobs.set(entry.path, { sha: entry.sha.toLowerCase(), mode: entry.mode })
+  }
+
+  for (const [relPath, exp] of expected) {
+    const act = actualBlobs.get(relPath)
+    if (!act) {
+      missing.push(relPath)
+      continue
+    }
+    if (act.sha !== exp.sha.toLowerCase()) {
+      blobMismatches.push(`${relPath} (expected ${exp.sha.toLowerCase()}, got ${act.sha})`)
+    }
+    if (act.mode !== exp.mode) {
+      modeMismatches.push(`${relPath} (expected ${exp.mode}, got ${act.mode})`)
+    }
+  }
+
+  for (const relPath of actualBlobs.keys()) {
+    if (!expected.has(relPath)) {
+      extra.push(relPath)
+    }
+  }
+
+  if (
+    missing.length === 0 &&
+    extra.length === 0 &&
+    blobMismatches.length === 0 &&
+    modeMismatches.length === 0 &&
+    forbidden.length === 0 &&
+    nonRegular.length === 0 &&
+    malformed.length === 0
+  ) {
+    return { ok: true, fileCount: expected.size }
+  }
+  return {
+    ok: false,
+    missing: missing.sort(),
+    extra: extra.sort(),
+    blobMismatches: blobMismatches.sort(),
+    modeMismatches: modeMismatches.sort(),
+    forbidden: forbidden.sort(),
+    nonRegular: nonRegular.sort(),
+    malformed: malformed.sort(),
+  }
+}
+
+export function formatPublicTreeParityFailure(
+  diff: Exclude<PublicTreeParityDiff, { readonly ok: true }>,
+  targetLabel: string
+): string {
+  const parts: string[] = []
+  const pushSection = (label: string, items: readonly string[]): void => {
+    if (items.length === 0) return
+    const shown = items.slice(0, 10).join(", ")
+    const tail = items.length > 10 ? ` (+${items.length - 10} more)` : ""
+    parts.push(`${label}: ${shown}${tail}`)
+  }
+  pushSection("forbidden", diff.forbidden)
+  pushSection("non-regular", diff.nonRegular)
+  pushSection("malformed", diff.malformed)
+  pushSection("missing", diff.missing)
+  pushSection("extra", diff.extra)
+  pushSection("blob mismatch", diff.blobMismatches)
+  pushSection("mode mismatch", diff.modeMismatches)
+  return `public mirror ${targetLabel} diverges from candidate public projection — ${parts.join("; ")}`
+}
+
+export function assertPublicTreeProjectionParity(
+  expected: ReadonlyMap<string, PublicProjectedBlob>,
+  actual: readonly PublicTreeApiEntry[],
+  targetLabel: string
+): number {
+  const diff = comparePublicTreeProjection(expected, actual)
+  if (!diff.ok) {
+    fail1(formatPublicTreeParityFailure(diff, targetLabel))
+  }
+  return diff.fileCount
+}
+
+const ghMirrorCommitSchema = z.object({
+  sha: shaHex,
+  tree: z.object({ sha: shaHex }),
+})
+
+const ghMirrorTreeSchema = z.object({
+  sha: shaHex.optional(),
+  truncated: z.boolean(),
+  tree: z.array(
+    z.object({
+      path: z.string().min(1),
+      type: z.string().min(1),
+      mode: z.string().optional(),
+      sha: z.string().optional(),
+    })
+  ),
+})
+
+function verifyPublicMirrorParityBeforePublish(opts: {
+  readonly rootDir: string
+  readonly candidateSha: string
+  readonly payloadDir: string
+  readonly publicRepo: string
+  readonly publicSha: string
+  readonly ghBin: string
+}): PublicMirrorReceipt {
+  const expected = computeCandidatePublicProjection(opts.rootDir, opts.candidateSha)
+  const commitEndpoint = `repos/${opts.publicRepo}/git/commits/${opts.publicSha}`
+  const commitRes = runCmd(opts.ghBin, ["api", commitEndpoint], opts.payloadDir, ghEnv())
+  if (commitRes.status !== 0) {
+    fail1(
+      `gh api ${commitEndpoint} failed while verifying public mirror parity: ${(commitRes.stderr || commitRes.stdout).trim()}`
+    )
+  }
+  let commitRaw: unknown
+  try {
+    commitRaw = JSON.parse(commitRes.stdout)
+  } catch {
+    fail1(`gh api returned non-JSON output for ${commitEndpoint}`)
+  }
+  const commitParsed = ghMirrorCommitSchema.safeParse(commitRaw)
+  if (!commitParsed.success) {
+    fail1(`gh api ${commitEndpoint} failed schema validation: ${commitParsed.error.message}`)
+  }
+  if (commitParsed.data.sha.toLowerCase() !== opts.publicSha.toLowerCase()) {
+    fail1(
+      `public mirror commit SHA mismatch for ${opts.publicRepo}: expected ${opts.publicSha}, got ${commitParsed.data.sha}`
+    )
+  }
+  const treeSha = commitParsed.data.tree.sha
+  const treeEndpoint = `repos/${opts.publicRepo}/git/trees/${treeSha}?recursive=1`
+  const treeRes = runCmd(opts.ghBin, ["api", treeEndpoint], opts.payloadDir, ghEnv())
+  if (treeRes.status !== 0) {
+    fail1(
+      `gh api ${treeEndpoint} failed while verifying public mirror parity: ${(treeRes.stderr || treeRes.stdout).trim()}`
+    )
+  }
+  let treeRaw: unknown
+  try {
+    treeRaw = JSON.parse(treeRes.stdout)
+  } catch {
+    fail1(`gh api returned non-JSON output for ${treeEndpoint}`)
+  }
+  const treeParsed = ghMirrorTreeSchema.safeParse(treeRaw)
+  if (!treeParsed.success) {
+    fail1(`gh api ${treeEndpoint} failed schema validation: ${treeParsed.error.message}`)
+  }
+  if (
+    treeParsed.data.sha !== undefined &&
+    treeParsed.data.sha.toLowerCase() !== treeSha.toLowerCase()
+  ) {
+    fail1(
+      `public mirror tree SHA mismatch for ${opts.publicRepo}@${opts.publicSha}: expected ${treeSha}, got ${treeParsed.data.sha}`
+    )
+  }
+  if (treeParsed.data.truncated) {
+    fail1(
+      `public mirror ${opts.publicRepo}@${opts.publicSha} recursive git tree is truncated; refusing unverified publish`
+    )
+  }
+  const fileCount = assertPublicTreeProjectionParity(
+    expected,
+    treeParsed.data.tree,
+    `${opts.publicRepo}@${opts.publicSha}`
+  )
+  return {
+    repo: opts.publicRepo,
+    commit_sha: commitParsed.data.sha,
+    tree_sha: treeSha,
+    file_count: fileCount,
+  }
+}
+
+export interface ResolvedRemoteTag {
+  readonly rawSha: string
+  readonly commitSha: string
+  readonly annotated: boolean
+}
+
+/**
+ * Parse `git ls-remote <remote> refs/tags/<tagName> refs/tags/<tagName>^{}`
+ * output, preferring the peeled commit OID (`^{}`) for annotated tags while
+ * supporting lightweight tags directly.
+ */
+export function resolveRemoteTagCommit(stdout: string, tagName: string): ResolvedRemoteTag | null {
+  const directRef = `refs/tags/${tagName}`
+  const peeledRef = `${directRef}^{}`
+  let rawSha: string | undefined
+  let peeledSha: string | undefined
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const [oid, ref] = trimmed.split(/\s+/)
+    if (!oid || !ref) continue
+    if (ref === directRef) rawSha = oid
+    else if (ref === peeledRef) peeledSha = oid
+  }
+  if (rawSha === undefined) return null
+  return {
+    rawSha,
+    commitSha: peeledSha ?? rawSha,
+    annotated: peeledSha !== undefined,
+  }
+}
+
+// ---------------------------------------------------------------------------
 // publish — serialized non-attested npm publish of the frozen tarball (REL-16)
 // ---------------------------------------------------------------------------
 
@@ -2185,6 +2706,18 @@ export function cmdPublish(flags: Record<string, string | boolean>): void {
   const dryRun = Boolean(flags["dry-run"])
   const npmBin = optionalString(flags, "npm-bin") ?? "npm"
   const tagRemote = optionalString(flags, "tag-remote")
+  const publicRepo = optionalString(flags, "public-repo")
+  const publicSha = optionalString(flags, "public-sha")
+  const ghBin = optionalString(flags, "gh-bin") ?? "gh"
+  if ((publicRepo !== undefined) !== (publicSha !== undefined)) {
+    fail2("--public-repo and --public-sha must be provided together")
+  }
+  if (publicRepo !== undefined && !PUBLIC_REPO_RE.test(publicRepo)) {
+    fail2(`--public-repo must be owner/repo, got '${publicRepo}'`)
+  }
+  if (publicSha !== undefined && !shaHex.safeParse(publicSha).success) {
+    fail2("--public-sha must be a 40-character hex commit SHA")
+  }
   const receiptPath = optionalString(flags, "receipt") ?? join(payloadDir, "publish-receipt.json")
 
   // --- payload + binding preconditions, before any network I/O ---------------
@@ -2202,7 +2735,7 @@ export function cmdPublish(flags: Record<string, string | boolean>): void {
   }
   const manifest = manifestParsed.data
 
-  if (manifest.candidate_sha !== sha) {
+  if (manifest.candidate_sha.toLowerCase() !== sha.toLowerCase()) {
     fail1(`payload candidate_sha ${manifest.candidate_sha} does not match --sha ${sha}`)
   }
   const notPass = GATE_KEYS.filter((k) => manifest.gates[k] !== "pass")
@@ -2258,7 +2791,7 @@ export function cmdPublish(flags: Record<string, string | boolean>): void {
     if (!shaHex.safeParse(authorizeSha).success) {
       fail2("--authorize-sha must be a 40-character hex commit SHA")
     }
-    if (authorizeSha !== sha) {
+    if (authorizeSha.toLowerCase() !== sha.toLowerCase()) {
       fail1(`--authorize-sha ${authorizeSha} does not equal the candidate ${sha}`)
     }
   } else if (!dryRun) {
@@ -2298,30 +2831,59 @@ export function cmdPublish(flags: Record<string, string | boolean>): void {
     }
 
     // Optional tag binding on the dev remote: when refs/tags/v<version>
-    // exists it must name the candidate; a mismatch is a refusal, an absent
-    // tag is reported (never created here).
+    // exists it must resolve (peeling annotated tags via `^{}`) to the
+    // candidate commit; a mismatch is a refusal, an absent tag is ignored.
     if (tagRemote) {
-      const ls = git(rootDir, ["ls-remote", tagRemote, `refs/tags/v${version}`])
+      const tagName = `v${version}`
+      const ls = git(rootDir, [
+        "ls-remote",
+        tagRemote,
+        `refs/tags/${tagName}`,
+        `refs/tags/${tagName}^{}`,
+      ])
       if (ls.status !== 0) {
         fail1(`ls-remote ${tagRemote} failed: ${ls.stderr.trim()}`)
       }
-      const tagSha = ls.stdout.trim().split(/\s+/)[0] ?? ""
-      if (tagSha !== "" && tagSha !== sha) {
-        fail1(`remote tag v${version} points at ${tagSha}, not at candidate ${sha}`)
+      const resolved = resolveRemoteTagCommit(ls.stdout, tagName)
+      if (resolved !== null && resolved.commitSha.toLowerCase() !== sha.toLowerCase()) {
+        const detail = resolved.annotated
+          ? `resolves to ${resolved.commitSha} (annotated tag ${resolved.rawSha})`
+          : `points at ${resolved.commitSha}`
+        fail1(`remote tag ${tagName} ${detail}, not at candidate ${sha}`)
       }
     }
+
+    const publicMirror =
+      publicRepo !== undefined && publicSha !== undefined
+        ? verifyPublicMirrorParityBeforePublish({
+            rootDir,
+            candidateSha: sha,
+            payloadDir,
+            publicRepo,
+            publicSha,
+            ghBin,
+          })
+        : undefined
+
+    const runId = process.env.GITHUB_RUN_ID?.trim()
+    const runAttempt = process.env.GITHUB_RUN_ATTEMPT?.trim()
+    const workflowRun = runId
+      ? { id: runId, ...(runAttempt ? { attempt: runAttempt } : {}) }
+      : undefined
 
     const receiptBase: Record<string, unknown> = {
       format: "publish-receipt-v1",
       dry_run: dryRun,
       package: { name, version },
-      candidate_sha: sha,
-      ...(authorizeSha ? { authorize_sha: authorizeSha } : {}),
+      candidate_sha: sha.toLowerCase(),
+      ...(authorizeSha ? { authorize_sha: authorizeSha.toLowerCase() } : {}),
       dist_tag: distTag,
       tarball: manifest.tarball,
       attestation_mode: "non-attested",
       runtime_envelope: manifest.runtime_envelope.state,
       uat: manifest.uat.state,
+      ...(publicMirror ? { public_mirror: publicMirror } : {}),
+      ...(workflowRun ? { workflow_run: workflowRun } : {}),
     }
 
     if (dryRun) {

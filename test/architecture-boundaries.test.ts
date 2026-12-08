@@ -151,7 +151,7 @@ describe("architecture-boundaries real tree", () => {
 })
 
 const REPO_ROOT = join(import.meta.dirname, "..")
-const PRODUCTION_ROOT_ENTRIES = ["index.ts", "tui.tsx", "native-delegate-provider.mjs"] as const
+const PRODUCTION_ROOT_ENTRIES = ["index.ts", "tui.tsx", "src/gui.tsx", "native-delegate-provider.mjs"] as const
 const PRODUCTION_ROOT_ENTRY_SET = new Set<string>(PRODUCTION_ROOT_ENTRIES)
 
 const isProductionPath = (rel: string): boolean =>
@@ -168,6 +168,154 @@ const DEAD_EXPORT_PUBLIC_ALLOWLIST = new Set<string>([
   "src/opencode/inputs/stamp.ts#readResumeControl",
   "src/opencode/inputs/wire-text.ts#FOLDED_INPUT_ID",
 ])
+
+// Strictly zero-growth, self-pruning repo-wide allowlists covering all active `src/**/*.{ts,tsx,mjs}`
+// (excluding `src/gui.tsx` composition root). Every entry MUST remain present in the un-allowlisted
+// dead set; deleting or wiring up any entry requires removing its allowlist line immediately.
+const PUBLIC_CONTRACT_ALLOWLIST = new Set<string>([
+  "src/acp-frames.ts#parseAcpJson",
+  "src/acp-frames.ts#toolBlocks",
+  "src/acp-session-projection.ts#deriveVendorCatalogEfforts",
+  "src/acp-session-projection.ts#verifyHarnessCatalogSustainability",
+  "src/acp-session-writes.ts#evaluateCatalogIntent",
+  "src/core/catalog-evidence.ts#CATALOG_EVIDENCE_PREFIX",
+  "src/core/catalog-evidence.ts#parseCatalogMetadata",
+  "src/core/conflict-diagnostics.mjs#COMPAT_CONFLICT_ISSUE_URL",
+  "src/core/conflict-diagnostics.mjs#RECOVERABLE_FAULT_KINDS",
+  "src/core/conflict-diagnostics.mjs#TRUE_CONFLICT_KINDS",
+  "src/core/conflict-diagnostics.mjs#buildCompatConflictIssueUrl",
+  "src/core/conflict-diagnostics.mjs#buildRedactedDiagnosticsReport",
+  "src/core/conflict-diagnostics.mjs#formatRedactedDiagnosticsMarkdown",
+  "src/core/conflict-diagnostics.mjs#redactDiagnosticValue",
+  "src/core/harness-contract.ts#HarnessContractError",
+  "src/core/harness-permission-config.ts#STOCK_DEFAULT_HOST_ENV_TRIPLET",
+  "src/core/harness-permission-config.ts#isRejectedAskingMode",
+  "src/core/harness-permission-config.ts#isStockDefaultHostEnvRule",
+  "src/core/mode-policy.ts#ACP_SESSION_MODE_URI_PREFIX",
+  "src/core/mode-policy.ts#modesMatch",
+  "src/core/permission-action.ts#extractPatchPaths",
+  "src/core/permission-action.ts#validateAndNormalizePathOperand",
+  "src/core/permission-coverage.ts#explicitClassRestrictionFlags",
+  "src/core/permission-coverage.ts#explicitRestrictedActionClasses",
+  "src/core/permission-coverage.ts#hasExplicitNarrowProtectedAnchorAllow",
+  "src/core/permission-coverage.ts#restrictedActionClasses",
+  "src/core/permission-coverage.ts#restrictedClassFlags",
+  "src/core/permission-policy.ts#BRIDGE_SUBAGENT_CHANNEL",
+  "src/cross-os-platform.mjs#SUPPORTED_TARGETS",
+  "src/cross-os-platform.mjs#computeFileSha256",
+  "src/cross-os-platform.mjs#explicitExecutableCandidates",
+  "src/cross-os-platform.mjs#extractFixedTarGzMembers",
+  "src/cross-os-platform.mjs#isLocalWorkspaceCwd",
+  "src/cross-os-platform.mjs#isRootOnlyToken",
+  "src/cross-os-platform.mjs#isTrustedSearchRoot",
+  "src/cross-os-platform.mjs#normalizeWorkspaceCwd",
+  "src/cross-os-platform.mjs#pathExtensions",
+  "src/cross-os-platform.mjs#pathSearchCandidates",
+  "src/cross-os-platform.mjs#probeExecutableCandidates",
+  "src/cross-os-platform.mjs#splitPathList",
+  "src/cross-os-platform.mjs#verifyArchiveSha256",
+  "src/delegation/context-replay.ts#sanitizeContextReplay",
+  "src/delegation/native-registration.ts#bridgeContinuationIdentity",
+  "src/engine-launch.ts#resolveLaunchCommandProcessor",
+  "src/harness-antigravity.ts#ANTIGRAVITY_REGISTRY",
+  "src/harness-antigravity.ts#antigravityInstallOffer",
+  "src/harness-antigravity.ts#antigravityManagedRoot",
+  "src/harness-antigravity.ts#antigravityPlatform",
+  "src/harness-antigravity.ts#resolveAntigravityBinaryName",
+  "src/harnesses/antigravity/child-disk.ts#MAX_TRANSCRIPT_CHUNK_BYTES",
+  "src/harnesses/registry.ts#RUNTIME_PROFILES",
+  "src/harnesses/registry.ts#SESSION_OPENERS",
+  "src/harnesses/v1-session.ts#createV1CanonicalClient",
+  "src/host-compatibility.ts#HOST_MAX_MAJOR_EXCLUSIVE",
+  "src/host-compatibility.ts#HOST_MIN_VERSION",
+  "src/host-compatibility.ts#HOST_VERSION_RANGE",
+  "src/host-compatibility.ts#REQUIRED_SERVER_CONTRACTS",
+  "src/opencode/bridge/directive.ts#BRIDGE_CAPABILITY_SCHEMAS",
+  "src/opencode/bridge/directive.ts#BRIDGE_DIRECTIVE_MAX_BYTES",
+  "src/opencode/bridge/request-grant.ts#BRIDGE_CALL_PREFIX",
+  "src/opencode/bridge/request.ts#translateDelegate",
+  "src/opencode/host-permission-events.ts#parseHostPermissionAskedEvent",
+  "src/opencode/host-permission-events.ts#parseHostPermissionRepliedEvent",
+  "src/opencode/inputs/delivery.ts#classifyDivergence",
+  "src/opencode/inputs/stamp.ts#readResumeControl",
+  "src/opencode/inputs/wire-text.ts#FOLDED_INPUT_ID",
+  "src/opencode/native-host.ts#MALFORMED_RESPONSE",
+  "src/opencode/plugin.ts#createNativeDelegationDriver",
+  "src/opencode/provider-settings-store.ts#createFileSecretStore",
+  "src/opencode/runtime/binding-format.ts#SWITCHED_OUT_PREFIX",
+  "src/opencode/runtime/compaction-sync.ts#COMPACTION_SYNC_TIMEOUT_MS",
+  "src/opencode/runtime/session-ownership.ts#sameSteerSelection",
+  "src/operator-instructions.ts#operatorInstructionsDigest",
+  "src/process-ownership.ts#createProcessOwnership",
+  "src/project-options.ts#RETIRED_HARNESS_OPTION_KEYS",
+])
+
+// Shrinking-only set pinned by `test/active-surface-quarantine.test.ts`; zero new entries permitted.
+const LEGACY_BUILD_COMPAT_ALLOWLIST = new Set<string>([
+  "src/core/discovery.ts#SESSION_PROBE_DISCLOSURES",
+  "src/core/discovery.ts#boundSessionProbeTimeout",
+  "src/core/discovery.ts#buildScopedCatalogEvidence",
+  "src/core/discovery.ts#extractSessionCatalog",
+  "src/cross-os-platform.mjs#extractFixedZipMembers",
+  "src/delegation/native-registration.ts#nativeProviderPackage",
+  "src/engine-launch.ts#spawnProfileEngine",
+  "src/harness-profile.ts#deriveDelegatedMode",
+  "src/harness-profile.ts#devinProfile",
+  "src/harness-profile.ts#providerIDsOf",
+  "src/harness-profile.ts#providerPrefixesOf",
+  "src/host-compatibility.ts#hostDiagnosticLine",
+  "src/host-detect-fold.mjs#REGISTERED_HARNESS_IDS",
+  "src/host-wildcard-match.mjs#wildcardNormalize",
+  "src/opencode/bridge/request-grant.ts#isBridgeEmittedCallId",
+  "src/opencode/harness-auth-state.ts#parseAuthState",
+  "src/opencode/native-host.ts#createNativeHostResolver",
+  "src/project-options.ts#DECLARED_POLICY_SCOPE",
+  "src/project-options.ts#DEFAULT_POLICY_SCOPE",
+  "src/project-options.ts#optionValue",
+  "src/session-list-scope.ts#engineBoundaryHooks",
+  "src/workspace-exclusion.ts#workspaceAdmissionFor",
+])
+
+// Phase 4 ACP v2 Preview protocol conformance exports (excluded from npm/local-build payloads).
+const PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST = new Set<string>([
+  "src/protocol/canonical.ts#CANONICAL_SESSION_UPDATE_TAGS",
+  "src/protocol/negotiate.ts#V1_PROTOCOL_VERSION",
+  "src/protocol/negotiate.ts#classifyV1InitializeExchange",
+  "src/protocol/negotiate.ts#v1InitializeRequest",
+  "src/protocol/permission.ts#CanonicalPermissionError",
+  "src/protocol/permission.ts#cancelledPermission",
+  "src/protocol/permission.ts#selectedPermission",
+  "src/protocol/v1-mode.ts#v1ModeChangeToConfigOption",
+  "src/protocol/v1-permission.ts#translateV1PermissionRequest",
+  "src/protocol/v1-translator.ts#bindV1HostCallbacks",
+  "src/protocol/v1-translator.ts#v1CancelNotification",
+  "src/protocol/v1-translator.ts#v1NewSessionRequest",
+  "src/protocol/v1-translator.ts#v1ResumeSessionRequest",
+  "src/protocol/v2-request-bridge.ts#fromSdkMcpServer",
+  "src/protocol/v2-request-bridge.ts#fromSdkNewSessionRequest",
+  "src/protocol/v2-request-bridge.ts#fromSdkResumeSessionRequest",
+  "src/protocol/v2-request-bridge.ts#fromSdkSystemPrompt",
+  "src/protocol/v2-request-bridge.ts#toSdkMcpServer",
+  "src/protocol/v2-request-bridge.ts#toSdkSystemPrompt",
+  "src/protocol/v2-transport.ts#createInitializeFrameTap",
+  "src/protocol/v2-transport.ts#openNegotiatedTransport",
+  "src/protocol/v2-transport.ts#openV2Transport",
+  "src/protocol/v2-transport.ts#v2RequestFailureOf",
+])
+
+const ALL_SRC_DEAD_EXPORT_ALLOWLIST = new Set<string>([
+  ...PUBLIC_CONTRACT_ALLOWLIST,
+  ...LEGACY_BUILD_COMPAT_ALLOWLIST,
+  ...PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST,
+])
+
+const staleAllowlistEntries = (
+  unallowlistedDead: readonly string[],
+  allowlist: ReadonlySet<string>,
+): string[] => {
+  const deadSet = new Set(unallowlistedDead)
+  return [...allowlist].filter((entry) => !deadSet.has(entry)).sort()
+}
 
 type ProductionUsage =
   | { readonly from: string; readonly kind: "import"; readonly importedName: string }
@@ -403,6 +551,54 @@ describe("CS-REF-02 / CS-ARCH-02 dead and test-only value export guard", () => {
       "src/opencode/foreign-subagent-replay.ts",
     ]
     expect(findDeadValueExports(prodFiles, targets, DEAD_EXPORT_PUBLIC_ALLOWLIST)).toEqual([])
+  })
+
+  test("repo-wide CS-REF-02 guard: zero unallowlisted dead value exports across all active src/**/*.{ts,tsx,mjs} and zero stale allowlist entries", () => {
+    const prodFiles = loadProductionFiles(REPO_ROOT)
+    const allTargets = [...prodFiles.keys()]
+      .filter((rel) => rel.startsWith("src/") && rel !== "src/gui.tsx")
+      .sort()
+    expect(allTargets.length).toBeGreaterThanOrEqual(200)
+    expect(ALL_SRC_DEAD_EXPORT_ALLOWLIST.size).toBe(
+      PUBLIC_CONTRACT_ALLOWLIST.size +
+        LEGACY_BUILD_COMPAT_ALLOWLIST.size +
+        PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST.size,
+    )
+    const unallowlistedDead = findDeadValueExports(prodFiles, allTargets)
+    expect(staleAllowlistEntries(unallowlistedDead, ALL_SRC_DEAD_EXPORT_ALLOWLIST)).toEqual([])
+    expect(findDeadValueExports(prodFiles, allTargets, ALL_SRC_DEAD_EXPORT_ALLOWLIST)).toEqual([])
+  })
+
+  test("planted stale allowlist entries fail the self-pruning control while live allowlisted entries pass", () => {
+    const virtualProd = new Map<string, string>([
+      [
+        "src/core/sample.ts",
+        [
+          "export const usedInProd = (): number => 1",
+          "export const deadPublicSeam = (): number => 2",
+        ].join("\n"),
+      ],
+      [
+        "src/delegation/consumer.ts",
+        'import { usedInProd } from "../core/sample"\nexport const run = (): number => usedInProd()\n',
+      ],
+    ])
+    const unallowlistedDead = findDeadValueExports(virtualProd, ["src/core/sample.ts"])
+    expect(unallowlistedDead).toEqual(["src/core/sample.ts#deadPublicSeam"])
+
+    const staleAllowlist = new Set<string>([
+      "src/core/sample.ts#deadPublicSeam",
+      "src/core/sample.ts#usedInProd",
+      "src/core/sample.ts#deletedExport",
+    ])
+    expect(staleAllowlistEntries(unallowlistedDead, staleAllowlist)).toEqual([
+      "src/core/sample.ts#deletedExport",
+      "src/core/sample.ts#usedInProd",
+    ])
+
+    const exactAllowlist = new Set<string>(["src/core/sample.ts#deadPublicSeam"])
+    expect(staleAllowlistEntries(unallowlistedDead, exactAllowlist)).toEqual([])
+    expect(findDeadValueExports(virtualProd, ["src/core/sample.ts"], exactAllowlist)).toEqual([])
   })
 
   test("planted dead, barrel-only, and type-only-imported value exports fail while real direct and barrel production consumers pass", () => {

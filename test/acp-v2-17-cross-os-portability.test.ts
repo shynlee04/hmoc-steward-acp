@@ -13,6 +13,7 @@ import {
   atomicRenameWithRetry,
   computeBytesSha256,
   extractFixedTarGzMembers,
+  isStrictPathDescendant,
   isWindowsPlatform,
   isWslEnvironment,
   normalizeSpawnArgv,
@@ -347,6 +348,16 @@ describe("ACP-V2-17 Slice 1: Windows .ps1 shims, windowsHide, taskkill race, Win
     const src = readFileSync(join(import.meta.dir, "..", "src", "cross-os-process.mjs"), "utf8")
     const runnerBlock = src.slice(src.indexOf("const defaultVersionRunner"))
     expect(runnerBlock).toContain("windowsHide: true")
+  }, BASELINE_TIMEOUT_MS)
+
+  test("isStrictPathDescendant rejects Windows UNC paths under rooted backslash '\\' while admitting valid UNC descendants", () => {
+    expect(isStrictPathDescendant("\\\\server\\share\\x", "\\", "win32")).toBe(false)
+    expect(isStrictPathDescendant("\\\\?\\C:\\dir\\x", "\\", "win32")).toBe(false)
+    expect(isStrictPathDescendant("\\\\server\\share\\sub\\x", "\\\\server\\share", "win32")).toBe(true)
+    expect(isStrictPathDescendant("\\\\SERVER\\SHARE\\sub\\x", "\\\\server\\share\\", "win32")).toBe(true)
+    expect(isStrictPathDescendant("\\\\server\\other\\x", "\\\\server\\share", "win32")).toBe(false)
+    expect(isStrictPathDescendant("\\\\server\\share", "\\\\server\\share", "win32")).toBe(false)
+    expect(isStrictPathDescendant("\\sub\\x", "\\", "win32")).toBe(true)
   }, BASELINE_TIMEOUT_MS)
 })
 
@@ -825,7 +836,7 @@ describe("ACP-V2-17 Slice 4: scripts/local-build.mjs junction + modes & scripts/
     expect(src).toContain("windowsHide: true")
   }, 15_000)
 
-  test("scripts/local-build.mjs cmdCheck handles Windows drive-letter plugin paths and case-folds checkout realpath comparison", () => {
+  test("scripts/local-build.mjs cmdCheck handles Windows drive-letter plugin paths, case-folds checkout realpath comparison, and marks home-relative ~\\ selections unsupported only on win32", () => {
     const dir = scratchDir("acp-v2-17-lb-win-")
     const checkout = join(dir, "checkout")
     const root = join(checkout, ".local-builds")
@@ -862,6 +873,13 @@ describe("ACP-V2-17 Slice 4: scripts/local-build.mjs junction + modes & scripts/
         plugins: ["c:\\Users\\Dev\\Checkout\\.local-builds\\not-a-digest"],
       }),
     )
+    const configHomeRelative = join(checkout, "opencode-home-relative.json")
+    writeFileSync(
+      configHomeRelative,
+      JSON.stringify({
+        plugins: ["~\\plugins\\local-plugin"],
+      }),
+    )
 
     const probeScript = [
       `import { cmdCheck } from ${JSON.stringify(pathToFileURL(LOCAL_BUILD_PATH).href)};`,
@@ -871,7 +889,9 @@ describe("ACP-V2-17 Slice 4: scripts/local-build.mjs junction + modes & scripts/
       `const mixed = cmdCheck(checkout, root, ${JSON.stringify(configMixedCase)}, { platform: "win32", realpath });`,
       `const slash = cmdCheck(checkout, root, ${JSON.stringify(configForwardSlash)}, { platform: "win32", realpath });`,
       `const unmanaged = cmdCheck(checkout, root, ${JSON.stringify(configUnmanaged)}, { platform: "win32", realpath });`,
-      `console.log(JSON.stringify({ mixed, slash, unmanaged }));`,
+      `const home = cmdCheck(checkout, root, ${JSON.stringify(configHomeRelative)}, { platform: "win32", realpath });`,
+      `const homePosix = cmdCheck(checkout, root, ${JSON.stringify(configHomeRelative)}, { platform: "darwin" });`,
+      `console.log(JSON.stringify({ mixed, slash, unmanaged, home, homePosix }));`,
     ].join("\n")
 
     const run = spawnSync("node", ["--input-type=module", "-e", probeScript], { encoding: "utf8", timeout: 10_000 })
@@ -904,6 +924,29 @@ describe("ACP-V2-17 Slice 4: scripts/local-build.mjs junction + modes & scripts/
           status: "drift",
           candidates: 1,
           entries: [{ plugin: "c:\\Users\\Dev\\Checkout\\.local-builds\\not-a-digest", status: "unmanaged" }],
+        },
+      },
+      home: {
+        code: 1,
+        out: {
+          status: "drift",
+          candidates: 0,
+          detail: "no candidate for this checkout selected (0)",
+          entries: [
+            {
+              plugin: "~\\plugins\\local-plugin",
+              status: "unsupported",
+              detail: expect.stringContaining("use an absolute path"),
+            },
+          ],
+        },
+      },
+      homePosix: {
+        code: 1,
+        out: {
+          status: "drift",
+          candidates: 0,
+          entries: [{ plugin: "~\\plugins\\local-plugin", status: "unrelated" }],
         },
       },
     })
@@ -968,6 +1011,46 @@ describe("ACP-V2-17 Slice 4: scripts/local-build.mjs junction + modes & scripts/
     )
     expect(peerDrift.status).toBe(1)
     expect(peerDrift.stdout).toContain("@opentui/core peer declaration")
+  }, 20_000)
+
+  test.skipIf(isWindowsPlatform())("scripts/check-baseline.ts --deps-only skips host-local Schema-3 stack Sources while still blocking bundle pin drift", () => {
+    const root = scratchDir("acp-v2-17-deps-only-schema3-")
+    const { manifest } = buildDepsOnlyFixture(root)
+    const opencodeSkill = join(root, ".agents", "skills", "stack-opencode", "SKILL.md")
+    const baseSkill = readFileSync(opencodeSkill, "utf8")
+    writeFileSync(
+      opencodeSkill,
+      [
+        baseSkill.trimEnd(),
+        "**Schema:** 3",
+        "**Sources:**",
+        "- `installed` = `path:.local-builds/.aligned-245-071/node_modules/@opencode/plugin`",
+        "- `upstream` = `ref:opencode-v2@v2.4.5`",
+        "",
+      ].join("\n"),
+    )
+
+    const isolatedEnv = { PATH: "/usr/bin:/bin", HOME: join(root, "empty-home") }
+    const ok = spawnSync(
+      process.execPath,
+      [CHECK_BASELINE_CLI, "--root", root, "--deps-only", "--json"],
+      { env: isolatedEnv, encoding: "utf8", timeout: 15_000 },
+    )
+    expect(ok.status, ok.stdout + ok.stderr).toBe(0)
+    const parsed: unknown = JSON.parse(ok.stdout)
+    expect(typeof parsed === "object" && parsed !== null ? Reflect.get(parsed, "status") : undefined).toBe("aligned")
+
+    writeFileSync(
+      opencodeSkill,
+      baseSkill.replace(`version:${manifest.dependencies["@opencode/plugin"]}`, "version:2.4.2"),
+    )
+    const pinDrift = spawnSync(
+      process.execPath,
+      [CHECK_BASELINE_CLI, "--root", root, "--deps-only", "--json"],
+      { env: isolatedEnv, encoding: "utf8", timeout: 15_000 },
+    )
+    expect(pinDrift.status).toBe(1)
+    expect(pinDrift.stdout).toContain("stack-opencode version")
   }, 20_000)
 
   test("scripts/check-baseline.ts skips POSIX sh stack-freshness.sh on win32 and resolves tsgo.cmd cleanly via cross-os-platform", () => {

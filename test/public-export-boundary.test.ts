@@ -20,7 +20,16 @@ import {
 import { tmpdir } from "node:os"
 import { delimiter, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { GateExit, initCandidateRepo, materializeCandidateTree, verifyPackedArtifactPayload } from "../scripts/release-gate"
+import { buildGuiBundle } from "../scripts/build-npm"
+import {
+  CANONICAL_RUNTIME_FILES,
+  FORBIDDEN_PACKED_PATH_RE,
+  GateExit,
+  initCandidateRepo,
+  matchesDeclaredExclusion,
+  materializeCandidateTree,
+  verifyPackedArtifactPayload,
+} from "../scripts/release-gate"
 import { PUBLIC_EXPORT_TIMEOUT_MS } from "./support/timeouts"
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url))
@@ -454,16 +463,17 @@ describe("REL-16 candidate materialization boundary", () => {
       "package/src/delegation/delegate-tool.ts",
       "package/src/delegation/setup-steps.ts",
       "package/src/delegation/hivemind-doctor.ts",
+      "package/src/wire-dialect-freebuff.ts",
+      "package/src/protocol/v2-transport.ts",
+      "package/src/protocol/negotiate.ts",
+      "package/src/protocol/v2-request-bridge.ts",
+      "package/src/protocol/v2-permission.ts",
+      "package/src/protocol/v1-permission.ts",
     ]) {
-      expect(members, `tarball must not revive quarantined ${retired}`).not.toContain(retired)
+      expect(members, `tarball must not include excluded ${retired}`).not.toContain(retired)
     }
     expect(
-      members.filter((m) =>
-        /^package\/(\.planning|\.audit|\.agents|CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|opencode\.jsonc?|skills-lock\.json|bun\.lock|bunfig\.toml|tsconfig\.json)(\/|$)/.test(m) ||
-        /^package\/(?:.*\/)?(?:AGENTS|GLOSSARY)\.md$/.test(m) ||
-        /^package\/docs\/(?:acp|agents|antigravity|freebuff|owner-notes|teach-me|vi)(?:\/|$)/.test(m) ||
-        /^package\/skills(?:$|\/(?!hmoc-steward-acp-onboarding\/SKILL\.md$))/.test(m),
-      ),
+      members.filter((m) => FORBIDDEN_PACKED_PATH_RE.test(m.replace(/^package\//, ""))),
     ).toEqual([])
   }, PUBLIC_EXPORT_TIMEOUT_MS)
 
@@ -485,6 +495,76 @@ describe("REL-16 candidate materialization boundary", () => {
     )
     expect(res.ok).toBe(false)
     expect(res.diagnostics.join("\n")).toContain('declared "files" exclusions forbid: src/quarantined.ts')
+
+    // **/<basename> exclusions match nested files at any depth.
+    const nestedExtractDir = join(scratch("rel16-excl-glob-"), "extract")
+    const nestedPkgDir = join(nestedExtractDir, "package")
+    mkdirSync(join(nestedPkgDir, "src", "deep", "sub"), { recursive: true })
+    const globFiles = ["index.ts", "src", "!**/AGENTS.md", "!**/GLOSSARY.md", "!**/internal-notes.txt"]
+    writeFileSync(
+      join(nestedPkgDir, "package.json"),
+      JSON.stringify({ name: "rel16-excluded-glob-pkg", version: "0.0.0", files: globFiles }),
+    )
+    writeFileSync(join(nestedPkgDir, "index.ts"), "export {}\n")
+    writeFileSync(join(nestedPkgDir, "src", "deep", "sub", "AGENTS.md"), "# nested\n")
+    writeFileSync(join(nestedPkgDir, "src", "deep", "sub", "GLOSSARY.md"), "# nested\n")
+    writeFileSync(join(nestedPkgDir, "src", "deep", "sub", "internal-notes.txt"), "notes\n")
+    const globRes = verifyPackedArtifactPayload(
+      nestedExtractDir,
+      { name: "rel16-excluded-glob-pkg", version: "0.0.0", files: globFiles },
+      { installDeps: () => ({ ok: true }) },
+    )
+    expect(globRes.ok).toBe(false)
+    expect(globRes.diagnostics.join("\n")).toContain('declared "files" exclusions forbid:')
+    expect(globRes.diagnostics.join("\n")).toContain("src/deep/sub/AGENTS.md")
+    expect(globRes.diagnostics.join("\n")).toContain("src/deep/sub/GLOSSARY.md")
+    expect(globRes.diagnostics.join("\n")).toContain("src/deep/sub/internal-notes.txt")
+  }, PUBLIC_EXPORT_TIMEOUT_MS)
+
+  test("packed-payload-refuses-junk-ide-and-freebuff: refuses .DS_Store, .log, editor dirs, and quarantined src/wire-dialect-freebuff.ts", () => {
+    for (const badRel of [
+      "src/.DS_Store",
+      "src/debug.log",
+      ".kiro/steering/rule.md",
+      ".cursor/rules.md",
+      ".obsidian/workspace.json",
+    ]) {
+      const extractDir = join(scratch("rel16-forb-"), "extract")
+      const pkgDir = join(extractDir, "package")
+      mkdirSync(dirname(join(pkgDir, badRel)), { recursive: true })
+      const files = ["index.ts", "src", badRel.split("/")[0] ?? badRel]
+      writeFileSync(
+        join(pkgDir, "package.json"),
+        JSON.stringify({ name: "rel16-forb-pkg", version: "0.0.0", files }),
+      )
+      writeFileSync(join(pkgDir, "index.ts"), "export {}\n")
+      writeFileSync(join(pkgDir, badRel), "junk\n")
+      const res = verifyPackedArtifactPayload(
+        extractDir,
+        { name: "rel16-forb-pkg", version: "0.0.0", files },
+        { installDeps: () => ({ ok: true }) },
+      )
+      expect(res.ok, `${badRel} must be refused`).toBe(false)
+      expect(res.diagnostics.join("\n")).toContain(badRel)
+    }
+
+    const fbExtract = join(scratch("rel16-freebuff-"), "extract")
+    const fbPkg = join(fbExtract, "package")
+    mkdirSync(join(fbPkg, "src"), { recursive: true })
+    writeFileSync(
+      join(fbPkg, "package.json"),
+      JSON.stringify({ name: "rel16-fb-pkg", version: "0.0.0", files: ["index.ts", "src"] }),
+    )
+    writeFileSync(join(fbPkg, "index.ts"), "export {}\n")
+    writeFileSync(join(fbPkg, "src", "wire-dialect-freebuff.ts"), "export {}\n")
+    const fbRes = verifyPackedArtifactPayload(
+      fbExtract,
+      { name: "rel16-fb-pkg", version: "0.0.0", files: ["index.ts", "src"] },
+      { installDeps: () => ({ ok: true }) },
+    )
+    expect(fbRes.ok).toBe(false)
+    expect(fbRes.diagnostics.join("\n")).toContain("quarantined surfaces")
+    expect(fbRes.diagnostics.join("\n")).toContain("src/wire-dialect-freebuff.ts")
   }, PUBLIC_EXPORT_TIMEOUT_MS)
 
   test("prep-smoke-isolated-pack-executes: real npm pack of the materialized candidate extracts and the CLI runs", () => {
@@ -559,30 +639,8 @@ describe("REL-16 candidate materialization boundary", () => {
       "a files directory entry must not cover repository-only docs/vi/README.md",
     ).toBe(false)
 
-    // The canonical runtime set the release gate enforces on the packed
-    // artifact — mirrored here so a widened files field fails on BOTH seams.
-    const CANONICAL = new Set([
-      "index.ts",
-      "native-delegate-provider.mjs",
-      "tui.tsx",
-      "dist",
-      "bin",
-      "src",
-      "README.md",
-      "LICENSE",
-      "SECURITY.md",
-      "CHANGELOG.md",
-      "docs/README.vi.md",
-      "docs/quickstart.md",
-      "docs/quickstart.vi.md",
-      "docs/operations.md",
-      "docs/operations.vi.md",
-      "docs/support.md",
-      "docs/support.vi.md",
-      "docs/agent-install.md",
-      "docs/agent-install.vi.md",
-      "skills/hmoc-steward-acp-onboarding/SKILL.md",
-    ])
+    // Single-sourced canonical runtime set and forbidden-path regex from release-gate.ts.
+    const CANONICAL = new Set<string>(CANONICAL_RUNTIME_FILES)
     expect(
       CANONICAL.has("docs/vi/README.md"),
       "the canonical runtime set must exclude the repository-only docs/vi/README.md",
@@ -593,9 +651,6 @@ describe("REL-16 candidate materialization boundary", () => {
       const admissible = [...CANONICAL].some((c) => entry === c || entry.startsWith(`${c}/`))
       expect(admissible, `files entry ${entry} outside canonical runtime set`).toBe(true)
     }
-
-    const FORBIDDEN =
-      /^(?:node_modules|test|scripts|\.github|\.planning|\.audit|\.agents|\.devin|\.claude|\.opencode|verify-journeys|prototypes|legacy|docs\/(?:acp|agents|antigravity|freebuff|owner-notes|teach-me|vi))(?:\/|$)|^skills(?:$|\/(?!hmoc-steward-acp-onboarding\/SKILL\.md$))|(?:^|\/)(?:AGENTS|GLOSSARY)\.md$|^(?:CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|opencode\.jsonc?|skills-lock\.json|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|\.gitignore|\.publicignore|bun\.lock|bunfig\.toml|tsconfig\.json)$|^docs\/hosted-cli\.md$/
 
     const tracked = spawnSync("git", ["-C", REPO_ROOT, "ls-files", "-z"], {
       encoding: "utf8",
@@ -608,11 +663,26 @@ describe("REL-16 candidate materialization boundary", () => {
       !existsSync(join(REPO_ROOT, "AGENTS.md")) && !existsSync(join(REPO_ROOT, ".publicignore"))
 
     // A negated entry is an exclusion of authored bytes: it must stay inside
-    // the canonical runtime set and name a tracked path, never widen it.
-    // In a public checkout (where AGENTS.md and .publicignore are absent),
-    // absent `!src/.../(AGENTS|GLOSSARY).md` negations are exempted to match
+    // the canonical runtime set (or be a valid **/<basename> pattern) and match
+    // tracked paths. In a public checkout (where AGENTS.md and .publicignore
+    // are absent), absent AGENTS.md/GLOSSARY.md negations are exempted to match
     // scripts/local-build.mjs.
     for (const entry of exclusions) {
+      if (entry.startsWith("**/")) {
+        const base = entry.slice(3)
+        expect(
+          base.length > 0 && !base.includes("/") && !/[*?]/.test(base),
+          `files exclusion !${entry} must be a valid **/<basename> pattern`,
+        ).toBe(true)
+        if (isPublicCheckout && (base === "AGENTS.md" || base === "GLOSSARY.md")) {
+          continue
+        }
+        expect(
+          trackedPaths.some((p) => matchesDeclaredExclusion(p, entry)),
+          `files exclusion !${entry} matches no tracked path`,
+        ).toBe(true)
+        continue
+      }
       const admissible = [...CANONICAL].some((c) => entry === c || entry.startsWith(`${c}/`))
       expect(admissible, `files exclusion ${entry} outside canonical runtime set`).toBe(true)
       if (isPublicCheckout && /^src\/(?:.+\/)?(?:AGENTS|GLOSSARY)\.md$/.test(entry)) {
@@ -621,7 +691,6 @@ describe("REL-16 candidate materialization boundary", () => {
       expect(trackedPaths, `files exclusion ${entry} is not a tracked path`).toContain(entry)
     }
 
-    const excludedSet = new Set(exclusions)
     for (const entry of entries) {
       // Every entry resolves to a real tracked path; directories expand to
       // their tracked closure which must carry no forbidden member outside the
@@ -637,8 +706,8 @@ describe("REL-16 candidate materialization boundary", () => {
         continue
       }
       for (const p of covered) {
-        if (excludedSet.has(p) || exclusions.some((ex) => p.startsWith(`${ex}/`))) continue
-        expect(FORBIDDEN.test(p), `files entry ${entry} admits forbidden path ${p}`).toBe(false)
+        if (exclusions.some((ex) => matchesDeclaredExclusion(p, ex))) continue
+        expect(FORBIDDEN_PACKED_PATH_RE.test(p), `files entry ${entry} admits forbidden path ${p}`).toBe(false)
       }
     }
   }, PUBLIC_EXPORT_TIMEOUT_MS)
@@ -781,5 +850,56 @@ describe("REL-16 candidate materialization boundary", () => {
     }
     expect(lockedManifest.gates.fresh_deps).toBe("pass")
     expect(lockedManifest.gates.pack_smoke).toBe("pass")
+  }, PUBLIC_EXPORT_TIMEOUT_MS)
+
+  test("build-npm-rootdir-babel-resolution: buildGuiBundle resolves Babel from the target rootDir rather than scripts/build-npm.ts", async () => {
+    const targetRoot = scratch("build-npm-rootdir-")
+    mkdirSync(join(targetRoot, "node_modules", "@babel", "core"), { recursive: true })
+    writeFileSync(join(targetRoot, "package.json"), JSON.stringify({ name: "target-root", version: "0.0.0" }))
+    writeFileSync(
+      join(targetRoot, "node_modules", "@babel", "core", "package.json"),
+      JSON.stringify({ name: "@babel/core", version: "0.0.0", main: "index.js" }),
+    )
+    writeFileSync(
+      join(targetRoot, "node_modules", "@babel", "core", "index.js"),
+      'throw new Error("RESOLVED_BABEL_FROM_TARGET_ROOT_DIR")\n',
+    )
+
+    await expect(buildGuiBundle({ rootDir: targetRoot })).rejects.toThrow("RESOLVED_BABEL_FROM_TARGET_ROOT_DIR")
+  }, PUBLIC_EXPORT_TIMEOUT_MS)
+
+  test("build-npm-declared-dependencies: every bare package imported or loaded by scripts/build-npm.ts is declared in package.json", () => {
+    const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as {
+      dependencies?: Record<string, string>
+      devDependencies?: Record<string, string>
+    }
+    const declared = new Set<string>([
+      ...Object.keys(pkg.dependencies ?? {}),
+      ...Object.keys(pkg.devDependencies ?? {}),
+    ])
+    const src = readFileSync(join(REPO_ROOT, "scripts", "build-npm.ts"), "utf8")
+    const bareSpecifiers = new Set<string>()
+    for (const pattern of [
+      /(?:import|export)\s[^'";]*?from\s*["']([^"']+)["']/g,
+      /loadUnknownCjs\s*\(\s*[^,]+,\s*["']([^"']+)["']\s*\)/g,
+      /Bun\.resolveSync\s*\(\s*["']([^"']+)["']/g,
+    ]) {
+      for (const match of src.matchAll(pattern)) {
+        const spec = match[1] ?? ""
+        if (!spec || spec.startsWith(".") || spec.startsWith("node:") || spec === "bun") continue
+        const pkgName = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0]!
+        bareSpecifiers.add(pkgName)
+      }
+    }
+    expect([...bareSpecifiers].sort()).toEqual([
+      "@babel/core",
+      "@babel/preset-typescript",
+      "@opencode/plugin",
+      "@opentui/solid",
+      "babel-preset-solid",
+    ])
+    for (const pkgName of bareSpecifiers) {
+      expect(declared.has(pkgName), `scripts/build-npm.ts uses undeclared package ${pkgName}`).toBe(true)
+    }
   }, PUBLIC_EXPORT_TIMEOUT_MS)
 })

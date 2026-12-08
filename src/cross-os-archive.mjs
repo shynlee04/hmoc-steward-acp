@@ -5,7 +5,7 @@ import { gunzipSync, inflateRawSync } from "node:zlib"
 
 export const errorCode = (cause) => (cause !== null && typeof cause === "object" && "code" in cause ? cause.code : undefined)
 
-export const defaultIo = {
+const defaultIo = {
   lstat: (filePath) => lstatSync(filePath),
   stat: (filePath) => statSync(filePath),
   access: (filePath, mode) => accessSync(filePath, mode),

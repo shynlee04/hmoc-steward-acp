@@ -16,7 +16,7 @@ import {
   formatRpcErrorText,
 } from "../protocol/provider-ui-format"
 
-export { formatBridgeModeLabel, formatRelativeChecked }
+export { formatRelativeChecked }
 
 const bindRpc = (client: Plugin.Context["client"]) => client.rpc(STEWARD_PROVIDER_RPC)
 export type StewardProviderRpcClient = ReturnType<typeof bindRpc>
@@ -57,7 +57,7 @@ const resolveRpcClient = (ctx: Plugin.Context): StewardProviderRpcClient | undef
   }
 }
 
-export const nextBridgeMode = (mode: ProviderBridgeMode): ProviderBridgeMode =>
+const nextBridgeMode = (mode: ProviderBridgeMode): ProviderBridgeMode =>
   mode === true
     ? "same-provider"
     : mode === "same-provider"

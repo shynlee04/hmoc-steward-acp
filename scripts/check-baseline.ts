@@ -203,7 +203,9 @@ export function collectBaseline(
           ? { kind: "unknown" as const, reason: "UNKNOWN-ECOSYSTEM: Bun runtime is not a lockfile package; runtime/types axes checked separately" }
           : isWindowsPlatform(ctx.platform)
             ? { kind: "skipped" as const, reason: "POSIX stack-freshness.sh skipped on win32; pin axes checked directly" }
-            : attempt(() => runCommand(["sh", join(root, ".agents/skills/stack-synthesis/scripts/stack-freshness.sh"), bundle.name, root], root)),
+            : depsOnly
+              ? { kind: "skipped" as const, reason: "--deps-only skips host-local stack source paths/refs; pin axes checked directly" }
+              : attempt(() => runCommand(["sh", join(root, ".agents/skills/stack-synthesis/scripts/stack-freshness.sh"), bundle.name, root], root)),
         pin: attempt(() => {
           const body = readFileSync(join(root, ".agents/skills", `stack-${bundle.name}`, "SKILL.md"), "utf8")
           const line = body.split("\n").find(line => line.startsWith("**Pin:**"))

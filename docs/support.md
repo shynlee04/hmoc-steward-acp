@@ -1,6 +1,6 @@
 # Support and safety reference
 
-English is canonical. See also the [Vietnamese support and safety reference](./support.vi.md).
+English is canonical. See also the [Vietnamese support and safety reference](./support.vi.md). Documentation for `0.7.2`.
 
 Use this reference to diagnose failures across the five supported Harnesses, export redacted compatibility diagnostics, understand the vendor authentication boundary, verify permission and cancellation behavior, and check platform limits.
 
@@ -16,7 +16,7 @@ Start from the OpenCode model picker, the exact error message, and `npx hmoc-ste
 | `Failure class: "auth"` or `signed-out` | The vendor session expired, or a delegated turn hit an authentication failure. | Sign in via vendor tooling (`devin auth login`, Antigravity CLI login, `claude auth login`, `grok login` / `cursor-agent login`, GitHub Copilot OAuth) or configure harness-scoped credentials in `/acp-harnesses` or Desktop **Settings** > **ACP Harnesses**. |
 | `Failure class: "quota"` | The vendor account reached its billing or usage limit (kept separate from sign-in errors so your cached model catalog is preserved). | Check account quota; retries halt instead of looping. |
 | Model reported unavailable | The requested ID is absent from the published catalog, or the `#variant` is not advertised for that model. | Choose an advertised `provider/model[#variant]`, or select `nd-delegate` for the foreign default. |
-| Plugin load refused naming an option | A malformed plugin option, conflicting alias binary override, or a retired key (such as permission-bypass or model/thinking keys) inside `harnesses.<id>` (`models` and unknown future keys warn and are ignored). | Remove the named offending key from `opencode.json`. Model selection and permissions belong in OpenCode. |
+| Plugin load refused naming an option | A malformed plugin option, conflicting alias binary override, known credential-shaped key, or retired key (such as permission-bypass or model/thinking keys) inside `harnesses.<id>` (`models` and unknown future keys warn and are ignored). | Remove the named offending key from `opencode.json`. Model selection and permissions belong in OpenCode. |
 | `provider-collision` | Another plugin already registered `devin`, `antigravity`, `claude-acp`, `cursor`, or `github-copilot-acp` in this workspace. | Steward isolates only the colliding Harness so the remaining four Harnesses stay active. Disable the conflicting plugin for that workspace, or run `npx hmoc-steward-acp --diagnostics` to attach a redacted report to the [Compatibility Conflict form](https://github.com/shynlee04/hmoc-steward-acp/issues/new?template=harness_compat_conflict.yml). |
 | Child pauses on continuation | The Harness does not advertise `session/load`, or the bound foreign session belongs to another account or store. | Continue under the original account, or start a new child session. Cross-account resumes refuse by name. |
 
@@ -25,7 +25,7 @@ Start from the OpenCode model picker, the exact error message, and `npx hmoc-ste
 - **No credential extraction or storage.** The plugin never reads, extracts, or copies vendor Keychain entries, SQLite databases, OAuth tokens, or account emails. Credentials remain in each vendor's store or explicit harness-scoped settings.
 - **No silent sign-in at startup.** Startup discovery never triggers the ACP `authenticate` handshake automatically. Sign-in runs only through vendor CLIs (`devin auth login`, Antigravity CLI, `claude auth login`, `grok login` / `cursor-agent login`, Copilot OAuth) or explicit actions in `/connect` or `/acp-harnesses` (verified with a zero-prompt session probe before marking manual CLI accounts connected).
 - **Account-scoped catalog separation.** Changing accounts or hitting an authentication failure invalidates the previous cached model catalog for that Harness without storing personal account data, with isolated per-account roots (including `GROK_HOME` and Windows `APPDATA`/`LOCALAPPDATA`).
-- **Options are not a secret store.** Never place tokens or passwords in `opencode.json`. Reject known credential-shaped keys and keep sensitive values in harness-scoped environment configuration instead.
+- **Options are not a secret store.** Never place tokens or passwords in `opencode.json`. Plugin loading refuses known credential-shaped keys fail-closed by name; keep sensitive values in harness-scoped environment configuration instead.
 
 ## 3. Permissions
 
@@ -51,7 +51,7 @@ Start from the OpenCode model picker, the exact error message, and `npx hmoc-ste
 - **Separate identities for `agy acp` and `agy_acp_server.par`.** The standalone CLI (`agy acp`) and managed `1.4.3` `agy_acp_server.par` maintain distinct identities and catalogs.
 - **Management UI and `/connect` sync.** OpenCode owns the session viewer, model picker, and native `/connect` multi-account flows. TUI `/acp-harnesses` (`steward.acp.harnesses`, aliases `/harnesses`, `/acp`) and Desktop **Settings** > **ACP Harnesses** stay synchronized with `/connect` while exposing health, binary overrides, bridge modes, runtime variants, and harness-scoped environment variables.
 - **Builtin `subagent` carrier.** Child delegation uses OpenCode's builtin `subagent` tool with `devin-delegate`, `antigravity-delegate`, `claude-acp-delegate`, `cursor-delegate`, or `github-copilot-delegate`.
-- **Distribution and source repository.** Install the package from npm (`opencode plugin add hmoc-steward-acp@0.7.1` or `npx hmoc-steward-acp`). The public repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) ships the product source, root test suite, CI checks, and end-user documentation, and does not accept external pull requests.
+- **Distribution and source repository.** Install the package from npm (`opencode plugin add hmoc-steward-acp@0.7.2` or `npx hmoc-steward-acp`). The public repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) ships the product source, root test suite, CI checks, and end-user documentation, and does not accept external pull requests.
 
 ## 6. Related guides and security reporting
 

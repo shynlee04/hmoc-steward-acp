@@ -1,3 +1,5 @@
+// Phase 4 fixture/conformance-only ACP v2 Preview module — excluded from npm
+// payloads until REQ-HM-02 live v2 activation; active vendor runtime uses ACP v1.
 import { ndJsonStream } from "@agentclientprotocol/sdk/experimental/v2"
 import { CANONICAL_PROTOCOL_VERSION } from "./canonical"
 import type {

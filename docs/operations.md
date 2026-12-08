@@ -1,6 +1,6 @@
 # Operations guide
 
-English is canonical. See also the [Vietnamese operations guide](./operations.vi.md).
+English is canonical. See also the [Vietnamese operations guide](./operations.vi.md). Documentation for `0.7.2`.
 
 This reference explains how `hmoc-steward-acp` behaves during daily operation: what registers at load, how catalog discovery governs model selection, how child sessions run and cancel, how OpenCode permissions govern foreign actions, and how sessions survive compaction and restarts.
 
@@ -22,7 +22,7 @@ Optional native management views—TUI `/acp-harnesses` (command `steward.acp.ha
 Model references use `provider/model` or `provider/model#variant`. The provider prefix identifies the Harness provider, and the model ID matches the ID advertised by that ACP server.
 
 - **Published rows come from real server discovery.** Startup discovery opens one `session/new` per signed-in Harness, sends zero `session/prompt` frames, and caches the catalog only when the server returns verified session or model evidence. Explicit post-auth discovery also runs when a Harness launches through its pinned `npx` fallback.
-- **Scoped cache invalidation.** Cached model rows are scoped to the Harness, resolved ACP executable, account session generation, and project directory. Changing executables or switching accounts withdraws stale rows instead of guessing; quota errors preserve the cached catalog instead of wiping it.
+- **Scoped cache invalidation.** Cached model rows are scoped to the Harness, resolved ACP executable, account session generation, and project directory. Changing executables or switching accounts withdraws stale rows instead of guessing; quota errors preserve the cached catalog instead of wiping it. Published model context limits also stay scoped to the active executable and sign-in epoch so stale bounds never carry across accounts or upgrades.
 - **Effort appears as variants.** Advertised reasoning effort choices publish as `#variant` suffixes (for example `devin/swe-2-high#max` or Cursor / Grok Build `reasoning_effort` variants). There is no plugin-level thinking option.
 - **Foreign-default route and Auto / Account default.** `nd-delegate` delegates model choice to the foreign session and makes no capability claim beyond verified evidence. Verified zero-model sessions such as Free GitHub Copilot `1.0.121` display `nd-delegate` as **"Auto / Account default"**; unverified or absent caches display **"Foreign-default route"**.
 
@@ -61,14 +61,14 @@ Active configuration keys under `harnesses.<id>` in `opencode.json`:
 | `harnesses.devin.bin` | Explicit Devin ACP executable; outranks `DEVIN_BIN`. |
 | `harnesses.antigravity.bin` | Explicit Antigravity override. Resolution order: `AGY_ACP_BIN`, `harnesses.antigravity.bin`, `agy` on `PATH` or standard home locations (`agy acp`), then verified managed `agy_acp_server.{par,exe}` (`1.4.3`) fallback when `agy` is absent. |
 | `harnesses["claude-acp"].bin` | Explicit Claude Agent ACP override (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` outrank when env-first; pinned `npx` fallback `@agentclientprotocol/claude-agent-acp@0.115.0`); legacy `harnesses.claude.bin` emits a startup warning and maps to `claude-acp`. |
-| `harnesses.cursor.bin` | Explicit Cursor / Grok Build ACP override (`CURSOR_AGENT_BIN` / `GROK_AGENT_BIN` outrank when env-first; `harnesses["grok-build"]` and `harnesses.grok` alias to `cursor`). Unverified auto-downloads are refused. |
+| `harnesses.cursor.bin` | Explicit Cursor / Grok Build ACP override (`CURSOR_AGENT_BIN` / `GROK_AGENT_BIN` outrank when env-first; `harnesses["grok-build"]` and `harnesses.grok` emit a deprecation warning and map to `cursor`). Unverified auto-downloads are refused. |
 | `harnesses["github-copilot"].bin` | Explicit GitHub Copilot ACP override (`COPILOT_ACP_BIN` outranks when env-first). |
 | `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (selects `@github/copilot@1.0.121 --acp` vs `@github/copilot-language-server@1.577.0 --acp` for `github-copilot`). |
 | `harnesses.<id>.bridge` | `boolean \| "same-provider" \| "same-provider-auto"`, defaulting to `true` when omitted. Controls the loopback `opencode_subagent` MCP callback grant. |
 
 - An explicit `bin` override that fails to resolve fails alone without falling through to another binary.
 - With `bridge: true` (default), foreign sessions can call back into OpenCode agents across providers via builtin `subagent` with the `delegate` capability only; `"same-provider"` and `"same-provider-auto"` allow `"self"`, OpenCode native providers, and same-provider agents while refusing other foreign ACP harnesses, and `false` disables callbacks fail-closed.
-- Unknown top-level and non-retired future keys inside `harnesses.<id>` log a startup warning and are ignored; active keys are `bin`, `bridge`, and `runtimeVariant` (`models` warns and is ignored; `harnesses.claude` warns and maps to `claude-acp`; `harnesses["grok-build"]` and `harnesses.grok` map to `cursor`; retired keys (such as permission-bypass or model/thinking keys) still refuse plugin load by name).
+- Unknown top-level and non-retired future keys inside `harnesses.<id>` log a startup warning and are ignored; active keys are `bin`, `bridge`, and `runtimeVariant`. The retired `models` key warns and is ignored; `harnesses.claude` (maps to `harnesses["claude-acp"]`), `harnesses["grok-build"]`, and `harnesses.grok` (map to `harnesses.cursor`) emit a deprecation warning and map to their canonical IDs; and known credential-shaped keys alongside retired keys (such as permission-bypass or model/thinking keys) refuse plugin load by name.
 
 ## 7. Related guides
 

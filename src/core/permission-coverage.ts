@@ -2,7 +2,7 @@ import { fileUriToPath, isWindowsPlatform, normalizePathSlashes, pathFor, worksp
 import { wildcardMatch as scopeWildcardMatch } from "../host-wildcard-match.mjs"
 import { PROTECTED_PERMISSION_ANCHORS, stripStockDefaultHostEnvRules } from "./harness-permission-config"
 
-export { PROTECTED_PERMISSION_ANCHORS }
+export { PROTECTED_PERMISSION_ANCHORS } from "./harness-permission-config"
 
 export type NativePermissionRuleProvenance = "role-or-operator" | "host-availability" | "session"
 
@@ -151,7 +151,7 @@ const frozenEntryCoversRestriction = (
   })
 }
 
-export const policyRestrictedClasses = (
+const policyRestrictedClasses = (
   policy: NativeScopePolicy,
   floor: ForeignPermissionFloor,
 ): ReadonlyMap<string, NativeRestrictionKind> =>
@@ -446,7 +446,7 @@ export const admittedClassRestrictionFlags = (
   return restricted
 }
 
-export const admittedRestrictedClasses = (
+const admittedRestrictedClasses = (
   rules: readonly NativePermissionRule[],
   floor: ForeignPermissionFloor,
 ): ReadonlyMap<string, NativeRestrictionKind> => projectFlagsToKind(admittedClassRestrictionFlags(rules, floor))

@@ -31,12 +31,12 @@ const EPOCH = 7
 const DIR = "/fake/workspace/devin-native"
 const TS = "2026-11-12T00:00:00.000Z"
 
-const devinScope: CatalogPublishScope = {
+const devinScope = {
   harness: "devin",
   acpBinary: { path: BIN, version: VER },
   authEpoch: EPOCH,
   cwd: DIR,
-}
+} satisfies CatalogPublishScope
 
 const devinEvidence = (extraUpdates: CatalogEvidence["updates"] = []): CatalogEvidence => ({
   v: 1,
@@ -81,6 +81,7 @@ const publisher = (input: {
   readonly seed?: CatalogEvidence
   readonly scope?: () => CatalogPublishScope | undefined
   readonly capabilities?: () => ModelCapabilityRecord | undefined
+  readonly contextLimits?: () => Readonly<Record<string, number>> | undefined
 }) =>
   createCatalogPublisher({
     profile: devinProfile,
@@ -88,6 +89,7 @@ const publisher = (input: {
       ...(input.seed === undefined ? {} : { seed: input.seed }),
       scope: input.scope ?? (() => devinScope),
       ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
+      ...(input.contextLimits === undefined ? {} : { contextLimits: input.contextLimits }),
     },
     provider: () => undefined,
     journalDrift: () => undefined,
@@ -259,6 +261,118 @@ test("a scope advance drops the held record and stale observed rows at the next 
   expect(afterRows[0]?.limit.context).toBe(0)
   expect(pushedIds).toEqual([devinProfile.sentinelModel])
   for (const row of afterRows) expect(row.capabilities.input).toEqual(["text"])
+})
+
+describe("scoped context-limit publication", () => {
+  const usageRow = (
+    tokens: number,
+    stamps: {
+      readonly authEpoch?: number
+      readonly acpBinary?: CatalogBinaryStamp
+      readonly cwd?: string
+    } = {},
+  ): CatalogEvidence["updates"][number] => ({
+    source: "usage_update",
+    observedAt: "2026-11-12T01:00:00.000Z",
+    foreignSessionID: "dev-ses-observe",
+    harness: "devin",
+    acpBinary: stamps.acpBinary ?? { path: BIN, version: VER },
+    authEpoch: stamps.authEpoch ?? EPOCH,
+    cwd: stamps.cwd ?? DIR,
+    contextLimit: { model: "swe-2-high", tokens },
+  })
+  const publishedLimit = (
+    rows: ReturnType<ReturnType<typeof createCatalogPublisher>["inventory"]>,
+    modelId: string,
+  ): number | undefined => rows.find((row) => String(row.id) === modelId)?.limit.context
+
+  test("a bound under another auth epoch or artifact never publishes", () => {
+    for (const foreign of [
+      usageRow(999, { authEpoch: EPOCH - 1 }),
+      usageRow(999, { acpBinary: { path: "/fake/devin-moved", version: VER } }),
+      usageRow(999, { acpBinary: { path: BIN, version: "3000.1.0" } }),
+    ]) {
+      const rows = publisher({ seed: devinEvidence([foreign]) }).inventory()
+      expect(publishedLimit(rows, "swe-2-high")).toBe(0)
+    }
+  })
+
+  test("a bound recorded in another workspace still publishes — cwd is provenance (decision 147)", () => {
+    const rows = publisher({
+      seed: devinEvidence([usageRow(196_608, { cwd: "/fake/workspace/elsewhere" })]),
+    }).inventory()
+    expect(publishedLimit(rows, "swe-2-high")).toBe(196_608)
+  })
+
+  test("a newer foreign bound never masks a current-scope bound for the same model", () => {
+    const foreign = { ...usageRow(999, { authEpoch: EPOCH - 1 }), observedAt: "2026-11-12T02:00:00.000Z" }
+    const rows = publisher({
+      seed: devinEvidence([usageRow(196_608), foreign]),
+    }).inventory()
+    expect(publishedLimit(rows, "swe-2-high")).toBe(196_608)
+  })
+
+  test("a scope change drops the previous limit even when the same model stays advertised", () => {
+    let authEpoch = EPOCH
+    const nextCatalog: CatalogEvidence["updates"][number] = {
+      ...devinScope,
+      authEpoch: EPOCH + 1,
+      source: "session/new",
+      observedAt: "2026-11-12T02:00:00.000Z",
+      foreignSessionID: "dev-ses-next",
+      model: { choices: ["swe-2-high"], current: "swe-2-high" },
+      thinking: { choices: ["medium", "high", "max"], current: "high" },
+    }
+    const catalog = publisher({
+      seed: devinEvidence([usageRow(196_608), nextCatalog]),
+      scope: () => ({ ...devinScope, authEpoch }),
+    })
+    expect(publishedLimit(catalog.inventory(), "swe-2-high")).toBe(196_608)
+    authEpoch += 1
+    expect(publishedLimit(catalog.inventory(), "swe-2-high")).toBe(0)
+  })
+
+  test("operator override, usage, overflow, and documentation retain their precedence", () => {
+    const documented: CatalogEvidence["updates"][number] = {
+      ...devinScope,
+      source: "session/load",
+      observedAt: "2026-11-12T03:00:00.000Z",
+      foreignSessionID: "dev-ses-observe",
+      model: { choices: ["swe-2-high"], current: "swe-2-high" },
+      contextLimit: { model: "swe-2-high", tokens: 64_000 },
+    }
+    const overflow: CatalogEvidence["updates"][number] = {
+      ...usageRow(48_000),
+      source: "context-overflow",
+      observedAt: "2026-11-12T02:00:00.000Z",
+    }
+    const learned = devinEvidence([usageRow(196_608), overflow, documented])
+    const documentedRows = publisher({ seed: devinEvidence([documented]) }).inventory()
+    expect(publishedLimit(documentedRows, "swe-2-high")).toBe(64_000)
+    const overflowRows = publisher({ seed: devinEvidence([overflow, documented]) }).inventory()
+    expect(publishedLimit(overflowRows, "swe-2-high")).toBe(48_000)
+    const usageRows = publisher({ seed: learned }).inventory()
+    expect(publishedLimit(usageRows, "swe-2-high")).toBe(196_608)
+    const overrideRows = publisher({
+      seed: learned,
+      contextLimits: () => ({ "swe-2-high": 32_000 }),
+    }).inventory()
+    expect(publishedLimit(overrideRows, "swe-2-high")).toBe(32_000)
+  })
+
+  test("a derived family and default route resolve limits independently of the carrier", () => {
+    const seed = devinEvidence([usageRow(196_608)])
+    const rows = publisher({ seed }).inventory()
+    expect(publishedLimit(rows, "swe-2")).toBe(0)
+    expect(publishedLimit(rows, "swe-2-high")).toBe(196_608)
+    const overrideRows = publisher({
+      seed,
+      contextLimits: () => ({ "swe-2": 32_000, [devinProfile.sentinelModel]: 16_000 }),
+    }).inventory()
+    expect(publishedLimit(overrideRows, "swe-2")).toBe(32_000)
+    expect(publishedLimit(overrideRows, "swe-2-high")).toBe(196_608)
+    expect(publishedLimit(overrideRows, devinProfile.sentinelModel)).toBe(16_000)
+  })
 })
 
 // Acceptance 8: `initialize` capability facts never appear as

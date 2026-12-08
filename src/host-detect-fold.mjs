@@ -149,6 +149,7 @@ export const DECLARED_ACP_VERSIONS = Object.freeze({
 export const HARNESS_ACP_RESOLUTION = Object.freeze({
   devin: Object.freeze({
     envOverride: "DEVIN_BIN",
+    precedence: "configured-first",
     optionBin: "devin_bin",
     defaultCommand: "devin",
     homeFallback: Object.freeze([
@@ -160,6 +161,7 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
   }),
   antigravity: Object.freeze({
     envOverride: "AGY_ACP_BIN",
+    precedence: "env-first",
     optionBin: "antigravity_bin",
     defaultCommand: "agy",
     homeFallback: Object.freeze([
@@ -172,6 +174,7 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
   "claude-acp": Object.freeze({
     envOverride: "CLAUDE_ACP_BIN",
     envOverrideAliases: Object.freeze(["CLAUDE_CODE_ACP"]),
+    precedence: "env-first",
     optionBin: "claude_bin",
     defaultCommand: "claude-agent-acp",
     configAliases: Object.freeze(["claude"]),
@@ -183,6 +186,7 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
   cursor: Object.freeze({
     envOverride: "CURSOR_AGENT_BIN",
     envOverrideAliases: Object.freeze(["GROK_AGENT_BIN"]),
+    precedence: "env-first",
     optionBin: "cursor_bin",
     defaultCommand: "cursor-agent",
     commands: Object.freeze(["cursor-agent", "agent", "grok"]),
@@ -196,6 +200,7 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
   }),
   "github-copilot": Object.freeze({
     envOverride: "COPILOT_ACP_BIN",
+    precedence: "env-first",
     optionBin: "copilot_bin",
     defaultCommand: "copilot",
     homeFallback: Object.freeze([

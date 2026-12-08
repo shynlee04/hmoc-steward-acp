@@ -47,19 +47,26 @@ export const bindingKeyFor = (sessionID: string, parentage: "child" | "root"): s
 // widening an intent label — and a resolved posture must name the agent
 // identity it froze. The unestablished posture carries no agent identity; a
 // stale field on an interim record is dropped on read, never honored.
+const isStringArray = (value: unknown): value is readonly string[] =>
+  Array.isArray(value) && value.every((entry) => typeof entry === "string")
+
 const decodeScopePolicy = (raw: unknown): NativeScopePolicy | undefined => {
   const policy = bindingRecord(raw)
-  const posture = policy === undefined ? undefined : bindingText(policy.posture)
+  if (policy === undefined) return undefined
+  const posture = bindingText(policy.posture)
+  const rawRules = policy.rules
+  const rawDenied = policy.denied
+  const complete = policy.complete
   if (
-    policy === undefined ||
-    !Array.isArray(policy.rules) || !Array.isArray(policy.denied) ||
+    !Array.isArray(rawRules) ||
+    !isStringArray(rawDenied) ||
     (posture !== "resolved" && posture !== "unestablished") ||
-    typeof policy.complete !== "boolean"
+    typeof complete !== "boolean"
   ) {
     return undefined
   }
   const rules: NativePermissionRule[] = []
-  for (const rawRule of policy.rules as readonly unknown[]) {
+  for (const rawRule of rawRules) {
     const rule = bindingRecord(rawRule)
     const action = rule === undefined ? undefined : bindingText(rule.action)
     const resource = rule === undefined ? undefined : bindingText(rule.resource)
@@ -80,16 +87,15 @@ const decodeScopePolicy = (raw: unknown): NativeScopePolicy | undefined => {
     }
     rules.push({ action, resource, effect, ...(provenance === undefined ? {} : { provenance }) })
   }
-  if (!(policy.denied as readonly unknown[]).every((entry) => typeof entry === "string")) return undefined
   const coverage = policy.coverage
-  if (coverage !== undefined && (!Array.isArray(coverage) || !coverage.every((entry) => typeof entry === "string"))) {
+  if (coverage !== undefined && !isStringArray(coverage)) {
     return undefined
   }
   const shared = {
     rules,
-    denied: policy.denied as readonly string[],
-    complete: policy.complete as boolean,
-    ...(coverage === undefined ? {} : { coverage: coverage as readonly string[] }),
+    denied: rawDenied,
+    complete,
+    ...(coverage === undefined ? {} : { coverage }),
   }
   if (posture === "resolved") {
     const agent = bindingText(policy.agent)

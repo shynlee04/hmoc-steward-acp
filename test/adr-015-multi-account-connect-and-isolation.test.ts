@@ -13,7 +13,7 @@ import {
   runCatalogDiscovery,
   type CatalogDiscoveryEngine,
 } from "../src/core/discovery"
-import { readArtifactIdentity, resolveCrossOsEnv } from "../src/cross-os-platform"
+import { isDarwinPlatform, readArtifactIdentity, resolveCrossOsEnv } from "../src/cross-os-platform"
 import { registerStewardProviderRpc, type StewardProviderRpcDeps } from "../src/delegation/provider-rpc"
 import { setupDelegation } from "../src/delegation/server"
 import { prepareProfileEngine } from "../src/engine-launch"
@@ -29,6 +29,7 @@ import {
 } from "../src/harness-profile"
 import { wrapV1HarnessEngine } from "../src/harnesses/v1-session"
 import { resolveAcpBinary, resolveLaunch, verifyManagedLaunchTarget } from "../src/launch-resolution"
+import { createAccountDirOps } from "../src/opencode/account-dir-ops"
 import {
   addOrActivateAccount,
   connectCredentialIdOf,
@@ -50,7 +51,8 @@ import {
   type CanonicalHarnessSession,
   type NativeDelegationStore,
 } from "../src/opencode/provider-adapter"
-import { createMemorySecretStore, createProviderSettingsStore } from "../src/opencode/provider-settings-store"
+import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
+import { createMemorySecretStore } from "./support/memory-secret-store"
 import { TrajectoryAdmissionRefusal } from "../src/opencode/runtime/engine-policy"
 import { ensureSession } from "../src/opencode/runtime/engine-session"
 import { ProviderRuntime } from "../src/opencode/runtime/state"
@@ -365,7 +367,12 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
     test("registers all 5 active harnesses with exact method shapes, ZERO type:'command' methods, and functional Antigravity OAuth authorize/revoke", async () => {
       const dir = scratchDir("adr15-bridge-reg-")
       const storage = hostStorage()
-      const osEnv = resolveCrossOsEnv({ platform: "linux", arch: "x64", homedir: dir, env: { PATH: process.env.PATH ?? "" } })
+      const osEnv = resolveCrossOsEnv({
+        platform: isDarwinPlatform(process.platform) ? "linux" : process.platform,
+        arch: process.arch,
+        homedir: dir,
+        env: { PATH: process.env.PATH ?? "" },
+      })
       const settingsStore = createProviderSettingsStore({
         storage,
         secretStore: createMemorySecretStore(),
@@ -521,7 +528,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
     test("reconcileAll and credential.{updated,switched,removed} (targeted and {}) sync per-account secrets, preserve Steward-local accounts, and clean deleted credentials", async () => {
       const dir = scratchDir("adr15-reconcile-")
       const storage = hostStorage()
-      const osEnv = resolveCrossOsEnv({ platform: "darwin", arch: "arm64", homedir: dir, env: { PATH: process.env.PATH ?? "" } })
+      const osEnv = resolveCrossOsEnv({ homedir: dir, env: { PATH: process.env.PATH ?? "" } })
       const settingsStore = createProviderSettingsStore({
         storage,
         secretStore: createMemorySecretStore(),
@@ -677,7 +684,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
     test("bidirectional switchAccount mirrors to ctx.credential.activate without infinite event-echo loops", async () => {
       const dir = scratchDir("adr15-echo-guard-")
       const storage = hostStorage()
-      const osEnv = resolveCrossOsEnv({ platform: "darwin", arch: "arm64", homedir: dir, env: { PATH: process.env.PATH ?? "" } })
+      const osEnv = resolveCrossOsEnv({ homedir: dir, env: { PATH: process.env.PATH ?? "" } })
       const settingsStore = createProviderSettingsStore({
         storage,
         secretStore: createMemorySecretStore(),
@@ -794,7 +801,12 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
     test("/acp-harnesses renameAccount and logout refuse /connect-backed accounts with actionable guidance while oauth.revoke and Steward-local accounts succeed", async () => {
       const dir = scratchDir("adr15-connect-guard-")
       const storage = hostStorage()
-      const osEnv = resolveCrossOsEnv({ platform: "linux", arch: "x64", homedir: dir, env: { PATH: process.env.PATH ?? "" } })
+      const osEnv = resolveCrossOsEnv({
+        platform: isDarwinPlatform(process.platform) ? "linux" : process.platform,
+        arch: process.arch,
+        homedir: dir,
+        env: { PATH: process.env.PATH ?? "" },
+      })
       const settingsStore = createProviderSettingsStore({
         storage,
         secretStore: createMemorySecretStore(),
@@ -923,6 +935,162 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           expect(existsSync(agyDirPath)).toBe(false)
         }
       }
+    })
+
+    test("win32 /connect isolated account allocation creates appdata and localappdata matching resolveIsolatedAccountMount", async () => {
+      const storage = hostStorage()
+      const winEnv = resolveCrossOsEnv({
+        platform: "win32",
+        arch: "x64",
+        homedir: "C:\\Users\\dev",
+        env: { PATH: "", APPDATA: "C:\\Users\\dev\\AppData", LOCALAPPDATA: "C:\\Users\\dev\\LocalAppData" },
+      })
+      const settingsStore = createProviderSettingsStore({
+        storage,
+        secretStore: createMemorySecretStore(),
+        osEnv: winEnv,
+        knownHarnessIds: ["devin", "claude-acp"],
+      })
+      const mock = createMockIntegrationHarness()
+      const credDevin = makeCredentialID("cred_win_devin_1")
+      const credClaude = makeCredentialID("cred_win_claude_1")
+      mock.connectionsByProvider.set("devin", [
+        { type: "credential", id: credDevin, label: "Win Devin", method: "key" },
+      ])
+      mock.activeByProvider.set("devin", credDevin)
+      mock.resolvedByCredId.set(credDevin, {
+        type: "key",
+        key: "devin-win-secret",
+        metadata: { isolatedProfile: true },
+      })
+      mock.connectionsByProvider.set("claude-acp", [
+        { type: "credential", id: credClaude, label: "Win Claude", method: "key" },
+      ])
+      mock.activeByProvider.set("claude-acp", credClaude)
+      mock.resolvedByCredId.set(credClaude, {
+        type: "key",
+        key: "claude-win-secret",
+        metadata: { isolatedProfile: true },
+      })
+
+      const mkdirs: string[] = []
+      const rms: string[] = []
+      const fsDouble = {
+        mkdir: async (dir: string) => { mkdirs.push(dir) },
+        rm: async (dir: string) => { rms.push(dir) },
+      }
+      const oauth = createOAuthIntegrationController({
+        profiles: [devinProfile, claudeAcpProfile],
+        storage,
+        settingsStore,
+        cwd: "C:\\Repo",
+        accountsRoot: "C:\\Accounts",
+        osEnv: winEnv,
+        fs: fsDouble,
+        resolveBinary: () => "C:\\bin\\tool.exe",
+        onAuthChanged: async () => {},
+      })
+      cleanups.push(() => oauth.dispose())
+
+      const bridge = await createNativeIntegrationBridge({
+        profiles: [devinProfile, claudeAcpProfile],
+        integration: mock.integration,
+        credential: mock.credential,
+        storage,
+        settingsStore,
+        oauth,
+        resolveBinary: () => "C:\\bin\\tool.exe",
+        onReconciled: async () => {},
+        osEnv: winEnv,
+        fs: fsDouble,
+      })
+      cleanups.push(() => bridge.dispose())
+
+      await bridge.reconcileAll()
+
+      const devinDoc = await readAuthState(storage, "devin")
+      const devinDir = `C:\\Accounts\\devin\\${devinDoc?.accounts?.[0]?.accountDir}`
+      const devinMount = resolveIsolatedAccountMount({ harnessId: "devin", accountDir: devinDir, platform: "win32" })
+      expect(devinMount.ok).toBe(true)
+      if (devinMount.ok) {
+        expect(devinMount.env.XDG_CONFIG_HOME).toBe(`${devinDir}\\config`)
+        expect(devinMount.env.XDG_DATA_HOME).toBe(`${devinDir}\\data`)
+        expect(devinMount.env.APPDATA).toBe(`${devinDir}\\appdata`)
+        expect(devinMount.env.LOCALAPPDATA).toBe(`${devinDir}\\localappdata`)
+        expect(mkdirs).toContain(devinDir)
+        expect(mkdirs).toContain(`${devinDir}\\config`)
+        expect(mkdirs).toContain(`${devinDir}\\data`)
+        expect(mkdirs).toContain(`${devinDir}\\appdata`)
+        expect(mkdirs).toContain(`${devinDir}\\localappdata`)
+      }
+
+      const claudeDoc = await readAuthState(storage, "claude-acp")
+      const claudeDir = `C:\\Accounts\\claude-acp\\${claudeDoc?.accounts?.[0]?.accountDir}`
+      const claudeMount = resolveIsolatedAccountMount({ harnessId: "claude-acp", accountDir: claudeDir, platform: "win32" })
+      expect(claudeMount.ok).toBe(true)
+      if (claudeMount.ok) {
+        expect(claudeMount.env.APPDATA).toBe(`${claudeDir}\\appdata`)
+        expect(claudeMount.env.LOCALAPPDATA).toBe(`${claudeDir}\\localappdata`)
+        expect(mkdirs).toContain(claudeDir)
+        expect(mkdirs).toContain(`${claudeDir}\\appdata`)
+        expect(mkdirs).toContain(`${claudeDir}\\localappdata`)
+        expect(mkdirs).not.toContain(`${claudeDir}\\config`)
+        expect(mkdirs).not.toContain(`${claudeDir}\\data`)
+      }
+
+      // Removing Devin credential cleans up only Devin's isolated directory.
+      mock.connectionsByProvider.set("devin", [])
+      mock.resolvedByCredId.delete(credDevin)
+      await bridge.handleEvent({ type: "credential.removed", data: { integrationID: "devin", credentialID: credDevin } })
+      expect(rms).toEqual([devinDir])
+    })
+
+    test("createAccountDirOps removeIsolatedAccountDirSafe refuses cross-harness, parent-root, traversal, and UNC paths", async () => {
+      const winEnv = resolveCrossOsEnv({
+        platform: "win32",
+        arch: "x64",
+        homedir: "C:\\Users\\dev",
+        env: { PATH: "" },
+      })
+      const winRms: string[] = []
+      const winOps = createAccountDirOps({
+        osEnv: winEnv,
+        accountsRoot: "C:\\Accounts",
+        caller: "test-account-dir-ops",
+        fs: { mkdir: async () => {}, rm: async (dir) => { winRms.push(dir) } },
+      })
+
+      // Cross-harness directory under shared accountsRoot must be refused.
+      expect(await winOps.removeIsolatedAccountDirSafe("cursor", "C:\\Accounts\\devin\\acct_victim")).toBe(false)
+      expect(await winOps.removeIsolatedAccountDirSafe("cursor", "C:\\Accounts\\cursor\\..\\devin\\acct_victim")).toBe(false)
+      expect(await winOps.removeIsolatedAccountDirSafe("cursor", "C:\\Accounts\\cursor")).toBe(false)
+      expect(await winOps.removeIsolatedAccountDirSafe("cursor", "C:\\Accounts\\cursor2\\acct_1")).toBe(false)
+      expect(await winOps.removeIsolatedAccountDirSafe("cursor", "\\\\server\\share\\cursor\\acct_1")).toBe(false)
+      expect(await winOps.removeIsolatedAccountSegmentSafe("cursor", "../devin/acct_victim")).toBe(false)
+      expect(winRms).toEqual([])
+
+      // Genuine same-harness descendant removes cleanly.
+      expect(await winOps.removeIsolatedAccountDirSafe("cursor", "C:\\Accounts\\cursor\\acct_ok\\")).toBe(true)
+      expect(winRms).toEqual(["C:\\Accounts\\cursor\\acct_ok"])
+
+      const linuxEnv = resolveCrossOsEnv({
+        platform: "linux",
+        arch: "x64",
+        homedir: "/home/dev",
+        env: { PATH: "" },
+      })
+      const linuxRms: string[] = []
+      const linuxOps = createAccountDirOps({
+        osEnv: linuxEnv,
+        accountsRoot: "/var/lib/steward/accounts",
+        caller: "test-account-dir-ops",
+        fs: { mkdir: async () => {}, rm: async (dir) => { linuxRms.push(dir) } },
+      })
+      expect(await linuxOps.removeIsolatedAccountDirSafe("cursor", "/var/lib/steward/accounts/devin/acct_victim")).toBe(false)
+      expect(await linuxOps.removeIsolatedAccountDirSafe("cursor", "/var/lib/steward/accounts/cursor")).toBe(false)
+      expect(linuxRms).toEqual([])
+      expect(await linuxOps.removeIsolatedAccountDirSafe("cursor", "/var/lib/steward/accounts/cursor/acct_ok")).toBe(true)
+      expect(linuxRms).toEqual(["/var/lib/steward/accounts/cursor/acct_ok"])
     })
   })
 
@@ -1925,7 +2093,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         ],
       })
 
-      const osEnv = resolveCrossOsEnv({ platform: "darwin", arch: "arm64", homedir: dir, env: { PATH: process.env.PATH ?? "" } })
+      const osEnv = resolveCrossOsEnv({ homedir: dir, env: { PATH: process.env.PATH ?? "" } })
       const settingsStore = createProviderSettingsStore({
         storage,
         secretStore: createMemorySecretStore(),
@@ -2360,7 +2528,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
     test("Removing last external credential preserves signed-in (account-less) while removing last key transitions to signed-out; metadata change keeps externalEpochAdvanced", async () => {
       const dir = scratchDir("adr15-remove-last-cred-")
       const storage = hostStorage()
-      const osEnv = resolveCrossOsEnv({ platform: "darwin", arch: "arm64", homedir: dir, env: { PATH: process.env.PATH ?? "" } })
+      const osEnv = resolveCrossOsEnv({ homedir: dir, env: { PATH: process.env.PATH ?? "" } })
       const settingsStore = createProviderSettingsStore({
         storage,
         secretStore: createMemorySecretStore(),

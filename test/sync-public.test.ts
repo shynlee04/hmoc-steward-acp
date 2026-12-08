@@ -21,6 +21,7 @@ import {
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { computeCandidatePublicProjection, type PublicProjectedBlob } from "../scripts/release-gate"
 import {
   FORBIDDEN_PUBLIC_REPO_RE,
   PUBLIC_REPO_REQUIRED_DOCS,
@@ -322,6 +323,27 @@ function buildSourceRepoV3(opts: {
   return { repo, head }
 }
 
+function stagedProjection(repo: string): Map<string, PublicProjectedBlob> {
+  const raw = git(repo, ["ls-files", "--stage", "-z"]).stdout
+  const out = new Map<string, PublicProjectedBlob>()
+  for (const rec of raw.split("\0")) {
+    if (!rec) continue
+    const tab = rec.indexOf("\t")
+    if (tab === -1) throw new Error(`malformed ls-files --stage record: ${rec}`)
+    const [mode, sha] = rec.slice(0, tab).split(" ")
+    if ((mode !== "100644" && mode !== "100755") || !sha) {
+      throw new Error(`unexpected staged entry: ${rec}`)
+    }
+    out.set(rec.slice(tab + 1), { sha: sha.toLowerCase(), mode })
+  }
+  const sorted = new Map<string, PublicProjectedBlob>()
+  for (const key of [...out.keys()].sort()) {
+    const val = out.get(key)
+    if (val) sorted.set(key, val)
+  }
+  return sorted
+}
+
 describe.skipIf(!HAS_SYNC_SCRIPT)("REL-16 sync-public sync (public-source-manifest-v3)", () => {
   test("extracts strictly from HEAD, removes stale tracked files, applies ! exclusions, preserves 0755 modes, and stages without committing", () => {
     const src = buildSourceRepoV3({
@@ -515,6 +537,61 @@ describe.skipIf(!HAS_SYNC_SCRIPT)("REL-16 sync-public sync (public-source-manife
     const secretRes = runScript(["sync", secretSrc.repo, cleanPub], REPO_ROOT)
     expect(secretRes.status).toBe(1)
     expect(secretRes.stderr + secretRes.stdout).toMatch(/secret scanner failed|GITHUB-TOKEN/i)
+  }, RELEASE_PIPELINE_TIMEOUT_MS)
+
+  test("golden projection equivalence: sync-public.sh delegates to computeCandidatePublicProjection and matches exact (path, blob OID, mode) on fixture and real repo HEAD", () => {
+    const scriptSource = readFileSync(SCRIPT, "utf8")
+    expect(scriptSource).toContain("computeCandidatePublicProjection")
+    expect(scriptSource).not.toContain("const FORBIDDEN_PUBLIC_RE =")
+
+    // 1. Fixture repo covering exact files, subtrees, 0755 mode, basename exclusions, and exact !<subtree>/<path> exclusions.
+    const fixtureSrc = buildSourceRepoV3({
+      rules: [
+        "README.md",
+        "skills/hmoc-steward-acp-onboarding/SKILL.md",
+        "bin/",
+        "src/",
+        "test/",
+        "!**/AGENTS.md",
+        "!**/GLOSSARY.md",
+        "!**/.DS_Store",
+        "!src/internal-only.ts",
+      ],
+      files: {
+        "README.md": "# golden fixture\n",
+        "skills/hmoc-steward-acp-onboarding/SKILL.md": "---\nname: hmoc-steward-acp-onboarding\n---\n",
+        "bin/cli.mjs": { content: "#!/usr/bin/env node\nconsole.log('ok')\n", mode: 0o755 },
+        "src/index.ts": "export const value = 1\n",
+        "src/internal-only.ts": "export const hidden = true\n",
+        "src/nested/AGENTS.md": "# excluded\n",
+        "src/nested/GLOSSARY.md": "# excluded\n",
+        "src/.DS_Store": "junk\n",
+        "test/ok.test.ts": "export const ok = true\n",
+        "PROJECT.md": "# private\n",
+      },
+    })
+    const fixturePub = initRepo()
+    put(fixturePub, "stale.txt", "remove me\n")
+    commitAll(fixturePub, "initial public")
+
+    // Run from outside REPO_ROOT to prove $ROOT/scripts/release-gate.ts import is cwd-independent.
+    const fixtureRes = runScript(["sync", fixtureSrc.repo, fixturePub], fixturePub)
+    expect(fixtureRes.status, fixtureRes.stderr + fixtureRes.stdout).toBe(0)
+    const expectedFixture = computeCandidatePublicProjection(fixtureSrc.repo, fixtureSrc.head)
+    expect(stagedProjection(fixturePub)).toEqual(expectedFixture)
+    expect(expectedFixture.has("src/internal-only.ts")).toBe(false)
+
+    // 2. Real REPO_ROOT HEAD against the live committed .publicignore.
+    if (HAS_PUBLICIGNORE) {
+      const realHead = git(REPO_ROOT, ["rev-parse", "HEAD"]).stdout.trim()
+      const expectedReal = computeCandidatePublicProjection(REPO_ROOT, realHead)
+      const realPub = initRepo()
+      put(realPub, "README.md", "prior\n")
+      commitAll(realPub, "prior public")
+      const realRes = runScript(["sync", REPO_ROOT, realPub], realPub)
+      expect(realRes.status, realRes.stderr + realRes.stdout).toBe(0)
+      expect(stagedProjection(realPub)).toEqual(expectedReal)
+    }
   }, RELEASE_PIPELINE_TIMEOUT_MS)
 })
 

@@ -11,7 +11,7 @@ import { join } from "node:path"
 import { Acp, AcpError, type SessionUpdate, type UpdateMeta } from "../src/acp"
 import { fakeEngineSpawn, FAKE_BIN } from "./support/engine"
 import { AGY_WIRE, DEVIN_WIRE } from "./support/dialect-fixtures"
-import { antigravityDialect, cursorDialect, devinDialect, freebuffDialect, standardDialect, type FailureClass } from "../src/wire-dialect"
+import { antigravityDialect, cursorDialect, devinDialect, standardDialect, type FailureClass } from "../src/wire-dialect"
 
 const dirs: string[] = []
 const clients: Acp[] = []
@@ -114,7 +114,7 @@ const walkSources = (root: string, dir: string, sink: string[]): void => {
     const path = join(dir, entry)
     const rel = path.slice(root.length + 1)
     if (statSync(path).isDirectory()) {
-      if (rel === "test/fixtures" || rel === "test/e2e" || entry === "node_modules") continue
+      if (rel === "test/fixtures" || entry === "node_modules") continue
       walkSources(root, path, sink)
       continue
     }
@@ -216,7 +216,6 @@ describe("Antigravity vendor session catalog (MH-71)", () => {
     })
     expect(devinDialect.sessionVendorCatalog).toBeUndefined()
     expect(standardDialect.sessionVendorCatalog).toBeUndefined()
-    expect(freebuffDialect.sessionVendorCatalog).toBeUndefined()
   })
 
   test("an explicit empty vendor list remains distinct from an absent carrier", () => {
@@ -1006,171 +1005,6 @@ describe("tool-facts", () => {
   })
 })
 
-describe("FB-03/F freebuffDialect _meta carriers", () => {
-  const OBS = {
-    instanceId: "fb-inst-01",
-    status: "active",
-    model: "alpha",
-    admittedAt: "2026-10-24T00:00:00.000Z",
-    expiresAt: "2026-10-24T01:00:00.000Z",
-    remainingMs: 3_600_000,
-    observedAt: "2026-10-24T00:00:05.000Z",
-  }
-  const carrier = (session: unknown): Record<string, unknown> => ({
-    sessionUpdate: "session_info_update",
-    _meta: { "freebuff/session": session },
-  })
-
-  test("updateMeta decodes freebuff/session only on session_info_update", async () => {
-    const { freebuffDialect } = await import("../src/wire-dialect")
-    expect(freebuffDialect.updateMeta?.(carrier(OBS))).toEqual({ freebuffSession: OBS })
-    // Other variants carrying the same key decode nothing.
-    expect(freebuffDialect.updateMeta?.({ sessionUpdate: "config_option_update", _meta: { "freebuff/session": OBS } })).toEqual({})
-    expect(freebuffDialect.updateMeta?.({ sessionUpdate: "session_info_update" })).toEqual({})
-    // Other dialects never claim the carrier.
-    expect(devinDialect.updateMeta?.(carrier(OBS))).toEqual({})
-    expect(antigravityDialect.updateMeta?.(carrier(OBS)) ?? {}).toEqual({})
-  })
-
-  test("updateMeta rejects malformed observations field-by-field", async () => {
-    const { freebuffDialect } = await import("../src/wire-dialect")
-    const bad: unknown[] = [
-      { ...OBS, instanceId: "" },
-      { ...OBS, status: "entitled-platinum" },
-      { ...OBS, observedAt: "not-a-date" },
-      { ...OBS, admittedAt: 123 },
-      { ...OBS, remainingMs: "soon" },
-      "freebuff/session",
-      null,
-    ]
-    for (const session of bad) {
-      expect(freebuffDialect.updateMeta?.(carrier(session))).toEqual({})
-    }
-  })
-
-  test("updateMeta drops account wallet keys — the persisted child record is lease-only", async () => {
-    const { freebuffDialect } = await import("../src/wire-dialect")
-    const decoded = freebuffDialect.updateMeta?.(carrier({ ...OBS, freebucks: { balance: 7, prices: { alpha: 5 } }, walletAddress: "0xdead" }))
-    expect(decoded).toEqual({ freebuffSession: OBS })
-  })
-
-  test("promptMeta decodes freebuff/run — session plus usage, malformed session drops the carrier", async () => {
-    const { freebuffDialect } = await import("../src/wire-dialect")
-    expect(freebuffDialect.promptMeta?.({ "freebuff/run": { usage: { credits: 1 }, session: OBS } })).toEqual({
-      freebuffRun: { usage: { credits: 1 }, session: OBS },
-    })
-    expect(freebuffDialect.promptMeta?.({ "freebuff/run": { usage: { credits: 1 } } })).toEqual({
-      freebuffRun: { usage: { credits: 1 } },
-    })
-    expect(freebuffDialect.promptMeta?.({ "freebuff/run": { session: { ...OBS, status: "bogus" } } })).toEqual({})
-    expect(freebuffDialect.promptMeta?.({})).toEqual({})
-    expect(freebuffDialect.promptMeta?.(null)).toEqual({})
-    expect(devinDialect.promptMeta?.({ "freebuff/run": { session: OBS } })).toBeUndefined()
-  })
-
-  // FB-04: the request-direction half of the same carrier. The driver replays
-  // a child's persisted lease observation on `session/load`; the worker
-  // re-verifies every fact against the server, so decode is the only job here.
-  test("FB-04 parseFreebuffResumeMeta decodes the session/load resume carrier field-by-field", async () => {
-    const { parseFreebuffResumeMeta } = await import("../src/wire-dialect")
-    expect(parseFreebuffResumeMeta({ "freebuff/session": OBS })).toEqual(OBS)
-    expect(parseFreebuffResumeMeta({ "freebuff/model": "alpha", "freebuff/session": OBS })).toEqual(OBS)
-    expect(parseFreebuffResumeMeta({ "freebuff/session": { ...OBS, status: "bogus" } })).toBeUndefined()
-    expect(parseFreebuffResumeMeta({ "freebuff/session": { ...OBS, instanceId: "" } })).toBeUndefined()
-    expect(parseFreebuffResumeMeta({ "freebuff/session": { ...OBS, observedAt: "not-a-date" } })).toBeUndefined()
-    expect(parseFreebuffResumeMeta({ "freebuff/session": { ...OBS, freebucks: { balance: 9 } } })).toEqual(OBS)
-    expect(parseFreebuffResumeMeta({})).toBeUndefined()
-    expect(parseFreebuffResumeMeta(undefined)).toBeUndefined()
-    expect(parseFreebuffResumeMeta(null)).toBeUndefined()
-    expect(parseFreebuffResumeMeta("freebuff/session")).toBeUndefined()
-  })
-
-  test("FB-04 errorData declares a missing conversation only for the worker's own code", async () => {
-    const { freebuffDialect, FREEBUFF_CONVERSATION_NOT_FOUND } = await import("../src/wire-dialect")
-    expect(freebuffDialect.errorData?.({
-      failureClass: "invalid",
-      errorCode: FREEBUFF_CONVERSATION_NOT_FOUND,
-    })).toEqual({ failureClass: "invalid", loadFailure: "not-found" })
-    // The class alone is not the verdict: another -32002 stays generic.
-    expect(freebuffDialect.errorData?.({ failureClass: "invalid" })).toEqual({ failureClass: "invalid" })
-    expect(freebuffDialect.errorData?.({ errorCode: "freebuff-something-else" })).toEqual({})
-    expect(freebuffDialect.errorData?.({ errorCode: 7 })).toEqual({})
-    expect(freebuffDialect.errorData?.({})).toEqual({})
-    // Only the dialect that owns the code claims the verdict.
-    expect(devinDialect.errorData?.({ failureClass: "invalid", errorCode: FREEBUFF_CONVERSATION_NOT_FOUND })?.loadFailure).toBeUndefined()
-    expect(antigravityDialect.errorData?.({ failureClass: "invalid", errorCode: FREEBUFF_CONVERSATION_NOT_FOUND })?.loadFailure).toBeUndefined()
-  })
-})
-
-// FB-SAFETY (2026-10-25 incident): the admission-consent wire contract and
-// the pinned 2.1.4 host evaluate-hook guard. The incident: a wildcard
-// `*:* allow` resolved the consent ask's generic gate to `allow` with no
-// card ever pending. The guard demotes ONLY our own action, only ever
-// tightens, and only when the bridged quote validates — with the hook
-// registered, the wildcard-allowed evaluation becomes a pending card; the
-// mediation-side refusal (decided → cancelled) covers a host that never
-// runs hooks at all.
-describe("FB-SAFETY admission marker + evaluate guard", () => {
-  const QUOTE = { key: "alpha", handle: "fbm1.alpha-h1", price: 5, balance: 10, instanceId: "cli:11111111-2222-3333-4444-555555555555", cwd: "/tmp/proj" }
-
-  test("the marker decodes a valid quote and refutes malformed ones — absent stays absent", async () => {
-    const { freebuffDialect } = await import("../src/wire-dialect")
-    const decode = freebuffDialect.admissionMarker
-    expect(decode).toBeDefined()
-    expect(decode?.({ "freebuff/admission": QUOTE })).toMatchObject({ key: "alpha", handle: "fbm1.alpha-h1", price: 5, instanceId: "cli:11111111-2222-3333-4444-555555555555", cwd: "/tmp/proj" })
-    expect(decode?.({ command: "ls" })).toBeUndefined()
-    expect(decode?.(undefined)).toBeUndefined()
-    expect(decode?.("not-an-object")).toBeUndefined()
-    for (const marker of [
-      { "freebuff/admission": { ...QUOTE, price: undefined } },
-      { "freebuff/admission": { ...QUOTE, price: "5" } },
-      { "freebuff/admission": { ...QUOTE, price: -1 } },
-      { "freebuff/admission": { ...QUOTE, key: "" } },
-      { "freebuff/admission": "admission" },
-      { "freebuff/admission": null },
-    ]) {
-      expect(decode?.(marker)).toBe("invalid")
-    }
-    // Profile-gated: a non-Freebuff harness can never mint the authority.
-    expect(devinDialect.admissionMarker).toBeUndefined()
-    expect(antigravityDialect.admissionMarker).toBeUndefined()
-    expect(standardDialect.admissionMarker).toBeUndefined()
-  })
-
-  test("the evaluate guard demotes a wildcard-allowed admission to a pending card — tighten-only, quote-validated", async () => {
-    const { tightenFreebuffAdmissionEvaluation, FREEBUFF_ADMISSION_ACTION } = await import("../src/wire-dialect")
-    expect(FREEBUFF_ADMISSION_ACTION).toBe("freebuff-admission")
-    // The incident shape: host rules resolved allow; the card must pend.
-    const incident = { action: "freebuff-admission", effect: "allow", metadata: { "freebuff.admission": QUOTE } }
-    tightenFreebuffAdmissionEvaluation(incident)
-    expect(incident.effect).toBe("ask")
-    // An already-pending card stays pending.
-    const pending = { action: "freebuff-admission", effect: "ask", metadata: { "freebuff.admission": QUOTE } }
-    tightenFreebuffAdmissionEvaluation(pending)
-    expect(pending.effect).toBe("ask")
-    // A deny is never upgraded — tightening is one-directional.
-    const denied = { action: "freebuff-admission", effect: "deny", metadata: { "freebuff.admission": QUOTE } }
-    tightenFreebuffAdmissionEvaluation(denied)
-    expect(denied.effect).toBe("deny")
-    // Our action name without a valid quote is refuse, not ask — a purchase
-    // a human cannot verify never reaches a card.
-    for (const metadata of [{}, { "freebuff.admission": { ...QUOTE, price: "9" } }, { "freebuff.admission": null }]) {
-      const ev: { action: string; effect: string; message?: string; metadata: Record<string, unknown> } = { action: "freebuff-admission", effect: "allow", metadata }
-      tightenFreebuffAdmissionEvaluation(ev)
-      expect(ev.effect).toBe("deny")
-      expect(ev.message).toContain("freebuff-admission")
-    }
-    // Every other action passes through untouched — an allowed shell stays
-    // allowed; the hook is not a global ask-everything.
-    const foreign = { action: "shell", effect: "allow" }
-    tightenFreebuffAdmissionEvaluation(foreign)
-    expect(foreign.effect).toBe("allow")
-    const foreignDenied = { action: "read", effect: "deny" }
-    tightenFreebuffAdmissionEvaluation(foreignDenied)
-    expect(foreignDenied.effect).toBe("deny")
-  })
-})
-
 describe("denialText — NBR-10 vendor outside-workspace denial pins", () => {
   // The witnessed Antigravity 1.4.0 refusal (probe 2026-10-19): the only
   // outside-workspace denial phrase ACP v1 carries is this template plus
@@ -1190,9 +1024,8 @@ describe("denialText — NBR-10 vendor outside-workspace denial pins", () => {
     expect(devinDialect.denialText?.("anything at all")).toBeUndefined()
   })
 
-  test("standardDialect and freebuffDialect define no vendor denial hook", () => {
+  test("standardDialect defines no vendor denial hook", () => {
     expect(standardDialect.denialText).toBeUndefined()
-    expect(freebuffDialect.denialText).toBeUndefined()
   })
 })
 
@@ -1337,7 +1170,6 @@ describe("M2 dialect quota stop-reason seam, token tightening, and RPC codeClass
     expect(antigravityDialect.isQuotaStopReason?.("cancelled")).toBe(false)
 
     expect(devinDialect.isQuotaStopReason).toBeUndefined()
-    expect(freebuffDialect.isQuotaStopReason).toBeUndefined()
     expect(standardDialect.isQuotaStopReason).toBeUndefined()
 
     const err = AcpError.fromQuotaStopReason("QUOTA_EXHAUSTED", antigravityDialect)
@@ -1707,7 +1539,7 @@ describe("M2 dialect quota stop-reason seam, token tightening, and RPC codeClass
       },
     })
 
-    // Devin run_subagent real wire rawInput (wire-flood.ndjson:454) decodes profile/title/task/is_background
+    // Captured Devin run_subagent wire rawInput decodes profile/title/task/is_background
     // while keeping unrelated Devin tools with both title & description free of alias conflicts.
     const devinRunInput = {
       title: "Planner: ticket slices for Devin TUI route",

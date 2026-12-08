@@ -28,7 +28,7 @@ export const buildGuiBundle = async (options?: BuildGuiBundleOptions): Promise<s
   const outdir = options?.outdir ?? join(rootDir, "dist")
   const naming = options?.naming ?? "gui-experimental.cjs"
 
-  const localRequire = createRequire(import.meta.url)
+  const localRequire = createRequire(join(rootDir, "package.json"))
   const babelMod = loadUnknownCjs(localRequire, "@babel/core")
   const transformAsync =
     typeof babelMod === "object" && babelMod !== null ? Reflect.get(babelMod, "transformAsync") : undefined

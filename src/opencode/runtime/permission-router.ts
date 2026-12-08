@@ -1,4 +1,4 @@
-import type { NativeRoleScope } from "../../core/permission-policy"
+import { narrowChildSessionPermissions, type NativePermissionRule, type NativeRoleScope } from "../../core/permission-policy"
 import { isNonUserPermissionReplyOrigin } from "../host-permission"
 import type { ForeignSubagentChildSessionRegistration } from "../native-subagent-children"
 import type { HostPermissionReply } from "../provider-types"
@@ -9,12 +9,21 @@ import { settleRequest } from "./permission-requests"
 import { readFreshRoleScope } from "./permissions-fs"
 import type { ProviderRuntime } from "./state"
 
-export const MAX_SUBAGENT_GRACE_WAITERS = 64
+const MAX_SUBAGENT_GRACE_WAITERS = 64
 const DEFAULT_SUBAGENT_GRACE_MS = 1_500
 const DEFAULT_BOOTSTRAP_WAIT_MS = 5_000
 
 export interface SubagentPermissionRoute extends ForeignSubagentChildSessionRegistration {
   readonly subagentSessionId: string
+}
+
+interface SubagentTargetBase {
+  readonly subagentSessionId: string
+  readonly parentForeignSessionId: string
+  readonly parentNativeSessionId: string
+  readonly targetSessionID: string
+  readonly route: SubagentPermissionRoute
+  readonly releaseAsk: () => void
 }
 
 export type ResolvedPermissionTarget =
@@ -25,18 +34,12 @@ export type ResolvedPermissionTarget =
     readonly parentForeignSessionId: string
     readonly parentNativeSessionId: string
   }
-  | {
-    readonly kind: "subagent"
-    readonly subagentSessionId: string
-    readonly parentForeignSessionId: string
-    readonly parentNativeSessionId: string
-    readonly targetSessionID: string
-    readonly route: SubagentPermissionRoute
-    readonly bootstrapped: boolean
-    readonly releaseAsk: () => void
-  }
+  | ({ readonly kind: "subagent" } & SubagentTargetBase)
+  | ({ readonly kind: "subagent-fallback" } & SubagentTargetBase)
   | { readonly kind: "orphan" }
   | { readonly kind: "cancelled"; readonly reason: "driver-close" | "turn-cancelled" }
+
+export type SubagentPermissionTarget = Extract<ResolvedPermissionTarget, { readonly kind: "subagent" | "subagent-fallback" }>
 
 type GraceOutcome =
   | { readonly kind: "route"; readonly route: SubagentPermissionRoute }
@@ -95,9 +98,29 @@ const awaitBootstrapReady = async (
   }
 }
 
+const readRequiredFallbackScope = async (
+  roleScope: NonNullable<ProviderRuntime["options"]["roleScope"]>,
+  sessionID: string,
+  agentID: string,
+  roleLabel: "parent" | "child",
+): Promise<
+  | { readonly kind: "ok"; readonly rules: readonly NativePermissionRule[] }
+  | { readonly kind: "unknown"; readonly agentID: string; readonly reason: string }
+> => {
+  const scope = await readFreshRoleScope(roleScope, { sessionID, agentID })
+  if (scope.kind === "resolved") return { kind: "ok", rules: scope.rules }
+  return {
+    kind: "unknown",
+    agentID,
+    reason: scope.kind === "unknown"
+      ? scope.reason
+      : `${roleLabel} OpenCode agent "${agentID}" is unestablished for subagent fallback`,
+  }
+}
+
 export const resolveVerifiedSubagentScope = async (
   runtime: ProviderRuntime,
-  target: Extract<ResolvedPermissionTarget, { readonly kind: "subagent" }>,
+  target: SubagentPermissionTarget,
 ): Promise<
   | { readonly kind: "ok"; readonly agentID: string; readonly scope: NativeRoleScope }
   | { readonly kind: "unknown"; readonly agentID?: string; readonly reason: string }
@@ -106,16 +129,47 @@ export const resolveVerifiedSubagentScope = async (
   const parentActing = rawParentActing !== undefined && rawParentActing !== "" ? rawParentActing : undefined
   const rawInternal = runtime.options.profile.internalAgent.trim()
   const internalAgent = rawInternal !== "" ? rawInternal : undefined
+  if (target.kind === "subagent-fallback") {
+    if (parentActing === undefined) {
+      return { kind: "unknown", reason: "no acting OpenCode agent is staged for subagent session" }
+    }
+    if (internalAgent === undefined || runtime.options.roleScope === undefined) {
+      return {
+        kind: "unknown",
+        ...(internalAgent === undefined ? {} : { agentID: internalAgent }),
+        reason: "no verified child authority is available for subagent fallback",
+      }
+    }
+    const parentScope = await readRequiredFallbackScope(runtime.options.roleScope, target.parentNativeSessionId, parentActing, "parent")
+    if (parentScope.kind === "unknown") return parentScope
+    const childScope = await readRequiredFallbackScope(runtime.options.roleScope, target.route.childSessionID, internalAgent, "child")
+    if (childScope.kind === "unknown") return childScope
+    const narrowedTail = narrowChildSessionPermissions({
+      parentHasAgent: true,
+      parentRules: parentScope.rules,
+      childHasAgent: true,
+      childAgentRules: childScope.rules,
+    })
+    const effectiveRules: readonly NativePermissionRule[] = [
+      ...childScope.rules,
+      ...narrowedTail.map((rule) => ({ ...rule, provenance: "session" as const })),
+    ]
+    return {
+      kind: "ok",
+      agentID: internalAgent,
+      scope: { kind: "resolved", agent: internalAgent, rules: effectiveRules, complete: false },
+    }
+  }
   if (runtime.options.roleScope === undefined) {
-    const verified = target.bootstrapped ? (parentActing ?? internalAgent) : parentActing
+    const verified = internalAgent ?? parentActing
     return verified !== undefined
       ? { kind: "ok", agentID: verified, scope: { kind: "unestablished" } }
       : { kind: "unknown", reason: "no acting OpenCode agent is staged for subagent session" }
   }
   const candidates: string[] = []
-  if (parentActing !== undefined) candidates.push(parentActing)
-  if (target.bootstrapped && internalAgent !== undefined && !candidates.includes(internalAgent)) {
-    candidates.push(internalAgent)
+  if (internalAgent !== undefined) candidates.push(internalAgent)
+  if (parentActing !== undefined && !candidates.includes(parentActing)) {
+    candidates.push(parentActing)
   }
   if (candidates.length === 0) {
     return { kind: "unknown", reason: "no acting OpenCode agent is staged for subagent session" }
@@ -358,17 +412,16 @@ export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRout
       if (bootstrap.settled === "cancelled" || releaseAsk === undefined) {
         return { kind: "cancelled", reason: bootstrap.settled === "cancelled" ? bootstrap.reason : "driver-close" }
       }
-      const bootstrapped = bootstrap.settled === "ready"
-      return {
-        kind: "subagent",
+      const subagentBase = {
         subagentSessionId: requestSessionId,
         parentForeignSessionId: route.parentForeignSessionId,
         parentNativeSessionId: route.parentNativeSessionId,
-        targetSessionID: bootstrapped ? route.childSessionID : route.parentNativeSessionId,
         route,
-        bootstrapped,
         releaseAsk,
       }
+      return bootstrap.settled === "ready"
+        ? { kind: "subagent", ...subagentBase, targetSessionID: route.childSessionID }
+        : { kind: "subagent-fallback", ...subagentBase, targetSessionID: route.parentNativeSessionId }
     },
 
     isRouteActive: (subagentSessionId) => {

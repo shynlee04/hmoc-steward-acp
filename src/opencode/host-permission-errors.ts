@@ -26,13 +26,13 @@ export class ConsentEndpointUnresolvedError extends Error {
   }
 }
 
-export const errorTag = (error: unknown): string | undefined => {
+const errorTag = (error: unknown): string | undefined => {
   if (typeof error !== "object" || error === null) return undefined
   const tag = Reflect.get(error, "_tag")
   return typeof tag === "string" && tag !== "" ? tag : undefined
 }
 
-export const findErrorTag = (error: unknown, targets: readonly string[], maxDepth = 6): boolean => {
+const findErrorTag = (error: unknown, targets: readonly string[], maxDepth = 6): boolean => {
   const seen = new Set<unknown>()
   const queue: Array<{ readonly value: unknown; readonly depth: number }> = [{ value: error, depth: 0 }]
   while (queue.length > 0) {

@@ -19,6 +19,7 @@ import {
 import { tmpdir } from "node:os"
 import { basename, delimiter, dirname, join } from "node:path"
 import { developmentBaselineSchema } from "../scripts/check-baseline"
+import { FORBIDDEN_PUBLIC_REPO_RE, isForbiddenPublicTreeEntry } from "../scripts/release-gate"
 import {
   composeWorkflowIdentityUri,
   PUBLIC_REPO_REQUIRED_DOCS,
@@ -1172,6 +1173,7 @@ exec ${JSON.stringify(realGit)} "$@"
     expect(typeof checkFast === "string" ? checkFast : "").toContain("bun run typecheck")
     expect(ci).toContain("npm pack --dry-run")
     expect(ci).toContain("bun run check-baseline -- --deps-only")
+    expect(ci).toContain("test/sync-public.test.ts")
     expect(ci).not.toContain("NPM_TOKEN")
     expect(ci).not.toContain("npm publish")
     expect(ci).not.toContain("id-token")
@@ -1216,6 +1218,11 @@ exec ${JSON.stringify(realGit)} "$@"
     expect(rel).toContain("--require-main")
     expect(rel).toContain("refs/heads/main:refs/remotes/origin/main")
     expect(rel).toContain("inputs.authorize")
+    expect(rel).toContain("inputs.public-sha")
+    expect(rel).toContain("PUBLIC_SHA")
+    expect(rel).toContain("release-publish-receipt")
+    expect(rel).toContain("--public-repo shynlee04/hmoc-steward-acp")
+    expect(rel).toContain("--public-sha")
     expect(rel).toContain("--dry-run")
     expect(rel).toContain("if: inputs.authorize == inputs.sha")
 
@@ -3304,8 +3311,17 @@ exit 0
     expect(rb).toContain("RUN_ID")
     expect(rb).toContain("EXPECTED_SHA")
     expect(rb).toContain("EXPECTED_VERSION")
+    expect(rb).toContain("public-sha")
+    expect(rb).toContain("public-tree-sha")
+    expect(rb).toContain("PUBLIC_SHA")
+    expect(rb).toContain("PUBLIC_TREE_SHA")
+    expect(rb).toContain("fetch-depth: 0")
     expect(rb).toContain("gh run download")
     expect(rb).toContain("release-payload")
+    expect(rb).toContain("release-publish-receipt")
+    expect(rb).toContain("--pinned-npx")
+    expect(rb).toContain("--public-sha")
+    expect(rb).toContain("--public-tree-sha")
     expect(rb).toContain("scripts/verify-release-readback.ts")
     expect(rb.match(/runs-on: [^\n]+/g)).toEqual(["runs-on: ${{ matrix.os }}"])
     expect(rb).toContain("macos-15")
@@ -3380,6 +3396,1410 @@ exit 0
       expect(blocks[0]).toContain("--registry-poll-ms 15000")
       expect(yml.match(/--registry-wait-ms/g)?.length).toBe(1)
       expect(yml.match(/--registry-poll-ms/g)?.length).toBe(1)
+    }
+  }, RELEASE_PIPELINE_TIMEOUT_MS)
+
+  it("release-publish-public-mirror-parity: prepublish refuses blob, extra/missing path, or mode drift before npm publish, passes on exact match with receipt public_mirror + workflow_run, and fences GH_TOKEN from npm/git", () => {
+    const work = tempDir("rel16-mirror-parity")
+    try {
+      const fixture = join(work, "repo")
+      makeFixtureRepo(fixture)
+      writeFileSync(
+        join(fixture, ".publicignore"),
+        [
+          "# format: public-source-manifest-v3",
+          "package.json",
+          "index.ts",
+          "tui.tsx",
+          "bin/",
+          "test/",
+          "!**/AGENTS.md",
+          "!**/GLOSSARY.md",
+          "!**/.DS_Store",
+          "",
+        ].join("\n"),
+      )
+      writeFileSync(join(fixture, "NOTES.md"), "private planning notes\n")
+      writeFileSync(join(fixture, "test", "AGENTS.md"), "private agent guide\n")
+      git(fixture, ["add", "-A"])
+      git(fixture, ["commit", "-m", "add public manifest and private exclusions"])
+      git(fixture, ["push", "origin", "main"])
+      git(fixture, ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"])
+      const sha = git(fixture, ["rev-parse", "HEAD"])
+
+      const payload = join(work, "payload")
+      mkdirSync(payload, { recursive: true })
+      const manifestPath = join(payload, "manifest.json")
+      const tarballPath = join(payload, "package.tgz")
+      const envelope = passEvidenceFile(work, "envelope.json", sha)
+      const uat = passEvidenceFile(work, "uat.json", sha)
+
+      const verifyRes = gate(
+        [
+          "verify",
+          "--sha",
+          sha,
+          "--root",
+          fixture,
+          "--materialize",
+          join(work, "tree"),
+          "--out",
+          manifestPath,
+          "--tarball",
+          tarballPath,
+          "--envelope",
+          envelope,
+          "--uat",
+          uat,
+          "--require-main",
+        ],
+        fixture,
+      )
+      expect(verifyRes.status, verifyRes.stderr).toBe(0)
+
+      // Independently compute expected (path, sha, mode) from git ls-tree for the 5 projected files.
+      const projectedPaths = new Set([
+        "package.json",
+        "index.ts",
+        "tui.tsx",
+        "bin/hmoc-steward-acp.mjs",
+        "test/smoke.test.ts",
+      ])
+      const rawTree = execFileSync("git", ["ls-tree", "-r", "-z", "--full-tree", sha], {
+        cwd: fixture,
+        encoding: "utf8",
+      })
+      const exactTreeEntries: Array<{ path: string; type: string; mode: string; sha: string }> = [
+        { path: "bin", type: "tree", mode: "040000", sha: "1".repeat(40) },
+        { path: "test", type: "tree", mode: "040000", sha: "2".repeat(40) },
+      ]
+      for (const rec of rawTree.split("\0")) {
+        if (!rec) continue
+        const tab = rec.indexOf("\t")
+        const meta = rec.slice(0, tab).split(" ")
+        const path = rec.slice(tab + 1)
+        if (!projectedPaths.has(path)) continue
+        exactTreeEntries.push({
+          path,
+          type: meta[1] ?? "blob",
+          mode: meta[0] ?? "100644",
+          sha: meta[2] ?? "",
+        })
+      }
+      expect(exactTreeEntries.filter((e) => e.type === "blob")).toHaveLength(5)
+
+      const pubCommitSha = "a".repeat(40)
+      const pubTreeSha = "b".repeat(40)
+
+      const writeGhMirrorStub = (
+        name: string,
+        treeEntries: ReadonlyArray<{ path: string; type: string; mode: string; sha: string }>,
+        ghLogPath: string,
+        opts: { truncated?: boolean; treeShaOverride?: string } = {},
+      ): string => {
+        const stubPath = join(work, name)
+        const commitJson = JSON.stringify({ sha: pubCommitSha, tree: { sha: pubTreeSha } })
+        const treeJson = JSON.stringify({
+          sha: opts.treeShaOverride ?? pubTreeSha,
+          truncated: opts.truncated ?? false,
+          tree: treeEntries,
+        })
+        writeFileSync(
+          stubPath,
+          `#!/bin/sh
+{
+  printf 'GH:%s %s\\n' "$1" "$2"
+  for k in NODE_AUTH_TOKEN NPM_TOKEN GH_TOKEN GITHUB_TOKEN; do
+    v=$(printenv "$k" 2>/dev/null || true)
+    if [ -n "$v" ]; then echo "$k:present"; else echo "$k:absent"; fi
+  done
+} >> ${JSON.stringify(ghLogPath)}
+if [ "$1" = "api" ] && [ "$2" = "repos/owner/public-mirror/git/commits/${pubCommitSha}" ]; then
+  cat <<'STUBEOF'
+${commitJson}
+STUBEOF
+  exit 0
+fi
+if [ "$1" = "api" ] && [ "$2" = "repos/owner/public-mirror/git/trees/${pubTreeSha}?recursive=1" ]; then
+  cat <<'STUBEOF'
+${treeJson}
+STUBEOF
+  exit 0
+fi
+echo "unexpected gh invocation: $*" >&2
+exit 1
+`,
+          { mode: 0o755 },
+        )
+        return stubPath
+      }
+
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim()
+      const writeGitProbeWrapper = (caseDir: string): { wrapperDir: string; gitLog: string } => {
+        const wrapperDir = join(caseDir, "git-wrap")
+        mkdirSync(wrapperDir, { recursive: true })
+        const gitLog = join(caseDir, "git.log")
+        writeFileSync(
+          join(wrapperDir, "git"),
+          `#!/bin/sh
+{
+  printf 'GIT:%s\\n' "$1"
+  for k in NODE_AUTH_TOKEN NPM_TOKEN GH_TOKEN GITHUB_TOKEN; do
+    v=$(printenv "$k" 2>/dev/null || true)
+    if [ -n "$v" ]; then echo "$k:present"; else echo "$k:absent"; fi
+  done
+} >> ${JSON.stringify(gitLog)}
+exec ${JSON.stringify(realGit)} "$@"
+`,
+          { mode: 0o755 },
+        )
+        return { wrapperDir, gitLog }
+      }
+
+      const writePublishProbeNpm = (caseDir: string): { bin: string; npmLog: string; publishedFlag: string } => {
+        mkdirSync(caseDir, { recursive: true })
+        const npmLog = join(caseDir, "npm.log")
+        const publishedFlag = join(caseDir, "published.flag")
+        const bin = join(caseDir, "npm-stub.sh")
+        writeFileSync(
+          bin,
+          `#!/bin/sh
+{
+  printf 'CMD:%s\\n' "$1"
+  for k in NODE_AUTH_TOKEN NPM_TOKEN GH_TOKEN GITHUB_TOKEN; do
+    v=$(printenv "$k" 2>/dev/null || true)
+    if [ -n "$v" ]; then echo "$k:present"; else echo "$k:absent"; fi
+  done
+} >> ${JSON.stringify(npmLog)}
+if [ "$1" = "view" ]; then
+  echo "npm error code E404" >&2
+  echo "npm error 404 Not Found" >&2
+  exit 1
+fi
+if [ "$1" = "publish" ]; then
+  echo "called" > ${JSON.stringify(publishedFlag)}
+  exit 0
+fi
+exit 0
+`,
+          { mode: 0o755 },
+        )
+        return { bin, npmLog, publishedFlag }
+      }
+
+      const nodeSentinel = "sentinel-node-token-mirror"
+      const npmSentinel = "sentinel-npm-token-mirror"
+      const ghSentinel = "sentinel-gh-token-mirror"
+      const githubSentinel = "sentinel-github-token-mirror"
+
+      const runMirrorPublish = (
+        caseName: string,
+        treeEntries: ReadonlyArray<{ path: string; type: string; mode: string; sha: string }>,
+        extraEnv: Record<string, string> = {},
+        stubOpts: { truncated?: boolean; treeShaOverride?: string; wrapGit?: boolean } = {},
+      ) => {
+        const caseDir = join(work, caseName)
+        const npm = writePublishProbeNpm(caseDir)
+        const ghLog = join(caseDir, "gh.log")
+        const ghBin = writeGhMirrorStub(`${caseName}-gh.sh`, treeEntries, ghLog, stubOpts)
+        const gitWrap = stubOpts.wrapGit ? writeGitProbeWrapper(caseDir) : undefined
+        const receiptPath = join(caseDir, "publish-receipt.json")
+        const res = gate(
+          [
+            "publish",
+            "--sha",
+            sha,
+            "--root",
+            fixture,
+            "--payload",
+            payload,
+            "--authorize-sha",
+            sha,
+            "--npm-bin",
+            npm.bin,
+            "--public-repo",
+            "owner/public-mirror",
+            "--public-sha",
+            pubCommitSha,
+            "--gh-bin",
+            ghBin,
+            "--receipt",
+            receiptPath,
+          ],
+          fixture,
+          {
+            NODE_AUTH_TOKEN: nodeSentinel,
+            NPM_TOKEN: npmSentinel,
+            GH_TOKEN: ghSentinel,
+            GITHUB_TOKEN: githubSentinel,
+            ...(gitWrap ? { PATH: `${gitWrap.wrapperDir}${delimiter}${process.env.PATH ?? ""}` } : {}),
+            ...extraEnv,
+          },
+        )
+        return { res, npm, ghLog, gitLog: gitWrap?.gitLog, receiptPath }
+      }
+
+      // 1. Mismatched blob OID at an existing path stops BEFORE npm publish.
+      const blobDrift = runMirrorPublish(
+        "blob-drift",
+        exactTreeEntries.map((e) =>
+          e.path === "index.ts" ? { ...e, sha: "c".repeat(40) } : e,
+        ),
+      )
+      expect(blobDrift.res.status).toBe(1)
+      expect(blobDrift.res.stderr).toMatch(/index\.ts/i)
+      expect(existsSync(blobDrift.npm.publishedFlag)).toBe(false)
+
+      // 2. Extra path in public mirror stops BEFORE npm publish.
+      const extraPath = runMirrorPublish("extra-path", [
+        ...exactTreeEntries,
+        { path: "NOTES.md", type: "blob", mode: "100644", sha: "d".repeat(40) },
+      ])
+      expect(extraPath.res.status).toBe(1)
+      expect(extraPath.res.stderr).toMatch(/NOTES\.md/i)
+      expect(existsSync(extraPath.npm.publishedFlag)).toBe(false)
+
+      // 3. Missing path from public mirror stops BEFORE npm publish.
+      const missingPath = runMirrorPublish(
+        "missing-path",
+        exactTreeEntries.filter((e) => e.path !== "tui.tsx"),
+      )
+      expect(missingPath.res.status).toBe(1)
+      expect(missingPath.res.stderr).toMatch(/tui\.tsx/i)
+      expect(existsSync(missingPath.npm.publishedFlag)).toBe(false)
+
+      // 4. Mismatched file mode (100644 vs 100755) stops BEFORE npm publish.
+      const modeDrift = runMirrorPublish(
+        "mode-drift",
+        exactTreeEntries.map((e) =>
+          e.path === "bin/hmoc-steward-acp.mjs" ? { ...e, mode: "100644" } : e,
+        ),
+      )
+      expect(modeDrift.res.status).toBe(1)
+      expect(modeDrift.res.stderr).toMatch(/bin\/hmoc-steward-acp\.mjs/i)
+      expect(existsSync(modeDrift.npm.publishedFlag)).toBe(false)
+
+      // 4b. Mismatched tree response SHA stops BEFORE npm publish.
+      const treeShaMismatch = runMirrorPublish("tree-sha-mismatch", exactTreeEntries, {}, {
+        treeShaOverride: "e".repeat(40),
+      })
+      expect(treeShaMismatch.res.status).toBe(1)
+      expect(treeShaMismatch.res.stderr).toMatch(/tree SHA mismatch/i)
+      expect(existsSync(treeShaMismatch.npm.publishedFlag)).toBe(false)
+
+      // 4c. Truncated recursive GitHub tree stops BEFORE npm publish.
+      const truncatedTree = runMirrorPublish("truncated-tree", exactTreeEntries, {}, {
+        truncated: true,
+      })
+      expect(truncatedTree.res.status).toBe(1)
+      expect(truncatedTree.res.stderr).toMatch(/truncated/i)
+      expect(existsSync(truncatedTree.npm.publishedFlag)).toBe(false)
+
+      // 4d. Symlink (120000) and gitlink (160000) entries stop BEFORE npm publish.
+      const symlinkEntry = runMirrorPublish("symlink-entry", [
+        ...exactTreeEntries,
+        { path: "escape-link", type: "blob", mode: "120000", sha: "e".repeat(40) },
+      ])
+      expect(symlinkEntry.res.status).toBe(1)
+      expect(symlinkEntry.res.stderr).toMatch(/non-regular.*escape-link\(120000\)/i)
+      expect(existsSync(symlinkEntry.npm.publishedFlag)).toBe(false)
+
+      const gitlinkEntry = runMirrorPublish("gitlink-entry", [
+        ...exactTreeEntries,
+        { path: "submod", type: "commit", mode: "160000", sha: "e".repeat(40) },
+      ])
+      expect(gitlinkEntry.res.status).toBe(1)
+      expect(gitlinkEntry.res.stderr).toMatch(/non-regular.*submod\(160000\)/i)
+      expect(existsSync(gitlinkEntry.npm.publishedFlag)).toBe(false)
+
+      // 5. Exact (path, blob OID, mode) match reaches npm publish, writes public_mirror + workflow_run, and enforces token isolation across gh, npm, and git.
+      const exactMatch = runMirrorPublish(
+        "exact-match",
+        exactTreeEntries,
+        {
+          GITHUB_RUN_ID: "987654321",
+          GITHUB_RUN_ATTEMPT: "2",
+        },
+        { wrapGit: true },
+      )
+      expect(exactMatch.res.status).toBe(0)
+      expect(existsSync(exactMatch.npm.publishedFlag)).toBe(true)
+
+      const receiptRaw: unknown = JSON.parse(readFileSync(exactMatch.receiptPath, "utf8"))
+      expect(receiptRaw).toMatchObject({
+        format: "publish-receipt-v1",
+        candidate_sha: sha,
+        public_mirror: {
+          repo: "owner/public-mirror",
+          commit_sha: pubCommitSha,
+          tree_sha: pubTreeSha,
+          file_count: 5,
+        },
+        workflow_run: {
+          id: "987654321",
+          attempt: "2",
+        },
+      })
+
+      const ghLogText = readFileSync(exactMatch.ghLog, "utf8")
+      expect(ghLogText).toContain("GH_TOKEN:present")
+      expect(ghLogText).toContain("GITHUB_TOKEN:present")
+      expect(ghLogText).toContain("NODE_AUTH_TOKEN:absent")
+      expect(ghLogText).toContain("NPM_TOKEN:absent")
+      expect(ghLogText).not.toContain("NODE_AUTH_TOKEN:present")
+      expect(ghLogText).not.toContain("NPM_TOKEN:present")
+
+      const npmLogText = readFileSync(exactMatch.npm.npmLog, "utf8")
+      expect(npmLogText).toMatch(
+        /CMD:view\nNODE_AUTH_TOKEN:absent\nNPM_TOKEN:absent\nGH_TOKEN:absent\nGITHUB_TOKEN:absent/,
+      )
+      expect(npmLogText).toMatch(
+        /CMD:publish\nNODE_AUTH_TOKEN:present\nNPM_TOKEN:absent\nGH_TOKEN:absent\nGITHUB_TOKEN:absent/,
+      )
+
+      expect(exactMatch.gitLog).toBeDefined()
+      const gitLogText = readFileSync(exactMatch.gitLog ?? "", "utf8")
+      expect(gitLogText).toContain("GIT:fetch")
+      expect(gitLogText).toContain("GH_TOKEN:absent")
+      expect(gitLogText).toContain("GITHUB_TOKEN:absent")
+      expect(gitLogText).toContain("NODE_AUTH_TOKEN:absent")
+      expect(gitLogText).toContain("NPM_TOKEN:absent")
+      expect(gitLogText).not.toContain(":present")
+
+      for (const text of [
+        ghLogText,
+        npmLogText,
+        gitLogText,
+        exactMatch.res.stdout,
+        exactMatch.res.stderr,
+        readFileSync(exactMatch.receiptPath, "utf8"),
+      ]) {
+        expect(text).not.toContain(nodeSentinel)
+        expect(text).not.toContain(npmSentinel)
+        expect(text).not.toContain(ghSentinel)
+        expect(text).not.toContain(githubSentinel)
+      }
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  }, RELEASE_PIPELINE_TIMEOUT_MS)
+
+  it("release-publish-tag-peeling: accepts matching lightweight and annotated remote tags while refusing wrong-target lightweight and annotated tags before npm publish", () => {
+    const work = tempDir("rel16-tag-peeling")
+    try {
+      const fixture = join(work, "repo")
+      const sha = makeFixtureRepo(fixture)
+      const payload = join(work, "payload")
+      mkdirSync(payload, { recursive: true })
+      const manifestPath = join(payload, "manifest.json")
+      const tarballPath = join(payload, "package.tgz")
+      const envelope = passEvidenceFile(work, "envelope.json", sha)
+      const uat = passEvidenceFile(work, "uat.json", sha)
+
+      const verifyRes = gate(
+        [
+          "verify",
+          "--sha",
+          sha,
+          "--root",
+          fixture,
+          "--materialize",
+          join(work, "tree"),
+          "--out",
+          manifestPath,
+          "--tarball",
+          tarballPath,
+          "--envelope",
+          envelope,
+          "--uat",
+          uat,
+          "--require-main",
+        ],
+        fixture,
+      )
+      expect(verifyRes.status, verifyRes.stderr).toBe(0)
+
+      // Create an independent commit so wrong-target tags point to a real commit != sha.
+      const otherRepo = join(work, "other")
+      mkdirSync(otherRepo, { recursive: true })
+      git(otherRepo, ["init", "-b", "main"])
+      git(otherRepo, ["config", "user.name", "Tagger"])
+      git(otherRepo, ["config", "user.email", "tagger@example.test"])
+      git(otherRepo, ["config", "commit.gpgsign", "false"])
+      writeFileSync(join(otherRepo, "other.txt"), "other commit\n")
+      git(otherRepo, ["add", "-A"])
+      git(otherRepo, ["commit", "-m", "other commit"])
+      const otherSha = git(otherRepo, ["rev-parse", "HEAD"])
+      expect(otherSha).not.toBe(sha)
+
+      const runTagCase = (
+        caseName: string,
+        setupTag: (remoteBare: string) => void,
+      ): { res: CmdResult; published: boolean } => {
+        const caseDir = join(work, caseName)
+        mkdirSync(caseDir, { recursive: true })
+        const bare = join(caseDir, "tag-remote.git")
+        git(caseDir, ["init", "--bare", "-b", "main", bare])
+        setupTag(bare)
+
+        const publishedFlag = join(caseDir, "published.flag")
+        const npmBin = join(caseDir, "npm-stub.sh")
+        writeFileSync(
+          npmBin,
+          `#!/bin/sh
+if [ "$1" = "view" ]; then
+  echo "npm error code E404" >&2
+  echo "npm error 404 Not Found" >&2
+  exit 1
+fi
+if [ "$1" = "publish" ]; then
+  echo "called" > ${JSON.stringify(publishedFlag)}
+  exit 0
+fi
+exit 0
+`,
+          { mode: 0o755 },
+        )
+
+        const res = gate(
+          [
+            "publish",
+            "--sha",
+            sha,
+            "--root",
+            fixture,
+            "--payload",
+            payload,
+            "--authorize-sha",
+            sha,
+            "--npm-bin",
+            npmBin,
+            "--tag-remote",
+            bare,
+            "--receipt",
+            join(caseDir, "publish-receipt.json"),
+          ],
+          fixture,
+          { NODE_AUTH_TOKEN: "test-token" },
+        )
+        return { res, published: existsSync(publishedFlag) }
+      }
+
+      // 1. Matching lightweight tag -> passes and reaches publish stub.
+      const matchLightweight = runTagCase("match-lightweight", (bare) => {
+        git(fixture, ["tag", "-f", "v0.1.0", sha])
+        git(fixture, ["push", bare, "refs/tags/v0.1.0"])
+        git(fixture, ["tag", "-d", "v0.1.0"])
+      })
+      expect(matchLightweight.res.status).toBe(0)
+      expect(matchLightweight.published).toBe(true)
+
+      // 2. Matching annotated tag (tag object OID != sha, peeled ^{} == sha) -> passes and reaches publish stub.
+      let annotatedTagObjSha = ""
+      const matchAnnotated = runTagCase("match-annotated", (bare) => {
+        git(fixture, ["tag", "-a", "-f", "v0.1.0", "-m", "annotated release 0.1.0", sha])
+        annotatedTagObjSha = git(fixture, ["rev-parse", "refs/tags/v0.1.0"])
+        expect(annotatedTagObjSha).not.toBe(sha)
+        expect(git(fixture, ["rev-parse", "refs/tags/v0.1.0^{commit}"])).toBe(sha)
+        git(fixture, ["push", bare, "refs/tags/v0.1.0"])
+        git(fixture, ["tag", "-d", "v0.1.0"])
+      })
+      expect(matchAnnotated.res.status).toBe(0)
+      expect(matchAnnotated.published).toBe(true)
+
+      // 3. Wrong-target lightweight tag -> fails BEFORE publish stub.
+      const wrongLightweight = runTagCase("wrong-lightweight", (bare) => {
+        git(otherRepo, ["tag", "-f", "v0.1.0", otherSha])
+        git(otherRepo, ["push", bare, "refs/tags/v0.1.0"])
+        git(otherRepo, ["tag", "-d", "v0.1.0"])
+      })
+      expect(wrongLightweight.res.status).toBe(1)
+      expect(wrongLightweight.res.stderr).toMatch(/tag v0\.1\.0.*points at/i)
+      expect(wrongLightweight.res.stderr).toContain(otherSha)
+      expect(wrongLightweight.published).toBe(false)
+
+      // 4. Wrong-target annotated tag -> fails BEFORE publish stub and cites peeled commit + annotated tag object.
+      let wrongAnnotatedObjSha = ""
+      const wrongAnnotated = runTagCase("wrong-annotated", (bare) => {
+        git(otherRepo, ["tag", "-a", "-f", "v0.1.0", "-m", "wrong annotated tag", otherSha])
+        wrongAnnotatedObjSha = git(otherRepo, ["rev-parse", "refs/tags/v0.1.0"])
+        expect(wrongAnnotatedObjSha).not.toBe(otherSha)
+        git(otherRepo, ["push", bare, "refs/tags/v0.1.0"])
+        git(otherRepo, ["tag", "-d", "v0.1.0"])
+      })
+      expect(wrongAnnotated.res.status).toBe(1)
+      expect(wrongAnnotated.res.stderr).toMatch(/tag v0\.1\.0.*resolves to/i)
+      expect(wrongAnnotated.res.stderr).toContain(otherSha)
+      expect(wrongAnnotated.res.stderr).toContain(wrongAnnotatedObjSha)
+      expect(wrongAnnotated.published).toBe(false)
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  }, RELEASE_PIPELINE_TIMEOUT_MS)
+
+  it("release-readback-historical-pinned-vs-live-tip: pinned historical readback survives newer latest and moved public HEAD via flags or publish-receipt.json, checks --root parity, and keeps live-tip smoke independent", () => {
+    const work = tempDir("rel16-historical-readback")
+    try {
+      // Build a real self-contained historical fixture repo whose committed v3
+      // .publicignore intentionally lacks newer PUBLIC_REPO_REQUIRED_* files
+      // (such as .github/workflows/triage-public-issues.yml and .github/ISSUE_TEMPLATE/*).
+      const fixture = join(work, "repo")
+      makeFixtureRepo(fixture)
+      mkdirSync(join(fixture, "src"), { recursive: true })
+      writeFileSync(join(fixture, "src", "acp.ts"), "export const acp = true\n")
+      mkdirSync(join(fixture, ".github", "workflows"), { recursive: true })
+      writeFileSync(join(fixture, ".github", "workflows", "ci.yml"), "name: CI\n")
+      const exactManifestPaths = [
+        "package.json",
+        "index.ts",
+        "tui.tsx",
+        ".github/workflows/ci.yml",
+      ]
+      writeFileSync(
+        join(fixture, ".publicignore"),
+        [
+          "# format: public-source-manifest-v3",
+          ...exactManifestPaths,
+          "bin/",
+          "src/",
+          "test/",
+          "!**/AGENTS.md",
+          "!**/GLOSSARY.md",
+          "!**/.DS_Store",
+          "",
+        ].join("\n"),
+      )
+      writeFileSync(join(fixture, "PROJECT.md"), "private project doc\n")
+      git(fixture, ["add", "-A"])
+      git(fixture, ["commit", "-m", "commit v3 public manifest fixture"])
+      git(fixture, ["push", "origin", "main"])
+      git(fixture, ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"])
+      const sha = git(fixture, ["rev-parse", "HEAD"])
+
+      const payload = join(work, "payload")
+      mkdirSync(payload, { recursive: true })
+      const manifestPath = join(payload, "manifest.json")
+      const tarballPath = join(payload, "package.tgz")
+      const envelope = passEvidenceFile(work, "envelope.json", sha)
+      const uat = passEvidenceFile(work, "uat.json", sha)
+      const verifyRes = gate(
+        [
+          "verify",
+          "--sha",
+          sha,
+          "--root",
+          fixture,
+          "--materialize",
+          join(work, "tree"),
+          "--out",
+          manifestPath,
+          "--tarball",
+          tarballPath,
+          "--envelope",
+          envelope,
+          "--uat",
+          uat,
+          "--require-main",
+        ],
+        fixture,
+      )
+      expect(verifyRes.status, verifyRes.stderr).toBe(0)
+
+      const tgzShasum = sha1Hex(tarballPath)
+      const tgzSha512 = sha512Hex(tarballPath)
+      const tgzIntegrity = `sha512-${Buffer.from(tgzSha512, "hex").toString("base64")}`
+
+      // Independently build the exact pinned public tree entries from git ls-tree of sha.
+      const exactSet = new Set(exactManifestPaths)
+      const rawTree = execFileSync("git", ["ls-tree", "-r", "-z", "--full-tree", sha], {
+        cwd: fixture,
+        encoding: "utf8",
+      })
+      const pinnedTreeEntries: Array<{ path: string; type: string; mode: string; sha: string }> = [
+        { path: ".github", type: "tree", mode: "040000", sha: "6".repeat(40) },
+        { path: ".github/workflows", type: "tree", mode: "040000", sha: "7".repeat(40) },
+        { path: "bin", type: "tree", mode: "040000", sha: "3".repeat(40) },
+        { path: "src", type: "tree", mode: "040000", sha: "4".repeat(40) },
+        { path: "test", type: "tree", mode: "040000", sha: "5".repeat(40) },
+      ]
+      for (const rec of rawTree.split("\0")) {
+        if (!rec) continue
+        const tab = rec.indexOf("\t")
+        const meta = rec.slice(0, tab).split(" ")
+        const rel = rec.slice(tab + 1)
+        const inSubtree =
+          rel.startsWith("bin/") || rel.startsWith("src/") || rel.startsWith("test/")
+        const base = rel.slice(rel.lastIndexOf("/") + 1)
+        const excluded = base === "AGENTS.md" || base === "GLOSSARY.md" || base === ".DS_Store"
+        if (!exactSet.has(rel) && !(inSubtree && !excluded)) continue
+        pinnedTreeEntries.push({
+          path: rel,
+          type: meta[1] ?? "blob",
+          mode: meta[0] ?? "100644",
+          sha: meta[2] ?? "",
+        })
+      }
+      const pinnedBlobPaths = pinnedTreeEntries.filter((e) => e.type === "blob").map((e) => e.path)
+      const pinnedBlobCount = pinnedBlobPaths.length
+      expect(pinnedBlobCount).toBeGreaterThanOrEqual(7)
+      expect(pinnedBlobPaths).toContain(".github/workflows/ci.yml")
+      expect(pinnedBlobPaths).not.toContain(".github/workflows/triage-public-issues.yml")
+      expect(pinnedBlobPaths.some((p) => p.startsWith(".github/ISSUE_TEMPLATE/"))).toBe(false)
+
+      const oldPublicSha = "1".repeat(40)
+      const oldTreeSha = "2".repeat(40)
+
+      const keepRoot = [...PUBLIC_REPO_REQUIRED_ROOT.entries()].map(([name, type]) => ({ name, type }))
+      const keepDocs = [...PUBLIC_REPO_REQUIRED_DOCS].map((name) => ({ name, type: "file" }))
+      const keepScripts = [...PUBLIC_REPO_REQUIRED_SCRIPTS].map((name) => ({ name, type: "file" }))
+      const keepGithub = [...PUBLIC_REPO_REQUIRED_GITHUB.entries()].map(([name, type]) => ({ name, type }))
+      const keepWorkflows = [...PUBLIC_REPO_REQUIRED_WORKFLOWS].map((name) => ({ name, type: "file" }))
+      const keepIssueTemplates = [...PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES].map((name) => ({ name, type: "file" }))
+      const keepSkills = [...PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR.entries()].map(([name, type]) => ({ name, type }))
+      const keepOnboardingSkill = [...PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL.entries()].map(([name, type]) => ({ name, type }))
+
+      const writeHistoricalGhStub = (
+        name: string,
+        opts: {
+          headBroken: boolean
+          headMissingNewerWorkflow?: boolean
+          treeEntries?: ReadonlyArray<{ path: string; type: string; mode: string; sha: string }>
+        },
+        ghLogPath: string,
+      ): string => {
+        const stubPath = join(work, name)
+        const commitJson = JSON.stringify({ sha: oldPublicSha, tree: { sha: oldTreeSha } })
+        const pinnedTreeJson = JSON.stringify({
+          sha: oldTreeSha,
+          truncated: false,
+          tree: opts.treeEntries ?? pinnedTreeEntries,
+        })
+        const headRootJson = JSON.stringify(
+          opts.headBroken ? [...keepRoot, { name: "legacy", type: "dir" }] : keepRoot,
+        )
+        const headWorkflowsJson = JSON.stringify(
+          opts.headMissingNewerWorkflow
+            ? keepWorkflows.filter((w) => w.name !== "triage-public-issues.yml")
+            : keepWorkflows,
+        )
+        const headTreeJson = JSON.stringify({
+          truncated: false,
+          tree: opts.headBroken
+            ? [...pinnedTreeEntries, { path: "PROJECT.md", type: "blob", mode: "100644", sha: "e".repeat(40) }]
+            : pinnedTreeEntries,
+        })
+        // Deliberately omit all `contents/...?ref=${oldPublicSha}` routes so pinned
+        // historical `--root` + `--public-sha` readback cannot rely on faked
+        // current-HEAD PUBLIC_REPO_REQUIRED_* directory listings.
+        writeFileSync(
+          stubPath,
+          `#!/bin/sh
+printf '%s %s\\n' "$1" "$2" >> ${JSON.stringify(ghLogPath)}
+if [ "$1" = "api" ]; then
+  case "$2" in
+    repos/owner/repo/git/commits/${oldPublicSha}) cat <<'STUBEOF'
+${commitJson}
+STUBEOF
+      exit 0 ;;
+    repos/owner/repo/git/trees/${oldTreeSha}\\?recursive=1) cat <<'STUBEOF'
+${pinnedTreeJson}
+STUBEOF
+      exit 0 ;;
+    repos/owner/repo/contents/.github/workflows) cat <<'STUBEOF'
+${headWorkflowsJson}
+STUBEOF
+      exit 0 ;;
+    repos/owner/repo/contents/.github/ISSUE_TEMPLATE) cat <<'STUBEOF'
+${JSON.stringify(keepIssueTemplates)}
+STUBEOF
+      exit 0 ;;
+    repos/owner/repo/contents/.github) cat <<'STUBEOF'
+${JSON.stringify(keepGithub)}
+STUBEOF
+      exit 0 ;;
+    repos/owner/repo/contents/skills/hmoc-steward-acp-onboarding) cat <<'STUBEOF'
+${JSON.stringify(keepOnboardingSkill)}
+STUBEOF
+      exit 0 ;;
+    repos/owner/repo/contents/skills) cat <<'STUBEOF'
+${JSON.stringify(keepSkills)}
+STUBEOF
+      exit 0 ;;
+    repos/owner/repo/contents/scripts) cat <<'STUBEOF'
+${JSON.stringify(keepScripts)}
+STUBEOF
+      exit 0 ;;
+    repos/owner/repo/contents/docs) cat <<'STUBEOF'
+${JSON.stringify(keepDocs)}
+STUBEOF
+      exit 0 ;;
+    repos/owner/repo/contents/) cat <<'STUBEOF'
+${headRootJson}
+STUBEOF
+      exit 0 ;;
+    repos/owner/repo/git/trees/HEAD\\?recursive=1) cat <<'STUBEOF'
+${headTreeJson}
+STUBEOF
+      exit 0 ;;
+  esac
+fi
+echo "unexpected gh api call: $*" >&2
+exit 1
+`,
+          { mode: 0o755 },
+        )
+        return stubPath
+      }
+
+      const binDir = join(work, "bin")
+      mkdirSync(binDir, { recursive: true })
+      const npxLog = join(work, "npx.log")
+      const npmBin = join(binDir, "npm")
+      const row010 = JSON.stringify([
+        { name: "hmoc-steward-acp", version: "0.1.0", dist: { shasum: tgzShasum, integrity: tgzIntegrity } },
+      ])
+      const newerSha512 = "cd".repeat(64)
+      const newerIntegrity = `sha512-${Buffer.from(newerSha512, "hex").toString("base64")}`
+      const row020 = JSON.stringify([
+        { name: "hmoc-steward-acp", version: "0.2.0", dist: { integrity: newerIntegrity } },
+      ])
+      writeFileSync(
+        npmBin,
+        `#!/bin/sh
+if [ "$1" = "view" ] && [ "$2" = "hmoc-steward-acp@0.1.0" ]; then
+  printf '%s' '${row010}'
+  exit 0
+fi
+if [ "$1" = "view" ] && [ "$2" = "hmoc-steward-acp@0.2.0" ]; then
+  printf '%s' '${row020}'
+  exit 0
+fi
+exit 1
+`,
+        { mode: 0o755 },
+      )
+      writeFileSync(
+        join(binDir, "npx"),
+        `#!/bin/sh
+printf 'NPX:%s\\n' "$*" >> ${JSON.stringify(npxLog)}
+if [ "$2" = "hmoc-steward-acp@0.1.0" ]; then
+  echo "0.1.0"
+  exit 0
+fi
+if [ "$2" = "hmoc-steward-acp" ]; then
+  echo "0.2.0"
+  exit 0
+fi
+echo "unexpected npx args: $*" >&2
+exit 1
+`,
+        { mode: 0o755 },
+      )
+      const stubEnv = { PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}` }
+
+      // 1. Explicit historical pinned readback survives newer npm `latest` (0.2.0) AND broken public HEAD.
+      const ghLog1 = join(work, "gh1.log")
+      const ghBrokenHead = writeHistoricalGhStub("gh-broken-head.sh", { headBroken: true }, ghLog1)
+      const pinnedRes = run(
+        READBACK,
+        [
+          "--payload",
+          payload,
+          "--sha",
+          sha,
+          "--version",
+          "0.1.0",
+          "--package",
+          "hmoc-steward-acp",
+          "--repo",
+          "owner/repo",
+          "--npm-bin",
+          npmBin,
+          "--gh-bin",
+          ghBrokenHead,
+          "--pinned-npx",
+          "--public-sha",
+          oldPublicSha,
+          "--public-tree-sha",
+          oldTreeSha,
+          "--root",
+          fixture,
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(pinnedRes.status, pinnedRes.stderr).toBe(0)
+      expect(readFileSync(npxLog, "utf8")).toContain("NPX:--yes hmoc-steward-acp@0.1.0 --version")
+      const ghLog1Text = readFileSync(ghLog1, "utf8")
+      expect(ghLog1Text).toContain(`repos/owner/repo/git/commits/${oldPublicSha}`)
+      expect(ghLog1Text).toContain(`repos/owner/repo/git/trees/${oldTreeSha}?recursive=1`)
+      expect(ghLog1Text).not.toContain("git/trees/HEAD")
+      expect(ghLog1Text).not.toContain("contents")
+
+      // 1b. Unrooted --public-sha (without --root) still enforces PUBLIC_REPO_REQUIRED_* contents checks at that ref.
+      const ghLogUnrooted = join(work, "gh-unrooted.log")
+      const ghUnrooted = writeHistoricalGhStub("gh-unrooted.sh", { headBroken: true }, ghLogUnrooted)
+      const unrootedRes = run(
+        READBACK,
+        [
+          "--repo",
+          "owner/repo",
+          "--gh-bin",
+          ghUnrooted,
+          "--public-sha",
+          oldPublicSha,
+          "--skip-npm",
+          "--skip-npx",
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(unrootedRes.status).toBe(1)
+      expect(readFileSync(ghLogUnrooted, "utf8")).toContain(`repos/owner/repo/contents?ref=${oldPublicSha}`)
+
+      // 2. Wrong --public-tree-sha fails closed.
+      const wrongTreeRes = run(
+        READBACK,
+        [
+          "--payload",
+          payload,
+          "--sha",
+          sha,
+          "--version",
+          "0.1.0",
+          "--repo",
+          "owner/repo",
+          "--gh-bin",
+          ghBrokenHead,
+          "--public-sha",
+          oldPublicSha,
+          "--public-tree-sha",
+          "9".repeat(40),
+          "--skip-npm",
+          "--skip-npx",
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(wrongTreeRes.status).toBe(1)
+      expect(wrongTreeRes.stderr).toMatch(/tree.*does not match/i)
+
+      // 3. --root exact projection parity fails closed if a blob OID drifted in the pinned tree.
+      const ghLogDrift = join(work, "gh-drift.log")
+      const ghBlobDrift = writeHistoricalGhStub(
+        "gh-blob-drift.sh",
+        {
+          headBroken: true,
+          treeEntries: pinnedTreeEntries.map((e) =>
+            e.path === "index.ts" ? { ...e, sha: "f".repeat(40) } : e,
+          ),
+        },
+        ghLogDrift,
+      )
+      const rootDriftRes = run(
+        READBACK,
+        [
+          "--payload",
+          payload,
+          "--sha",
+          sha,
+          "--version",
+          "0.1.0",
+          "--repo",
+          "owner/repo",
+          "--gh-bin",
+          ghBlobDrift,
+          "--public-sha",
+          oldPublicSha,
+          "--root",
+          fixture,
+          "--skip-npm",
+          "--skip-npx",
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(rootDriftRes.status).toBe(1)
+      expect(rootDriftRes.stderr).toMatch(/index\.ts/i)
+
+      // 4. Auto-reading publish-receipt.json from --payload pins public-sha & tree-sha without CLI flags, and refuses conflicting CLI flags.
+      const receiptPayload = join(work, "receipt-payload")
+      cpSync(payload, receiptPayload, { recursive: true })
+      const manifestRaw: unknown = JSON.parse(readFileSync(manifestPath, "utf8"))
+      const tarballObj =
+        typeof manifestRaw === "object" && manifestRaw !== null && "tarball" in manifestRaw
+          ? manifestRaw.tarball
+          : undefined
+      writeJson(join(receiptPayload, "publish-receipt.json"), {
+        format: "publish-receipt-v1",
+        dry_run: false,
+        package: { name: "hmoc-steward-acp", version: "0.1.0" },
+        candidate_sha: sha,
+        authorize_sha: sha,
+        dist_tag: "latest",
+        tarball: tarballObj,
+        attestation_mode: "non-attested",
+        runtime_envelope: "pass",
+        uat: "pass",
+        public_mirror: {
+          repo: "owner/repo",
+          commit_sha: oldPublicSha,
+          tree_sha: oldTreeSha,
+          file_count: pinnedBlobCount,
+        },
+      })
+      const ghLogReceipt = join(work, "gh-receipt.log")
+      const ghForReceipt = writeHistoricalGhStub("gh-for-receipt.sh", { headBroken: true }, ghLogReceipt)
+      const receiptAutoRes = run(
+        READBACK,
+        [
+          "--payload",
+          receiptPayload,
+          "--sha",
+          sha,
+          "--version",
+          "0.1.0",
+          "--npm-bin",
+          npmBin,
+          "--gh-bin",
+          ghForReceipt,
+          "--pinned-npx",
+          "--root",
+          fixture,
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(receiptAutoRes.status, receiptAutoRes.stderr).toBe(0)
+      expect(readFileSync(ghLogReceipt, "utf8")).toContain(`repos/owner/repo/git/commits/${oldPublicSha}`)
+
+      const receiptConflictRes = run(
+        READBACK,
+        [
+          "--payload",
+          receiptPayload,
+          "--sha",
+          sha,
+          "--version",
+          "0.1.0",
+          "--gh-bin",
+          ghForReceipt,
+          "--public-sha",
+          "8".repeat(40),
+          "--skip-npm",
+          "--skip-npx",
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(receiptConflictRes.status).toBe(1)
+      expect(receiptConflictRes.stderr).toMatch(/conflict|publish-receipt/i)
+
+      // 4b. Publish receipt custody negative checks & payload-only dry-run ordering.
+      const baseLiveReceipt = {
+        format: "publish-receipt-v1",
+        dry_run: false,
+        package: { name: "hmoc-steward-acp", version: "0.1.0" },
+        candidate_sha: sha,
+        authorize_sha: sha,
+        dist_tag: "latest",
+        tarball: tarballObj,
+        attestation_mode: "non-attested",
+        runtime_envelope: "pass",
+        uat: "pass",
+        public_mirror: {
+          repo: "owner/repo",
+          commit_sha: oldPublicSha,
+          tree_sha: oldTreeSha,
+          file_count: pinnedBlobCount,
+        },
+      }
+      const makeReceiptDir = (caseName: string, receipt: Record<string, unknown>): string => {
+        const dir = join(work, caseName)
+        cpSync(payload, dir, { recursive: true })
+        writeJson(join(dir, "publish-receipt.json"), receipt)
+        return dir
+      }
+
+      // dry_run: true receipt passes payload-only verification (no external readback flags),
+      // while failing closed on external readback.
+      const dryRunPayload = makeReceiptDir("receipt-dry-run", {
+        ...baseLiveReceipt,
+        dry_run: true,
+      })
+      const dryRunPayloadOnlyRes = run(
+        READBACK,
+        ["--payload", dryRunPayload, "--version", "0.1.0", "--sha", sha],
+        REPO_ROOT,
+      )
+      expect(dryRunPayloadOnlyRes.status, dryRunPayloadOnlyRes.stderr).toBe(0)
+
+      const dryRunExternalRes = run(
+        READBACK,
+        [
+          "--payload",
+          dryRunPayload,
+          "--version",
+          "0.1.0",
+          "--sha",
+          sha,
+          "--gh-bin",
+          ghForReceipt,
+          "--root",
+          fixture,
+          "--skip-npm",
+          "--skip-npx",
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(dryRunExternalRes.status).toBe(1)
+      expect(dryRunExternalRes.stderr).toMatch(/dry_run/i)
+
+      // Missing authorize_sha in a live receipt fails closed on external readback.
+      const { authorize_sha: _omittedAuthorizeSha, ...receiptWithoutAuthorizeSha } = baseLiveReceipt
+      const missingAuthPayload = makeReceiptDir("receipt-missing-auth", receiptWithoutAuthorizeSha)
+      const missingAuthRes = run(
+        READBACK,
+        [
+          "--payload",
+          missingAuthPayload,
+          "--version",
+          "0.1.0",
+          "--sha",
+          sha,
+          "--gh-bin",
+          ghForReceipt,
+          "--root",
+          fixture,
+          "--skip-npm",
+          "--skip-npx",
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(missingAuthRes.status).toBe(1)
+      expect(missingAuthRes.stderr).toMatch(/authorize_sha/i)
+
+      // Mismatched authorize_sha in a live receipt fails closed on external readback.
+      const wrongAuthPayload = makeReceiptDir("receipt-wrong-auth", {
+        ...baseLiveReceipt,
+        authorize_sha: "7".repeat(40),
+      })
+      const wrongAuthRes = run(
+        READBACK,
+        [
+          "--payload",
+          wrongAuthPayload,
+          "--version",
+          "0.1.0",
+          "--sha",
+          sha,
+          "--gh-bin",
+          ghForReceipt,
+          "--root",
+          fixture,
+          "--skip-npm",
+          "--skip-npx",
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(wrongAuthRes.status).toBe(1)
+      expect(wrongAuthRes.stderr).toMatch(/authorize_sha/i)
+
+      // Conflicting receipt candidate_sha fails closed.
+      const wrongCandidatePayload = makeReceiptDir("receipt-wrong-candidate", {
+        ...baseLiveReceipt,
+        candidate_sha: "6".repeat(40),
+      })
+      const wrongCandidateRes = run(
+        READBACK,
+        [
+          "--payload",
+          wrongCandidatePayload,
+          "--version",
+          "0.1.0",
+          "--sha",
+          sha,
+          "--gh-bin",
+          ghForReceipt,
+          "--root",
+          fixture,
+          "--skip-npm",
+          "--skip-npx",
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(wrongCandidateRes.status).toBe(1)
+      expect(wrongCandidateRes.stderr).toMatch(/candidate_sha/i)
+
+      // Conflicting receipt tarball digests fail closed.
+      const wrongTarballPayload = makeReceiptDir("receipt-wrong-tarball", {
+        ...baseLiveReceipt,
+        tarball: {
+          file: "package.tgz",
+          sha512: "0".repeat(128),
+          shasum: tgzShasum,
+          bytes: readFileSync(tarballPath).length,
+        },
+      })
+      const wrongTarballRes = run(
+        READBACK,
+        [
+          "--payload",
+          wrongTarballPayload,
+          "--version",
+          "0.1.0",
+          "--sha",
+          sha,
+          "--gh-bin",
+          ghForReceipt,
+          "--root",
+          fixture,
+          "--skip-npm",
+          "--skip-npx",
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(wrongTarballRes.status).toBe(1)
+      expect(wrongTarballRes.stderr).toMatch(/tarball/i)
+
+      // Conflicting --public-tree-sha CLI flag against receipt public_mirror.tree_sha fails closed.
+      const treeFlagConflictRes = run(
+        READBACK,
+        [
+          "--payload",
+          receiptPayload,
+          "--version",
+          "0.1.0",
+          "--sha",
+          sha,
+          "--gh-bin",
+          ghForReceipt,
+          "--public-tree-sha",
+          "5".repeat(40),
+          "--skip-npm",
+          "--skip-npx",
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(treeFlagConflictRes.status).toBe(1)
+      expect(treeFlagConflictRes.stderr).toMatch(/--public-tree-sha.*conflicts.*public_mirror\.tree_sha/i)
+
+      // 5. Independent live-tip smoke (no --pinned-npx, no --public-sha, no receipt):
+      //    - Fails when public HEAD is broken or lacks newer PUBLIC_REPO_REQUIRED_* files.
+      //    - Fails when unversioned npx resolves 0.2.0 instead of 0.1.0.
+      //    - Passes when checking live 0.2.0 against clean public HEAD.
+      const ghLogHeadMissingNewer = join(work, "gh-head-missing-newer.log")
+      const ghHeadMissingNewerStub = writeHistoricalGhStub(
+        "gh-head-missing-newer.sh",
+        { headBroken: false, headMissingNewerWorkflow: true },
+        ghLogHeadMissingNewer,
+      )
+      const liveHeadMissingNewerRes = run(
+        READBACK,
+        [
+          "--version",
+          "0.2.0",
+          "--mode",
+          "non-attested",
+          "--expected-sha512",
+          newerSha512,
+          "--repo",
+          "owner/repo",
+          "--gh-bin",
+          ghHeadMissingNewerStub,
+          "--skip-npm",
+          "--skip-npx",
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(liveHeadMissingNewerRes.status).toBe(1)
+      expect(liveHeadMissingNewerRes.stderr).toMatch(/missing required files:.*triage-public-issues\.yml/i)
+      expect(readFileSync(ghLogHeadMissingNewer, "utf8")).toContain("repos/owner/repo/contents/.github/workflows")
+      const ghLogHeadBroken = join(work, "gh-head-broken.log")
+      const ghHeadBrokenStub = writeHistoricalGhStub("gh-head-broken.sh", { headBroken: true }, ghLogHeadBroken)
+      const liveHeadBrokenRes = run(
+        READBACK,
+        [
+          "--version",
+          "0.2.0",
+          "--mode",
+          "non-attested",
+          "--expected-sha512",
+          newerSha512,
+          "--repo",
+          "owner/repo",
+          "--npm-bin",
+          npmBin,
+          "--gh-bin",
+          ghHeadBrokenStub,
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(liveHeadBrokenRes.status).toBe(1)
+      expect(liveHeadBrokenRes.stderr).toMatch(/outside the allowlist/i)
+      expect(readFileSync(ghLogHeadBroken, "utf8")).toContain("repos/owner/repo/contents/")
+
+      const ghLogHeadClean = join(work, "gh-head-clean.log")
+      const ghHeadCleanStub = writeHistoricalGhStub("gh-head-clean.sh", { headBroken: false }, ghLogHeadClean)
+      const liveTipOldVerRes = run(
+        READBACK,
+        [
+          "--payload",
+          payload,
+          "--sha",
+          sha,
+          "--version",
+          "0.1.0",
+          "--repo",
+          "owner/repo",
+          "--npm-bin",
+          npmBin,
+          "--gh-bin",
+          ghHeadCleanStub,
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(liveTipOldVerRes.status).toBe(1)
+      expect(liveTipOldVerRes.stderr).toContain("npx --yes hmoc-steward-acp --version")
+
+      const liveTipCurrentRes = run(
+        READBACK,
+        [
+          "--version",
+          "0.2.0",
+          "--mode",
+          "non-attested",
+          "--expected-sha512",
+          newerSha512,
+          "--repo",
+          "owner/repo",
+          "--npm-bin",
+          npmBin,
+          "--gh-bin",
+          ghHeadCleanStub,
+        ],
+        REPO_ROOT,
+        stubEnv,
+      )
+      expect(liveTipCurrentRes.status, liveTipCurrentRes.stderr).toBe(0)
+      expect(readFileSync(ghLogHeadClean, "utf8")).toContain("repos/owner/repo/git/trees/HEAD?recursive=1")
+      expect(readFileSync(npxLog, "utf8")).toContain("NPX:--yes hmoc-steward-acp --version")
+    } finally {
+      rmSync(work, { recursive: true, force: true })
+    }
+  }, RELEASE_PIPELINE_TIMEOUT_MS)
+
+  it("release-gate-verify-npm-bin-and-uppercase-sha: verify honors --npm-bin for npm pack and publish normalizes uppercase 40-hex SHAs across manifest, --authorize-sha, and --tag-remote", () => {
+    const work = tempDir("rel16-npmbin-upper")
+    try {
+      const fixture = join(work, "repo")
+      const sha = makeFixtureRepo(fixture)
+      const upperSha = sha.toUpperCase()
+      const payload = join(work, "payload")
+      mkdirSync(payload, { recursive: true })
+      const manifestPath = join(payload, "manifest.json")
+      const tarballPath = join(payload, "package.tgz")
+      const envelope = passEvidenceFile(work, "envelope.json", sha)
+      const uat = passEvidenceFile(work, "uat.json", sha)
+
+      const npmLog = join(work, "verify-npm.log")
+      const customNpm = join(work, "custom-npm.sh")
+      writeFileSync(
+        customNpm,
+        `#!/bin/sh\necho "$*" >> ${JSON.stringify(npmLog)}\nexec npm "$@"\n`
+      )
+      execFileSync("chmod", ["+x", customNpm])
+
+      const gateRes = gate(
+        [
+          "verify",
+          "--sha",
+          sha,
+          "--root",
+          fixture,
+          "--npm-bin",
+          customNpm,
+          "--out",
+          manifestPath,
+          "--tarball",
+          tarballPath,
+          "--envelope",
+          envelope,
+          "--uat",
+          uat,
+          "--require-main",
+        ],
+        fixture
+      )
+      expect(gateRes.status, gateRes.stderr).toBe(0)
+      const logged = readFileSync(npmLog, "utf8")
+      expect(logged).toContain("pack --dry-run")
+      expect(logged).toContain("pack --pack-destination")
+
+      const bare = join(work, "remote-tags.git")
+      git(work, ["init", "--bare", "-b", "main", bare])
+      git(fixture, ["tag", "v0.1.0", sha])
+      git(fixture, ["push", bare, "refs/tags/v0.1.0"])
+
+      const stub404 = writeNpmStub(join(work, "stub404"))
+      const pubRes = gate(
+        [
+          "publish",
+          "--sha",
+          upperSha,
+          "--root",
+          fixture,
+          "--payload",
+          payload,
+          "--npm-bin",
+          stub404.bin,
+          "--authorize-sha",
+          upperSha,
+          "--tag-remote",
+          bare,
+          "--dry-run",
+        ],
+        fixture
+      )
+      expect(pubRes.status, pubRes.stderr).toBe(0)
+      expect(FORBIDDEN_PUBLIC_REPO_RE.test("skills")).toBe(true)
+      expect(FORBIDDEN_PUBLIC_REPO_RE.test("skills/hmoc-steward-acp-onboarding")).toBe(true)
+      expect(FORBIDDEN_PUBLIC_REPO_RE.test("skills/hmoc-steward-acp-onboarding/SKILL.md")).toBe(false)
+      expect(isForbiddenPublicTreeEntry({ path: "skills", type: "tree" })).toBe(false)
+      expect(isForbiddenPublicTreeEntry({ path: "skills/hmoc-steward-acp-onboarding", type: "tree" })).toBe(false)
+      expect(isForbiddenPublicTreeEntry({ path: "skills", type: "blob" })).toBe(true)
+      expect(isForbiddenPublicTreeEntry({ path: "skills/hmoc-steward-acp-onboarding", type: "blob" })).toBe(true)
+      expect(isForbiddenPublicTreeEntry({ path: "skills/system", type: "tree" })).toBe(true)
+
+      // Uppercase --sha verifies payload readback case-insensitively end to end.
+      const upperReadbackRes = run(
+        READBACK,
+        ["--payload", payload, "--version", "0.1.0", "--sha", upperSha],
+        REPO_ROOT,
+      )
+      expect(upperReadbackRes.status, upperReadbackRes.stderr).toBe(0)
+
+      // --root without any external readback flag in --payload mode fails cleanly with exit 2.
+      const payloadOnlyRootRes = run(
+        READBACK,
+        ["--payload", payload, "--version", "0.1.0", "--sha", sha, "--root", fixture],
+        REPO_ROOT,
+      )
+      expect(payloadOnlyRootRes.status).toBe(2)
+      expect(payloadOnlyRootRes.stderr).toContain(
+        "--root requires an external public-repo readback flag such as --repo or --public-sha",
+      )
+    } finally {
+      rmSync(work, { recursive: true, force: true })
     }
   }, RELEASE_PIPELINE_TIMEOUT_MS)
 })

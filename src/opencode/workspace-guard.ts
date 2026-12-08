@@ -75,7 +75,7 @@ const isContainedWithCase = (directory: string, target: string, platform: string
 // Fail closed: only a Windows target folds case by platform identity. A darwin
 // volume may be case-sensitive (`/Volumes/CS/APP` vs `/Volumes/CS/app`), so the
 // guard probes the real volume instead of assuming macOS folds.
-export const isContainedInWorkspace = (directory: string, target: string, platform: string): boolean =>
+const isContainedInWorkspace = (directory: string, target: string, platform: string): boolean =>
   isContainedWithCase(directory, target, platform, isWindowsPlatform(platform))
 
 const safeFileUriToPath = (resource: string, platform: string): string | undefined => {
@@ -97,7 +97,7 @@ const swapFirstAsciiCaseInBasename = (dirPath: string, p: ReturnType<typeof path
   return undefined
 }
 
-export const resolveCanonicalFsTarget = async (input: CanonicalFsTargetInput & { readonly platform: string }): Promise<string> => {
+const resolveCanonicalFsTarget = async (input: CanonicalFsTargetInput & { readonly platform: string }): Promise<string> => {
   const path = pathFor(input.platform)
   const io = input.io ?? defaultIo
   let current = path.resolve(normalizePathSlashes(input.absolute, input.platform))

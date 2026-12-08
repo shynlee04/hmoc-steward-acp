@@ -56,7 +56,7 @@ export const selectedPermission = (optionId: string): CanonicalPermissionOutcome
 
 export const cancelledPermission = (): CanonicalPermissionOutcome => ({ outcome: "cancelled" })
 
-export const permissionOptionById = (
+const permissionOptionById = (
   request: CanonicalPermissionRequest,
   optionId: string,
 ): CanonicalPermissionOption => {

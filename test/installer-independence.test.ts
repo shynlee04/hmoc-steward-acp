@@ -13,6 +13,15 @@ import { devinProfile, REGISTERED_PROFILES, RUNTIME_PROFILES } from "../src/harn
 import { INSTALLER_TIMEOUT_MS } from "./support/timeouts"
 
 const INSTALLER = fileURLToPath(new URL("../bin/hmoc-steward-acp.mjs", import.meta.url))
+const readPackageVersion = (): string => {
+  const raw: unknown = JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"))
+  const version = typeof raw === "object" && raw !== null ? Reflect.get(raw, "version") : undefined
+  if (typeof version !== "string" || version.trim() === "") {
+    throw new Error("package.json version must be a non-empty string")
+  }
+  return version
+}
+const PKG_VERSION = readPackageVersion()
 const AGY_CMD = process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par"
 const HAS_MANAGED_AGY_MANIFEST = antigravityProfile.launch.managedManifest?.(process.platform, process.arch) !== undefined
 // The frozen internal plugin registration id (src/delegation/server.ts
@@ -146,7 +155,7 @@ describe("REL-01 installer", () => {
       bugs: { url: string }
     }
     expect(pkg.name).toBe("hmoc-steward-acp")
-    expect(pkg.version).toBe("0.7.1")
+    expect(pkg.version).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/)
     expect(pkg.bin).toEqual({ "hmoc-steward-acp": "bin/hmoc-steward-acp.mjs" })
     expect(pkg.repository.url).toBe("git+https://github.com/shynlee04/hmoc-steward-acp.git")
     expect(pkg.homepage).toBe("https://github.com/shynlee04/hmoc-steward-acp#readme")
@@ -202,14 +211,14 @@ describe("REL-01 installer", () => {
     }
   }, INSTALLER_TIMEOUT_MS)
 
-  test("installer-version-flag: --version prints 0.7.1 and exits 0 before any prerequisite check", () => {
+  test("installer-version-flag: --version prints package.json version and exits 0 before any prerequisite check", () => {
     const f = fixture("version")
     try {
       // PATH holds nothing at all — no opencode, no devin — so any prerequisite
       // work before the flag would fail the run.
       const r = run(["--version"], envFor(f))
       expect(r.code).toBe(0)
-      expect(r.out.trim()).toBe("0.7.1")
+      expect(r.out.trim()).toBe(PKG_VERSION)
     } finally {
       f.cleanup()
     }
@@ -473,6 +482,9 @@ describe("REL-01 installer", () => {
     for (const profile of REGISTERED_PROFILES) {
       const spec = fold.HARNESS_ACP_RESOLUTION[profile.id]
       expect(spec, profile.id).toBeDefined()
+      if (spec !== undefined) {
+        expect(Reflect.get(spec, "precedence"), `${profile.id} precedence`).toBe(profile.launch.precedence)
+      }
       expect(spec?.envOverride).toBe(profile.launch.envOverride)
       expect(spec?.envOverrideAliases ?? []).toEqual(profile.launch.envOverrideAliases ?? [])
       expect(spec?.optionBin).toBe(profile.options.bin ?? null)
@@ -558,6 +570,75 @@ describe("REL-01 installer", () => {
     }
   }, INSTALLER_TIMEOUT_MS)
 
+  test("installer-binary-precedence-parity: Devin prefers harnesses.devin.bin over DEVIN_BIN while Antigravity prefers AGY_ACP_BIN over harnesses.antigravity.bin, still failing closed on any invalid claim", () => {
+    const f = fixture("precedence")
+    try {
+      opencodeStub(f.bin)
+      const envDevin = exe(f.root, "env-devin")
+      const optDevin = exe(f.root, "opt-devin")
+      const envAgy = exe(f.root, "env-agy")
+      const optAgy = exe(f.root, "opt-agy")
+      const missing = join(f.root, "absent-bin")
+      const config = join(f.project, "opencode.json")
+
+      writeFileSync(
+        config,
+        JSON.stringify({
+          plugins: [
+            {
+              package: "hmoc-steward-acp",
+              options: {
+                harnesses: {
+                  devin: { bin: optDevin },
+                  antigravity: { bin: optAgy },
+                },
+              },
+            },
+          ],
+        }),
+      )
+      const bothValid = run(["--check", "--project", f.project], envFor(f, { DEVIN_BIN: envDevin, AGY_ACP_BIN: envAgy }))
+      expect(bothValid.code, bothValid.err).toBe(0)
+      expect(bothValid.out).toContain(`devin ${optDevin}`)
+      expect(bothValid.out).not.toContain(`devin ${envDevin}`)
+      expect(bothValid.out).toContain(`antigravity ${envAgy}`)
+      expect(bothValid.out).not.toContain(`antigravity ${optAgy}`)
+
+      // Even when the higher-precedence claim is valid, an invalid lower-precedence claim still fails closed.
+      const badLowerDevinEnv = run(
+        ["--check", "--project", f.project],
+        envFor(f, { DEVIN_BIN: missing, AGY_ACP_BIN: envAgy }),
+      )
+      expect(badLowerDevinEnv.code).toBe(2)
+      expect(badLowerDevinEnv.err).toContain("DEVIN_BIN")
+
+      writeFileSync(
+        config,
+        JSON.stringify({
+          plugins: [
+            {
+              package: "hmoc-steward-acp",
+              options: {
+                harnesses: {
+                  devin: { bin: optDevin },
+                  antigravity: { bin: missing },
+                },
+              },
+            },
+          ],
+        }),
+      )
+      const badLowerAgyOpt = run(
+        ["--check", "--project", f.project],
+        envFor(f, { DEVIN_BIN: envDevin, AGY_ACP_BIN: envAgy }),
+      )
+      expect(badLowerAgyOpt.code).toBe(2)
+      expect(badLowerAgyOpt.err).toContain("harnesses.antigravity.bin")
+    } finally {
+      f.cleanup()
+    }
+  }, INSTALLER_TIMEOUT_MS)
+
   test("installer-local-path-claims: a path entry resolving to this plugin gets fail-closed claim validation and satisfies detection", () => {
     const f = fixture("local-claims")
     try {
@@ -566,7 +647,7 @@ describe("REL-01 installer", () => {
       const agyExe = exe(f.root, AGY_CMD)
       const ourBuild = join(f.root, "ourbuild")
       mkdirSync(ourBuild)
-      writeFileSync(join(ourBuild, "package.json"), JSON.stringify({ name: "hmoc-steward-acp", version: "0.7.1" }))
+      writeFileSync(join(ourBuild, "package.json"), JSON.stringify({ name: "hmoc-steward-acp", version: PKG_VERSION }))
       const config = join(f.project, "opencode.json")
       const missing = join(f.root, "absent-agy")
       const dir = join(f.root, "a-directory")
@@ -1213,6 +1294,7 @@ describe("REL-01 installer", () => {
       expect(r.out).not.toMatch(/session reload/i)
       expect(r.out).not.toMatch(/reload your OpenCode session/i)
       expect(r.out).toContain("unwatched local dependencies")
+      expect(r.out).toContain("cursor (`grok login` / `cursor-agent login`)")
       expect(r.out).not.toMatch(/restart OpenCode/i)
     } finally {
       f.cleanup()

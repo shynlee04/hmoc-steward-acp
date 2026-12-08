@@ -188,7 +188,7 @@ export const bridgeFinishEmit = async (
     // or the actionable grammar failure — never the nonce, never the text.
     const [note, finish] = emit.parts
     const noteId = `text-${turn.sent.turn}-bridge-note`
-    return [
+    const parts: readonly LanguageModelV3StreamPart[] = [
       { type: "text-start", id: noteId },
       { type: "text-delta", id: noteId, delta: note.text },
       { type: "text-end", id: noteId },
@@ -198,7 +198,8 @@ export const bridgeFinishEmit = async (
         usage: finish.usage ?? emptyUsage(),
         ...(finish.providerMetadata === undefined ? {} : { providerMetadata: finish.providerMetadata }),
       },
-    ] as readonly LanguageModelV3StreamPart[]
+    ]
+    return parts
   }
   if (emit.kind !== "emit" || admission.kind !== "admitted") return undefined
   index.consume(admission.directive.nonce)
@@ -211,18 +212,18 @@ export const bridgeFinishEmit = async (
   })
   return emit.parts.map((part): LanguageModelV3StreamPart =>
     part.type === "tool-call"
-      ? ({
+      ? {
           type: "tool-call",
           toolCallId: part.toolCallId,
           toolName: part.toolName,
           input: JSON.stringify(part.input),
           ...(part.providerMetadata === undefined ? {} : { providerMetadata: part.providerMetadata }),
-        } as LanguageModelV3StreamPart)
-      : ({
+        }
+      : {
           type: "finish",
           finishReason: part.finishReason,
           usage: part.usage ?? emptyUsage(),
           ...(part.providerMetadata === undefined ? {} : { providerMetadata: part.providerMetadata }),
-        } as LanguageModelV3StreamPart),
+        },
   )
 }

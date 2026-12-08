@@ -56,8 +56,12 @@ export const asInputRecord = (raw: unknown): Record<string, unknown> | undefined
   }
 }
 
-export const opt = <K extends string, V>(key: K, value: V | undefined): Partial<Record<K, V>> =>
-  value === undefined ? {} : ({ [key]: value } as Partial<Record<K, V>>)
+const opt = <K extends string, V>(key: K, value: V | undefined): Partial<Record<K, V>> => {
+  if (value === undefined) return {}
+  const out: Partial<Record<K, V>> = {}
+  out[key] = value
+  return out
+}
 
 const stepMarker = (status: string | undefined): string => {
   const norm = (status ?? "").trim().toLowerCase()

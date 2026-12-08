@@ -7788,6 +7788,42 @@ describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => 
     expect(bindingAt(store, CHILD)?.freebuffSession).toBeUndefined()
   })
 
+  test("readSessionBindingDocument decodes valid freebuffSession while stripping wallet keys and fails corrupt on malformed fields", () => {
+    const baseRow = {
+      version: 1,
+      childSessionID: CHILD,
+      foreignSessionID: "fb-decode-1",
+      harness: "freebuff",
+      turn: 1,
+      phase: "acknowledged",
+      digest: "digest-1",
+      sentText: "task",
+      consumedInputs: [],
+      foreignAck: { turn: 1, stopReason: "end_turn" },
+    }
+    const valid = readSessionBindingDocument({
+      ...baseRow,
+      freebuffSession: { ...FB_OBS, freebucks: { balance: 7 }, walletAddress: "0xdead" },
+    })
+    expect(valid.kind).toBe("ok")
+    if (valid.kind !== "ok" || valid.binding.kind !== "owned-trajectory") return
+    expect(valid.binding.freebuffSession).toEqual(FB_OBS)
+
+    for (const malformed of [
+      { ...FB_OBS, instanceId: "" },
+      { ...FB_OBS, status: "entitled-platinum" },
+      { ...FB_OBS, observedAt: "not-a-date" },
+      { ...FB_OBS, admittedAt: 123 },
+      { ...FB_OBS, expiresAt: "not-a-date" },
+      { ...FB_OBS, remainingMs: "soon" },
+      { ...FB_OBS, model: 42 },
+      "freebuff/session",
+      null,
+    ]) {
+      expect(readSessionBindingDocument({ ...baseRow, freebuffSession: malformed })).toEqual({ kind: "corrupt" })
+    }
+  })
+
   test("M-F1b: cold-restart catalog evidence stays child-scoped — C's rows never drive A's inspection or switch verdict", async () => {
     const dir = mkdtempSync(join(tmpdir(), "nd-evidence-"))
     dirs.push(dir)

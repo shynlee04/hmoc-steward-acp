@@ -54,22 +54,29 @@ export interface BridgeNonceIndex {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
+const BRIDGE_CAPABILITY_SET: ReadonlySet<string> = new Set(BRIDGE_CAPABILITIES)
+
+const isBridgeCapability = (value: unknown): value is BridgeCapability =>
+  typeof value === "string" && BRIDGE_CAPABILITY_SET.has(value)
+
+const isStringArray = (value: unknown): value is readonly string[] =>
+  Array.isArray(value) && value.every((entry) => typeof entry === "string")
+
 export const readGrantRecord = (value: unknown): BridgeGrantRecord | undefined => {
   if (!isRecord(value)) return undefined
   if (value.enabled !== true) return undefined
   if (typeof value.nonce !== "string" || value.nonce === "") return undefined
-  if (!Array.isArray(value.allowedTargets) || !value.allowedTargets.every((t) => typeof t === "string")) return undefined
+  const allowedTargets = value.allowedTargets
+  if (!isStringArray(allowedTargets)) return undefined
   const capabilities = !Array.isArray(value.capabilities)
     ? undefined
-    : value.capabilities.filter(
-      (capability): capability is BridgeCapability => (BRIDGE_CAPABILITIES as readonly string[]).includes(capability as string),
-    )
+    : value.capabilities.filter(isBridgeCapability)
   const scope: BridgeGrantScope | undefined =
     value.scope === "all" || value.scope === "same-provider" ? value.scope : undefined
   return {
     enabled: true,
     nonce: value.nonce,
-    allowedTargets: value.allowedTargets as readonly string[],
+    allowedTargets,
     ...(scope === undefined ? {} : { scope }),
     ...(typeof value.issuedAt === "number" ? { issuedAt: value.issuedAt } : {}),
     ...(typeof value.expiresAt === "number" ? { expiresAt: value.expiresAt } : {}),

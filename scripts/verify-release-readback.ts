@@ -49,6 +49,12 @@
 //
 // Options:
 //   --sha <40-hex>            Expected private candidate commit SHA
+//   --public-sha <40-hex>     Pin GitHub public-repo readback to exact commit SHA
+//   --public-tree-sha <40-hex> Expected root tree SHA for --public-sha
+//   --pinned-npx              Run version-pinned `npx --yes <pkg>@<version> --version`
+//                             for historical/non-latest readback
+//   --root <dir>              Optional private source repo root; with --sha and
+//                             --public-sha, also checks exact (path, blob, mode) parity
 //   --version <x.y.z>         Expected package version (required for payload,
 //                             npm and npx readback; pass the candidate's
 //                             version explicitly)
@@ -96,16 +102,25 @@ import {
   type PlatformIo,
 } from "../src/cross-os-platform.mjs"
 import {
+  assertPublicTreeProjectionParity,
+  computeCandidatePublicProjection,
+  FORBIDDEN_PUBLIC_REPO_RE,
   GATE_KEYS,
+  GateExit,
   isCleanNpmNotFound,
+  isForbiddenPublicTreeEntry,
+  publishReceiptSchema,
   releaseManifestSchema,
   manifestAttestationPolicy,
   shaHex,
   semver,
   type AttestationPolicy,
   type CmdResult,
+  type PublishReceipt,
   type ReleaseManifest,
 } from "./release-gate"
+
+export { FORBIDDEN_PUBLIC_REPO_RE }
 
 class ReadbackExit extends Error {
   readonly code: 1 | 2
@@ -131,7 +146,10 @@ Verifies release payload integrity and external distribution readbacks:
   envelope and UAT states) to be "pass"
 - GitHub readback: the public repository must match the public-source-manifest-v3
   allowlist across root, docs/, scripts/, .github/workflows/, and recursive
-  git/trees/HEAD?recursive=1 (failing closed on truncation or forbidden paths)
+  git/trees/HEAD?recursive=1 (failing closed on truncation or forbidden paths);
+  pass --public-sha (and optional --public-tree-sha / --root) or include
+  publish-receipt.json in --payload to pin historical readback to an exact
+  public commit and tree instead of moving HEAD
 - npm readback: registry version + dist.shasum + dist.integrity, plus — when
   the effective mode is attested — a real sigstore provenance attestation
   verified via official sigstore.verify (issuer
@@ -141,7 +159,9 @@ Verifies release payload integrity and external distribution readbacks:
   sha512 on the same entry — plain registry signatures are not provenance
 - --assert-package-exists: npm registry presence probe; a 404 is a hard
   first-publish bootstrap STOP (exit 1)
-- npx readback: isolated npx execution of the documented package name prints exactly the expected version
+- npx readback: isolated npx execution of the documented package name prints
+  exactly the expected version (add --pinned-npx to run <pkg>@<version> for
+  historical/non-latest readback)
 - --registry-wait-ms/--registry-poll-ms: bounded retry of the npm row fetch while
   the registry reports a clean E404 (post-publish propagation lag); other
   failures are immediate and a resolved row is still checked fully. Default 0
@@ -160,6 +180,10 @@ function printHelpAndExit(code: number): never {
 
 const KNOWN_FLAGS = new Set([
   "sha",
+  "public-sha",
+  "public-tree-sha",
+  "pinned-npx",
+  "root",
   "version",
   "package",
   "repo",
@@ -184,6 +208,7 @@ const KNOWN_FLAGS = new Set([
   "skip-npx",
 ])
 const BOOLEAN_FLAGS = new Set([
+  "pinned-npx",
   "require-promoted",
   "assert-package-exists",
   "skip-github",
@@ -453,6 +478,66 @@ function locateManifest(payloadDir: string, version: string): string {
   fail1(`manifest.json not found in ${payloadDir}`)
 }
 
+function locatePublishReceipt(payloadDir: string, version: string): string | undefined {
+  for (const candidate of [
+    join(payloadDir, "publish-receipt.json"),
+    join(payloadDir, "release", version, "publish-receipt.json"),
+  ]) {
+    if (existsSync(candidate)) return candidate
+  }
+  return undefined
+}
+
+function readVerifiedPublishReceipt(opts: {
+  payloadDir: string
+  expectedVersion: string
+  expectedPkg: string
+  manifest: ReleaseManifest
+}): PublishReceipt | undefined {
+  const receiptPath = locatePublishReceipt(opts.payloadDir, opts.expectedVersion)
+  if (receiptPath === undefined) return undefined
+  let raw: unknown
+  try {
+    raw = JSON.parse(readFileSync(receiptPath, "utf8"))
+  } catch (err) {
+    fail1(`failed to parse ${receiptPath}: ${err}`)
+  }
+  const parsed = publishReceiptSchema.safeParse(raw)
+  if (!parsed.success) {
+    fail1(`publish-receipt schema validation failed: ${parsed.error.message}`)
+  }
+  const receipt = parsed.data
+  if (receipt.dry_run) {
+    fail1("publish-receipt.json records dry_run: true — refusing dry-run receipt for external readback")
+  }
+  if (receipt.package.name !== opts.expectedPkg || receipt.package.version !== opts.expectedVersion) {
+    fail1(
+      `publish-receipt package ${receipt.package.name}@${receipt.package.version} does not match expected ${opts.expectedPkg}@${opts.expectedVersion}`
+    )
+  }
+  if (receipt.candidate_sha.toLowerCase() !== opts.manifest.candidate_sha.toLowerCase()) {
+    fail1(
+      `publish-receipt candidate_sha ${receipt.candidate_sha} conflicts with manifest candidate_sha ${opts.manifest.candidate_sha}`
+    )
+  }
+  if (
+    receipt.authorize_sha === undefined ||
+    receipt.authorize_sha.toLowerCase() !== opts.manifest.candidate_sha.toLowerCase()
+  ) {
+    fail1(
+      `publish-receipt authorize_sha ${receipt.authorize_sha ?? "(missing)"} does not match manifest candidate_sha ${opts.manifest.candidate_sha}`
+    )
+  }
+  if (
+    receipt.tarball.sha512 !== opts.manifest.tarball.sha512 ||
+    receipt.tarball.shasum !== opts.manifest.tarball.shasum ||
+    receipt.tarball.bytes !== opts.manifest.tarball.bytes
+  ) {
+    fail1("publish-receipt tarball digests conflict with manifest tarball")
+  }
+  return receipt
+}
+
 export function verifyPayload(opts: {
   payloadDir: string
   expectedVersion: string
@@ -479,7 +564,7 @@ export function verifyPayload(opts: {
   if (manifest.package.version !== opts.expectedVersion) {
     fail1(`package version mismatch: expected ${opts.expectedVersion}, got ${manifest.package.version}`)
   }
-  if (opts.expectedSha && manifest.candidate_sha !== opts.expectedSha) {
+  if (opts.expectedSha && manifest.candidate_sha.toLowerCase() !== opts.expectedSha.toLowerCase()) {
     fail1(
       `candidate SHA mismatch: expected ${opts.expectedSha}, got ${manifest.candidate_sha}`
     )
@@ -596,54 +681,102 @@ export const PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL = new Map<string, "file" | "d
   ["SKILL.md", "file"],
 ])
 
-export const FORBIDDEN_PUBLIC_REPO_RE =
-  /^(?:\.(?:publicignore|planning|audit|agents|opencode|obsidian|claude|codex|cursor|devin|copilot|augment|bob|crush|iflow|kiro|qoder|roo|trae|windsurf|zcode|hivemind-extracted|local-builds|worktree)|copilot|legacy|prototypes|verify-journeys|vendor|release|node_modules|dist|private)(?:\/|$)|^skills\/(?!hmoc-steward-acp-onboarding(?:\/SKILL\.md)?$)|^docs\/(?:owner-notes|agents|acp|antigravity|freebuff|teach-me|vi)(?:\/|$)|^docs\/hosted-cli\.md$|(?:^|\/)(?:AGENTS|GLOSSARY)\.md$|(?:^|\/)\.DS_Store$|^(?:CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|opencode\.jsonc?|skills-lock\.json|delta-install\.sh)$|^scripts\/(?:sync-public\.sh|fetch-devin-acp-docs\.ts|antigravity-acp-1\.4\.0-receipt\.json|check-upstream-versions\.ts)$|^\.github\/workflows\/(?:release-.*\.yml|nightly-upstream-alignment\.yml)$|^session-|^(?:Obsidian Plugins\.canvas|Pasted image .*\.png|The Hivemind Ecosystem and Hierarchy\.md|The trajectory\.md|Untitled\.base|about-custom-tools\.md|guidelines-to-custom-tools\.md|hivemind-steward-oc-devin-dev\.code-workspace)$|\.log$/
-
 const ghContentsEntrySchema = z.object({
   name: z.string().min(1),
   type: z.string().min(1),
 })
 const ghContentsSchema = z.array(ghContentsEntrySchema)
 
+const ghGitCommitSchema = z.object({
+  sha: shaHex,
+  tree: z.object({ sha: shaHex }),
+})
+
 const ghGitTreeSchema = z.object({
+  sha: z.string().optional(),
   truncated: z.boolean(),
   tree: z.array(
     z.object({
       path: z.string().min(1),
       type: z.string().min(1),
       mode: z.string().optional(),
+      sha: z.string().optional(),
     })
   ),
 })
 
-function ghContents(repo: string, path: string, ghBin: string): z.infer<typeof ghContentsSchema> {
-  const res = runCmd(ghBin, ["api", `repos/${repo}/contents/${path}`], ghEnv())
+function ghContents(
+  repo: string,
+  path: string,
+  ghBin: string,
+  ref?: string
+): z.infer<typeof ghContentsSchema> {
+  const endpoint =
+    ref === undefined
+      ? `repos/${repo}/contents/${path}`
+      : path === ""
+        ? `repos/${repo}/contents?ref=${ref}`
+        : `repos/${repo}/contents/${path}?ref=${ref}`
+  const res = runCmd(ghBin, ["api", endpoint], ghEnv())
   if (res.status !== 0) {
-    fail1(`gh api repos/${repo}/contents/${path} failed: ${(res.stderr || res.stdout).trim()}`)
+    fail1(`gh api ${endpoint} failed: ${(res.stderr || res.stdout).trim()}`)
   }
   let raw: unknown
   try {
     raw = JSON.parse(res.stdout)
   } catch {
-    fail1(`gh api returned non-JSON output for repos/${repo}/contents/${path}`)
+    fail1(`gh api returned non-JSON output for ${endpoint}`)
   }
   const parsed = ghContentsSchema.safeParse(raw)
   if (!parsed.success) {
-    fail1(`gh api contents listing for ${path} failed schema validation`)
+    fail1(`gh api contents listing for ${path || "/"} failed schema validation`)
   }
   return parsed.data
 }
 
-function ghGitTree(repo: string, ghBin: string): z.infer<typeof ghGitTreeSchema> {
-  const res = runCmd(ghBin, ["api", `repos/${repo}/git/trees/HEAD?recursive=1`], ghEnv())
+function ghGitCommit(
+  repo: string,
+  commitSha: string,
+  ghBin: string
+): z.infer<typeof ghGitCommitSchema> {
+  const endpoint = `repos/${repo}/git/commits/${commitSha}`
+  const res = runCmd(ghBin, ["api", endpoint], ghEnv())
   if (res.status !== 0) {
-    fail1(`gh api repos/${repo}/git/trees/HEAD?recursive=1 failed: ${(res.stderr || res.stdout).trim()}`)
+    fail1(`gh api ${endpoint} failed: ${(res.stderr || res.stdout).trim()}`)
   }
   let raw: unknown
   try {
     raw = JSON.parse(res.stdout)
   } catch {
-    fail1(`gh api returned non-JSON output for repos/${repo}/git/trees/HEAD?recursive=1`)
+    fail1(`gh api returned non-JSON output for ${endpoint}`)
+  }
+  const parsed = ghGitCommitSchema.safeParse(raw)
+  if (!parsed.success) {
+    fail1(`gh api ${endpoint} failed schema validation`)
+  }
+  if (parsed.data.sha.toLowerCase() !== commitSha.toLowerCase()) {
+    fail1(
+      `public repository ${repo} commit mismatch: expected ${commitSha}, got ${parsed.data.sha}`
+    )
+  }
+  return parsed.data
+}
+
+function ghGitTree(
+  repo: string,
+  ghBin: string,
+  treeRef: string = "HEAD"
+): z.infer<typeof ghGitTreeSchema> {
+  const endpoint = `repos/${repo}/git/trees/${treeRef}?recursive=1`
+  const res = runCmd(ghBin, ["api", endpoint], ghEnv())
+  if (res.status !== 0) {
+    fail1(`gh api ${endpoint} failed: ${(res.stderr || res.stdout).trim()}`)
+  }
+  let raw: unknown
+  try {
+    raw = JSON.parse(res.stdout)
+  } catch {
+    fail1(`gh api returned non-JSON output for ${endpoint}`)
   }
   const parsed = ghGitTreeSchema.safeParse(raw)
   if (!parsed.success) {
@@ -656,9 +789,10 @@ function verifyExactPublicDir(
   repo: string,
   subpath: string,
   requiredFiles: ReadonlySet<string>,
-  ghBin: string
+  ghBin: string,
+  ref?: string
 ): void {
-  const entries = ghContents(repo, subpath, ghBin)
+  const entries = ghContents(repo, subpath, ghBin, ref)
   const names = new Set(entries.map((e) => e.name))
   const extra = entries.filter((e) => !requiredFiles.has(e.name) || e.type !== "file")
   if (extra.length > 0) {
@@ -676,9 +810,10 @@ function verifyTypedPublicDir(
   repo: string,
   subpath: string,
   requiredEntries: ReadonlyMap<string, "file" | "dir">,
-  ghBin: string
+  ghBin: string,
+  ref?: string
 ): void {
-  const entries = ghContents(repo, subpath, ghBin)
+  const entries = ghContents(repo, subpath, ghBin, ref)
   const names = new Set(entries.map((e) => e.name))
   const extra = entries.filter((e) => !requiredEntries.has(e.name))
   if (extra.length > 0) {
@@ -705,50 +840,97 @@ function verifyTypedPublicDir(
  * validates root, docs/, scripts/, .github/, .github/workflows/, skills/,
  * skills/hmoc-steward-acp-onboarding/, and the recursive git tree (failing
  * closed on truncation, symlinks/gitlinks, or forbidden paths).
+ *
+ * When `publicSha` is supplied, pins every GitHub API read to that commit and
+ * its resolved root tree SHA (`expectedTreeSha` binding) rather than moving
+ * `HEAD`. When `publicSha`, `candidateRoot`, and `candidateSha` are all
+ * supplied, exact candidate projection parity (`computeCandidatePublicProjection`
+ * + `assertPublicTreeProjectionParity`) replaces the current-HEAD
+ * `PUBLIC_REPO_REQUIRED_*` directory checks so historical readback remains
+ * stable across manifest evolution.
  */
-export function verifyPublicRepo(opts: { repo: string; ghBin: string }): void {
-  const root = ghContents(opts.repo, "", opts.ghBin)
-  const rootNames = new Set(root.map((e) => e.name))
-  const extraRoot = root.filter((e) => !PUBLIC_REPO_REQUIRED_ROOT.has(e.name))
-  if (extraRoot.length > 0) {
-    fail1(
-      `public repository ${opts.repo} root carries entries outside the allowlist: ${extraRoot.map((e) => e.name).join(", ")}`
+export function verifyPublicRepo(opts: {
+  repo: string
+  ghBin: string
+  publicSha?: string
+  expectedTreeSha?: string
+  candidateRoot?: string
+  candidateSha?: string
+}): void {
+  const { publicSha, candidateRoot, candidateSha } = opts
+  let treeRef = "HEAD"
+  if (publicSha !== undefined) {
+    const commit = ghGitCommit(opts.repo, publicSha, opts.ghBin)
+    if (
+      opts.expectedTreeSha !== undefined &&
+      commit.tree.sha.toLowerCase() !== opts.expectedTreeSha.toLowerCase()
+    ) {
+      fail1(
+        `public repository ${opts.repo} commit ${publicSha} tree ${commit.tree.sha} does not match expected tree ${opts.expectedTreeSha}`
+      )
+    }
+    treeRef = commit.tree.sha
+  }
+
+  const hasExactCandidateParity =
+    publicSha !== undefined && candidateRoot !== undefined && candidateSha !== undefined
+
+  if (!hasExactCandidateParity) {
+    const ref = publicSha
+    const root = ghContents(opts.repo, "", opts.ghBin, ref)
+    const rootNames = new Set(root.map((e) => e.name))
+    const extraRoot = root.filter((e) => !PUBLIC_REPO_REQUIRED_ROOT.has(e.name))
+    if (extraRoot.length > 0) {
+      fail1(
+        `public repository ${opts.repo} root carries entries outside the allowlist: ${extraRoot.map((e) => e.name).join(", ")}`
+      )
+    }
+    const missingRoot = [...PUBLIC_REPO_REQUIRED_ROOT.keys()].filter((n) => !rootNames.has(n))
+    if (missingRoot.length > 0) {
+      fail1(`public repository ${opts.repo} is missing required root entries: ${missingRoot.join(", ")}`)
+    }
+    for (const entry of root) {
+      const expected = PUBLIC_REPO_REQUIRED_ROOT.get(entry.name)
+      if (expected && entry.type !== expected) {
+        fail1(`public repository ${opts.repo}: ${entry.name} is a ${entry.type}, expected ${expected}`)
+      }
+    }
+    verifyExactPublicDir(opts.repo, "docs", PUBLIC_REPO_REQUIRED_DOCS, opts.ghBin, ref)
+    verifyExactPublicDir(opts.repo, "scripts", PUBLIC_REPO_REQUIRED_SCRIPTS, opts.ghBin, ref)
+    verifyTypedPublicDir(opts.repo, ".github", PUBLIC_REPO_REQUIRED_GITHUB, opts.ghBin, ref)
+    verifyExactPublicDir(opts.repo, ".github/workflows", PUBLIC_REPO_REQUIRED_WORKFLOWS, opts.ghBin, ref)
+    verifyExactPublicDir(
+      opts.repo,
+      ".github/ISSUE_TEMPLATE",
+      PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES,
+      opts.ghBin,
+      ref,
+    )
+    verifyTypedPublicDir(opts.repo, "skills", PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR, opts.ghBin, ref)
+    verifyTypedPublicDir(
+      opts.repo,
+      "skills/hmoc-steward-acp-onboarding",
+      PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL,
+      opts.ghBin,
+      ref,
     )
   }
-  const missingRoot = [...PUBLIC_REPO_REQUIRED_ROOT.keys()].filter((n) => !rootNames.has(n))
-  if (missingRoot.length > 0) {
-    fail1(`public repository ${opts.repo} is missing required root entries: ${missingRoot.join(", ")}`)
-  }
-  for (const entry of root) {
-    const expected = PUBLIC_REPO_REQUIRED_ROOT.get(entry.name)
-    if (expected && entry.type !== expected) {
-      fail1(`public repository ${opts.repo}: ${entry.name} is a ${entry.type}, expected ${expected}`)
-    }
-  }
-  verifyExactPublicDir(opts.repo, "docs", PUBLIC_REPO_REQUIRED_DOCS, opts.ghBin)
-  verifyExactPublicDir(opts.repo, "scripts", PUBLIC_REPO_REQUIRED_SCRIPTS, opts.ghBin)
-  verifyTypedPublicDir(opts.repo, ".github", PUBLIC_REPO_REQUIRED_GITHUB, opts.ghBin)
-  verifyExactPublicDir(opts.repo, ".github/workflows", PUBLIC_REPO_REQUIRED_WORKFLOWS, opts.ghBin)
-  verifyExactPublicDir(
-    opts.repo,
-    ".github/ISSUE_TEMPLATE",
-    PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES,
-    opts.ghBin,
-  )
-  verifyTypedPublicDir(opts.repo, "skills", PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR, opts.ghBin)
-  verifyTypedPublicDir(
-    opts.repo,
-    "skills/hmoc-steward-acp-onboarding",
-    PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL,
-    opts.ghBin
-  )
 
-  const recursive = ghGitTree(opts.repo, opts.ghBin)
+  const recursive = ghGitTree(opts.repo, opts.ghBin, treeRef)
+  if (
+    publicSha !== undefined &&
+    recursive.sha !== undefined &&
+    recursive.sha.toLowerCase() !== treeRef.toLowerCase()
+  ) {
+    fail1(
+      `public repository ${opts.repo} recursive git tree SHA mismatch: expected ${treeRef}, got ${recursive.sha}`
+    )
+  }
   if (recursive.truncated) {
     fail1(`public repository ${opts.repo} recursive git tree is truncated; refusing unverified boundary`)
   }
   const forbiddenPaths = recursive.tree
-    .filter((entry) => FORBIDDEN_PUBLIC_REPO_RE.test(entry.path))
+    .filter((entry) => isForbiddenPublicTreeEntry(entry))
     .map((entry) => entry.path)
   if (forbiddenPaths.length > 0) {
     fail1(
@@ -762,6 +944,27 @@ export function verifyPublicRepo(opts: { repo: string; ghBin: string }): void {
     fail1(
       `public repository ${opts.repo} recursive tree contains non-regular entries: ${nonRegular.slice(0, 10).join(", ")}`
     )
+  }
+  if (publicSha !== undefined && candidateRoot !== undefined && candidateSha !== undefined) {
+    try {
+      const expectedProjection = computeCandidatePublicProjection(candidateRoot, candidateSha)
+      assertPublicTreeProjectionParity(
+        expectedProjection,
+        recursive.tree,
+        `${opts.repo}@${publicSha}`,
+      )
+    } catch (err) {
+      if (err instanceof GateExit) {
+        throw new ReadbackExit(err.message, err.code)
+      }
+      throw err
+    }
+  }
+  if (publicSha !== undefined) {
+    process.stdout.write(
+      `verify-release-readback: public repository ${opts.repo}@${publicSha} (tree ${treeRef}) matches the public-source-manifest-v3 boundary\n`
+    )
+    return
   }
   process.stdout.write(
     `verify-release-readback: public repository ${opts.repo} matches the public-source-manifest-v3 boundary\n`
@@ -1233,7 +1436,7 @@ export function buildNpxReadbackEnv(tempHome: string): Record<string, string> {
   }
 }
 
-function verifyNpx(pkg: string, version: string): void {
+function verifyNpx(pkg: string, version: string, pinned = false): void {
   const tempHome = mkdtempSync(join(tmpdir(), "npx-readback-"))
   try {
     // Fresh HOME/USERPROFILE/APPDATA/LOCALAPPDATA AND a fresh npm cache: a cold
@@ -1242,13 +1445,17 @@ function verifyNpx(pkg: string, version: string): void {
     const env = buildNpxReadbackEnv(tempHome)
     mkdirSync(env.APPDATA!, { recursive: true })
     mkdirSync(env.LOCALAPPDATA!, { recursive: true })
-    const argv = ["--yes", pkg, "--version"]
+    const target = pinned ? `${pkg}@${version}` : pkg
+    const argv = ["--yes", target, "--version"]
     const invoked = `npx ${argv.join(" ")}`
     const res = runCmd("npx", argv, env, READBACK_NPX_TIMEOUT_MS)
     if (res.status !== 0 || res.stdout.trim() !== version) {
       const detail = res.stderr.trim()
+      const expectation = pinned
+        ? `expected the pinned invocation to resolve ${target} to exactly ${version}`
+        : `expected the unversioned invocation to resolve ${pkg} to exactly ${version}`
       fail1(
-        `${invoked} failed or printed '${res.stdout.trim()}' (expected the unversioned invocation to resolve ${pkg} to exactly ${version})${detail ? `: ${detail}` : ""}`
+        `${invoked} failed or printed '${res.stdout.trim()}' (${expectation})${detail ? `: ${detail}` : ""}`
       )
     }
     process.stdout.write(`verify-release-readback: ${invoked} verified cleanly (cold install, resolved ${version})\n`)
@@ -1268,11 +1475,26 @@ export async function main(): Promise<void> {
   }
   const pkgName = flagString(flags, "package") ?? "hmoc-steward-acp"
   if (!NPM_NAME_RE.test(pkgName)) fail2(`--package is not a valid npm package name: ${pkgName}`)
-  const repo = flagString(flags, "repo") ?? "shynlee04/hmoc-steward-acp"
-  if (!REPO_RE.test(repo)) fail2(`--repo must be owner/repo, got '${repo}'`)
+  const repoFlag = flagString(flags, "repo")
+  const repoDefault = repoFlag ?? "shynlee04/hmoc-steward-acp"
+  if (!REPO_RE.test(repoDefault)) fail2(`--repo must be owner/repo, got '${repoDefault}'`)
   const sha = flagString(flags, "sha")
   if (sha !== undefined && !shaHex.safeParse(sha).success) {
     fail2("--sha must be a 40-character hex commit SHA")
+  }
+  const publicShaFlag = flagString(flags, "public-sha")
+  if (publicShaFlag !== undefined && !shaHex.safeParse(publicShaFlag).success) {
+    fail2("--public-sha must be a 40-character hex commit SHA")
+  }
+  const publicTreeShaFlag = flagString(flags, "public-tree-sha")
+  if (publicTreeShaFlag !== undefined && !shaHex.safeParse(publicTreeShaFlag).success) {
+    fail2("--public-tree-sha must be a 40-character hex git tree SHA")
+  }
+  const pinnedNpx = Boolean(flags["pinned-npx"])
+  const rootDirRaw = flagString(flags, "root")
+  const candidateRoot = rootDirRaw !== undefined ? resolve(rootDirRaw) : undefined
+  if (candidateRoot !== undefined && !existsSync(candidateRoot)) {
+    fail2(`--root does not exist: ${rootDirRaw}`)
   }
   const npmBin = flagString(flags, "npm-bin") ?? "npm"
   const ghBin = flagString(flags, "gh-bin") ?? "gh"
@@ -1318,7 +1540,36 @@ export async function main(): Promise<void> {
     return
   }
 
+  // Payload-only mode: `--payload` with no explicit readback flag verifies the
+  // payload and returns — it must not reach for gh/npm/npx or consume external
+  // publish-receipt.json custody implicitly (so payload-only checks still pass
+  // after a `--dry-run` publish).
+  const explicitReadback = Boolean(
+    flags["repo"] !== undefined ||
+      flags["public-sha"] !== undefined ||
+      flags["public-tree-sha"] !== undefined ||
+      flags["pinned-npx"] !== undefined ||
+      flags["gh-bin"] !== undefined ||
+      flags["mode"] !== undefined ||
+      flags["npm-bin"] !== undefined ||
+      flags["attest-file"] !== undefined ||
+      flags["tuf-root"] !== undefined ||
+      flags["tuf-cache"] !== undefined ||
+      flags["expected-shasum"] !== undefined ||
+      flags["expected-sha512"] !== undefined ||
+      flags["registry-wait-ms"] !== undefined ||
+      flags["registry-poll-ms"] !== undefined ||
+      flags["issuer-repo"] !== undefined ||
+      flags["issuer-workflow"] !== undefined ||
+      flags["issuer-ref"] !== undefined
+  )
+  const payloadOnly = payloadDirRaw !== undefined && !explicitReadback
+  if (payloadOnly && candidateRoot !== undefined) {
+    fail2("--root requires an external public-repo readback flag such as --repo or --public-sha")
+  }
+
   let payloadManifest: ReleaseManifest | undefined
+  let publishReceipt: PublishReceipt | undefined
   if (payloadDirRaw) {
     if (version === undefined) {
       fail2("--version is required when verifying a release payload; pass the manifest version explicitly")
@@ -1332,6 +1583,45 @@ export async function main(): Promise<void> {
       expectedSha: sha,
       requirePromoted: Boolean(flags["require-promoted"]),
     })
+    if (payloadOnly) return
+    publishReceipt = readVerifiedPublishReceipt({
+      payloadDir,
+      expectedVersion: version,
+      expectedPkg: pkgName,
+      manifest: payloadManifest,
+    })
+  }
+
+  // Reconcile pinned public mirror target from explicit flags and optional publish-receipt.json.
+  const receiptMirror = publishReceipt?.public_mirror
+  if (receiptMirror !== undefined) {
+    if (repoFlag !== undefined && repoFlag !== receiptMirror.repo) {
+      fail1(
+        `--repo ${repoFlag} conflicts with publish-receipt.json public_mirror.repo ${receiptMirror.repo}`
+      )
+    }
+    if (
+      publicShaFlag !== undefined &&
+      publicShaFlag.toLowerCase() !== receiptMirror.commit_sha.toLowerCase()
+    ) {
+      fail1(
+        `--public-sha ${publicShaFlag} conflicts with publish-receipt.json public_mirror.commit_sha ${receiptMirror.commit_sha}`
+      )
+    }
+    if (
+      publicTreeShaFlag !== undefined &&
+      publicTreeShaFlag.toLowerCase() !== receiptMirror.tree_sha.toLowerCase()
+    ) {
+      fail1(
+        `--public-tree-sha ${publicTreeShaFlag} conflicts with publish-receipt.json public_mirror.tree_sha ${receiptMirror.tree_sha}`
+      )
+    }
+  }
+  const effectiveRepo = repoFlag ?? receiptMirror?.repo ?? repoDefault
+  const effectivePublicSha = publicShaFlag ?? receiptMirror?.commit_sha
+  const effectivePublicTreeSha = publicTreeShaFlag ?? receiptMirror?.tree_sha
+  if (effectivePublicTreeSha !== undefined && effectivePublicSha === undefined) {
+    fail2("--public-tree-sha requires --public-sha or a publish-receipt.json with public_mirror")
   }
 
   // Effective attestation mode: the manifest's declaration is authoritative —
@@ -1367,31 +1657,18 @@ export async function main(): Promise<void> {
     issuerWorkflow = manifestPolicy.workflow
   }
 
-  // Payload-only mode: `--payload` with no explicit readback flag verifies the
-  // payload and returns — it must not reach for gh/npm/npx implicitly.
-  const explicitReadback = Boolean(
-    flags["repo"] !== undefined ||
-      flags["gh-bin"] !== undefined ||
-      flags["mode"] !== undefined ||
-      flags["npm-bin"] !== undefined ||
-      flags["attest-file"] !== undefined ||
-      flags["tuf-root"] !== undefined ||
-      flags["tuf-cache"] !== undefined ||
-      flags["expected-shasum"] !== undefined ||
-      flags["expected-sha512"] !== undefined ||
-      flags["registry-wait-ms"] !== undefined ||
-      flags["registry-poll-ms"] !== undefined ||
-      flags["issuer-repo"] !== undefined ||
-      flags["issuer-workflow"] !== undefined ||
-      flags["issuer-ref"] !== undefined
-  )
-  const payloadOnly = payloadDirRaw !== undefined && !explicitReadback
-
-  if (!payloadOnly && !flags["skip-github"]) {
-    verifyPublicRepo({ repo, ghBin })
+  if (!flags["skip-github"]) {
+    verifyPublicRepo({
+      repo: effectiveRepo,
+      ghBin,
+      publicSha: effectivePublicSha,
+      expectedTreeSha: effectivePublicTreeSha,
+      candidateRoot,
+      candidateSha: sha ?? payloadManifest?.candidate_sha,
+    })
   }
 
-  if (!payloadOnly && !flags["skip-npm"]) {
+  if (!flags["skip-npm"]) {
     if (version === undefined) {
       fail2("--version is required for npm/npx readback; pass the candidate version explicitly")
     }
@@ -1412,7 +1689,7 @@ export async function main(): Promise<void> {
       issuerRef,
     })
     if (!flags["skip-npx"]) {
-      verifyNpx(pkgName, version)
+      verifyNpx(pkgName, version, pinnedNpx)
     }
   }
 }
@@ -1421,7 +1698,7 @@ if (import.meta.main) {
   try {
     await main()
   } catch (err) {
-    if (err instanceof ReadbackExit) {
+    if (err instanceof ReadbackExit || err instanceof GateExit) {
       process.stderr.write(`verify-release-readback: ${err.message}\n`)
       process.exit(err.code)
     }

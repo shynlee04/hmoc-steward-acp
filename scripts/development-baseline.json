@@ -27,11 +27,11 @@
     },
     "agy": {
       "line": "antigravity-cli",
-      "version": "1.5.25",
-      "versionOutput": "1.5.25",
+      "version": "1.5.26",
+      "versionOutput": "1.5.26",
       "realpath": "~/.local/bin/agy",
       "platform": "darwin-arm64",
-      "sha256": "da2e790b0ee453a3ad5f2325afacc88d9fc1ff3136e377113ab2edaf15c3edb5"
+      "sha256": "93b6fadddee610cb6f2f2831e561b4f0b5b4c3994776113f53dcb7b963c338a0"
     },
     "devin": {
       "line": "devin-cli",

@@ -1,7 +1,7 @@
 import { Rpc } from "@opencode/schema/rpc"
 import type { StandardSchemaV1 } from "@standard-schema/spec"
 
-export const STEWARD_PROVIDER_RPC_ID = "hmoc-steward.providers"
+const STEWARD_PROVIDER_RPC_ID = "hmoc-steward.providers"
 
 export type ProviderScope = { readonly kind: "global" } | { readonly kind: "project"; readonly directory: string }
 export type ProviderEnvScope = { readonly kind: "harness"; readonly harnessId: string } | { readonly kind: "shared-global" }

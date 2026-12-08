@@ -3,7 +3,7 @@ import { Command, Plugin, SettingsPage, Style, type SetupContext } from "@openco
 import { ProvidersSettingsPage } from "./gui/providers-page"
 import { STEWARD_ACP_GUI_CSS } from "./gui/styles"
 
-export const STEWARD_ACP_SETTINGS_PAGE_ID = "steward-acp-harnesses"
+const STEWARD_ACP_SETTINGS_PAGE_ID = "steward-acp-harnesses"
 
 export default Plugin.define({
   setup(ctx: SetupContext<{}>) {

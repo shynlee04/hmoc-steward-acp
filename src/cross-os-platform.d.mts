@@ -40,6 +40,10 @@ export interface PathModule {
   delimiter: string
 }
 export function pathFor(platform?: string): PathModule
+export function normalizePlatformRoot(value: string, platform?: string): string
+export function isStrictPathDescendant(candidate: string, root: string, platform?: string): boolean
+export function isHostPlatformFs(platform?: string): boolean
+export function assertHostPlatformFs(platform: string, caller: string): void
 export function envVar(env: Readonly<Record<string, string | undefined>>, name: string, platform?: string): string | undefined
 export function mergePlatformEnv(
   base: Readonly<Record<string, string | undefined>>,
@@ -77,12 +81,8 @@ export function hostMatchIdentity(value: string, platform?: string): string
 // probe. For a non-host target the XDG primary returns verbatim.
 export function resolveGlobalOpenCodeConfigDir(overrides?: Partial<CrossOsEnv>): string
 
-// ---- F10: file URI <-> path conversion ----
-// RFC 8089 semantics for the TARGET platform: POSIX rides node:url; win32
-// drive-letter and UNC paths convert by hand (drive colon literal, per-
-// segment percent-encoding, separators flipped).
-export function filePathToUri(filePath: string, platform?: string): string
-// Inverse; non-"file://" input passes through unchanged.
+// ---- F10: file URI -> path conversion ----
+// Decodes file:// URIs to OS paths; non-"file://" input passes through unchanged.
 export function fileUriToPath(uriOrPath: string, platform?: string): string
 export function validateFileUriToPath(
   raw: string,

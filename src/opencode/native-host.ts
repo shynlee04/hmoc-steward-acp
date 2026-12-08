@@ -21,7 +21,7 @@ export interface SameServiceClient {
 }
 
 export const MALFORMED_RESPONSE = "SameServiceResponseError"
-export const malformedResponse = (detail: string): Error =>
+const malformedResponse = (detail: string): Error =>
   Object.assign(new Error(`same-service malformed response: ${detail}`), { name: MALFORMED_RESPONSE })
 
 // ND-27 same-service adapter (REQ-NDEL-17). Two supported resolutions:

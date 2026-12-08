@@ -1,5 +1,5 @@
-// Vendor wire dialects (Devin, Antigravity, Claude Agent ACP, GitHub Copilot,
-// Freebuff). All executable vendor string literals stay in this file so the
+// Vendor wire dialects (Devin, Antigravity, Claude Agent ACP, Cursor, GitHub
+// Copilot). All executable vendor string literals stay in this file so the
 // wire-dialect boundary holds.
 export * from "./wire-dialect-core"
 export { claudeAcpDialect, copilotDialect } from "./wire-dialect-registry"
@@ -8,18 +8,6 @@ export const cursorDialect: WireDialect = {
   ...baseCursorDialect,
   neverPromptedLoad32602Fallback: true,
 }
-export {
-  FREEBUFF_ADMISSION_ACTION,
-  FREEBUFF_ADMISSION_META,
-  FREEBUFF_CONVERSATION_NOT_FOUND,
-  FREEBUFF_SELECTION_META,
-  freebuffAdmissionMarkerOf,
-  freebuffDialect,
-  parseFreebuffResumeMeta,
-  parseFreebuffRunObservation,
-  parseFreebuffSessionObservation,
-  tightenFreebuffAdmissionEvaluation,
-} from "./wire-dialect-freebuff"
 import {
   asInputRecord,
   asJsonArray,

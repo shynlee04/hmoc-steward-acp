@@ -16,14 +16,12 @@ import {
   evaluateCatalogIntent,
   executeConfigOptionWrite,
   executeConfirmedConfigWrite,
-  extractNormalizedToolTargets,
   findCatalogFacet,
   foldDirectPerModelEfforts,
   freshestCatalogFacetEvidence,
   isCompleteCatalogObservationRow,
   learnSessionCatalog,
   mergeConfigOptionsIntoCatalog,
-  normalizeToolTargetPath,
   normalizeWorkspaceIdentity,
   parseCatalogEvidence,
   projectCatalogToProviderModels,
@@ -1414,9 +1412,9 @@ describe("classifySessionLoadError", () => {
   // `-32002` store-mismatch shortcut; the message table still applies to the
   // engines that carry no such refinement.
   test("a dialect-declared missing conversation outranks the bare -32002 store-mismatch shortcut", async () => {
-    const { freebuffDialect, FREEBUFF_CONVERSATION_NOT_FOUND } = await import("../src/wire-dialect")
+    const { freebuffFixtureDialect, FREEBUFF_FIXTURE_CONVERSATION_NOT_FOUND } = await import("./support/profile")
     const verdict = classifySessionLoadError(
-      new AcpError(-32002, `freebuff-conversation-not-found: fbws-1 — this worker holds live in-memory sessions only`, { failureClass: "invalid", errorCode: FREEBUFF_CONVERSATION_NOT_FOUND }, "session/load", freebuffDialect),
+      new AcpError(-32002, `freebuff-conversation-not-found: fbws-1 — this worker holds live in-memory sessions only`, { failureClass: "invalid", errorCode: FREEBUFF_FIXTURE_CONVERSATION_NOT_FOUND }, "session/load", freebuffFixtureDialect),
     )
     expect(verdict.kind).toBe("not-found")
     expect(verdict.isCrossAccountOrStoreError).toBe(false)
@@ -1431,7 +1429,7 @@ describe("classifySessionLoadError", () => {
     // And the store-mismatch message still wins for a dialect that declared
     // nothing, even when the freebuff code is absent.
     const freebuffShaped = classifySessionLoadError(
-      new AcpError(-32002, "Session not found in the current GEMINI_HOME", undefined, "session/load", freebuffDialect),
+      new AcpError(-32002, "Session not found in the current GEMINI_HOME", undefined, "session/load", freebuffFixtureDialect),
     )
     expect(freebuffShaped.isCrossAccountOrStoreError).toBe(true)
   })
@@ -1501,31 +1499,6 @@ describe("classifySessionLoadError", () => {
     )
     expect(retryable.kind).toBe("transient-or-transport")
     expect(retryable.isTerminalLoadFailure).toBe(false)
-  })
-})
-
-describe("extractNormalizedToolTargets", () => {
-  test("locations win, then caller candidates, deduped and slash-normalized", () => {
-    const targets = extractNormalizedToolTargets(
-      { locations: [{ path: "C:\\repo\\src\\a.ts" }, "D:\\other\\b.ts", { path: "C:\\repo\\src\\a.ts" }] },
-      ["c:/repo/src/a.ts", "tools/diff.ts"],
-    )
-    expect(targets).toEqual(["c:/repo/src/a.ts", "d:/other/b.ts", "tools/diff.ts"])
-  })
-
-  test("existing targets keep precedence", () => {
-    const targets = extractNormalizedToolTargets({ locations: [{ path: "new.ts" }] }, undefined, ["old.ts"])
-    expect(targets).toEqual(["old.ts", "new.ts"])
-  })
-
-  test("malformed locations skip, never iterate", () => {
-    const targets = extractNormalizedToolTargets({ locations: [42, null, {}, { path: 7 }, { path: "ok.ts" }] })
-    expect(targets).toEqual(["ok.ts"])
-  })
-
-  test("normalizeToolTargetPath folds backslashes and drive-letter case", () => {
-    expect(normalizeToolTargetPath("C:\\Repo\\File.ts")).toBe("c:/Repo/File.ts")
-    expect(normalizeToolTargetPath("/posix/x.ts")).toBe("/posix/x.ts")
   })
 })
 

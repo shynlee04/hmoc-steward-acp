@@ -1412,7 +1412,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
           settleTurn: async () => {
             const emit = (update: SessionUpdate, meta: Record<string, unknown> = {}) =>
               input.events.onUpdate?.(foreignSessionId, update, meta)
-            // 1. Real Devin wire-locked.ndjson sequence: run_subagent call, then subagent_started on hex agentId tool_call_update.
+            // 1. Captured Devin wire sequence: run_subagent call, then subagent_started on hex agentId tool_call_update.
             emit(
               {
                 sessionUpdate: "tool_call",

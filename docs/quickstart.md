@@ -26,10 +26,10 @@ Three rules govern executable detection:
 
 ## 2. Install hmoc-steward-acp
 
-Documentation for `0.7.1`. Install the plugin globally through OpenCode:
+Documentation for `0.7.2`. Install the plugin globally through OpenCode:
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.7.1
+opencode plugin add hmoc-steward-acp@0.7.2
 ```
 
 Alternatively, run the shipped installer to check OpenCode V2 and Harness availability and wire `opencode.json` automatically:
@@ -42,7 +42,7 @@ npx hmoc-steward-acp --diagnostics   # redacted diagnostic report (add --json fo
 npx hmoc-steward-acp --force         # wire opencode.json even if no Harness CLI is installed yet
 ```
 
-For manual project-only installation, add `"hmoc-steward-acp@0.7.1"` to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older package entry instead of adding a duplicate.
+For manual project-only installation, add `"hmoc-steward-acp@0.7.2"` to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older package entry instead of adding a duplicate.
 
 ## 3. Run first turns with free opencode/big-pickle
 
@@ -109,7 +109,7 @@ When a Harness binary sits outside `PATH`, or when you want to adjust callback b
 - `harnesses.<id>.bridge` accepts `boolean | "same-provider" | "same-provider-auto"` (default `true`, enabling cross-provider `subagent` callbacks).
 - `harnesses.<id>.runtimeVariant` selects `"cli"` or `"language-server"` for `github-copilot`.
 
-You can also inspect and edit overrides, accounts, and environment variables interactively through `/acp-harnesses` in the TUI or **Settings** > **ACP Harnesses** in the Desktop GUI. Inside `harnesses.<id>`, `bin`, `bridge`, and `runtimeVariant` are active options; `harnesses.claude` maps to `harnesses["claude-acp"]`, `harnesses["grok-build"]` and `harnesses.grok` map to `harnesses.cursor`, `models` and unknown future keys log a warning and are ignored, and retired keys (such as permission-bypass or model/thinking keys) refuse plugin load by name.
+You can also inspect and edit overrides, accounts, and environment variables interactively through `/acp-harnesses` in the TUI or **Settings** > **ACP Harnesses** in the Desktop GUI. Inside `harnesses.<id>`, `bin`, `bridge`, and `runtimeVariant` are active options; `harnesses.claude` (maps to `harnesses["claude-acp"]`), `harnesses["grok-build"]`, and `harnesses.grok` (map to `harnesses.cursor`) emit a deprecation warning and map to their canonical IDs, `models` and unknown future keys log a warning and are ignored, and known credential-shaped keys alongside retired keys (such as permission-bypass or model/thinking keys) refuse plugin load by name.
 
 ## 7. Related guides
 

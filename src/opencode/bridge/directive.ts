@@ -118,7 +118,9 @@ const unparsed = (reason: BridgeUnparsedReason, capability?: BridgeCapability): 
  * it stays ordinary text and has zero effect.
  */
 const DELEGATE_KEYS = ["capability", "nonce", "target", "prompt", "description", "background", "reference", "sessionID"] as const
+const DELEGATE_KEY_SET: ReadonlySet<string> = new Set(DELEGATE_KEYS)
 const TARGET_KEYS = ["harness", "agent", "model"] as const
+const TARGET_KEY_SET: ReadonlySet<string> = new Set(TARGET_KEYS)
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
@@ -127,7 +129,7 @@ const parseTarget = (value: unknown): { readonly ok: true; readonly target: Brid
   if (value === "self") return { ok: true, target: { kind: "self" } }
   if (!isRecord(value)) return { ok: false }
   for (const key of Object.keys(value)) {
-    if (!TARGET_KEYS.includes(key as (typeof TARGET_KEYS)[number])) return { ok: false }
+    if (!TARGET_KEY_SET.has(key)) return { ok: false }
   }
   const harness = value.harness
   const agent = value.agent
@@ -163,7 +165,7 @@ const readFields = (body: Record<string, unknown>): BridgeParse => {
   if (capability === "child_status") return unparsed("retired-capability")
   if (capability !== "delegate") return unparsed("unknown-capability")
   for (const key of Object.keys(body)) {
-    if (!DELEGATE_KEYS.includes(key as (typeof DELEGATE_KEYS)[number])) return unparsed("extra-field", capability)
+    if (!DELEGATE_KEY_SET.has(key)) return unparsed("extra-field", capability)
   }
   // The capability is read from here on, so every later grammar failure can
   // name it and become an actionable note instead of silent prose.

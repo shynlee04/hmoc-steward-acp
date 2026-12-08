@@ -1,11 +1,11 @@
 ---
 name: hmoc-steward-acp-onboarding
-description: Install, verify, configure, and troubleshoot hmoc-steward-acp@0.7.1 in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
+description: Install, verify, configure, and troubleshoot hmoc-steward-acp@0.7.2 in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
 ---
 
 # hmoc-steward-acp onboarding
 
-Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp@0.7.1` inside OpenCode V2 across macOS, Linux, WSL, and Windows.
+Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp@0.7.2` inside OpenCode V2 across macOS, Linux, WSL, and Windows.
 
 ## 1. Check prerequisites first (read-only)
 
@@ -34,7 +34,7 @@ Ask the user whether they want a global or project-local installation:
 
 - **Global OpenCode install (recommended):**
   ```bash
-  opencode plugin add hmoc-steward-acp@0.7.1
+  opencode plugin add hmoc-steward-acp@0.7.2
   ```
   Or wire `~/.config/opencode/opencode.json` with the installer:
   ```bash
@@ -85,10 +85,9 @@ Only add `options.harnesses.<id>` when the user needs an explicit binary overrid
 
 Option rules:
 - Active keys inside `harnesses.<id>`: `bin`, `bridge` (`boolean | "same-provider" | "same-provider-auto"`, default `true`), and `runtimeVariant` (`"cli" | "language-server"` for `github-copilot`).
-- `harnesses["grok-build"]` and `harnesses.grok` alias to `harnesses.cursor`.
-- `harnesses.claude` is deprecated (maps to `harnesses["claude-acp"]` with a warning).
+- `harnesses.claude` (maps to `harnesses["claude-acp"]`), `harnesses["grok-build"]`, and `harnesses.grok` (map to `harnesses.cursor`) emit a deprecation warning and map to their canonical IDs.
 - `harnesses.<id>.models` and unknown future non-retired keys log a warning and are ignored.
-- Retired keys (such as permission-bypass or model/thinking keys) and conflicting alias binary overrides still refuse plugin load by name.
+- Known credential-shaped keys, retired keys (such as permission-bypass or model/thinking keys), and conflicting alias binary overrides refuse plugin load by name.
 
 ## 4. Verify in OpenCode TUI or Desktop GUI
 

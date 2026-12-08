@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.7.2 — 2026-12-08
+
+Patch release hardening subagent permission scoping, mid-turn permission checks,
+fail-closed credential option rejection, scoped model context limits, cross-OS
+and installer alignment, and npm and public-repository packaging hygiene.
+Non-attested npm release; interactive owner acceptance remains pending.
+
+### Changed
+
+- **Credential-shaped plugin options refused closed:** Rejects known
+  credential-shaped keys (such as `apiKey`, `token`, `password`, `secret`,
+  `*_API_KEY`, and `*_TOKEN`) in `opencode.json` fail-closed at startup instead
+  of ignoring them with a warning.
+- **Packaging and repository hygiene:** Excluded test-only preview protocol
+  modules from npm tarballs and local snapshots (zero test-only SDK imports in
+  shipped packages), purged unused fixture archives and retired scripts from the
+  public source mirror, declared Babel build dependencies explicitly, unified
+  public mirror projection and tarball hygiene checks, and hardened pre-publish
+  mirror parity, peeled tag checks, and version-pinned release readback.
+
+### Fixed
+
+- **Subagent permission scoping and mid-turn replacement checks:** Bootstrapped
+  internal subagent permission asks and parent-fallback asks now enforce the
+  delegate agent's narrowed permission scope (preventing broader parent agents
+  from bypassing stricter child `deny` or `ask` rules) and keep staged
+  external-directory denials ahead of protected-anchor prompts. Mid-turn engine
+  replacements attached during configuration updates now re-verify interactive
+  asking posture and `allow_all: "off"` before sending the next prompt.
+- **Cross-OS filesystem containment and account cleanup:** Hardened cross-OS
+  host filesystem write guards, Windows UNC root containment checks, and
+  harness-scoped isolated account cleanup.
+- **Scoped model context limits:** Scoped published model context limits
+  strictly to the active Harness, executable version, and sign-in epoch so
+  stale observations from prior accounts or binaries cannot set an active
+  model's context window.
+- **Windows profiles, installer parity, and local snapshot checks:** Created
+  Windows `APPDATA` and `LOCALAPPDATA` directories consistently for `/connect`
+  isolated profiles; aligned `npx hmoc-steward-acp --check` and `--diagnostics`
+  Devin binary precedence (`harnesses.devin.bin` ahead of `DEVIN_BIN`) and
+  Cursor / Grok Build post-install sign-in guidance (`grok login` or
+  `cursor-agent login`) with runtime behavior; excluded home-relative (`~/`,
+  `~\`) and bare dot-prefixed paths from direct local snapshot checks to match
+  OpenCode `2.4.5` direct plugin loading.
+
 ## 0.7.1 — 2026-12-07
 
 Patch release aligning **Cursor / Grok Build** unified hosts, **GitHub Copilot
@@ -12,7 +57,7 @@ WSL hardening, graceful startup fault isolation, secret-redacted
 `cursor@2026.12.04` / Grok Build `2.x`, `@github/copilot@1.0.121`, and
 `@github/copilot-language-server@1.577.0`) while keeping OpenCode `2.4.5` and
 OpenTUI `0.9.13` alignment intact.
-Non-attested release candidate; interactive owner acceptance remains pending.
+Non-attested npm release; interactive owner acceptance remains pending.
 
 ### Added
 

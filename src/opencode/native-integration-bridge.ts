@@ -1,36 +1,25 @@
-import { mkdir, rm } from "node:fs/promises"
 import type { Plugin } from "@opencode/plugin"
 import { pathFor, resolveCrossOsEnv, type CrossOsEnv } from "../cross-os-platform"
 import type { HarnessProfile } from "../harness-profile"
 import { isPlainRecord } from "../protocol/plain-record"
+import { createAccountDirOps, type AccountDirFs } from "./account-dir-ops"
 import {
   boundedJournalMessage, connectCredentialIdOf, isOAuthBinaryKind, isSafeAccountDirSegment, readAuthState,
   reconcileAuthState, withAuthHarnessLock, type AuthAccountRecord, type AuthJournalSink, type AuthStateDocument,
   type AuthStateStorage, type OAuthBinaryKind,
 } from "./harness-auth-state"
 import {
-  makeCredentialAccountId,
-  planHarnessReconciliation,
-  type HarnessReconcilePlan,
-  type ReconcileConnectionSnapshot,
+  makeCredentialAccountId, planHarnessReconciliation, type HarnessReconcilePlan, type ReconcileConnectionSnapshot,
 } from "./native-integration-reconcile"
-import {
-  canonicalApiKeyVar,
-  isLegacyAgyServer,
-  type OAuthIntegrationController,
-} from "./oauth-integration"
+import { canonicalApiKeyVar, isLegacyAgyServer, type OAuthIntegrationController } from "./oauth-integration"
 import type { ProviderSettingsStore } from "./provider-settings-store"
 
-type PluginContext = Plugin.Context
-type IntegrationDomain = PluginContext["integration"]
-type CredentialDomain = PluginContext["credential"]
+type IntegrationDomain = Plugin.Context["integration"]
+type CredentialDomain = Plugin.Context["credential"]
 type IntegrationEditor = Parameters<Parameters<IntegrationDomain["transform"]>[0]>[0]
 type MethodRegistration = Parameters<IntegrationEditor["method"]["update"]>[0]
-type KeyMethodRegistration = Extract<MethodRegistration, { readonly method: { readonly type: "key" } }>
-type OAuthMethodRegistration = Extract<MethodRegistration, { readonly method: { readonly type: "oauth" } }>
-type OAuthCredential = Parameters<NonNullable<OAuthMethodRegistration["revoke"]>>[0]
-type OAuthMethodID = OAuthCredential["methodID"]
-type FormFields = NonNullable<KeyMethodRegistration["method"]["form"]>
+type OAuthMethodID = Parameters<NonNullable<Extract<MethodRegistration, { readonly method: { readonly type: "oauth" } }>["revoke"]>>[0]["methodID"]
+type FormFields = NonNullable<Extract<MethodRegistration, { readonly method: { readonly type: "key" } }>["method"]["form"]>
 type IntegrationInfo = Awaited<ReturnType<IntegrationDomain["get"]>>["data"]
 type ConnectionInfo = IntegrationInfo["connections"][number]
 type CredentialConnection = Extract<ConnectionInfo, { type: "credential" }>
@@ -41,28 +30,20 @@ const OAUTH_MANAGED_EXPIRES_MS = 4_102_444_800_000
 const MIRROR_SUPPRESS_TTL_MS = 2_000
 
 const stringProp = (obj: unknown, key: string): string | undefined => {
-  if (!isPlainRecord(obj)) return undefined
-  const value = obj[key]
+  const value = isPlainRecord(obj) ? obj[key] : undefined
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined
 }
-
 const boolProp = (obj: unknown, key: string): boolean => isPlainRecord(obj) && obj[key] === true
 const isOAuthMethodID = (value: string): value is OAuthMethodID => value.trim().length > 0
 const isIntegrationInfo = (value: unknown): value is IntegrationInfo =>
   isPlainRecord(value) && typeof value["id"] === "string" && Array.isArray(value["connections"])
 const isCredentialConnection = (conn: ConnectionInfo): conn is CredentialConnection => conn.type === "credential"
-
 const unwrapIntegrationInfo = (raw: unknown): IntegrationInfo | undefined =>
   isIntegrationInfo(raw) ? raw : isPlainRecord(raw) && isIntegrationInfo(raw["data"]) ? raw["data"] : undefined
-
-const unwrapIntegrationList = (raw: unknown): readonly IntegrationInfo[] => {
-  const items = Array.isArray(raw) ? raw : isPlainRecord(raw) && Array.isArray(raw["data"]) ? raw["data"] : []
-  return items.filter(isIntegrationInfo)
-}
-
+const unwrapIntegrationList = (raw: unknown): readonly IntegrationInfo[] =>
+  (Array.isArray(raw) ? raw : isPlainRecord(raw) && Array.isArray(raw["data"]) ? raw["data"] : []).filter(isIntegrationInfo)
 const cleanProviderDisplayName = (profile: HarnessProfile): string =>
   profile.copy.providerName.replace(/\s*\(native delegation\)\s*$/i, "").trim() || profile.dialect.displayName
-
 const isolatedProfileForm = (defaultValue: boolean): FormFields => [{
   key: "isolatedProfile",
   type: "boolean",
@@ -93,12 +74,20 @@ export interface NativeIntegrationBridgeDeps {
   readonly knownAuthEpoch?: (harnessId: string) => number
   readonly onReconciled: (harnessId: string, authEpoch: number, authChanged: boolean) => Promise<void>
   readonly osEnv?: CrossOsEnv
+  readonly fs?: AccountDirFs
   readonly bridgeJournal?: AuthJournalSink
 }
 
 export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridgeDeps): Promise<NativeIntegrationBridge> => {
   const osEnv = deps.osEnv ?? resolveCrossOsEnv()
   const p = pathFor(osEnv.platform)
+  const accountDirs = createAccountDirOps({
+    osEnv,
+    accountsRootFor: (harnessId) => deps.oauth.accountsRootFor(harnessId),
+    caller: "native-integration-bridge",
+    ...(deps.fs === undefined ? {} : { fs: deps.fs }),
+    ...(deps.bridgeJournal === undefined ? {} : { bridgeJournal: deps.bridgeJournal }),
+  })
   const profileByHarness = new Map<string, HarnessProfile>()
   const profileByProvider = new Map<string, HarnessProfile>()
   for (const profile of deps.profiles) {
@@ -131,28 +120,15 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     }
   }
 
-  const ensureIsolatedAccountDir = async (harnessId: string, accountId: string): Promise<string> => {
-    const accountDir = p.join(deps.oauth.accountsRootFor(harnessId), accountId)
-    await mkdir(accountDir, { recursive: true, mode: 0o700 })
-    if (harnessId === "devin" || harnessId === "cursor" || harnessId === "github-copilot") {
-      await mkdir(p.join(accountDir, "config"), { recursive: true, mode: 0o700 })
-      await mkdir(p.join(accountDir, "data"), { recursive: true, mode: 0o700 })
-    }
-    return p.basename(accountDir)
-  }
-
-  const removeAccountDirSafe = async (harnessId: string, segment: string | undefined): Promise<void> => {
-    if (segment === undefined || !isSafeAccountDirSegment(segment)) return
-    const root = deps.oauth.accountsRootFor(harnessId)
-    const full = p.join(root, segment)
-    if (!full.startsWith(`${root}${p.sep}`)) return
-    await rm(full, { recursive: true, force: true }).catch((error: unknown) =>
-      journalFailure({ event: "auth-cleanup-failed", harness: harnessId, accountId: segment, step: "remove-account-dir" }, error))
+  const cancelPendingAttempt = async (harnessId: string, attemptId: string): Promise<void> => {
+    await deps.oauth.cancel({ harnessId, attemptId }).catch(accountDirs.onCleanupError(harnessId, "cancel-pending-attempt"))
   }
 
   const registerHarnessIntegration = (editor: IntegrationEditor, profile: HarnessProfile): void => {
     const cleanName = cleanProviderDisplayName(profile)
-    editor.update(profile.provider, (entry) => { entry.name = cleanName })
+    editor.update(profile.provider, (entry) => {
+      entry.name = cleanName
+    })
 
     if (profile.id === "antigravity") {
       editor.method.update({
@@ -162,13 +138,11 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
           const prevAttempt = pendingBridgeAttempts.get(profile.id)
           if (prevAttempt !== undefined) {
             pendingBridgeAttempts.delete(profile.id)
-            await deps.oauth.cancel({ harnessId: profile.id, attemptId: prevAttempt }).catch((error: unknown) =>
-              journalFailure({ event: "auth-cleanup-failed", harness: profile.id, step: "cancel-pending-attempt" }, error))
+            await cancelPendingAttempt(profile.id, prevAttempt)
           }
           const started = await deps.oauth.start({ harnessId: profile.id, methodId: OAUTH_METHOD_ID })
           if (started.url === undefined) {
-            await deps.oauth.cancel({ harnessId: profile.id, attemptId: started.attemptId }).catch((error: unknown) =>
-              journalFailure({ event: "auth-cleanup-failed", harness: profile.id, step: "cancel-pending-attempt" }, error))
+            await cancelPendingAttempt(profile.id, started.attemptId)
             throw new Error("Antigravity OAuth did not return an authorization URL")
           }
           pendingBridgeAttempts.set(profile.id, started.attemptId)
@@ -235,7 +209,9 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
   let transformRegistration: { dispose(): void | Promise<void> } | undefined
   if (typeof integration?.transform === "function") {
     transformRegistration = await integration.transform((editor) => {
-      for (const profile of deps.profiles) if (!isExcluded(profile.id)) registerHarnessIntegration(editor, profile)
+      for (const profile of deps.profiles) {
+        if (!isExcluded(profile.id)) registerHarnessIntegration(editor, profile)
+      }
     })
   }
 
@@ -324,8 +300,9 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
         const metaAccountDir = metaDir !== undefined && isSafeAccountDirSegment(metaDir) ? metaDir : undefined
         let allocatedDir: string | undefined
         if (preMatched?.accountDir === undefined && metaAccountDir === undefined && isolated) {
-          allocatedDir = await ensureIsolatedAccountDir(profile.id, makeCredentialAccountId(conn.id))
-          allocatedDirs.push(p.join(deps.oauth.accountsRootFor(profile.id), allocatedDir))
+          const allocatedPath = await accountDirs.ensureIsolatedAccountDir(profile.id, makeCredentialAccountId(conn.id))
+          allocatedDir = p.basename(allocatedPath)
+          allocatedDirs.push(allocatedPath)
         }
         connections.push({
           credentialId: conn.id, label: conn.label, oauthBinaryKind: inferOAuthBinaryKind(profile, conn, resolved, metadata, preMatched),
@@ -354,11 +331,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
       })
     } catch (error) {
       for (const dir of allocatedDirs) {
-        try {
-          await rm(dir, { recursive: true, force: true })
-        } catch (cleanupError) {
-          journalFailure({ event: "auth-cleanup-failed", harness: profile.id, step: "rollback-allocation", accountId: p.basename(dir) }, cleanupError)
-        }
+        await accountDirs.removeIsolatedAccountDirSafe(profile.id, dir, { step: "rollback-allocation", accountId: p.basename(dir) })
       }
       throw error
     }
@@ -381,12 +354,12 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     }
     for (const accountId of plan.scrubAccountIds) {
       await deps.settingsStore.removeAccountSecret(profile.id, accountId, keyVar)
-        .catch((error: unknown) => journalFailure({ event: "auth-cleanup-failed", harness: profile.id, accountId, step: "scrub-legacy-secret" }, error))
+        .catch(accountDirs.onCleanupError(profile.id, "scrub-legacy-secret", accountId))
     }
     for (const removed of plan.removedAccounts) {
       await deps.settingsStore.removeAccountSecret(profile.id, removed.accountId, keyVar)
-        .catch((error: unknown) => journalFailure({ event: "auth-cleanup-failed", harness: profile.id, accountId: removed.accountId, step: "remove-account-secret" }, error))
-      await removeAccountDirSafe(profile.id, removed.accountDir)
+        .catch(accountDirs.onCleanupError(profile.id, "remove-account-secret", removed.accountId))
+      await accountDirs.removeIsolatedAccountSegmentSafe(profile.id, removed.accountDir)
     }
     // Stage 4: publish the committed epoch.
     if (disposed) return
@@ -475,19 +448,13 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     connectSecrets.clear()
     for (const [harnessId, attemptId] of [...pendingBridgeAttempts.entries()]) {
       pendingBridgeAttempts.delete(harnessId)
-      await deps.oauth.cancel({ harnessId, attemptId }).catch((error: unknown) =>
-        journalFailure({ event: "auth-cleanup-failed", harness: harnessId, step: "cancel-pending-attempt" }, error))
+      await cancelPendingAttempt(harnessId, attemptId)
     }
     await transformRegistration?.dispose()
   }
 
   return {
     registered: transformRegistration !== undefined,
-    handleEvent,
-    mirrorSwitchAccount,
-    reconcileHarness,
-    reconcileAll,
-    resolvedAccountEnv,
-    dispose,
+    handleEvent, mirrorSwitchAccount, reconcileHarness, reconcileAll, resolvedAccountEnv, dispose,
   }
 }

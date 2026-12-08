@@ -235,7 +235,7 @@ const syncFsViolations = (source: string): string[] => {
   return hits
 }
 
-const TEST_EXCLUDED_DIRS = new Set(["test/fixtures", "test/e2e", "test/probes"])
+const TEST_EXCLUDED_DIRS = new Set(["test/fixtures"])
 
 // Frozen pre-Phase-3 test files that still carry `as unknown as` or `as never`
 // casts from earlier waves. Zero new files may enter this set.
@@ -285,7 +285,6 @@ const PRE_PHASE3_SINGLE_CAST_TESTS = new Set<string>([
   "test/installer-envelope.test.ts",
   "test/installer-independence.test.ts",
   "test/launch-resolution.test.ts",
-  "test/live-acp-wrap.ts",
   "test/mh46-owned-lanes.test.ts",
   "test/native-bridge-dropped.test.ts",
   "test/native-bridge-nested.test.ts",
@@ -305,11 +304,6 @@ const PRE_PHASE3_SINGLE_CAST_TESTS = new Set<string>([
   "test/native-switch-claim.test.ts",
   "test/nd17-registration.test.ts",
   "test/os-resource-exhaustion.test.ts",
-  "test/probe-capabilities.ts",
-  "test/probe-dump-replay.ts",
-  "test/probe-live-lock.ts",
-  "test/probe-load-volume.ts",
-  "test/probe-locked-load.ts",
   "test/process-signal-recovery.test.ts",
   "test/protocol/v2-transport.test.ts",
   "test/provider-dispatch-cell.test.ts",
@@ -504,15 +498,10 @@ describe("Phase 3 module boundaries", () => {
     expect(moduleViolations(`${"const value = 1\n".repeat(499)}`)).toEqual([])
   })
 
-  test("CS-TYPE-01 cleaned core, protocol, opencode/inputs, and native-checkpoint modules contain zero non-const as-casts", () => {
-    const cleanedFiles = [
-      ...sourceFiles(join(ROOT, "src", "core")),
-      ...sourceFiles(join(ROOT, "src", "protocol")),
-      ...sourceFiles(join(ROOT, "src", "opencode", "inputs")),
-      join(ROOT, "src", "opencode", "native-checkpoint.ts"),
-    ]
-    expect(cleanedFiles.length).toBeGreaterThanOrEqual(35)
-    for (const path of cleanedFiles) {
+  test("CS-TYPE-01 all active src/**/*.{ts,tsx,mjs} modules contain zero non-const as-casts", () => {
+    const allSrcFiles = sourceFiles(join(ROOT, "src")).sort()
+    expect(allSrcFiles.length).toBeGreaterThanOrEqual(200)
+    for (const path of allSrcFiles) {
       expect(existsSync(path)).toBe(true)
       const rel = relative(ROOT, path).replaceAll("\\", "/")
       const source = readFileSync(path, "utf8")

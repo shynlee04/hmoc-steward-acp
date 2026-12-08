@@ -42,7 +42,8 @@ export const gateIdFor = (
 const canonicalJson = (value: unknown): string => {
   if (typeof value !== "object" || value === null) return JSON.stringify(value) ?? "undefined"
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`
-  const record = value as Record<string, unknown>
+  const record = bindingRecord(value)
+  if (record === undefined) return "undefined"
   return `{${Object.keys(record)
     .filter((name) => record[name] !== undefined)
     .sort()
@@ -155,8 +156,8 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
     const detail = target.reason === "driver-close" ? driverCloseDetail(runtime, toolCall) : turnCancelledDetail(runtime, toolCall)
     return mapOutcome(runtime, "reject", request, askId, detail)
   }
-  const isSubagent = target.kind === "subagent"
-  const releaseSubagentAsk = isSubagent ? target.releaseAsk : undefined
+  const subagentTarget = target.kind === "subagent" || target.kind === "subagent-fallback" ? target : undefined
+  const releaseSubagentAsk = subagentTarget?.releaseAsk
   try {
     const routedSessionId = target.parentForeignSessionId
     const childSessionID = target.targetSessionID
@@ -172,12 +173,12 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
       journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: "malformed-options" })
       return { outcome: "cancelled" as const }
     }
-    const liveTurn = isSubagent ? undefined : activePermissionTurn(runtime, routedSessionId, childSessionID)
-    const livenessSignal = isSubagent ? target.route.abortController.signal : liveTurn?.signal
+    const liveTurn = subagentTarget !== undefined ? undefined : activePermissionTurn(runtime, routedSessionId, childSessionID)
+    const livenessSignal = subagentTarget !== undefined ? subagentTarget.route.abortController.signal : liveTurn?.signal
     const isActive = (expectedTurnId?: string): boolean => {
       if (runtime.closeStarted) return false
-      if (isSubagent) {
-        return !target.route.abortController.signal.aborted && runtime.permissionRouter.isRouteActive(target.subagentSessionId)
+      if (subagentTarget !== undefined) {
+        return !subagentTarget.route.abortController.signal.aborted && runtime.permissionRouter.isRouteActive(subagentTarget.subagentSessionId)
       }
       return activePermissionTurn(runtime, routedSessionId, childSessionID, expectedTurnId) !== undefined
     }
@@ -186,8 +187,8 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
       surfaceOutcomeNote(runtime, key, identity, routedSessionId, detail)
       return mapOutcome(runtime, "reject", request, askId, detail)
     }
-    const turnId = isSubagent
-      ? `subagent:${target.subagentSessionId}:${target.route.childSessionID}`
+    const turnId = subagentTarget !== undefined
+      ? `subagent:${subagentTarget.subagentSessionId}:${subagentTarget.route.childSessionID}`
       : String(liveTurn!.turnId)
     const noteIdentity = `${turnId}:${identity}`
     const refuseInactive = (): unknown => {
@@ -321,19 +322,20 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
       childSession: childSessionID,
       options: (request.options ?? []).map((o) => o.optionId ?? o.id).filter((id): id is string => id !== undefined),
     })
+    const waiters: Array<(settled: NativeAskSettlement) => void> = []
     const pending = {
-      foreignSessionID: isSubagent ? target.subagentSessionId : routedSessionId,
+      foreignSessionID: subagentTarget !== undefined ? subagentTarget.subagentSessionId : routedSessionId,
       childSessionID,
       turnId,
       toolCall,
       identity,
-      ...(isSubagent ? { isSubagent: true } : {}),
-      waiters: [] as Array<(settled: NativeAskSettlement) => void>,
+      ...(subagentTarget !== undefined ? { isSubagent: true } : {}),
+      waiters,
       gateWaiters: new Map<string, (verdict: { readonly reply: "once" | "always" | "reject"; readonly source: "user" | "policy" }) => void>(),
     }
     runtime.pendingByRequest.set(key, pending)
     const replyPromise = new Promise<NativeAskSettlement>((resolve) => pending.waiters.push(resolve))
-    runGates(runtime, key, bridge, request, childSessionID, turnId, isSubagent ? target : undefined)
+    runGates(runtime, key, bridge, request, childSessionID, turnId, subagentTarget)
     const verdict = await replyPromise
     if (verdict.reply !== "reject" && !isActive(turnId)) return refuseInactive()
     return mapOutcome(runtime, verdict.reply, request, askId, verdict.detail)

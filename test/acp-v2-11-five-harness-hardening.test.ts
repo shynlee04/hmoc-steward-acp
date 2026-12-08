@@ -15,7 +15,7 @@ import {
 } from "../src/acp"
 import { resolveModelSelection } from "../src/acp-model-selection"
 import { copilotDialect, cursorDialect } from "../src/wire-dialect"
-import { classifyForeignPermissionAction } from "../src/core/permission-policy"
+import { normalizeForeignPermissionCall } from "../src/core/permission-policy"
 import { resolveCrossOsEnv } from "../src/cross-os-platform"
 import { createCatalogPublisher } from "../src/delegation/catalog-publish"
 import type { HarnessEngine } from "../src/engine-port"
@@ -253,14 +253,16 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
     })
 
     test("Copilot MCP tool call with kind='read' and mcpServer/mcpTool routes through MCP permission mediation instead of malformed-operand", async () => {
-      const classified = classifyForeignPermissionAction({
+      const classified = normalizeForeignPermissionCall({
         kind: "read",
-        mcpServer: "github",
-        mcpTool: "get_issue",
+        rawInput: { mcpServer: "github", mcpTool: "get_issue", number: 42 },
         permissionPrefix: "github-copilot-",
+        cwd: "/workspace",
+        env: resolveCrossOsEnv({ platform: "linux", arch: "x64", env: {} }),
       })
-      expect(classified).toEqual({
-        kind: "mcp",
+      expect(classified).toMatchObject({
+        kind: "normalized",
+        classificationKind: "mcp",
         action: "github-copilot-mcp",
         resources: ["github/get_issue"],
         op: "other",

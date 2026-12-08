@@ -7,7 +7,6 @@
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import { projectCatalogToProviderModels, providerCatalogPublicationInput } from "../acp-session-core"
 import type { CatalogBinaryStamp, CatalogEvidence, ProjectedProviderModel } from "../acp-session-core"
-import { resolveCatalogContextLimit } from "../core/catalog-evidence"
 import { advertisedInputModalities, modelCapabilityInScope } from "../model-capabilities"
 import type { ModelCapabilityRecord, PromptCapabilities } from "../model-capabilities"
 import type { HarnessProfile } from "../harness-profile"
@@ -84,9 +83,9 @@ export interface CatalogPublisher {
 // A projected observed-catalog row takes the sentinel row's declared field
 // shape — same capabilities/cost/status literals — with only identity,
 // display name, the per-model observed effort `variants` and the scoped
-// learned context bound differing. `limit` carries only evidence (ND-51):
-// the scoped freshest bound the catalog tail proves for that model's wire
-// id, else 0 — the host's honest unknown (opencode v2.2.7
+// context bound differing. `limit` carries only evidence (ND-51):
+// the scoped bound the projection resolves for that published id, else 0 —
+// the host's honest unknown (opencode v2.2.7
 // `session/compaction.ts` inputWindow reports unknown limits as 0 and a
 // non-positive window yields an infinite ceiling, so auto-compaction can
 // only fire on a real provider rejection; `model-request.ts` outputLimit
@@ -170,21 +169,16 @@ export const createCatalogPublisher = (deps: CatalogPublishDeps): CatalogPublish
       record !== undefined && publication !== undefined && modelCapabilityInScope(record, publication.expected)
         ? record.promptCapabilities
         : undefined
-    const projected = projectCatalogToProviderModels(profile, "provider-catalog", publication?.evidence)
-    const scopedRows = publication?.evidence?.updates ?? []
     const operatorLimits = deps.catalog?.contextLimits?.()
+    const projected = projectCatalogToProviderModels(profile, "provider-catalog", publication?.evidence, {
+      ...(operatorLimits === undefined ? {} : { operatorContextLimits: operatorLimits }),
+    })
     const providerEnabled = deps.enabled?.() ?? true
     const projectedModels = Object.values(projected.models)
     const preserveVerifiedRouteName = projected.catalogSustainable && projectedModels.length === 1
     publishedLimits.clear()
     return projectedModels.map((row) => {
-      const resolved = resolveCatalogContextLimit({
-        modelId: row.id,
-        scopedRows,
-        operatorLimits,
-        fallbackModelId: row.id === profile.sentinelModel ? profile.sentinelModel : undefined,
-      })
-      const contextLimit = resolved?.tokens ?? 0
+      const contextLimit = row.contextLimit ?? 0
       publishedLimits.set(row.id, contextLimit)
       return projectedModelInfo(row, profile, promptCapabilities, contextLimit, providerEnabled, preserveVerifiedRouteName)
     })

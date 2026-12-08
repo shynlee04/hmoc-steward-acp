@@ -7,9 +7,11 @@
 // 2. CLI `--version` matches `package.version`.
 // 3. Declared module entry points import cleanly under Bun from extracted bytes
 //    (including `./tui.tsx` in an extracted directory with no `bunfig.toml`).
-// 4. The packed plugin registers exactly the Devin and Antigravity providers, the
-//    two native delegate agents and the native language/session hooks — and no
-//    custom tool, command, skill, Settings RPC contract or TUI page.
+// 4. The packed plugin registers exactly the five active providers (Devin,
+//    Antigravity, Claude Agent ACP, Cursor, GitHub Copilot), the five native
+//    delegate agents, the native language/session hooks, and the allowlisted
+//    provider RPC/TUI command surface — and no custom tool, command, skill,
+//    unallowlisted RPC contract, or custom TUI page.
 //
 // The staged candidate is the current checkout, never HEAD alone:
 // `stageCurrentProduct` overlays the working bytes of the product paths (tracked
@@ -40,13 +42,59 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { delimiter, dirname, join, resolve } from "node:path"
+import { delimiter, dirname, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { gzipSync } from "node:zlib"
+import ts from "typescript"
 import * as releaseGate from "../scripts/release-gate"
 import type { ReleaseManifest } from "../scripts/release-gate"
 
+const EXCLUDED_PREVIEW_PROTOCOL_FILES = [
+  "src/protocol/v2-transport.ts",
+  "src/protocol/negotiate.ts",
+  "src/protocol/v2-request-bridge.ts",
+  "src/protocol/v2-permission.ts",
+  "src/protocol/v1-permission.ts",
+] as const
+
+const packedStaticSdkImports = (pkgDir: string): string[] => {
+  const hits: string[] = []
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === "node_modules") continue
+      const full = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+        continue
+      }
+      if (!/\.(?:ts|tsx|mjs)$/.test(entry.name)) continue
+      const rel = relative(pkgDir, full).replace(/\\/g, "/")
+      const sf = ts.createSourceFile(full, readFileSync(full, "utf8"), ts.ScriptTarget.Latest, true)
+      const visit = (node: ts.Node): void => {
+        if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+          const spec = node.moduleSpecifier.text
+          if (spec === "@agentclientprotocol/sdk" || spec.startsWith("@agentclientprotocol/sdk/")) {
+            hits.push(`${rel} -> ${spec}`)
+          }
+        }
+        ts.forEachChild(node, visit)
+      }
+      visit(sf)
+    }
+  }
+  walk(pkgDir)
+  return hits
+}
+
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url))
+const PKG_VERSION = (() => {
+  const raw: unknown = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8"))
+  const version = typeof raw === "object" && raw !== null ? Reflect.get(raw, "version") : undefined
+  if (typeof version !== "string" || version.length === 0) {
+    throw new Error("package.json missing non-empty string version")
+  }
+  return version
+})()
 // In a linked worktree there is no local node_modules — deps resolve upward
 // to the main checkout. Point dependency symlinks at the directory that
 // actually resolves a declared runtime dep, never a guessed sibling path.
@@ -657,7 +705,7 @@ describe("REL-05 / REL-06 Unit 2(b): release-gate packed-artifact production pay
       dependencies?: Record<string, string>
     }
     expect(rootPkg.name).toBe("hmoc-steward-acp")
-    expect(rootPkg.version).toBe("0.7.1")
+    expect(rootPkg.version).toBe(PKG_VERSION)
     expect(Object.keys(rootPkg.dependencies ?? {}).sort()).toEqual(["@opencode/client", "diff", "jsonc-parser"])
 
     // 1. Exercise full cmdVerify -> pack_smoke on the staged candidate (including ./tui.tsx):
@@ -695,6 +743,10 @@ describe("REL-05 / REL-06 Unit 2(b): release-gate packed-artifact production pay
     expect(existsSync(join(pkgDir, "src", "delegation", "delegate-tool.ts"))).toBe(false)
     expect(existsSync(join(pkgDir, "src", "delegation", "setup-steps.ts"))).toBe(false)
     expect(existsSync(join(pkgDir, "src", "delegation", "hivemind-doctor.ts"))).toBe(false)
+    for (const excluded of EXCLUDED_PREVIEW_PROTOCOL_FILES) {
+      expect(existsSync(join(pkgDir, excluded))).toBe(false)
+    }
+    expect(packedStaticSdkImports(pkgDir)).toEqual([])
     expect(
       shasum256(readFileSync(join(pkgDir, "src", "delegation", "native-registration.ts")))
     ).toBe(
@@ -1043,14 +1095,14 @@ export default Plugin.define({
     }
     const binPath = join(stageBadVer, "bin", "hmoc-steward-acp.mjs")
     const origBin = readFileSync(binPath, "utf8")
-    const wrongVerBin = origBin.replace('const VERSION = "0.7.1"', 'const VERSION = "0.0.9-wrong"')
+    const wrongVerBin = origBin.replace(/const VERSION = "[^"]+"/, 'const VERSION = "0.0.9-wrong"')
     expect(wrongVerBin).not.toBe(origBin)
     writeFileSync(binPath, wrongVerBin)
 
     const verifyBadVer = runVerifyOnStagedRepo(stageBadVer, { stubTuiExport: true })
     expect(verifyBadVer.manifest.gates.pack_smoke).toBe("fail")
     expect(verifyBadVer.exitCode).toBe(1)
-    expect(verifyBadVer.stderr).toMatch(/--version|0\.1\.0/)
+    expect(verifyBadVer.stderr).toMatch(/--version|0\.0\.9-wrong/)
 
     // Also verify missing native-delegate-provider.mjs on real product payload is refused (O1):
     const { extractDir: noProviderExtractDir, pkgDir: noProviderPkgDir } = packAndExtract(
@@ -1079,7 +1131,7 @@ export default Plugin.define({
     // exactly what a dependency-less worktree lane shows the artifact probes.
     const res = runPackedPayloadSeamWithoutDeps(extractDir, {
       name: "hmoc-steward-acp",
-      version: "0.7.1",
+      version: PKG_VERSION,
     })
 
     expect(res.ok).toBe(false)
@@ -1158,6 +1210,7 @@ export default Plugin.define({
     expect(existsSync(join(pkgDir, "src", "harness-claude.ts"))).toBe(false)
     expect(existsSync(join(pkgDir, "src", "harness-cursor.ts"))).toBe(false)
     expect(existsSync(join(pkgDir, "src", "freebuff-worker.ts"))).toBe(false)
+    expect(existsSync(join(pkgDir, "src", "wire-dialect-freebuff.ts"))).toBe(false)
 
     // A tarball carrying any legacy/ path must be rejected by the release gate.
     const leakedStage = stageCurrentProduct()
@@ -1214,6 +1267,10 @@ export default Plugin.define({
       },
     })
     expect(existsSync(join(pkgDir, "node_modules", "@agentclientprotocol"))).toBe(false)
+    for (const excluded of EXCLUDED_PREVIEW_PROTOCOL_FILES) {
+      expect(existsSync(join(pkgDir, excluded))).toBe(false)
+    }
+    expect(packedStaticSdkImports(pkgDir)).toEqual([])
     expect(res.diagnostics).toEqual([])
     expect(res.ok).toBe(true)
 

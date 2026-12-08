@@ -1019,7 +1019,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     expect(pendingAskCards).toHaveLength(1)
     const childCard = pendingAskCards[0]!
     expect(childCard.sessionID.startsWith("ses_fsub")).toBe(true)
-    expect(childCard.agent).toBe("reviewer")
+    expect(childCard.agent).toBe(devinProfile.internalAgent)
 
     // Parent turn settles normally while Mode-B child ask is still waiting for human reply.
     releaseParentPrompt?.()
@@ -1049,7 +1049,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     expect(synced.kind).toBe("synced")
     expect(warmRuntime?.actingAgents.get("ses_vj9_parent")).toBe("plan-reviewer")
 
-    // Prove the restored "plan-reviewer" acting agent through the public permissionBridge.ask + roleScope seams.
+    // Bootstrapped ses_fsub* child asks stay under devinProfile.internalAgent after compaction while parent actingAgents holds "plan-reviewer".
     const cardsBeforePostCompactAsk = pendingAskCards.length
     const postCompactAskPromise = events!.onPermission!({
       sessionId: "foreign-vj9-child-1",
@@ -1060,8 +1060,8 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     expect(pendingAskCards.length).toBe(cardsBeforePostCompactAsk + 1)
     const postCompactCard = pendingAskCards.at(-1)!
     expect(postCompactCard.sessionID.startsWith("ses_fsub")).toBe(true)
-    expect(postCompactCard.agent).toBe("plan-reviewer")
-    expect(roleScopeAgents.at(-1)).toBe("plan-reviewer")
+    expect(postCompactCard.agent).toBe(devinProfile.internalAgent)
+    expect(roleScopeAgents.at(-1)).toBe(devinProfile.internalAgent)
     driver.hostPermissionReply({ sessionID: postCompactCard.sessionID, requestID: postCompactCard.id, reply: "once" })
     expect(await postCompactAskPromise).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
 

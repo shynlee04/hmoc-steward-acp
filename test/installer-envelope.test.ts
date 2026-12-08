@@ -11,6 +11,14 @@ import { RUNTIME_PROFILES } from "../src/harness-profile"
 import { INSTALLER_TIMEOUT_MS } from "./support/timeouts"
 
 const INSTALLER = fileURLToPath(new URL("../bin/hmoc-steward-acp.mjs", import.meta.url))
+const PKG_VERSION = (() => {
+  const raw: unknown = JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8"))
+  const version = typeof raw === "object" && raw !== null ? Reflect.get(raw, "version") : undefined
+  if (typeof version !== "string" || version.length === 0) {
+    throw new Error("package.json missing non-empty string version")
+  }
+  return version
+})()
 const AGY_CMD = process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par"
 
 const fixture = (label: string) => {
@@ -74,7 +82,7 @@ describe("installer native-only surface", () => {
   test("version and help expose wiring and checks without envelope or Settings commands", () => {
     const version = run(["--version"], envFor(fixture("version")))
     expect(version.code).toBe(0)
-    expect(version.out.trim()).toBe("0.7.1")
+    expect(version.out.trim()).toBe(PKG_VERSION)
 
     const f = fixture("help")
     try {
