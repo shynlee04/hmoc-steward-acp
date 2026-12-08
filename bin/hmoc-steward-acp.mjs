@@ -25,7 +25,7 @@ import {
 import { formatDiagnosticsCliOutput, formatEditInvariantFailure } from "../src/core/conflict-diagnostics.mjs"
 
 const PKG = "hmoc-steward-acp"
-const VERSION = "0.7.2"
+const VERSION = "0.7.3"
 // The package's @opencode/plugin and @opencode/theme peer interval. Update
 // these bounds with package.json, not independently.
 const HOST_MIN_VERSION = { major: 2, minor: 1, patch: 4 }

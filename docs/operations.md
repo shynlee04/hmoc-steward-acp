@@ -1,6 +1,6 @@
 # Operations guide
 
-English is canonical. See also the [Vietnamese operations guide](./operations.vi.md). Documentation for `0.7.2`.
+English is canonical. See also the [Vietnamese operations guide](./operations.vi.md). Documentation for `0.7.3`.
 
 This reference explains how `hmoc-steward-acp` behaves during daily operation: what registers at load, how catalog discovery governs model selection, how child sessions run and cancel, how OpenCode permissions govern foreign actions, and how sessions survive compaction and restarts.
 
@@ -24,14 +24,14 @@ Model references use `provider/model` or `provider/model#variant`. The provider 
 - **Published rows come from real server discovery.** Startup discovery opens one `session/new` per signed-in Harness, sends zero `session/prompt` frames, and caches the catalog only when the server returns verified session or model evidence. Explicit post-auth discovery also runs when a Harness launches through its pinned `npx` fallback.
 - **Scoped cache invalidation.** Cached model rows are scoped to the Harness, resolved ACP executable, account session generation, and project directory. Changing executables or switching accounts withdraws stale rows instead of guessing; quota errors preserve the cached catalog instead of wiping it. Published model context limits also stay scoped to the active executable and sign-in epoch so stale bounds never carry across accounts or upgrades.
 - **Effort appears as variants.** Advertised reasoning effort choices publish as `#variant` suffixes (for example `devin/swe-2-high#max` or Cursor / Grok Build `reasoning_effort` variants). There is no plugin-level thinking option.
-- **Foreign-default route and Auto / Account default.** `nd-delegate` delegates model choice to the foreign session and makes no capability claim beyond verified evidence. Verified zero-model sessions such as Free GitHub Copilot `1.0.121` display `nd-delegate` as **"Auto / Account default"**; unverified or absent caches display **"Foreign-default route"**.
+- **Foreign-default route and Auto / Account default.** `nd-delegate` delegates model choice to the foreign session and makes no capability claim beyond verified evidence. Verified zero-model sessions such as Free GitHub Copilot `1.0.122` display `nd-delegate` as **"Auto / Account default"**; unverified or absent caches display **"Foreign-default route"**.
 
 Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip startup discovery for a single process.
 
 ## 3. Child sessions, continuation, and cancellation
 
 - **Starting a child session.** Calling OpenCode's builtin `subagent` tool with `agent: "devin-delegate"`, `"antigravity-delegate"`, `"claude-acp-delegate"`, `"cursor-delegate"`, or `"github-copilot-delegate"` creates a genuine OpenCode child session. Pass `model` to pin a published model, or omit it to use the foreign session's default.
-- **Concurrent execution on OpenCode `2.4.5`.** Builtin `subagent` children run asynchronously, returning `sessionID` promptly and notifying the parent upon completion so independent tasks can overlap.
+- **Concurrent execution on OpenCode `2.4.6`.** Builtin `subagent` children run asynchronously, returning `sessionID` promptly and notifying the parent upon completion so independent tasks can overlap.
 - **Turn ownership and mid-turn queueing.** Active turns remain isolated from persisted session bindings; mid-turn prompt steers queue cleanly until the active turn settles, and switching Harnesses or native providers clears stale driver caches.
 - **Continuation.** Pass the child `sessionID` to resume the conversation. The driver re-attaches via `session/load` when supported by the Harness; if `session/load` is unsupported or the account/store mismatches, the binding stops with an explicit error instead of silently starting a new session.
 - **Cancellation.** Aborting a parent or child turn sends `session/cancel` to the bound foreign session and waits for settlement before releasing the turn lock.
@@ -60,10 +60,10 @@ Active configuration keys under `harnesses.<id>` in `opencode.json`:
 |---|---|
 | `harnesses.devin.bin` | Explicit Devin ACP executable; outranks `DEVIN_BIN`. |
 | `harnesses.antigravity.bin` | Explicit Antigravity override. Resolution order: `AGY_ACP_BIN`, `harnesses.antigravity.bin`, `agy` on `PATH` or standard home locations (`agy acp`), then verified managed `agy_acp_server.{par,exe}` (`1.4.3`) fallback when `agy` is absent. |
-| `harnesses["claude-acp"].bin` | Explicit Claude Agent ACP override (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` outrank when env-first; pinned `npx` fallback `@agentclientprotocol/claude-agent-acp@0.115.0`); legacy `harnesses.claude.bin` emits a startup warning and maps to `claude-acp`. |
+| `harnesses["claude-acp"].bin` | Explicit Claude Agent ACP override (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` outrank when env-first; pinned `npx` fallback `@agentclientprotocol/claude-agent-acp@0.115.1`); legacy `harnesses.claude.bin` emits a startup warning and maps to `claude-acp`. |
 | `harnesses.cursor.bin` | Explicit Cursor / Grok Build ACP override (`CURSOR_AGENT_BIN` / `GROK_AGENT_BIN` outrank when env-first; `harnesses["grok-build"]` and `harnesses.grok` emit a deprecation warning and map to `cursor`). Unverified auto-downloads are refused. |
 | `harnesses["github-copilot"].bin` | Explicit GitHub Copilot ACP override (`COPILOT_ACP_BIN` outranks when env-first). |
-| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (selects `@github/copilot@1.0.121 --acp` vs `@github/copilot-language-server@1.577.0 --acp` for `github-copilot`). |
+| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (selects `@github/copilot@1.0.122 --acp` vs `@github/copilot-language-server@1.578.0 --acp` for `github-copilot`). |
 | `harnesses.<id>.bridge` | `boolean \| "same-provider" \| "same-provider-auto"`, defaulting to `true` when omitted. Controls the loopback `opencode_subagent` MCP callback grant. |
 
 - An explicit `bin` override that fails to resolve fails alone without falling through to another binary.

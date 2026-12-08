@@ -22,6 +22,7 @@ export interface NativeForeignCoverageChannel {
   readonly evidence: string
   readonly askMediation?: "host-owned"
   readonly denyInterception?: boolean
+  readonly denyActions?: readonly string[]
 }
 
 export interface NativeForeignCoverage {
@@ -66,7 +67,7 @@ const coveredByLaterNonDeny = (
       .some((after) => after.effect === "deny" && ruleOverlaps(candidate, after)))
 
 // Sound monotonic narrowing for `session.permissions` appended after `childAgent.permissions`:
-// for every concrete (action, resource), eval([...childIntent, ...out]) <= min(parent, child),
+// for every concrete (action, resource), evaluate([...childIntent, ...out]) <= min(parent, child),
 // using language inclusion (`isCoveredByRule`) and wildcard overlap (`patternsMayOverlap`).
 export const narrowChildSessionPermissions = (input: {
   readonly parentHasAgent: boolean
@@ -162,6 +163,26 @@ type RestrictionEntry = ClassRestrictionFlags | NativeRestrictionKind
 const toFlags = (entry: RestrictionEntry): ClassRestrictionFlags =>
   typeof entry === "string" ? { hasDeny: entry === "deny", hasAsk: entry === "ask" } : entry
 
+const EXPLICIT_CORE_ASK_CLASSES: ReadonlySet<string> = new Set([
+  "edit",
+  "shell",
+  "read",
+  "grep",
+  "webfetch",
+  "external_directory",
+  "subagent",
+])
+
+const channelCoversAskClass = (channel: NativeForeignCoverageChannel, klass: string): boolean =>
+  channel.askMediation === "host-owned" &&
+  (channel.actions.includes(klass) || (!EXPLICIT_CORE_ASK_CLASSES.has(klass) && channel.actions.includes("*")))
+
+const channelCoversDenyClass = (channel: NativeForeignCoverageChannel, klass: string): boolean => {
+  if (channel.denyInterception === false) return false
+  if (channel.denyActions !== undefined) return channel.denyActions.includes(klass)
+  return channel.actions.includes(klass)
+}
+
 const classCoveredByChannels = (
   channels: readonly NativeForeignCoverageChannel[],
   klass: string,
@@ -169,9 +190,8 @@ const classCoveredByChannels = (
 ): boolean => {
   const flags = toFlags(entry)
   const denyCovered =
-    !flags.hasDeny || channels.some((channel) => channel.actions.includes(klass) && channel.denyInterception !== false)
-  const askCovered =
-    !flags.hasAsk || channels.some((channel) => channel.actions.includes(klass) && channel.askMediation === "host-owned")
+    !flags.hasDeny || channels.some((channel) => channelCoversDenyClass(channel, klass))
+  const askCovered = !flags.hasAsk || channels.some((channel) => channelCoversAskClass(channel, klass))
   return denyCovered && askCovered
 }
 
@@ -196,11 +216,12 @@ export const coveredChannelIds = (
 ): readonly string[] =>
   (coverage?.channels ?? [])
     .filter((channel) =>
-      channel.actions.some((action) => {
-        const entry = restricted.get(action)
-        if (entry === undefined) return false
+      [...restricted.entries()].some(([klass, entry]) => {
         const flags = toFlags(entry)
-        return (flags.hasDeny && channel.denyInterception !== false) || (flags.hasAsk && channel.askMediation === "host-owned")
+        return (
+          (flags.hasDeny && channelCoversDenyClass(channel, klass)) ||
+          (flags.hasAsk && channelCoversAskClass(channel, klass))
+        )
       }))
     .map((channel) => channel.id)
 

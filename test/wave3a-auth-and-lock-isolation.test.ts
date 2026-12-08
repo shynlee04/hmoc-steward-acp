@@ -509,11 +509,11 @@ describe("Wave 3A /connect keys are memory-only", () => {
     await fixture.bridge.reconcileHarness("devin")
     const doc = await readAuthState(fixture.storage.storage, "devin")
     const accountId = doc!.accounts!.find((entry) => connectCredentialIdOf(entry) === credId)!.accountId
-    expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toEqual({ DEVIN_API_KEY: "sk-host" })
-    expect(await fixture.settingsStore.getAccountSecret("devin", accountId, "DEVIN_API_KEY")).toBeUndefined()
+    expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toEqual({ WINDSURF_API_KEY: "sk-host" })
+    expect(await fixture.settingsStore.getAccountSecret("devin", accountId, "WINDSURF_API_KEY")).toBeUndefined()
 
     // Simulate a legacy disk copy left by the previous release.
-    await fixture.settingsStore.setAccountSecret("devin", accountId, "DEVIN_API_KEY", "sk-host")
+    await fixture.settingsStore.setAccountSecret("devin", accountId, "WINDSURF_API_KEY", "sk-host")
     const coldBridge = await createNativeIntegrationBridge({
       profiles: [devinProfile],
       integration: fixture.mock.integration,
@@ -528,8 +528,8 @@ describe("Wave 3A /connect keys are memory-only", () => {
     cleanups.push(() => coldBridge.dispose())
     await coldBridge.reconcileHarness("devin")
     expect((await readAuthState(fixture.storage.storage, "devin"))?.authEpoch).toBe(doc!.authEpoch)
-    expect(await fixture.settingsStore.getAccountSecret("devin", accountId, "DEVIN_API_KEY")).toBeUndefined()
-    expect(coldBridge.resolvedAccountEnv("devin", accountId)).toEqual({ DEVIN_API_KEY: "sk-host" })
+    expect(await fixture.settingsStore.getAccountSecret("devin", accountId, "WINDSURF_API_KEY")).toBeUndefined()
+    expect(coldBridge.resolvedAccountEnv("devin", accountId)).toEqual({ WINDSURF_API_KEY: "sk-host" })
   })
 
   test("rotation advances the epoch while unchanged hydration does not", async () => {
@@ -545,7 +545,7 @@ describe("Wave 3A /connect keys are memory-only", () => {
     const rotated = await readAuthState(fixture.storage.storage, "devin")
     const accountId = rotated!.accounts!.find((entry) => connectCredentialIdOf(entry) === credId)!.accountId
     expect(rotated!.authEpoch).toBeGreaterThan(first!.authEpoch)
-    expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toEqual({ DEVIN_API_KEY: "sk-host-v2" })
+    expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toEqual({ WINDSURF_API_KEY: "sk-host-v2" })
   })
 
   test("removing a host connection drops the key, deletes the isolated dir, and journals failures", async () => {
@@ -574,7 +574,7 @@ describe("Wave 3A /connect keys are memory-only", () => {
     await fixture.bridge.reconcileHarness("devin")
     const doc = await readAuthState(fixture.storage.storage, "devin")
     const accountId = doc!.accounts!.find((entry) => connectCredentialIdOf(entry) === credId)!.accountId
-    expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toEqual({ DEVIN_API_KEY: "sk-host" })
+    expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toEqual({ WINDSURF_API_KEY: "sk-host" })
 
     await fixture.bridge.dispose()
     expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toBeUndefined()
@@ -623,7 +623,7 @@ describe("Wave 3A /connect keys are memory-only", () => {
     cleanups.push(() => coldBridge.dispose())
 
     await coldBridge.reconcileHarness("devin")
-    expect(coldBridge.resolvedAccountEnv("devin", accountId)).toEqual({ DEVIN_API_KEY: "sk-host" })
+    expect(coldBridge.resolvedAccountEnv("devin", accountId)).toEqual({ WINDSURF_API_KEY: "sk-host" })
     expect(reconciled).toEqual([{ harnessId: "devin", authEpoch: committed!.authEpoch, authChanged: false }])
     expect((await readAuthState(fixture.storage.storage, "devin"))?.authEpoch).toBe(committed!.authEpoch)
 
@@ -640,7 +640,7 @@ describe("Wave 3A /connect keys are memory-only", () => {
 
     fixture.mock.resolveControl.failIds.add(credId)
     await fixture.bridge.reconcileHarness("devin")
-    expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toEqual({ DEVIN_API_KEY: "sk-host-v1" })
+    expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toEqual({ WINDSURF_API_KEY: "sk-host-v1" })
     expect((await readAuthState(fixture.storage.storage, "devin"))?.authEpoch).toBe(first!.authEpoch)
     expect(fixture.journal.some((row) => row["event"] === "integration-resolve-failed")).toBe(true)
 
@@ -648,7 +648,7 @@ describe("Wave 3A /connect keys are memory-only", () => {
     fixture.mock.resolved.set(credId, { type: "key", key: "sk-host-v2" })
     await fixture.bridge.reconcileHarness("devin")
     expect((await readAuthState(fixture.storage.storage, "devin"))?.authEpoch).toBeGreaterThan(first!.authEpoch)
-    expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toEqual({ DEVIN_API_KEY: "sk-host-v2" })
+    expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toEqual({ WINDSURF_API_KEY: "sk-host-v2" })
   })
 })
 

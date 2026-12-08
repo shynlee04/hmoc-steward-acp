@@ -628,10 +628,17 @@ describe("Slice 2 UAT-1 ForeignSubagentReplayChannel", () => {
     const toolCalls = childParts.filter((p): p is Extract<LanguageModelV3StreamPart, { type: "tool-call" }> => p.type === "tool-call")
     expect(toolCalls.map((tc) => tc.toolCallId)).toEqual(["c-read", "c-edit", "c-exec"])
     expect(toolCalls.every((tc) => tc.providerExecuted === true)).toBe(true)
+    const editCall = toolCalls.find((tc) => tc.toolCallId === "c-edit")
+    expect(editCall).toBeDefined()
+    expect(editCall?.toolName).toBe("edit")
+    expect(JSON.parse(editCall!.input)).toMatchObject({
+      path: "/repo/a.ts",
+      oldString: expect.stringContaining("const a = 1"),
+      newString: expect.stringContaining("const a = 2"),
+    })
     const editResult = childParts.find((p) => p.type === "tool-result" && p.toolCallId === "c-edit")
     expect(editResult).toBeDefined()
-    expect(JSON.stringify(editResult)).toContain("-const a = 1")
-    expect(JSON.stringify(editResult)).toContain("+const a = 2")
+    expect(editResult?.type === "tool-result" ? editResult.toolName : "").toBe("edit")
     expect(childParts.at(-1)?.type).toBe("finish")
 
     await waitUntil(() => {

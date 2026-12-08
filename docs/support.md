@@ -1,6 +1,6 @@
 # Support and safety reference
 
-English is canonical. See also the [Vietnamese support and safety reference](./support.vi.md). Documentation for `0.7.2`.
+English is canonical. See also the [Vietnamese support and safety reference](./support.vi.md). Documentation for `0.7.3`.
 
 Use this reference to diagnose failures across the five supported Harnesses, export redacted compatibility diagnostics, understand the vendor authentication boundary, verify permission and cancellation behavior, and check platform limits.
 
@@ -10,7 +10,7 @@ Start from the OpenCode model picker, the exact error message, and `npx hmoc-ste
 
 | Symptom or error | Cause | Remedy |
 |---|---|---|
-| Provider lists only `nd-delegate` | Either the account authenticated without listing concrete models (shown as **Auto / Account default**, such as Free GitHub Copilot `1.0.121`), or no valid cached catalog exists because the Harness is signed out, startup discovery failed/timed out, or discovery was disabled. | If labeled **Auto / Account default**, select it directly. Otherwise verify vendor sign-in and executable resolution, confirm `HMOC_STEWARD_STARTUP_DISCOVERY` is not `off`, and restart OpenCode. |
+| Provider lists only `nd-delegate` | Either the account authenticated without listing concrete models (shown as **Auto / Account default**, such as Free GitHub Copilot `1.0.122`), or no valid cached catalog exists because the Harness is signed out, startup discovery failed/timed out, or discovery was disabled. | If labeled **Auto / Account default**, select it directly. Otherwise verify vendor sign-in and executable resolution, confirm `HMOC_STEWARD_STARTUP_DISCOVERY` is not `off`, and restart OpenCode. |
 | Launch failure naming a checked path | `harnesses.<id>.bin`, `DEVIN_BIN`, `AGY_ACP_BIN`, `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `CURSOR_AGENT_BIN` / `GROK_AGENT_BIN`, or `COPILOT_ACP_BIN` points to a missing or non-executable path, or a command is absent from `PATH`. | Fix or unset that override so the next resolution candidate applies. Explicit overrides never fall through. |
 | Antigravity refuses with no ACP server | No explicit override is set, `agy` is missing from `PATH` and standard home paths, and no verified managed `agy_acp_server.par` (macOS) or `agy_acp_server.exe` (Windows) `1.4.3` fallback is present. | Install `agy` so `agy acp` resolves by default, install the verified `1.4.3` managed fallback on macOS/Windows, or configure `AGY_ACP_BIN` / `harnesses.antigravity.bin`. |
 | `Failure class: "auth"` or `signed-out` | The vendor session expired, or a delegated turn hit an authentication failure. | Sign in via vendor tooling (`devin auth login`, Antigravity CLI login, `claude auth login`, `grok login` / `cursor-agent login`, GitHub Copilot OAuth) or configure harness-scoped credentials in `/acp-harnesses` or Desktop **Settings** > **ACP Harnesses**. |
@@ -51,7 +51,7 @@ Start from the OpenCode model picker, the exact error message, and `npx hmoc-ste
 - **Separate identities for `agy acp` and `agy_acp_server.par`.** The standalone CLI (`agy acp`) and managed `1.4.3` `agy_acp_server.par` maintain distinct identities and catalogs.
 - **Management UI and `/connect` sync.** OpenCode owns the session viewer, model picker, and native `/connect` multi-account flows. TUI `/acp-harnesses` (`steward.acp.harnesses`, aliases `/harnesses`, `/acp`) and Desktop **Settings** > **ACP Harnesses** stay synchronized with `/connect` while exposing health, binary overrides, bridge modes, runtime variants, and harness-scoped environment variables.
 - **Builtin `subagent` carrier.** Child delegation uses OpenCode's builtin `subagent` tool with `devin-delegate`, `antigravity-delegate`, `claude-acp-delegate`, `cursor-delegate`, or `github-copilot-delegate`.
-- **Distribution and source repository.** Install the package from npm (`opencode plugin add hmoc-steward-acp@0.7.2` or `npx hmoc-steward-acp`). The public repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) ships the product source, root test suite, CI checks, and end-user documentation, and does not accept external pull requests.
+- **Distribution and source repository.** Install the package from npm (`opencode plugin add hmoc-steward-acp@0.7.3` or `npx hmoc-steward-acp`). The public repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) ships the product source, root test suite, CI checks, and end-user documentation, and does not accept external pull requests.
 
 ## 6. Related guides and security reporting
 

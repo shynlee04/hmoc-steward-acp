@@ -7,7 +7,6 @@ import {
   bridgeResultBlock,
   foldedDelivery,
   foldedRow,
-  nativeDelivery,
   pairStampWire,
   pendingRow,
   type BridgeContinuationPort,
@@ -15,6 +14,7 @@ import {
   type NativeDeliveryRow,
   type PromptRow,
 } from "./pairing"
+import { applySeedBudget, resolveSeedCharBudget, type SeedContextBound } from "./seed-budget"
 
 const hasTrailingForeignNotice = (rows: readonly ConsumedRow[], paired: readonly number[]): boolean => {
   let lastDeliverableIndex = -1
@@ -180,6 +180,7 @@ export const planDelivery = (input: {
   readonly operatorDelivery?: { readonly digest: string }
   readonly bridge?: BridgeContinuationPort
   readonly escapeSlashCommands?: boolean
+  readonly seedBound?: SeedContextBound
 }): DeliveryPlan => {
   const { stamp } = input
   const pairing = pairStampWire(stamp, input.prompt)
@@ -238,18 +239,19 @@ export const planDelivery = (input: {
   const latest = fresh.length > 0
     ? fresh[fresh.length - 1]!.row.id
     : [...catchUpRows].reverse().find((row) => isDeliverableHistoryRow(row, excluded))?.id
+  const budgeted = applySeedBudget({
+    head,
+    transcript: catchUpRows,
+    pending,
+    ...(latest === undefined ? {} : { latest }),
+    tail: continuations.map(bridgeResultBlock),
+    omitEmptyTranscript: true,
+    ...(input.escapeSlashCommands === undefined ? {} : { escapeSlashCommands: input.escapeSlashCommands }),
+    maxChars: resolveSeedCharBudget(input.seedBound),
+  })
   return {
     kind: "deliver",
-    text: [
-      ...head,
-      nativeDelivery({
-        ...(catchUpRows.length === 0 ? {} : { transcript: catchUpRows }),
-        pending,
-        ...(latest === undefined ? {} : { latest }),
-        ...(input.escapeSlashCommands === undefined ? {} : { escapeSlashCommands: input.escapeSlashCommands }),
-      }),
-      ...continuations.map(bridgeResultBlock),
-    ].join("\n\n"),
+    text: budgeted.text,
     consumedInputs: [...input.delivered, ...folded.map((entry) => entry.id), ...fresh.map((entry) => entry.row.id)],
     roleDelivery: { agent: role.agent, digest },
     ...(divergence.kind !== "classified" || divergence.catchUpIds.length === 0 ? {} : { catchUpRows: divergence.catchUpIds }),
@@ -259,6 +261,7 @@ export const planDelivery = (input: {
       ? (input.operatorDelivery === undefined ? {} : { operatorDelivery: input.operatorDelivery })
       : { operatorDelivery: { digest: input.operator.digest } }),
     ...(continuations.length === 0 ? {} : { bridgeCalls: continuations.map((carrier) => carrier.callId) }),
+    ...(budgeted.seedTrimmed === undefined ? {} : { seedTrimmed: budgeted.seedTrimmed }),
   }
 }
 
@@ -270,6 +273,8 @@ export const planSeed = (input: {
   readonly requireHistory?: boolean
   readonly operator?: { readonly text: string; readonly digest: string }
   readonly escapeSlashCommands?: boolean
+  readonly seedBound?: SeedContextBound
+  readonly reservedTailChars?: number
 }): DeliveryPlan => {
   const { stamp } = input
   if (stamp.history === "invalid") {
@@ -351,20 +356,21 @@ export const planSeed = (input: {
     landed.add(id)
     consumedInputs.push(id)
   }
+  const budgeted = applySeedBudget({
+    head,
+    transcript,
+    pending,
+    ...(latest === undefined ? {} : { latest }),
+    ...(input.escapeSlashCommands === undefined ? {} : { escapeSlashCommands: input.escapeSlashCommands }),
+    maxChars: Math.max(0, resolveSeedCharBudget(input.seedBound) - (input.reservedTailChars ?? 0)),
+  })
   return {
     kind: "deliver",
-    text: [
-      ...head,
-      nativeDelivery({
-        transcript,
-        pending,
-        ...(latest === undefined ? {} : { latest }),
-        ...(input.escapeSlashCommands === undefined ? {} : { escapeSlashCommands: input.escapeSlashCommands }),
-      }),
-    ].join("\n\n"),
+    text: budgeted.text,
     consumedInputs,
     roleDelivery: { agent: role.agent, digest },
     ...(pairing.baselineDiverged ? { baselineDiverged: true } : {}),
     ...(input.operator === undefined ? {} : { operatorDelivery: Object.freeze({ digest: input.operator.digest }) }),
+    ...(budgeted.seedTrimmed === undefined ? {} : { seedTrimmed: budgeted.seedTrimmed }),
   }
 }

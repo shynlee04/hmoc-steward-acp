@@ -2199,7 +2199,7 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
     test("Act On #5: normalizeForeignPermissionCall refuses kind='read' MCP split when path operands are present", () => {
       const cwd = "/workspace/project"
       const env = resolveCrossOsEnv({ platform: "linux", arch: "x64", env: { HOME: "/home/dev" } })
-      // Control: kind='read' with zero path operands splits cleanly to MCP.
+      // ADR-018A: kind='read' with zero path operands splits cleanly to OpenCode native MCP action.
       expect(
         normalizeForeignPermissionCall({
           kind: "read",
@@ -2211,7 +2211,7 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       ).toMatchObject({
         kind: "normalized",
         classificationKind: "mcp",
-        action: "antigravity_mcp",
+        action: "context7_query-docs",
         resources: ["context7/query-docs"],
         op: "other",
       })
@@ -2229,6 +2229,8 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
         kind: "refused",
         reason: "native-kind-shadowing",
       })
+      // ADR-018A: trusted transport/dialect MCP hints (without conflicting native toolRole)
+      // route to OpenCode's native `<server>_<tool>` action while retaining `anchorPaths`.
       expect(
         normalizeForeignPermissionCall({
           kind: "read",
@@ -2241,10 +2243,11 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
         }),
       ).toMatchObject({
         kind: "normalized",
-        classificationKind: "tool",
-        action: "read",
-        op: "read",
-        resources: ["src/app.ts"],
+        classificationKind: "mcp",
+        action: "context7_query-docs",
+        op: "other",
+        resources: ["context7/query-docs"],
+        anchorPaths: ["/workspace/project/src/app.ts"],
       })
     })
 

@@ -28,8 +28,8 @@ import {
 
 const DRIVE = process.env.MH73_HOST_DRIVE === "1"
 const OPENCODE = process.env.MH73_OPENCODE ?? join(resolveHome(resolveCrossOsEnv()), ".opencode/bin/opencode")
-const DEFAULT_HOST_VERSION = "2.4.5"
-const DEFAULT_HOST_SHA256 = "946d56e33f6887931a8b4a77169084ac9efe8da5865d3f4f5b71cfb9f38d726d"
+const DEFAULT_HOST_VERSION = "2.4.6"
+const DEFAULT_HOST_SHA256 = "d70e06a81dd8649f8b7fec89a3064d1f4690b05f356b10df7f0beec3ce6a250f"
 const hostVersion = process.env.MH73_HOST_VERSION ?? DEFAULT_HOST_VERSION
 const expectedHostSHA = process.env.MH73_HOST_SHA256 ?? DEFAULT_HOST_SHA256
 type HostContractId = "background" | "foreground"

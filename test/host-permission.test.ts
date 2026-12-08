@@ -668,10 +668,15 @@ describe("host permission bridge", () => {
     resolveB?.()
     expect(await pendingB).toEqual({ kind: "decided", id: "per_disarm", effect: "allow", reply: "once", source: "policy" })
 
-    // 3. Policy/feedback error whose message mentions "HTTP 503" is HostPermissionDeniedError, never a transport outage.
+    // 3. Feedback error whose message mentions "HTTP 503" resolves as user-corrected denial (never a transport outage),
+    //    while Policy BlockedError mentioning "HTTP 503" throws HostPermissionDeniedError.
     const feedbackErr = Object.assign(new Error("User rejected: API returned HTTP 503"), { _tag: "Permission.CorrectedError" })
     const bridgeC = createHostPermissionBridge({ assert: async () => { throw feedbackErr } })
-    const caughtC = await bridgeC.ask({ id: "per_fb", sessionID: "ses_child", action: "edit", resources: ["c.ts"] })
+    expect(await bridgeC.ask({ id: "per_fb", sessionID: "ses_child", action: "edit", resources: ["c.ts"] }))
+      .toEqual({ kind: "decided", id: "per_fb", effect: "deny", source: "user", corrected: true, feedback: "User rejected: API returned HTTP 503" })
+    const blockedErr = Object.assign(new Error("Policy blocked: API returned HTTP 503"), { _tag: "Permission.BlockedError" })
+    const bridgeCBlocked = createHostPermissionBridge({ assert: async () => { throw blockedErr } })
+    const caughtC = await bridgeCBlocked.ask({ id: "per_blk", sessionID: "ses_child", action: "edit", resources: ["c.ts"] })
       .then(() => undefined, (e: unknown) => e)
     expect(caughtC).toBeInstanceOf(HostPermissionDeniedError)
 

@@ -25,6 +25,8 @@ export interface NativeOutcomeDetail {
     | "orphan-session"
     | "policy-deny"
     | "malformed-operand"
+    | "user-corrected"
+    | "granular-deny"
   // ND-43 (REQ-NDEL-06): the wire class this settle carries. "error" marks
   // an outage before any verdict existed — mediation itself failed — so the
   // pending ask answers a JSON-RPC internal error; "cancelled" is the user's
@@ -258,6 +260,33 @@ export const malformedOperandDetail = (runtime: ProviderRuntime, toolCall: strin
   message: `permission refused for harness "${runtime.options.profile.id}" tool call "${toolCall}" (reason: malformed-operand): ${detail} — the gated tool call was refused before posting a host card.`,
 })
 
+export const userCorrectedDetail = (
+  runtime: ProviderRuntime,
+  action: string,
+  resources: readonly string[],
+  toolCall: string,
+  feedback?: string,
+): NativeOutcomeDetail => ({
+  reason: "user-corrected",
+  wire: "cancelled",
+  action,
+  resources,
+  message: `permission declined with feedback for harness "${runtime.options.profile.id}" tool call "${toolCall}" (reason: user-corrected): ${feedback !== undefined && feedback.trim() !== "" ? feedback.trim() : "user provided correction feedback"} — action "${action}" over ${resources.map((r) => JSON.stringify(r)).join(", ")} was not run.`,
+})
+
+export const granularDenyDetail = (
+  runtime: ProviderRuntime,
+  action: string,
+  resource: string,
+  toolCall: string,
+): NativeOutcomeDetail => ({
+  reason: "granular-deny",
+  wire: "cancelled",
+  action,
+  resources: [resource],
+  message: `permission refused for harness "${runtime.options.profile.id}" tool call "${toolCall}" (reason: granular-deny): saved per-project deny for (${action}, ${JSON.stringify(resource)}) blocked this call — clear it in /acp-harnesses to unblock.`,
+})
+
 // ND-40: the lifecycle refuses — the owning turn ended, the driver closed
 // or the reply channel was dropped while a card was open. Distinct from
 // every endpoint cause and from the user's own card decline.
@@ -289,36 +318,48 @@ const wireOutcome = (detail?: NativeOutcomeDetail): unknown =>
     ? { outcome: "error" as const, reason: detail.reason, message: detail.message }
     : { outcome: "cancelled" as const }
 
+const optionIdOf = (entry: { readonly optionId?: string; readonly id?: string }): string | undefined => {
+  const raw = typeof entry.optionId === "string" && entry.optionId.trim() !== ""
+    ? entry.optionId
+    : typeof entry.id === "string" && entry.id.trim() !== ""
+      ? entry.id
+      : undefined
+  return raw
+}
+
 export const mapOutcome = (runtime: ProviderRuntime, reply: "once" | "always" | "reject", request: PermissionRequestParams, askId: string, detail?: NativeOutcomeDetail): unknown => {
   const toolCall = bindingText(request.toolCall?.toolCallId) ?? ""
+  const options = request.options ?? []
   if (reply === "reject") {
-    // MH-45 (REQ-HARN-29): a named refusal carries `reason` + `message` —
-    // the journal keeps that detail on its cancelled row either way while
-    // the wire answer follows the detail's own class.
     recordHostDecided(runtime, request)
-    journal(runtime, {
-      event: "outcome",
-      askId,
-      toolCall,
-      outcome: "cancelled",
-      ...(detail === undefined
-        ? {}
-        : {
+    const detailFields = detail === undefined
+      ? {}
+      : {
           reason: detail.reason,
           message: detail.message,
           ...(detail.cause === undefined ? {} : { cause: detail.cause }),
           ...(detail.action === undefined ? {} : { action: detail.action }),
           ...(detail.resources === undefined ? {} : { resources: detail.resources }),
           ...(detail.agent === undefined ? {} : { agent: detail.agent }),
-        }),
-    })
-    return wireOutcome(detail)
-  }
-  // Host "once" requires foreign `allow_once` — never silently widen to `allow_always`.
-  // Explicit host "always" prefers `allow_always` and falls back to `allow_once` when absent.
-  const optionIdOf = (entry: { readonly optionId?: string; readonly id?: string }): string | undefined => {
-    const raw = entry.optionId ?? entry.id
-    return typeof raw === "string" && raw.trim() !== "" ? raw : undefined
+        }
+    // Check wire outage FIRST so mediation outages always emit JSON-RPC -32603.
+    if (detail?.wire === "error") {
+      journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", ...detailFields })
+      return wireOutcome(detail)
+    }
+    const lifecycleCancel = detail?.reason === "turn-cancelled" || detail?.reason === "driver-close"
+    if (!lifecycleCancel) {
+      const rejectOption =
+        options.find((entry) => entry.kind === "reject_once" && optionIdOf(entry) !== undefined) ??
+        options.find((entry) => entry.kind === "reject_always" && optionIdOf(entry) !== undefined)
+      const rejectId = rejectOption === undefined ? undefined : optionIdOf(rejectOption)
+      if (rejectId !== undefined) {
+        journal(runtime, { event: "outcome", askId, toolCall, outcome: "selected", optionId: rejectId, ...detailFields })
+        return { outcome: "selected" as const, optionId: rejectId }
+      }
+    }
+    journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", ...detailFields })
+    return { outcome: "cancelled" as const }
   }
   const isAllowOnceOption = (entry: { readonly kind?: string; readonly optionId?: string; readonly id?: string }): boolean => {
     const id = optionIdOf(entry)
@@ -328,7 +369,6 @@ export const mapOutcome = (runtime: ProviderRuntime, reply: "once" | "always" | 
     const id = optionIdOf(entry)
     return entry.kind === "allow_always" && id !== undefined && id !== "plan_bypass"
   }
-  const options = request.options ?? []
   const option =
     reply === "always"
       ? (options.find(isAllowAlwaysOption) ?? options.find(isAllowOnceOption))

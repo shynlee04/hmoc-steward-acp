@@ -722,7 +722,7 @@ describe("tool-facts", () => {
       options: { content: "created body\n" },
     })
 
-    // Missing baseline on edit or nameless edit is never fabricated as oldString: "" or promoted to content.
+    // ADR-18B T-2: single-file creation (`oldText: null | undefined`) on edit or nameless edit populates write `options.content` without fabricating oldString.
     expect(antigravityDialect.toolFacts?.({
       name: "edit_file",
       kind: "edit",
@@ -732,6 +732,7 @@ describe("tool-facts", () => {
     })).toEqual({
       toolRole: "edit",
       path: "/repo/probe.txt",
+      options: { content: "ok" },
     })
     expect(antigravityDialect.toolFacts?.({
       kind: "edit",
@@ -739,6 +740,7 @@ describe("tool-facts", () => {
       diffs: [{ type: "diff", path: "/repo/probe.txt", newText: "ok" }],
     })).toEqual({
       path: "/repo/probe.txt",
+      options: { content: "ok" },
     })
 
     // Multi-file locations or diffs do not guess a single target path or single-file diff operands.
@@ -1485,6 +1487,18 @@ describe("M2 dialect quota stop-reason seam, token tightening, and RPC codeClass
     })).toEqual({
       toolRole: "edit",
       path: "/repo/multi.ts",
+      editHunkCount: 2,
+      planText: [
+        "--- a//repo/multi.ts",
+        "+++ b//repo/multi.ts",
+        "@@ edit 1 @@",
+        "-const a = 1",
+        "+const a = 2",
+        "",
+        "@@ edit 2 @@",
+        "-const b = 3",
+        "+",
+      ].join("\n"),
     })
 
     // Verify parseToolCall passes cleanly for all 18 Antigravity tools including multiline bodies.

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
@@ -402,7 +403,7 @@ describe("ACP-V2-19 Slice 2: upstream version alignment checker and nightly work
       "https://registry.npmjs.org/%40agentclientprotocol%2Fsdk/latest": {
         ok: true,
         status: 200,
-        text: JSON.stringify({ name: "@agentclientprotocol/sdk", version: "2.12.1" }),
+        text: JSON.stringify({ name: "@agentclientprotocol/sdk", version: "2.13.2" }),
       },
       "https://docs.devin.ai/cli/changelog/stable.md": {
         ok: true,
@@ -422,7 +423,7 @@ describe("ACP-V2-19 Slice 2: upstream version alignment checker and nightly work
       "https://registry.npmjs.org/%40agentclientprotocol%2Fclaude-agent-acp/latest": {
         ok: true,
         status: 200,
-        text: JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: "0.115.0" }),
+        text: JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: "0.115.1" }),
       },
       "https://registry.npmjs.org/%40xai-official%2Fgrok/latest": {
         ok: true,
@@ -437,12 +438,12 @@ describe("ACP-V2-19 Slice 2: upstream version alignment checker and nightly work
       "https://registry.npmjs.org/%40github%2Fcopilot/latest": {
         ok: true,
         status: 200,
-        text: JSON.stringify({ name: "@github/copilot", version: "1.0.121" }),
+        text: JSON.stringify({ name: "@github/copilot", version: "1.0.122" }),
       },
       "https://registry.npmjs.org/%40github%2Fcopilot-language-server/latest": {
         ok: true,
         status: 200,
-        text: JSON.stringify({ name: "@github/copilot-language-server", version: "1.577.0" }),
+        text: JSON.stringify({ name: "@github/copilot-language-server", version: "1.578.0" }),
       },
     }
     const merged = { ...defaults, ...overrides }
@@ -533,14 +534,14 @@ describe("ACP-V2-19 Slice 2: upstream version alignment checker and nightly work
     const opentuiCore = report.items.find((i) => i.id === "opentui-core")
     expect(opentuiCore?.status).toBe("informational-drift")
     expect(opentuiCore?.pinHold?.heldTo).toBe("opencode")
-    expect(opentuiCore?.pinHold?.heldVersion).toBe("2.4.5")
+    expect(opentuiCore?.pinHold?.heldVersion).toBe("2.4.6")
 
     const docsItem = report.items.find((i) => i.id === "devin-acp-docs")
     expect(docsItem?.status).toBe("informational-drift")
 
     const md = mod.formatMarkdownReport(report)
     expect(md).toContain("@opentui/core")
-    expect(md).toContain("v2.4.5")
+    expect(md).toContain("v2.4.6")
     expect(md).toContain("informational-drift")
   })
 
@@ -1039,10 +1040,15 @@ describe("ACP-V2-19 Slice 3: cross-OS release readback, Windows spawn/env harden
         saved[k] = process.env[k]
         process.env[k] = v
       }
+      const scriptDir = mkdtempSync(join(tmpdir(), "acp-v2-19-triage-"))
       try {
-        const runner = new Function("github", "context", `return (async () => {\n${scriptBody}\n})()`)
-        await Promise.resolve(runner(github, context))
+        const scriptPath = join(scriptDir, "triage-script.cjs")
+        writeFileSync(scriptPath, `module.exports = async function(github, context) {\n${scriptBody}\n};\n`, "utf8")
+        const runner: unknown = createRequire(scriptPath)(scriptPath)
+        if (typeof runner !== "function") throw new Error("triage script loader is not callable")
+        await Promise.resolve(Reflect.apply(runner, undefined, [github, context]))
       } finally {
+        rmSync(scriptDir, { recursive: true, force: true })
         for (const [k, prev] of Object.entries(saved)) {
           if (prev === undefined) delete process.env[k]
           else process.env[k] = prev
@@ -1146,10 +1152,19 @@ describe("ACP-V2-19 Slice 3: cross-OS release readback, Windows spawn/env harden
         const prevMd = process.env.REPORT_MD_PATH
         process.env.REPORT_JSON_PATH = jsonPath
         process.env.REPORT_MD_PATH = mdPath
+        const runDir = mkdtempSync(join(dir, "script-"))
         try {
-          const runner = new Function("github", "context", "require", `return (async () => {\n${scriptBody}\n})()`)
-          await Promise.resolve(runner(github, context, require))
+          const scriptPath = join(runDir, "nightly-script.cjs")
+          writeFileSync(
+            scriptPath,
+            `module.exports = async function(github, context, require) {\n${scriptBody}\n};\n`,
+            "utf8",
+          )
+          const runner: unknown = createRequire(scriptPath)(scriptPath)
+          if (typeof runner !== "function") throw new Error("nightly script loader is not callable")
+          await Promise.resolve(Reflect.apply(runner, undefined, [github, context, createRequire(import.meta.url)]))
         } finally {
+          rmSync(runDir, { recursive: true, force: true })
           if (prevJson === undefined) delete process.env.REPORT_JSON_PATH
           else process.env.REPORT_JSON_PATH = prevJson
           if (prevMd === undefined) delete process.env.REPORT_MD_PATH
@@ -1209,7 +1224,7 @@ describe("ACP-V2-19 Slice 3: cross-OS release readback, Windows spawn/env harden
 
     expect(mod.isVersionInSupportedRange("2.1.3", ">=2.1.4 <3")).toBe(false)
     expect(mod.isVersionInSupportedRange("2.1.4", ">=2.1.4 <3")).toBe(true)
-    expect(mod.isVersionInSupportedRange("2.4.5", ">=2.1.4 <3")).toBe(true)
+    expect(mod.isVersionInSupportedRange("2.4.6", ">=2.1.4 <3")).toBe(true)
     expect(mod.isVersionInSupportedRange("2.99.9", ">=2.1.4 <3")).toBe(true)
     expect(mod.isVersionInSupportedRange("3.0.0-alpha.1", ">=2.1.4 <3")).toBe(false)
     expect(mod.isVersionInSupportedRange("3.0.0", ">=2.1.4 <3")).toBe(false)
@@ -1230,7 +1245,7 @@ describe("ACP-V2-19 Slice 3: cross-OS release readback, Windows spawn/env harden
             ? "## 3000.16.16\n"
             : url.includes("agent.json")
               ? JSON.stringify({ version: url.includes("cursor") ? "2026.12.04" : "1.4.3", distribution: { binary: {} } })
-              : JSON.stringify({ version: "2.4.5" }),
+              : JSON.stringify({ version: "2.4.6" }),
         }
       },
     })

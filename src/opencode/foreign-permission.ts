@@ -24,6 +24,7 @@ export interface ForeignAskStage {
   readonly agent?: string
   readonly action: string
   readonly resources: readonly string[]
+  readonly anchorPaths?: readonly string[]
   readonly op: ForeignPermissionOp
   // The effective host ruleset read for THIS ask (agent rules merged with the
   // session row, host order), reevaluated only when the host leaves an ask.
@@ -92,6 +93,7 @@ export const decideStagedScope = (input: {
   readonly action: string
   readonly op: ForeignPermissionOp
   readonly resources: readonly string[]
+  readonly anchorPaths?: readonly string[]
 }): ForeignPermissionDecision => {
   const floorAction = gateFloorAction(input.action, input.op)
   const floorDecision = decideForeignPermission({
@@ -99,6 +101,7 @@ export const decideStagedScope = (input: {
     floor: input.floor,
     action: floorAction,
     resources: input.resources,
+    ...(input.anchorPaths === undefined ? {} : { anchorPaths: input.anchorPaths }),
   })
   if (input.action === floorAction) return floorDecision
   const directDecision = decideForeignPermission({
@@ -113,6 +116,7 @@ export const decideStagedScope = (input: {
     floor: input.floor,
     action: floorAction,
     resources: input.resources,
+    ...(input.anchorPaths === undefined ? {} : { anchorPaths: input.anchorPaths }),
   })
   if (anchor?.effect === "deny") return anchor
   if (floorDecision.effect === "deny" && input.op !== "other") return floorDecision
@@ -185,12 +189,14 @@ export const createForeignPermissionMediator = (input: {
             action: entry.action,
             op: entry.op,
             resources: entry.resources,
+            ...(entry.anchorPaths === undefined ? {} : { anchorPaths: entry.anchorPaths }),
           })
         : decideProtectedAnchor({
             rules: entry.rules,
             floor,
             action: gateFloorAction(entry.action, entry.op),
             resources: entry.resources,
+            ...(entry.anchorPaths === undefined ? {} : { anchorPaths: entry.anchorPaths }),
           })
       if (override?.effect === "deny") {
         evaluation.effect = "deny"
@@ -213,13 +219,14 @@ export const createForeignPermissionMediator = (input: {
       action: entry.action,
       op: entry.op,
       resources: entry.resources,
+      ...(entry.anchorPaths === undefined ? {} : { anchorPaths: entry.anchorPaths }),
     })
     if (decision.effect === "deny") {
       evaluation.effect = "deny"
       evaluation.message = denyMessage(entry, decision.reason)
       return
     }
-    if (entry.forceAsk === true) return
+    if (decision.reason === "protected-anchor" || entry.forceAsk === true) return
     if (decision.effect === "allow" && floorAllowsOp(entry.op, decision.reason)) {
       evaluation.effect = "allow"
       return

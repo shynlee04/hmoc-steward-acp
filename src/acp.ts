@@ -347,11 +347,35 @@ export class Acp {
     }
   }
 
+  private emitConfigOptionWarning(source: string, sessionId: string | undefined, detail: string): void {
+    const message = `${this.dialect.id} ${source} skipped malformed configOptions: ${detail}`
+    this.events?.onObservation?.({
+      type: "output",
+      line: {
+        channel: "config-options",
+        level: "warn",
+        message,
+        ...(sessionId === undefined ? {} : { sessionId }),
+      },
+    })
+    console.warn(`[${PLUGIN_ID}] ${message}`)
+  }
+
   private mergeSessionConfigOptions(
     record: Readonly<Record<string, unknown>> | undefined,
     decoded: ReturnType<typeof decodeConfigOptionsResponse>,
+    source: string,
+    sessionId?: string,
   ): ReadonlyArray<ConfigOption> | undefined {
-    if (decoded.kind === "malformed") return undefined
+    if (decoded.kind === "malformed") {
+      this.emitConfigOptionWarning(source, sessionId, decoded.detail)
+    } else if (decoded.kind === "options" && decoded.skipped !== undefined && decoded.skipped.length > 0) {
+      const summary = decoded.skipped
+        .slice(0, 5)
+        .map((item) => `[${item.index}${item.id === undefined ? "" : `:${item.id}`}] ${item.detail}`)
+        .join("; ")
+      this.emitConfigOptionWarning(source, sessionId, summary)
+    }
     const base = decoded.kind === "options" ? decoded.configOptions : undefined
     if (base !== undefined && base.some((option) => option.id === "model" || option.category === "model")) {
       return base
@@ -377,7 +401,12 @@ export class Acp {
       throw new Error(`${this.dialect.id} acp session/new returned no valid sessionId`)
     }
     const modes = parseSessionModes(record?.modes)
-    const configOptions = this.mergeSessionConfigOptions(record, decodeConfigOptionsResponse(record))
+    const configOptions = this.mergeSessionConfigOptions(
+      record,
+      decodeConfigOptionsResponse(record, { mode: "resilient" }),
+      "session/new",
+      sessionId,
+    )
     const resultMeta = record?._meta === null ? null : acpJsonRecord(record?._meta)
     return {
       sessionId,
@@ -408,7 +437,12 @@ export class Acp {
       })
       const record = asRecord(raw)
       const modes = parseSessionModes(record?.modes)
-      const configOptions = this.mergeSessionConfigOptions(record, decodeConfigOptionsResponse(record))
+      const configOptions = this.mergeSessionConfigOptions(
+        record,
+        decodeConfigOptionsResponse(record, { mode: "resilient" }),
+        method,
+        sessionId,
+      )
       const resultMeta = record?._meta === null ? null : acpJsonRecord(record?._meta)
       return {
         ...(modes !== undefined ? { modes } : {}),
@@ -767,8 +801,26 @@ export class Acp {
     if (method === "session/update") {
       const record = asRecord(params)
       const sessionId = asString(record?.sessionId)
-      const update = decodeSessionUpdate(record?.update)
+      let update = decodeSessionUpdate(record?.update)
       if (!sessionId || !update) return
+      if (update.sessionUpdate === "config_option_update") {
+        const rawUpdate = asRecord(record?.update)
+        if (rawUpdate?.configOptions !== undefined) {
+          const decoded = decodeConfigOptionsResponse({ configOptions: rawUpdate.configOptions }, { mode: "resilient" })
+          if (decoded.kind === "malformed") {
+            this.emitConfigOptionWarning("config_option_update", sessionId, decoded.detail)
+          } else if (decoded.kind === "options" && decoded.skipped !== undefined && decoded.skipped.length > 0) {
+            const summary = decoded.skipped
+              .slice(0, 5)
+              .map((item) => `[${item.index}${item.id === undefined ? "" : `:${item.id}`}] ${item.detail}`)
+              .join("; ")
+            this.emitConfigOptionWarning("config_option_update", sessionId, summary)
+            if (update.configOptions === undefined) {
+              update = { ...update, configOptions: decoded.configOptions }
+            }
+          }
+        }
+      }
       const updateMeta = this.dialect.updateMeta?.(update) ?? {}
       const pending = this.prompts.get(sessionId)
       if (pending) {

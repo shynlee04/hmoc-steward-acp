@@ -218,22 +218,25 @@ describe("NBR-08 Native fs/* host permission mediation (REQ-NBR-03, PROH-13)", (
         `io:writeFile:${externalWriteTarget}`,
       ])
 
-      expect(asserts[0]).toEqual({
+      expect(asserts[0]).toMatchObject({
         sessionID: "ses_child_1",
         agent: "reviewer",
         action: "read",
         resources: ["src/inside.txt"],
         save: ["src/inside.txt"],
-        source: { type: "tool", messageID: "msg_1", id: "call_1" },
       })
-      expect(asserts[1]).toEqual({
+      expect(asserts[0]?.source?.type).toBe("tool")
+      expect(asserts[0]?.source?.messageID).toStartWith("hmoc_fs:")
+      expect(asserts[1]).toMatchObject({
         sessionID: "ses_child_1",
         agent: "reviewer",
         action: "external_directory",
         resources: [externalGlob],
         save: [externalGlob],
-        source: { type: "tool", messageID: "msg_1", id: "call_1" },
       })
+      expect(asserts[1]?.source?.type).toBe("tool")
+      expect(asserts[1]?.source?.messageID).toStartWith("hmoc_fs:")
+      expect(asserts[1]?.source?.messageID).not.toBe(asserts[0]?.source?.messageID)
     })
   })
 
@@ -267,14 +270,13 @@ describe("NBR-08 Native fs/* host permission mediation (REQ-NBR-03, PROH-13)", (
         path: parentDir,
       })
       expect(result.content).toBe("parent-body\n")
-      expect(asserts).toEqual([
+      expect(asserts).toMatchObject([
         {
           sessionID: "ses_parent_dir",
           agent: "coder",
           action: "external_directory",
           resources: [parentGlob],
           save: [parentGlob],
-          source: { type: "tool", messageID: "msg_parent", id: "call_parent" },
         },
         {
           sessionID: "ses_parent_dir",
@@ -282,9 +284,11 @@ describe("NBR-08 Native fs/* host permission mediation (REQ-NBR-03, PROH-13)", (
           action: "read",
           resources: [parentResource],
           save: [parentResource],
-          source: { type: "tool", messageID: "msg_parent", id: "call_parent" },
         },
       ])
+      expect(asserts[0]?.source?.messageID).toStartWith("hmoc_fs:")
+      expect(asserts[1]?.source?.messageID).toStartWith("hmoc_fs:")
+      expect(asserts[0]?.source?.messageID).not.toBe(asserts[1]?.source?.messageID)
     })
   })
 
@@ -386,7 +390,8 @@ describe("NBR-08 Native fs/* host permission mediation (REQ-NBR-03, PROH-13)", (
           content: "mutated-2\n",
         }),
       ).rejects.toThrow(/Permission declined/i)
-      expect(cancelledTurns).toEqual(["f-active:turn-active"])
+      // ADR-18A P-3: single client-FS decline rejects only that fs/* RPC call without aborting the turn.
+      expect(cancelledTurns).toEqual([])
       expect(ioOps).toEqual([])
       expect(await readFile(protectedFile, "utf8")).toBe("untouched\n")
 
@@ -397,7 +402,7 @@ describe("NBR-08 Native fs/* host permission mediation (REQ-NBR-03, PROH-13)", (
           path: protectedFile,
         }),
       ).rejects.toThrow("Session.NotFoundError: session row missing")
-      expect(cancelledTurns).toEqual(["f-active:turn-active"])
+      expect(cancelledTurns).toEqual([])
       expect(ioOps).toEqual([])
     })
   })
@@ -714,7 +719,7 @@ describe("NBR-08 Native fs/* host permission mediation (REQ-NBR-03, PROH-13)", (
         path: dotEnvFile,
       })
       expect(envRead.content).toBe("CUSTOM_VAR=123\n")
-      expect(asserts).toEqual([
+      expect(asserts).toMatchObject([
         {
           sessionID: "ses_symlink",
           agent: "coder",
@@ -798,7 +803,7 @@ describe("NBR-08 Native fs/* host permission mediation (REQ-NBR-03, PROH-13)", (
         await expect(mediator.onWriteTextFile({ sessionId: "f-agy-boundary", path: operand, content: "blocked" }))
           .rejects.toThrow("External directory denied by host")
       }
-      expect(calls).toEqual(
+      expect(calls).toMatchObject(
         ["workspace-sibling", "workspace-sibling", "external", "external"].map((dir) => ({
           sessionID: turn.nativeSessionID,
           agent: turn.agent,

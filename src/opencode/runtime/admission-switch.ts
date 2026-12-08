@@ -29,6 +29,7 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
   readonly parentage?: Exclude<NativeSessionParentage, { kind: "unknown" }>
   readonly stampRead?: Extract<ReturnType<typeof readConsumedStamp>, { kind: "ok" }>
   readonly foreignResume?: boolean
+  readonly activeAuthAccountId?: string
 }) => {
   const { call, childSessionID, signal, release, key, selectionStamp } = input
   let { bound } = input
@@ -123,12 +124,17 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
     retireBridgeLedger(runtime, pendingSwitchKey)
     await closeSessionMcpBridge(runtime, pendingSwitchKey)
   }
+  const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
+  const accountSwitch =
+    ownedBound !== undefined &&
+    ownedBound.harness === runtime.options.profile.id &&
+    (ownedBound.accountId ?? "default") !== (input.activeAuthAccountId ?? "default")
   const stickyPausedOrRefused =
+    !accountSwitch &&
     bound !== undefined &&
     bound.harness === runtime.options.profile.id &&
     (runtime.refusedForeign.has(bound.foreignSessionID) || runtime.unconfirmedForeign.has(bound.foreignSessionID))
-  const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
-  let switchVerdict: SwitchVerdict = ownedBound === undefined || stickyPausedOrRefused
+  let switchVerdict: SwitchVerdict = ownedBound === undefined || stickyPausedOrRefused || accountSwitch
     ? { kind: "none" }
     : await runtime.switchSupport.resolveSwitchVerdict({
       bound: currentSettingsView(ownedBound),
@@ -154,7 +160,7 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
     ownedBound?.currentModeAgent ??
     (ownedBound?.scopePolicy?.posture === "resolved" ? ownedBound.scopePolicy.agent : undefined) ??
     "build"
-  let switchCause: "harness" | "model" | "compaction" | "mode" | "role-tightened" | undefined =
+  let switchCause: "harness" | "account-switch" | "model" | "compaction" | "mode" | "role-tightened" | undefined =
     switchVerdict.kind === "switch" ? switchVerdict.cause : undefined
   let inPlace: Extract<SwitchVerdict, { readonly kind: "in-place" }> | undefined
   let deferEffortCheck = false
@@ -192,7 +198,7 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
     let targetWireModel = currentWireModel
     let targetEffort = currentEffort
     let targetTransportRef = currentTransportRef
-    if (wireModel !== undefined && !isQuotaForwarded && switchVerdict.kind !== "none") {
+    if (wireModel !== undefined && !isQuotaForwarded && (switchVerdict.kind !== "none" || accountSwitch)) {
       if (switchVerdict.kind === "in-place") {
         targetWireModel = switchVerdict.resolvedModel ?? currentWireModel
         if (switchVerdict.resolvedEffort !== undefined) {
@@ -226,6 +232,7 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
         currentWireModel,
         ...(currentEffort === undefined ? {} : { currentEffort }),
         ...(syncedBarrierID === undefined ? {} : { lastSyncedBarrierID: syncedBarrierID }),
+        ...(ownedBound?.accountId === undefined ? {} : { accountId: ownedBound.accountId }),
       },
       requested: {
         harness: runtime.options.profile.id,
@@ -242,6 +249,7 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
         ...(hostBarrierID === undefined ? {} : { hostBarrierID }),
         roleTransition: "same",
         hasForeignRoleCoverage: true,
+        ...(input.activeAuthAccountId === undefined ? {} : { accountId: input.activeAuthAccountId }),
       },
       ...(observed === undefined
         ? {}
@@ -258,16 +266,22 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
       switchCause =
         bound.harness !== runtime.options.profile.id
           ? "harness"
-          : transitionDecision.cause === "compaction"
-            ? "compaction"
-            : transitionDecision.cause === "mode-switch"
-              ? "mode"
-              : transitionDecision.cause === "role-tightened"
-                ? "role-tightened"
-                : "model"
+          : transitionDecision.cause === "account-switch"
+            ? "account-switch"
+            : transitionDecision.cause === "compaction"
+              ? "compaction"
+              : transitionDecision.cause === "mode-switch"
+                ? "mode"
+                : transitionDecision.cause === "role-tightened"
+                  ? "role-tightened"
+                  : "model"
       if (switchVerdict.kind !== "switch") {
         const resolvedModel =
-          switchVerdict.kind === "in-place" ? switchVerdict.resolvedModel : targetWireModel !== "" ? targetWireModel : undefined
+          switchVerdict.kind === "in-place"
+            ? switchVerdict.resolvedModel
+            : accountSwitch && wireModel === undefined
+              ? undefined
+              : targetWireModel !== "" ? targetWireModel : undefined
         switchVerdict = {
           kind: "switch",
           cause: switchCause === "harness" ? "harness" : "model",

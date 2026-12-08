@@ -1,4 +1,4 @@
-import { mkdir, rm } from "node:fs/promises"
+import { mkdir, rm, writeFile } from "node:fs/promises"
 import {
   assertHostPlatformFs,
   isStrictPathDescendant,
@@ -13,6 +13,7 @@ import { boundedJournalMessage, isSafeAccountDirSegment, type AuthJournalSink } 
 export interface AccountDirFs {
   readonly mkdir: (dir: string) => Promise<void>
   readonly rm: (dir: string) => Promise<void>
+  readonly writeFile?: (filePath: string, content: string, mode?: number) => Promise<void>
 }
 
 export interface AccountCleanupContext {
@@ -23,6 +24,7 @@ export interface AccountCleanupContext {
 export interface AccountDirOps {
   accountsRootFor(harnessId: string): string
   ensureIsolatedAccountDir(harnessId: string, accountId: string): Promise<string>
+  writeAntigravityGeminiApiSettings(accountDir: string): Promise<void>
   removeIsolatedAccountDirSafe(
     harnessId: string,
     dir: string | undefined,
@@ -62,6 +64,10 @@ export const createAccountDirOps = (deps: {
       assertHostPlatformFs(osEnv.platform, caller)
       await rm(dir, { recursive: true, force: true })
     },
+    writeFile: async (filePath, content, mode = 0o600) => {
+      assertHostPlatformFs(osEnv.platform, caller)
+      await writeFile(filePath, content, { encoding: "utf8", mode })
+    },
   }
 
   const onCleanupError = (harnessId: string, step: string, accountId?: string) => (error: unknown): void => {
@@ -93,6 +99,23 @@ export const createAccountDirOps = (deps: {
       await fsPort.mkdir(p.join(accountDir, "localappdata"))
     }
     return accountDir
+  }
+
+  const writeAntigravityGeminiApiSettings = async (accountDir: string): Promise<void> => {
+    const harnessRoot = accountsRootFor("antigravity")
+    if (!isStrictPathDescendant(accountDir, harnessRoot, osEnv.platform)) {
+      throw new Error(`antigravity: refusing to write Gemini API settings outside Steward-owned account directory "${accountDir}"`)
+    }
+    const cliDir = p.join(accountDir, "antigravity-cli")
+    await fsPort.mkdir(cliDir)
+    const settingsPath = p.join(cliDir, "settings.json")
+    const payload = `${JSON.stringify({ modelProvider: "gemini" })}\n`
+    if (fsPort.writeFile !== undefined) {
+      await fsPort.writeFile(settingsPath, payload, 0o600)
+    } else if (deps.fs === undefined) {
+      assertHostPlatformFs(osEnv.platform, caller)
+      await writeFile(settingsPath, payload, { encoding: "utf8", mode: 0o600 })
+    }
   }
 
   const removeIsolatedAccountDirSafe = async (
@@ -128,6 +151,7 @@ export const createAccountDirOps = (deps: {
   return {
     accountsRootFor,
     ensureIsolatedAccountDir,
+    writeAntigravityGeminiApiSettings,
     removeIsolatedAccountDirSafe,
     removeIsolatedAccountSegmentSafe,
     onCleanupError,

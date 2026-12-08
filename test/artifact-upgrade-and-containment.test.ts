@@ -284,7 +284,7 @@ describe("CS-SEC-02: permission floor containment and protected anchors", () => 
       "~/.gemini/../.ssh/id_rsa",
     ]) {
       expect(decideForeignPermission({ rules: [], floor, action: "read", resources: [resource] }))
-        .toEqual({ effect: "deny", reason: "protected-anchor" })
+        .toEqual({ effect: "ask", reason: "protected-anchor" })
     }
     expect(decideForeignPermission({ rules: [], floor, action: "read", resources: ["/repo/src/a.ts"] }))
       .toEqual({ effect: "allow", reason: "global-read" })
@@ -309,6 +309,6 @@ describe("CS-SEC-02: permission floor containment and protected anchors", () => 
       floor,
       action: "read",
       resources: ["C:\\Users\\u\\.gemini\\antigravity-cli\\settings.json"],
-    })).toEqual({ effect: "deny", reason: "protected-anchor" })
+    })).toEqual({ effect: "ask", reason: "protected-anchor" })
   })
 })

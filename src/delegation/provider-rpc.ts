@@ -29,6 +29,7 @@ import {
   type HarnessProfile,
 } from "../harness-profile"
 import { resolveLaunch, type AcpBinaryProvenance } from "../launch-resolution"
+import type { GranularDenyStore } from "../opencode/granular-deny-kv"
 import { readAuthState } from "../opencode/harness-auth-state"
 import { sanitizeUrlsInText } from "../opencode/native-observation-format"
 import type { OAuthIntegrationController } from "../opencode/oauth-integration"
@@ -137,6 +138,7 @@ export interface StewardProviderRpcDeps {
   readonly osEnv?: CrossOsEnv
   readonly launchEnv?: NodeJS.ProcessEnv
   readonly updatePort?: UpdatePort
+  readonly granularDenyStore?: GranularDenyStore
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -337,7 +339,7 @@ export const registerStewardProviderRpc = async (
   deps: StewardProviderRpcDeps,
 ): Promise<{
   dispose(): Promise<void>
-  notifyChanged(scope: ProviderScope, reason: "settings" | "auth" | "env" | "update" | "added", harnessId?: string): Promise<void>
+  notifyChanged(scope: ProviderScope, reason: ProvidersChangedEvent["reason"], harnessId?: string): Promise<void>
 }> => {
   if (typeof deps.rpc?.register !== "function") {
     return { dispose: async () => {}, notifyChanged: async () => {} }
@@ -403,7 +405,7 @@ export const registerStewardProviderRpc = async (
 
   const emitChanged = async (
     scope: ProviderScope,
-    reason: "settings" | "auth" | "env" | "update" | "added",
+    reason: ProvidersChangedEvent["reason"],
     harnessId?: string,
   ): Promise<void> => {
     try {
@@ -426,6 +428,7 @@ export const registerStewardProviderRpc = async (
       ownership: entry.ownership.kind,
       active: entry.accountId === authDoc?.activeAccountId,
       recordedAt: entry.recordedAt,
+      ...(entry.authStatus === undefined ? {} : { authStatus: entry.authStatus }),
     }))
     const binaryPath = override.binaryPath ?? null
     const detectedBinaryPath = deps.resolveDetectedFor(profile)
@@ -838,10 +841,44 @@ export const registerStewardProviderRpc = async (
     "providers.auth.logout": async (input, ctx) => {
       try {
         const signedOut = await deps.oauth.logout(input)
+        if (deps.granularDenyStore !== undefined) {
+          const authDoc = await readAuthState(deps.storage, input.harnessId).catch(() => undefined)
+          const surviving = (authDoc?.accounts ?? []).map((entry) => entry.accountId)
+          await deps.granularDenyStore.pruneRemovedAccounts(input.harnessId, surviving).catch(() => {})
+        }
         await emitChanged({ kind: "global" }, "auth", input.harnessId)
         return { harnessId: input.harnessId, signedOut }
       } catch (cause) {
         return ctx.error("rejected", formatRpcErrorText(cause), { code: "auth-logout-failed", harnessId: input.harnessId })
+      }
+    },
+
+    "providers.permissions.listDenies": async (input, ctx) => {
+      try {
+        const denies = deps.granularDenyStore === undefined ? [] : await deps.granularDenyStore.list(input)
+        return { denies }
+      } catch (cause) {
+        return ctx.error("rejected", formatRpcErrorText(cause), { code: "list-denies-failed" })
+      }
+    },
+
+    "providers.permissions.clearDeny": async (input, ctx) => {
+      try {
+        const removed = deps.granularDenyStore === undefined ? false : await deps.granularDenyStore.clear(input.id)
+        if (removed) await emitChanged({ kind: "global" }, "permissions")
+        return { removed }
+      } catch (cause) {
+        return ctx.error("rejected", formatRpcErrorText(cause), { code: "clear-deny-failed" })
+      }
+    },
+
+    "providers.permissions.clearAllDenies": async (input, ctx) => {
+      try {
+        const removedCount = deps.granularDenyStore === undefined ? 0 : await deps.granularDenyStore.clearAll(input)
+        if (removedCount > 0) await emitChanged({ kind: "global" }, "permissions", input.harnessId)
+        return { removedCount }
+      } catch (cause) {
+        return ctx.error("rejected", formatRpcErrorText(cause), { code: "clear-all-denies-failed" })
       }
     },
   })

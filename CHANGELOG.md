@@ -1,5 +1,73 @@
 # Changelog
 
+## 0.7.3 — 2026-12-08
+
+Patch release delivering ask-first scoped permissions with per-project/account
+granular deny persistence, native OpenCode MCP permission routing across all
+five providers, Desktop GUI diff and tool-output fidelity, protected-tail cold
+session seeding, live multi-account switching and login isolation across all
+five providers, OpenCode `2.4.6+` connect compatibility, and clean static
+security hygiene. Non-attested npm release; interactive owner acceptance remains
+pending.
+
+### Changed
+
+- **Ask-first protected anchors and granular persistent denials:** Sensitive
+  paths (such as `.config/opencode/**`, `.env*`, `.git/**`, and credential
+  stores) now prompt interactively with save disabled rather than issuing silent
+  upfront denials, while honoring explicit narrow host allow rules and explicit
+  host deny rules. Plain user rejections on exact single operands persist in a
+  per-project, per-account, per-provider deny store manageable from the
+  `/acp-harnesses` panel (never caching approvals and never wildcarding across
+  projects, commands, or accounts).
+- **Native OpenCode MCP permission parity:** Foreign MCP tool calls now map to
+  OpenCode's native `<server>_<tool>` permission action space across all five
+  providers (including Cursor `use_tool`, Claude `mcp__*`, `read_resource` with
+  `mcp://` URIs, flat-argument MCP tools, and Copilot `execute`-kind MCP hints),
+  while checking path operands against protected anchors and external-directory
+  rules and flagging unlisted ambient MCP servers for interactive prompting.
+- **OpenCode `2.4.6+` connect forward compatibility:** Updated `/connect`
+  isolation profile selection to string form fields and moved OAuth remote
+  sign-out cleanup onto host credential-removal events for seamless
+  compatibility with current and upcoming OpenCode releases.
+
+### Fixed
+
+- **Non-destructive single-call rejections and client-FS isolation:** Single
+  declined tool calls now reply with ACP `reject_once` (falling back to
+  `reject_always` when absent, reserving `cancelled` strictly for turn or driver
+  cancellation while keeping transport outages as protocol errors), preserve
+  permission and correction notes on error or cancelled settlements, and isolate
+  client file-system permission sources so declining one file request no longer
+  cancels parallel file requests or the entire turn.
+- **Desktop GUI diff visibility, tool deferral, and five-harness output parity:**
+  Generalized skeleton tool-call deferral across all five providers, decoded
+  Cursor tool-name metadata, kept single-file edits on native `edit` and new
+  file creations on native `write` (removing single-diff observation demotion),
+  decoded multi-edit Antigravity batches, enriched fallback observation inputs
+  with Desktop-recognized labels and summaries, preserved `resource`, `image`,
+  and `terminal` tool blocks, extracted structured tool outputs across all five
+  providers, and hardened session configuration option decoding against single
+  malformed entries while recognizing `reasoning_effort` and `effort` facets.
+- **Protected-tail cold session seeding:** Enforced a bounded fallback character
+  budget when context limits are absent or reported as zero, reserving space for
+  the newest user directive and active bridge results first while trimming older
+  tool outputs from the middle so long histories never truncate the latest
+  prompt.
+- **Live multi-account switching, engine pooling, and CLI sign-in parity:**
+  Switching or removing the active account now rotates live sessions cleanly
+  onto a fresh trajectory with per-account workspace engine pooling, per-account
+  authentication status and error isolation (stopping one broken account from
+  signing out healthy sibling accounts), synchronous launch-cache updates, full
+  Copy-Command isolation environment variables and flags, Devin `WINDSURF_API_KEY`
+  and `--process-model in-process` isolation, Antigravity `agy acp --login` and
+  isolated API-key `settings.json`, Copilot `copilot login`, Cursor dual
+  `CURSOR_API_KEY` / `XAI_API_KEY` preservation, and accurate Claude sign-in
+  guidance.
+- **Static security scanner hygiene:** Eliminated dynamic-execution helpers and
+  literal secret-shaped test sentinels across scripts and tests without
+  weakening any security or redaction checks.
+
 ## 0.7.2 — 2026-12-08
 
 Patch release hardening subagent permission scoping, mid-turn permission checks,

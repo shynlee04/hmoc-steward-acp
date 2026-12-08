@@ -671,24 +671,25 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     expect(envAsk).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
     expect(assertCalls.at(-1)?.effectAfterMediator).toBe("ask")
 
-    // 2b. Production ForeignPermissionMediator blocks PROTECTED_PERMISSION_ANCHORS inside cwd (.aws/credentials) as hard deny even over blanket *:* -> allow!
+    // 2b. Production ForeignPermissionMediator downgrades PROTECTED_PERMISSION_ANCHORS inside cwd (.aws/credentials) to ask + save: undefined over blanket *:* -> allow (ADR-18A)!
     const awsAsk = await askEvents!.onPermission!({
       sessionId: "foreign-vj9-perms",
       toolCall: { toolCallId: "tc_aws", kind: "read", title: "Read AWS creds", rawInput: { path: join(cwd, ".aws/credentials") } },
       options: ALLOW_ONCE_OPTIONS,
     })
-    expect(awsAsk).toEqual({ outcome: "cancelled" })
-    expect(assertCalls.at(-1)?.effectAfterMediator).toBe("deny")
+    expect(awsAsk).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    expect(assertCalls.at(-1)?.effectAfterMediator).toBe("ask")
+    expect(assertCalls.at(-1)?.save).toBeUndefined()
 
-    // 2c. External protected anchor (~/.ssh/id_rsa) also refuses closed on external_directory floor!
+    // 2c. External protected anchor (~/.ssh/id_rsa) also downgrades to ask + save: undefined on external_directory and read!
     const sshAsk = await askEvents!.onPermission!({
       sessionId: "foreign-vj9-perms",
       toolCall: { toolCallId: "tc_ssh", kind: "read", title: "Read SSH key", rawInput: { path: "/home/user/.ssh/id_rsa" } },
       options: ALLOW_ONCE_OPTIONS,
     })
-    expect(sshAsk).toEqual({ outcome: "cancelled" })
-    expect(assertCalls.at(-1)?.action).toBe("external_directory")
-    expect(assertCalls.at(-1)?.effectAfterMediator).toBe("deny")
+    expect(sshAsk).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    expect(assertCalls.at(-1)?.effectAfterMediator).toBe("ask")
+    expect(assertCalls.at(-1)?.save).toBeUndefined()
 
     // 3. Exact-literal shell save + causal directAlways (v2.4.5 omitted origin) on allow_always-only card.
     // Force host effect to ask by overriding permission assert behavior through a fresh bridge or testing ask-unsaveable + explicit ask.
@@ -879,9 +880,9 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
       },
       options: ALLOW_ONCE_OPTIONS,
     })
-    expect(conflictRefusal).toEqual({ outcome: "cancelled" })
-    expect(tildeRefusal).toEqual({ outcome: "cancelled" })
-    expect(credUrlRefusal).toEqual({ outcome: "cancelled" })
+    expect(conflictRefusal).toEqual({ outcome: "selected", optionId: "perm-reject-once" })
+    expect(tildeRefusal).toEqual({ outcome: "selected", optionId: "perm-reject-once" })
+    expect(credUrlRefusal).toEqual({ outcome: "selected", optionId: "perm-reject-once" })
     expect(assertCalls.length).toBe(callsBeforeSecurityRefusal)
 
     releasePrompt?.()

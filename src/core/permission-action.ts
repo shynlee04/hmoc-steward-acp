@@ -2,11 +2,10 @@ import { expandHomePath, isWindowsPlatform, pathFor, validateFileUriToPath, type
 import { asPlainRecord } from "../protocol/plain-record"
 import { foreignToolKindHostAction, NATIVE_NON_SPLIT_KINDS } from "./harness-permission-config"
 import { decideProtectedAnchor, foreignPermissionFloor, type ForeignPermissionFloor, type NativePermissionRule } from "./permission-coverage"
+import { isMcpResourceUri, isTrustedMcpRequest, resolveMcpCall, validateMcpUriOperand } from "./permission-mcp"
 
 const CTRL_CHARS = /[\p{Cc}]/u
 const CMD_CTRL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0080-\u009F]/u
-const DISALLOWED_WHITESPACE_OR_CTRL = /[\s\p{Cc}]/u
-const DISALLOWED_MCP_TOKEN_CHARS = /[*?/\\\s\p{Cc}]/u
 const UNEXPANDABLE_TILDE = /^~(?![\\/]|$)/
 const PATCH_HEADER_RE = /^\*\*\* (?:(?:Add|Update|Delete) File|Move to):(.*)$/
 const UNIFIED_PLUS_RE = /^\+\+\+\s+(.*)$/
@@ -14,21 +13,11 @@ const UNIFIED_MINUS_RE = /^---\s+(.*)$/
 const LIST_TOOL_NAMES: ReadonlySet<string> = new Set(["ls", "list", "list_dir", "list_directory"])
 const GLOB_TOOL_NAMES: ReadonlySet<string> = new Set(["glob", "find_file_by_name"])
 const FILE_KINDS: ReadonlySet<string> = new Set(["read", "edit", "write", "delete", "move"])
-
 const slash = (value: string): string => value.replaceAll("\\", "/")
 const nonBlankText = (val: unknown): string | undefined => (typeof val === "string" && val.trim() !== "" ? val.trim() : undefined)
-const isAbsoluteRawPath = (raw: string): boolean =>
-  raw.startsWith("/") || raw.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(raw) || /^file:/i.test(raw.trim()) || raw.startsWith("~")
+const isAbsoluteRawPath = (raw: string): boolean => raw.startsWith("/") || raw.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(raw) || /^file:/i.test(raw.trim()) || raw.startsWith("~")
 
-const validatedMcpToken = (raw: string | undefined): string | undefined => {
-  if (raw === undefined) return undefined
-  const trimmed = raw.trim()
-  return trimmed === "" || DISALLOWED_MCP_TOKEN_CHARS.test(trimmed) ? undefined : trimmed
-}
-
-export type ValidatedPathOperand =
-  | { readonly ok: true; readonly absolute: string }
-  | { readonly ok: false; readonly detail: string }
+export type ValidatedPathOperand = { readonly ok: true; readonly absolute: string } | { readonly ok: false; readonly detail: string }
 
 export const validateAndNormalizePathOperand = (raw: string, cwd: string, env: CrossOsEnv): ValidatedPathOperand => {
   if (raw.includes("\0") || CTRL_CHARS.test(raw)) return { ok: false, detail: "path operand contains null or control characters" }
@@ -39,14 +28,9 @@ export const validateAndNormalizePathOperand = (raw: string, cwd: string, env: C
   return { ok: true, absolute: pathFor(env.platform).resolve(cwd, expandHomePath(uri.value, env)) }
 }
 
-export type PatchPathExtractionResult =
-  | { readonly ok: true; readonly paths: readonly string[] }
-  | { readonly ok: false; readonly detail: string }
+export type PatchPathExtractionResult = { readonly ok: true; readonly paths: readonly string[] } | { readonly ok: false; readonly detail: string }
 
-const stripDiffTabTimestamp = (body: string): string => {
-  const tab = body.indexOf("\t")
-  return (tab === -1 ? body : body.slice(0, tab)).trim()
-}
+const stripDiffTabTimestamp = (body: string): string => { const tab = body.indexOf("\t"); return (tab === -1 ? body : body.slice(0, tab)).trim() }
 
 export const extractPatchPaths = (patchText: string): PatchPathExtractionResult => {
   if (CMD_CTRL_CHAR_RE.test(patchText)) return { ok: false, detail: "apply_patch patchText contains null or control characters" }
@@ -56,11 +40,8 @@ export const extractPatchPaths = (patchText: string): PatchPathExtractionResult 
     const header = PATCH_HEADER_RE.exec(line)
     if (header !== null) {
       const target = (header[1] ?? "").trim()
-      if (target === "" || target.startsWith('"') || target.endsWith('"')) {
-        return { ok: false, detail: "apply_patch header carries empty or quoted path" }
-      }
-      paths.push(target)
-      continue
+      if (target === "" || target.startsWith('"') || target.endsWith('"')) return { ok: false, detail: "apply_patch header carries empty or quoted path" }
+      paths.push(target); continue
     }
     const unified = UNIFIED_MINUS_RE.exec(line) ?? UNIFIED_PLUS_RE.exec(line)
     if (unified !== null) {
@@ -102,8 +83,8 @@ const DEFAULT_SPELLINGS: Required<ForeignPermissionSpellings> = {
   pattern: ["pattern", "Pattern", "globPattern", "glob_pattern", "glob", "regex"],
   query: ["query", "Query", "searchTerm", "search_term", "search_query", "searchQuery"],
   patchText: ["patchText", "patch_text", "PatchText", "patch"],
-  mcpServer: ["mcpServer", "mcp_server", "serverName", "server_name", "providerIdentifier"],
-  mcpTool: ["mcpTool", "mcp_tool", "toolName", "tool_name"],
+  mcpServer: ["mcpServer", "mcp_server", "serverName", "server_name", "providerIdentifier", "ServerName", "McpServer"],
+  mcpTool: ["mcpTool", "mcp_tool", "toolName", "tool_name", "ToolName", "McpTool"],
 }
 
 export interface ForeignPermissionCallInput {
@@ -149,6 +130,12 @@ export type NormalizedForeignPermissionCall =
     readonly resources: readonly string[]
     readonly rawResources: readonly string[]
     readonly externalPaths: readonly NormalizedExternalPath[]
+    readonly anchorPaths?: readonly string[]
+    readonly mcpServer?: string
+    readonly mcpTool?: string
+    readonly forceAsk?: boolean
+    readonly save?: undefined
+    readonly askUnsaveable?: boolean
     readonly hasPatternOrQuery: boolean
     readonly isFallback: boolean
   }
@@ -160,12 +147,13 @@ export type NormalizedForeignPermissionCall =
     readonly forceAsk: true
     readonly save: undefined
     readonly externalPaths: readonly NormalizedExternalPath[]
+    readonly anchorPaths?: readonly string[]
     readonly reason: string
   }
   | { readonly kind: "refused"; readonly reason: PermissionRefusalReason; readonly detail: string }
 
 type Refusal = Extract<NormalizedForeignPermissionCall, { kind: "refused" }>
-type AliasRead = { readonly ok: true; readonly value: string | undefined } | Refusal
+type AliasRead = { readonly ok: true; readonly value: string | undefined; readonly nonStandard?: boolean } | Refusal
 
 const refuse = (reason: PermissionRefusalReason, detail: string): Refusal => ({ kind: "refused", reason, detail })
 const hasAnyKey = (record: Readonly<Record<string, unknown>>, keys: readonly string[]): boolean => keys.some((k) => record[k] !== undefined)
@@ -178,53 +166,59 @@ const readStringAlias = (
 ): AliasRead => {
   const seen = new Set<string>()
   let first: string | undefined
+  let nonStandard = false
   for (const key of keys) {
     const val = record[key]
     if (val === undefined) continue
-    if (typeof val !== "string") return refuse("malformed-operand", `invalid ${field} operand`)
-    if (!opts.allowBlank && val.trim() === "") return refuse("malformed-operand", `blank ${field} operand`)
+    if (typeof val !== "string") { nonStandard = true; continue }
     if (opts.ctrl !== undefined && opts.ctrl.test(val)) return refuse("malformed-operand", `control characters in ${field} operand`)
+    if (!opts.allowBlank && val.trim() === "") { nonStandard = true; continue }
     const normalized = opts.trim ? val.trim() : val
     first ??= normalized
     seen.add(normalized)
   }
-  return seen.size > 1 ? refuse("conflicting-aliases", `conflicting ${field} aliases`) : { ok: true, value: first }
+  if (seen.size > 1) return refuse("conflicting-aliases", `conflicting ${field} aliases`)
+  return nonStandard ? { ok: true, value: first, nonStandard: true } : { ok: true, value: first }
 }
 
 const readMultiPaths = (
   record: Readonly<Record<string, unknown>>,
   keys: readonly string[],
-): { readonly ok: true; readonly values: readonly string[] } | Refusal => {
+): { readonly ok: true; readonly values: readonly string[]; readonly nonStandard?: boolean } | Refusal => {
   const out: string[] = []
+  let nonStandard = false
   for (const key of keys) {
     const val = record[key]
     if (val === undefined) continue
     const items = typeof val === "string" ? [val] : Array.isArray(val) ? val : undefined
-    if (items === undefined) return refuse("malformed-operand", "invalid paths operand")
+    if (items === undefined) { nonStandard = true; continue }
     for (const item of items) {
-      if (typeof item !== "string" || item.trim() === "" || CTRL_CHARS.test(item)) return refuse("malformed-operand", "invalid paths operand")
+      if (typeof item !== "string") { nonStandard = true; continue }
+      if (CTRL_CHARS.test(item)) return refuse("malformed-operand", "invalid paths operand")
+      if (item.trim() === "") { nonStandard = true; continue }
       out.push(item)
     }
   }
-  return { ok: true, values: out }
+  return { ok: true, values: out, ...(nonStandard ? { nonStandard: true } : {}) }
 }
 
 const parseRawInputContainer = (
   rawInput: unknown,
   isPatchTool: boolean,
-): { readonly ok: true; readonly record: Readonly<Record<string, unknown>>; readonly barePatchText?: string } | Refusal => {
+): { readonly ok: true; readonly record: Readonly<Record<string, unknown>>; readonly barePatchText?: string; readonly nonStandardReason?: string } | Refusal => {
   if (rawInput === undefined || rawInput === null) return { ok: true, record: {} }
   if (typeof rawInput === "string") {
+    if (CMD_CTRL_CHAR_RE.test(rawInput)) return refuse("malformed-operand", "rawInput contains control characters")
     if (rawInput.trim() === "") return { ok: true, record: {} }
     try {
       const obj = asPlainRecord(JSON.parse(rawInput))
-      return obj === undefined ? refuse("malformed-operand", "rawInput must be a JSON object") : { ok: true, record: obj }
+      return obj === undefined ? { ok: true, record: {}, nonStandardReason: "non-object-raw-input" } : { ok: true, record: obj }
     } catch {
-      return isPatchTool ? { ok: true, record: {}, barePatchText: rawInput } : refuse("malformed-operand", "rawInput is not a valid JSON object")
+      return isPatchTool ? { ok: true, record: {}, barePatchText: rawInput } : { ok: true, record: {}, nonStandardReason: "non-object-raw-input" }
     }
   }
   const obj = asPlainRecord(rawInput)
-  return obj === undefined ? refuse("malformed-operand", "rawInput must be a JSON object") : { ok: true, record: obj }
+  return obj === undefined ? { ok: true, record: {}, nonStandardReason: "non-object-raw-input" } : { ok: true, record: obj }
 }
 
 const parseDiffArray = (raw: unknown): { readonly ok: true; readonly paths: readonly string[] } | Refusal => {
@@ -232,11 +226,7 @@ const parseDiffArray = (raw: unknown): { readonly ok: true; readonly paths: read
   const paths: string[] = []
   for (const item of raw) {
     const rec = asPlainRecord(item)
-    if (
-      rec === undefined || (rec.type !== undefined && rec.type !== "diff") ||
-      typeof rec.path !== "string" || rec.path.trim() === "" || CTRL_CHARS.test(rec.path) ||
-      typeof rec.newText !== "string" || (rec.oldText !== undefined && rec.oldText !== null && typeof rec.oldText !== "string")
-    ) {
+    if (rec === undefined || (rec.type !== undefined && rec.type !== "diff") || typeof rec.path !== "string" || rec.path.trim() === "" || CTRL_CHARS.test(rec.path) || typeof rec.newText !== "string" || (rec.oldText !== undefined && rec.oldText !== null && typeof rec.oldText !== "string")) {
       return refuse("malformed-operand", "malformed toolCall.diffs block")
     }
     paths.push(rec.path)
@@ -244,9 +234,7 @@ const parseDiffArray = (raw: unknown): { readonly ok: true; readonly paths: read
   return { ok: true, paths }
 }
 
-const extractStructuralPaths = (
-  input: Pick<ForeignPermissionCallInput, "content" | "diffs" | "locations">,
-): { readonly ok: true; readonly paths: readonly string[] } | Refusal => {
+const extractStructuralPaths = (input: Pick<ForeignPermissionCallInput, "content" | "diffs" | "locations">): { readonly ok: true; readonly paths: readonly string[] } | Refusal => {
   const paths: string[] = []
   if (input.content !== undefined && input.content !== null) {
     if (!Array.isArray(input.content)) return refuse("malformed-operand", "toolCall.content must be an array")
@@ -256,24 +244,14 @@ const extractStructuralPaths = (
       if (rec === undefined) return refuse("malformed-operand", "malformed toolCall.content block")
       if (rec.type === "diff") diffItems.push(item)
     }
-    if (diffItems.length > 0) {
-      const parsed = parseDiffArray(diffItems)
-      if (!("ok" in parsed)) return parsed
-      paths.push(...parsed.paths)
-    }
+    if (diffItems.length > 0) { const parsed = parseDiffArray(diffItems); if (!("ok" in parsed)) return parsed; paths.push(...parsed.paths) }
   }
-  if (input.diffs !== undefined) {
-    const parsed = parseDiffArray(input.diffs)
-    if (!("ok" in parsed)) return parsed
-    paths.push(...parsed.paths)
-  }
+  if (input.diffs !== undefined) { const parsed = parseDiffArray(input.diffs); if (!("ok" in parsed)) return parsed; paths.push(...parsed.paths) }
   if (input.locations !== undefined) {
     if (!Array.isArray(input.locations)) return refuse("malformed-operand", "malformed toolCall.locations row")
     for (const item of input.locations) {
       const rec = asPlainRecord(item)
-      if (rec === undefined || typeof rec.path !== "string" || rec.path.trim() === "" || CTRL_CHARS.test(rec.path)) {
-        return refuse("malformed-operand", "malformed toolCall.locations row")
-      }
+      if (rec === undefined || typeof rec.path !== "string" || rec.path.trim() === "" || CTRL_CHARS.test(rec.path)) return refuse("malformed-operand", "malformed toolCall.locations row")
       paths.push(rec.path)
     }
   }
@@ -287,37 +265,29 @@ const insideBoundary = (cwd: string, absolute: string, platform: string): boolea
   return rel === "" || (rel !== ".." && !rel.startsWith("../") && !rel.startsWith("..\\") && !p.isAbsolute(rel))
 }
 
-interface PathAccumulator {
-  readonly pathResources: string[]
-  readonly rawPathResources: string[]
-  readonly externalPaths: NormalizedExternalPath[]
-  readonly register: (rawValue: string, isDirectory: boolean, fromPatch: boolean) => Refusal | undefined
-}
-
-const createPathAccumulator = (input: ForeignPermissionCallInput): PathAccumulator => {
+const createPathAccumulator = (input: ForeignPermissionCallInput) => {
   const pathResources: string[] = []
   const rawPathResources: string[] = []
   const externalPaths: NormalizedExternalPath[] = []
+  const anchorPaths: string[] = []
   const floor = input.floor ?? foreignPermissionFloor(input.cwd, input.env.platform)
   const rules = input.rules ?? []
   const p = pathFor(input.env.platform)
+  let forceAskPatch = false
   return {
-    pathResources,
-    rawPathResources,
-    externalPaths,
-    register: (rawValue, isDirectory, fromPatch) => {
+    pathResources, rawPathResources, externalPaths, anchorPaths,
+    patchForceAsk: () => forceAskPatch,
+    register: (rawValue: string, isDirectory: boolean, fromPatch: boolean): Refusal | undefined => {
       const validated = validateAndNormalizePathOperand(rawValue, input.cwd, input.env)
       if (!validated.ok) return refuse("malformed-operand", validated.detail)
       const inside = insideBoundary(input.cwd, validated.absolute, input.env.platform)
-      if (fromPatch && !inside && !isAbsoluteRawPath(rawValue)) {
-        return refuse("malformed-operand", "apply_patch relative path escapes workspace boundary")
-      }
+      if (fromPatch && !inside && !isAbsoluteRawPath(rawValue)) return refuse("malformed-operand", "apply_patch relative path escapes workspace boundary")
       if (fromPatch) {
         const anchor = decideProtectedAnchor({ rules, floor, action: "edit", resources: [validated.absolute] })
-        if (anchor?.effect === "deny" && anchor.reason === "protected-anchor") {
-          return refuse("protected-anchor", `apply_patch target hits protected anchor: ${rawValue}`)
-        }
+        if (anchor?.effect === "deny") return refuse("protected-anchor", `apply_patch target hits protected anchor: ${rawValue}`)
+        if (anchor?.effect === "ask") forceAskPatch = true
       }
+      anchorPaths.push(validated.absolute)
       if (!inside) externalPaths.push({ absolute: validated.absolute, isDirectory })
       if (!isDirectory) {
         const rawRes = inside ? p.relative(p.resolve(input.cwd), validated.absolute) || "." : validated.absolute
@@ -332,7 +302,8 @@ const createPathAccumulator = (input: ForeignPermissionCallInput): PathAccumulat
 export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput): NormalizedForeignPermissionCall => {
   const sp: Required<ForeignPermissionSpellings> = { ...DEFAULT_SPELLINGS, ...input.spellings }
   const rawKind = typeof input.kind === "string" && input.kind.length > 0 ? input.kind.toLowerCase() : undefined
-  const toolNameLower = nonBlankText(input.name)?.toLowerCase()
+  const toolNameRaw = nonBlankText(input.name)
+  const toolNameLower = toolNameRaw?.toLowerCase()
   const isPatchTool = input.toolRole === "patch" || toolNameLower === "apply_patch"
   const isListTool = input.toolRole === "list" || (toolNameLower !== undefined && LIST_TOOL_NAMES.has(toolNameLower))
   const isGlobTool = input.toolRole === "glob" || (toolNameLower !== undefined && GLOB_TOOL_NAMES.has(toolNameLower))
@@ -341,71 +312,21 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
 
   const rawParsed = parseRawInputContainer(input.rawInput, isPatchTool)
   if (!("ok" in rawParsed)) return rawParsed
-  const { record, barePatchText } = rawParsed
+  const { record, barePatchText, nonStandardReason } = rawParsed
   const structPaths = extractStructuralPaths(input)
   if (!("ok" in structPaths)) return structPaths
 
-  const isProtectedNative = rawKind !== undefined && NATIVE_NON_SPLIT_KINDS.has(rawKind)
-  const allowWebSearch = isWebSearchTool && (!isProtectedNative || rawKind === "search")
-  const allowListOrGlob = !isProtectedNative || rawKind === "search" || rawKind === "read"
-  const listToolActive = isListTool && allowListOrGlob
-  const globToolActive = isGlobTool && allowListOrGlob
-  const rawHasUrl = hasAnyKey(record, sp.url)
-  const rawHasMcp = hasAnyKey(record, sp.mcpServer) || hasAnyKey(record, sp.mcpTool)
-  if (isProtectedNative && rawHasUrl) return refuse("native-kind-shadowing", `native ${rawKind} ask cannot carry a url operand`)
-  if ((rawKind === "fetch" || (isProtectedNative && rawKind !== "read")) && rawHasMcp) {
-    return refuse("native-kind-shadowing", `${rawKind} ask cannot carry MCP server/tool operands`)
-  }
-
-  const readsPaths =
-    isPatchTool || listToolActive || globToolActive || rawKind === "search" ||
-    (rawKind !== undefined && FILE_KINDS.has(rawKind)) ||
-    (!isProtectedNative && rawKind !== "fetch" && (hasAnyKey(record, sp.path) || hasAnyKey(record, sp.paths)))
-  const rawPathTargets: string[] = [...structPaths.paths]
-  const patchTargets: string[] = []
-  if (readsPaths) {
-    const singlePath = readStringAlias(record, "path", sp.path, { ctrl: CTRL_CHARS })
-    if (!("ok" in singlePath)) return singlePath
-    if (singlePath.value !== undefined) rawPathTargets.push(singlePath.value)
-    const multi = readMultiPaths(record, sp.paths)
-    if (!("ok" in multi)) return multi
-    rawPathTargets.push(...multi.values)
-  }
-  if (isPatchTool) {
-    const patchRead = readStringAlias(record, "patchText", sp.patchText, { allowBlank: true })
-    if (!("ok" in patchRead)) return patchRead
-    const patchText = patchRead.value ?? barePatchText
-    if (patchText !== undefined && patchText.trim() !== "") {
-      const extracted = extractPatchPaths(patchText)
-      if (!extracted.ok) return refuse("malformed-operand", extracted.detail)
-      if (extracted.paths.length === 0 && rawPathTargets.length === 0) {
-        return refuse("malformed-operand", "apply_patch patchText carries no valid target file paths")
-      }
-      patchTargets.push(...extracted.paths)
-    }
-  }
-  const workdirRead = hasAnyKey(record, sp.workdir)
-    ? readStringAlias(record, "workdir", sp.workdir, { ctrl: CTRL_CHARS })
-    : { ok: true as const, value: undefined }
-  if (!("ok" in workdirRead)) return workdirRead
-
   const paths = createPathAccumulator(input)
-  for (const rawPath of [...new Set(rawPathTargets)]) {
-    const err = paths.register(rawPath, false, false)
-    if (err !== undefined) return err
+  let nonStandardOperand = false
+  const readAlias = (field: string, keys: readonly string[], opts?: { readonly trim?: boolean; readonly allowBlank?: boolean; readonly ctrl?: RegExp }): AliasRead => {
+    const res = readStringAlias(record, field, keys, opts)
+    if ("ok" in res && res.nonStandard) nonStandardOperand = true
+    return res
   }
-  for (const rawPath of [...new Set(patchTargets)]) {
-    const err = paths.register(rawPath, false, true)
-    if (err !== undefined) return err
-  }
-  if (workdirRead.value !== undefined) {
-    const err = paths.register(workdirRead.value, true, false)
-    if (err !== undefined) return err
-  }
-  if (rawKind === "read" && paths.pathResources.length > 0 && rawHasMcp) {
-    return refuse("native-kind-shadowing", "native read ask with path operands cannot carry MCP server/tool operands")
-  }
-
+  const unsaveable = (action: string, reason: string): NormalizedForeignPermissionCall => ({
+    kind: "ask-unsaveable", action, resources: [fallbackLabel], op: "other", forceAsk: true, save: undefined,
+    externalPaths: paths.externalPaths, ...(paths.anchorPaths.length > 0 ? { anchorPaths: [...new Set(paths.anchorPaths)] } : {}), reason,
+  })
   const normalized = (
     classificationKind: "tool" | "url" | "mcp",
     action: string,
@@ -413,80 +334,159 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
     resources: readonly string[],
     rawResources: readonly string[],
     hasPatternOrQuery = false,
+    extra: { readonly mcpServer?: string; readonly mcpTool?: string } = {},
   ): NormalizedForeignPermissionCall => ({
     kind: "normalized", classificationKind, action, op,
     resources: [...new Set(resources)], rawResources: [...new Set(rawResources)],
-    externalPaths: paths.externalPaths, hasPatternOrQuery, isFallback: false,
-  })
-  const unsaveable = (action: string, reason: string): NormalizedForeignPermissionCall => ({
-    kind: "ask-unsaveable", action, resources: [fallbackLabel], op: "other", forceAsk: true, save: undefined, externalPaths: paths.externalPaths, reason,
+    externalPaths: paths.externalPaths,
+    ...(paths.anchorPaths.length > 0 ? { anchorPaths: [...new Set(paths.anchorPaths)] } : {}),
+    ...(extra.mcpServer === undefined ? {} : { mcpServer: extra.mcpServer }),
+    ...(extra.mcpTool === undefined ? {} : { mcpTool: extra.mcpTool }),
+    ...(paths.patchForceAsk() || nonStandardOperand ? { forceAsk: true, save: undefined } : {}),
+    ...(nonStandardOperand ? { askUnsaveable: true } : {}),
+    hasPatternOrQuery, isFallback: false,
   })
 
-  if ((rawKind === "read" && paths.pathResources.length === 0) || (!isProtectedNative && rawKind !== "fetch")) {
-    const srvRead = readStringAlias(record, "mcpServer", sp.mcpServer, { trim: true, ctrl: CTRL_CHARS })
+  if (nonStandardReason !== undefined && structPaths.paths.length === 0) {
+    return unsaveable(foreignToolKindHostAction(input.kind, input.permissionPrefix), nonStandardReason)
+  }
+
+  const isProtectedNative = rawKind !== undefined && NATIVE_NON_SPLIT_KINDS.has(rawKind)
+  const hasConflictingRole = input.toolRole !== undefined
+  const rawHasUrl = hasAnyKey(record, sp.url)
+  const rawHasMcp = hasAnyKey(record, sp.mcpServer) || hasAnyKey(record, sp.mcpTool)
+  if (hasConflictingRole && rawHasMcp) return refuse("native-kind-shadowing", `${input.toolRole} ask cannot carry MCP server/tool operands`)
+
+  const isTrustedMcp = isTrustedMcpRequest({
+    hasConflictingRole, isPatchTool, isListTool, isGlobTool, isWebSearchTool,
+    toolNameRaw, toolNameLower, record, mcpServerKeys: sp.mcpServer, urlKeys: sp.url,
+    ...(input.mcpServerHint === undefined ? {} : { mcpServerHint: input.mcpServerHint }),
+    ...(input.mcpToolHint === undefined ? {} : { mcpToolHint: input.mcpToolHint }),
+  })
+  const executeBlockedMcp = rawKind === "execute" && (hasAnyKey(record, sp.command) || hasAnyKey(record, sp.workdir) || hasAnyKey(record, sp.path) || hasAnyKey(record, sp.paths))
+  const mayCarryMcp = rawKind === "read" || (rawKind === "execute" && !executeBlockedMcp)
+  if (!isTrustedMcp) {
+    if (isProtectedNative && rawHasUrl) return refuse("native-kind-shadowing", `native ${rawKind} ask cannot carry a url operand`)
+    if ((rawKind === "fetch" || (isProtectedNative && !mayCarryMcp)) && rawHasMcp) return refuse("native-kind-shadowing", `${rawKind} ask cannot carry MCP server/tool operands`)
+  }
+
+  const mayResolveMcp = isTrustedMcp || (!isProtectedNative && rawKind !== "fetch" && rawHasMcp) ||
+    (mayCarryMcp && structPaths.paths.length === 0 && rawHasMcp && !hasAnyKey(record, sp.path) && !hasAnyKey(record, sp.paths))
+  if (mayResolveMcp) {
+    const srvRead = readAlias("mcpServer", sp.mcpServer, { trim: true, ctrl: CTRL_CHARS })
     if (!("ok" in srvRead)) return srvRead
-    const toolRead = readStringAlias(record, "mcpTool", sp.mcpTool, { trim: true, ctrl: CTRL_CHARS })
+    const toolRead = readAlias("mcpTool", sp.mcpTool, { trim: true, ctrl: CTRL_CHARS })
     if (!("ok" in toolRead)) return toolRead
-    const mcpServer = srvRead.value ?? input.mcpServerHint
-    const mcpTool = toolRead.value ?? input.mcpToolHint
-    if (mcpServer !== undefined || mcpTool !== undefined) {
-      const validServer = validatedMcpToken(mcpServer)
-      const validTool = validatedMcpToken(mcpTool)
-      if (validServer === undefined || (mcpTool !== undefined && validTool === undefined)) {
-        return refuse("malformed-mcp-token", "MCP server/tool operand failed validation")
-      }
-      const res = [validTool !== undefined ? `${validServer}/${validTool}` : validServer]
-      return normalized("mcp", `${input.permissionPrefix}mcp`, "other", res, res)
+    const urlCheck = rawHasUrl ? readAlias("url", sp.url, { trim: true, ctrl: CTRL_CHARS }) : { ok: true as const, value: undefined }
+    if (!("ok" in urlCheck)) return urlCheck
+    if (urlCheck.value !== undefined) {
+      const uriErr = validateMcpUriOperand(urlCheck.value)
+      if (!uriErr.ok) return refuse(uriErr.reason, uriErr.detail)
+    }
+    const resolvedMcp = resolveMcpCall({
+      toolNameRaw, toolNameLower, record, srvValue: srvRead.value, toolValue: toolRead.value,
+      ...(srvRead.nonStandard ? { srvNonStandard: true } : {}),
+      ...(toolRead.nonStandard ? { toolNonStandard: true } : {}),
+      ...(input.mcpServerHint === undefined ? {} : { mcpServerHint: input.mcpServerHint }),
+      ...(input.mcpToolHint === undefined ? {} : { mcpToolHint: input.mcpToolHint }),
+      permissionPrefix: input.permissionPrefix, pathKeys: sp.path, multiPathKeys: sp.paths,
+    })
+    if (resolvedMcp.kind === "invalid") return refuse(resolvedMcp.reason, resolvedMcp.detail)
+    if (resolvedMcp.kind === "missing-token") return unsaveable(resolvedMcp.action, "missing-mcp-token")
+    if (resolvedMcp.kind === "resolved") {
+      for (const extracted of resolvedMcp.candidatePaths) { const err = paths.register(extracted.raw, extracted.isDirectory, false); if (err !== undefined) return err }
+      for (const rawPath of [...new Set(structPaths.paths)]) { const err = paths.register(rawPath, false, false); if (err !== undefined) return err }
+      return normalized("mcp", resolvedMcp.action, "other", [resolvedMcp.resource], [resolvedMcp.resource], false, {
+        mcpServer: resolvedMcp.mcpServer, ...(resolvedMcp.mcpTool === undefined ? {} : { mcpTool: resolvedMcp.mcpTool }),
+      })
     }
   }
 
+  const allowWebSearch = isWebSearchTool && (!isProtectedNative || rawKind === "search")
+  const allowListOrGlob = !isProtectedNative || rawKind === "search" || rawKind === "read"
+  const listToolActive = isListTool && allowListOrGlob
+  const globToolActive = isGlobTool && allowListOrGlob
+  const readsPaths =
+    isPatchTool || listToolActive || globToolActive || rawKind === "search" ||
+    (rawKind !== undefined && FILE_KINDS.has(rawKind)) ||
+    (!isProtectedNative && rawKind !== "fetch" && (hasAnyKey(record, sp.path) || hasAnyKey(record, sp.paths)))
+  const rawPathTargets: string[] = [...structPaths.paths]
+  const patchTargets: string[] = []
+  if (readsPaths) {
+    const singlePath = readAlias("path", sp.path, { ctrl: CTRL_CHARS })
+    if (!("ok" in singlePath)) return singlePath
+    if (singlePath.value !== undefined) rawPathTargets.push(singlePath.value)
+    const multi = readMultiPaths(record, sp.paths)
+    if (!("ok" in multi)) return multi
+    if (multi.nonStandard) nonStandardOperand = true
+    rawPathTargets.push(...multi.values)
+  }
+  if (isPatchTool) {
+    const patchRead = readAlias("patchText", sp.patchText, { allowBlank: true })
+    if (!("ok" in patchRead)) return patchRead
+    const patchText = patchRead.value ?? barePatchText
+    if (patchText !== undefined && patchText.trim() !== "") {
+      const extracted = extractPatchPaths(patchText)
+      if (!extracted.ok) return refuse("malformed-operand", extracted.detail)
+      if (extracted.paths.length === 0 && rawPathTargets.length === 0) return refuse("malformed-operand", "apply_patch patchText carries no valid target file paths")
+      patchTargets.push(...extracted.paths)
+    }
+  }
+  const workdirRead = hasAnyKey(record, sp.workdir) ? readAlias("workdir", sp.workdir, { ctrl: CTRL_CHARS }) : { ok: true as const, value: undefined }
+  if (!("ok" in workdirRead)) return workdirRead
+  for (const rawPath of [...new Set(rawPathTargets)]) { const err = paths.register(rawPath, false, false); if (err !== undefined) return err }
+  for (const rawPath of [...new Set(patchTargets)]) { const err = paths.register(rawPath, false, true); if (err !== undefined) return err }
+  if (workdirRead.value !== undefined) { const err = paths.register(workdirRead.value, true, false); if (err !== undefined) return err }
+  if ((rawKind === "read" || rawKind === "execute") && (paths.pathResources.length > 0 || paths.externalPaths.length > 0) && rawHasMcp) {
+    return refuse("native-kind-shadowing", `native ${rawKind} ask with path operands cannot carry MCP server/tool operands`)
+  }
+
   if (rawKind === "fetch" || allowWebSearch || (!isProtectedNative && rawHasUrl)) {
-    const urlRead = readStringAlias(record, "url", sp.url, { trim: true, ctrl: CTRL_CHARS })
+    const urlRead = readAlias("url", sp.url, { trim: true, ctrl: CTRL_CHARS })
     if (!("ok" in urlRead)) return urlRead
     if (urlRead.value !== undefined) {
-      if (DISALLOWED_WHITESPACE_OR_CTRL.test(urlRead.value)) return refuse("malformed-operand", "URL operand contains whitespace or control characters")
+      const uriErr = validateMcpUriOperand(urlRead.value)
+      if (!uriErr.ok) return refuse(uriErr.reason, uriErr.detail)
       if (/^file:/i.test(urlRead.value)) {
         const err = paths.register(urlRead.value, false, false)
         if (err !== undefined) return err
         return normalized("tool", `${input.permissionPrefix}other`, "other", paths.pathResources, paths.rawPathResources)
       }
+      if (isMcpResourceUri(urlRead.value)) return unsaveable(`${input.permissionPrefix}mcp`, "mcp-resource-uri")
       let parsed: URL
       try { parsed = new URL(urlRead.value) } catch { return refuse("disallowed-url", "URL operand is not a valid URL") }
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return refuse("disallowed-url", `URL protocol "${parsed.protocol}" is not permitted`)
-      if (parsed.username !== "" || parsed.password !== "") return refuse("credentialed-url", "URL operand must not carry credentials")
       return normalized("url", "webfetch", "other", [parsed.href], [urlRead.value])
     }
-    const queryRead = readStringAlias(record, "query", sp.query, { ctrl: CTRL_CHARS })
+    const queryRead = readAlias("query", sp.query, { ctrl: CTRL_CHARS })
     if (!("ok" in queryRead)) return queryRead
     if (queryRead.value !== undefined) return normalized("tool", "websearch", "other", [queryRead.value], [queryRead.value], true)
     return unsaveable(allowWebSearch ? "websearch" : "webfetch", allowWebSearch ? "missing-websearch-query" : "missing-fetch-url")
   }
 
   if (rawKind === "execute" || input.toolRole === "shell") {
-    const cmdRead = readStringAlias(record, "command", sp.command, { ctrl: CMD_CTRL_CHAR_RE })
+    const cmdRead = readAlias("command", sp.command, { ctrl: CMD_CTRL_CHAR_RE })
     if (!("ok" in cmdRead)) return cmdRead
-    return cmdRead.value === undefined ? unsaveable("shell", "missing-execute-command") : normalized("tool", "shell", "other", [cmdRead.value], [cmdRead.value])
+    return cmdRead.value === undefined ? unsaveable("shell", cmdRead.nonStandard ? "non-standard-operand" : "missing-execute-command") : normalized("tool", "shell", "other", [cmdRead.value], [cmdRead.value])
   }
 
   if (listToolActive || globToolActive || rawKind === "search") {
-    const patRead = readStringAlias(record, "pattern", sp.pattern, { ctrl: CTRL_CHARS })
+    const patRead = readAlias("pattern", sp.pattern, { ctrl: CTRL_CHARS })
     if (!("ok" in patRead)) return patRead
-    const qRead = readStringAlias(record, "query", sp.query, { ctrl: CTRL_CHARS })
+    const qRead = readAlias("query", sp.query, { ctrl: CTRL_CHARS })
     if (!("ok" in qRead)) return qRead
     const searchTokens = [patRead.value, qRead.value].filter((v): v is string => v !== undefined)
-    if (listToolActive) {
-      return normalized("tool", "list", "read", paths.pathResources.length > 0 ? paths.pathResources : ["."], paths.pathResources.length > 0 ? paths.rawPathResources : ["."])
-    }
+    if (listToolActive) return normalized("tool", "list", "read", paths.pathResources.length > 0 ? paths.pathResources : ["."], paths.pathResources.length > 0 ? paths.rawPathResources : ["."])
     if (globToolActive) {
       const combined = [...paths.pathResources, ...searchTokens]
       return combined.length === 0 ? unsaveable("glob", "missing-glob-operand") : normalized("tool", "glob", "read", combined, [...paths.rawPathResources, ...searchTokens], true)
     }
-    return searchTokens.length === 0 ? unsaveable("grep", "missing-search-operand") : normalized("tool", "grep", "other", [...paths.pathResources, ...searchTokens], [...paths.rawPathResources, ...searchTokens], true)
+    return searchTokens.length === 0 ? unsaveable("grep", patRead.nonStandard || qRead.nonStandard ? "non-standard-operand" : "missing-search-operand") : normalized("tool", "grep", "other", [...paths.pathResources, ...searchTokens], [...paths.rawPathResources, ...searchTokens], true)
   }
 
   if (isPatchTool || (rawKind !== undefined && FILE_KINDS.has(rawKind))) {
     const action = rawKind === "read" && !isPatchTool ? "read" : "edit"
-    return paths.pathResources.length === 0 ? unsaveable(action, "missing-path-operand") : normalized("tool", action, action === "read" ? "read" : "write", paths.pathResources, paths.rawPathResources)
+    return paths.pathResources.length === 0 ? unsaveable(action, nonStandardOperand ? "non-standard-operand" : "missing-path-operand") : normalized("tool", action, action === "read" ? "read" : "write", paths.pathResources, paths.rawPathResources)
   }
 
   const action = foreignToolKindHostAction(input.kind, input.permissionPrefix)

@@ -17,7 +17,7 @@ import { TrajectoryAdmissionRefusal } from "./engine-policy"
 import { terminalForeignFailure } from "./engine-session"
 import { evictForeignBinding } from "./foreign-subagents"
 import { journal } from "./journal"
-import { stopReasonVerdict, modelReceiptLine, effortObservationLine } from "./language-stream"
+import { stopReasonVerdict, modelReceiptLine, effortObservationLine, emitTurnOutcomeNotes } from "./language-stream"
 import { closeSessionMcpBridge, promoteSessionMcpBridge } from "./mcp-bridge-session"
 import type { NativeOutcomeDetail } from "./permission-outcomes"
 import { cancelTurnPermissions } from "./permission-requests"
@@ -132,7 +132,7 @@ export const recoverFailedTurn = async (
   if (activeTurn.retry.promptDelivery() !== "possible" && !hasTurnSideEffects(sideEffects)) {
     await persistBinding(runtime, activeTurn.key, activeTurn.prior).catch(() => { })
     if (activeTurn.promotion !== undefined) {
-      runtime.sessionBridge?.unbind(activeTurn.hostSessionId, activeTurn.sent.foreignSessionID)
+      runtime.enginePool.unbindHost(activeTurn.hostSessionId, activeTurn.sent.foreignSessionID)
       await closeSessionMcpBridge(runtime, activeTurn.hostSessionId)
     }
   }
@@ -262,6 +262,12 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
   // peer's own string, never a substitute.
   const settledStopReason = stopVerdict?.kind === "violation" ? undefined : stopVerdict?.raw
   const settledError = stopVerdict?.kind === "violation" ? stopVerdict.error : error
+  let outcomeNotesEmitted = false
+  const flushOutcomeNotes = (): void => {
+    if (outcomeNotesEmitted || turnOutcomeNotes.length === 0) return
+    outcomeNotesEmitted = true
+    emitTurnOutcomeNotes(turnOutcomeNotes, turn.sent.turn, () => streamState.blockSeq++, enqueue)
+  }
   if (settledStopReason !== undefined) {
     const disposition: InputDisposition =
       settledStopReason === "cancelled" || streamState.preemptedForSteer || streamState.clientCancelled || turn.retry.signal.aborted
@@ -331,7 +337,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
       if (promoted) {
         await runtime.options.storage.remove(turn.key).catch(() => { })
         evictForeignBinding(runtime, turn.promotion.replaces, turn.childSessionID)
-        runtime.sessionBridge?.rebind(turn.hostSessionId, turn.childSessionID)
+        runtime.enginePool.rebindHost(turn.hostSessionId, turn.childSessionID)
         await promoteSessionMcpBridge(runtime, turn.hostSessionId, turn.childSessionID)
         // The replaced trajectory's bridge calls die with its key; any
         // ledger still under the pending key then carries to the
@@ -380,15 +386,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
       const answered = bridgeEmit !== undefined && bridgeParsed.kind === "directive"
       settleHeldFence(answered ? "dropped" : "released", answered ? "directive" : bridgeParsed.kind === "directive" ? "unanswerable" : "not-a-directive")
       closeBlock("text")
-      // MH-45: named refusals settled this turn ride one trailing text
-      // block — the delegate-visible note the calling session's tool
-      // result surfaces. One block per turn, one line per ask.
-      if (turnOutcomeNotes.length > 0) {
-        const noteId = `text-${turn.sent.turn}-${streamState.blockSeq++}`
-        enqueue({ type: "text-start", id: noteId })
-        enqueue({ type: "text-delta", id: noteId, delta: turnOutcomeNotes.map((note) => `[permission] ${note.message}`).join("\n") })
-        enqueue({ type: "text-end", id: noteId })
-      }
+      flushOutcomeNotes()
       // NBR-10 (REQ-NBR-21): one summary note when at least one
       // confirmed foreign-boundary denial landed this turn — additive
       // plaintext only; the structured output is untouched and the
@@ -443,12 +441,15 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
           message: `${CAPACITY_FAILURE_REMEDY} — every foreign tool result reported model capacity`,
         })
       }
+    } else {
+      flushOutcomeNotes()
     }
   } else {
     settleHeldFence("released", "errored")
     closeBlocks()
+    flushOutcomeNotes()
     await runtime.switchSupport.recordContextOverflow(settledError, { ...turn, sent: currentSettingsView(turn.sent) })
-    const presented = await presentForeignError(runtime, settledError)
+    const presented = await presentForeignError(runtime, settledError, turn.sent.accountId)
     enqueue({ type: "error", error: presented })
     // The host may supersede an errored assistant message on retry —
     // the durable journal keeps the failure on record regardless

@@ -11,7 +11,7 @@ import { createAccountDirOps, type AccountDirFs } from "./account-dir-ops"
 import {
   addOrActivateAccount, connectCredentialIdOf, ownershipOfCredential, readAuthState, removeAccountAndRecordSignOut,
   renameAccount as renameStoredAccount, resolveIsolatedAccountMount, switchActiveAccount, withAuthHarnessLock,
-  type AccountOwnership, type AuthAccountRecord, type AuthJournalSink, type AuthStateStorage, type OAuthBinaryKind,
+  type AccountOwnership, type AuthAccountRecord, type AuthJournalSink, type AuthStateDocument, type AuthStateStorage, type OAuthBinaryKind,
 } from "./harness-auth-state"
 import { isLegacyAgyServerBinary, probeManualAccountAuth, resolveManualSignInCommand, type ManualAccountAuthProber } from "./oauth-login-probe"
 import type { ProviderSettingsStore } from "./provider-settings-store"
@@ -37,6 +37,7 @@ export interface AuthStartResult {
   readonly url?: string
   readonly instructions?: string
   readonly command?: readonly string[]
+  readonly copyCommand?: string
   readonly account?: ProviderAccountView
 }
 
@@ -56,6 +57,7 @@ export interface OAuthIntegrationController {
   switchAccount(input: { readonly harnessId: string; readonly accountId: string }): Promise<ProviderAccountView>
   renameAccount(input: { readonly harnessId: string; readonly accountId: string; readonly label: string }): Promise<ProviderAccountView>
   logout(input: { readonly harnessId: string; readonly accountId?: string; readonly authority?: LogoutAuthority }): Promise<boolean>
+  cleanupRemovedConnectAccount(harnessId: string, account: AuthAccountRecord): Promise<void>
   dispose(): Promise<void>
   accountsRootFor(harnessId: string): string
 }
@@ -137,20 +139,13 @@ const readStreamUntilUrl = async (streams: readonly ReadableStream<Uint8Array>[]
         }
         buffer += decoder.decode(next.value, { stream: true })
         const match = URL_COMPLETE_RE.exec(buffer)
-        if (match?.[1] !== undefined) {
-          captureUrl(match[1])
-          break
-        }
+        if (match?.[1] !== undefined) { captureUrl(match[1]); break }
         if (buffer.length > 8_192) {
           const keep = buffer.lastIndexOf("https://")
           buffer = keep >= 0 && buffer.length - keep <= 4_096 ? buffer.slice(keep) : buffer.slice(-2_048)
         }
       }
-    } catch {
-      // Ignore aborted stream reads.
-    } finally {
-      reader.releaseLock()
-    }
+    } catch { /* Ignore aborted stream reads. */ } finally { reader.releaseLock() }
   }
   try {
     await Promise.all(streams.map(readOne))
@@ -164,6 +159,7 @@ const readStreamUntilUrl = async (streams: readonly ReadableStream<Uint8Array>[]
 const toAccountView = (record: AuthAccountRecord, activeAccountId: string | undefined): ProviderAccountView => ({
   accountId: record.accountId, label: record.label, active: record.accountId === activeAccountId,
   recordedAt: record.recordedAt, ownership: record.ownership.kind,
+  ...(record.authStatus === undefined ? {} : { authStatus: record.authStatus }),
 })
 export const isLegacyAgyServer = (binaryPath: string, platform: string): boolean => isLegacyAgyServerBinary(binaryPath, platform)
 export const canonicalApiKeyVar = (profile: HarnessProfile): string =>
@@ -195,6 +191,7 @@ export const createOAuthIntegrationController = (deps: {
   readonly cwd: string
   readonly resolveBinary: (harnessId: string) => string | null
   readonly onAuthChanged: (harnessId: string, authEpoch: number) => Promise<void>
+  readonly syncLaunchCache?: (harnessId: string, doc: AuthStateDocument | undefined) => Promise<void>
   readonly onAccountSwitched?: (harnessId: string, accountId: string) => Promise<void>
   readonly accountsRoot?: string
   readonly osEnv?: CrossOsEnv
@@ -233,8 +230,22 @@ export const createOAuthIntegrationController = (deps: {
     terminateSubprocess(proc, { graceMs: 500, ctx: osEnv }).catch(() => undefined)
   const commitAccount = async (harnessId: string, record: AuthAccountRecord): Promise<ProviderAccountView> => {
     const doc = await addOrActivateAccount(deps.storage, harnessId, record)
+    await deps.syncLaunchCache?.(harnessId, doc)
     await deps.onAuthChanged(harnessId, doc.authEpoch)
     return toAccountView(record, doc.activeAccountId)
+  }
+  const cleanupAccountArtifacts = async (profile: HarnessProfile, account: AuthAccountRecord): Promise<void> => {
+    await deps.settingsStore.removeAccountSecret(profile.id, account.accountId, canonicalApiKeyVar(profile))
+      .catch(accountDirs.onCleanupError(profile.id, "remove-account-secret", account.accountId))
+    if (account.accountDir === undefined) return
+    const accountDir = p.join(accountDirs.accountsRootFor(profile.id), account.accountDir)
+    const bin = deps.resolveBinary(profile.id) ?? profile.launch.defaultCommand
+    if (profile.id === "antigravity" && bin !== undefined && !isLegacyAgyServer(bin, osEnv.platform) && !isDarwinPlatform(osEnv.platform)) {
+      const argv = normalizeSpawnArgv([bin, "acp", "--gemini-dir", accountDir, "--app-data-dir", "antigravity-acp"], osEnv)
+      await acpLogout({ argv, cwd: deps.cwd, env: scrubbedEnv(profile), timeoutMs: DEFAULT_LOGOUT_TIMEOUT_MS })
+        .catch(accountDirs.onCleanupError(profile.id, "acp-logout", account.accountId))
+    }
+    await accountDirs.removeIsolatedAccountDirSafe(profile.id, accountDir, { accountId: account.accountId })
   }
 
   const startAntigravityOAuth = async (
@@ -302,13 +313,25 @@ export const createOAuthIntegrationController = (deps: {
     if (input.methodId === "api-key" || (input.apiKey !== undefined && input.apiKey !== "")) {
       if (input.apiKey === undefined || input.apiKey.trim() === "") throw new Error(`${profile.id}: API key must not be empty`)
       const ownership = ownershipOfCredential(input.credentialId)
-      if (ownership.kind === "steward-local") await deps.settingsStore.setAccountSecret(profile.id, accountId, canonicalApiKeyVar(profile), input.apiKey)
-      const accountDir = input.isolatedProfile === true ? await accountDirs.ensureIsolatedAccountDir(profile.id, accountId) : undefined
-      const account = await commitAccount(profile.id, {
-        accountId, label, recordedAt: new Date().toISOString(), oauthBinaryKind: "api-key", ownership,
-        ...(accountDir === undefined ? {} : { accountDir: p.basename(accountDir) }),
-      })
-      return { attemptId, harnessId: profile.id, mode: "key", status: "signed-in", account }
+      let secretWritten = false
+      let accountDir: string | undefined
+      try {
+        if (ownership.kind === "steward-local") {
+          await deps.settingsStore.setAccountSecret(profile.id, accountId, canonicalApiKeyVar(profile), input.apiKey)
+          secretWritten = true
+        }
+        if (input.isolatedProfile === true || profile.id === "antigravity") accountDir = await accountDirs.ensureIsolatedAccountDir(profile.id, accountId)
+        if (profile.id === "antigravity" && accountDir !== undefined) await accountDirs.writeAntigravityGeminiApiSettings(accountDir)
+        const account = await commitAccount(profile.id, {
+          accountId, label, recordedAt: new Date().toISOString(), oauthBinaryKind: "api-key", authStatus: "verified", ownership,
+          ...(accountDir === undefined ? {} : { accountDir: p.basename(accountDir) }),
+        })
+        return { attemptId, harnessId: profile.id, mode: "key", status: "signed-in", account }
+      } catch (error) {
+        if (secretWritten) await deps.settingsStore.removeAccountSecret(profile.id, accountId, canonicalApiKeyVar(profile)).catch(accountDirs.onCleanupError(profile.id, "rollback-account-secret", accountId))
+        if (accountDir !== undefined) await accountDirs.removeIsolatedAccountDirSafe(profile.id, accountDir, { accountId })
+        throw error
+      }
     }
     if (profile.id === "antigravity" && profile.pluginSignIn && input.methodId !== "command" && input.methodId !== "external") {
       const { result, attempt } = await startAntigravityOAuth(profile, accountId, label, attemptId, ownershipOfCredential(input.credentialId))
@@ -320,11 +343,10 @@ export const createOAuthIntegrationController = (deps: {
     const mode: AuthStartResult["mode"] = input.methodId === "external" ? "external" : "command"
     const shouldIsolate = mode === "command" ? input.isolatedProfile !== false : input.isolatedProfile === true
     const accountDir = shouldIsolate ? await accountDirs.ensureIsolatedAccountDir(profile.id, accountId) : undefined
-    const oauthBinaryKind: OAuthBinaryKind = mode === "external"
-      ? "external"
-      : profile.id === "antigravity"
-        ? (resolvedBin !== null && isLegacyAgyServer(resolvedBin, osEnv.platform) ? "agy-par" : "agy-cli")
-        : "vendor-cli"
+    const runningAgyBinaryKind = profile.id === "antigravity"
+      ? (resolvedBin !== null && isLegacyAgyServer(resolvedBin, osEnv.platform) ? "agy-par" as const : "agy-cli" as const)
+      : undefined
+    const oauthBinaryKind: OAuthBinaryKind = mode === "external" ? "external" : (runningAgyBinaryKind ?? "vendor-cli")
     let committed = false
     const abortCleanup = async (): Promise<void> => {
       if (!committed) await accountDirs.removeIsolatedAccountDirSafe(profile.id, accountDir, { accountId })
@@ -333,12 +355,29 @@ export const createOAuthIntegrationController = (deps: {
       attemptId, harnessId: profile.id, accountId, label, oauthBinaryKind, mode, ownership: ownershipOfCredential(input.credentialId),
       ...(accountDir === undefined ? {} : { accountDir }), markCommitted: () => { committed = true }, abortCleanup,
     })
-    const mount = resolveIsolatedAccountMount({ harnessId: profile.id, accountDir, oauthBinaryKind, platform: osEnv.platform })
+    const mount = resolveIsolatedAccountMount({
+      harnessId: profile.id, accountDir, oauthBinaryKind, platform: osEnv.platform,
+      ...(runningAgyBinaryKind === undefined ? {} : { runningAgyBinaryKind }),
+    })
     const mountEnv = mount.ok ? mount.env : {}
-    const instructions = profile.signInAction?.instructions ?? (isWindowsPlatform(osEnv.platform)
-      ? `Run in PowerShell: "${formatShellCmd(mountEnv, effectiveCommand, osEnv.platform, "powershell")}" (or in cmd.exe: "${formatShellCmd(mountEnv, effectiveCommand, osEnv.platform, "cmd")}"), then confirm completion.`
-      : `Run "${formatShellCmd(mountEnv, effectiveCommand, osEnv.platform)}" in your terminal, then confirm completion.`)
-    return { attemptId, harnessId: profile.id, mode, status: "pending", instructions, ...(mode === "command" ? { command: effectiveCommand } : {}) }
+    const loginCommand: readonly string[] =
+      mount.ok && mount.extraArgs !== undefined && mount.extraArgs.length > 0 && profile.id === "antigravity"
+        ? (effectiveCommand.at(-1) === "--login"
+            ? [...effectiveCommand.slice(0, -1), ...mount.extraArgs, "--login"]
+            : [...effectiveCommand, ...mount.extraArgs])
+        : effectiveCommand
+    const copyCommand = formatShellCmd(mountEnv, loginCommand, osEnv.platform)
+    const keychainNote = isDarwinPlatform(osEnv.platform) &&
+      (profile.id === "github-copilot" || (profile.id === "antigravity" && runningAgyBinaryKind !== "agy-par"))
+      ? " Note: macOS Keychain credentials may be shared across isolated directories for this CLI."
+      : ""
+    const baseInstructions = profile.signInAction?.instructions ?? (isWindowsPlatform(osEnv.platform)
+      ? `Run in PowerShell: "${formatShellCmd(mountEnv, loginCommand, osEnv.platform, "powershell")}" (or in cmd.exe: "${formatShellCmd(mountEnv, loginCommand, osEnv.platform, "cmd")}"), then confirm completion.`
+      : `Run "${copyCommand}" in your terminal, then confirm completion.`)
+    return {
+      attemptId, harnessId: profile.id, mode, status: "pending", instructions: `${baseInstructions}${keychainNote}`, copyCommand,
+      ...(mode === "command" ? { command: loginCommand } : {}),
+    }
   }
 
   const completeLocked = async (input: { readonly harnessId: string; readonly attemptId: string; readonly codeOrRedirect?: string }): Promise<ProviderAccountView> => {
@@ -405,19 +444,10 @@ export const createOAuthIntegrationController = (deps: {
     // Commit the removal before vendor cleanup so a cleanup failure can
     // never resurrect a signed-out account on the next reconcile.
     const doc = await removeAccountAndRecordSignOut(deps.storage, profile.id, input.accountId)
+    await deps.syncLaunchCache?.(profile.id, doc)
     await deps.onAuthChanged(profile.id, doc.authEpoch)
-    const bin = deps.resolveBinary(profile.id) ?? profile.launch.defaultCommand
     for (const account of targetAccounts) {
-      await deps.settingsStore.removeAccountSecret(profile.id, account.accountId, canonicalApiKeyVar(profile))
-        .catch(accountDirs.onCleanupError(profile.id, "remove-account-secret", account.accountId))
-      if (account.accountDir === undefined) continue
-      const accountDir = p.join(accountDirs.accountsRootFor(profile.id), account.accountDir)
-      if (profile.id === "antigravity" && bin !== undefined && !isLegacyAgyServer(bin, osEnv.platform) && !isDarwinPlatform(osEnv.platform)) {
-        const argv = normalizeSpawnArgv([bin, "acp", "--gemini-dir", accountDir, "--app-data-dir", "antigravity-acp"], osEnv)
-        await acpLogout({ argv, cwd: deps.cwd, env: scrubbedEnv(profile), timeoutMs: DEFAULT_LOGOUT_TIMEOUT_MS })
-          .catch(accountDirs.onCleanupError(profile.id, "acp-logout", account.accountId))
-      }
-      await accountDirs.removeIsolatedAccountDirSafe(profile.id, accountDir, { accountId: account.accountId })
+      await cleanupAccountArtifacts(profile, account)
     }
     return true
   }
@@ -433,6 +463,7 @@ export const createOAuthIntegrationController = (deps: {
       const switched = await withAuthHarnessLock(deps.storage, input.harnessId, async () => {
         const profile = profileFor(input.harnessId)
         const doc = await switchActiveAccount(deps.storage, profile.id, input.accountId)
+        await deps.syncLaunchCache?.(profile.id, doc)
         await deps.onAuthChanged(profile.id, doc.authEpoch)
         const active = (doc.accounts ?? []).find((entry) => entry.accountId === doc.activeAccountId)
         if (active === undefined) throw new Error(`${profile.id}: active account missing`)
@@ -447,13 +478,17 @@ export const createOAuthIntegrationController = (deps: {
         const existing = await readAuthState(deps.storage, profile.id)
         const target = (existing?.accounts ?? []).find((entry) => entry.accountId === input.accountId)
         if (target !== undefined && connectCredentialIdOf(target) !== undefined) {
-          throw new Error(`${profile.id}: account "${target.label}" is connected via OpenCode /connect; rename it in OpenCode /connect or Settings AccountMenu (OpenCode 2.4.5 plugins only receive ctx.credential.activate, not credential.update).`)
+          throw new Error(`${profile.id}: account "${target.label}" is connected via OpenCode /connect; rename it in OpenCode /connect or Settings AccountMenu (OpenCode 2.4.6 plugins only receive ctx.credential.activate, not credential.update).`)
         }
         const updated = await renameStoredAccount(deps.storage, profile.id, input.accountId, input.label)
         const doc = await readAuthState(deps.storage, profile.id)
         return toAccountView(updated, doc?.activeAccountId)
       }),
     logout: (input) => withAuthHarnessLock(deps.storage, input.harnessId, () => logoutLocked(input)),
+    cleanupRemovedConnectAccount: async (harnessId, account) => {
+      const profile = profileFor(harnessId)
+      await cleanupAccountArtifacts(profile, account)
+    },
     dispose: async () => {
       for (const [id, pending] of [...pendingAttempts.entries()]) {
         pendingAttempts.delete(id)

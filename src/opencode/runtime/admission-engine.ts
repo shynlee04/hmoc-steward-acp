@@ -68,7 +68,8 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     target !== undefined ? target.accountId : input.requestedAccountId
   const initialLaunch = rotatingFresh ? undefined : (input.pinnedLaunch ?? launchFor(ownedBound))
   const effectiveAccountId = rotatingFresh ? input.requestedAccountId : accountFor(ownedBound)
-  let base = await interruptible(ensureSession(runtime, retry, initialLaunch, preparedLaunch, effectiveAccountId), signal)
+  let base = await interruptible(ensureSession(runtime, retry, initialLaunch, preparedLaunch, effectiveAccountId, childSessionID), signal)
+  let slot = runtime.enginePool.slotForSession(base) ?? runtime.enginePool.slotFor(effectiveAccountId)
   let trackedBase = base
   const restoredWithoutBypass = new Set<string>()
   let harnessOwnedPolicy = verifyServingPolicy(base, rotatingFresh ? undefined : ownedBound)
@@ -182,7 +183,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
           {
             provenance: base.provenance,
             setConfigOption: (targetHost, request, context) =>
-              runtime.sessionBridge!.setConfigOption({ hostSessionId: targetHost, cwd: runtime.options.cwd, request, context }).then(unwrapBridge),
+              slot.sessionBridge!.setConfigOption({ hostSessionId: targetHost, cwd: runtime.options.cwd, request, context }).then(unwrapBridge),
           },
           hostSessionId,
           sid,
@@ -210,10 +211,11 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     get capabilities() { return base.capabilities },
     newSession: (hostSessionId, cwd, sessionInput) => retry.operation("new", async () => {
       switchedInSession = true
-      base = await interruptible(ensureSession(runtime, retry, undefined, undefined, input.requestedAccountId), signal)
+      base = await interruptible(ensureSession(runtime, retry, undefined, undefined, input.requestedAccountId, childSessionID), signal)
+      slot = runtime.enginePool.slotForSession(base) ?? runtime.enginePool.slotFor(input.requestedAccountId)
       harnessOwnedPolicy = verifyServingPolicy(base, undefined)
       verifyServingEngineCoverage(runtime, base, childSessionID, scope, undefined, assertedMode, scopedCoverage, input.parentage?.kind)
-      return unwrapBridge(await runtime.sessionBridge!.newSession({
+      return unwrapBridge(await slot.sessionBridge!.newSession({
         hostSessionId,
         cwd,
         request: { cwd },
@@ -222,10 +224,12 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     }),
     resumeSession: (hostSessionId, sid, cwd, sessionInput) => retry.operation("load", async () => {
       const prior = currentPrior()
-      base = await interruptible(ensureSession(runtime, retry, launchFor(prior), undefined, accountFor(prior)), signal)
+      const acct = accountFor(prior)
+      base = await interruptible(ensureSession(runtime, retry, launchFor(prior), undefined, acct, childSessionID), signal)
+      slot = runtime.enginePool.slotForSession(base) ?? runtime.enginePool.slotFor(acct)
       harnessOwnedPolicy = verifyServingPolicy(base, prior)
       verifyServingEngineCoverage(runtime, base, childSessionID, scope, prior?.scopePolicy, assertedMode, scopedCoverage, input.parentage?.kind)
-      return unwrapBridge(await runtime.sessionBridge!.resumeSession({
+      return unwrapBridge(await slot.sessionBridge!.resumeSession({
         hostSessionId,
         cwd,
         request: { sessionId: sid, cwd },
@@ -234,11 +238,13 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     }, sid),
     setConfigOption: (hostSessionId, request, context) => retry.operation(context?.route === "mode" ? "mode" : "model", async () => {
       const prior = currentPrior()
-      base = await interruptible(ensureSession(runtime, retry, launchFor(prior), undefined, accountFor(prior)), signal)
+      const acct = accountFor(prior)
+      base = await interruptible(ensureSession(runtime, retry, launchFor(prior), undefined, acct, childSessionID), signal)
+      slot = runtime.enginePool.slotForSession(base) ?? runtime.enginePool.slotFor(acct)
       harnessOwnedPolicy = verifyServingPolicy(base, prior)
       verifyServingEngineCoverage(runtime, base, childSessionID, scope, prior?.scopePolicy, assertedMode, scopedCoverage, input.parentage?.kind)
       await restoreOnReplacedBase(hostSessionId, request.sessionId, false)
-      return unwrapBridge(await runtime.sessionBridge!.setConfigOption({
+      return unwrapBridge(await slot.sessionBridge!.setConfigOption({
         hostSessionId,
         cwd: runtime.options.cwd,
         request,
@@ -247,7 +253,9 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     }, request.sessionId),
     prompt: (hostSessionId, sid, content, promptSignal) => retry.operation("prompt", async () => {
       const prior = currentPrior()
-      base = await interruptible(ensureSession(runtime, retry, launchFor(prior), undefined, accountFor(prior)), signal)
+      const acct = accountFor(prior)
+      base = await interruptible(ensureSession(runtime, retry, launchFor(prior), undefined, acct, childSessionID), signal)
+      slot = runtime.enginePool.slotForSession(base) ?? runtime.enginePool.slotFor(acct)
       harnessOwnedPolicy = verifyServingPolicy(base, prior)
       verifyServingEngineCoverage(runtime, base, childSessionID, scope, prior?.scopePolicy, assertedMode, scopedCoverage, input.parentage?.kind)
       await restoreOnReplacedBase(hostSessionId, sid, true)
@@ -255,13 +263,13 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
       try {
         const blocks: readonly CanonicalContentBlock[] =
           typeof content === "string" ? [{ type: "text", text: content }] : content
-        unwrapBridge(await runtime.sessionBridge!.prompt({
+        unwrapBridge(await slot.sessionBridge!.prompt({
           hostSessionId,
           cwd: runtime.options.cwd,
           request: { sessionId: sid, prompt: blocks },
           ...(promptSignal === undefined ? {} : { signal: promptSignal }),
         }))
-        const settled = unwrapBridge(await runtime.sessionBridge!.settleTurn(hostSessionId))
+        const settled = unwrapBridge(await slot.sessionBridge!.settleTurn(hostSessionId))
         const { rawStopReason, ...restObservation } = settled.observation ?? { text: "", thoughts: "" }
         const effectiveStop = settled.stopReason ?? rawStopReason
         return effectiveStop === undefined ? restObservation : { ...restObservation, stopReason: effectiveStop }
@@ -270,8 +278,8 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
       }
     }, sid),
     cancelSession: async (hostSessionId, sid) => {
-      if (physicalPromptInFlight && runtime.foreignToChild.get(sid) === childSessionID && runtime.sessionBridge !== undefined) {
-        unwrapBridge(await runtime.sessionBridge.cancelSession({
+      if (physicalPromptInFlight && runtime.foreignToChild.get(sid) === childSessionID && slot.sessionBridge !== undefined) {
+        unwrapBridge(await slot.sessionBridge.cancelSession({
           hostSessionId,
           cwd: runtime.options.cwd,
           foreignSessionId: sid,
@@ -284,5 +292,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
   return {
     session,
     get harnessOwnedPolicy() { return harnessOwnedPolicy },
+    get accountId() { return slot.accountId },
+    get slot() { return slot },
   }
 }

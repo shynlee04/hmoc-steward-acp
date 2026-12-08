@@ -1024,8 +1024,8 @@ describe("ACP-V2-17 Slice 4: scripts/local-build.mjs junction + modes & scripts/
         baseSkill.trimEnd(),
         "**Schema:** 3",
         "**Sources:**",
-        "- `installed` = `path:.local-builds/.aligned-245-071/node_modules/@opencode/plugin`",
-        "- `upstream` = `ref:opencode-v2@v2.4.5`",
+        "- `installed` = `path:.local-builds/.aligned-246-072/node_modules/@opencode/plugin`",
+        "- `upstream` = `ref:opencode-v2@v2.4.6`",
         "",
       ].join("\n"),
     )

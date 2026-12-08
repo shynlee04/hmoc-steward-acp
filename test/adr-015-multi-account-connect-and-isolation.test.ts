@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { testToken } from "./support/test-tokens"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -36,6 +37,7 @@ import {
   readAuthState,
   renameAccount,
   resolveIsolatedAccountMount,
+  setAccountAuthStatus,
 } from "../src/opencode/harness-auth-state"
 import {
   createNativeIntegrationBridge,
@@ -53,7 +55,8 @@ import {
 } from "../src/opencode/provider-adapter"
 import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
 import { createMemorySecretStore } from "./support/memory-secret-store"
-import { TrajectoryAdmissionRefusal } from "../src/opencode/runtime/engine-policy"
+import { NATIVE_CONSUMED_KEY } from "../src/opencode/native-inputs"
+import { closeDriver } from "../src/opencode/runtime/lifecycle"
 import { ensureSession } from "../src/opencode/runtime/engine-session"
 import { ProviderRuntime } from "../src/opencode/runtime/state"
 import { STEWARD_PROVIDER_RPC } from "../src/protocol/provider-rpc"
@@ -447,17 +450,31 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           expect(cred.access.startsWith("acct_")).toBe(true)
           expect(agyOAuth.label?.(cred)).toBeDefined()
 
-          const docBeforeRevoke = await readAuthState(storage, "antigravity")
-          expect(docBeforeRevoke?.state).toBe("signed-in")
-          expect(docBeforeRevoke?.accounts).toHaveLength(1)
-          const agyDir = docBeforeRevoke?.accounts?.[0]?.accountDir
+          expect("revoke" in agyOAuth).toBe(false)
+          const docBeforeRemove = await readAuthState(storage, "antigravity")
+          expect(docBeforeRemove?.state).toBe("signed-in")
+          expect(docBeforeRemove?.accounts).toHaveLength(1)
+          const agyDir = docBeforeRemove?.accounts?.[0]?.accountDir
           expect(agyDir).toBeDefined()
           expect(existsSync(join(accountsRoot, "antigravity", agyDir!))).toBe(true)
 
-          await agyOAuth.revoke?.(cred)
-          const docAfterRevoke = await readAuthState(storage, "antigravity")
-          expect(docAfterRevoke?.state).toBe("signed-out")
-          expect(docAfterRevoke?.accounts ?? []).toHaveLength(0)
+          const agyCredId = makeCredentialID("cred_agy_oauth_1")
+          mock.connectionsByProvider.set("antigravity", [
+            { type: "credential", id: agyCredId, label: "Google Personal", method: "oauth" },
+          ])
+          mock.activeByProvider.set("antigravity", agyCredId)
+          mock.resolvedByCredId.set(agyCredId, cred)
+          await bridge.reconcileHarness("antigravity", true)
+
+          mock.connectionsByProvider.set("antigravity", [])
+          mock.resolvedByCredId.delete(agyCredId)
+          await bridge.handleEvent({
+            type: "credential.removed",
+            data: { integrationID: "antigravity", credentialID: agyCredId },
+          })
+          const docAfterRemove = await readAuthState(storage, "antigravity")
+          expect(docAfterRemove?.state).toBe("signed-out")
+          expect(docAfterRemove?.accounts ?? []).toHaveLength(0)
           expect(existsSync(join(accountsRoot, "antigravity", agyDir!))).toBe(false)
           expect(logoutCalls).toHaveLength(1)
         }
@@ -603,15 +620,15 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       expect(workAcct?.accountDir).toBeDefined()
       expect(existsSync(join(accountsRoot, "devin", workAcct!.accountDir!))).toBe(true)
       expect(doc1?.activeAccountId).toBe(workAcct?.accountId)
-      expect(await settingsStore.getAccountSecret("devin", workAcct!.accountId, "DEVIN_API_KEY")).toBeUndefined()
-      expect(await settingsStore.getAccountSecret("devin", personalAcct!.accountId, "DEVIN_API_KEY")).toBeUndefined()
+      expect(await settingsStore.getAccountSecret("devin", workAcct!.accountId, "WINDSURF_API_KEY")).toBeUndefined()
+      expect(await settingsStore.getAccountSecret("devin", personalAcct!.accountId, "WINDSURF_API_KEY")).toBeUndefined()
       const workEnv = bridge.resolvedAccountEnv("devin", workAcct!.accountId)
-      expect(Object.keys(workEnv ?? {})).toEqual(["DEVIN_API_KEY"])
-      expect(workEnv?.DEVIN_API_KEY).toBe("devin-work-secret-v1")
+      expect(Object.keys(workEnv ?? {})).toEqual(["WINDSURF_API_KEY"])
+      expect(workEnv?.WINDSURF_API_KEY).toBe("devin-work-secret-v1")
       const personalEnvV1 = bridge.resolvedAccountEnv("devin", personalAcct!.accountId)
-      expect(Object.keys(personalEnvV1 ?? {})).toEqual(["DEVIN_API_KEY"])
-      expect(personalEnvV1?.DEVIN_API_KEY).toBe("devin-personal-secret-v1")
-      expect((await settingsStore.resolveHarnessEnv("devin"))["DEVIN_API_KEY"]).toBeUndefined()
+      expect(Object.keys(personalEnvV1 ?? {})).toEqual(["WINDSURF_API_KEY"])
+      expect(personalEnvV1?.WINDSURF_API_KEY).toBe("devin-personal-secret-v1")
+      expect((await settingsStore.resolveHarnessEnv("devin"))["WINDSURF_API_KEY"]).toBeUndefined()
 
       // Live targeted credential.switched event activates Personal Key and advances authEpoch.
       mock.activeByProvider.set("devin", credPersonalId)
@@ -634,10 +651,10 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         data: { integrationID: "devin", credentialID: credPersonalId },
       })
       expect(handledUpdate).toBe(true)
-      expect(await settingsStore.getAccountSecret("devin", personalAcct!.accountId, "DEVIN_API_KEY")).toBeUndefined()
+      expect(await settingsStore.getAccountSecret("devin", personalAcct!.accountId, "WINDSURF_API_KEY")).toBeUndefined()
       const personalEnvV2 = bridge.resolvedAccountEnv("devin", personalAcct!.accountId)
-      expect(Object.keys(personalEnvV2 ?? {})).toEqual(["DEVIN_API_KEY"])
-      expect(personalEnvV2?.DEVIN_API_KEY).toBe("devin-personal-secret-v2")
+      expect(Object.keys(personalEnvV2 ?? {})).toEqual(["WINDSURF_API_KEY"])
+      expect(personalEnvV2?.WINDSURF_API_KEY).toBe("devin-personal-secret-v2")
       const docAfterRotate = await readAuthState(storage, "devin")
       expect(docAfterRotate!.authEpoch).toBeGreaterThan(docAfterSwitch!.authEpoch)
 
@@ -656,7 +673,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       expect(docAfterEmptyRemove?.accounts?.some((a) => connectCredentialIdOf(a) === credWorkId)).toBe(false)
       expect(docAfterEmptyRemove?.accounts?.some((a) => connectCredentialIdOf(a) === credPersonalId)).toBe(true)
       expect(docAfterEmptyRemove?.accounts?.some((a) => a.accountId === "acct_local_keep")).toBe(true)
-      expect(await settingsStore.getAccountSecret("devin", workAcct!.accountId, "DEVIN_API_KEY")).toBeUndefined()
+      expect(await settingsStore.getAccountSecret("devin", workAcct!.accountId, "WINDSURF_API_KEY")).toBeUndefined()
       expect(bridge.resolvedAccountEnv("devin", workAcct!.accountId)).toBeUndefined()
       expect(existsSync(join(accountsRoot, "devin", workAcct!.accountDir!))).toBe(false)
 
@@ -672,7 +689,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       expect(docAfterTargetedRemove?.state).toBe("signed-in")
       expect(docAfterTargetedRemove?.accounts?.map((a) => a.accountId)).toEqual(["acct_local_keep"])
       expect(docAfterTargetedRemove?.activeAccountId).toBe("acct_local_keep")
-      expect(await settingsStore.getAccountSecret("devin", personalAcct!.accountId, "DEVIN_API_KEY")).toBeUndefined()
+      expect(await settingsStore.getAccountSecret("devin", personalAcct!.accountId, "WINDSURF_API_KEY")).toBeUndefined()
       expect(bridge.resolvedAccountEnv("devin", personalAcct!.accountId)).toBeUndefined()
 
       // Non-credential or unknown-integration events return false cleanly.
@@ -764,7 +781,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       expect(reconciledCalls).toBe(reconciledBeforeSwitch)
 
       // Switching to a Steward-local account (no credentialId) does not call credential.activate.
-      const localRes = await oauth.start({ harnessId: "devin", methodId: "api-key", apiKey: "local-only", label: "Local" })
+      const localRes = await oauth.start({ harnessId: "devin", methodId: "api-key", apiKey: testToken("local", "-only"), label: "Local" })
       await oauth.switchAccount({ harnessId: "devin", accountId: localRes.account!.accountId })
       expect(mock.activateCalls).toEqual([credB])
     })
@@ -886,16 +903,16 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       ).rejects.toThrow(/\/connect.*AccountMenu/i)
       await expect(oauth.logout({ harnessId: "devin" })).rejects.toThrow(/\/connect.*AccountMenu/i)
       expect(existsSync(connectDirPath)).toBe(true)
-      expect(await settingsStore.getAccountSecret("devin", connectAcct!.accountId, "DEVIN_API_KEY")).toBeUndefined()
+      expect(await settingsStore.getAccountSecret("devin", connectAcct!.accountId, "WINDSURF_API_KEY")).toBeUndefined()
       const connectEnv = bridge.resolvedAccountEnv("devin", connectAcct!.accountId)
-      expect(Object.keys(connectEnv ?? {})).toEqual(["DEVIN_API_KEY"])
-      expect(connectEnv?.DEVIN_API_KEY).toBe("devin-connect-secret")
+      expect(Object.keys(connectEnv ?? {})).toEqual(["WINDSURF_API_KEY"])
+      expect(connectEnv?.WINDSURF_API_KEY).toBe("devin-connect-secret")
 
       // 3. Steward-local account on the same harness still renames and logs out cleanly.
       const localCreated = await oauth.start({
         harnessId: "devin",
         methodId: "api-key",
-        apiKey: "local-test",
+        apiKey: testToken("local", "-test"),
         label: "Local Only",
       })
       const localId = localCreated.account!.accountId
@@ -926,12 +943,17 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           const agyDirPath = join(accountsRoot, "antigravity", agyAcct!.accountDir!)
           expect(existsSync(agyDirPath)).toBe(true)
 
-          // Direct /acp-harnesses logout refuses, while host oauth.revoke succeeds.
+          // Direct /acp-harnesses logout refuses, while host credential.removed reconciliation succeeds.
           await expect(oauth.logout({ harnessId: "antigravity", accountId: agyAcct!.accountId })).rejects.toThrow(/\/connect/i)
-          await agyOAuth.revoke?.(cred)
-          const agyAfterRevoke = await readAuthState(storage, "antigravity")
-          expect(agyAfterRevoke?.state).toBe("signed-out")
-          expect(agyAfterRevoke?.accounts ?? []).toHaveLength(0)
+          mock.connectionsByProvider.set("antigravity", [])
+          mock.resolvedByCredId.delete(agyCredId)
+          await bridge.handleEvent({
+            type: "credential.removed",
+            data: { integrationID: "antigravity", credentialID: agyCredId },
+          })
+          const agyAfterRemove = await readAuthState(storage, "antigravity")
+          expect(agyAfterRemove?.state).toBe("signed-out")
+          expect(agyAfterRemove?.accounts ?? []).toHaveLength(0)
           expect(existsSync(agyDirPath)).toBe(false)
         }
       }
@@ -1145,7 +1167,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       })
       cleanups.push(() => rpcReg.dispose())
 
-      const created = await oauth.start({ harnessId: "devin", methodId: "api-key", apiKey: "rename-val", label: "Initial" })
+      const created = await oauth.start({ harnessId: "devin", methodId: "api-key", apiKey: testToken("rename", "-val"), label: "Initial" })
       const accountId = created.account!.accountId
       const beforeDoc = await readAuthState(storage, "devin")
       const epochBefore = beforeDoc!.authEpoch
@@ -1246,6 +1268,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           XDG_CONFIG_HOME: "/tmp/steward-accounts/acct_1/config",
           XDG_DATA_HOME: "/tmp/steward-accounts/acct_1/data",
         },
+        extraArgs: ["--process-model", "in-process"],
       })
 
       // Compatible Antigravity agy-cli mounts receive --gemini-dir + --app-data-dir.
@@ -1389,9 +1412,9 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         const prepare = prepareProfileEngine(
           devinProfile,
           () => ({ optionBin: fakeDevinBin }),
-          { PATH: process.env.PATH ?? "", HOME: dir, DEVIN_API_KEY: "ambient-val" },
+          { PATH: process.env.PATH ?? "", HOME: dir, DEVIN_API_KEY: testToken("ambient", "-val") },
           (accountId): Readonly<Record<string, string>> =>
-            accountId === "acct_with_key" ? { DEVIN_API_KEY: "acct-1-val" } : {},
+            accountId === "acct_with_key" ? { DEVIN_API_KEY: testToken("acct-1", "-val") } : {},
         )
         const acpNoKeyAcct = await prepare({ cwd: dir, events: {}, accountId: "acct_without_key" }).spawn()
         cleanups.push(() => acpNoKeyAcct.close())
@@ -1408,16 +1431,17 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       }
     })
 
-    test("bidirectional accountMismatch (undefined -> acct_1 and acct_1 -> undefined) throws typed TrajectoryAdmissionRefusal(busy-account-engine) when busy and recycles when idle", async () => {
+    test("per-(cwd, accountId) engine pool serves concurrent turns across default and acct_1 without busy-account-engine refusal (ADR-18C A-1)", async () => {
       const dir = scratchDir("adr15-bidir-mismatch-")
       const store = memoryStore()
       const journalEntries: Array<Record<string, unknown>> = []
       const spawnedAccounts: Array<string | undefined> = []
+      const promptedTags: string[] = []
       let closedCount = 0
       let holdDefaultTurn: ReturnType<typeof makeDeferred<string>> | undefined
-      let enteredDefaultTurn = makeDeferred<void>()
+      const enteredDefaultTurn = makeDeferred<void>()
       let holdAcct1Turn: ReturnType<typeof makeDeferred<string>> | undefined
-      let enteredAcct1Turn = makeDeferred<void>()
+      const enteredAcct1Turn = makeDeferred<void>()
       let seq = 0
 
       const driver = createNativeDelegationDriver({
@@ -1436,6 +1460,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
             harnessId: "devin",
             sessionId: `devin-${tag}-${seq}`,
             onPrompt: async () => {
+              promptedTags.push(tag)
               if (tag === "default" && holdDefaultTurn !== undefined) {
                 enteredDefaultTurn.resolve()
                 return holdDefaultTurn.promise
@@ -1463,7 +1488,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
 
       const stamp = simulatedNativeIds(devinProfile.provider)
 
-      // Direction 1: engine is busy on default (undefined) while a request arrives for acct_1.
+      // Direction 1: default (undefined) holds a busy turn while acct_1 arrives and runs concurrently on its own engine slot.
       holdDefaultTurn = makeDeferred<string>()
       const defaultTurnPromise = driver
         .doStream(
@@ -1476,7 +1501,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
                 [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2-high",
               },
             },
-            { role: { agent: "build", system: "" } },
+            { ids: ["msg_def_1"], role: { agent: "build", system: "" } },
           ),
         )
         .then((res) => collect(res.stream))
@@ -1489,7 +1514,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         oauthBinaryKind: "api-key",
         ownership: { kind: "steward-local" },
       })
-      const refusedDir1 = await collect(
+      const servedDir1 = await collect(
         (
           await driver.doStream(
             stamp.call(
@@ -1506,20 +1531,16 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           )
         ).stream,
       )
-      const dir1Err = partErrors(refusedDir1)[0]
-      expect(dir1Err).toBeInstanceOf(TrajectoryAdmissionRefusal)
-      if (dir1Err instanceof TrajectoryAdmissionRefusal) {
-        expect(dir1Err.reason).toBe("busy-account-engine")
-        expect(dir1Err.message).toContain("account default")
-        expect(dir1Err.message).toContain("account acct_1")
-      }
-      expect(journalEntries.some((e) => e["event"] === "refused" && e["reason"] === "busy-account-engine")).toBe(true)
+      expect(partErrorText(servedDir1)).toBe("")
+      expect(promptedTags).toContain("acct_1")
+      expect(journalEntries.some((e) => e["reason"] === "busy-account-engine")).toBe(false)
+      expect(spawnedAccounts).toEqual([undefined, "acct_1"])
 
-      // Finish default turn -> engine becomes idle -> acct_1 recycles and starts a held turn.
       holdDefaultTurn.resolve("default-done")
       holdDefaultTurn = undefined
       await defaultTurnPromise
 
+      // Direction 2: acct_1 holds a busy turn while ses_default_owner rotates cleanly onto newly active acct_2 concurrently.
       holdAcct1Turn = makeDeferred<string>()
       const acct1TurnPromise = driver
         .doStream(
@@ -1537,71 +1558,52 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         )
         .then((res) => collect(res.stream))
       await enteredAcct1Turn.promise
-      expect(closedCount).toBe(1)
-      expect(spawnedAccounts).toEqual([undefined, "acct_1"])
 
-      // Direction 2: engine is busy on acct_1 while ses_default_owner (pinned to accountId: undefined) arrives.
-      const refusedDir2 = await collect(
-        (
-          await driver.doStream(
-            stamp.call(
-              {
-                prompt: [
-                  userMsg("default long turn"),
-                  { role: "assistant", content: [{ type: "text", text: "default-done" }] },
-                  userMsg("default follow-up while acct_1 busy"),
-                ],
-                headers: {
-                  "x-opencode-session-id": "ses_default_owner",
-                  [NATIVE_DELEGATION_KIND_HEADER]: "primary",
-                  [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2-high",
-                },
-              },
-              { role: { agent: "build", system: "" } },
-            ),
-          )
-        ).stream,
+      await addOrActivateAccount(store, "devin", {
+        accountId: "acct_2",
+        label: "Account Two",
+        recordedAt: "2026-12-06T00:00:01.000Z",
+        oauthBinaryKind: "api-key",
+        ownership: { kind: "steward-local" },
+      })
+      const rotatedCall = stamp.call(
+        {
+          prompt: [
+            userMsg("default long turn"),
+            { role: "assistant", content: [{ type: "text", text: "default-done" }] },
+            userMsg("follow-up rotated onto acct_2 while acct_1 busy"),
+          ],
+          headers: {
+            "x-opencode-session-id": "ses_default_owner",
+            [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+            [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2-high",
+          },
+        },
+        { ids: ["msg_def_1", "msg_def_1_a", "msg_def_2"], evidence: "verified", role: { agent: "build", system: "" } },
       )
-      const dir2Err = partErrors(refusedDir2)[0]
-      expect(dir2Err).toBeInstanceOf(TrajectoryAdmissionRefusal)
-      if (dir2Err instanceof TrajectoryAdmissionRefusal) {
-        expect(dir2Err.reason).toBe("busy-account-engine")
-        expect(dir2Err.message).toContain("account acct_1")
-        expect(dir2Err.message).toContain("account default")
+      const provOpts = rotatedCall.providerOptions?.[devinProfile.provider]
+      const rawStamp = isRecord(provOpts) ? provOpts[NATIVE_CONSUMED_KEY] : undefined
+      if (isRecord(rawStamp)) {
+        Reflect.set(rawStamp, "history", [
+          { id: "msg_def_1", kind: "user", text: "default long turn" },
+          { id: "msg_def_1_a", kind: "assistant", text: "default-done" },
+          { id: "msg_def_2", kind: "user", text: "follow-up rotated onto acct_2 while acct_1 busy" },
+        ])
       }
+      const rotatedWhileAcct1Busy = await collect((await driver.doStream(rotatedCall)).stream)
+      expect(partErrorText(rotatedWhileAcct1Busy)).toBe("")
+      expect(promptedTags).toContain("acct_2")
 
-      // Finish acct_1 turn -> default session recycles cleanly back to undefined account.
       holdAcct1Turn.resolve("acct1-done")
       holdAcct1Turn = undefined
       await acct1TurnPromise
 
-      const recoveredDefault = await collect(
-        (
-          await driver.doStream(
-            stamp.call(
-              {
-                prompt: [
-                  userMsg("default long turn"),
-                  { role: "assistant", content: [{ type: "text", text: "default-done" }] },
-                  userMsg("default follow-up after idle"),
-                ],
-                headers: {
-                  "x-opencode-session-id": "ses_default_owner",
-                  [NATIVE_DELEGATION_KIND_HEADER]: "primary",
-                  [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2-high",
-                },
-              },
-              { role: { agent: "build", system: "" } },
-            ),
-          )
-        ).stream,
-      )
-      expect(partErrorText(recoveredDefault)).toBe("")
-      expect(closedCount).toBe(2)
-      expect(spawnedAccounts).toEqual([undefined, "acct_1", undefined])
+      await driver.close()
+      expect(closedCount).toBe(3)
+      expect(spawnedAccounts).toEqual([undefined, "acct_1", "acct_2"])
     })
 
-    test("concurrent ensureSession calls for different accounts do NOT coalesce onto the wrong account's in-flight sessionStarting promise", async () => {
+    test("concurrent ensureSession calls coalesce per account and never coalesce across different accounts (per-account engine pool)", async () => {
       const dir = scratchDir("adr15-coalesce-")
       const spawnGates: Array<{ readonly accountId: string | undefined; readonly gate: ReturnType<typeof makeDeferred<CanonicalHarnessSession>> }> = []
       const closedSessions: string[] = []
@@ -1629,17 +1631,19 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       await firstSpawnEntered.promise
       const p1Same = ensureSession(runtime, undefined, undefined, undefined, "acct_1")
       const p2Diff = ensureSession(runtime, undefined, undefined, undefined, "acct_2")
-      await Bun.sleep(10)
+      await secondSpawnEntered.promise
 
-      // Same-account call coalesces onto p1's in-flight sessionStarting; different-account call waits instead of coalescing.
-      expect(spawnGates).toHaveLength(1)
+      // Same-account call coalesces onto p1's in-flight slot; different-account call opens its own independent pooled slot.
+      expect(spawnGates).toHaveLength(2)
       expect(spawnGates[0]?.accountId).toBe("acct_1")
+      expect(spawnGates[1]?.accountId).toBe("acct_2")
 
       seq += 1
+      const s1Id = `ses-a1-${seq}`
       const s1 = makeStubHarnessSession({
         harnessId: "devin",
-        sessionId: `ses-a1-${seq}`,
-        onClose: () => closedSessions.push(`ses-a1-${seq}`),
+        sessionId: s1Id,
+        onClose: () => closedSessions.push(s1Id),
       })
       spawnGates[0]!.gate.resolve(s1)
 
@@ -1647,23 +1651,22 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       expect(r1).toBe(s1)
       expect(r1Same).toBe(s1)
 
-      // Once acct_1's start settled and runtime is idle, p2Diff recycles s1 and starts a dedicated acct_2 session.
-      await secondSpawnEntered.promise
-      expect(spawnGates).toHaveLength(2)
-      expect(spawnGates[1]?.accountId).toBe("acct_2")
-      expect(closedSessions).toEqual(["ses-a1-1"])
-
       seq += 1
+      const s2Id = `ses-a2-${seq}`
       const s2 = makeStubHarnessSession({
         harnessId: "devin",
-        sessionId: `ses-a2-${seq}`,
+        sessionId: s2Id,
+        onClose: () => closedSessions.push(s2Id),
       })
       spawnGates[1]!.gate.resolve(s2)
       const r2 = await p2Diff
       expect(r2).toBe(s2)
       expect(r2).not.toBe(s1)
+      expect(closedSessions).toEqual([])
       expect(runtime.boundAccountId).toBe("acct_2")
-      await s2.close()
+
+      await closeDriver(runtime)
+      expect(closedSessions.sort()).toEqual(["ses-a1-1", "ses-a2-2"])
     })
 
     test("admission-mint stamps effectiveAccountId and HarnessPolicyPin.version onto ChildBinding and reconcileAmbiguous threads bound.accountId", async () => {
@@ -2391,13 +2394,14 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
             return;
           }
           if (msg.method === 'session/prompt') {
-            const val = process.env.DEVIN_API_KEY ?? 'ABSENT';
+            const val = process.env.WINDSURF_API_KEY ?? 'ABSENT';
+            const legacy = process.env.DEVIN_API_KEY ?? 'ABSENT';
             send({
               jsonrpc: '2.0',
               method: 'session/update',
               params: {
                 sessionId: msg.params.sessionId,
-                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DEVIN_API_KEY=' + val } },
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'WINDSURF_API_KEY=' + val + ';DEVIN_API_KEY=' + legacy } },
               },
             });
             send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
@@ -2480,7 +2484,8 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       await withEnvOverrides(
         {
           HMOC_STEWARD_STARTUP_DISCOVERY: "0",
-          DEVIN_API_KEY: "ambient-val",
+          WINDSURF_API_KEY: testToken("ambient", "-val"),
+          DEVIN_API_KEY: testToken("ambient", "-legacy"),
           DEVIN_BIN: undefined,
           AGY_ACP_BIN: undefined,
           CLAUDE_ACP_BIN: undefined,
@@ -2491,10 +2496,10 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           const dispose = await setupDelegation(host.context)
           cleanups.push(dispose)
 
-          // 1. Active unisolated external (cli-session) account MUST preserve ambient DEVIN_API_KEY.
-          expect(await runDevinTurn("ses_bug5_ext_uniso")).toContain("DEVIN_API_KEY=ambient-val")
+          // 1. Active unisolated external (cli-session) account MUST preserve ambient WINDSURF_API_KEY and DEVIN_API_KEY.
+          expect(await runDevinTurn("ses_bug5_ext_uniso")).toContain("WINDSURF_API_KEY=ambient-val;DEVIN_API_KEY=ambient-legacy")
 
-          // 2. Switching to isolated external account (isolatedProfile: true) MUST strip ambient DEVIN_API_KEY.
+          // 2. Switching to isolated external account (isolatedProfile: true) MUST strip both ambient keys.
           mock.activeByProvider.set("devin", credExtIsolated)
           host.emitEvent({
             type: "credential.switched",
@@ -2506,9 +2511,9 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           })
           expect(switchedToIso).toBe(true)
           await Bun.sleep(30)
-          expect(await runDevinTurn("ses_bug5_ext_iso")).toContain("DEVIN_API_KEY=ABSENT")
+          expect(await runDevinTurn("ses_bug5_ext_iso")).toContain("WINDSURF_API_KEY=ABSENT;DEVIN_API_KEY=ABSENT")
 
-          // 3. Switching to API-key account MUST strip ambient DEVIN_API_KEY and inject acct-key-1.
+          // 3. Switching to API-key account MUST strip ambient keys and inject WINDSURF_API_KEY=acct-key-1.
           mock.activeByProvider.set("devin", credApiKey)
           host.emitEvent({
             type: "credential.switched",
@@ -2520,7 +2525,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           })
           expect(switchedToKey).toBe(true)
           await Bun.sleep(30)
-          expect(await runDevinTurn("ses_bug5_api_key")).toContain("DEVIN_API_KEY=acct-key-1")
+          expect(await runDevinTurn("ses_bug5_api_key")).toContain("WINDSURF_API_KEY=acct-key-1;DEVIN_API_KEY=ABSENT")
         },
       )
     })
@@ -2569,7 +2574,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       })
       cleanups.push(() => bridge.dispose())
 
-      // Part A: Removing the last external (cli-session) credential preserves signed-in (account-less).
+      // Part A: New external (cli-session) starts pending-login (ADR-18C A-2); once verified, removing the last external credential preserves signed-in (account-less).
       const extCredId = makeCredentialID("cred_agy_ext_only")
       mock.connectionsByProvider.set("antigravity", [
         { type: "credential", id: extCredId, label: "Agy CLI", method: "external" },
@@ -2577,10 +2582,15 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       mock.activeByProvider.set("antigravity", extCredId)
       mock.resolvedByCredId.set(extCredId, { type: "external", methodID: makeExternalMethodID("cli-session") })
       await bridge.reconcileHarness("antigravity")
+      const agyPending = await readAuthState(storage, "antigravity")
+      expect(agyPending?.state).toBe("signed-out")
+      expect(agyPending?.accounts).toHaveLength(1)
+      expect(agyPending?.accounts?.[0]?.oauthBinaryKind).toBe("external")
+      expect(agyPending?.accounts?.[0]?.authStatus).toBe("pending-login")
+
+      await setAccountAuthStatus(storage, "antigravity", agyPending!.accounts![0]!.accountId, "verified", { bumpEpoch: false })
       const agyConnected = await readAuthState(storage, "antigravity")
       expect(agyConnected?.state).toBe("signed-in")
-      expect(agyConnected?.accounts).toHaveLength(1)
-      expect(agyConnected?.accounts?.[0]?.oauthBinaryKind).toBe("external")
 
       mock.connectionsByProvider.set("antigravity", [])
       mock.resolvedByCredId.delete(extCredId)
@@ -2606,8 +2616,8 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       expect(devinConnected?.state).toBe("signed-in")
       expect(devinConnected?.accounts).toHaveLength(1)
       const devinAcctId = devinConnected!.accounts![0]!.accountId
-      expect(await settingsStore.getAccountSecret("devin", devinAcctId, "DEVIN_API_KEY")).toBeUndefined()
-      expect(bridge.resolvedAccountEnv("devin", devinAcctId)).toEqual({ DEVIN_API_KEY: "dev-k1" })
+      expect(await settingsStore.getAccountSecret("devin", devinAcctId, "WINDSURF_API_KEY")).toBeUndefined()
+      expect(bridge.resolvedAccountEnv("devin", devinAcctId)).toEqual({ WINDSURF_API_KEY: "dev-k1" })
 
       // Part C: Metadata-only label change while external authEpoch advanced still signals authChanged=true.
       knownEpochs["devin"] = devinConnected!.authEpoch - 1

@@ -186,6 +186,29 @@ export const compactDiffBlock = (block: AcpJson): AcpJson => {
 export const compactBlock = (block: AcpJson): AcpJson => {
   if (block === null || typeof block !== "object" || Array.isArray(block)) return block
   if (block.type === "diff") return compactDiffBlock(block)
+  if (block.type === "resource") {
+    return {
+      type: "resource",
+      ...(typeof block.uri === "string" ? { uri: sanitizeUrlsInText(block.uri) } : {}),
+      ...(typeof block.name === "string" ? { name: sanitizeUrlsInText(block.name) } : {}),
+      ...(typeof block.mimeType === "string" ? { mimeType: block.mimeType } : {}),
+      ...(typeof block.text === "string" ? { textChars: block.text.length } : {}),
+    }
+  }
+  if (block.type === "image") {
+    return {
+      type: "image",
+      ...(typeof block.mimeType === "string" ? { mimeType: block.mimeType } : {}),
+      ...(typeof block.uri === "string" ? { uri: sanitizeUrlsInText(block.uri) } : {}),
+      ...(typeof block.dataBytes === "number" ? { dataBytes: block.dataBytes } : {}),
+    }
+  }
+  if (block.type === "terminal") {
+    return {
+      type: "terminal",
+      ...(typeof block.terminalId === "string" ? { terminalId: block.terminalId } : {}),
+    }
+  }
   return {
     ...(typeof block.type === "string" ? { type: block.type } : {}),
     ...(block.type === "text" && typeof block.text === "string" ? { textChars: block.text.length } : {}),
@@ -208,10 +231,14 @@ const kindCandidate = (kind: unknown): string | undefined =>
     : kind === "edit" ? "edit"
     : undefined
 
-const GENERIC_OBSERVATION_SUMMARY_LIMIT = 96
+const SUBAGENT_SUMMARY_LIMIT = 96
+const GENERIC_OBSERVATION_SUMMARY_LIMIT = 240
 
-export const boundSummary = (value: string): string =>
-  Array.from(value.replace(/[\p{Cc}\p{Cf}]/gu, "").trim()).slice(0, GENERIC_OBSERVATION_SUMMARY_LIMIT).join("").trim()
+export const boundSummary = (value: string, maxChars = SUBAGENT_SUMMARY_LIMIT): string =>
+  Array.from(value.replace(/[\p{Cc}\p{Cf}]/gu, "").trim()).slice(0, maxChars).join("").trim()
+
+const boundObservationText = (value: string): string =>
+  boundSummary(value, GENERIC_OBSERVATION_SUMMARY_LIMIT)
 
 // Preserve whitespace control chars as spaces in subagent descriptions/titles so URL
 // tokens stay separated and repeated sanitizeUrlsInText passes remain idempotent.
@@ -292,13 +319,59 @@ const genericObservationTarget = (facts: ForeignToolFacts): string => {
   return head.trim() !== "" ? sanitizeUrlsInText(head) : ""
 }
 
-const genericObservationInput = (name: string | undefined, data: AcpJsonObject, facts: ForeignToolFacts): AcpJsonObject => {
-  const kind = boundSummary(sanitizeUrlsInText(name ?? "")) || boundSummary(typeof data.kind === "string" ? sanitizeUrlsInText(data.kind) : "") || "foreign tool"
-  const target = boundSummary(genericObservationTarget(facts))
-  return target === "" ? { kind } : { kind, target }
+const genericObservationInput = (
+  name: string | undefined,
+  data: AcpJsonObject,
+  facts: ForeignToolFacts,
+  diffs: readonly AcpJson[] = [],
+): AcpJsonObject => {
+  const kind = boundObservationText(sanitizeUrlsInText(name ?? "")) || boundObservationText(typeof data.kind === "string" ? sanitizeUrlsInText(data.kind) : "") || "foreign tool"
+  const parsedDiffs = diffs.map(parseObservationDiff).filter((d): d is ObservationDiffBlock => d !== undefined)
+  const distinctDiffPaths = [...new Set(parsedDiffs.map((d) => sanitizeUrlsInText(d.path)))]
+  const fallbackDiffTarget =
+    distinctDiffPaths.length === 1
+      ? distinctDiffPaths[0]!
+      : distinctDiffPaths.length > 1
+        ? `${distinctDiffPaths[0]!} (+${distinctDiffPaths.length - 1})`
+        : ""
+  const target = boundObservationText(genericObservationTarget(facts) || fallbackDiffTarget)
+  const pathVal = boundObservationText(sanitizeUrlsInText(facts.path ?? distinctDiffPaths[0] ?? ""))
+  const urlVal = facts.url === undefined ? "" : boundObservationText(sanitizeUrl(facts.url))
+  const queryVal = facts.query === undefined ? "" : boundObservationText(sanitizeUrlsInText(facts.query))
+  const patternVal = facts.pattern === undefined ? "" : boundObservationText(sanitizeUrlsInText(facts.pattern))
+  const hunkCount = Math.max(parsedDiffs.length, facts.editHunkCount ?? 0)
+  const multiDiffDescription =
+    distinctDiffPaths.length > 1
+      ? boundObservationText(`Edit ${distinctDiffPaths.length} files (${hunkCount} hunks): ${distinctDiffPaths.join(", ")}`)
+      : hunkCount > 1
+        ? boundObservationText(
+            pathVal !== ""
+              ? `Edit ${hunkCount} hunks in ${pathVal}`
+              : `Edit ${hunkCount} hunks`,
+          )
+        : ""
+  const explicitDesc = facts.options?.description === undefined ? "" : boundObservationText(sanitizeUrlsInText(facts.options.description))
+  const rawTitle = typeof data.title === "string" ? boundObservationText(sanitizeUrlsInText(data.title)) : ""
+  const usableTitle =
+    rawTitle !== "" && rawTitle !== kind && (name === undefined || rawTitle !== `Run ${name}`) ? rawTitle : ""
+  const description =
+    multiDiffDescription ||
+    explicitDesc ||
+    (target !== "" ? boundObservationText(`${kind}: ${target}`) : "") ||
+    (pathVal === "" && urlVal === "" && queryVal === "" && patternVal === "" ? usableTitle : "")
+  return {
+    kind,
+    ...(target === "" ? {} : { target }),
+    name: kind,
+    ...(description === "" ? {} : { description }),
+    ...(pathVal === "" ? {} : { path: pathVal }),
+    ...(urlVal === "" ? {} : { url: urlVal }),
+    ...(queryVal === "" ? {} : { query: queryVal }),
+    ...(patternVal === "" ? {} : { pattern: patternVal }),
+  }
 }
 
-// Card operands follow OpenCode v2.0.25. Unknown reported names stay generic.
+// Card operands follow OpenCode v2.4.6 ToolRegistry. Unknown reported names stay generic.
 export const nativeToolInput = (
   name: string | undefined,
   data: AcpJsonObject,
@@ -306,6 +379,7 @@ export const nativeToolInput = (
   observationTool: string,
   promoteDiffObservation = false,
   dialect: WireDialect = standardDialect,
+  diffs: readonly AcpJson[] = [],
 ): { name: string; input: AcpJsonObject } => {
   const options = facts.options ?? {}
   const adapted: AcpJsonObject = {}
@@ -351,8 +425,8 @@ export const nativeToolInput = (
       copy("replaceAll", options.replaceAll)
       return { name: "edit", input: adapted }
     }
-    // ACP edit covers both replacement and full-file writing.
-    if (name === undefined && facts.path !== undefined && options.content !== undefined) {
+    // ACP edit covers both replacement and single-file creation (`oldText: null | undefined`).
+    if (!promoteDiffObservation && facts.path !== undefined && options.content !== undefined) {
       return { name: "write", input: { path: sanitizeUrlsInText(facts.path), content: sanitizeUrlsInText(options.content) } }
     }
   }
@@ -398,5 +472,5 @@ export const nativeToolInput = (
     }
     return { name: "subagent", input: adapted }
   }
-  return { name: observationTool, input: genericObservationInput(name, data, facts) }
+  return { name: observationTool, input: genericObservationInput(name, data, facts, diffs) }
 }

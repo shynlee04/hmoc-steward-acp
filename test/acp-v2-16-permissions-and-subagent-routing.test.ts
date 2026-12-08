@@ -143,11 +143,10 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
       effect: "allow",
     }
     mediator.evaluate(envEval)
-    expect(envEval.effect).toBe("deny")
-    expect(envEval.message).toContain("protected anchor")
+    expect(envEval.effect).toBe("ask")
     mediator.unstage(envToken)
 
-    // 2. Blanket *:* -> allow targeting ~/.ssh/id_rsa MUST be flipped to deny.
+    // 2. Blanket *:* -> allow targeting ~/.ssh/id_rsa MUST be downgraded to ask (ADR-18A).
     const sshToken = mediator.stage({
       sessionID: "ses_1",
       action: "read",
@@ -163,8 +162,7 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
       effect: "allow",
     }
     mediator.evaluate(sshEval)
-    expect(sshEval.effect).toBe("deny")
-    expect(sshEval.message).toContain("protected anchor")
+    expect(sshEval.effect).toBe("ask")
     mediator.unstage(sshToken)
 
     // 3. Explicit narrow non-universal host allow overrides the protected anchor.
@@ -257,7 +255,7 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
       effect: "allow",
     }
     gen2.foreignPermissionMediator.evaluate(evaluation)
-    expect(evaluation.effect).toBe("deny")
+    expect(evaluation.effect).toBe("ask")
     expect(gen1.permissionBridge.evaluateWitnessed!(token)).toBe(true)
     gen1.permissionBridge.unstage!(token)
   })
@@ -291,7 +289,7 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
       effect: "allow",
     }
     evalHook!.callback(evaluation)
-    expect(evaluation.effect).toBe("deny")
+    expect(evaluation.effect).toBe("ask")
     expect(peerHost.foreignPermissionMediator.evaluateWitnessed(token)).toBe(true)
     peerHost.foreignPermissionMediator.unstage(token)
 
@@ -951,9 +949,9 @@ describe("ACP-V2-16 Slice 2: asking posture, Copilot allow_all=off, URI mode mat
     expect(calls.at(-1)?.resources).toEqual(["opencode docs"])
     expect(calls.at(-1)?.save).toBeUndefined()
 
-    // 4. apply_patch with protected anchor path -> hard refused (cancelled, zero new host cards).
-    const beforeRefuseCount = calls.length
-    const badPatch: PermissionRequestParams = {
+    // 4. apply_patch with protected anchor path -> interactive ask with forceAsk + save: undefined (ADR-18A).
+    const beforePatchCount = calls.length
+    const anchorPatch: PermissionRequestParams = {
       sessionId: "foreign-gates-16",
       toolCall: {
         toolCallId: "tc_patch_env",
@@ -964,8 +962,9 @@ describe("ACP-V2-16 Slice 2: asking posture, Copilot allow_all=off, URI mode mat
       },
       options: ALLOW_OPTIONS,
     }
-    expect(await events!.onPermission!(badPatch)).toEqual({ outcome: "cancelled" })
-    expect(calls.length).toBe(beforeRefuseCount)
+    expect(await events!.onPermission!(anchorPatch)).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    expect(calls.length).toBe(beforePatchCount + 1)
+    expect(calls.at(-1)?.save).toBeUndefined()
 
     releasePrompt?.()
     await activeDone
@@ -1277,7 +1276,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
         { action: "shell", resource: "*", effect: "deny" },
       ],
     })
-    expect(denyChild.outcome).toEqual({ outcome: "cancelled" })
+    expect(denyChild.outcome).toEqual({ outcome: "selected", optionId: "perm-reject" })
     expect(denyChild.askCalls).toHaveLength(1)
     expect(denyChild.askCalls[0]?.sessionID.startsWith("ses_fsub")).toBe(true)
     expect(denyChild.askCalls[0]?.agent).toBe(devinProfile.internalAgent)
@@ -1479,7 +1478,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
       toolCall: { toolCallId: "tc_fb_deny", kind: "execute", title: "Sub shell", rawInput: { command: "echo blocked" } },
       options: ALLOW_OPTIONS,
     })
-    expect(denyOutcome).toEqual({ outcome: "cancelled" })
+    expect(denyOutcome).toEqual({ outcome: "selected", optionId: "perm-reject" })
     expect(denyAskCalls).toHaveLength(0)
     expect(denyJournal.some((entry) => entry.event === "outcome" && entry.reason === "host-deny")).toBe(true)
     releaseDenyPrompt?.()
@@ -1749,7 +1748,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
       toolCall: { toolCallId: "tc_np_edit", kind: "edit", title: "Edit file", rawInput: { path: join(narrowParentDir, "a.ts") } },
       options: ALLOW_OPTIONS,
     })
-    expect(editDenyOutcome).toEqual({ outcome: "cancelled" })
+    expect(editDenyOutcome).toEqual({ outcome: "selected", optionId: "perm-reject" })
     expect(narrowParentAskCalls).toHaveLength(0)
 
     const shellAskPromise = narrowParentHarness.getEvents().onPermission!({
@@ -1999,7 +1998,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
       toolCall: { toolCallId: "tc_c2_ssh", kind: "execute", title: "Shell ssh", rawInput: { command: "ls", workdir: join(c2Outside, ".ssh") } },
       options: ALLOW_OPTIONS,
     })
-    expect(c2AnchorOutcome).toEqual({ outcome: "cancelled" })
+    expect(c2AnchorOutcome).toEqual({ outcome: "selected", optionId: "perm-reject" })
     expect(c2AskCalls).toHaveLength(callsBeforeAnchor)
     c2Turn.release()
     await c2Turn.done
@@ -2066,7 +2065,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
         toolCall: variant.toolCall,
         options: ALLOW_OPTIONS,
       })
-      expect(outcome).toEqual({ outcome: "cancelled" })
+      expect(outcome).toEqual({ outcome: "selected", optionId: "perm-reject" })
       expect(c3AskCalls).toHaveLength(0)
       c3Turn.release()
       await c3Turn.done

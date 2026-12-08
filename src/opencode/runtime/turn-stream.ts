@@ -326,6 +326,7 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
       clearTurnSinks(runtime, turn.sent.foreignSessionID, emit, collectOutcomeNote)
       if (runtime.inFlight.get(turn.childSessionID)?.signal === turn.retry.signal) {
         runtime.inFlight.delete(turn.childSessionID)
+        runtime.admissionAccountIds.delete(turn.childSessionID)
       }
       if (runtime.deletedSessions.has(turn.childSessionID)) evictSessionMaps(runtime, turn.childSessionID)
       settleIdle(runtime)

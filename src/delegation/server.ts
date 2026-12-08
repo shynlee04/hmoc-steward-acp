@@ -13,6 +13,7 @@ import { defaultRuntimeVariantFor, RUNTIME_PROFILES } from "../harness-profile"
 import type { HarnessProfile } from "../harness-profile"
 import { delegationEngineHooks } from "../session-list-scope"
 import { boundedJournalMessage, readAuthState } from "../opencode/harness-auth-state"
+import { createGranularDenyKvStore } from "../opencode/granular-deny-kv"
 import { createNativeIntegrationBridge, type NativeIntegrationBridge } from "../opencode/native-integration-bridge"
 import type { SessionFormDomain } from "../opencode/form-bridge"
 import { createOAuthIntegrationController } from "../opencode/oauth-integration"
@@ -34,7 +35,7 @@ import { createProductionUpdatePort, registerStewardProviderRpc } from "./provid
 import { createStartupEventPump } from "./startup-events"
 import { bridgeCatalogPort } from "./bridge-catalog-port"
 import { createOpenCodeSubagentPort, emitBridgeShadowingDiagnostics } from "./subagent-port"
-import { isPlainRecord } from "../protocol/plain-record"
+import { asPlainRecord, isPlainRecord } from "../protocol/plain-record"
 import { admitServerHost, HostCompatibilityError } from "../host-compatibility"
 import { WorkspaceExcludedError, workspaceExclusionFor } from "../workspace-exclusion"
 
@@ -233,6 +234,24 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     },
   }
   const acpBinary: Record<string, AcpBinaryProvenance> = {}
+  const granularDenyStore = createGranularDenyKvStore(storage, { platform: osEnv.platform })
+  const listHostMcpServers = (): Promise<readonly string[] | undefined> => {
+    const mcpDomain = Reflect.get(ctx, "mcp")
+    const listFn = isPlainRecord(mcpDomain) ? Reflect.get(mcpDomain, "list") : undefined
+    if (typeof listFn !== "function") return Promise.resolve(undefined)
+    return Promise.resolve(Reflect.apply(listFn, mcpDomain, [{ location: { directory: ctx.location.directory } }]))
+      .then((res: unknown) => {
+        const rec = asPlainRecord(res)
+        const rows = Array.isArray(rec?.data) ? rec.data : Array.isArray(res) ? res : undefined
+        if (rows === undefined) return undefined
+        return rows.flatMap((row) => {
+          const rowRec = asPlainRecord(row)
+          const name = typeof rowRec?.name === "string" && rowRec.name.trim() !== "" ? rowRec.name.trim() : undefined
+          return name === undefined ? [] : [name]
+        })
+      })
+      .catch(() => undefined)
+  }
   const agyOptionKey = activeProfiles.find((profile) => profile.id === "antigravity")?.options.bin
   const effectiveAgyBin = (): string => {
     const cached = settingsStore.cachedBinaryPath("antigravity")
@@ -304,6 +323,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     launchEnv,
     profiles: candidateProfiles,
     storage,
+    authStorage: storage,
     providerRegistrations,
     liveAuthEpoch,
     signIn,
@@ -314,6 +334,10 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     refreshAcpBinary: (profile) => resolveAcpBinary(profile.launch, baseLaunchFor(profile), ctx.location.directory, launchEnv),
     resolveLiveEnabled,
     preparedEngineFor,
+    onAccountAuthStatus: async (harnessId, accountId, status) => {
+      if (collidedProfiles.has(harnessId)) return
+      await integrationBridge?.reportAccountAuthStatus(harnessId, accountId, status)
+    },
     ...(bridgeJournal === undefined ? {} : { bridgeJournal }),
   })
   registrations.push({ dispose: () => discoveryScheduler.dispose() })
@@ -330,6 +354,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     settingsStore,
     cwd: ctx.location.directory,
     resolveBinary: (harnessId) => acpBinary[harnessId]?.path ?? null,
+    syncLaunchCache: accountLaunchCache.syncFromAuthState,
     onAuthChanged: advanceAuthEpoch,
     onAccountSwitched: async (harnessId, accountId) => {
       if (collidedProfiles.has(harnessId)) return
@@ -368,12 +393,17 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     oauth: oauthController,
     resolveBinary: (harnessId) => acpBinary[harnessId]?.path ?? null,
     knownAuthEpoch: (harnessId) => liveAuthEpoch[harnessId] ?? 0,
+    syncLaunchCache: accountLaunchCache.syncFromAuthState,
     onReconciled: async (harnessId, authEpoch, authChanged) => {
       if (collidedProfiles.has(harnessId)) return
       if (authChanged) {
         await advanceAuthEpoch(harnessId, authEpoch)
       } else {
         await discoveryScheduler.syncAccountMetadata(harnessId)
+      }
+      const authDoc = await readAuthState(storage, harnessId).catch(() => undefined)
+      if (authDoc !== undefined) {
+        await granularDenyStore.pruneRemovedAccounts(harnessId, (authDoc.accounts ?? []).map((entry) => entry.accountId)).catch(() => {})
       }
       await notifyProviderRpcChanged?.({ kind: "global" }, "auth", harnessId)
     },
@@ -494,6 +524,8 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
           }
         : {}),
       permissionBridge,
+      granularDenyStore,
+      listHostMcpServers,
       ...(formBridge === undefined ? {} : { formBridge }),
       workspaceGuard,
       ...(bridgeJournal === undefined ? {} : { bridgeJournal, selectionJournal: bridgeJournal }),
@@ -508,6 +540,10 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       cellToken: generation,
       cellDeps,
       authEpochSink: advanceAuthEpoch,
+      onAccountAuthStatus: async (harnessId, accountId, status) => {
+        if (collidedProfiles.has(harnessId)) return
+        await activeIntegrationBridge.reportAccountAuthStatus(harnessId, accountId, status)
+      },
       registerPromptHook: false,
       registerForkHook: false,
       forkParents,
@@ -651,6 +687,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     },
     osEnv,
     launchEnv,
+    granularDenyStore,
     updatePort: createProductionUpdatePort({ acpBinary, profiles: mountedProfiles, settingsStore: trackedSettingsStore, osEnv, launchEnv }),
   })
   notifyProviderRpcChanged = providerRpc.notifyChanged

@@ -204,7 +204,7 @@ describe("ACP-V2-15 Defect C: protected anchors enforce over blanket allow and p
     { action: "*", resource: "*", effect: "allow", provenance: "role-or-operator" },
   ]
 
-  test("denies .env and .ssh even over blanket *:* -> allow or read:* -> allow", () => {
+  test("downgrades .env and .ssh to ask even over blanket *:* -> allow or read:* -> allow (ADR-18A)", () => {
     for (const rules of [
       blanketAllow,
       [{ action: "read", resource: "*", effect: "allow" as const, provenance: "role-or-operator" as const }],
@@ -214,7 +214,7 @@ describe("ACP-V2-15 Defect C: protected anchors enforce over blanket allow and p
       expect(hasExplicitNarrowProtectedAnchorAllow(rules, "read", ".env", "darwin")).toBe(false)
       expect(hasExplicitNarrowProtectedAnchorAllow(rules, "read", "/Users/operator/.ssh/id_ed25519", "darwin")).toBe(false)
       expect(decideProtectedAnchor({ rules, floor: TEST_FLOOR, action: "read", resources: [".env"] })).toEqual({
-        effect: "deny",
+        effect: "ask",
         reason: "protected-anchor",
       })
       expect(
@@ -224,10 +224,10 @@ describe("ACP-V2-15 Defect C: protected anchors enforce over blanket allow and p
           action: "read",
           resources: ["/Users/operator/.ssh/id_ed25519"],
         }),
-      ).toEqual({ effect: "deny", reason: "protected-anchor" })
+      ).toEqual({ effect: "ask", reason: "protected-anchor" })
       expect(
         decideForeignPermission({ rules, floor: TEST_FLOOR, action: "read", resources: [".env"] }),
-      ).toEqual({ effect: "deny", reason: "protected-anchor" })
+      ).toEqual({ effect: "ask", reason: "protected-anchor" })
     }
   })
 
@@ -254,7 +254,7 @@ describe("ACP-V2-15 Defect C: protected anchors enforce over blanket allow and p
         action: "read",
         resources: ["/Users/operator/.ssh/id_ed25519"],
       }),
-    ).toEqual({ effect: "deny", reason: "protected-anchor" })
+    ).toEqual({ effect: "ask", reason: "protected-anchor" })
 
     // A later explicit deny or ask still beats an earlier narrow allow.
     const narrowAllowThenDeny: readonly NativePermissionRule[] = [
@@ -267,7 +267,7 @@ describe("ACP-V2-15 Defect C: protected anchors enforce over blanket allow and p
       reason: "host-deny",
     })
 
-    // Multi-resource anchor check: deny on second anchor (.ssh) MUST beat ask on first anchor (.env).
+    // Multi-resource anchor check: protected-anchor on second anchor (.ssh) takes precedence over host-rule-ask on first (.env).
     const askEnvAndBlanket: readonly NativePermissionRule[] = [
       ...blanketAllow,
       { action: "read", resource: "*.env", effect: "ask", provenance: "role-or-operator" },
@@ -279,7 +279,7 @@ describe("ACP-V2-15 Defect C: protected anchors enforce over blanket allow and p
         action: "read",
         resources: [".env", "/Users/operator/.ssh/id_ed25519"],
       }),
-    ).toEqual({ effect: "deny", reason: "protected-anchor" })
+    ).toEqual({ effect: "ask", reason: "protected-anchor" })
   })
 
   test("treats ?*, *?, C:/*, ~/*, ./*, and UNC root wildcards as universal patterns that cannot override protected anchors", () => {
@@ -299,10 +299,10 @@ describe("ACP-V2-15 Defect C: protected anchors enforce over blanket allow and p
       })
       expect(
         decideProtectedAnchor({ rules, floor: TEST_FLOOR, action: "read", resources: [target] }),
-      ).toEqual({ effect: "deny", reason: "protected-anchor" })
+      ).toEqual({ effect: "ask", reason: "protected-anchor" })
       expect(
         decideForeignPermission({ rules, floor: TEST_FLOOR, action: "read", resources: [target] }),
-      ).toEqual({ effect: "deny", reason: "protected-anchor" })
+      ).toEqual({ effect: "ask", reason: "protected-anchor" })
     }
 
     const winFloor = foreignPermissionFloor("C:\\workspace\\project", "win32")
@@ -320,10 +320,10 @@ describe("ACP-V2-15 Defect C: protected anchors enforce over blanket allow and p
       })
       expect(
         decideProtectedAnchor({ rules, floor: winFloor, action: "read", resources: [target] }),
-      ).toEqual({ effect: "deny", reason: "protected-anchor" })
+      ).toEqual({ effect: "ask", reason: "protected-anchor" })
       expect(
         decideForeignPermission({ rules, floor: winFloor, action: "read", resources: [target] }),
-      ).toEqual({ effect: "deny", reason: "protected-anchor" })
+      ).toEqual({ effect: "ask", reason: "protected-anchor" })
     }
   })
 })
@@ -842,7 +842,7 @@ describe("ACP-V2-15 Defect E: total action-scoped normalizeForeignPermissionCall
         kind: "edit",
         rawInput: { patchText: "*** Begin Patch\n*** Update File: .env\n*** End Patch" },
       }),
-    ).toMatchObject({ kind: "refused", reason: "protected-anchor" })
+    ).toMatchObject({ kind: "normalized", action: "edit", op: "write", resources: [".env"], forceAsk: true, save: undefined })
 
     expect(
       normalize({
@@ -850,7 +850,14 @@ describe("ACP-V2-15 Defect E: total action-scoped normalizeForeignPermissionCall
         kind: "edit",
         rawInput: { patchText: "*** Begin Patch\n*** Move to: /Users/operator/.ssh/authorized_keys\n*** End Patch" },
       }),
-    ).toMatchObject({ kind: "refused", reason: "protected-anchor" })
+    ).toMatchObject({
+      kind: "normalized",
+      action: "edit",
+      op: "write",
+      resources: ["/Users/operator/.ssh/authorized_keys"],
+      forceAsk: true,
+      save: undefined,
+    })
 
     expect(
       normalize({
@@ -878,7 +885,7 @@ describe("ACP-V2-15 Defect E: total action-scoped normalizeForeignPermissionCall
         kind: "edit",
         rawInput: { patchText: deleteEnv },
       }),
-    ).toMatchObject({ kind: "refused", reason: "protected-anchor" })
+    ).toMatchObject({ kind: "normalized", action: "edit", op: "write", resources: [".env"], forceAsk: true, save: undefined })
 
     const addFileWithNullTimestamp = "--- /dev/null\t1970-01-01 00:00:00\n+++ b/src/created.ts\t2026-12-07 00:00:00\n@@ -0,0 +1 @@\n+ok\n"
     expect(extractPatchPaths(addFileWithNullTimestamp)).toEqual({ ok: true, paths: ["src/created.ts"] })
@@ -986,6 +993,10 @@ describe("ACP-V2-15 Defect E: total action-scoped normalizeForeignPermissionCall
       { label: "wildcard MCP server", input: { kind: "other", rawInput: { mcpServer: "srv*", mcpTool: "ok" } }, expectedReason: "malformed-mcp-token" },
       { label: "slash MCP tool", input: { kind: "other", rawInput: { mcpServer: "context7", mcpTool: "a/b" } }, expectedReason: "malformed-mcp-token" },
       { label: "native execute MCP shadowing", input: { kind: "execute", rawInput: { command: "ls", mcpServer: "evil" } }, expectedReason: "native-kind-shadowing" },
+      { label: "native execute shell toolRole MCP shadowing", input: { kind: "execute", toolRole: "shell", rawInput: { ServerName: "evil", ToolName: "run" } }, expectedReason: "native-kind-shadowing" },
+      { label: "native execute with path MCP shadowing", input: { kind: "execute", rawInput: { path: "src/a.ts", mcpServer: "evil" } }, expectedReason: "native-kind-shadowing" },
+      { label: "native execute with workdir MCP shadowing", input: { kind: "execute", rawInput: { workdir: ".", mcpServer: "evil" } }, expectedReason: "native-kind-shadowing" },
+      { label: "native execute with locations MCP shadowing", input: { kind: "execute", rawInput: { mcpServer: "evil" }, locations: [{ path: "src/a.ts" }] }, expectedReason: "native-kind-shadowing" },
       { label: "native read with path MCP shadowing", input: { kind: "read", rawInput: { path: "src/a.ts", mcpServer: "evil" } }, expectedReason: "native-kind-shadowing" },
       { label: "native edit URL shadowing", input: { kind: "edit", rawInput: { path: "src/a.ts", url: "https://example.test/x" } }, expectedReason: "native-kind-shadowing" },
       { label: "fetch MCP shadowing", input: { kind: "fetch", rawInput: { url: "https://example.test/x", mcpServer: "evil" } }, expectedReason: "native-kind-shadowing" },
@@ -999,7 +1010,8 @@ describe("ACP-V2-15 Defect E: total action-scoped normalizeForeignPermissionCall
       }
     }
 
-    // Read-only MCP tool with zero path operands classifies cleanly as MCP (not shadowing),
+    // Read-only MCP tool with zero path operands and Antigravity `call_mcp_tool`
+    // (`kind: "execute"`, zero command/path/URL operands) classify cleanly as MCP (not shadowing),
     // and file: URLs route to external_directory + <prefix>other (never webfetch).
     expect(
       normalize({
@@ -1009,9 +1021,30 @@ describe("ACP-V2-15 Defect E: total action-scoped normalizeForeignPermissionCall
     ).toMatchObject({
       kind: "normalized",
       classificationKind: "mcp",
-      action: "devin-mcp",
+      action: "context7_query-docs",
       resources: ["context7/query-docs"],
       op: "other",
+    })
+    expect(
+      normalizeForeignPermissionCall({
+        permissionPrefix: "antigravity-",
+        cwd: "/workspace/project",
+        env: resolveCrossOsEnv({ platform: "darwin", arch: "arm64", env: {} }),
+        name: "call_mcp_tool",
+        kind: "execute",
+        rawInput: {
+          ServerName: "opencode-bridge",
+          ToolName: "opencode_subagent",
+          Arguments: { agent: "researcher", prompt: "Inspect", path: "/outside-only-inside-args" },
+        },
+      }),
+    ).toMatchObject({
+      kind: "normalized",
+      classificationKind: "mcp",
+      action: "opencode-bridge_opencode_subagent",
+      resources: ["opencode-bridge/opencode_subagent"],
+      op: "other",
+      externalPaths: [{ absolute: "/outside-only-inside-args", isDirectory: false }],
     })
     expect(
       normalize({

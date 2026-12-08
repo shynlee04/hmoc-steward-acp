@@ -54,7 +54,13 @@ export type CatalogSemanticRole = "mode" | "model" | "effort" | "permissions"
 // prefers an exact id hit; the wire `category` is the semantic fallback so
 // `id: "thinking_level", category: "thought_level"` still resolves.
 export const DEFAULT_EFFORT_OPTION_IDS: readonly string[] = ["thinking_level", "thought_level", "thinking"]
-const EFFORT_CATEGORIES: ReadonlySet<string> = new Set(["thought_level", "thinking_level", "thinking"])
+const EFFORT_CATEGORIES: ReadonlySet<string> = new Set([
+  "thought_level",
+  "thinking_level",
+  "thinking",
+  "reasoning_effort",
+  "effort",
+])
 
 export type EffortProfile = Pick<HarnessProfile, "effortOptionIds" | "permissionsFacet">
 
@@ -240,8 +246,18 @@ export const mergeConfigOptionsIntoCatalog = (
 
 // --- Config-response decoding ------------------------------------------------
 
+export interface SkippedConfigOption {
+  readonly index: number
+  readonly id?: string
+  readonly detail: string
+}
+
 export type ConfigResponseDecode =
-  | { readonly kind: "options"; readonly configOptions: ReadonlyArray<ConfigOption> }
+  | {
+      readonly kind: "options"
+      readonly configOptions: ReadonlyArray<ConfigOption>
+      readonly skipped?: ReadonlyArray<SkippedConfigOption>
+    }
   | { readonly kind: "empty" }
   | { readonly kind: "malformed"; readonly detail: string }
 
@@ -392,88 +408,118 @@ const decodeOptionChoices = (
  * the carrier legitimately carries no list at all (a standard
  * `session/set_mode {}` acknowledgment is the valid example).
  */
-export const decodeConfigOptionsResponse = (raw: unknown): ConfigResponseDecode => {
+const decodeSingleConfigOption = (
+  item: unknown,
+  seenIds: Set<string>,
+):
+  | { readonly ok: true; readonly option: ConfigOption & { readonly _meta?: Record<string, unknown> | null } }
+  | { readonly ok: false; readonly id?: string; readonly detail: string } => {
+  const entry = asRecord(item)
+  if (entry === undefined) return { ok: false, detail: "configOptions entry is not an object" }
+  if (typeof entry.id !== "string" || entry.id.length === 0) {
+    return { ok: false, detail: "configOptions entry has no string id" }
+  }
+  const id = entry.id
+  if (seenIds.has(id)) return { ok: false, id, detail: `duplicate configOptions id ${JSON.stringify(id)}` }
+  if (entry.name !== undefined && typeof entry.name !== "string") {
+    return { ok: false, id, detail: `config option ${JSON.stringify(id)} name is not a string` }
+  }
+  if (entry.category !== undefined && typeof entry.category !== "string") {
+    return { ok: false, id, detail: `config option ${JSON.stringify(id)} category is not a string` }
+  }
+  if (entry.type !== undefined && typeof entry.type !== "string") {
+    return { ok: false, id, detail: `config option ${JSON.stringify(id)} type is not a string` }
+  }
+
+  let currentValue: string | undefined
+  if (entry.type === "boolean") {
+    if (typeof entry.currentValue === "boolean") {
+      currentValue = entry.currentValue ? "true" : "false"
+    } else if (entry.currentValue === "true" || entry.currentValue === "false") {
+      currentValue = entry.currentValue
+    } else {
+      return { ok: false, id, detail: `config option ${JSON.stringify(id)} boolean currentValue must be a boolean` }
+    }
+  } else {
+    if (entry.currentValue !== undefined && typeof entry.currentValue !== "string") {
+      return { ok: false, id, detail: `config option ${JSON.stringify(id)} currentValue is not a string` }
+    }
+    // ACP v1: `SessionConfigSelect` REQUIRES `currentValue` — a `select`
+    // without it is a malformed carrier, never an "unselected" hint.
+    if (entry.type === "select" && (typeof entry.currentValue !== "string" || entry.currentValue.length === 0)) {
+      return { ok: false, id, detail: `config option ${JSON.stringify(id)} is a select with no non-empty currentValue` }
+    }
+    currentValue = typeof entry.currentValue === "string" ? entry.currentValue : undefined
+  }
+
+  let meta: Record<string, unknown> | null | undefined
+  if (entry._meta !== undefined) {
+    if (entry._meta === null) {
+      meta = null
+    } else {
+      const metaRecord = asRecord(entry._meta)
+      if (metaRecord === undefined) {
+        return { ok: false, id, detail: `config option ${JSON.stringify(id)} _meta is not an object or null` }
+      }
+      meta = metaRecord
+    }
+  }
+
+  let choices: readonly ConfigOptionChoice[] | undefined
+  if (entry.options !== undefined) {
+    const decodedChoices = decodeOptionChoices(id, entry.options)
+    if (!decodedChoices.ok) return { ok: false, id, detail: decodedChoices.detail }
+    choices = decodedChoices.choices
+  } else if (entry.type === "boolean") {
+    choices = BOOLEAN_DEFAULT_CHOICES
+  }
+
+  seenIds.add(id)
+  return {
+    ok: true,
+    option: {
+      id,
+      name: typeof entry.name === "string" ? entry.name : id,
+      ...(typeof entry.category === "string" ? { category: entry.category } : {}),
+      ...(typeof entry.type === "string" ? { type: entry.type } : {}),
+      ...(currentValue === undefined ? {} : { currentValue }),
+      ...(choices === undefined ? {} : { options: choices }),
+      ...(meta === undefined ? {} : { _meta: meta }),
+    },
+  }
+}
+
+export const decodeConfigOptionsResponse = (
+  raw: unknown,
+  options?: { readonly mode?: "strict" | "resilient" },
+): ConfigResponseDecode => {
   const record = asRecord(raw)
   if (record === undefined) return { kind: "empty" }
   const rawList = record.configOptions
   if (rawList === undefined || rawList === null) return { kind: "empty" }
   if (!Array.isArray(rawList)) return { kind: "malformed", detail: "configOptions is not an array" }
 
+  const resilient = options?.mode === "resilient"
   const parsed: ConfigOption[] = []
+  const skipped: SkippedConfigOption[] = []
   const seenIds = new Set<string>()
-  for (const item of rawList) {
-    const entry = asRecord(item)
-    if (entry === undefined) return { kind: "malformed", detail: "configOptions entry is not an object" }
-    if (typeof entry.id !== "string" || entry.id.length === 0) {
-      return { kind: "malformed", detail: "configOptions entry has no string id" }
+  for (let index = 0; index < rawList.length; index++) {
+    const decoded = decodeSingleConfigOption(rawList[index], seenIds)
+    if (!decoded.ok) {
+      if (!resilient) return { kind: "malformed", detail: decoded.detail }
+      skipped.push({ index, ...(decoded.id === undefined ? {} : { id: decoded.id }), detail: decoded.detail })
+      continue
     }
-    if (seenIds.has(entry.id)) return { kind: "malformed", detail: `duplicate configOptions id ${JSON.stringify(entry.id)}` }
-    seenIds.add(entry.id)
-    if (entry.name !== undefined && typeof entry.name !== "string") {
-      return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} name is not a string` }
-    }
-    if (entry.category !== undefined && typeof entry.category !== "string") {
-      return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} category is not a string` }
-    }
-    if (entry.type !== undefined && typeof entry.type !== "string") {
-      return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} type is not a string` }
-    }
-
-    let currentValue: string | undefined
-    if (entry.type === "boolean") {
-      if (typeof entry.currentValue === "boolean") {
-        currentValue = entry.currentValue ? "true" : "false"
-      } else if (entry.currentValue === "true" || entry.currentValue === "false") {
-        currentValue = entry.currentValue
-      } else {
-        return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} boolean currentValue must be a boolean` }
-      }
-    } else {
-      if (entry.currentValue !== undefined && typeof entry.currentValue !== "string") {
-        return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} currentValue is not a string` }
-      }
-      // ACP v1: `SessionConfigSelect` REQUIRES `currentValue` — a `select`
-      // without it is a malformed carrier, never an "unselected" hint.
-      if (entry.type === "select" && (typeof entry.currentValue !== "string" || entry.currentValue.length === 0)) {
-        return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} is a select with no non-empty currentValue` }
-      }
-      currentValue = typeof entry.currentValue === "string" ? entry.currentValue : undefined
-    }
-
-    let meta: Record<string, unknown> | null | undefined
-    if (entry._meta !== undefined) {
-      if (entry._meta === null) {
-        meta = null
-      } else {
-        const metaRecord = asRecord(entry._meta)
-        if (metaRecord === undefined) {
-          return { kind: "malformed", detail: `config option ${JSON.stringify(entry.id)} _meta is not an object or null` }
-        }
-        meta = metaRecord
-      }
-    }
-
-    let choices: readonly ConfigOptionChoice[] | undefined
-    if (entry.options !== undefined) {
-      const decodedChoices = decodeOptionChoices(entry.id, entry.options)
-      if (!decodedChoices.ok) return { kind: "malformed", detail: decodedChoices.detail }
-      choices = decodedChoices.choices
-    } else if (entry.type === "boolean") {
-      choices = BOOLEAN_DEFAULT_CHOICES
-    }
-
-    const parsedOption: ConfigOption & { readonly _meta?: Record<string, unknown> | null } = {
-      id: entry.id,
-      name: typeof entry.name === "string" ? entry.name : entry.id,
-      ...(typeof entry.category === "string" ? { category: entry.category } : {}),
-      ...(typeof entry.type === "string" ? { type: entry.type } : {}),
-      ...(currentValue === undefined ? {} : { currentValue }),
-      ...(choices === undefined ? {} : { options: choices }),
-      ...(meta === undefined ? {} : { _meta: meta }),
-    }
-    parsed.push(parsedOption)
+    parsed.push(decoded.option)
   }
-  return { kind: "options", configOptions: parsed }
+  if (resilient && rawList.length > 0 && parsed.length === 0) {
+    return { kind: "malformed", detail: skipped[0]?.detail ?? "all configOptions entries were malformed" }
+  }
+  return {
+    kind: "options",
+    configOptions: parsed,
+    ...(skipped.length === 0 ? {} : { skipped }),
+  }
 }
 
 // --- Catalog evidence --------------------------------------------------------

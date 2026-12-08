@@ -1,31 +1,20 @@
-// The recorded sign-in document (REQ-HARN-08): one small document per
-// Harness with plugin-driven sign-in (Antigravity in this phase) at
-// `auth-state/<harnessId>` inside the plugin's KV namespace — user-wide
-// state, global per plugin id (WF-15).
-// MH-25: this document is honesty about auth, not entitlement — a
-// recorded `signed-in` never proves current access and never reopens a
-// login flow; absent/malformed state decodes to `unknown`; and the
-// document carries no credential material (no tokens, hashes,
-// or store extracts) — the same secret-exclusion posture as the
-// `scrubSpawnEnv` subprocess boundary in acp.ts.
-// A `type` alias (not `interface`) so the document satisfies Schema.Json's
-// implicit index-signature requirement and drops straight into ctx.storage
-// — the same boundary convention SessionBinding uses.
+// Recorded per-Harness sign-in KV document (`auth-state/<harnessId>`): honesty
+// about auth without storing credential material (MH-25, REQ-HARN-08).
+// Uses `type` aliases (not `interface`) to satisfy Schema.Json for ctx.storage.
 import { createScopedLockPool } from "../core/scoped-lock"
 import { isWindowsPlatform, pathFor } from "../cross-os-platform"
 import { isPlainRecord } from "../protocol/plain-record"
 import { sanitizeUrlsInText } from "./native-observation-format"
 
 export type OAuthBinaryKind = "agy-cli" | "agy-par" | "vendor-cli" | "api-key" | "external"
+export type AccountAuthStatus = "verified" | "pending-login" | "auth-failed"
 
 export const isOAuthBinaryKind = (value: unknown): value is OAuthBinaryKind =>
   value === "agy-cli" || value === "agy-par" || value === "vendor-cli" || value === "api-key" || value === "external"
 
-// Account provenance as a closed union: an OpenCode `/connect` credential
-// is host-owned (plugins cannot rename or delete it), a Steward-local
-// account is ours to manage. The union replaces the optional
-// `credentialId?: string` flag bag so "connect-backed" can never be
-// confused with "missing credential id".
+const isAccountAuthStatus = (value: unknown): value is AccountAuthStatus =>
+  value === "verified" || value === "pending-login" || value === "auth-failed"
+
 export type AccountOwnership =
   | { readonly kind: "opencode-connect"; readonly credentialId: string }
   | { readonly kind: "steward-local" }
@@ -36,7 +25,22 @@ export type AuthAccountRecord = {
   readonly recordedAt: string
   readonly accountDir?: string
   readonly oauthBinaryKind?: OAuthBinaryKind
+  readonly authStatus?: AccountAuthStatus
   readonly ownership: AccountOwnership
+}
+
+export const accountAuthStatusOf = (record: AuthAccountRecord): AccountAuthStatus =>
+  record.authStatus ?? "verified"
+
+export const resolveActiveAuthAccountId = (doc: AuthStateDocument | undefined): string | undefined => {
+  if (doc?.activeAccountId === undefined) return undefined
+  if (doc.accounts === undefined) return doc.state === "signed-in" ? doc.activeAccountId : undefined
+  const active = doc.accounts.find((entry) => entry.accountId === doc.activeAccountId)
+  if (active === undefined) return undefined
+  if (doc.state === "signed-in") return active.accountId
+  // Pending-login and auth-failed accounts stay targeted so retries and
+  // probes hit that account instead of silently falling back to ambient CLI.
+  return active.authStatus === "pending-login" || active.authStatus === "auth-failed" ? active.accountId : undefined
 }
 
 export const connectCredentialIdOf = (record: AuthAccountRecord): string | undefined =>
@@ -111,16 +115,14 @@ const parseAccountRecord = (raw: unknown): AuthAccountRecord | undefined => {
   const recordedAt = Reflect.get(raw, "recordedAt")
   const accountDir = Reflect.get(raw, "accountDir")
   const oauthBinaryKind = Reflect.get(raw, "oauthBinaryKind")
+  const authStatus = Reflect.get(raw, "authStatus")
   const ownership = parseOwnership(Reflect.get(raw, "ownership"), Reflect.get(raw, "credentialId"))
   if (typeof accountId !== "string" || accountId.trim() === "") return undefined
   if (typeof label !== "string" || label.trim() === "") return undefined
   if (typeof recordedAt !== "string" || recordedAt.trim() === "") return undefined
-  if (accountDir !== undefined && (typeof accountDir !== "string" || !isSafeAccountDirSegment(accountDir))) {
-    return undefined
-  }
-  if (oauthBinaryKind !== undefined && !isOAuthBinaryKind(oauthBinaryKind)) {
-    return undefined
-  }
+  if (accountDir !== undefined && (typeof accountDir !== "string" || !isSafeAccountDirSegment(accountDir))) return undefined
+  if (oauthBinaryKind !== undefined && !isOAuthBinaryKind(oauthBinaryKind)) return undefined
+  if (authStatus !== undefined && !isAccountAuthStatus(authStatus)) return undefined
   if (ownership === undefined) return undefined
   return {
     accountId,
@@ -128,6 +130,7 @@ const parseAccountRecord = (raw: unknown): AuthAccountRecord | undefined => {
     recordedAt,
     ...(typeof accountDir === "string" ? { accountDir } : {}),
     ...(oauthBinaryKind === undefined ? {} : { oauthBinaryKind }),
+    ...(authStatus === undefined ? {} : { authStatus }),
     ownership,
   }
 }
@@ -188,17 +191,11 @@ const fallbackEpochsFor = (storage: AuthStateStorage): Map<string, number> => {
   const scope = storage.lockScope
   if (typeof scope === "string" && scope !== "") {
     let perHarness = scopedFallbackEpochs.get(scope)
-    if (perHarness === undefined) {
-      perHarness = new Map<string, number>()
-      scopedFallbackEpochs.set(scope, perHarness)
-    }
+    if (perHarness === undefined) scopedFallbackEpochs.set(scope, (perHarness = new Map()))
     return perHarness
   }
   let perHarness = weakFallbackEpochs.get(storage)
-  if (perHarness === undefined) {
-    perHarness = new Map<string, number>()
-    weakFallbackEpochs.set(storage, perHarness)
-  }
+  if (perHarness === undefined) weakFallbackEpochs.set(storage, (perHarness = new Map()))
   return perHarness
 }
 
@@ -317,16 +314,42 @@ export const switchActiveAccount = (
     if (!accounts.some((entry) => entry.accountId === accountId)) {
       throw new Error(`${harnessId}: unknown account "${accountId}"`)
     }
+    const hasVerified = accounts.some((entry) => accountAuthStatusOf(entry) === "verified")
     return {
       v: 1,
       harness: harnessId,
-      state: "signed-in",
+      state: hasVerified ? "signed-in" : "signed-out",
       recordedAt: new Date().toISOString(),
       authEpoch: nextEpoch,
       activeAccountId: accountId,
       accounts,
     }
   })
+
+export const setAccountAuthStatus = (
+  storage: AuthStateStorage,
+  harnessId: string,
+  accountId: string,
+  authStatus: AccountAuthStatus,
+  options?: { readonly bumpEpoch?: boolean; readonly minEpoch?: number },
+): Promise<AuthStateDocument | undefined> =>
+  enqueueAuthMutation(storage, harnessId, (prior, nextEpoch) => {
+    const existing = prior?.accounts ?? []
+    const idx = existing.findIndex((entry) => entry.accountId === accountId)
+    if (idx < 0 || prior === undefined) return undefined
+    const nextAccounts = existing.map((entry, i) => (i === idx ? { ...entry, authStatus } : entry))
+    const hasVerified = nextAccounts.some((entry) => accountAuthStatusOf(entry) === "verified")
+    const nextState: AuthStateDocument["state"] = hasVerified ? "signed-in" : "signed-out"
+    const stateChanged = prior.state !== nextState
+    const epoch =
+      options?.bumpEpoch === false
+        ? prior.authEpoch
+        : options?.bumpEpoch === true || stateChanged
+          ? nextEpoch
+          : prior.authEpoch
+    if (existing[idx]!.authStatus === authStatus && !stateChanged && epoch === prior.authEpoch) return undefined
+    return { ...prior, state: nextState, authEpoch: epoch, recordedAt: new Date().toISOString(), accounts: nextAccounts }
+  }, options?.minEpoch)
 
 export const removeAccountAndRecordSignOut = (
   storage: AuthStateStorage,
@@ -343,10 +366,11 @@ export const removeAccountAndRecordSignOut = (
         : prior?.activeAccountId === accountId
           ? remaining[0]?.accountId
           : prior?.activeAccountId
+    const hasVerified = remaining.some((entry) => accountAuthStatusOf(entry) === "verified")
     return {
       v: 1,
       harness: harnessId,
-      state: nextActive !== undefined ? "signed-in" : "signed-out",
+      state: nextActive !== undefined && hasVerified ? "signed-in" : "signed-out",
       recordedAt: new Date().toISOString(),
       authEpoch: nextEpoch,
       ...(nextActive === undefined ? {} : { activeAccountId: nextActive }),
@@ -414,42 +438,11 @@ export const resolveIsolatedAccountMount = (input: {
   const winEnv: Readonly<Record<string, string>> = isWindowsPlatform(input.platform)
     ? { APPDATA: p.join(accountDir, "appdata"), LOCALAPPDATA: p.join(accountDir, "localappdata") }
     : {}
-  if (harnessId === "claude-acp") {
-    return { ok: true, env: { CLAUDE_CONFIG_DIR: accountDir, ...winEnv } }
-  }
-  if (harnessId === "github-copilot") {
-    return {
-      ok: true,
-      env: {
-        COPILOT_HOME: accountDir,
-        XDG_CONFIG_HOME: p.join(accountDir, "config"),
-        XDG_DATA_HOME: p.join(accountDir, "data"),
-        ...winEnv,
-      },
-    }
-  }
-  if (harnessId === "cursor") {
-    return {
-      ok: true,
-      env: {
-        CURSOR_CONFIG_DIR: accountDir,
-        GROK_HOME: accountDir,
-        XDG_CONFIG_HOME: p.join(accountDir, "config"),
-        XDG_DATA_HOME: p.join(accountDir, "data"),
-        ...winEnv,
-      },
-    }
-  }
-  if (harnessId === "devin") {
-    return {
-      ok: true,
-      env: {
-        XDG_CONFIG_HOME: p.join(accountDir, "config"),
-        XDG_DATA_HOME: p.join(accountDir, "data"),
-        ...winEnv,
-      },
-    }
-  }
+  const xdgEnv = { XDG_CONFIG_HOME: p.join(accountDir, "config"), XDG_DATA_HOME: p.join(accountDir, "data"), ...winEnv }
+  if (harnessId === "claude-acp") return { ok: true, env: { CLAUDE_CONFIG_DIR: accountDir, ...winEnv } }
+  if (harnessId === "github-copilot") return { ok: true, env: { COPILOT_HOME: accountDir, ...xdgEnv } }
+  if (harnessId === "cursor") return { ok: true, env: { CURSOR_CONFIG_DIR: accountDir, GROK_HOME: accountDir, ...xdgEnv } }
+  if (harnessId === "devin") return { ok: true, env: xdgEnv, extraArgs: ["--process-model", "in-process"] }
   if (harnessId === "antigravity") {
     const running = input.runningAgyBinaryKind ?? "agy-cli"
     const stored = input.oauthBinaryKind
@@ -461,21 +454,8 @@ export const resolveIsolatedAccountMount = (input: {
         reason: `antigravity: account "${acct}" was signed in with "${stored}" OAuth storage, which conflicts with the active "${running}" binary${binNote}. Switch the Antigravity binary back to "${stored}" or reconnect this account via /connect or /acp-harnesses.`,
       }
     }
-    if (running === "agy-par") {
-      return { ok: true, env: { GEMINI_HOME: accountDir, AGY_ACP_FORCE_FILE_STORAGE: "1", ...winEnv } }
-    }
-    return {
-      ok: true,
-      env: { ...winEnv },
-      extraArgs: ["--gemini-dir", accountDir, "--app-data-dir", "antigravity-acp"],
-    }
+    if (running === "agy-par") return { ok: true, env: { GEMINI_HOME: accountDir, AGY_ACP_FORCE_FILE_STORAGE: "1", ...winEnv } }
+    return { ok: true, env: { ...winEnv }, extraArgs: ["--gemini-dir", accountDir, "--app-data-dir", "antigravity-acp"] }
   }
-  return {
-    ok: true,
-    env: {
-      XDG_CONFIG_HOME: p.join(accountDir, "config"),
-      XDG_DATA_HOME: p.join(accountDir, "data"),
-      ...winEnv,
-    },
-  }
+  return { ok: true, env: xdgEnv }
 }

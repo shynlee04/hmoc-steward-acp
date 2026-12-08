@@ -1276,7 +1276,7 @@ const commands = [];
 const skills = [];
 const rpc = [];
 const dispose = await plugin.setup({
-  app: { name: "opencode", version: "2.4.5" },
+  app: { name: "opencode", version: "2.4.6" },
   location: { directory: process.cwd() },
   options: {},
   storage: {
@@ -1364,7 +1364,7 @@ try {
   const cleanup = await tuiPlugin.setup({
     options: {},
     location: { directory: process.cwd() },
-    app: { version: "2.4.5", channel: "test" },
+    app: { version: "2.4.6", channel: "test" },
     renderer: {},
     client: {},
     data: {},
@@ -1796,7 +1796,9 @@ export function verifyPackedArtifactPayload(
         ? [
             "--no-env-file",
             "-e",
-            `import { readFileSync } from "node:fs";
+            `import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 globalThis.document = { createElement: () => ({ style: {} }), createTextNode: () => ({}), importNode: () => ({}), addEventListener: () => {} };
 globalThis.window = { document: globalThis.document };
@@ -1809,14 +1811,22 @@ const mods = {
 };
 const src = readFileSync(${JSON.stringify(entry)}, "utf8");
 const mod = { exports: {} };
-new Function("require", "module", "exports", src)(
-  (name) => {
-    if (!(name in mods)) throw new Error("disallowed GUI bundle require: " + name);
-    return mods[name];
-  },
-  mod,
-  mod.exports
-);
+const probeDir = mkdtempSync(join(tmpdir(), "hmoc-gui-probe-"));
+try {
+  const wrapperPath = join(probeDir, "load-gui.cjs");
+  writeFileSync(wrapperPath, "module.exports = function(require, module, exports) {\\n" + src + "\\n};\\n", "utf8");
+  const load = createRequire(wrapperPath)(wrapperPath);
+  load(
+    (name) => {
+      if (!(name in mods)) throw new Error("disallowed GUI bundle require: " + name);
+      return mods[name];
+    },
+    mod,
+    mod.exports
+  );
+} finally {
+  rmSync(probeDir, { recursive: true, force: true });
+}
 if (!mod.exports.default || typeof mod.exports.default.setup !== "function") {
   throw new Error("GUI bundle did not export default Plugin.define({ setup })");
 }

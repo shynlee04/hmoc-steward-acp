@@ -5,7 +5,7 @@ import {
   signInMethodTitleFor,
   supportsFromSourceUi,
 } from "../harness-ui-descriptors"
-import type { ProviderSummaryView } from "../protocol/provider-rpc"
+import type { ProviderPermissionDenyView, ProviderSummaryView } from "../protocol/provider-rpc"
 import {
   accountOwnershipLabel,
   authStatusLabel as formatAuthStatusLabel,
@@ -23,6 +23,7 @@ export interface ProvidersDetailProps {
   readonly ctx: Plugin.Context
   readonly provider: ProviderSummaryView
   readonly pendingAuth: PendingTuiAuth | undefined
+  readonly denies?: readonly ProviderPermissionDenyView[]
 }
 
 export function ProvidersDetailPane(props: ProvidersDetailProps) {
@@ -163,6 +164,30 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
         <text fg={mutedColor()}>
           Sensitive values are stored separately and never returned to the app.
         </text>
+      </box>
+
+      <box flexDirection="column" border={["top"]} borderColor={borderColor()} paddingTop={1}>
+        <text fg={baseColor()}>
+          <b>Permission denies [d]</b>{" "}
+          <span style={{ fg: mutedColor() }}>({(props.denies ?? []).length})</span>
+        </text>
+        <Show
+          when={(props.denies ?? []).length > 0}
+          fallback={<text fg={mutedColor()}>No saved permission denies for this harness.</text>}
+        >
+          <For each={props.denies ?? []}>
+            {(entry) => (
+              <text fg={mutedColor()}>
+                <span style={{ fg: baseColor() }}>{entry.action}</span>
+                {": "}
+                {entry.resource}
+                {" ["}
+                {entry.accountId}
+                {"]"}
+              </text>
+            )}
+          </For>
+        </Show>
       </box>
     </box>
   )

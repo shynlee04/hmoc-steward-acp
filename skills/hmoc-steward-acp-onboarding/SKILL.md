@@ -1,11 +1,11 @@
 ---
 name: hmoc-steward-acp-onboarding
-description: Install, verify, configure, and troubleshoot hmoc-steward-acp@0.7.2 in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
+description: Install, verify, configure, and troubleshoot hmoc-steward-acp@0.7.3 in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
 ---
 
 # hmoc-steward-acp onboarding
 
-Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp@0.7.2` inside OpenCode V2 across macOS, Linux, WSL, and Windows.
+Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp@0.7.3` inside OpenCode V2 across macOS, Linux, WSL, and Windows.
 
 ## 1. Check prerequisites first (read-only)
 
@@ -34,7 +34,7 @@ Ask the user whether they want a global or project-local installation:
 
 - **Global OpenCode install (recommended):**
   ```bash
-  opencode plugin add hmoc-steward-acp@0.7.2
+  opencode plugin add hmoc-steward-acp@0.7.3
   ```
   Or wire `~/.config/opencode/opencode.json` with the installer:
   ```bash
@@ -106,7 +106,7 @@ If the user is testing with the free `opencode/big-pickle` model, warn them expl
 
 ## 5. Troubleshoot common issues
 
-- **Provider lists only `nd-delegate`:** If labeled **Auto / Account default** (such as Free GitHub Copilot `1.0.121`), the account is signed in and ready to use. Otherwise verify vendor sign-in, verify the executable resolves, and confirm `HMOC_STEWARD_STARTUP_DISCOVERY` is not `off`.
+- **Provider lists only `nd-delegate`:** If labeled **Auto / Account default** (such as Free GitHub Copilot `1.0.122`), the account is signed in and ready to use. Otherwise verify vendor sign-in, verify the executable resolves, and confirm `HMOC_STEWARD_STARTUP_DISCOVERY` is not `off`.
 - **`provider-collision` error:** Another plugin already registered that provider ID in the workspace. Only the colliding Harness is skipped while the other Harnesses stay active; disable the conflicting plugin or run `npx hmoc-steward-acp --diagnostics`.
 - **Permissions and `Allow always`:** OpenCode rules govern all foreign asks (including subagent approvals). Choosing **Allow always** saves exact single shell commands (no wildcards) and web origins (`https://host/*`) per project in OpenCode when OpenCode's save policy allows it.
 - **Explicit `bin` or env override fails:** Fix or remove the invalid override (`DEVIN_BIN`, `AGY_ACP_BIN`, `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `CURSOR_AGENT_BIN` / `GROK_AGENT_BIN`, `COPILOT_ACP_BIN`, or `harnesses.<id>.bin`), because explicit overrides never fall back.

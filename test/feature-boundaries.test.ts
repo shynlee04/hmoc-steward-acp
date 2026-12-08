@@ -46,6 +46,7 @@ const FOUNDATION = new Set([
   "session-list-scope",
   "wire-dialect",
   "wire-dialect-core",
+  "wire-dialect-output",
   "wire-dialect-registry",
   "workspace-exclusion",
 ])
@@ -55,6 +56,7 @@ const CORE = new Set([
   "src/core/conflict-diagnostics.mjs",
   "src/core/detached-subagent-watcher.ts",
   "src/core/discovery.ts",
+  "src/core/granular-deny-store.ts",
   "src/core/native-binding.ts",
   "src/core/model-ref.ts",
   "src/core/harness-contract.ts",
@@ -62,6 +64,7 @@ const CORE = new Set([
   "src/core/harness-session.ts",
   "src/core/mode-policy.ts",
   "src/core/permission-action.ts",
+  "src/core/permission-mcp.ts",
   "src/core/permission-policy.ts",
   "src/core/permission-coverage.ts",
   "src/core/permission-narrowing.ts",
@@ -91,6 +94,7 @@ const PHASE2_V1_WIRE_TARGETS = new Set([
   "src/acp-model-selection.ts",
   "src/wire-dialect.ts",
   "src/wire-dialect-core.ts",
+  "src/wire-dialect-output.ts",
   "src/wire-dialect-registry.ts",
 ])
 

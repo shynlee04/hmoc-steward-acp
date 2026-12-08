@@ -226,6 +226,54 @@ export const scrubStderrTail = (text: string): string => {
 }
 
 
+const decodeContentBlock = (candidate: Readonly<Record<string, unknown>>): ToolBlock | undefined => {
+  if (candidate.type === "text" && typeof candidate.text === "string") {
+    return { type: "text", text: candidate.text }
+  }
+  if (candidate.type === "resource") {
+    const embedded = asRecord(candidate.resource)
+    const src = embedded ?? candidate
+    const uri = nonBlankString(src.uri)
+    const name = nonBlankString(src.name) ?? nonBlankString(candidate.name) ?? nonBlankString(src.title)
+    const mimeType = nonBlankString(src.mimeType)
+    const text = asString(src.text)
+    if (uri === undefined && name === undefined && text === undefined) return undefined
+    return {
+      type: "resource",
+      ...(uri === undefined ? {} : { uri }),
+      ...(name === undefined ? {} : { name }),
+      ...(mimeType === undefined ? {} : { mimeType }),
+      ...(text === undefined ? {} : { text }),
+    }
+  }
+  if (candidate.type === "resource_link") {
+    const uri = nonBlankString(candidate.uri)
+    const name = nonBlankString(candidate.name) ?? nonBlankString(candidate.title)
+    const mimeType = nonBlankString(candidate.mimeType)
+    if (uri === undefined && name === undefined) return undefined
+    return {
+      type: "resource",
+      ...(uri === undefined ? {} : { uri }),
+      ...(name === undefined ? {} : { name }),
+      ...(mimeType === undefined ? {} : { mimeType }),
+    }
+  }
+  if (candidate.type === "image") {
+    const mimeType = nonBlankString(candidate.mimeType)
+    const uri = nonBlankString(candidate.uri)
+    const data = asString(candidate.data)
+    const dataBytes = data !== undefined && data.length > 0 ? data.length : undefined
+    if (mimeType === undefined && uri === undefined && dataBytes === undefined) return undefined
+    return {
+      type: "image",
+      ...(mimeType === undefined ? {} : { mimeType }),
+      ...(uri === undefined ? {} : { uri }),
+      ...(dataBytes === undefined ? {} : { dataBytes }),
+    }
+  }
+  return undefined
+}
+
 export const toolBlocks = (update: unknown): readonly ToolBlock[] => {
   const content = asRecord(update)?.content
   if (!Array.isArray(content)) return []
@@ -241,16 +289,21 @@ export const toolBlocks = (update: unknown): readonly ToolBlock[] => {
       }
       continue
     }
+    if (block.type === "terminal") {
+      const terminalId = nonBlankString(block.terminalId)
+      if (terminalId !== undefined) blocks.push({ type: "terminal", terminalId })
+      continue
+    }
     if (block.type === "content") {
       const inner = asRecord(block.content)
-      if (inner?.type === "text" && typeof inner.text === "string") {
-        blocks.push({ type: "text", text: inner.text })
+      if (inner !== undefined) {
+        const decoded = decodeContentBlock(inner)
+        if (decoded !== undefined) blocks.push(decoded)
       }
       continue
     }
-    if (block.type === "text" && typeof block.text === "string") {
-      blocks.push({ type: "text", text: block.text })
-    }
+    const decoded = decodeContentBlock(block)
+    if (decoded !== undefined) blocks.push(decoded)
   }
   return blocks
 }
@@ -383,6 +436,32 @@ const nonBlankString = (value: unknown): string | undefined =>
 // `meta` is the dialect-parsed read of `update._meta`, delivered with the
 // update event — this function only shapes standard tool fields plus those
 // typed facts; it never reads vendor keys itself.
+const serializeToolBlock = (block: ToolBlock): AcpJsonObject => {
+  switch (block.type) {
+    case "text":
+      return { type: "text", text: block.text }
+    case "diff":
+      return { type: "diff", path: block.path, newText: block.newText, ...(block.oldText === undefined ? {} : { oldText: block.oldText }) }
+    case "resource":
+      return {
+        type: "resource",
+        ...(block.uri === undefined ? {} : { uri: block.uri }),
+        ...(block.name === undefined ? {} : { name: block.name }),
+        ...(block.mimeType === undefined ? {} : { mimeType: block.mimeType }),
+        ...(block.text === undefined ? {} : { text: block.text }),
+      }
+    case "image":
+      return {
+        type: "image",
+        ...(block.mimeType === undefined ? {} : { mimeType: block.mimeType }),
+        ...(block.uri === undefined ? {} : { uri: block.uri }),
+        ...(block.dataBytes === undefined ? {} : { dataBytes: block.dataBytes }),
+      }
+    case "terminal":
+      return { type: "terminal", terminalId: block.terminalId }
+  }
+}
+
 export const foreignToolUpdate = (value: unknown, meta: UpdateMeta = {}): ForeignToolUpdate | undefined => {
   const update = asRecord(value)
   if (!update || (update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update")) return undefined
@@ -407,9 +486,9 @@ export const foreignToolUpdate = (value: unknown, meta: UpdateMeta = {}): Foreig
     })
   }
   const blocks = toolBlocks(update)
-  if (blocks.length || (Array.isArray(update.content) && update.content.length === 0)) data.blocks = blocks.map((block): AcpJsonObject => block.type === "text"
-    ? { type: "text", text: block.text }
-    : { type: "diff", path: block.path, newText: block.newText, ...(block.oldText === undefined ? {} : { oldText: block.oldText }) })
+  if (blocks.length || (Array.isArray(update.content) && update.content.length === 0)) {
+    data.blocks = blocks.map(serializeToolBlock)
+  }
   for (const key of ["cwd", "timeoutMs", "canceled", "commandNames", "subagentParent"] as const) {
     const parsed = parseAcpJson(meta[key])
     if (parsed !== undefined) data[key] = parsed

@@ -1840,7 +1840,13 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
     const parts1 = await drainStream(res1.stream)
     const toolCalls1 = parts1.filter(isToolCallPart)
     expect(toolCalls1.length).toBe(2)
-    expect(parseJsonInput(toolCalls1[0]!.input)).toEqual({ kind: "query-docs", target: "context7/query-docs" })
+    expect(parseJsonInput(toolCalls1[0]!.input)).toEqual({
+      kind: "query-docs",
+      target: "context7/query-docs",
+      name: "query-docs",
+      description: "query-docs: context7/query-docs",
+      query: "zod",
+    })
     expect(toolCalls1[1]!.toolName).toBe("webfetch")
 
     const res2 = await reg.language.doStream(stamp.call({
@@ -1854,10 +1860,10 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
     const parts2 = await drainStream(res2.stream)
     const toolCalls2 = parts2.filter(isToolCallPart)
     expect(toolCalls2.length).toBe(1)
-    expect(parseJsonInput(toolCalls2[0]!.input)).toEqual({ kind: "other" })
+    expect(parseJsonInput(toolCalls2[0]!.input)).toEqual({ kind: "other", name: "other", query: "after-prune" })
 
     expect(askedPermissions).toEqual([
-      { action: `${githubCopilotProfile.observation.permissionPrefix}mcp`, resources: ["context7/query-docs"] },
+      { action: "context7_query-docs", resources: ["context7/query-docs"] },
       { action: "webfetch", resources: ["https://example.com/"] },
       { action: `${githubCopilotProfile.observation.permissionPrefix}other`, resources: ["gh_mcp_1"] },
     ])
@@ -2055,7 +2061,7 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
 
     expect(askedPermissions).toEqual([
       { action: "shell", resources: ["echo safe"] },
-      { action: `${githubCopilotProfile.observation.permissionPrefix}mcp`, resources: ["context7/query-docs"] },
+      { action: "context7_query-docs", resources: ["context7/query-docs"] },
     ])
   })
 })

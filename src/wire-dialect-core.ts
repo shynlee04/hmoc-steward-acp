@@ -4,6 +4,7 @@
 // -32600/-32601/-32602 -> invalid. `retryable`/`unknown` are never terminal alone.
 
 import { asPlainRecord as asRecord } from "./protocol/plain-record"
+import { extractStructuredRawOutput } from "./wire-dialect-output"
 
 export type WireJsonValue = null | string | number | boolean | WireJsonValue[] | { [key: string]: WireJsonValue }
 export type WireJsonObject = { [key: string]: WireJsonValue }
@@ -59,6 +60,8 @@ export interface UsageDimension {
 // Every vendor `_meta` fact consumers may read, parsed once at the boundary.
 export interface UpdateMeta {
   readonly toolName?: string
+  readonly mcpServer?: string
+  readonly mcpTool?: string
   readonly cwd?: string
   readonly timeoutMs?: number
   readonly canceled?: boolean
@@ -416,6 +419,9 @@ export interface ForeignToolFacts {
   // Dialect-decoded target label for explicitly named vendor-owned tools
   // (never populated for unknown tools or empty inputs).
   readonly observationTarget?: string
+  // Number of edit hunks when a multi-hunk tool (e.g. Antigravity `edit_file`
+  // `Edits[]`, `multi_replace_file_content`, Claude `MultiEdit`) carries >1 hunk.
+  readonly editHunkCount?: number
   // A failure condition recognized inside the decoded `output` — currently
   // only upstream model-capacity exhaustion (`capacity`). Absent means the
   // output carried no recognized failure evidence.
@@ -650,7 +656,11 @@ const factOptions = (
   const inputContent = firstText(input, spellings.content)
   const content =
     inputContent ??
-    (allowDiffWriteContent && singleDiff !== undefined && singleDiff.oldText === undefined
+    (allowDiffWriteContent &&
+    inputOldString === undefined &&
+    inputNewString === undefined &&
+    singleDiff !== undefined &&
+    singleDiff.oldText === undefined
       ? singleDiff.newText
       : undefined)
   const patchText = firstText(input, spellings.patchText ?? PATCH_TEXT_KEYS) ?? barePatchText
@@ -692,12 +702,8 @@ const lineWindow = (input: Readonly<Record<string, unknown>>, spellings: FactSpe
   return { ...(offset === undefined ? {} : { offset }), ...(limit === undefined ? {} : { limit }) }
 }
 
-const factOutput = (raw: unknown, spellings: FactSpellings): string | undefined => {
-  if (typeof raw === "string") return raw
-  const record = asRecord(raw)
-  if (record === undefined) return undefined
-  return firstString(record, spellings.output)
-}
+const factOutput = (raw: unknown, spellings: FactSpellings): string | undefined =>
+  extractStructuredRawOutput(raw, spellings.output)
 
 // ACP replay may serialize operands. Decode facts without changing raw provenance.
 const factInput = (raw: unknown): Record<string, unknown> | undefined => {
@@ -735,7 +741,12 @@ export const toolFactsFor = (spellings: FactSpellings, queryAsPattern: boolean) 
     const path = resolveUnifiedPath(allInputPaths, locationPaths, parsedDiffs.map((diff) => diff.path))
     const singleDiff = path !== undefined && parsedDiffs.length === 1 ? parsedDiffs[0] : undefined
     const effectiveToolRole: ForeignToolRole | undefined = toolRole
-    const allowDiffWriteContent = effectiveToolRole === "write" || call.name === "write"
+    const allowDiffWriteContent =
+      effectiveToolRole === "write" ||
+      effectiveToolRole === "edit" ||
+      call.name === "write" ||
+      call.name === "edit" ||
+      call.kind === "edit"
     const query = firstString(input, spellings.query)
     const pattern = firstString(input, spellings.pattern ?? ["pattern"]) ?? (queryAsPattern && call.name === "grep" ? query : undefined)
     const url = firstTrimmedString(input, spellings.url)
@@ -889,7 +900,7 @@ export const parseToolCallFor = (spellings: FactSpellings, queryAsPattern: boole
           rec.path.trim() === "" ||
           CTRL_CHAR_RE.test(rec.path) ||
           typeof rec.newText !== "string" ||
-          (rec.oldText !== undefined && typeof rec.oldText !== "string")
+          (rec.oldText !== undefined && rec.oldText !== null && typeof rec.oldText !== "string")
         ) {
           return fail("malformed toolCall.diffs block")
         }

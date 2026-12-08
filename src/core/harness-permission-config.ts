@@ -7,7 +7,7 @@ export interface StockPermissionRuleLike {
 
 export type StockEnvTripletRule = readonly [string, string, "allow" | "deny" | "ask"]
 
-// Exact OpenCode v2.4.5 `Agent.Info.default` baseline `.env` triplet
+// Exact OpenCode v2.4.6 `Agent.Info.default` baseline `.env` triplet
 // (`packages/schema/src/agent.ts:56-60`). Stripped ONLY when computing
 // `explicitRestrictedActionClasses` / `harnessOwnedPolicy` so stock sessions
 // stay Harness-owned without removing runtime `.env` enforcement.
@@ -154,8 +154,48 @@ export const INTERACTIVE_ASK_CLASSES = [
   "grep",
   "webfetch",
   "external_directory",
+  "list",
+  "glob",
+  "websearch",
+  "skill",
   "*",
 ] as const
+
+const SHELL_PATH_TOKEN_RE = /(?:^|[\\/])|\.[A-Za-z0-9_-]+$/
+const SHELL_DOT_ANCHOR_RE = /^\.(?:env(?:\.|$)|git(?:-credentials)?$|ssh$|aws$|gnupg$|gemini$|netrc$|npmrc$|vault-token$|pypirc$|claude(?:\.json)?$|cursor$|copilot$|codex$)/i
+
+const stripShellQuotes = (raw: string): string => {
+  const trimmed = raw.trim().replace(/^[<>]+|^[0-9]&?[<>]+|^&[<>]+/, "")
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    return trimmed.slice(1, -1)
+  }
+  return trimmed
+}
+
+const isCandidateShellPath = (token: string): boolean => {
+  if (token === "" || token === "." || token === ".." || token === "*" || token.startsWith("-")) return false
+  if (token.startsWith("~") || token.startsWith("/") || token.startsWith("./") || token.startsWith("../")) return true
+  if (/^[A-Za-z]:[\\/]/.test(token) || /^file:/i.test(token)) return true
+  if (token.includes("/") || token.includes("\\")) return SHELL_PATH_TOKEN_RE.test(token)
+  return SHELL_DOT_ANCHOR_RE.test(token)
+}
+
+export const extractShellPathTokens = (command: string): readonly string[] => {
+  const tokens: string[] = []
+  const matches = command.match(/"[^"]*"|'[^']*'|[^\s|;&()<>]+/g) ?? []
+  for (const part of matches) {
+    const cleaned = stripShellQuotes(part)
+    if (cleaned === "") continue
+    const eqIdx = cleaned.indexOf("=")
+    const candidates = eqIdx > 0 && eqIdx < cleaned.length - 1
+      ? [cleaned, stripShellQuotes(cleaned.slice(eqIdx + 1))]
+      : [cleaned]
+    for (const cand of candidates) {
+      if (isCandidateShellPath(cand)) tokens.push(cand)
+    }
+  }
+  return [...new Set(tokens)]
+}
 
 export interface HarnessPermissionsFacetConfig {
   readonly id: string

@@ -24,20 +24,22 @@ export const shouldHoldAntigravitySubagentResult = shouldHoldEmptySubagentSpawnA
 
 export const evictForeignBinding = (runtime: ProviderRuntime, foreignSessionID: string, childSessionID: string): Promise<void> | undefined => {
   if (runtime.foreignToChild.get(foreignSessionID) !== childSessionID) return undefined
+  const owningSlot = runtime.enginePool.slotForForeign(foreignSessionID)
   runtime.foreignToChild.delete(foreignSessionID)
   runtime.sessionAccountIds.delete(foreignSessionID)
-  runtime.sessionBridge?.unbind(childSessionID, foreignSessionID)
+  runtime.enginePool.unbindHost(childSessionID, foreignSessionID)
   runtime.toolBridges.delete(foreignSessionID)
   runtime.toolCallHints.delete(foreignSessionID)
-  runtime.session?.client.clearToolCallFacts?.(foreignSessionID)
+  const owningSession = owningSlot?.session ?? runtime.session
+  owningSession?.client.clearToolCallFacts?.(foreignSessionID)
   runtime.permissionRouter.abortParentSubagents(foreignSessionID)
   for (const [subId, route] of [...runtime.subagentSessionToParent.entries()]) {
     if (route.parentForeignSessionId === foreignSessionID) {
       runtime.subagentSessionToParent.delete(subId)
-      runtime.session?.client.clearToolCallFacts?.(subId)
+      owningSession?.client.clearToolCallFacts?.(subId)
     }
   }
-  runtime.attached.delete(foreignSessionID)
+  runtime.enginePool.detachForeign(foreignSessionID)
   runtime.options.workspaceGuard?.setPlanWriteAllowed?.(foreignSessionID, false)
   dropSessionCatalog(runtime, foreignSessionID)
   const tracker = runtime.subagentsByForeign.get(foreignSessionID)
@@ -59,7 +61,7 @@ export const subagentTrackerFor = (runtime: ProviderRuntime, childSessionID: str
     // to the ambient engine account.
     const sessionAccountId = runtime.sessionAccountIds.has(foreignSessionID)
       ? runtime.sessionAccountIds.get(foreignSessionID)
-      : runtime.boundAccountId
+      : (runtime.enginePool.slotForForeign(foreignSessionID)?.accountId ?? runtime.boundAccountId)
     tracker = createForeignSubagentTracker(childSessionID, foreignSessionID, {
       port: runtime.options.foreignChildren,
       profile: runtime.options.profile,
@@ -85,7 +87,7 @@ export const subagentTrackerFor = (runtime: ProviderRuntime, childSessionID: str
       },
       onUnregisterChildSession: (subagentSessionId) => {
         runtime.permissionRouter.unregisterChildSession(subagentSessionId, foreignSessionID)
-        runtime.session?.client.clearToolCallFacts?.(subagentSessionId)
+        ;(runtime.enginePool.slotForForeign(foreignSessionID)?.session ?? runtime.session)?.client.clearToolCallFacts?.(subagentSessionId)
       },
     })
     runtime.subagentsByForeign.set(foreignSessionID, tracker)

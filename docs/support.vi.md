@@ -1,9 +1,9 @@
 # Tham chiếu hỗ trợ và an toàn (Support & Safety)
 
 > [!NOTE]
-> English is canonical ([support.md](./support.md)). Bản tiếng Anh là bản chuẩn; tham chiếu tiếng Việt này được đồng bộ cho phiên bản `0.7.2`.
+> English is canonical ([support.md](./support.md)). Bản tiếng Anh là bản chuẩn; tham chiếu tiếng Việt này được đồng bộ cho phiên bản `0.7.3`.
 
-Dùng tài liệu này để chẩn đoán lỗi trên năm Harness được hỗ trợ, xuất báo cáo chẩn đoán tương thích đã ẩn bí mật, nắm rõ ranh giới xác thực của nhà cung cấp, kiểm chứng hành vi quyền và hủy lượt, cũng như xem các giới hạn nền tảng hiện hành. Tài liệu cho `0.7.2`.
+Dùng tài liệu này để chẩn đoán lỗi trên năm Harness được hỗ trợ, xuất báo cáo chẩn đoán tương thích đã ẩn bí mật, nắm rõ ranh giới xác thực của nhà cung cấp, kiểm chứng hành vi quyền và hủy lượt, cũng như xem các giới hạn nền tảng hiện hành. Tài liệu cho `0.7.3`.
 
 ## 1. Chẩn đoán lỗi và báo cáo chẩn đoán đã ẩn bí mật
 
@@ -52,7 +52,7 @@ Bắt đầu từ model picker trong OpenCode, nguyên văn thông báo lỗi v�
 - **Danh tính tách biệt giữa `agy acp` và `agy_acp_server.par`.** CLI `agy acp` và bản quản lý `1.4.3` `agy_acp_server.par` giữ danh tính và danh mục riêng.
 - **Giao diện quản lý và đồng bộ `/connect`.** OpenCode sở hữu giao diện phiên, model picker và luồng đa tài khoản `/connect`. TUI `/acp-harnesses` (`steward.acp.harnesses`, alias `/harnesses`, `/acp`) và Desktop **Settings** > **ACP Harnesses** đồng bộ với `/connect` trong khi hiển thị trạng thái sức khỏe, đường dẫn ghi đè, chế độ bridge, `runtimeVariant` và biến môi trường theo Harness.
 - **Công cụ `subagent` tích hợp.** Ủy quyền phiên con dùng công cụ `subagent` của OpenCode với `devin-delegate`, `antigravity-delegate`, `claude-acp-delegate`, `cursor-delegate`, hoặc `github-copilot-delegate`.
-- **Phân phối npm và kho mã nguồn.** Cài đặt gói từ npm (`opencode plugin add hmoc-steward-acp@0.7.2` hoặc `npx hmoc-steward-acp`). Kho công khai tại [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) phân phối mã nguồn sạch, bộ kiểm thử gốc, CI và tài liệu người dùng cuối, và không tiếp nhận pull request từ bên ngoài.
+- **Phân phối npm và kho mã nguồn.** Cài đặt gói từ npm (`opencode plugin add hmoc-steward-acp@0.7.3` hoặc `npx hmoc-steward-acp`). Kho công khai tại [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) phân phối mã nguồn sạch, bộ kiểm thử gốc, CI và tài liệu người dùng cuối, và không tiếp nhận pull request từ bên ngoài.
 
 ## 6. Tài liệu liên quan và báo cáo bảo mật
 

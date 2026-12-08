@@ -313,7 +313,7 @@ for (const source of ["foreign", "local"] as const) {
       expect(reasoning(parts)).toBe("Genuine thought before failure.")
       expect(text(parts)).toBe("")
       expect(parts.filter((part) => part.type === "tool-call")).toHaveLength(2)
-      expect(parts.filter((part) => part.type === "tool-result")).toMatchObject([{ toolCallId: "error-read", isError: true, result: { type: "error", value: "failed" },
+      expect(parts.filter((part) => part.type === "tool-result")).toMatchObject([{ toolCallId: "error-read", isError: true, result: { type: "error", value: "actual tool error" },
         providerMetadata: { "devin": { devin: { rawOutputChars: JSON.stringify({ error: "actual tool error" }).length } } } }])
       expect(requests(f.wire).filter((frame) => frame.method === "session/new")).toHaveLength(1)
       expect(requests(f.wire).filter((frame) => frame.method === "session/prompt")).toHaveLength(1)

@@ -5,6 +5,7 @@ import {
   STEWARD_PROVIDER_RPC,
   type ProviderBridgeMode,
   type ProviderEnvScope,
+  type ProviderPermissionDenyView,
   type ProviderScope,
   type ProviderSummaryView,
 } from "../protocol/provider-rpc"
@@ -26,6 +27,7 @@ export interface ProvidersSettingsPageProps {
 }
 
 const GLOBAL_SCOPE_VALUE = "__global__"
+const EMPTY_DENIES: readonly ProviderPermissionDenyView[] = []
 
 const scopeKeyFor = (serverId: string | undefined, scope: ProviderScope): string =>
   `${serverId ?? ""}:${scope.kind === "global" ? GLOBAL_SCOPE_VALUE : scope.directory}`
@@ -63,6 +65,7 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
   const [busy, setBusy] = createSignal<boolean>(false)
   const [rpcError, setRpcError] = createSignal<string | undefined>(undefined)
   const [pendingAuth, setPendingAuth] = createSignal<RuntimeAuthPending | undefined>(undefined)
+  const [permissionDenies, setPermissionDenies] = createSignal<readonly ProviderPermissionDenyView[]>([])
 
   const [addingProvider, setAddingProvider] = createSignal(false)
   const [addTarget, setAddTarget] = createSignal("")
@@ -120,11 +123,16 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
     try {
       const res = await rpc["providers.list"]({ scope })
       if (seq !== refreshSeq) return
+      const denyRes = typeof rpc["providers.permissions.listDenies"] === "function"
+        ? await rpc["providers.permissions.listDenies"]({}).catch(() => ({ denies: EMPTY_DENIES }))
+        : { denies: EMPTY_DENIES }
+      if (seq !== refreshSeq) return
       batch(() => {
         setRpcError(undefined)
         setHostLabel(res.hostLabel)
         setLastCheckedAt(res.lastCheckedAt)
         setProviders(res.providers)
+        setPermissionDenies(denyRes.denies)
         setLoadedScopeKey(nextScopeKey)
         if (res.providers.length > 0 && !res.providers.some((p) => p.harnessId === selectedHarnessId())) {
           setSelectedHarnessId(res.providers[0]!.harnessId)
@@ -244,7 +252,9 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
   const handleAuthStart = (input: {
     readonly harnessId: string
     readonly methodId?: string
+    readonly label?: string
     readonly apiKey?: string
+    readonly isolatedProfile?: boolean
   }) =>
     runRpc(async (rpc) => {
       const started = await rpc["providers.auth.start"](input)
@@ -261,6 +271,7 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
         ...(started.url === undefined ? {} : { url: started.url }),
         ...(started.instructions === undefined ? {} : { instructions: started.instructions }),
         ...(started.command === undefined ? {} : { command: started.command }),
+        ...(started.copyCommand === undefined ? {} : { copyCommand: started.copyCommand }),
       })
     })
 
@@ -309,6 +320,20 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
       })
       setPendingAuth(undefined)
       ctx.toast.show({ title: `Signed out of ${harnessId}`, variant: "default" })
+      await refresh()
+    })
+
+  const handleClearDeny = (id: string) =>
+    runRpc(async (rpc) => {
+      await rpc["providers.permissions.clearDeny"]({ id })
+      ctx.toast.show({ title: "Permission deny cleared", variant: "success" })
+      await refresh()
+    })
+
+  const handleClearAllDenies = (harnessId: string) =>
+    runRpc(async (rpc) => {
+      const res = await rpc["providers.permissions.clearAllDenies"]({ harnessId })
+      ctx.toast.show({ title: `Cleared ${res.removedCount} permission deny rule(s)`, variant: "success" })
       await refresh()
     })
 
@@ -558,6 +583,7 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
                       scopeKey={loadedScopeKey()}
                       busy={busy()}
                       pendingAuth={pendingAuth()}
+                      denies={permissionDenies().filter((d) => d.harnessId === provider().harnessId)}
                       onSetBinaryPath={handleSetBinaryPath}
                       onSetBridgeMode={handleSetBridgeMode}
                       onSetRuntimeVariant={handleSetRuntimeVariant}
@@ -569,6 +595,8 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
                       onAuthSwitchAccount={handleAuthSwitchAccount}
                       onAuthRenameAccount={handleAuthRenameAccount}
                       onAuthLogout={handleAuthLogout}
+                      onClearDeny={handleClearDeny}
+                      onClearAllDenies={handleClearAllDenies}
                     />
                     <ProvidersEnvSection
                       ctx={ctx}

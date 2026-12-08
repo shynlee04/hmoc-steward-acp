@@ -83,7 +83,7 @@ test("normalizeForeignPermissionCall splits validated MCP and URL asks without r
   ).toMatchObject({
     kind: "normalized",
     classificationKind: "mcp",
-    action: "antigravity-mcp",
+    action: "context7_query-docs",
     resources: ["context7/query-docs"],
     op: "other",
   })
@@ -97,7 +97,7 @@ test("normalizeForeignPermissionCall splits validated MCP and URL asks without r
   ).toMatchObject({
     kind: "normalized",
     classificationKind: "mcp",
-    action: "devin-mcp",
+    action: "github_mcp",
     resources: ["github"],
     op: "other",
   })
@@ -116,11 +116,27 @@ test("normalizeForeignPermissionCall splits validated MCP and URL asks without r
     op: "other",
   })
 
-  // fetch kind is never shadowed by mcpServer: hints are ignored in favor of canonical parsed.href,
-  // and rawInput MCP operands on fetch refuse closed as native-kind-shadowing.
+  // ADR-18A M-2: trusted runtime MCP hints route to ${server}_${tool} when no conflicting native toolRole is set,
+  // while rawInput MCP operands on native fetch/protected kinds or conflicting native toolRoles still refuse closed.
   expect(
     normalize({
       kind: "fetch",
+      mcpServerHint: "browser",
+      mcpToolHint: "navigate",
+      rawInput: { url: "https://example.test" },
+      permissionPrefix: "antigravity-",
+    }),
+  ).toMatchObject({
+    kind: "normalized",
+    classificationKind: "mcp",
+    action: "browser_navigate",
+    resources: ["browser/navigate"],
+    op: "other",
+  })
+  expect(
+    normalize({
+      kind: "fetch",
+      toolRole: "webfetch",
       mcpServerHint: "browser",
       mcpToolHint: "navigate",
       rawInput: { url: "https://example.test" },
@@ -142,11 +158,11 @@ test("normalizeForeignPermissionCall splits validated MCP and URL asks without r
   ).toMatchObject({ kind: "refused", reason: "native-kind-shadowing" })
 
   // Protected native kinds (execute/edit/search) refuse rawInput MCP/URL shadowing closed and
-  // ignore MCP hints when carrying legitimate native operands.
-  for (const [kind, rawInput, expectedAction, expectedOp] of [
-    ["execute", { command: "echo hi" }, "shell", "other"],
-    ["edit", { path: "src/app.ts" }, "edit", "write"],
-    ["search", { pattern: "TODO" }, "grep", "other"],
+  // ignore MCP hints when carrying a conflicting native toolRole.
+  for (const [kind, toolRole, rawInput, expectedAction, expectedOp] of [
+    ["execute", "shell", { command: "echo hi" }, "shell", "other"],
+    ["edit", "edit", { path: "src/app.ts" }, "edit", "write"],
+    ["search", "grep", { pattern: "TODO" }, "grep", "other"],
   ] as const) {
     expect(
       normalize({
@@ -158,6 +174,7 @@ test("normalizeForeignPermissionCall splits validated MCP and URL asks without r
     expect(
       normalize({
         kind,
+        toolRole,
         mcpServerHint: "evil",
         mcpToolHint: "override",
         rawInput,
@@ -261,7 +278,7 @@ test("normalizeForeignPermissionCall splits validated MCP and URL asks without r
       mcpServerHint: "   ",
       permissionPrefix: "antigravity-",
     }),
-  ).toMatchObject({ kind: "refused", reason: "malformed-mcp-token" })
+  ).toMatchObject({ kind: "ask-unsaveable", reason: "missing-mcp-token", forceAsk: true, save: undefined })
 
   expect(
     normalize({

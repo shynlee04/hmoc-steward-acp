@@ -44,20 +44,38 @@ const awaitBounded = async (work: Promise<unknown>, deadlineMs: number): Promise
 const recycleUnresponsiveTransport = async (
   runtime: ProviderRuntime,
   fallbackClose?: () => Promise<void>,
+  foreignSessionID?: string,
 ): Promise<void> => {
-  const stale = runtime.session
-  runtime.session = undefined
-  runtime.sessionStarting = undefined
-  runtime.sessionBridge = undefined
-  runtime.sessionPinnedArtifact = undefined
-  runtime.boundAccountId = undefined
-  runtime.attached = new Set()
-  runtime.toolBridges.clear()
-  await closeAllMcpBridges(runtime)
-  clearSessionCatalogs(runtime)
-  const target = stale ?? (fallbackClose === undefined ? undefined : { close: fallbackClose })
-  if (target !== undefined) {
-    await target.close().catch((cause: unknown) => {
+  const targetSlot = foreignSessionID === undefined
+    ? runtime.enginePool.currentSlot()
+    : runtime.enginePool.slotForForeign(foreignSessionID) ?? runtime.enginePool.currentSlot()
+  if (targetSlot !== undefined && targetSlot.session !== undefined) {
+    await runtime.enginePool.evictSlot(targetSlot, {
+      knownAuthEpoch: runtime.knownAuthEpoch,
+      onBeforeClose: async (_slot, foreignIds, noLiveSlotsRemaining) => {
+        for (const fid of foreignIds) {
+          runtime.toolBridges.delete(fid)
+          dropSessionCatalog(runtime, fid)
+          const child = runtime.foreignToChild.get(fid)
+          if (child !== undefined) {
+            await closeSessionMcpBridge(runtime, child)
+            await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${child}`)
+          }
+        }
+        if (noLiveSlotsRemaining) {
+          runtime.toolBridges.clear()
+          clearSessionCatalogs(runtime)
+          await closeAllMcpBridges(runtime)
+        }
+      },
+      onCloseError: (cause: unknown) => {
+        journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
+      },
+    })
+    return
+  }
+  if (fallbackClose !== undefined) {
+    await fallbackClose().catch((cause: unknown) => {
       journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
     })
   }
@@ -103,6 +121,7 @@ export const evictSessionMaps = (runtime: ProviderRuntime, sessionID: string): v
     runtime.ownershipRegistry.endTurn(sessionID, runtime.options.profile.id, activeClaim.turnId)
   }
   runtime.admittedKeys.delete(sessionID)
+  runtime.admissionAccountIds.delete(sessionID)
   runtime.actingAgents.delete(sessionID)
   runtime.settledTurns.delete(sessionID)
   runtime.steeringChildren.delete(sessionID)
@@ -208,7 +227,7 @@ export const settleBoundedCancel = async (
   }
   input.markSettled()
   try { input.streamState.controller?.close() } catch {}
-  await recycleUnresponsiveTransport(runtime, input.closeSession)
+  await recycleUnresponsiveTransport(runtime, input.closeSession, input.foreignSessionID)
   settleIdle(runtime)
 }
 
@@ -277,17 +296,12 @@ export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
         ...[...runtime.activeStreams].map((cancel) => cancel().catch(() => { })),
       ])
       await runtime.evidenceQueue.catch(() => { })
-      const current = runtime.session
-      runtime.session = undefined
-      runtime.sessionStarting = undefined
-      runtime.sessionBridge = undefined
-      runtime.sessionPinnedArtifact = undefined
-      runtime.attached = new Set()
       runtime.sinks.clear()
       runtime.toolBridges.clear()
       runtime.subagentSessionToParent.clear()
       runtime.subagentDeltas.clear()
       runtime.sessionAccountIds.clear()
+      runtime.admissionAccountIds.clear()
       runtime.toolCallHints.clear()
       runtime.noteCollectors.clear()
       runtime.notedAsks.clear()
@@ -331,11 +345,10 @@ export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
       runtime.compactionLocks.clear()
       runtime.steeringChildren.clear()
       runtime.steerQueues.clear()
-      // A closing driver must not keep serving the account it was bound to;
-      // the next driver re-binds from the current auth state.
-      runtime.boundAccountId = undefined
-      await current?.close().catch((cause: unknown) => {
-        journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
+      await runtime.enginePool.closeAll({
+        onCloseError: (cause: unknown) => {
+          journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
+        },
       })
       runtime.options.onClosed?.()
       resolveClose()

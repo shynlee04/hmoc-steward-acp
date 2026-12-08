@@ -1,9 +1,12 @@
 import type { PermissionRequestParams } from "../../acp"
+import { evaluateGranularDenyPrecedence, isEligibleForGranularDenyPersistence } from "../../core/granular-deny-store"
 import { bindingText } from "../../core/native-binding"
+import { classifyAmbientMcp } from "../../core/permission-mcp"
 import { resolveCrossOsEnv } from "../../cross-os-platform"
 import { type ForeignPermissionOp, decideStagedScope, FOREIGN_ASK_TOKEN_META } from "../foreign-permission"
 import { type NativeAskResult, HostPermissionDeniedError } from "../host-permission"
 import {
+  decideProtectedAnchor,
   type ForeignPermissionSpellings,
   type NativePermissionRule,
   normalizeForeignPermissionCall,
@@ -14,6 +17,7 @@ import { representableActionSave, representableExternalSave } from "./permission
 import {
   type NativeOutcomeDetail,
   driverCloseDetail,
+  granularDenyDetail,
   protectedAnchorDetail,
   hostDenyDetail,
   unknownAgentContextDetail,
@@ -22,6 +26,7 @@ import {
   outageEvidence,
   journalOutage,
   unavailableDetail,
+  userCorrectedDetail,
 } from "./permission-outcomes"
 import { activePermissionTurn, pinnedAskId, settleRequest, gateIdFor } from "./permission-requests"
 import { resolveVerifiedSubagentScope, type SubagentPermissionTarget } from "./permission-router"
@@ -72,6 +77,9 @@ export type PermissionGate = {
   readonly save?: readonly string[]
   readonly op: ForeignPermissionOp
   readonly forceAsk?: boolean
+  readonly anchorPaths?: readonly string[]
+  readonly mcpServer?: string
+  readonly askUnsaveable?: boolean
 }
 
 export type GatePlanResult =
@@ -86,22 +94,25 @@ const planGates = async (
   const env = resolveCrossOsEnv()
   const dialect = runtime.options.profile.dialect
   const routedSessionId = runtime.subagentSessionToParent.get(request.sessionId)?.parentForeignSessionId ?? request.sessionId
-  const toolCallHint =
-    typeof request.toolCall?.toolCallId === "string"
-      ? runtime.toolCallHints.get(routedSessionId)?.get(request.toolCall.toolCallId)
-      : undefined
-  const hintedName = toolCallHint?.toolName
-  const directName =
-    typeof request.toolCall?.name === "string" && request.toolCall.name.trim() !== ""
-      ? request.toolCall.name
-      : undefined
-  const foreignName = dialect.updateMeta?.({ _meta: request.toolCall?._meta })?.toolName ?? directName ?? hintedName
-  const nameHints = foreignName !== undefined
-    ? dialect.toolFacts?.({ name: foreignName, kind: request.toolCall?.kind, title: request.toolCall?.title, rawInput: {} })
+  const toolCallHint = typeof request.toolCall?.toolCallId === "string"
+    ? runtime.toolCallHints.get(routedSessionId)?.get(request.toolCall.toolCallId)
+    : undefined
+  const directName = typeof request.toolCall?.name === "string" && request.toolCall.name.trim() !== ""
+    ? request.toolCall.name
+    : undefined
+  const meta = dialect.updateMeta?.({ _meta: request.toolCall?._meta })
+  const foreignName = meta?.toolName ?? directName ?? toolCallHint?.toolName
+  const nameHints = foreignName !== undefined || request.toolCall?.rawInput !== undefined
+    ? dialect.toolFacts?.({
+        ...(foreignName === undefined ? {} : { name: foreignName }),
+        kind: request.toolCall?.kind,
+        title: request.toolCall?.title,
+        rawInput: request.toolCall?.rawInput,
+      })
     : undefined
   const toolRole = (foreignName === undefined ? undefined : dialect.toolRole?.(foreignName)) ?? nameHints?.toolRole
-  const mcpServerHint = toolCallHint?.mcpServer ?? nameHints?.mcpServer
-  const mcpToolHint = toolCallHint?.mcpTool ?? nameHints?.mcpTool
+  const mcpServerHint = toolCallHint?.mcpServer ?? meta?.mcpServer ?? nameHints?.mcpServer
+  const mcpToolHint = toolCallHint?.mcpTool ?? meta?.mcpTool ?? nameHints?.mcpTool
   const normalized = normalizeForeignPermissionCall({
     toolCallId: request.toolCall?.toolCallId,
     ...(foreignName === undefined ? {} : { name: foreignName }),
@@ -120,9 +131,7 @@ const planGates = async (
     rules: liveRules,
     spellings: GATE_SPELLINGS,
   })
-  if (normalized.kind === "refused") {
-    return { kind: "refused", reason: "malformed-operand", detail: normalized.detail }
-  }
+  if (normalized.kind === "refused") return { kind: "refused", reason: "malformed-operand", detail: normalized.detail }
   const external: string[] = []
   const externalDirs: string[] = []
   for (const ext of normalized.externalPaths) {
@@ -131,61 +140,51 @@ const planGates = async (
     external.push(slash(join(extDir, "*")))
   }
   const plan: PermissionGate[] = []
+  const externalAnchorPaths = [...new Set(normalized.externalPaths.map((ext) => ext.absolute))]
   if (normalized.kind === "ask-unsaveable") {
     if (external.length > 0) {
       plan.push({
-        slug: "external_directory",
-        action: "external_directory",
-        resources: [...new Set(external)],
-        op: "other",
-        forceAsk: true,
+        slug: "external_directory", action: "external_directory", resources: [...new Set(external)], op: "other", forceAsk: true, askUnsaveable: true,
+        ...(externalAnchorPaths.length > 0 ? { anchorPaths: externalAnchorPaths } : {}),
       })
     }
     plan.push({
-      slug: "action",
-      action: normalized.action,
-      op: "other",
-      resources: normalized.resources,
-      forceAsk: true,
+      slug: "action", action: normalized.action, op: "other", resources: normalized.resources, forceAsk: true, askUnsaveable: true,
+      ...(normalized.anchorPaths === undefined ? {} : { anchorPaths: normalized.anchorPaths }),
     })
     return { kind: "planned", gates: plan }
   }
   if (external.length > 0) {
-    const extSave = representableExternalSave([...new Set(externalDirs)], env.platform)
+    const extSave = normalized.askUnsaveable === true ? undefined : representableExternalSave([...new Set(externalDirs)], env.platform)
     plan.push({
-      slug: "external_directory",
-      action: "external_directory",
-      resources: [...new Set(external)],
+      slug: "external_directory", action: "external_directory", resources: [...new Set(external)],
       ...(extSave === undefined ? {} : { save: extSave }),
+      ...(normalized.askUnsaveable === true ? { forceAsk: true, askUnsaveable: true } : {}),
+      ...(externalAnchorPaths.length > 0 ? { anchorPaths: externalAnchorPaths } : {}),
       op: normalized.op,
     })
   }
-  const actionSave = representableActionSave({
-    action: normalized.action,
-    kind: normalized.classificationKind,
-    resources: normalized.resources,
-    rawResources: normalized.rawResources,
-    isFallback: normalized.isFallback,
-    hasPatternOrQuery: normalized.hasPatternOrQuery,
-    platform: env.platform,
-  })
+  const actionSave = normalized.forceAsk === true || normalized.askUnsaveable === true
+    ? undefined
+    : representableActionSave({
+        action: normalized.action, kind: normalized.classificationKind, resources: normalized.resources,
+        rawResources: normalized.rawResources, isFallback: normalized.isFallback, hasPatternOrQuery: normalized.hasPatternOrQuery, platform: env.platform,
+      })
   plan.push({
-    slug: "action",
-    action: normalized.action,
-    op: normalized.op,
-    resources: normalized.resources,
+    slug: "action", action: normalized.action, op: normalized.op, resources: normalized.resources,
     ...(actionSave === undefined ? {} : { save: actionSave }),
+    ...(normalized.forceAsk === true ? { forceAsk: true } : {}),
+    ...(normalized.askUnsaveable === true ? { askUnsaveable: true } : {}),
+    ...(normalized.anchorPaths === undefined ? {} : { anchorPaths: normalized.anchorPaths }),
+    ...(normalized.mcpServer === undefined ? {} : { mcpServer: normalized.mcpServer }),
   })
   return { kind: "planned", gates: plan }
 }
 
 const gateFloorDecision = (runtime: ProviderRuntime, gate: PermissionGate, rules: readonly NativePermissionRule[]) =>
   decideStagedScope({
-    rules,
-    floor: runtime.permissionFloor,
-    action: gate.action,
-    op: gate.op,
-    resources: gate.resources,
+    rules, floor: runtime.permissionFloor, action: gate.action, op: gate.op, resources: gate.resources,
+    ...(gate.anchorPaths === undefined ? {} : { anchorPaths: gate.anchorPaths }),
   })
 
 const allowReasonFor = (runtime: ProviderRuntime, gate: PermissionGate, rules: readonly NativePermissionRule[]): string => {
@@ -306,38 +305,59 @@ export const runGates = (
         }
       }
       let allGatesExplicitAlways = plan.length > 0
+      const activeAccountId = runtime.sessionAccountIds.has(routedSessionId)
+        ? runtime.sessionAccountIds.get(routedSessionId)
+        : runtime.boundAccountId
       for (const gate of plan) {
         if (stopIfTurnDisarmed()) return
         const pending = runtime.pendingByRequest.get(key)
         if (pending === undefined) return
+        if (gate.slug === "action" && gate.resources.length === 1) {
+          const resource = gate.resources[0]!
+          const matchedDeny = await runtime.granularDenies.match({ harnessId: runtime.options.profile.id, projectRoot: runtime.options.cwd, accountId: activeAccountId, action: gate.action, resource })
+          if (stopIfTurnDisarmed()) return
+          const denyEval = evaluateGranularDenyPrecedence({ rules: liveRules, action: gate.action, resource, matchedDeny, platform: runtime.crossOsEnv.platform })
+          if (denyEval.kind === "granular-deny") {
+            settleRequest(runtime, key, "reject", granularDenyDetail(runtime, gate.action, resource, toolCall))
+            return
+          }
+        }
+        const anchorDecision = decideProtectedAnchor({
+          rules: liveRules, floor: runtime.permissionFloor,
+          action: gate.slug === "external_directory" ? (gate.op === "read" ? "read" : "edit") : gate.action,
+          resources: gate.resources,
+          ...(gate.anchorPaths === undefined ? {} : { anchorPaths: gate.anchorPaths }),
+        })
+        const anchorSuppressesSave = anchorDecision?.effect === "ask" || anchorDecision?.effect === "deny"
+        const anchorForcesAsk = anchorDecision?.effect === "ask"
+        let ambientMcp = false
+        let ambientForceAsk = false
+        if (gate.slug === "action" && gate.mcpServer !== undefined) {
+          const hostMcpServers = await runtime.options.listHostMcpServers?.().catch(() => undefined)
+          if (stopIfTurnDisarmed()) return
+          const ambient = classifyAmbientMcp({ action: gate.action, mcpServer: gate.mcpServer, hostMcpServers, rules: liveRules, resources: gate.resources, platform: runtime.crossOsEnv.platform })
+          ambientMcp = ambient.ambient
+          ambientForceAsk = ambient.forceAsk
+        }
         const fallbackDecision = isSubagentFallback ? gateFloorDecision(runtime, gate, liveRules) : undefined
-        const effectiveSave = isSubagentFallback ? undefined : gate.save
-        const fallbackRequiresInteractive =
-          isSubagentFallback && (gate.forceAsk === true || fallbackDecision?.effect !== "allow")
-        const stageForceAsk = gate.forceAsk === true || fallbackRequiresInteractive
+        const effectiveSave = isSubagentFallback || anchorSuppressesSave ? undefined : gate.save
+        const fallbackRequiresInteractive = isSubagentFallback && (gate.forceAsk === true || anchorForcesAsk || ambientForceAsk || fallbackDecision?.effect !== "allow")
+        const stageForceAsk = gate.forceAsk === true || anchorForcesAsk || ambientForceAsk || fallbackRequiresInteractive
         const gateId = gateIdFor(`${key}:${pending.identity}`, gate.slug, turnId)
         const gateReply = new Promise<{ readonly reply: "once" | "always" | "reject"; readonly source: "user" | "policy" }>((resolveReply) => {
           pending.gateWaiters.set(gateId, resolveReply)
         })
         runtime.pendingByGate.set(gateId, key)
         const token = bridge.stage?.({
-          sessionID: childSessionID,
-          agent: actingAgent,
-          action: gate.action,
-          resources: gate.resources,
-          op: gate.op,
-          rules: liveRules,
+          sessionID: childSessionID, agent: actingAgent, action: gate.action, resources: gate.resources, op: gate.op, rules: liveRules,
+          ...(gate.anchorPaths === undefined ? {} : { anchorPaths: gate.anchorPaths }),
           ...(isSubagentFallback ? { enforceStagedScope: true } : {}),
           ...(stageForceAsk ? { forceAsk: true } : {}),
         })
         let result: NativeAskResult
         try {
           result = await bridge.ask({
-            id: gateId,
-            sessionID: childSessionID,
-            agent: actingAgent,
-            action: gate.action,
-            resources: gate.resources,
+            id: gateId, sessionID: childSessionID, agent: actingAgent, action: gate.action, resources: gate.resources,
             ...(effectiveSave === undefined ? {} : { save: effectiveSave }),
             metadata: {
               [`${runtime.options.profile.observation.metaKey}.bridge`]: "native-delegation",
@@ -345,6 +365,7 @@ export const runGates = (
               [`${runtime.options.profile.observation.metaKey}.toolCallId`]: toolCall,
               [`${runtime.options.profile.observation.metaKey}.title`]: request.toolCall?.title ?? "",
               [`${runtime.options.profile.observation.metaKey}.gate`]: gate.slug,
+              ...(ambientMcp ? { "hmoc.ambientMcp": true } : {}),
               ...(token === undefined ? {} : { [FOREIGN_ASK_TOKEN_META]: token }),
               ...(securityWarnings.length === 0 ? {} : { [`${metaKey}.securityWarnings`]: securityWarnings }),
             },
@@ -404,8 +425,24 @@ export const runGates = (
           return
         }
         if (verdict === "reject") {
-          const detail = resolved.source !== "user" ? denyDetailFor(runtime, gate, toolCall, liveRules) : undefined
-          settleRequest(runtime, key, "reject", detail)
+          if (result.kind === "decided" && (result.corrected === true || (typeof result.feedback === "string" && result.feedback.trim() !== ""))) {
+            settleRequest(runtime, key, "reject", userCorrectedDetail(runtime, gate.action, gate.resources, toolCall, result.feedback))
+            return
+          }
+          if (resolved.source === "user") {
+            if (isEligibleForGranularDenyPersistence({
+              policy: runtime.granularDenies.policy, slug: gate.slug, resources: gate.resources,
+              ...(gate.askUnsaveable ? { askUnsaveable: true } : {}), corrected: false, declineSource: "user",
+            })) {
+              await runtime.granularDenies.record({
+                harnessId: runtime.options.profile.id, projectRoot: runtime.options.cwd,
+                accountId: activeAccountId, action: gate.action, resource: gate.resources[0]!,
+              }).catch(() => {})
+            }
+            settleRequest(runtime, key, "reject", undefined)
+            return
+          }
+          settleRequest(runtime, key, "reject", denyDetailFor(runtime, gate, toolCall, liveRules))
           return
         }
         const gateExplicitAlways =

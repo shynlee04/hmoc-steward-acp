@@ -11,6 +11,7 @@ import type { CanonicalHarnessSession, OwnedTrajectoryBinding } from "../provide
 import { recordCatalogObservation } from "./catalog-evidence"
 import { dropSessionCatalog, journalDriftVerdict, learnSession } from "./catalog-state"
 import { initConfigWrite } from "./creation-settings"
+import { markAccountAuthVerified, notifyAuthEpochAdvance } from "./engine-auth"
 import { unwrapBridge, type RuntimeServingSession } from "./engine-session"
 import { journal } from "./journal"
 import { closeSessionMcpBridge, openRuntimeSessionMcpBridge } from "./mcp-bridge-session"
@@ -76,6 +77,19 @@ const liveCatalogSnapshotOf = (
   }
 }
 
+const resolveAccountSlot = (
+  runtime: ProviderRuntime,
+  accountId: string | undefined,
+  session?: object,
+) => {
+  const bySession = runtime.enginePool.slotForSession(session)
+  if (bySession !== undefined) return bySession
+  const byAccount = runtime.enginePool.peekSlot(accountId)
+  if (byAccount !== undefined) return byAccount
+  const current = runtime.enginePool.currentSlot()
+  return current?.accountId === accountId ? current : undefined
+}
+
 export async function attachForeignSession(
   input: AttachForeignSessionInput,
 ): Promise<AttachForeignSessionResult> {
@@ -123,7 +137,8 @@ export async function attachForeignSession(
   }
   if (claimOwner === undefined) runtime.foreignToChild.set(foreignSessionID, sessionID)
 
-  const session = input.session ?? runtime.session
+  const owningSlot = resolveAccountSlot(runtime, binding.accountId, input.session)
+  const session = input.session ?? owningSlot?.session
   if (session === undefined) {
     return {
       kind: "error",
@@ -181,22 +196,28 @@ export async function attachForeignSession(
   if (sink !== undefined) runtime.sinks.set(foreignSessionID, sink)
   let loaded: LoadSessionResult
   try {
-    const resumed =
-      "resumeSession" in session && typeof session.resumeSession === "function"
-        ? await session.resumeSession(hostSessionId, foreignSessionID, runtime.options.cwd, attachInput)
-        : unwrapBridge(
-            await runtime.sessionBridge!.resumeSession({
-              hostSessionId,
-              cwd: runtime.options.cwd,
-              request: {
-                sessionId: foreignSessionID,
-                cwd: runtime.options.cwd,
-                ...(effectiveMcpServers === undefined ? {} : { mcpServers: effectiveMcpServers }),
-                ...(promptForMeta === undefined ? {} : { systemPrompt: promptForMeta }),
-              },
-              ...(attachInput === undefined ? {} : { input: attachInput }),
-            }),
-          )
+    let resumed: { readonly observation?: LoadSessionResult }
+    if ("resumeSession" in session && typeof session.resumeSession === "function") {
+      resumed = await session.resumeSession(hostSessionId, foreignSessionID, runtime.options.cwd, attachInput)
+    } else {
+      const resumeBridge = owningSlot?.sessionBridge
+      if (resumeBridge === undefined) {
+        throw new Error(`native delegation: no serving session bridge available to attach foreign session ${foreignSessionID}`)
+      }
+      resumed = unwrapBridge(
+        await resumeBridge.resumeSession({
+          hostSessionId,
+          cwd: runtime.options.cwd,
+          request: {
+            sessionId: foreignSessionID,
+            cwd: runtime.options.cwd,
+            ...(effectiveMcpServers === undefined ? {} : { mcpServers: effectiveMcpServers }),
+            ...(promptForMeta === undefined ? {} : { systemPrompt: promptForMeta }),
+          },
+          ...(attachInput === undefined ? {} : { input: attachInput }),
+        }),
+      )
+    }
     loaded = resumed.observation ?? {}
   } catch (error) {
     await closeOpenedMcp()
@@ -243,13 +264,17 @@ export async function attachForeignSession(
       return { kind: "replay-rejected", reason: replayCheck.reason }
     }
   }
-  runtime.attached.add(foreignSessionID)
+  const activeSlot = resolveAccountSlot(runtime, binding.accountId, input.session)
+  if (activeSlot !== undefined) runtime.enginePool.attachForeign(activeSlot, foreignSessionID)
+  else runtime.attached.add(foreignSessionID)
+  const verifiedEpoch = await markAccountAuthVerified(runtime, binding.accountId)
+  if (verifiedEpoch !== undefined) await notifyAuthEpochAdvance(runtime, verifiedEpoch)
 
   const frozen = frozenCreationSettings(currentSettingsView(binding))
   let verdict: ContinuationDriftVerdict | undefined
   try {
-    const bridge = runtime.sessionBridge
-    const serving = runtime.session
+    const bridge = activeSlot?.sessionBridge
+    const serving = activeSlot?.session
     const writeSession = {
       provenance: session.provenance,
       setConfigOption: (targetHost: string, request: CanonicalSetConfigOptionRequest, context?: ConfigWriteContext) =>
@@ -265,7 +290,7 @@ export async function attachForeignSession(
       }
       const { facet, target } = decision
       const live = catalog?.[facet]
-      if (live === undefined || written.has(facet) || bridge === undefined || serving?.alive !== true || runtime.session !== serving) {
+      if (live === undefined || written.has(facet) || bridge === undefined || serving?.alive !== true || activeSlot?.session !== serving) {
         verdict = evaluateResumeVerdict(frozen, catalog)
         break
       }
@@ -291,7 +316,7 @@ export async function attachForeignSession(
     else if (verdict.kind === "unconfirmed") runtime.unconfirmedForeign.set(foreignSessionID, verdict)
     journalDriftVerdict(runtime, input.driftJournalTag ?? "load", foreignSessionID, sessionID, verdict, binding.turn)
   } catch (error) {
-    runtime.attached.delete(foreignSessionID)
+    runtime.enginePool.detachForeign(foreignSessionID)
     await closeOpenedMcp()
     return { kind: "error", error }
   }

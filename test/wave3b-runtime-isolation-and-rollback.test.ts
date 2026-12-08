@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { testToken } from "./support/test-tokens"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -359,6 +360,9 @@ describe("ADR-15D default-CLI runtime isolation", () => {
     expect(resumedRow.binding.foreignSessionID).toBe("devin-resumed-fsub")
     expect(resumedRow.binding.accountId).toBe("acct-work")
 
+    // ADR-18C A-1: continuing ses_default_bound while acct-work is active rotates fresh onto acct-work
+    // when verified history is supplied; clearing active auth keeps default-CLI continuation on undefined.
+    store.rows.delete("auth-state/devin")
     expect(errorMessage(await collectStream(driver, {
       sessionID: "ses_default_bound", kind: "primary", model: "swe-2-high",
       prompt: [userMsg("turn 1"), userMsg("turn 2")], ids: ["msg_t1", "msg_t2"],
@@ -418,7 +422,7 @@ describe("ADR-15D default-CLI runtime isolation", () => {
     runtime.mcpBridges.set("ses_recycle", {
       url: "http://127.0.0.1:1/mcp",
       port: 1,
-      token: "test-token",
+      token: testToken("test", "-token"),
       mcpServerEntry: { type: "http", name: "hmoc-test", url: "http://127.0.0.1:1/mcp" },
       close: async () => {
         catalogSizeDuringBridgeClose = runtime.sessionCatalogs.size

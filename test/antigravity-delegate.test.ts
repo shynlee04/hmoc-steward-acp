@@ -1509,7 +1509,13 @@ describe("MH-02 antigravity harness", () => {
       ["agy-unknown-std", "antigravity-observation", true],
     ])
     expect(JSON.parse(toolCalls[0]!.input)).toEqual({ path: "/repo/src/acp.ts", offset: 10, limit: 11 })
-    expect(JSON.parse(toolCalls[1]!.input)).toEqual({ kind: "custom_agy_tool", target: "/repo/README.md" })
+    expect(JSON.parse(toolCalls[1]!.input)).toEqual({
+      kind: "custom_agy_tool",
+      target: "/repo/README.md",
+      name: "custom_agy_tool",
+      description: "custom_agy_tool: /repo/README.md",
+      path: "/repo/README.md",
+    })
     expect(toolResults.map((part) => [part.toolCallId, part.toolName, part.result])).toEqual([
       ["agy-read-std", "read", { type: "text", value: "file contents" }],
       ["agy-unknown-std", "antigravity-observation", { type: "text", value: "custom done" }],
@@ -1729,6 +1735,9 @@ describe("MH-02 antigravity harness", () => {
       ["agy-edit-incomplete", "antigravity-observation", {
         kind: "edit_file",
         target: "/repo/src/incomplete.ts",
+        name: "edit_file",
+        description: "edit_file: /repo/src/incomplete.ts",
+        path: "/repo/src/incomplete.ts",
       }],
     ])
 

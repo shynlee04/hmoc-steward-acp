@@ -6,7 +6,7 @@ This tutorial takes you from an OpenCode V2 installation to your first turn with
 
 ## 1. Check prerequisites per Harness
 
-You need OpenCode V2 on `PATH` (or `~/.opencode/bin/opencode`) matching the `@opencode/plugin` peer range `>=2.1.4 <3` (baseline `2.4.5`). OpenCode V1 hosts cannot load this plugin. Run `npx hmoc-steward-acp --check` to inspect OpenCode V2 and your available Harness executables without writing any configuration files, or `npx hmoc-steward-acp --diagnostics` for a redacted environment summary.
+You need OpenCode V2 on `PATH` (or `~/.opencode/bin/opencode`) matching the `@opencode/plugin` peer range `>=2.1.4 <3` (baseline `2.4.6`). OpenCode V1 hosts cannot load this plugin. Run `npx hmoc-steward-acp --check` to inspect OpenCode V2 and your available Harness executables without writing any configuration files, or `npx hmoc-steward-acp --diagnostics` for a redacted environment summary.
 
 You can use any subset of the five active Harnesses across macOS, Linux, WSL, and Windows:
 
@@ -14,9 +14,9 @@ You can use any subset of the five active Harnesses across macOS, Linux, WSL, an
 |---|---|---|---|
 | **Devin** | `devin` | `harnesses.devin.bin`, `DEVIN_BIN`, then `devin` on `PATH` or standard install locations (`devin acp`) | `devin auth login` |
 | **Antigravity** | `antigravity` | `AGY_ACP_BIN`, `harnesses.antigravity.bin`, `agy` on `PATH` or standard home locations (`agy acp`), then verified managed `agy_acp_server.par` (macOS) or `agy_acp_server.exe` (Windows) `1.4.3` fallback when `agy` is absent (Linux offers a `1.5.2` archive-only download without measured member digests; set `AGY_ACP_BIN` or `harnesses.antigravity.bin` there) | Antigravity CLI login, ACP `authenticate`, `/connect`, or `GEMINI_API_KEY` |
-| **Claude Agent ACP** | `claude-acp` | `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `harnesses["claude-acp"].bin`, `claude-agent-acp` on `PATH` or `~/.local/bin/claude-agent-acp`, or pinned `npx -y @agentclientprotocol/claude-agent-acp@0.115.0` | `claude auth login` or harness-scoped `ANTHROPIC_API_KEY` |
+| **Claude Agent ACP** | `claude-acp` | `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `harnesses["claude-acp"].bin`, `claude-agent-acp` on `PATH` or `~/.local/bin/claude-agent-acp`, or pinned `npx -y @agentclientprotocol/claude-agent-acp@0.115.1` | `claude auth login` or harness-scoped `ANTHROPIC_API_KEY` |
 | **Cursor / Grok Build** | `cursor` | `CURSOR_AGENT_BIN` / `GROK_AGENT_BIN`, `harnesses.cursor.bin` (aliases `harnesses["grok-build"]`, `harnesses.grok`), then verified local `cursor-agent`, `agent`, `grok`, or `~/.grok/bin/agent-host` launched in ACP mode (`2026.12.04` / unified Grok Build, no unverified auto-download) | `grok login`, `cursor-agent login`, or harness-scoped `XAI_API_KEY` / `CURSOR_API_KEY` |
-| **GitHub Copilot** | `github-copilot-acp` | `COPILOT_ACP_BIN`, `harnesses["github-copilot"].bin`, then local `copilot --acp` or pinned `npx` (`@github/copilot@1.0.121`, or `@github/copilot-language-server@1.577.0` with `runtimeVariant: "language-server"`) | GitHub Copilot OAuth or harness-scoped `COPILOT_GITHUB_TOKEN` / `GITHUB_TOKEN` |
+| **GitHub Copilot** | `github-copilot-acp` | `COPILOT_ACP_BIN`, `harnesses["github-copilot"].bin`, then local `copilot --acp` or pinned `npx` (`@github/copilot@1.0.122`, or `@github/copilot-language-server@1.578.0` with `runtimeVariant: "language-server"`) | GitHub Copilot OAuth or harness-scoped `COPILOT_GITHUB_TOKEN` / `GITHUB_TOKEN` |
 
 Three rules govern executable detection:
 
@@ -26,10 +26,10 @@ Three rules govern executable detection:
 
 ## 2. Install hmoc-steward-acp
 
-Documentation for `0.7.2`. Install the plugin globally through OpenCode:
+Documentation for `0.7.3`. Install the plugin globally through OpenCode:
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.7.2
+opencode plugin add hmoc-steward-acp@0.7.3
 ```
 
 Alternatively, run the shipped installer to check OpenCode V2 and Harness availability and wire `opencode.json` automatically:
@@ -42,7 +42,7 @@ npx hmoc-steward-acp --diagnostics   # redacted diagnostic report (add --json fo
 npx hmoc-steward-acp --force         # wire opencode.json even if no Harness CLI is installed yet
 ```
 
-For manual project-only installation, add `"hmoc-steward-acp@0.7.2"` to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older package entry instead of adding a duplicate.
+For manual project-only installation, add `"hmoc-steward-acp@0.7.3"` to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older package entry instead of adding a duplicate.
 
 ## 3. Run first turns with free opencode/big-pickle
 
@@ -58,7 +58,7 @@ At plugin load, before your first prompt, `hmoc-steward-acp` runs a bounded star
 1. Open the model picker in the OpenCode TUI or Desktop GUI.
 2. Select `devin`, `antigravity`, `claude-acp`, `cursor`, or `github-copilot-acp`, then pick a model (for example `devin/swe-2-high`, `antigravity/<model>`, `claude-acp/<model>`, `cursor/<model>`, or `github-copilot-acp/<model>`).
 3. When a model advertises effort choices, pick a variant such as `devin/swe-2-high#max`.
-4. To leave the concrete model choice to the foreign session, pick `nd-delegate` (the **Foreign-default route**). When an authenticated Free account—such as Free GitHub Copilot `1.0.121`—opens a valid session without listing explicit models, `nd-delegate` displays as **"Auto / Account default"**.
+4. To leave the concrete model choice to the foreign session, pick `nd-delegate` (the **Foreign-default route**). When an authenticated Free account—such as Free GitHub Copilot `1.0.122`—opens a valid session without listing explicit models, `nd-delegate` displays as **"Auto / Account default"**.
 
 Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip startup discovery for one process.
 

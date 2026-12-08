@@ -28,6 +28,7 @@ import type { EngineFsTakeoverEvidence } from "../engine-launch"
 import type { NativeFsAssertInput } from "../opencode/native-fs"
 import type { WorkspaceGuard } from "../opencode/workspace-guard"
 import type { HostFormBridge } from "../opencode/form-bridge"
+import type { GranularDenyStore } from "../opencode/granular-deny-kv"
 import { historicalOwnerOf, RUNTIME_PROFILES, type HarnessProfile } from "../harness-profile"
 import type { BridgeContinuationIdentity, BridgeContinuationRead } from "../opencode/bridge/request"
 
@@ -362,6 +363,8 @@ export interface NativeRegistrationDeps {
   readonly assertPermission?: (input: NativeFsAssertInput) => Promise<void>
   readonly workspaceGuard?: WorkspaceGuard
   readonly permissionBridge?: NativePermissionBridge
+  readonly granularDenyStore?: GranularDenyStore
+  readonly listHostMcpServers?: () => Promise<readonly string[] | undefined>
   readonly formBridge?: HostFormBridge
   readonly bridgeJournal?: (entry: Record<string, unknown>) => void
   readonly selectionJournal?: (entry: Record<string, unknown>) => void
@@ -376,6 +379,11 @@ export interface NativeRegistrationDeps {
   readonly cellToken?: object
   readonly cellDeps?: DispatchCellDeps
   readonly authEpochSink?: (harnessId: string, authEpoch: number) => void | Promise<void>
+  readonly onAccountAuthStatus?: (
+    harnessId: string,
+    accountId: string,
+    status: { readonly status: "needs_auth"; readonly message: string } | undefined,
+  ) => void | Promise<void>
   readonly foreignCoverage?: NativeForeignCoverage
   readonly detachedChildWatcher?: DetachedSubagentWatcherFactory
   readonly catalog?: CatalogPublishDeps["catalog"]
@@ -499,6 +507,8 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
     ...(assertPermission === undefined ? {} : { assertPermission }),
     ...(deps.workspaceGuard === undefined ? {} : { workspaceGuard: deps.workspaceGuard }),
     ...(deps.permissionBridge === undefined ? {} : { permissionBridge: deps.permissionBridge }),
+    ...(deps.granularDenyStore === undefined ? {} : { granularDenyStore: deps.granularDenyStore }),
+    ...(deps.listHostMcpServers === undefined ? {} : { listHostMcpServers: deps.listHostMcpServers }),
     ...(deps.subagentPort === undefined ? {} : { subagentPort: deps.subagentPort }),
     ...(deps.formBridge === undefined ? {} : { formBridge: deps.formBridge }),
     ...(deps.bridgeJournal === undefined ? {} : { bridgeJournal: deps.bridgeJournal }),
@@ -545,6 +555,7 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
     onQuiescent: cell.noteQuiescence,
     onClosed: () => cell.forget(cellToken),
     onCatalogObservation: catalogPublisher.observe,
+    ...(deps.onAccountAuthStatus === undefined ? {} : { onAccountAuthStatus: deps.onAccountAuthStatus }),
   }
   if (resolveBridge !== undefined) {
     Object.defineProperty(driverOptions, "bridge", {

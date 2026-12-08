@@ -6,6 +6,7 @@ import {
   type ProviderAccountView,
   type ProviderBridgeMode,
   type ProviderEnvScope,
+  type ProviderPermissionDenyView,
   type ProviderScope,
   type ProviderSummaryView,
 } from "../protocol/provider-rpc"
@@ -17,6 +18,8 @@ import {
 } from "../protocol/provider-ui-format"
 
 export { formatRelativeChecked }
+
+const EMPTY_DENIES: readonly ProviderPermissionDenyView[] = []
 
 const bindRpc = (client: Plugin.Context["client"]) => client.rpc(STEWARD_PROVIDER_RPC)
 export type StewardProviderRpcClient = ReturnType<typeof bindRpc>
@@ -33,6 +36,7 @@ export type PendingTuiAuth = {
   readonly url?: string
   readonly instructions?: string
   readonly command?: readonly string[]
+  readonly copyCommand?: string
 }
 
 const projectDirectoryFor = (ctx: Plugin.Context): string | undefined => {
@@ -140,6 +144,7 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
     )
     const [notice, setNotice] = createSignal<ProvidersNotice | undefined>(undefined)
     const [pendingAuth, setPendingAuth] = createSignal<PendingTuiAuth | undefined>(undefined)
+    const [permissionDenies, setPermissionDenies] = createSignal<readonly ProviderPermissionDenyView[]>([])
 
     const selectedProvider = createMemo<ProviderSummaryView | undefined>(() => {
       const list = providers()
@@ -174,6 +179,10 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
         setHostLabel(res.hostLabel)
         setLastCheckedAt(res.lastCheckedAt)
         setProviders(res.providers)
+        if (typeof rpc["providers.permissions.listDenies"] === "function") {
+          const denyRes = await rpc["providers.permissions.listDenies"]({}).catch(() => ({ denies: EMPTY_DENIES }))
+          if (!disposed && seq === refreshSeq) setPermissionDenies(denyRes.denies)
+        }
         if (res.providers.length > 0 && !res.providers.some((p) => p.harnessId === selectedHarnessId())) {
           setSelectedHarnessId(res.providers[0]!.harnessId)
         }
@@ -418,10 +427,31 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
     }
 
     const startOAuthSignIn = async (p: ProviderSummaryView): Promise<void> => {
+      let label: string | undefined
+      let isolatedProfile: boolean | undefined
+      if (p.authKind !== "oauth-personal") {
+        const rawLabel = await ctx.ui.dialog.prompt({
+          title: `${p.displayName} — Account label (optional)`,
+          placeholder: "e.g. Work or Personal",
+        })
+        if (disposed) return
+        if (rawLabel !== undefined && rawLabel.trim() !== "") label = rawLabel.trim()
+        const isoChoice = await ctx.ui.dialog.select<boolean>({
+          title: `${p.displayName} — CLI credential directory mode`,
+          options: [
+            { title: "Isolated per-account directory", value: true, description: "Dedicated config dir per account (recommended)" },
+            { title: "Shared global CLI profile", value: false, description: "Reuse default system CLI profile" },
+          ],
+        })
+        if (disposed || isoChoice === undefined) return
+        isolatedProfile = isoChoice
+      }
       await runAction(async (client) => {
         const started = await client["providers.auth.start"]({
           harnessId: p.harnessId,
           ...(p.authKind === "oauth-personal" ? { methodId: "oauth-personal" } : {}),
+          ...(label === undefined ? {} : { label }),
+          ...(isolatedProfile === undefined ? {} : { isolatedProfile }),
         })
         if (disposed) return
         if (started.status === "signed-in") {
@@ -437,6 +467,7 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
           ...(started.url === undefined ? {} : { url: started.url }),
           ...(started.instructions === undefined ? {} : { instructions: started.instructions }),
           ...(started.command === undefined ? {} : { command: started.command }),
+          ...(started.copyCommand === undefined ? {} : { copyCommand: started.copyCommand }),
         })
         setNotice({
           kind: "info",
@@ -448,6 +479,20 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
     }
 
     const saveApiKey = async (p: ProviderSummaryView): Promise<void> => {
+      const rawLabel = await ctx.ui.dialog.prompt({
+        title: `${p.displayName} — Account label (optional)`,
+        placeholder: "e.g. Work API key",
+      })
+      if (disposed) return
+      const label = rawLabel !== undefined && rawLabel.trim() !== "" ? rawLabel.trim() : undefined
+      const isolatedProfile = await ctx.ui.dialog.select<boolean>({
+        title: `${p.displayName} — CLI credential directory mode`,
+        options: [
+          { title: "Isolated per-account directory", value: true, description: "Mount a dedicated config directory per account" },
+          { title: "Shared global CLI profile", value: false, description: "Use default CLI directory with scoped API key" },
+        ],
+      })
+      if (disposed || isolatedProfile === undefined) return
       const apiKey = await ctx.ui.dialog.prompt({
         title: `${p.displayName} — Harness API key`,
         description: "Stored separately as a secret and never returned to the app.",
@@ -455,7 +500,13 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       })
       if (disposed || apiKey === undefined || apiKey.trim() === "") return
       await runAction(async (client) => {
-        await client["providers.auth.start"]({ harnessId: p.harnessId, methodId: "api-key", apiKey: apiKey.trim() })
+        await client["providers.auth.start"]({
+          harnessId: p.harnessId,
+          methodId: "api-key",
+          apiKey: apiKey.trim(),
+          ...(label === undefined ? {} : { label }),
+          isolatedProfile,
+        })
         if (disposed) return
         setPendingAuth(undefined)
         setNotice({ kind: "success", text: `API key saved for ${p.displayName}.` })
@@ -679,6 +730,50 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       })
     }
 
+    const managePermissionDenies = async (): Promise<void> => {
+      const p = selectedProvider()
+      if (disposed || p === undefined || rpc === undefined) return
+      await withPromptFlow(async () => {
+        const listed = typeof rpc["providers.permissions.listDenies"] === "function"
+          ? await rpc["providers.permissions.listDenies"]({ harnessId: p.harnessId }).catch(() => ({ denies: EMPTY_DENIES }))
+          : { denies: EMPTY_DENIES }
+        if (disposed) return
+        const entries = listed.denies
+        if (entries.length === 0) {
+          setNotice({ kind: "info", text: `No saved permission denies for ${p.displayName}.` })
+          return
+        }
+        type DenyAction = { readonly kind: "clear-one"; readonly id: string } | { readonly kind: "clear-all" }
+        const choice = await ctx.ui.dialog.select<DenyAction>({
+          title: `${p.displayName} — Saved permission denies (${entries.length})`,
+          options: [
+            ...entries.map((d) => ({
+              title: `Clear ${d.action}: ${d.resource}`,
+              value: { kind: "clear-one" as const, id: d.id },
+              description: `${d.accountId} · ${d.projectRoot}`,
+            })),
+            { title: `Clear all denies for ${p.displayName}`, value: { kind: "clear-all" as const }, description: `Remove all ${entries.length} saved deny rule(s)` },
+          ],
+        })
+        if (disposed || choice === undefined) return
+        if (choice.kind === "clear-all") {
+          await runAction(async (client) => {
+            const res = await client["providers.permissions.clearAllDenies"]({ harnessId: p.harnessId })
+            if (disposed) return
+            setNotice({ kind: "success", text: `Cleared ${res.removedCount} saved deny rule(s) for ${p.displayName}.` })
+            await refresh()
+          })
+          return
+        }
+        await runAction(async (client) => {
+          await client["providers.permissions.clearDeny"]({ id: choice.id })
+          if (disposed) return
+          setNotice({ kind: "success", text: `Cleared saved permission deny for ${p.displayName}.` })
+          await refresh()
+        })
+      })
+    }
+
     return {
       scope,
       projectDirectory,
@@ -692,6 +787,7 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       unavailable,
       notice,
       pendingAuth,
+      permissionDenies,
       inPromptFlow,
       refresh,
       subscribe,
@@ -707,6 +803,7 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       renameAccount,
       manageAuth,
       manageEnv,
+      managePermissionDenies,
       dispose,
     }
   })

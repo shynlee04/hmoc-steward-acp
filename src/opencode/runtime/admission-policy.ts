@@ -1,5 +1,5 @@
 import { isOwnedTrajectoryBinding } from "../../core/native-binding"
-import { readAuthState } from "../harness-auth-state"
+import { readAuthState, resolveActiveAuthAccountId, type AuthStateDocument } from "../harness-auth-state"
 import type { readConsumedStamp } from "../native-inputs"
 import { resolveCrossOsEnv } from "../../cross-os-platform"
 import {
@@ -43,24 +43,15 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
   readonly childSessionID: string
   readonly signal: AbortSignal
   readonly bound: SessionBinding | undefined
-  readonly switchCause?: "harness" | "model" | "compaction" | "mode" | "role-tightened"
+  readonly switchCause?: "harness" | "account-switch" | "model" | "compaction" | "mode" | "role-tightened"
   readonly parentage?: NativeSessionParentage
+  readonly recordedAuth?: AuthStateDocument
   readonly release: () => void
   readonly stageActingAgent?: boolean
 }) => {
   const { stampRead, childSessionID, signal, bound, release } = input
-  // MH-27 (ADR-009 Q1): the scoped-role enforce-or-refuse gate —
-  // runs before ANY foreign engine spawn, session/new, session/load
-  // (including ambiguous-binding reconcile probes), delegated-mode
-  // assertion, or task prompt. The role identity is this request's own
-  // stamped agent, read fresh every admission (abort-aware, so a
-  // cancelled call cannot queue a stale scope verdict); the verdict is
-  // unrestricted (existing delegated path), covered (frozen scope +
-  // `onForeignEffect` armed), or a refusal naming the role, the
-  // uncovered classes, and the evidence gap. A bound child's frozen
-  // `scopePolicy` is the ceiling: a tightened read refuses WITHOUT
-  // cancelling, resetting, or re-scoping the bound trajectory — no
-  // binding write, no foreign call, no bypass assertion.
+  // MH-27: enforce-or-refuse before any foreign engine/session/mode/prompt
+  // effect; a bound child's frozen scopePolicy remains its non-broadening ceiling.
   const roleAgent = stampRead.stamp.role.agent
   if (input.stageActingAgent !== false) runtime.actingAgents.set(childSessionID, roleAgent)
   const scope: NativeRoleScope =
@@ -78,23 +69,12 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
           ),
         signal,
       )
-  const recordedAuth = await interruptible(readAuthState(runtime.options.storage, runtime.options.profile.id).catch(() => undefined), signal)
+  const recordedAuth = input.recordedAuth ?? await interruptible(readAuthState(runtime.options.storage, runtime.options.profile.id).catch(() => undefined), signal)
   if (recordedAuth !== undefined && recordedAuth.authEpoch > runtime.knownAuthEpoch) {
     runtime.knownAuthEpoch = recordedAuth.authEpoch
-    if (runtime.session !== undefined && runtime.boundAuthEpoch < runtime.knownAuthEpoch) {
-      runtime.pendingAuthRecycle = true
-    }
+    runtime.enginePool.markAllStaleForAuthEpoch(runtime.knownAuthEpoch)
   }
 
-  // REQ-NBR-27: the bridge authority is computed once per send from the
-  // option plus the reconciled record — an existing record must already
-  // carry the durable grant; a fresh bind claims it only because
-  // `mintBridgeGrant` runs inside this same send before `session/prompt`
-  // (a mint failure aborts the send, fail-closed). The option alone mints
-  // nothing: disabled declares no channel even on a grant-bearing record.
-  // REQ-NDEL-06 2026-11-12: the derived delegated mode reads the
-  // effective `edit` rule of the policy this admission will run under —
-  // the bound frozen ceiling on a continuation, the fresh read otherwise.
   const ownedBound: OwnedTrajectoryBinding | undefined =
     bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
   const admissionFloor = foreignPermissionFloor(runtime.options.cwd, runtime.crossOsEnv.platform)
@@ -102,7 +82,7 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
   const modeSwitch = input.parentage?.kind !== "child" && modeTransition.kind !== "same-role"
   const resetRootOnSwitch =
     input.parentage?.kind !== "child" &&
-    (input.switchCause === "compaction" || input.switchCause === "model")
+    (input.switchCause === "compaction" || input.switchCause === "model" || input.switchCause === "account-switch")
   const effectiveFrozen = resetRootOnSwitch ? undefined : ownedBound?.scopePolicy
   const freshIntent =
     scope.kind === "resolved"
@@ -270,9 +250,9 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     ownedBound !== undefined && input.switchCause === undefined
       ? resolvePinnedArtifactLaunch(runtime, ownedBound.harnessPolicy)
       : undefined
-  // ADR-15D: mirror `server.ts` (`syncAccountLaunchCache`) — a signed-out
-  // document must not leak its stale active account into a fresh spawn.
-  const activeAuthAccountId = recordedAuth?.state === "signed-in" ? recordedAuth.activeAccountId : undefined
+  // ADR-15D + ADR-18C: resolve active account without leaking stale signed-out
+  // state, while keeping pending-login/auth-failed accounts targeted.
+  const activeAuthAccountId = resolveActiveAuthAccountId(recordedAuth)
   const requestedAccountId =
     ownedBound !== undefined &&
     input.switchCause === undefined &&
@@ -281,7 +261,7 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
       : activeAuthAccountId
   let coverageResult: ReturnType<typeof resolveAdmissionCoverage>
   try {
-    coverageResult = resolveAdmissionCoverage(runtime, pinnedLaunch, requestedAccountId)
+    coverageResult = resolveAdmissionCoverage(runtime, pinnedLaunch, requestedAccountId, childSessionID)
   } catch (error) {
     if (error instanceof TrajectoryAdmissionRefusal) {
       journal(runtime, {
@@ -337,7 +317,7 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     effectivePinnedLaunch = undefined
     effectiveRequestedAccountId = activeAuthAccountId
     if (pinnedLaunch !== undefined || requestedAccountId !== activeAuthAccountId) {
-      const rotatedCoverage = resolveAdmissionCoverage(runtime, undefined, activeAuthAccountId)
+      const rotatedCoverage = resolveAdmissionCoverage(runtime, undefined, activeAuthAccountId, childSessionID)
       preparedLaunch = rotatedCoverage.preparedLaunch
       effectiveCoverage = rotatedCoverage.effectiveCoverage
     }

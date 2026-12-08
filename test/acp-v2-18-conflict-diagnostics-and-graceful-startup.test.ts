@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { LOCAL_BUILD_TIMEOUT_MS } from "./support/timeouts"
 import { spawnSync } from "node:child_process"
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -1049,7 +1050,11 @@ describe("ACP-V2-18 defensive GUI setup guards", () => {
       if (id === "solid-js/web") return { template: () => () => null, delegateEvents: () => {} }
       throw new Error(`unexpected external in GUI test: ${id}`)
     }
-    new Function("exports", "require", "module", source)(mod.exports, fakeRequire, mod)
+    const wrapperPath = join(outDir, "load-gui.cjs")
+    writeFileSync(wrapperPath, `module.exports = function(exports, require, module) {\n${source}\n};\n`, "utf8")
+    const loadBundle: unknown = createRequire(wrapperPath)(wrapperPath)
+    if (typeof loadBundle !== "function") throw new Error("GUI bundle loader is not callable")
+    Reflect.apply(loadBundle, undefined, [mod.exports, fakeRequire, mod])
     const exp = isPlainRecord(mod.exports) ? mod.exports : {}
     const def = isPlainRecord(exp["default"]) ? exp["default"] : exp
     const setup = Reflect.get(def, "setup")

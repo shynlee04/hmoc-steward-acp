@@ -18,7 +18,10 @@ type IntegrationDomain = Plugin.Context["integration"]
 type CredentialDomain = Plugin.Context["credential"]
 type IntegrationEditor = Parameters<Parameters<IntegrationDomain["transform"]>[0]>[0]
 type MethodRegistration = Parameters<IntegrationEditor["method"]["update"]>[0]
-type OAuthMethodID = Parameters<NonNullable<Extract<MethodRegistration, { readonly method: { readonly type: "oauth" } }>["revoke"]>>[0]["methodID"]
+type OAuthMethodReg = Extract<MethodRegistration, { readonly method: { readonly type: "oauth" } }>
+type OAuthAuth = Awaited<ReturnType<OAuthMethodReg["authorize"]>>
+type OAuthCred = Awaited<ReturnType<Extract<OAuthAuth, { readonly mode: "code" }>["callback"]>>
+type OAuthMethodID = OAuthCred["methodID"]
 type FormFields = NonNullable<Extract<MethodRegistration, { readonly method: { readonly type: "key" } }>["method"]["form"]>
 type IntegrationInfo = Awaited<ReturnType<IntegrationDomain["get"]>>["data"]
 type ConnectionInfo = IntegrationInfo["connections"][number]
@@ -33,7 +36,19 @@ const stringProp = (obj: unknown, key: string): string | undefined => {
   const value = isPlainRecord(obj) ? obj[key] : undefined
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined
 }
-const boolProp = (obj: unknown, key: string): boolean => isPlainRecord(obj) && obj[key] === true
+const isolatedProp = (obj: unknown): boolean => {
+  const raw = isPlainRecord(obj) ? obj["isolatedProfile"] : undefined
+  return raw === true || raw === "isolated" || raw === "true"
+}
+const externalLoginLabel = (profile: HarnessProfile): string =>
+  profile.id === "claude-acp" ? "claude auth login"
+  : profile.id === "antigravity" ? "agy acp --login"
+  : profile.id === "github-copilot" ? "copilot login"
+  : profile.id === "cursor" ? "grok login / cursor-agent login"
+  : profile.id === "devin" ? "devin auth login"
+  : profile.launch.defaultCommand ?? profile.id
+const apiKeyEnvFor = (profile: HarnessProfile, keyVar: string, value: string): Readonly<Record<string, string>> =>
+  profile.id === "cursor" ? { XAI_API_KEY: value, CURSOR_API_KEY: value } : { [keyVar]: value }
 const isOAuthMethodID = (value: string): value is OAuthMethodID => value.trim().length > 0
 const isIntegrationInfo = (value: unknown): value is IntegrationInfo =>
   isPlainRecord(value) && typeof value["id"] === "string" && Array.isArray(value["connections"])
@@ -44,12 +59,14 @@ const unwrapIntegrationList = (raw: unknown): readonly IntegrationInfo[] =>
   (Array.isArray(raw) ? raw : isPlainRecord(raw) && Array.isArray(raw["data"]) ? raw["data"] : []).filter(isIntegrationInfo)
 const cleanProviderDisplayName = (profile: HarnessProfile): string =>
   profile.copy.providerName.replace(/\s*\(native delegation\)\s*$/i, "").trim() || profile.dialect.displayName
-const isolatedProfileForm = (defaultValue: boolean): FormFields => [{
-  key: "isolatedProfile",
-  type: "boolean",
-  title: "Isolate CLI credential directory",
-  description: "Mount a dedicated per-account config directory so multiple accounts do not overwrite each other.",
-  default: defaultValue,
+const isolatedProfileForm = (defaultIsolated: boolean): FormFields => [{
+  key: "isolatedProfile", type: "string", title: "CLI credential directory mode",
+  description: "Choose isolated per-account directory or shared global CLI profile.",
+  default: defaultIsolated ? "isolated" : "global",
+  options: [
+    { value: "isolated", label: "Isolated per-account directory", description: "Mount a dedicated config directory per account." },
+    { value: "global", label: "Shared global CLI profile", description: "Reuse the default system CLI login and ambient environment." },
+  ],
 }]
 
 export interface NativeIntegrationBridge {
@@ -57,7 +74,12 @@ export interface NativeIntegrationBridge {
   handleEvent(event: unknown): Promise<boolean>
   mirrorSwitchAccount(harnessId: string, accountId: string): Promise<void>
   reconcileHarness(harnessId: string, preferOpenCodeActive?: boolean): Promise<void>
-  reconcileAll(): Promise<void>
+  reconcileAll(preferOpenCodeActive?: boolean): Promise<void>
+  reportAccountAuthStatus(
+    harnessId: string,
+    accountId: string,
+    status: { readonly status: "needs_auth"; readonly message: string; readonly url?: string } | undefined,
+  ): Promise<void>
   resolvedAccountEnv(harnessId: string, accountId: string): Readonly<Record<string, string>> | undefined
   dispose(): Promise<void>
 }
@@ -72,6 +94,7 @@ export interface NativeIntegrationBridgeDeps {
   readonly oauth: OAuthIntegrationController
   readonly resolveBinary: (harnessId: string) => string | null
   readonly knownAuthEpoch?: (harnessId: string) => number
+  readonly syncLaunchCache?: (harnessId: string, doc: AuthStateDocument | undefined) => Promise<void>
   readonly onReconciled: (harnessId: string, authEpoch: number, authChanged: boolean) => Promise<void>
   readonly osEnv?: CrossOsEnv
   readonly fs?: AccountDirFs
@@ -175,30 +198,17 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
             },
           }
         },
-        revoke: async (cred) => {
-          const stewardAccountId =
-            stringProp(cred.metadata, "stewardAccountId") ??
-            (cred.access.startsWith("acct_") ? cred.access : undefined)
-          if (stewardAccountId !== undefined) {
-            await deps.oauth.logout({
-              harnessId: profile.id,
-              accountId: stewardAccountId,
-              authority: { kind: "integration-revoke" },
-            })
-          }
-        },
         label: (cred) => stringProp(cred.metadata, "stewardLabel"),
       })
     }
 
-    const cliCommand = profile.launch.defaultCommand ?? profile.id
     editor.method.update({
       integrationID: profile.provider,
       method: { type: "key", label: `${cleanName} API key`, form: isolatedProfileForm(false) },
     })
     editor.method.update({
       integrationID: profile.provider,
-      method: { id: EXTERNAL_METHOD_ID, type: "external", label: `Use vendor CLI login (${cliCommand})`, form: isolatedProfileForm(false) },
+      method: { id: EXTERNAL_METHOD_ID, type: "external", label: `Use vendor CLI login (${externalLoginLabel(profile)})`, form: isolatedProfileForm(false) },
     })
     const envVars = profile.accountIsolation?.envVars ?? []
     if (envVars.length > 0) {
@@ -220,17 +230,11 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
       try {
         const unwrapped = unwrapIntegrationInfo(await integration.get({ integrationID: provider }))
         if (unwrapped !== undefined) return unwrapped
-      } catch (error) {
-        journalFailure({ event: "integration-lookup-failed", integration: provider, step: "get" }, error)
-      }
+      } catch (error) { journalFailure({ event: "integration-lookup-failed", integration: provider, step: "get" }, error) }
     }
     if (typeof integration?.list === "function") {
-      try {
-        return unwrapIntegrationList(await integration.list()).find((entry) => entry.id === provider)
-      } catch (error) {
-        journalFailure({ event: "integration-lookup-failed", integration: provider, step: "list" }, error)
-        return undefined
-      }
+      try { return unwrapIntegrationList(await integration.list()).find((entry) => entry.id === provider) }
+      catch (error) { journalFailure({ event: "integration-lookup-failed", integration: provider, step: "list" }, error) }
     }
     return undefined
   }
@@ -262,13 +266,15 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     if (info === undefined) return
     const keyVar = canonicalApiKeyVar(profile)
     const credentialConnections = info.connections.filter(isCredentialConnection)
-    const activeConn = typeof integration.connection?.active === "function"
-      ? await integration.connection.active(profile.provider).catch((error) => {
+    const hasActiveLookup = typeof integration.connection?.active === "function"
+    const activeConn = hasActiveLookup
+      ? await integration.connection!.active!(profile.provider).catch((error) => {
         journalFailure({ event: "integration-resolve-failed", harness: profile.id, step: "active-connection" }, error)
         return undefined
       })
       : undefined
-    const activeCredentialId = activeConn?.type === "credential" ? activeConn.id : credentialConnections[0]?.id
+    const activeCredentialId =
+      activeConn?.type === "credential" ? activeConn.id : hasActiveLookup ? undefined : credentialConnections[0]?.id
 
     // Stage 1: snapshot the host and allocate only directories that do not
     // exist yet. No deletion or secret mutation happens in this stage.
@@ -276,6 +282,11 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     const preDoc = await readAuthState(deps.storage, profile.id)
     const preAccounts = preDoc?.accounts ?? []
     const allocatedDirs: string[] = []
+    const rollbackAllocatedDirs = async (): Promise<void> => {
+      for (const dir of allocatedDirs) {
+        await accountDirs.removeIsolatedAccountDirSafe(profile.id, dir, { step: "rollback-allocation", accountId: p.basename(dir) })
+      }
+    }
     const connections: ReconcileConnectionSnapshot[] = []
     const planned: { current?: HarnessReconcilePlan } = {}
     let updatedDoc: AuthStateDocument | undefined
@@ -295,7 +306,9 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
         const preMatched =
           preAccounts.find((entry) => connectCredentialIdOf(entry) === conn.id) ??
           preAccounts.find((entry) => stewardAccountId !== undefined && entry.accountId === stewardAccountId)
-        const isolated = boolProp(metadata, "isolatedProfile") || boolProp(configuration, "isolatedProfile")
+        const oauthBinaryKind = inferOAuthBinaryKind(profile, conn, resolved, metadata, preMatched)
+        const isolated =
+          isolatedProp(metadata) || isolatedProp(configuration) || (profile.id === "antigravity" && oauthBinaryKind === "api-key")
         const metaDir = stringProp(metadata, "accountDir")
         const metaAccountDir = metaDir !== undefined && isSafeAccountDirSegment(metaDir) ? metaDir : undefined
         let allocatedDir: string | undefined
@@ -304,8 +317,14 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
           allocatedDir = p.basename(allocatedPath)
           allocatedDirs.push(allocatedPath)
         }
+        if (profile.id === "antigravity" && oauthBinaryKind === "api-key") {
+          const targetSegment = preMatched?.accountDir ?? metaAccountDir ?? allocatedDir
+          if (targetSegment !== undefined) {
+            await accountDirs.writeAntigravityGeminiApiSettings(p.join(accountDirs.accountsRootFor(profile.id), targetSegment))
+          }
+        }
         connections.push({
-          credentialId: conn.id, label: conn.label, oauthBinaryKind: inferOAuthBinaryKind(profile, conn, resolved, metadata, preMatched),
+          credentialId: conn.id, label: conn.label, oauthBinaryKind,
           ...(stewardAccountId === undefined ? {} : { stewardAccountId }), ...(metaAccountDir === undefined ? {} : { metaAccountDir }), isolated,
           ...(resolved?.type === "key" && resolved.key.trim().length > 0 ? { resolvedKey: resolved.key } : {}),
           ...(allocatedDir === undefined ? {} : { allocatedDir }), ...(resolveFailed === undefined ? {} : { resolveFailed }),
@@ -319,7 +338,10 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
 
       // Stage 2: plan against the freshest stored document under the Tier 2
       // KV lock; only this stage may write auth state.
-      if (disposed) return
+      if (disposed) {
+        await rollbackAllocatedDirs()
+        return
+      }
       updatedDoc = await reconcileAuthState(deps.storage, profile.id, (prev, nextEpoch) => {
         const plan = planHarnessReconciliation(prev, {
           harnessId: profile.id, displayName: cleanProviderDisplayName(profile), connections,
@@ -330,9 +352,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
         return plan.write?.(nextEpoch)
       })
     } catch (error) {
-      for (const dir of allocatedDirs) {
-        await accountDirs.removeIsolatedAccountDirSafe(profile.id, dir, { step: "rollback-allocation", accountId: p.basename(dir) })
-      }
+      await rollbackAllocatedDirs()
       throw error
     }
     const plan = planned.current
@@ -350,16 +370,18 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
       if (!liveAccountIds.has(cacheKey.slice(prefix.length))) connectSecrets.delete(cacheKey)
     }
     for (const [accountId, value] of plan.connectKeys) {
-      connectSecrets.set(connectCacheKey(profile.id, accountId), { [keyVar]: value })
+      connectSecrets.set(connectCacheKey(profile.id, accountId), apiKeyEnvFor(profile, keyVar, value))
     }
+    // Synchronize launch cache inside the serialized Tier 1 lock immediately after
+    // KV commit and connectSecrets update so Stage 2 vs Stage 4 can never race.
+    await deps.syncLaunchCache?.(profile.id, updatedDoc)
     for (const accountId of plan.scrubAccountIds) {
       await deps.settingsStore.removeAccountSecret(profile.id, accountId, keyVar)
         .catch(accountDirs.onCleanupError(profile.id, "scrub-legacy-secret", accountId))
     }
     for (const removed of plan.removedAccounts) {
-      await deps.settingsStore.removeAccountSecret(profile.id, removed.accountId, keyVar)
-        .catch(accountDirs.onCleanupError(profile.id, "remove-account-secret", removed.accountId))
-      await accountDirs.removeIsolatedAccountSegmentSafe(profile.id, removed.accountDir)
+      await deps.oauth.cleanupRemovedConnectAccount(profile.id, removed)
+        .catch(accountDirs.onCleanupError(profile.id, "remove-connect-account", removed.accountId))
     }
     // Stage 4: publish the committed epoch.
     if (disposed) return
@@ -380,13 +402,31 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
       ? Promise.resolve()
       : withAuthHarnessLock(deps.storage, harnessId, () => reconcileHarnessLocked(harnessId, preferOpenCodeActive))
 
-  const reconcileAll = async (): Promise<void> => {
+  const reconcileAll = async (preferOpenCodeActive = true): Promise<void> => {
     for (const profile of deps.profiles) {
       if (isExcluded(profile.id)) continue
-      await reconcileHarness(profile.id, false).catch((error) => {
+      await reconcileHarness(profile.id, preferOpenCodeActive).catch((error) => {
         journalFailure({ event: "reconcile-failed", harness: profile.id }, error)
       })
     }
+  }
+
+  const reportAccountAuthStatus: NativeIntegrationBridge["reportAccountAuthStatus"] = async (
+    harnessId, accountId, status,
+  ) => {
+    if (disposed || isExcluded(harnessId) || typeof integration?.connection?.status !== "function") return
+    const profile = profileByHarness.get(harnessId)
+    if (profile === undefined) return
+    const doc = await readAuthState(deps.storage, profile.id).catch(() => undefined)
+    const target = (doc?.accounts ?? []).find((entry) => entry.accountId === accountId)
+    const credId = target === undefined ? undefined : connectCredentialIdOf(target)
+    if (credId === undefined) return
+    const info = await fetchIntegrationInfo(profile.provider)
+    const connection = info?.connections.find((entry) => entry.type === "credential" && entry.id === credId)
+    if (connection === undefined) return
+    await integration.connection.status({ integrationID: profile.provider, connection, status }).catch((error) => {
+      journalFailure({ event: "connection-status-failed", harness: profile.id, accountId }, error)
+    })
   }
 
   const isSuppressedSwitchEcho = (provider: string, credId: string | undefined): boolean => {
@@ -394,14 +434,8 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     if (inFlightActivations.has(credId)) return true
     const entry = mirrorSuppression.get(provider)
     if (entry === undefined) return false
-    if (Date.now() > entry.expiresAt) {
-      mirrorSuppression.delete(provider)
-      return false
-    }
-    if (entry.credentialId === credId) {
-      mirrorSuppression.delete(provider)
-      return true
-    }
+    if (Date.now() > entry.expiresAt) { mirrorSuppression.delete(provider); return false }
+    if (entry.credentialId === credId) { mirrorSuppression.delete(provider); return true }
     return false
   }
 
@@ -419,7 +453,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
       await reconcileHarness(profile.id, eventType === "credential.switched")
       return true
     }
-    await reconcileAll()
+    await reconcileAll(eventType === "credential.switched")
     return true
   }
 
@@ -455,6 +489,6 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
 
   return {
     registered: transformRegistration !== undefined,
-    handleEvent, mirrorSwitchAccount, reconcileHarness, reconcileAll, resolvedAccountEnv, dispose,
+    handleEvent, mirrorSwitchAccount, reconcileHarness, reconcileAll, reportAccountAuthStatus, resolvedAccountEnv, dispose,
   }
 }

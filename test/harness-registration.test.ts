@@ -534,20 +534,20 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
     expect(devinProfile.effortSelection).toBe("encoded-tier-ladder")
 
     expect(claudeAcpAdapter.id).toBe("claude-acp")
-    expect(claudeAcpProfile.launch.acpVersion).toBe("0.115.0")
-    expect(claudeAcpProfile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.115.0"])
+    expect(claudeAcpProfile.launch.acpVersion).toBe("0.115.1")
+    expect(claudeAcpProfile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.115.1"])
 
     expect(cursorProfile.launch.acpVersion).toBe("2026.12.04")
     expect(cursorProfile.thinkingFacet).toBeUndefined()
     expect(cursorProfile.askingMode).toBe("agent")
     expect(cursorProfile.delegatedMode).toBe("agent")
 
-    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.121")
-    expect(githubCopilotProfile.launch.variantArgv?.("npx", "cli")).toEqual(["npx", "-y", "@github/copilot@1.0.121", "--acp"])
+    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.122")
+    expect(githubCopilotProfile.launch.variantArgv?.("npx", "cli")).toEqual(["npx", "-y", "@github/copilot@1.0.122", "--acp"])
     expect(githubCopilotProfile.launch.variantArgv?.("npx", "language-server")).toEqual([
       "npx",
       "-y",
-      "@github/copilot-language-server@1.577.0",
+      "@github/copilot-language-server@1.578.0",
       "--acp",
     ])
 
@@ -599,7 +599,7 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
     const copilotLs = resolveLaunch(githubCopilotProfile.launch, { optionBin: fakeNpx, runtimeVariant: "language-server" }, tmp, {})
     expect(copilotLs.outcome.kind).toBe("resolved")
     if (copilotLs.outcome.kind === "resolved") {
-      expect(copilotLs.outcome.argv.slice(1)).toEqual(["-y", "@github/copilot-language-server@1.577.0", "--acp"])
+      expect(copilotLs.outcome.argv.slice(1)).toEqual(["-y", "@github/copilot-language-server@1.578.0", "--acp"])
     }
   })
 })

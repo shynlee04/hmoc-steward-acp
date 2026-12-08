@@ -125,7 +125,15 @@ test("observation-visible-input: native and fallback cards exclude the raw snaps
   await session.until(() => calls(session.parts).length === 2)
   expect(calls(session.parts)[0]?.toolName).toBe("read")
   expect(callInput(session.parts, "native-read")).toEqual({ path: "/foreign/delegate-tool.ts", offset: 655, limit: 71 })
-  expect(callInput(session.parts, "fallback")).toEqual({ kind: "search", target: "/foreign/archive" })
+  expect(callInput(session.parts, "fallback")).toEqual({
+    kind: "search",
+    target: "/foreign/archive",
+    name: "search",
+    description: "search: /foreign/archive",
+    path: "/foreign/archive",
+    query: "private query",
+  })
+  expect(callInput(session.parts, "fallback")).not.toHaveProperty("internal")
   expect(callSnapshot(session.parts, "native-read", antigravityProfile)).toMatchObject({ rawInputChars: JSON.stringify(nativeInput).length, title: "Running view_file" })
   expect(callSnapshot(session.parts, "fallback", antigravityProfile)).toMatchObject({ rawInputChars: JSON.stringify(fallbackInput).length, title: "Search private archive" })
   expect(callSnapshot(session.parts, "native-read", antigravityProfile)).not.toHaveProperty("foreignToolName")
@@ -144,9 +152,9 @@ const collapsedHeader = (tool: string, input: Record<string, unknown>): string =
   return `${tool}${args === "" ? "" : ` [${args}]`}`
 }
 
-test("observation-readable-title: the generic heading is the foreign tool kind plus the reported primary target — never a raw title/query dump", async () => {
+test("observation-readable-title: the generic heading carries bounded GenericTool keys plus backward-compatible kind/target — never an unbounded raw dump", async () => {
   const hugeQuery = `find ${"everything ".repeat(400)}now`
-  const longUrl = `https://foreign.example/${"y".repeat(200)}`
+  const longUrl = `https://foreign.example/${"y".repeat(260)}`
   const session = await open([
     { sessionUpdate: "tool_call", toolCallId: "obs-fetch", title: "Fetched https://opencode.ai/v2/docs/cli/acp/",
       rawInput: { url: "https://opencode.ai/v2/docs/cli/acp/" },
@@ -177,61 +185,57 @@ test("observation-readable-title: the generic heading is the foreign tool kind p
       _meta: { [DEVIN_WIRE.meta.inferenceToolName]: "edit" } },
     { sessionUpdate: "tool_call", toolCallId: "obs-long-name", title: "a distinct wire title — never the heading",
       rawInput: { x: 4 },
-      _meta: { [DEVIN_WIRE.meta.inferenceToolName]: `acme${String.fromCharCode(0)}.${"🚀".repeat(110)}tail` } },
+      _meta: { [DEVIN_WIRE.meta.inferenceToolName]: `acme${String.fromCharCode(0)}.${"🚀".repeat(260)}tail` } },
   ])
   await session.release()
   expect(calls(session.parts).map((part) => [part.toolCallId, part.toolName, part.providerExecuted])).toEqual([
-    ["obs-fetch", "devin-observation", true], ["obs-search", "devin-observation", true],
+    ["obs-fetch", "webfetch", true], ["obs-search", "devin-observation", true],
     ["obs-query", "devin-observation", true], ["obs-command", "devin-observation", true],
     ["obs-pattern", "devin-observation", true], ["obs-locations", "devin-observation", true],
     ["obs-long-url", "devin-observation", true], ["obs-kind-fallback", "devin-observation", true],
     ["obs-nameless", "devin-observation", true], ["obs-incomplete-edit", "devin-observation", true],
     ["obs-long-name", "devin-observation", true],
   ])
-  // The heading primitives are exactly the foreign tool kind plus the
-  // reported primary target — each bounded, each printed by the pinned
-  // collapsed header.
-  expect(callInput(session.parts, "obs-fetch")).toMatchObject({ kind: "webfetch", target: "https://opencode.ai/v2/docs/cli/acp/" })
-  expect(callInput(session.parts, "obs-search")).toMatchObject({ kind: "mcp.acme.search", target: "/foreign/deep/tree" })
-  // A free-text query or verbatim title is never a target — the search shows
-  // its kind alone rather than a raw query dump.
-  expect(callInput(session.parts, "obs-query")).toMatchObject({ kind: "acme.query" })
+  expect(callInput(session.parts, "obs-fetch")).toEqual({ url: "https://opencode.ai/v2/docs/cli/acp/", format: "markdown" })
+  expect(callInput(session.parts, "obs-search")).toMatchObject({
+    kind: "mcp.acme.search",
+    target: "/foreign/deep/tree",
+    name: "mcp.acme.search",
+    description: "mcp.acme.search: /foreign/deep/tree",
+    path: "/foreign/deep/tree",
+  })
+  expect(Array.from(String(callInput(session.parts, "obs-search").query))).toHaveLength(240)
+  expect(callInput(session.parts, "obs-query")).toMatchObject({ kind: "acme.query", name: "acme.query", query: "auth tokens" })
   expect(callInput(session.parts, "obs-query")).not.toHaveProperty("target")
-  expect(callInput(session.parts, "obs-command")).toMatchObject({ kind: "acme.run", target: "deploy --prod" })
-  expect(callInput(session.parts, "obs-pattern")).toMatchObject({ kind: "acme.find", target: "*.ts" })
-  expect(callInput(session.parts, "obs-locations")).toMatchObject({ kind: "acme.lint", target: "/foreign/linted.ts" })
+  expect(callInput(session.parts, "obs-command")).toMatchObject({ kind: "acme.run", target: "deploy --prod", name: "acme.run" })
+  expect(callInput(session.parts, "obs-pattern")).toMatchObject({ kind: "acme.find", target: "*.ts", name: "acme.find", pattern: "*.ts" })
+  expect(callInput(session.parts, "obs-locations")).toMatchObject({ kind: "acme.lint", target: "/foreign/linted.ts", name: "acme.lint", path: "/foreign/linted.ts" })
   const longFetch = callInput(session.parts, "obs-long-url")
   expect(longFetch.kind).toBe("acme.fetch")
-  expect(Array.from(longFetch.target)).toHaveLength(96)
+  expect(Array.from(longFetch.target)).toHaveLength(240)
+  expect(Array.from(longFetch.url)).toHaveLength(240)
   expect(longFetch.target.startsWith("https://foreign.example/")).toBe(true)
-  expect(callInput(session.parts, "obs-kind-fallback")).toMatchObject({ kind: "search" })
-  expect(callInput(session.parts, "obs-nameless")).toMatchObject({ kind: "foreign tool" })
-  expect(callInput(session.parts, "obs-incomplete-edit")).toMatchObject({ kind: "edit", target: "/foreign/a.ts" })
-  // A >96-code-point foreign name is control-stripped and bounded on `kind`
-  // — the title is a different string and never reaches the heading.
+  expect(callInput(session.parts, "obs-kind-fallback")).toMatchObject({ kind: "search", name: "search" })
+  expect(callInput(session.parts, "obs-nameless")).toMatchObject({ kind: "foreign tool", name: "foreign tool" })
+  expect(callInput(session.parts, "obs-incomplete-edit")).toMatchObject({ kind: "edit", target: "/foreign/a.ts", name: "edit", path: "/foreign/a.ts" })
   const longName = callInput(session.parts, "obs-long-name")
-  expect(Object.keys(longName).sort()).toEqual(["kind"])
-  expect(longName.kind).toBe(`acme.${"🚀".repeat(91)}`)
-  expect(Array.from(longName.kind)).toHaveLength(96)
-  expect(callSnapshot(session.parts, "obs-long-name")).toHaveProperty("foreignToolName", `acme${String.fromCharCode(0)}.${"🚀".repeat(110)}tail`)
+  expect(Object.keys(longName).sort()).toEqual(["description", "kind", "name"])
+  expect(longName.kind).toBe(`acme.${"🚀".repeat(235)}`)
+  expect(Array.from(longName.kind)).toHaveLength(240)
+  expect(callSnapshot(session.parts, "obs-long-name")).toHaveProperty("foreignToolName", `acme${String.fromCharCode(0)}.${"🚀".repeat(260)}tail`)
   expect(callSnapshot(session.parts, "obs-long-name")).toHaveProperty("title", "a distinct wire title — never the heading")
-  // The heading is visible. Metadata keeps the wire names and body measures.
   const search = callInput(session.parts, "obs-search")
-  expect(Object.keys(search).sort()).toEqual(["kind", "target"])
+  expect(Object.keys(search).sort()).toEqual(["description", "kind", "name", "path", "query", "target"])
+  expect(search).not.toHaveProperty("page")
   expect(callSnapshot(session.parts, "obs-search")).toMatchObject({ foreignToolName: "mcp.acme.search", title: "Search the archive",
     rawInputChars: JSON.stringify({ query: hugeQuery, path: "/foreign/deep/tree", page: 3 }).length })
   expect(callSnapshot(session.parts, "obs-fetch")).toHaveProperty("title", "Fetched https://opencode.ai/v2/docs/cli/acp/")
   expect(callSnapshot(session.parts, "obs-query")).toHaveProperty("title", hugeQuery)
-  // The pinned collapsed-header literals the produced records feed.
-  expect(collapsedHeader("devin-observation", callInput(session.parts, "obs-fetch"))).toBe(
-    "devin-observation [kind=webfetch, target=https://opencode.ai/v2/docs/cli/acp/]")
-  expect(collapsedHeader("devin-observation", callInput(session.parts, "obs-search"))).toBe(
-    "devin-observation [kind=mcp.acme.search, target=/foreign/deep/tree]")
   expect(collapsedHeader("devin-observation", callInput(session.parts, "obs-query"))).toBe(
-    "devin-observation [kind=acme.query]")
+    "devin-observation [kind=acme.query, name=acme.query, query=auth tokens]")
 })
 
-test("edit-observation-path-diff — the wire diff's operands reach the input fields the pinned Edit renderer draws its diff view from (metadata.files badge stays BLOCKED @ 843a6c5: provider-executed parts carry no metadata channel)", async () => {
+test("edit-observation-path-diff — single-file single-hunk diff stays on native edit so OpenCode Desktop GUI renders the diff from input.path/oldString/newString", async () => {
   const diff = { type: "diff", path: "/foreign/a.ts", oldText: "old\n", newText: "new\n" }
   const session = await open([
     { sessionUpdate: "tool_call", toolCallId: "display-edit", title: "Edit foreign file", status: "pending", kind: "edit",
@@ -242,15 +246,15 @@ test("edit-observation-path-diff — the wire diff's operands reach the input fi
   ])
   await session.release()
   expect(calls(session.parts)).toHaveLength(1)
-  expect(calls(session.parts)[0]).toMatchObject({ toolCallId: "display-edit", toolName: "devin-observation", providerExecuted: true })
+  expect(calls(session.parts)[0]).toMatchObject({ toolCallId: "display-edit", toolName: "edit", providerExecuted: true })
   expect(callInput(session.parts, "display-edit")).toEqual({
-    kind: "edit", target: "/foreign/a.ts" })
-  // Late-diff edit promotes to GenericTool (`devin-observation`) with formatted hunk output,
+    path: "/foreign/a.ts", oldString: "old\n", newString: "new\n" })
+  // ADR-18B T-2: single-file single-hunk late diff stays on native `edit`,
   // while the terminal snapshot retains compact {path, newLines, oldLines} provenance.
   expect(results(session.parts)).toHaveLength(1)
   expect(results(session.parts)[0]).toMatchObject({
-    toolName: "devin-observation",
-    result: { type: "text", value: ["--- a//foreign/a.ts", "+++ b//foreign/a.ts", "@@", "-old", "+new"].join("\n") },
+    toolName: "edit",
+    result: { type: "text", value: "" },
     providerMetadata: {
       "devin": {
         devin: { foreignToolName: "edit", status: "completed",
@@ -289,8 +293,8 @@ test("antigravity-observation: absent-name standard kinds with complete vendor-s
     ["agy-exec", "shell", true],
     ["agy-read-snake", "read", true],
     ["agy-read-pascal", "read", true],
-    ["agy-edit-incomplete", "antigravity-observation", true],
     ["agy-delete", "antigravity-observation", true],
+    ["agy-edit-incomplete", "antigravity-observation", true],
   ])
   // execute's vendor spellings decode to the shell card's real arguments.
   const exec = callInput(session.parts, "agy-exec")
@@ -312,7 +316,7 @@ test("antigravity-observation: absent-name standard kinds with complete vendor-s
   expect(callInput(session.parts, "agy-edit-incomplete")).toMatchObject({ kind: "edit", target: "/foreign/c.ts" })
   expect(callInput(session.parts, "agy-delete")).toMatchObject({ kind: "delete", target: "/foreign/d.ts" })
   expect(collapsedHeader("antigravity-observation", callInput(session.parts, "agy-edit-incomplete"))).toBe(
-    "antigravity-observation [kind=edit, target=/foreign/c.ts]")
+    "antigravity-observation [kind=edit, target=/foreign/c.ts, name=edit, description=edit: /foreign/c.ts, path=/foreign/c.ts]")
   expect(readFileSync(session.wire, "utf8")).not.toContain('"method":"fs/')
 })
 
@@ -393,8 +397,11 @@ test("antigravity-observation: malformed and incomplete replay operands stay bou
   await session.release()
   expect(calls(session.parts).map((part) => part.toolName)).toEqual(Array(5).fill("antigravity-observation"))
   expect(calls(session.parts).map((part) => JSON.parse(part.input))).toEqual([
-    { kind: "edit" }, { kind: "edit" }, { kind: "edit" },
-    { kind: "edit", target: "/foreign/a.ts" }, { kind: "edit", target: "/foreign/a.ts" },
+    { kind: "edit", name: "edit" },
+    { kind: "edit", name: "edit" },
+    { kind: "edit", name: "edit" },
+    { kind: "edit", target: "/foreign/a.ts", name: "edit", description: "edit: /foreign/a.ts", path: "/foreign/a.ts" },
+    { kind: "edit", target: "/foreign/a.ts", name: "edit", description: "edit: /foreign/a.ts", path: "/foreign/a.ts" },
   ])
   for (const [index, rawInput] of inputs.entries()) {
     expect(callSnapshot(session.parts, `malformed-${index}`, antigravityProfile)).toHaveProperty("rawInputChars", rawInput.length)
@@ -612,7 +619,9 @@ test("Item #6 OpenTUI mounted frame: late multi-hunk edit_file promotes to Gener
   try {
     await tick(setup)
     const collapsedFrame = frame(setup)
-    expect(collapsedFrame).toContain("antigravity-observation [kind=edit_file, target=/repo/src/app.ts]")
+    const collapsedNormalized = collapsedFrame.replace(/\s+/g, " ")
+    expect(collapsedNormalized).toContain("antigravity-observation [kind=edit_file, target=/repo/src/app.ts")
+    expect(collapsedNormalized).toContain("description=Edit 2 hunks in /repo/src/app.ts")
     expect(collapsedFrame).not.toContain("-const a = 1")
 
     setExpanded(true)

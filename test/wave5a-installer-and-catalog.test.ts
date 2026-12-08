@@ -65,7 +65,7 @@ const installerFixture = (label: string): InstallerFixture => {
   const xdgData = join(root, "xdg-data")
   const project = join(root, "project")
   for (const dir of [bin, home, xdgConfig, xdgData, project]) mkdirSync(dir, { recursive: true })
-  executable(join(bin, "opencode"), "#!/bin/sh\necho 2.4.5\n")
+  executable(join(bin, "opencode"), "#!/bin/sh\necho 2.4.6\n")
   executable(join(bin, "devin"), "#!/bin/sh\nexit 0\n")
   return { bin, home, xdgConfig, xdgData, project, config: join(project, "opencode.json") }
 }

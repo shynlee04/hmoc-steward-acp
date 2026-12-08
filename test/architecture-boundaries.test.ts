@@ -197,7 +197,6 @@ const PUBLIC_CONTRACT_ALLOWLIST = new Set<string>([
   "src/core/permission-action.ts#validateAndNormalizePathOperand",
   "src/core/permission-coverage.ts#explicitClassRestrictionFlags",
   "src/core/permission-coverage.ts#explicitRestrictedActionClasses",
-  "src/core/permission-coverage.ts#hasExplicitNarrowProtectedAnchorAllow",
   "src/core/permission-coverage.ts#restrictedActionClasses",
   "src/core/permission-coverage.ts#restrictedClassFlags",
   "src/core/permission-policy.ts#BRIDGE_SUBAGENT_CHANNEL",

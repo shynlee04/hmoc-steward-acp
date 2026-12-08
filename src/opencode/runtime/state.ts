@@ -13,6 +13,7 @@ import {
 } from "../foreign-subagent-replay"
 import type { ForeignSubagentTracker } from "../native-subagent-children"
 import { createPendingSwitchReconcile, createSwitchSupport } from "../native-switch"
+import { createGranularDenyKvStore, type GranularDenyStore } from "../granular-deny-kv"
 import { foreignPermissionFloor, type NativePermissionRule } from "../../core/permission-policy"
 import type { ToolBridge, ToolProjection } from "../../core/tool-bridge"
 import type { V1SessionInput } from "../../harnesses/v1-session"
@@ -33,6 +34,7 @@ import type {
 import { writeEvidenceRow } from "./catalog-evidence"
 import type { ModeProvenance } from "./catalog-state"
 import { buildEngineEvents } from "./engine-events"
+import { createWorkspaceEnginePool, type WorkspaceEnginePool } from "./engine-pool"
 import { evictForeignBinding } from "./foreign-subagents"
 import { journal } from "./journal"
 import { settleIdle } from "./lifecycle"
@@ -50,16 +52,17 @@ export type RuntimeSessionBridge = SessionBridge<
 
 export type TurnCallbackSource = "permission" | "fs-read" | "fs-write"
 
+export type FsGateReply = {
+  readonly reply: "once" | "always" | "reject"
+  readonly source: "user" | "policy" | "lifecycle"
+}
+
 export class ProviderRuntime {
   readonly options: NativeDelegationDriverOptions
-  session: CanonicalHarnessSession | undefined
-  sessionStarting: Promise<CanonicalHarnessSession> | undefined
-  sessionBridge: RuntimeSessionBridge | undefined
-  sessionPinnedArtifact: ArtifactIdentity | undefined
-  attached = new Set<string>()
+  private _attached = new Set<string>()
+  readonly enginePool: WorkspaceEnginePool
   knownAuthEpoch = 0
-  boundAuthEpoch = 0
-  pendingAuthRecycle = false
+  readonly admissionAccountIds = new Map<string, string | undefined>()
   readonly authEpochListeners = new Set<(harnessId: string, authEpoch: number) => void | Promise<void>>()
   readonly sinks = new Map<string, (update: SessionUpdate, meta: UpdateMeta, projection?: ToolProjection) => void>()
   readonly turnAcceptance = new Map<string, (source: TurnCallbackSource) => void>()
@@ -109,7 +112,7 @@ export class ProviderRuntime {
     readonly gateWaiters: Map<string, (verdict: { readonly reply: "once" | "always" | "reject"; readonly source: "user" | "policy" }) => void>
   }>()
   readonly pendingByGate = new Map<string, string>()
-  readonly fsGateWaiters = new Map<string, { readonly sessionID: string; readonly resolve: (reply: "once" | "always" | "reject") => void }>()
+  readonly fsGateWaiters = new Map<string, { readonly sessionID: string; readonly resolve: (verdict: FsGateReply) => void }>()
   readonly settledAsks = new Map<string, { readonly foreignSessionID: string; readonly turnId: string; readonly toolCall: string; readonly reply: "once" | "always" | "reject"; readonly detail?: NativeOutcomeDetail; readonly identity: string }>()
   readonly hostDecidedToolCalls = new Map<string, Set<string>>()
   readonly journaledReachability = new Map<string, Set<string>>()
@@ -134,9 +137,9 @@ export class ProviderRuntime {
   retiring = false
   closeStarted = false
   closePromise: Promise<void> | undefined
-  boundAccountId: string | undefined
   readonly clock: NativeRetryClock
   readonly permissionFloor: ReturnType<typeof foreignPermissionFloor>
+  readonly granularDenies: GranularDenyStore
   readonly enforcedScopes = new Map<string, readonly NativePermissionRule[]>()
   readonly actingAgents = new Map<string, string>()
   readonly delegateModel: string
@@ -155,6 +158,7 @@ export class ProviderRuntime {
     overrides?: { readonly ownershipRegistry?: SessionOwnershipRegistry },
   ) {
     this.options = options
+    this.enginePool = createWorkspaceEnginePool(options.cwd, this._attached)
     this.ownershipRegistry = overrides?.ownershipRegistry ?? createSessionOwnershipRegistry()
     this.foreignReplayChannels = createForeignSubagentReplayRegistry({
       ...(options.foreignReplayUnattachedTimeoutMs === undefined
@@ -198,6 +202,9 @@ export class ProviderRuntime {
       },
     }
     this.permissionFloor = foreignPermissionFloor(this.options.cwd)
+    this.granularDenies =
+      this.options.granularDenyStore ??
+      createGranularDenyKvStore(this.options.storage, { platform: this.crossOsEnv.platform })
     this.delegateModel = this.options.profile.sentinelModel
     this.switchSupport = createSwitchSupport({
       profile: options.profile,
@@ -242,6 +249,26 @@ export class ProviderRuntime {
         this.foreignReplayChannels.unregister(sessionID)
       },
     )
+  }
+
+  get session(): CanonicalHarnessSession | undefined { return this.enginePool.currentSession() }
+  set session(value: CanonicalHarnessSession | undefined) { this.enginePool.setCurrentSession(value) }
+  get sessionStarting(): Promise<CanonicalHarnessSession> | undefined { return this.enginePool.currentStarting() }
+  set sessionStarting(value: Promise<CanonicalHarnessSession> | undefined) { this.enginePool.setCurrentStarting(value) }
+  get sessionBridge(): RuntimeSessionBridge | undefined { return this.enginePool.currentBridge() }
+  set sessionBridge(value: RuntimeSessionBridge | undefined) { this.enginePool.setCurrentBridge(value) }
+  get sessionPinnedArtifact(): ArtifactIdentity | undefined { return this.enginePool.currentPinnedArtifact() }
+  set sessionPinnedArtifact(value: ArtifactIdentity | undefined) { this.enginePool.setCurrentPinnedArtifact(value) }
+  get boundAccountId(): string | undefined { return this.enginePool.currentBoundAccountId() }
+  set boundAccountId(value: string | undefined) { this.enginePool.setCurrentBoundAccountId(value) }
+  get boundAuthEpoch(): number { return this.enginePool.currentBoundAuthEpoch() }
+  set boundAuthEpoch(value: number) { this.enginePool.setCurrentBoundAuthEpoch(value) }
+  get pendingAuthRecycle(): boolean { return this.enginePool.currentPendingAuthRecycle() }
+  set pendingAuthRecycle(value: boolean) { this.enginePool.setCurrentPendingAuthRecycle(value) }
+  get attached(): Set<string> { return this._attached }
+  set attached(value: Set<string>) {
+    this._attached = value
+    this.enginePool.replaceSharedAttached(value)
   }
 }
 

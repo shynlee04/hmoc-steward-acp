@@ -5,7 +5,9 @@
 // cleanup) stays in the bridge so this module can be reasoned about and
 // tested without a host.
 import {
+  accountAuthStatusOf,
   connectCredentialIdOf,
+  type AccountAuthStatus,
   type AuthAccountRecord,
   type AuthStateDocument,
   type OAuthBinaryKind,
@@ -64,7 +66,7 @@ const sameAccountList = (
     const a = left[i]
     const b = right[i]
     if (a === undefined || b === undefined) return false
-    if (a.accountId !== b.accountId || a.accountDir !== b.accountDir || a.oauthBinaryKind !== b.oauthBinaryKind) {
+    if (a.accountId !== b.accountId || a.accountDir !== b.accountDir || a.oauthBinaryKind !== b.oauthBinaryKind || a.authStatus !== b.authStatus) {
       return false
     }
     if (includeMetadata && (a.label !== b.label || connectCredentialIdOf(a) !== connectCredentialIdOf(b))) return false
@@ -119,24 +121,35 @@ export const planHarnessReconciliation = (
     const accountId = matched?.accountId ?? makeCredentialAccountId(conn.credentialId)
     claimedAccountIds.add(accountId)
     const accountDir = matched?.accountDir ?? conn.metaAccountDir ?? (conn.isolated ? conn.allocatedDir : undefined)
+    let rotatedKey = false
     if (conn.resolvedKey !== undefined) {
       connectKeys.set(accountId, conn.resolvedKey)
       const hydrated = opts.hydratedKeys.get(accountId)
       if (hydrated === undefined) {
         scrubAccountIds.push(accountId)
         secretsHydrated = true
-      } else if (hydrated !== conn.resolvedKey) secretRotated = true
+      } else if (hydrated !== conn.resolvedKey) {
+        secretRotated = true
+        rotatedKey = true
+      }
     } else if (conn.resolveFailed === true) {
       // A transient host resolve failure must not evict a live hydrated key:
       // the next successful reconcile still compares against it for rotation.
       const hydrated = opts.hydratedKeys.get(accountId)
       if (hydrated !== undefined) connectKeys.set(accountId, hydrated)
     }
+    const authStatus: AccountAuthStatus | undefined =
+      conn.oauthBinaryKind === "external"
+        ? (matched === undefined ? "pending-login" : matched.authStatus)
+        : rotatedKey
+          ? "verified"
+          : matched?.authStatus
     syncedAccounts.push({
       accountId,
       label: conn.label.trim() || matched?.label || `${snapshot.displayName} (${accountId.slice(-6)})`,
       recordedAt: matched?.recordedAt ?? opts.recordedAt,
       oauthBinaryKind: conn.oauthBinaryKind,
+      ...(authStatus === undefined ? {} : { authStatus }),
       ownership: { kind: "opencode-connect", credentialId: conn.credentialId },
       ...(accountDir === undefined ? {} : { accountDir }),
     })
@@ -169,8 +182,9 @@ export const planHarnessReconciliation = (
   const removedOnlyExternal =
     prev?.state === "signed-in" && removedAccounts.length > 0 &&
     removedAccounts.every((entry) => entry.oauthBinaryKind === "external")
+  const hasVerifiedAccount = nextAccounts.some((entry) => accountAuthStatusOf(entry) === "verified")
   const nextState: "signed-in" | "signed-out" =
-    nextAccounts.length > 0 || removedOnlyExternal ? "signed-in" : "signed-out"
+    hasVerifiedAccount || removedOnlyExternal ? "signed-in" : "signed-out"
   const membershipOrAuthChanged =
     secretRotated ||
     (prev?.state ?? "signed-out") !== nextState ||

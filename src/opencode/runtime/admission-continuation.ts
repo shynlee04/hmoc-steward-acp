@@ -24,7 +24,7 @@ import { verifyLiveAskingPosture, type PermissionsFacetAssertion } from "./mode-
 import type { ProviderRuntime } from "./state"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 
-type SwitchCause = "harness" | "model" | "compaction" | "mode" | "role-tightened"
+type SwitchCause = "harness" | "account-switch" | "model" | "compaction" | "mode" | "role-tightened"
 
 interface BindAdmissionInput {
   readonly bound: SessionBinding | undefined
@@ -225,7 +225,7 @@ const buildContinuationBinding = (
   const nextSyncedBarrierID = input.hostBarrierID !== undefined && runtime.syncedInPlaceBarriers.get(foreignSessionID)?.has(input.hostBarrierID)
     ? input.hostBarrierID
     : effectiveBound.lastSyncedBarrierID
-  const compactCapability = detectForeignCompactionCapability(runtime, foreignSessionID)
+  const compactCapability = detectForeignCompactionCapability(runtime, foreignSessionID, undefined, undefined, effectiveBound.accountId)
   const supportsCompact = effectiveBound.supportsCompact === true || compactCapability.kind !== "none"
   const compactKind = compactCapability.kind !== "none" ? compactCapability.kind : effectiveBound.compactKind
   const sent: OwnedTrajectoryBinding = {

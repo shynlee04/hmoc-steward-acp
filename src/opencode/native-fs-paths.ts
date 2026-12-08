@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { lstat, open, readlink, realpath, writeFile } from "node:fs/promises"
 import { isWindowsPlatform, normalizePathSlashes, pathFor } from "../cross-os-platform"
 import { asPlainRecord } from "../protocol/plain-record"
@@ -175,7 +176,6 @@ export function ensureLiveTurn(
 
 async function classifyAndRethrowPermissionError(
   error: unknown,
-  live: NativeLiveTurn,
 ): Promise<never> {
   const record = asPlainRecord(error)
   const tag = typeof record?._tag === "string" ? record._tag : undefined
@@ -188,10 +188,18 @@ async function classifyAndRethrowPermissionError(
           : "Permission denied"
     throw mediationRpcError(message)
   }
+  if (tag === "Permission.CorrectedError") {
+    const feedback = typeof record?.feedback === "string" && record.feedback.trim() !== "" ? record.feedback.trim() : undefined
+    const message =
+      feedback ??
+      (error instanceof Error && error.message.trim() !== ""
+        ? error.message
+        : typeof record?.message === "string" && record.message.trim() !== ""
+          ? record.message
+          : "Permission declined with feedback")
+    throw mediationRpcError(message)
+  }
   if (tag === "Permission.DeclinedError") {
-    try {
-      await live.cancelTurn?.()
-    } catch { }
     const message =
       error instanceof Error && error.message.trim() !== ""
         ? error.message
@@ -210,13 +218,15 @@ function buildAssertInput(
   resources: readonly string[],
   save: readonly string[] | undefined,
 ): NativeFsAssertInput {
+  // Unique per-ask source prevents OpenCode v2.4.6 from batch-rejecting sibling FS calls.
+  const gateId = randomUUID()
   return {
     sessionID: live.nativeSessionID,
     ...(live.agent === undefined ? {} : { agent: live.agent }),
     action,
     resources,
     ...(save === undefined ? {} : { save }),
-    ...(live.source === undefined ? {} : { source: live.source }),
+    source: { type: "tool", messageID: `hmoc_fs:${gateId}`, id: gateId },
   }
 }
 
@@ -230,7 +240,7 @@ async function runPermissionAssert(
   try {
     await options.assertPermission(input)
   } catch (error) {
-    return classifyAndRethrowPermissionError(error, live)
+    return classifyAndRethrowPermissionError(error)
   }
   ensureLiveTurn(options.resolveLiveTurn, foreignSessionId, live)
 }

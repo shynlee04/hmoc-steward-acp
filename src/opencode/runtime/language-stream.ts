@@ -203,6 +203,19 @@ export const stoppedIdle = (
   return { kind: "stopped" as const, result: { stream: finishedStream(reason) } }
 }
 
+export const emitTurnOutcomeNotes = (
+  notes: readonly { readonly message: string }[],
+  turnNumber: number,
+  nextSeq: () => number,
+  enqueue: (part: LanguageModelV3StreamPart) => void,
+): void => {
+  if (notes.length === 0) return
+  const noteId = `text-${turnNumber}-${nextSeq()}`
+  enqueue({ type: "text-start", id: noteId })
+  enqueue({ type: "text-delta", id: noteId, delta: notes.map((note) => `[permission] ${note.message}`).join("\n") })
+  enqueue({ type: "text-end", id: noteId })
+}
+
 export const interruptible = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =>
   new Promise<T>((resolve, reject) => {
     const abort = (): void => reject(signal.reason)

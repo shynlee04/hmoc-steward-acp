@@ -1,6 +1,7 @@
 import { isOwnedTrajectoryBinding } from "../../core/native-binding"
 import { isBridgeOwnedTool } from "../bridge/request"
 import { bridgeResultBlock } from "../inputs/pairing"
+import { DEFAULT_FALLBACK_SEED_CHAR_BUDGET, resolveSeedCharBudget } from "../inputs/seed-budget"
 import type { ConsumedStamp } from "../inputs/wire-text"
 import { type readConsumedStamp, planSeed, planDelivery, readBridgeResults } from "../native-inputs"
 import type { SwitchVerdict } from "../native-switch"
@@ -26,6 +27,27 @@ export const latestBarrierInHistory = (history: ConsumedStamp["history"]): strin
   return undefined
 }
 
+const collectSeedBridgeResults = (
+  runtime: ProviderRuntime,
+  input: {
+    readonly key: string
+    readonly bound: SessionBinding | undefined
+    readonly call: LanguageModelV3CallOptions
+    readonly preservedBridgeCalls?: readonly string[]
+  },
+) => {
+  const { key, bound, call, preservedBridgeCalls } = input
+  const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
+  if (!isBridgeEnabled(runtime.options.bridge) || ownedBound?.bridge?.enabled !== true) return []
+  const preserved = new Set(preservedBridgeCalls ?? [])
+  const ledger = bridgePendingFor(runtime, key)
+  return readBridgeResults(call.prompt).filter(
+    (carrier) =>
+      isBridgeOwnedTool(carrier.toolName) &&
+      (preserved.has(carrier.callId) || ledger.pending(carrier.callId) !== undefined),
+  )
+}
+
 export const appendSeedBridgeResults = (
   runtime: ProviderRuntime,
   input: {
@@ -36,29 +58,26 @@ export const appendSeedBridgeResults = (
     readonly preservedBridgeCalls?: readonly string[]
   },
 ): Extract<ReturnType<typeof planSeed>, { kind: "deliver" }> => {
-  const { key, bound, call, plan, preservedBridgeCalls } = input
-  const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
-  if (!isBridgeEnabled(runtime.options.bridge) || ownedBound?.bridge?.enabled !== true) return plan
-  const preserved = new Set(preservedBridgeCalls ?? [])
-  const ledger = bridgePendingFor(runtime, key)
-  const results = readBridgeResults(call.prompt).filter(
-    (carrier) =>
-      isBridgeOwnedTool(carrier.toolName) &&
-      (preserved.has(carrier.callId) || ledger.pending(carrier.callId) !== undefined),
-  )
+  const { plan } = input
+  const results = collectSeedBridgeResults(runtime, input)
   if (results.length === 0) return plan
   const extraCalls = results.map((carrier) => carrier.callId)
   const mergedBridgeCalls = [...new Set([...(plan.bridgeCalls ?? []), ...extraCalls])]
+  const text = [plan.text, ...results.map(bridgeResultBlock)].join("\n\n")
+  const addedChars = text.length - plan.text.length
   return {
     ...plan,
-    text: [plan.text, ...results.map(bridgeResultBlock)].join("\n\n"),
+    text,
     bridgeCalls: mergedBridgeCalls,
+    ...(plan.seedTrimmed === undefined
+      ? {}
+      : { seedTrimmed: { ...plan.seedTrimmed, finalChars: text.length, maxChars: plan.seedTrimmed.maxChars + addedChars } }),
   }
 }
 
 export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   readonly bound: SessionBinding | undefined
-  readonly switchCause: "harness" | "model" | "compaction" | "mode" | "role-tightened" | undefined
+  readonly switchCause: "harness" | "account-switch" | "model" | "compaction" | "mode" | "role-tightened" | undefined
   readonly foreignResume: boolean
   readonly stampRead: Extract<ReturnType<typeof readConsumedStamp>, { kind: "ok" }>
   readonly call: LanguageModelV3CallOptions
@@ -69,6 +88,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   readonly recoveryNote: string | undefined
   readonly switchVerdict: SwitchVerdict
   readonly wireModel: string | undefined
+  readonly activeAuthAccountId?: string
 }) => {
   const { bound, switchCause, foreignResume, stampRead, call, key, release, childSessionID, signal, recoveryNote, switchVerdict, wireModel } = input
   const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
@@ -141,7 +161,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   // switch by name when the copy cannot be guaranteed. This eager copy
   // also covers the later promotion write, which skips a row this driver
   // already preserved.
-  if (switchCause === "harness" && bound !== undefined) {
+  if ((switchCause === "harness" || switchCause === "account-switch") && bound !== undefined) {
     const preserveKey = switchedOutKeyFor(childSessionID, bound.harness, bound.foreignSessionID)
     let previous: SessionBindingRead
     try {
@@ -160,8 +180,11 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
         event: "switch", outcome: "preserve-refused", session: childSessionID,
         replacedHarness: bound.harness, harness: runtime.options.profile.id, key: preserveKey,
       })
+      const switchDesc = switchCause === "account-switch"
+        ? `account switch ${ownedBound?.accountId ?? "default"} -> ${input.activeAuthAccountId ?? "default"}`
+        : `harness switch ${bound.harness} -> ${runtime.options.profile.id}`
       return stoppedError(
-        new Error(`native delegation: harness switch ${bound.harness} -> ${runtime.options.profile.id} cannot preserve ${preserveKey} — refused before any foreign effects (${detail})`),
+        new Error(`native delegation: ${switchDesc} cannot preserve ${preserveKey} — refused before any foreign effects (${detail})`),
       )
     }
     runtime.preservedCanonicalSwitches.add(preserveKey)
@@ -170,12 +193,11 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
       replacedHarness: bound.harness, harness: runtime.options.profile.id, key: preserveKey,
     })
   }
-  // Continuity: a harness switch is disclosed on the turn that performs it.
-  // Switching back also states "new trajectory started": the preserved
-  // row is a record only and is never resumed in this MVP.
   const switchNote = switchCause === "harness" && bound !== undefined
     ? `[switched] harness ${bound.harness} -> ${runtime.options.profile.id}; new trajectory started, prior trajectory preserved`
-    : undefined
+    : switchCause === "account-switch" && bound !== undefined
+      ? `[switched] account ${ownedBound?.accountId ?? "default"} -> ${input.activeAuthAccountId ?? "default"}; new trajectory started, prior trajectory preserved`
+      : undefined
   const driverNotes = [
     ...(recoveryNote === undefined ? [] : [recoveryNote]),
     ...(switchNote === undefined ? [] : [switchNote]),
@@ -313,60 +335,107 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
   const operatorSection = freshTrajectory ? operatorInstructionsSection(prefetchedCreationPolicy?.policy?.instructions) : undefined
   const deliversOperatorViaSessionMeta =
     operatorSection !== undefined && runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined
-  if (operatorSection !== undefined && !deliversOperatorViaSessionMeta) {
-    const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
-    const withOperator = planSeed({
+
+  // NBR-06 + ADR-18B protected-tail seed budgeting: resolve any explicit
+  // verified bound before finalizing the seed or bound catch-up payload so
+  // older tool outputs / middle turns trim cleanly (preserving `head + latest/pending`),
+  // pausing strictly when the irreducible payload still exceeds an explicit bound.
+  const needsSeedBoundCheck = freshTrajectory || (plan.catchUpRows ?? []).length > 0
+  let seedBound: { readonly tokens: number; readonly source: string } | undefined
+  if (needsSeedBoundCheck) {
+    const boundPolicy = prefetchedCreationPolicy?.policy ??
+      (freshTrajectory || typeof runtime.options.creationPolicy === "function" || runtime.options.creationPolicy === undefined
+        ? undefined
+        : runtime.options.creationPolicy)
+    if (!freshTrajectory && typeof runtime.options.creationPolicy === "function") {
+      journal(runtime, { event: "catch-up-bound-skipped", session: childSessionID, reason: "function-policy" })
+    }
+    seedBound = await runtime.switchSupport.seedContextBound(
+      childSessionID,
+      (switchVerdict.kind === "switch" ? switchVerdict.resolvedModel : undefined) ?? explicitModel ?? requestedModel,
+      boundPolicy,
+    )
+  }
+
+  const inlineOperator = operatorSection !== undefined && !deliversOperatorViaSessionMeta ? operatorSection : undefined
+  const targetBudgetChars = resolveSeedCharBudget(seedBound)
+  const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
+  const preserved = new Set(input.preservedBridgeCalls ?? plan.bridgeCalls ?? [])
+  const preservedList = [...preserved]
+  if (freshTrajectory && (inlineOperator !== undefined || (seedBound !== undefined && plan.text.length > targetBudgetChars))) {
+    const reservedTailChars = input.key === undefined
+      ? 0
+      : collectSeedBridgeResults(runtime, {
+          key: input.key,
+          bound,
+          call,
+          ...(preservedList.length === 0 ? {} : { preservedBridgeCalls: preservedList }),
+        }).reduce((sum, carrier) => sum + 2 + bridgeResultBlock(carrier).length, 0)
+    const replanned = planSeed({
       stamp: stampRead.stamp,
       prompt: promptRows,
       priorCursor: bound?.consumedInputs ?? [],
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
       requireHistory: bound !== undefined,
-      operator: operatorSection,
+      ...(inlineOperator === undefined ? {} : { operator: inlineOperator }),
       escapeSlashCommands: runtime.options.profile.dialect.escapeSlashCommands === true,
+      ...(seedBound === undefined ? {} : { seedBound }),
+      ...(reservedTailChars > 0 ? { reservedTailChars } : {}),
     })
-    if (withOperator.kind === "deliver") {
+    if (replanned.kind === "deliver") {
       const seededPlan = input.key !== undefined
         ? appendSeedBridgeResults(runtime, {
           key: input.key,
           bound,
           call,
-          plan: withOperator,
-          ...(input.preservedBridgeCalls === undefined ? {} : { preservedBridgeCalls: input.preservedBridgeCalls }),
+          plan: replanned,
+          ...(preservedList.length === 0 ? {} : { preservedBridgeCalls: preservedList }),
         })
-        : withOperator
+        : replanned
       plan = seededPlan
       text = seededPlan.text
     }
+  } else if (!freshTrajectory && (plan.catchUpRows ?? []).length > 0 && seedBound !== undefined && plan.text.length > targetBudgetChars) {
+    const replanned = planDelivery({
+      stamp: stampRead.stamp,
+      prompt: promptRows,
+      delivered: bound?.consumedInputs ?? [],
+      ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
+      catchUp: ownedBound?.catchUpRows ?? [],
+      ...(ownedBound?.roleDelivery === undefined ? {} : { roleDelivery: ownedBound.roleDelivery }),
+      ...(ownedBound?.operator === undefined ? {} : { operator: ownedBound.operator }),
+      ...(ownedBound?.operatorDelivery === undefined ? {} : { operatorDelivery: ownedBound.operatorDelivery }),
+      escapeSlashCommands: runtime.options.profile.dialect.escapeSlashCommands === true,
+      seedBound,
+      ...(isBridgeEnabled(runtime.options.bridge) && ownedBound?.bridge?.enabled === true && input.key !== undefined
+        ? {
+            bridge: {
+              results: readBridgeResults(call.prompt),
+              pending: (callId: string) => preserved.has(callId) || runtime.bridgePendings.get(input.key!)?.pending(callId) !== undefined,
+              owned: isBridgeOwnedTool,
+            },
+          }
+        : {}),
+    })
+    if (replanned.kind === "deliver") {
+      plan = replanned
+      text = replanned.text
+    }
   }
 
-  // NBR-06 seed guard: a fresh trajectory's first prompt is its seeded
-  // transcript — sized against the TIGHTEST verifiable bound before any
-  // foreign session exists. Operator overrides name the selected
-  // artifact; evidence rows (documented or learned overflow) name the
-  // selected model. An absent bound is unknown, not safe-infinite —
-  // but it cannot pause on its own. ND-55: a bound turn carrying
-  // catch-up context is the same context delivery — same guard.
-  if (freshTrajectory || (plan.catchUpRows ?? []).length > 0) {
-    // F3: evidence keys on the reconciled TARGET artifact when the
-    // verdict resolved one — never the raw requested alias. A bound
-    // turn never re-runs creation admission: a static policy's
-    // configured limits still bound the catch-up delivery, while a
-    // function policy stays a creation-time hook.
-    const boundPolicy = prefetchedCreationPolicy?.policy ??
-      (freshTrajectory || typeof runtime.options.creationPolicy === "function" || runtime.options.creationPolicy === undefined
-        ? undefined
-        : runtime.options.creationPolicy)
-    // A function policy resolves only at creation admission — a bound
-    // catch-up delivery cannot consult its limits, so the skipped bound
-    // is journaled rather than silently absent.
-    if (!freshTrajectory && typeof runtime.options.creationPolicy === "function") {
-      journal(runtime, { event: "catch-up-bound-skipped", session: childSessionID, reason: "function-policy" })
-    }
-    const seedBound = await runtime.switchSupport.seedContextBound(
-      childSessionID,
-      (switchVerdict.kind === "switch" ? switchVerdict.resolvedModel : undefined) ?? explicitModel ?? requestedModel,
-      boundPolicy,
-    )
+  if (plan.seedTrimmed !== undefined) {
+    journal(runtime, {
+      event: "seed-budget-trimmed",
+      session: childSessionID,
+      omittedRows: plan.seedTrimmed.omittedRows,
+      trimmedToolOutputs: plan.seedTrimmed.trimmedToolOutputs,
+      maxChars: plan.seedTrimmed.maxChars,
+      finalChars: plan.seedTrimmed.finalChars,
+      fallbackBudget: DEFAULT_FALLBACK_SEED_CHAR_BUDGET,
+    })
+  }
+
+  if (needsSeedBoundCheck) {
     const estimate = Math.ceil(plan.text.length / 4)
     if (seedBound !== undefined && estimate > seedBound.tokens) {
       release()

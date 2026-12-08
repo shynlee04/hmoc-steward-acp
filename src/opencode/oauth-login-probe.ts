@@ -39,15 +39,15 @@ export const resolveManualSignInCommand = async (
   if (profile.id === "claude-acp") return ["claude", "auth", "login"]
   if (profile.id === "github-copilot") {
     if (resolvedBin !== null && /^copilot(?:\.(?:exe|cmd|ps1))?$/i.test(base)) {
-      return [resolvedBin, "auth", "login"]
+      return [resolvedBin, "login"]
     }
     const runner = profile.launch.argv("npx").filter((arg) => arg !== "--acp")
-    return [...runner, "auth", "login"]
+    return [...runner, "login"]
   }
   if (profile.id === "antigravity") {
     if (resolvedBin !== null && isLegacyAgyServerBinary(resolvedBin, platform)) return [resolvedBin, "--login"]
-    if (resolvedBin !== null && /^agy(?:\.(?:exe|cmd|ps1))?$/i.test(base)) return [resolvedBin, "auth", "login"]
-    return ["agy", "auth", "login"]
+    if (resolvedBin !== null && /^agy(?:\.(?:exe|cmd|ps1))?$/i.test(base)) return [resolvedBin, "acp", "--login"]
+    return ["agy", "acp", "--login"]
   }
   if (profile.id === "cursor") {
     if (resolvedBin !== null) {

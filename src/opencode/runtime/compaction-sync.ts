@@ -33,14 +33,26 @@ type CompactCapableClient = CanonicalHarnessSession["client"] & {
   readonly compactSession?: (sessionId: string, signal?: AbortSignal) => Promise<unknown>
 }
 
+const slotForAccount = (
+  runtime: ProviderRuntime,
+  foreignSessionID: string,
+  accountId: string | undefined,
+) => {
+  const direct = runtime.enginePool.slotForForeign(foreignSessionID)
+  if (direct !== undefined && direct.accountId === accountId) return direct
+  return runtime.enginePool.peekSlot(accountId)
+}
+
 export const detectForeignCompactionCapability = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
   persistedSupportsCompact?: boolean,
   persistedCompactKind?: "acp-native" | "slash-command",
+  accountId?: string,
 ): ForeignCompactionCapability => {
-  const client: CompactCapableClient | undefined = runtime.session?.client
-  const agentCaps = runtime.session?.capabilities?.initialized?.agentCapabilities
+  const slotSession = slotForAccount(runtime, foreignSessionID, accountId)?.session
+  const client: CompactCapableClient | undefined = slotSession?.client
+  const agentCaps = slotSession?.capabilities?.initialized?.agentCapabilities
   const caps = asPlainRecord(agentCaps)
   const sessionCaps = caps !== undefined ? asPlainRecord(caps["sessionCapabilities"]) : undefined
   const nativeAdvertised =
@@ -272,10 +284,7 @@ export const runSyncedCompaction = async (
   },
 ): Promise<CompactionSyncResult> => {
   const runtime = driver === undefined ? undefined : runtimeForDriver(driver)
-  const session = runtime?.session
-  if (runtime === undefined || session === undefined || !session.alive) {
-    return { kind: "fallback", reason: runtime === undefined ? "no-runtime" : "unattached" }
-  }
+  if (runtime === undefined) return { kind: "fallback", reason: "no-runtime" }
   const { read, key } = await readSessionBinding(runtime, input.sessionID)
   if (read.kind !== "ok") return { kind: "fallback", reason: `binding-${read.kind}` }
   if (!isOwnedTrajectoryBinding(read.binding) || read.binding.harness !== runtime.options.profile.id) {
@@ -283,6 +292,10 @@ export const runSyncedCompaction = async (
   }
   const bound: OwnedTrajectoryBinding = read.binding
   const foreignSessionID = bound.foreignSessionID
+  const session = slotForAccount(runtime, foreignSessionID, bound.accountId)?.session
+  if (session === undefined || !session.alive) {
+    return { kind: "fallback", reason: "unattached" }
+  }
   if (!runtime.attached.has(foreignSessionID) || runtime.foreignToChild.get(foreignSessionID) !== input.sessionID) {
     return { kind: "fallback", reason: "foreign-session-unattached" }
   }
@@ -320,7 +333,7 @@ export const runSyncedCompaction = async (
       return { kind: "fallback", reason: "pending-switch-unresolved" }
     }
   }
-  const capability = detectForeignCompactionCapability(runtime, foreignSessionID, bound.supportsCompact, bound.compactKind)
+  const capability = detectForeignCompactionCapability(runtime, foreignSessionID, bound.supportsCompact, bound.compactKind, bound.accountId)
   if (capability.kind === "none") return { kind: "fallback", reason: "unsupported" }
   if (!runtime.attached.has(foreignSessionID) || runtime.foreignToChild.get(foreignSessionID) !== input.sessionID) {
     return { kind: "fallback", reason: "foreign-session-unattached" }

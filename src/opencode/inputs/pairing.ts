@@ -17,6 +17,13 @@ export interface PromptRow {
   readonly text: string
 }
 
+export interface SeedBudgetTrimSummary {
+  readonly omittedRows: number
+  readonly trimmedToolOutputs: number
+  readonly maxChars: number
+  readonly finalChars: number
+}
+
 export type DeliveryPlan =
   | {
       readonly kind: "deliver"
@@ -28,6 +35,7 @@ export type DeliveryPlan =
       readonly baselineDiverged?: boolean
       readonly operatorDelivery?: { readonly digest: string }
       readonly bridgeCalls?: readonly string[]
+      readonly seedTrimmed?: SeedBudgetTrimSummary
     }
   | { readonly kind: "idle"; readonly reason: "empty-prompt" | "duplicate" | "foreign-subagent-notice" }
   | { readonly kind: "pause"; readonly reason: string }

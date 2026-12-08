@@ -185,7 +185,7 @@ export type NativeSessionParentage =
   | { readonly kind: "unknown"; readonly reason: string }
 
 export type NativeForeignEffectVerdict = {
-  readonly kind: "allow" | "deny"
+  readonly kind: "allow" | "deny" | "ask"
   readonly reason?: string
 }
 
@@ -249,10 +249,8 @@ export const foreignEffectVerdict = (
       return { kind: "allow" }
     case "ask":
       return {
-        kind: "deny",
-        reason:
-          `frozen scope asks for ${action} on ${resource} — no host ask-mediation ` +
-          `channel is wired for foreign effects, so the effect is refused`,
+        kind: "ask",
+        reason: `frozen scope asks for ${action} on ${resource}`,
       }
     default:
       return assertNever(effect)
@@ -289,17 +287,16 @@ export const withAskingModeCoverage = (
     ...(permissionsFacetValue === undefined ? {} : { permissionsFacetValue }),
   })
   if (verdict.kind !== "supported") return coverage
+  const addedChannel: NativeForeignCoverageChannel = {
+    id: verdict.channelId,
+    actions: asking.actions ?? verdict.coveredActions,
+    askMediation: "host-owned",
+    ...(asking.actions === undefined ? { denyActions: ["edit"] } : {}),
+    ...(asking.denyInterception === undefined ? {} : { denyInterception: asking.denyInterception }),
+    evidence: verdict.evidence,
+  }
   return {
-    channels: [
-      ...(coverage?.channels ?? []),
-      {
-        id: verdict.channelId,
-        actions: asking.actions ?? ["edit"],
-        askMediation: "host-owned",
-        ...(asking.denyInterception === undefined ? {} : { denyInterception: asking.denyInterception }),
-        evidence: verdict.evidence,
-      },
-    ],
+    channels: [...(coverage?.channels ?? []), addedChannel],
     ...(coverage?.notes === undefined ? {} : { notes: coverage.notes }),
   }
 }

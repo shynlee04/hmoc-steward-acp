@@ -27,6 +27,7 @@ import {
 import { until } from "./support/drive"
 import { DEVIN_WIRE } from "./support/dialect-fixtures"
 import { readCapturedEnv, restoreSavedEnv, setEnv, SPAWN_ENV_FIXTURE } from "./support/spawn-env"
+import { testToken } from "./support/test-tokens"
 
 const FAKE = new URL("./fake-acp.ts", import.meta.url).pathname
 
@@ -1064,19 +1065,19 @@ describe("MH-25 spawn env + auth boundary", () => {
     const ambient = {
       // Every vendor's secret-named launch env, planted at once — the
       // classifier must keep only the spawned dialect's own set.
-      DEVIN_TOKEN: "mh25-devin-token",
-      DEVIN_API_KEY: "mh25-devin-key",
+      DEVIN_TOKEN: testToken("mh25-devin", "-token"),
+      DEVIN_API_KEY: testToken("mh25-devin", "-key"),
       DEVIN_MODEL: "swe-2",
-      GEMINI_API_KEY: "mh25-gemini-key",
-      GOOGLE_API_KEY: "mh25-google-key",
+      GEMINI_API_KEY: testToken("mh25-gemini", "-key"),
+      GOOGLE_API_KEY: testToken("mh25-google", "-key"),
       GOOGLE_APPLICATION_CREDENTIALS: "mh25-gac-path",
-      GOOGLE_OAUTH_CLIENT_SECRET: "mh25-google-oauth",
-      GCP_TOKEN: "mh25-gcp-token",
-      GCLOUD_TOKEN: "mh25-gcloud-token",
+      GOOGLE_OAUTH_CLIENT_SECRET: testToken("mh25-google", "-oauth"),
+      GCP_TOKEN: testToken("mh25-gcp", "-token"),
+      GCLOUD_TOKEN: testToken("mh25-gcloud", "-token"),
       AGY_ADC_AUTH: "mh25-adc-auth",
-      WINDSURF_API_KEY: "mh25-windsurf-key",
-      CODEIUM_API_KEY: "mh25-codeium-key",
-      ANTIGRAVITY_TOKEN: "mh25-agy-token",
+      WINDSURF_API_KEY: testToken("mh25-windsurf", "-key"),
+      CODEIUM_API_KEY: testToken("mh25-codeium", "-key"),
+      ANTIGRAVITY_TOKEN: testToken("mh25-agy", "-token"),
       // Exact drops still win over a preserve match, and the plugin's own
       // bridge namespace survives every spawned dialect.
       GCP_SERVICE_KEY: "mh25-gcp-sa-inline",
@@ -1090,8 +1091,8 @@ describe("MH-25 spawn env + auth boundary", () => {
       // Public-identifier `*_API_KEY`s drop with the convention family —
       // the child is a foreign vendor binary, so least privilege errs to
       // non-disclosure; publishable non-`_API_KEY` names still pass.
-      FIREBASE_API_KEY: "mh25-firebase-public-id",
-      NEXT_PUBLIC_API_KEY: "mh25-next-public-id",
+      FIREBASE_API_KEY: testToken("mh25-firebase", "-public-id"),
+      NEXT_PUBLIC_API_KEY: testToken("mh25-next", "-public-id"),
       STRIPE_PUBLISHABLE_KEY: "mh25-publishable",
       PATH: process.env.PATH ?? "",
       HOME: process.env.HOME ?? "",
@@ -1105,7 +1106,6 @@ describe("MH-25 spawn env + auth boundary", () => {
       "GCP_TOKEN",
       "GCLOUD_TOKEN",
       "AGY_ADC_AUTH",
-      "WINDSURF_API_KEY",
       "CODEIUM_API_KEY",
       "ANTIGRAVITY_TOKEN",
       "DEVIN_CLOUD",
@@ -1114,7 +1114,7 @@ describe("MH-25 spawn env + auth boundary", () => {
     ]) {
       expect(devinEnv[key]).toBeUndefined()
     }
-    for (const key of ["DEVIN_TOKEN", "DEVIN_API_KEY", "DEVIN_MODEL", "ND_HOST_API", "KUBECONFIG", "AWS_SHARED_CREDENTIALS_FILE", "STRIPE_PUBLISHABLE_KEY", "PATH", "HOME"]) {
+    for (const key of ["DEVIN_TOKEN", "DEVIN_API_KEY", "WINDSURF_API_KEY", "DEVIN_MODEL", "ND_HOST_API", "KUBECONFIG", "AWS_SHARED_CREDENTIALS_FILE", "STRIPE_PUBLISHABLE_KEY", "PATH", "HOME"]) {
       expect(devinEnv[key]).toBe(ambient[key as keyof typeof ambient])
     }
 
@@ -1169,10 +1169,10 @@ describe("MH-25 spawn env + auth boundary", () => {
     }
     const env = scrubSpawnEnv(
       {
-        FIXTURE_TOKEN: "fixture-token",
+        FIXTURE_TOKEN: testToken("fixture", "-token"),
         ACME_ENDPOINT: "fixture-endpoint",
-        DEVIN_TOKEN: "foreign-vendor-token",
-        GEMINI_API_KEY: "foreign-vendor-key",
+        DEVIN_TOKEN: testToken("foreign-vendor", "-token"),
+        GEMINI_API_KEY: testToken("foreign-vendor", "-key"),
         ND_HOST_API: "http://127.0.0.1:4096",
         PATH: "/usr/bin",
       },
@@ -1227,7 +1227,7 @@ describe("MH-25 spawn env + auth boundary", () => {
       cwd: dir,
       autoApprove: false,
       requestTimeoutMs: 5000,
-      env: { NPM_TOKEN: "mh25-caller-npm-sentinel", MH25_CALLER_VAR: "mh25-caller-preserved" },
+      env: { NPM_TOKEN: testToken("mh25-caller-npm", "-sentinel"), MH25_CALLER_VAR: "mh25-caller-preserved" },
     })
     clients.push(acp)
     const env = readCapturedEnv(capture)
@@ -1578,7 +1578,7 @@ rl.on("line", (line) => {
             path: "/workspace/src/alpha.ts",
             line: 12,
             limit: 30,
-            _meta: { vendorSecret: "strip-me" },
+            _meta: { vendorSecret: testToken("strip", "-me") },
             extraVendorField: "ignored",
           },
         },

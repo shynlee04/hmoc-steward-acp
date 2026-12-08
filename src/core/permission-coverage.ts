@@ -1,6 +1,6 @@
 import { fileUriToPath, isWindowsPlatform, normalizePathSlashes, pathFor, workspaceIdentity } from "../cross-os-platform"
 import { wildcardMatch as scopeWildcardMatch } from "../host-wildcard-match.mjs"
-import { PROTECTED_PERMISSION_ANCHORS, stripStockDefaultHostEnvRules } from "./harness-permission-config"
+import { extractShellPathTokens, PROTECTED_PERMISSION_ANCHORS, stripStockDefaultHostEnvRules } from "./harness-permission-config"
 
 export { PROTECTED_PERMISSION_ANCHORS } from "./harness-permission-config"
 
@@ -317,11 +317,6 @@ const anchorCandidate = (cwd: string, resource: string, platform?: string): stri
   return workspaceIdentity(pathFor(platform).resolve(cwd, slashed), platform)
 }
 
-const hitsProtectedAnchor = (anchors: readonly string[], cwd: string, resource: string, platform?: string): boolean => {
-  const candidate = anchorCandidate(cwd, resource, platform)
-  return anchors.some((anchor) => scopeWildcardMatch(candidate, anchor, platform))
-}
-
 const isFileAction = (action: string): boolean => action === "read" || action === "edit"
 
 const UNIVERSAL_RESOURCE_RE = /^(?:[A-Za-z]:\/|~\/|\.\/|\/)?(?:[*?]+\/)*[*?]+$/
@@ -342,24 +337,38 @@ export const hasExplicitNarrowProtectedAnchorAllow = (
   return winner !== undefined && winner.effect === "allow" && !isUniversalResourcePattern(winner.resource)
 }
 
+const lastMatchingAnchorRule = (
+  rules: readonly NativePermissionRule[], action: string, ruleResource: string, resolved: string | undefined, platform?: string,
+): NativePermissionRule | undefined =>
+  rules.findLast((rule) =>
+    rule.provenance !== "host-availability" && scopeWildcardMatch(action, rule.action, platform) &&
+    (scopeWildcardMatch(ruleResource, rule.resource, platform) || (resolved !== undefined && scopeWildcardMatch(resolved, rule.resource, platform))))
+
 export const decideProtectedAnchor = (input: {
   readonly rules: readonly NativePermissionRule[]
   readonly floor: ForeignPermissionFloor
   readonly action: string
   readonly resources: readonly string[]
+  readonly anchorPaths?: readonly string[]
 }): ForeignPermissionDecision | undefined => {
-  if (!isFileAction(input.action)) return undefined
-  let askDecision: ForeignPermissionDecision | undefined
-  for (const resource of input.resources) {
-    if (!hitsProtectedAnchor(input.floor.protected, input.floor.cwd, resource, input.floor.platform)) continue
-    const winner = lastMatchingRule(input.rules, input.action, resource, input.floor.platform)
-    if (winner?.effect === "deny") return { effect: "deny", reason: "host-deny" }
-    if (winner?.effect === "ask") {
-      askDecision ??= { effect: "ask", reason: "host-rule-ask" }
-      continue
+  const candidates: Array<{ readonly path: string; readonly ruleResource: string; readonly matchResolved: boolean }> = []
+  if (isFileAction(input.action)) {
+    for (const resource of input.resources) candidates.push({ path: resource, ruleResource: resource, matchResolved: true })
+  } else if (input.action === "shell") {
+    for (const command of input.resources) {
+      for (const token of extractShellPathTokens(command)) candidates.push({ path: token, ruleResource: command, matchResolved: false })
     }
-    if (hasExplicitNarrowProtectedAnchorAllow(input.rules, input.action, resource, input.floor.platform)) continue
-    return { effect: "deny", reason: "protected-anchor" }
+  }
+  for (const anchorPath of input.anchorPaths ?? []) candidates.push({ path: anchorPath, ruleResource: anchorPath, matchResolved: true })
+  let askDecision: ForeignPermissionDecision | undefined
+  for (const { path, ruleResource, matchResolved } of candidates) {
+    const resolved = anchorCandidate(input.floor.cwd, path, input.floor.platform)
+    if (!input.floor.protected.some((anchor) => scopeWildcardMatch(resolved, anchor, input.floor.platform))) continue
+    const winner = lastMatchingAnchorRule(input.rules, input.action, ruleResource, matchResolved ? resolved : undefined, input.floor.platform)
+    if (winner?.effect === "deny") return { effect: "deny", reason: "host-deny" }
+    if (winner?.effect === "ask") { askDecision ??= { effect: "ask", reason: "host-rule-ask" }; continue }
+    if (winner !== undefined && winner.effect === "allow" && !isUniversalResourcePattern(winner.resource)) continue
+    askDecision = { effect: "ask", reason: "protected-anchor" }
   }
   return askDecision
 }
@@ -368,28 +377,16 @@ const decideOneResource = (
   input: { readonly rules: readonly NativePermissionRule[]; readonly floor: ForeignPermissionFloor; readonly action: string },
   resource: string,
 ): ForeignPermissionDecision => {
+  const anchor = decideProtectedAnchor({ rules: input.rules, floor: input.floor, action: input.action, resources: [resource] })
+  if (anchor !== undefined) return anchor
   const rule = lastMatchingRule(input.rules, input.action, resource, input.floor.platform)
   if (rule !== undefined) {
     switch (rule.effect) {
-      case "allow":
-        if (
-          isFileAction(input.action) &&
-          hitsProtectedAnchor(input.floor.protected, input.floor.cwd, resource, input.floor.platform) &&
-          isUniversalResourcePattern(rule.resource)
-        ) {
-          return { effect: "deny", reason: "protected-anchor" }
-        }
-        return { effect: "allow", reason: "host-rule-allow" }
-      case "deny":
-        return { effect: "deny", reason: "host-deny" }
-      case "ask":
-        return { effect: "ask", reason: "host-rule-ask" }
-      default:
-        return assertNever(rule.effect)
+      case "allow": return { effect: "allow", reason: "host-rule-allow" }
+      case "deny": return { effect: "deny", reason: "host-deny" }
+      case "ask": return { effect: "ask", reason: "host-rule-ask" }
+      default: return assertNever(rule.effect)
     }
-  }
-  if (isFileAction(input.action) && hitsProtectedAnchor(input.floor.protected, input.floor.cwd, resource, input.floor.platform)) {
-    return { effect: "deny", reason: "protected-anchor" }
   }
   if (input.action === "edit" && underProjectSubtree(input.floor.cwd, resource, input.floor.platform)) {
     return { effect: "allow", reason: "project-subtree" }
@@ -403,8 +400,13 @@ export const decideForeignPermission = (input: {
   readonly floor: ForeignPermissionFloor
   readonly action: string
   readonly resources: readonly string[]
+  readonly anchorPaths?: readonly string[]
 }): ForeignPermissionDecision => {
   const decisions = input.resources.map((resource) => decideOneResource(input, resource))
+  const anchor = input.anchorPaths !== undefined && input.anchorPaths.length > 0
+    ? decideProtectedAnchor({ rules: input.rules, floor: input.floor, action: input.action, resources: [], anchorPaths: input.anchorPaths })
+    : undefined
+  if (anchor !== undefined) decisions.push(anchor)
   return (
     decisions.find((decision) => decision.effect === "deny") ??
     decisions.find((decision) => decision.effect === "ask") ??

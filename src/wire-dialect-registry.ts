@@ -115,6 +115,7 @@ export const formatMultiEditPlanText = (
   edits: readonly unknown[],
   oldKeys: readonly string[],
   newKeys: readonly string[],
+  path?: string,
 ): string | undefined => {
   const sections: string[] = []
   let idx = 0
@@ -129,7 +130,12 @@ export const formatMultiEditPlanText = (
     const newLines = (newStr ?? "").replaceAll("\r\n", "\n").split("\n").map((l) => `+${l}`).join("\n")
     sections.push(`@@ edit ${idx} @@\n${oldStr === undefined ? "" : `${oldLines}\n`}${newStr === undefined ? "" : newLines}`.trimEnd())
   }
-  return sections.length === 0 ? undefined : sections.join("\n\n")
+  if (sections.length === 0) return undefined
+  const body = sections.join("\n\n")
+  if (path !== undefined && path.trim() !== "" && !/[\r\n]/.test(path)) {
+    return `--- a/${path}\n+++ b/${path}\n${body}`
+  }
+  return body
 }
 
 export const collectDialectErrorText = (
@@ -189,6 +195,7 @@ const CLAUDE_ACP_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
   Read: "read",
   Edit: "edit",
   MultiEdit: "edit",
+  NotebookEdit: "edit",
   Write: "write",
   Bash: "shell",
   PowerShell: "shell",
@@ -230,6 +237,7 @@ const enrichClaudeFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
   let options = base.options
   let observationTarget = base.observationTarget
   let planText = base.planText
+  let editHunkCount = base.editHunkCount
   let recipient = base.recipient
   let mcpServer = base.mcpServer
   let mcpTool = base.mcpTool
@@ -251,7 +259,8 @@ const enrichClaudeFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
             options = { ...options, oldString, newString, ...opt("replaceAll", replaceAll) }
           }
         } else if (edits !== undefined && edits.length > 1) {
-          planText ??= formatMultiEditPlanText(edits, ["old_string"], ["new_string"])
+          editHunkCount = edits.length
+          planText ??= formatMultiEditPlanText(edits, ["old_string"], ["new_string"], base.path)
         }
         break
       }
@@ -298,6 +307,7 @@ const enrichClaudeFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
     options === base.options &&
     observationTarget === base.observationTarget &&
     planText === base.planText &&
+    editHunkCount === base.editHunkCount &&
     recipient === base.recipient &&
     mcpServer === base.mcpServer &&
     mcpTool === base.mcpTool
@@ -309,6 +319,7 @@ const enrichClaudeFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
     ...opt("options", options),
     ...opt("observationTarget", observationTarget),
     ...opt("planText", planText),
+    ...opt("editHunkCount", editHunkCount),
     ...opt("recipient", recipient),
     ...opt("mcpServer", mcpServer),
     ...opt("mcpTool", mcpTool),
@@ -445,44 +456,6 @@ const CURSOR_SPELLINGS: FactSpellings = {
 const cursorBaseToolFacts = toolFactsFor(CURSOR_SPELLINGS, false)
 const cursorBaseParseToolCall = parseToolCallFor(CURSOR_SPELLINGS, false)
 
-const decodeCursorRawOutput = (raw: unknown): string | undefined => {
-  const rec = asPlainRecord(raw)
-  if (rec === undefined) return undefined
-  const stdout = asString(rec.stdout)
-  const stderr = asString(rec.stderr)
-  if (stdout !== undefined || stderr !== undefined) {
-    const combined = [stdout, stderr].filter((part): part is string => part !== undefined && part !== "").join("\n")
-    if (combined !== "") return combined
-    const exitCode = asNumber(rec.exitCode)
-    if (exitCode !== undefined) return `exit code ${exitCode}`
-  }
-  const error = nonBlankString(rec.error)
-  if (error !== undefined) return error
-  if (rec.rejected === true) return nonBlankString(rec.reason) ?? "rejected"
-  if (rec.permissionDenied === true) return "permission denied"
-  const totalMatches = asNumber(rec.totalMatches)
-  if (totalMatches !== undefined) return `${totalMatches} matches${rec.truncated === true ? " (truncated)" : ""}`
-  const totalFiles = asNumber(rec.totalFiles)
-  const totalDiagnostics = asNumber(rec.totalDiagnostics)
-  if (totalDiagnostics !== undefined) return `${totalDiagnostics} diagnostics across ${totalFiles ?? 0} files`
-  if (totalFiles !== undefined) return `${totalFiles} files${rec.truncated === true ? " (truncated)" : ""}`
-  const referenceCount = asNumber(rec.referenceCount)
-  if (referenceCount !== undefined) return `${referenceCount} references`
-  const resultCount = asNumber(rec.resultCount)
-  if (resultCount !== undefined) return `${resultCount} results`
-  return undefined
-}
-
-const cursorSingleNullOldDiff = (diffs: unknown): { readonly path: string; readonly newText: string } | undefined => {
-  if (!Array.isArray(diffs) || diffs.length !== 1) return undefined
-  const rec = asPlainRecord(diffs[0])
-  if (rec === undefined || (rec.type !== undefined && rec.type !== "diff")) return undefined
-  if (rec.oldText !== null) return undefined
-  const path = nonBlankString(rec.path)
-  const newText = asString(rec.newText)
-  return path !== undefined && newText !== undefined ? { path, newText } : undefined
-}
-
 const firstLocationLine = (locations: unknown): number | undefined => {
   if (!Array.isArray(locations) || locations.length !== 1) return undefined
   const line = asNumber(asPlainRecord(locations[0])?.line)
@@ -496,11 +469,24 @@ const enrichCursorFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
   let toolRole = base.toolRole
   let query = base.query
   let pattern = base.pattern
+  let mcpServer = base.mcpServer
+  let mcpTool = base.mcpTool
   let line: ForeignToolLine | undefined = base.line
   let options = base.options
   let observationTarget = base.observationTarget
   let planText = base.planText
-  const output = base.output ?? decodeCursorRawOutput(call.rawOutput)
+  const output = base.output
+
+  if (toolNameTag === "use_tool" && (mcpServer === undefined || mcpTool === undefined)) {
+    const rawTool = firstNonBlank(input, ["tool", "toolName", "tool_name", "name"])
+    if (rawTool !== undefined) {
+      const sep = rawTool.indexOf("__")
+      if (sep > 0 && sep + 2 < rawTool.length) {
+        mcpServer ??= rawTool.slice(0, sep)
+        mcpTool ??= rawTool.slice(sep + 2)
+      }
+    }
+  }
 
   if (toolNameTag === "task") {
     toolRole = "subagent"
@@ -563,10 +549,8 @@ const enrichCursorFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
       observationTarget ??= shellId !== undefined ? `shell ${shellId}` : firstNonBlank(input, ["action"])
     }
   } else if (call.kind === "edit" && toolRole === undefined) {
-    const created = cursorSingleNullOldDiff(call.diffs)
-    if (created !== undefined) {
+    if (options?.content !== undefined && options.oldString === undefined && options.newString === undefined) {
       toolRole = "write"
-      options = { ...(options ?? {}), content: created.newText }
     }
   } else if (call.kind === "switch_mode") {
     observationTarget ??= firstNonBlank(input, ["targetModeId", "mode"])
@@ -582,6 +566,8 @@ const enrichCursorFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
     ...opt("toolRole", toolRole),
     ...opt("query", query),
     ...opt("pattern", pattern),
+    ...opt("mcpServer", mcpServer),
+    ...opt("mcpTool", mcpTool),
     ...opt("line", line),
     ...opt("output", output),
     ...opt("options", options),
@@ -653,8 +639,20 @@ export const cursorDialect: WireDialect = {
     }
     const xaiUsage = asPlainRecord(meta?.["x.ai/usage"]) ?? xaiMeta
     return {
-      ...opt("toolName", nonBlankString(meta?.["x.ai/toolName"]) ?? nonBlankString(xaiMeta?.toolName)),
-      ...opt("cwd", nonBlankString(meta?.["x.ai/cwd"]) ?? nonBlankString(xaiMeta?.cwd)),
+      ...opt(
+        "toolName",
+        nonBlankString(meta?.["x.ai/toolName"]) ??
+          nonBlankString(cursorMeta?.toolName) ??
+          nonBlankString(xaiMeta?.toolName) ??
+          nonBlankString(meta?.toolName),
+      ),
+      ...opt(
+        "cwd",
+        nonBlankString(meta?.["x.ai/cwd"]) ??
+          nonBlankString(cursorMeta?.cwd) ??
+          nonBlankString(xaiMeta?.cwd) ??
+          nonBlankString(meta?.cwd),
+      ),
       ...opt("inputTokens", asNumber(xaiUsage?.inputTokens)),
       ...opt("outputTokens", asNumber(xaiUsage?.outputTokens)),
       ...opt("cachedReadTokens", asNumber(xaiUsage?.cachedReadTokens)),
@@ -901,6 +899,8 @@ export const copilotDialect: WireDialect = {
     return {
       ...opt("cwd", nonBlankString(copilotMeta?.cwd ?? meta?.cwd)),
       ...opt("toolName", nonBlankString(copilotMeta?.toolName)),
+      ...opt("mcpServer", firstNonBlank(copilotMeta ?? {}, ["mcpServerName", "mcpConfigServerName", "mcp_server_name", "mcpServer", "mcp_server"])),
+      ...opt("mcpTool", firstNonBlank(copilotMeta ?? {}, ["mcpToolName", "mcp_tool_name", "mcpTool", "mcp_tool"])),
       ...opt("subagentId", topId),
       ...opt("subagentStarted", buildSubagentStartedMeta(nonBlankString(started?.agentId), started ?? {}, ["title", "agentDisplayName", "agentName"], ["task"], ["profile", "agentType", "agent_type"])),
       ...opt("subagentCompleted", buildSubagentCompletedMeta(nonBlankString(completed?.agentId), asBoolean(completed?.success), completed ?? {}, ["summary"])),

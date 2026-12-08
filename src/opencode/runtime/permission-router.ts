@@ -462,7 +462,7 @@ export const handleHostPermissionReply = (runtime: ProviderRuntime, reply: HostP
     if (reply.sessionID !== undefined && reply.sessionID !== fsWaiter.sessionID) return
     journal(runtime, { event: "replied", requestID: reply.requestID, reply: replyKind })
     runtime.fsGateWaiters.delete(reply.requestID)
-    fsWaiter.resolve(replyKind)
+    fsWaiter.resolve({ reply: replyKind, source })
     return
   }
   const key = runtime.pendingByGate.get(reply.requestID)

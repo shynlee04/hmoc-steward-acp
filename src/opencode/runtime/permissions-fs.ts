@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto"
+import { evaluateGranularDenyPrecedence, isEligibleForGranularDenyPersistence } from "../../core/granular-deny-store"
 import { FOREIGN_ASK_TOKEN_META } from "../foreign-permission"
 import { HostPermissionDeniedError } from "../host-permission"
 import type { NativeFsAssertInput, NativeLiveTurn } from "../native-fs"
-import { type NativeRoleScope, type NativePermissionRule, assertNever } from "../../core/permission-policy"
+import { type NativeRoleScope, type NativePermissionRule, assertNever, decideProtectedAnchor } from "../../core/permission-policy"
 import type { NativeDelegationDriverOptions } from "../provider-types"
-import { releaseHostCard } from "./permission-outcomes"
+import { granularDenyDetail, releaseHostCard, userCorrectedDetail } from "./permission-outcomes"
 import { representableActionSave, representableExternalSave } from "./permission-operands"
-import type { ProviderRuntime } from "./state"
+import type { FsGateReply, ProviderRuntime } from "./state"
 
 // MH-27/MH-45: the one fresh role-scope read shape both brokered paths
 // share. An absent port is the honest `unestablished` posture; a failed
@@ -47,13 +48,16 @@ const fsBrokerRoleRules = async (
   }
 }
 
-const hasLiveFsTurn = (runtime: ProviderRuntime, sessionID: string): boolean => {
-  if (runtime.closeStarted) return false
-  for (const live of runtime.activeForeignTurns.values()) {
-    if (live.nativeSessionID === sessionID && !live.signal?.aborted) return true
+const activeFsForeignSessionId = (runtime: ProviderRuntime, sessionID: string): string | undefined => {
+  if (runtime.closeStarted || runtime.deletedSessions.has(sessionID)) return undefined
+  for (const [foreignSessionId, live] of runtime.activeForeignTurns.entries()) {
+    if (live.nativeSessionID === sessionID && !live.signal?.aborted) return foreignSessionId
   }
-  return false
+  return undefined
 }
+
+const hasLiveFsTurn = (runtime: ProviderRuntime, sessionID: string): boolean =>
+  activeFsForeignSessionId(runtime, sessionID) !== undefined
 
 const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async (input: NativeFsAssertInput): Promise<void> => {
   const bridge = runtime.options.permissionBridge
@@ -61,11 +65,9 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
   if (!hasLiveFsTurn(runtime, input.sessionID)) {
     throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
   }
-  // The token stages the SAME fresh role rules a foreign ask carries, so an
-  // explicit `read: ask` is never upgraded to the floor's global-read
-  // allowance. An unreadable scope refuses before staging or asking.
   const liveRules = await fsBrokerRoleRules(runtime.options.roleScope, input)
-  if (!hasLiveFsTurn(runtime, input.sessionID)) {
+  const foreignSessionId = activeFsForeignSessionId(runtime, input.sessionID)
+  if (foreignSessionId === undefined) {
     throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
   }
   if (liveRules === undefined) {
@@ -74,6 +76,29 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
       { _tag: "Tool.Error" },
     )
   }
+  const activeAccountId = runtime.sessionAccountIds.has(foreignSessionId)
+    ? runtime.sessionAccountIds.get(foreignSessionId)
+    : runtime.boundAccountId
+  if (input.action !== "external_directory" && input.resources.length === 1) {
+    const resource = input.resources[0]!
+    const matchedDeny = await runtime.granularDenies.match({ harnessId: runtime.options.profile.id, projectRoot: runtime.options.cwd, accountId: activeAccountId, action: input.action, resource })
+    if (!hasLiveFsTurn(runtime, input.sessionID)) {
+      throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
+    }
+    const denyEval = evaluateGranularDenyPrecedence({ rules: liveRules, action: input.action, resource, matchedDeny, platform: runtime.crossOsEnv.platform })
+    if (denyEval.kind === "granular-deny") {
+      const detail = granularDenyDetail(runtime, input.action, resource, "client-fs")
+      runtime.noteCollectors.get(foreignSessionId)?.(detail)
+      throw Object.assign(new Error(detail.message), { _tag: "Tool.Error" })
+    }
+  }
+  const anchorDecision = decideProtectedAnchor({
+    rules: liveRules,
+    floor: runtime.permissionFloor,
+    action: input.action === "external_directory" ? (op === "read" ? "read" : "edit") : input.action,
+    resources: input.resources,
+  })
+  const anchorSuppressesSave = anchorDecision?.effect === "ask"
   const gateId = `per_fs${createHash("sha256").update(`${input.sessionID}:${input.action}:${input.resources.join(",")}:${++runtime.fsAskSeq}`).digest("hex").slice(0, 24)}`
   const token = bridge.stage?.({
     sessionID: input.sessionID,
@@ -82,16 +107,13 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
     resources: input.resources,
     op,
     rules: liveRules,
+    ...(anchorSuppressesSave ? { forceAsk: true } : {}),
   })
-  // The reply route registers under the pinned id BEFORE the create call —
-  // an event-pump `permission.replied` landing mid-POST resolves the waiter
-  // instead of being dropped as stale, and a `decided` create stays
-  // authoritative over that early reply.
-  const cardReply = new Promise<"once" | "always" | "reject">((resolve) => {
+  const cardReply = new Promise<FsGateReply>((resolve) => {
     runtime.fsGateWaiters.set(gateId, { sessionID: input.sessionID, resolve })
   })
   const save =
-    input.save === undefined
+    input.save === undefined || anchorSuppressesSave
       ? undefined
       : input.action === "external_directory"
         ? representableExternalSave(
@@ -106,6 +128,24 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
             hasPatternOrQuery: false,
             platform: runtime.crossOsEnv.platform,
           })
+  const recordPlainUserDecline = async (): Promise<void> => {
+    if (!hasLiveFsTurn(runtime, input.sessionID)) return
+    if (isEligibleForGranularDenyPersistence({
+      policy: runtime.granularDenies.policy,
+      slug: input.action === "external_directory" ? "external_directory" : "action",
+      resources: input.resources,
+      corrected: false,
+      declineSource: "user",
+    })) {
+      await runtime.granularDenies.record({
+        harnessId: runtime.options.profile.id,
+        projectRoot: runtime.options.cwd,
+        accountId: activeAccountId,
+        action: input.action,
+        resource: input.resources[0]!,
+      }).catch(() => {})
+    }
+  }
   try {
     const askPromise = bridge.ask({
       id: gateId,
@@ -114,6 +154,7 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
       action: input.action,
       resources: input.resources,
       ...(save === undefined ? {} : { save }),
+      source: { type: "tool", messageID: `hmoc_fs:${gateId}`, id: gateId },
       metadata: {
         [`${runtime.options.profile.observation.metaKey}.bridge`]: "native-delegation",
         [`${runtime.options.profile.observation.metaKey}.fs`]: "client-fs",
@@ -129,8 +170,8 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
       }
       throw error
     })
-    const cancelRace = cardReply.then((reply) =>
-      reply === "reject" ? ({ kind: "waiter-rejected" as const }) : new Promise<never>(() => {}),
+    const cancelRace = cardReply.then((verdict) =>
+      verdict.reply === "reject" ? ({ kind: "waiter-rejected" as const, source: verdict.source }) : new Promise<never>(() => {}),
     )
     const raced = await Promise.race([
       askPromise.then((result) => ({ kind: "asked-result" as const, result })),
@@ -138,6 +179,13 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
     ])
     if (raced.kind === "waiter-rejected") {
       void askPromise.catch(() => {})
+      if (raced.source === "user") await recordPlainUserDecline()
+      if (raced.source === "policy") {
+        throw Object.assign(
+          new Error(`Permission denied: ${input.action} on ${input.resources.join(", ")}`),
+          { _tag: "Tool.Error" },
+        )
+      }
       throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
     }
     const result = raced.result
@@ -146,7 +194,16 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
     }
     if (result.kind === "decided") {
       if (result.effect === "allow") return
+      if (result.corrected === true || (typeof result.feedback === "string" && result.feedback.trim() !== "")) {
+        const detail = userCorrectedDetail(runtime, input.action, input.resources, "client-fs", result.feedback)
+        runtime.noteCollectors.get(foreignSessionId)?.(detail)
+        throw Object.assign(new Error(result.feedback ?? "Permission declined with feedback"), {
+          _tag: "Permission.CorrectedError",
+          ...(result.feedback === undefined ? {} : { feedback: result.feedback }),
+        })
+      }
       if (result.source === "user") {
+        await recordPlainUserDecline()
         throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
       }
       throw Object.assign(
@@ -154,8 +211,17 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
         { _tag: "Tool.Error" },
       )
     }
-    const reply = await cardReply
-    if ((reply === "once" || reply === "always") && hasLiveFsTurn(runtime, input.sessionID)) return
+    const verdict = await cardReply
+    if ((verdict.reply === "once" || verdict.reply === "always") && hasLiveFsTurn(runtime, input.sessionID)) return
+    if (verdict.reply === "reject" && verdict.source === "user") {
+      await recordPlainUserDecline()
+    }
+    if (verdict.reply === "reject" && verdict.source === "policy") {
+      throw Object.assign(
+        new Error(`Permission denied: ${input.action} on ${input.resources.join(", ")}`),
+        { _tag: "Tool.Error" },
+      )
+    }
     throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
   } finally {
     runtime.fsGateWaiters.delete(gateId)
@@ -177,7 +243,7 @@ export const releaseFsWaiters = (runtime: ProviderRuntime, childSessionID?: stri
   for (const [id, waiter] of [...runtime.fsGateWaiters.entries()]) {
     if (childSessionID !== undefined && waiter.sessionID !== childSessionID) continue
     runtime.fsGateWaiters.delete(id)
-    waiter.resolve("reject")
+    waiter.resolve({ reply: "reject", source: "lifecycle" })
     releaseHostCard(runtime, waiter.sessionID, id)
   }
 }

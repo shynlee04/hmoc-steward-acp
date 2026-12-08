@@ -84,6 +84,7 @@ export type Observation = {
 export type Check = { label: string; status: "aligned" | "blocked" | "unknown" | "skipped"; detail: string; remedy?: string }
 export interface BaselineCollectOptions {
   readonly depsOnly?: boolean
+  readonly depsRoot?: string
   readonly ctx?: CrossOsEnv
   readonly io?: PlatformIo
   readonly runCommand?: (argv: readonly string[], cwd: string) => string
@@ -167,6 +168,7 @@ export function collectBaseline(
   const io = collectOpts.io
   const runCommand = collectOpts.runCommand ?? defaultRunCommand
   const depsOnly = collectOpts.depsOnly === true
+  const depsRoot = collectOpts.depsRoot ?? root
   const skippedVendor: Fact<Identity> = { kind: "skipped", reason: "--deps-only" }
   const skippedExe: Executable = { identity: skippedVendor, output: { kind: "skipped", reason: "--deps-only" } }
   const pkg = attempt(() => packageSchema.parse(json(join(root, "package.json"))))
@@ -186,7 +188,7 @@ export function collectBaseline(
         return required(locator.slice(name.length + 1), name)
       }),
       installed: attempt(() => {
-        const p = packageSchema.parse(json(join(root, "node_modules", name, "package.json")))
+        const p = packageSchema.parse(json(join(depsRoot, "node_modules", name, "package.json")))
         if (p.name !== name) throw new Error(`wrong installed package name: ${p.name}`)
         return required(p.version, `${name} installed version`)
       }),
@@ -236,7 +238,7 @@ export function collectBaseline(
       opencode: depsOnly ? skippedExe : executable(options.get("host") ?? manifest.host.binary, root, ctx, io, runCommand),
       agy: depsOnly ? skippedExe : executable(options.get("agy") ?? "agy", root, ctx, io, runCommand),
       devin: depsOnly ? skippedExe : executable(options.get("devin") ?? envVar(ctx.env, "DEVIN_BIN", ctx.platform) ?? "devin", root, ctx, io, runCommand),
-      tsgo: executable(options.get("tsgo") ?? join(root, "node_modules/.bin/tsgo"), root, ctx, io, runCommand),
+      tsgo: executable(options.get("tsgo") ?? join(depsRoot, "node_modules/.bin/tsgo"), root, ctx, io, runCommand),
     },
     acp,
     acpSelection: attempt(() => {
@@ -369,10 +371,17 @@ function main() {
   const options = new Map<string, string>()
   let asJson = false
   let depsOnly = false
+  let depsRoot: string | undefined
   for (let i = 2; i < process.argv.length; i++) {
     const arg = process.argv[i]!
     if (arg === "--json") { asJson = true; continue }
     if (arg === "--deps-only") { depsOnly = true; continue }
+    if (arg === "--deps-root") {
+      const value = process.argv[++i]
+      if (!value || value.startsWith("--") || depsRoot !== undefined) throw new Error("missing or duplicate value: --deps-root")
+      depsRoot = resolve(value)
+      continue
+    }
     if (!["--root", "--host", "--tsgo", "--agy", "--devin", "--acp", "--source"].includes(arg)) throw new Error(`unknown argument: ${arg}`)
     const value = process.argv[++i]
     if (!value || value.startsWith("--") || options.has(arg.slice(2))) throw new Error(`missing or duplicate value: ${arg}`)
@@ -380,7 +389,7 @@ function main() {
   }
   const root = resolve(options.get("root") ?? dirname(dirname(fileURLToPath(import.meta.url))))
   const manifest = developmentBaselineSchema.parse(json(join(root, "scripts/development-baseline.json")))
-  const facts = collectBaseline(root, manifest, options, { depsOnly })
+  const facts = collectBaseline(root, manifest, options, { depsOnly, depsRoot })
   const checks = evaluateBaseline(manifest, facts, { depsOnly })
   const aligned = checks.every(check => check.status === "aligned" || check.status === "skipped")
   const notes = [
@@ -391,6 +400,7 @@ function main() {
     `Foreign source verification: unknown (recorded evidence ${manifest.selectedAcp.evidence}; no network or engine contact).`,
     `Selected ${manifest.selectedAcp.line}: recorded version ${manifest.selectedAcp.version}; version not executed/observed by this gate; agy CLI is a separate artifact line. Available official update is unknown offline.`,
     "Bun runtime lockfile freshness: UNKNOWN-ECOSYSTEM (runtime is not a package); stack-bun uses the bun-types lockfile key and a separate runtime axis.",
+    ...(depsRoot === undefined || depsRoot === root ? [] : [`Dependency tree: ${depsRoot} (installed package versions and default tsgo); source authority: ${root} (manifest, package.json, bun.lock, stack bundles, source).`]),
     ...(depsOnly ? ["Deps-only mode (--deps-only): local vendor binary identities (opencode, agy, devin, antigravity-acp) and acquisition receipts were skipped."] : []),
     ...(facts.hasAgentSkills ? [] : ["Stack skill bundles: skipped (.agents/skills unavailable in this checkout; freshness and pin checks require a dev checkout)."]),
   ]

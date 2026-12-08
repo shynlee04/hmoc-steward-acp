@@ -4,6 +4,7 @@ import type { HarnessProfile } from "../harness-profile"
 import type { ConfiguredLaunch } from "../launch-resolution"
 import {
   resolveAccountDirFor,
+  resolveActiveAuthAccountId,
   resolveIsolatedAccountMount,
 } from "../opencode/harness-auth-state"
 import type { AccountOwnership, AuthAccountRecord, AuthStateDocument, OAuthBinaryKind } from "../opencode/harness-auth-state"
@@ -143,13 +144,14 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
   ): Promise<Readonly<Record<string, string>> | undefined> => {
     if (account.ownership.kind !== "steward-local" || keyName === undefined) return undefined
     const secret = await deps.settingsStore.getAccountSecret(harnessId, account.accountId, keyName)
-    return secret === undefined || secret === "" ? undefined : { [keyName]: secret }
+    if (secret === undefined || secret === "") return undefined
+    return harnessId === "cursor" ? { XAI_API_KEY: secret, CURSOR_API_KEY: secret } : { [keyName]: secret }
   }
 
   const applyAuthState = async (harnessId: string, recorded: AuthStateDocument | undefined): Promise<void> => {
     const accountsRoot = deps.accountsRootFor(harnessId)
     const keyName = profileFor(harnessId)?.accountIsolation?.canonicalEnvVar
-    const nextActiveAccountId = recorded?.state === "signed-in" ? recorded.activeAccountId : undefined
+    const nextActiveAccountId = resolveActiveAuthAccountId(recorded)
     const nextEntries: Array<readonly [string, CachedAccountLaunch]> = []
     for (const account of recorded?.accounts ?? []) {
       const accountDir = resolveAccountDirFor(recorded, account.accountId, accountsRoot, deps.osEnv.platform)

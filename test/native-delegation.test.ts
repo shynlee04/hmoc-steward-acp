@@ -1715,7 +1715,7 @@ describe("permission bridge (REQ-NDEL-06)", () => {
 
     const outcome = await ask(captured.events, foreignAsk(FOREIGN, "call-nd-deny"))
 
-    expect(outcome).toEqual({ outcome: "cancelled" })
+    expect(outcome).toEqual({ outcome: "selected", optionId: "perm-reject" })
     expect(bridge.calls).toHaveLength(1)
     expect(bridge.calls[0]?.sessionID).toBe(CHILD)
     expect(bridge.calls[0]?.id.startsWith("per")).toBe(true)
@@ -1724,7 +1724,7 @@ describe("permission bridge (REQ-NDEL-06)", () => {
     // The leading "turn-thoughts" is the bind turn's own settle receipt (MH-48).
     expect(journal.map((e) => e.event)).toEqual(["turn-thoughts", "ask", "create", "settled", "outcome"])
     expect(journal[2]).toMatchObject({ event: "create", effect: "deny" })
-    expect(journal[4]).toMatchObject({ event: "outcome", outcome: "cancelled" })
+    expect(journal[4]).toMatchObject({ event: "outcome", outcome: "selected", optionId: "perm-reject" })
   })
 
   test("a host allow at create selects the foreign allow_once option — never a wider one", async () => {
@@ -1785,11 +1785,11 @@ describe("permission bridge (REQ-NDEL-06)", () => {
     const pending = ask(captured.events, request)
     await Bun.sleep(0)
     driver.hostPermissionReply({ requestID: bridge.calls[0]!.id, reply: "reject" })
-    expect(await pending).toEqual({ outcome: "cancelled" })
+    expect(await pending).toEqual({ outcome: "selected", optionId: "perm-reject" })
 
     // The foreign side redelivering the same gated action must not raise a
     // second native ask — the settled verdict answers it directly.
-    expect(await ask(captured.events, request)).toEqual({ outcome: "cancelled" })
+    expect(await ask(captured.events, request)).toEqual({ outcome: "selected", optionId: "perm-reject" })
     expect(bridge.calls).toHaveLength(1)
     expect(journal.map((e) => e.event)).toContain("settled")
   })
@@ -2235,8 +2235,8 @@ describe("freebuff admission consent mediation (FB-SAFETY)", () => {
 
     const outcome = await ask(captured.events, admissionAsk(FOREIGN))
 
-    expect(outcome).toEqual({ outcome: "cancelled" })
-    expect(journal.filter((e) => e.event === "outcome")[0]).toMatchObject({ outcome: "cancelled" })
+    expect(outcome).toEqual({ outcome: "selected", optionId: "deny" })
+    expect(journal.filter((e) => e.event === "outcome")[0]).toMatchObject({ outcome: "selected", optionId: "deny" })
   })
 
   test("an ordinary freebuff tool ask without the marker stays a generic gate — decided allow still selects", async () => {

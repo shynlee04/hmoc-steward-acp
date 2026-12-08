@@ -67,6 +67,7 @@ export function ProvidersDialog(props: { readonly ctx: Plugin.Context; readonly 
       { id: "steward.acp.bridge", bind: "i", title: "Subagent access", run: () => void state.cycleBridgeMode() },
       { id: "steward.acp.variant", bind: "m", title: "Runtime variant", run: () => void state.toggleRuntimeVariant() },
       { id: "steward.acp.env", bind: "v", title: "Environment variables", run: () => void state.manageEnv() },
+      { id: "steward.acp.denies", bind: "d", title: "Permission denies", run: () => void state.managePermissionDenies() },
       { id: "steward.acp.update", bind: "u", title: "Check updates", run: () => void state.checkUpdates() },
       { id: "steward.acp.applyUpdate", bind: "shift+u", title: "Apply selected update", run: () => void state.applyUpdate(false) },
       { id: "steward.acp.fromSource", bind: "f", title: "Update from source", run: () => void state.applyUpdate(true) },
@@ -174,7 +175,12 @@ export function ProvidersDialog(props: { readonly ctx: Plugin.Context; readonly 
 
             <Show when={state.selectedProvider()}>
               {(selected) => (
-                <ProvidersDetailPane ctx={ctx} provider={selected()} pendingAuth={state.pendingAuth()} />
+                <ProvidersDetailPane
+                  ctx={ctx}
+                  provider={selected()}
+                  pendingAuth={state.pendingAuth()}
+                  denies={state.permissionDenies().filter((d) => d.harnessId === selected().harnessId)}
+                />
               )}
             </Show>
           </box>
@@ -197,7 +203,7 @@ export function ProvidersDialog(props: { readonly ctx: Plugin.Context; readonly 
       </Show>
 
       <text fg={mutedColor()}>
-        ↑/↓ select · e on/off · s scope · a auth · b bin · i bridge · m variant · v env · u check · U update · f src · n add · r refresh · Esc close
+        ↑/↓ select · e on/off · s scope · a auth · b bin · i bridge · m variant · v env · d denies · u check · U update · f src · n add · r refresh · Esc close
       </text>
     </box>
   )

@@ -1,9 +1,9 @@
 # Hướng dẫn vận hành (Operations)
 
 > [!NOTE]
-> English is canonical ([operations.md](./operations.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.7.2`.
+> English is canonical ([operations.md](./operations.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.7.3`.
 
-Tài liệu này mô tả hành vi vận hành hằng ngày của `hmoc-steward-acp`: những thành phần đăng ký lúc nạp plugin, cách khám phá danh mục chi phối việc chọn model, cách phiên con chạy và hủy, cơ chế OpenCode kiểm soát quyền và lưu **Allow always** theo dự án, và cách phiên duy trì liên tục qua compaction và khởi động lại. Tài liệu cho `0.7.2`.
+Tài liệu này mô tả hành vi vận hành hằng ngày của `hmoc-steward-acp`: những thành phần đăng ký lúc nạp plugin, cách khám phá danh mục chi phối việc chọn model, cách phiên con chạy và hủy, cơ chế OpenCode kiểm soát quyền và lưu **Allow always** theo dự án, và cách phiên duy trì liên tục qua compaction và khởi động lại. Tài liệu cho `0.7.3`.
 
 ## 1. Thành phần đăng ký khi nạp plugin
 
@@ -25,14 +25,14 @@ Tham chiếu model có dạng `provider/model` hoặc `provider/model#variant`. 
 - **Dòng công bố đến từ khám phá thực tế.** Khám phá khởi động mở một `session/new` cho mỗi Harness đã đăng nhập, gửi không khung `session/prompt` nào và chỉ lưu đệm danh mục khi máy chủ trả bằng chứng phiên hoặc model đã xác minh. Khám phá sau đăng nhập cũng chạy ngay cả khi Harness dùng dự phòng `npx` đã ghim phiên bản.
 - **Vô hiệu hóa bộ đệm theo phạm vi.** Dữ liệu model lưu đệm gắn với từng Harness, tệp thực thi ACP, phiên đăng nhập và thư mục dự án. Khi đổi tệp thực thi hoặc đổi tài khoản, các dòng cũ bị rút lại thay vì hiển thị phỏng đoán; lỗi chạm hạn mức (`quota`) vẫn giữ nguyên danh mục đã lưu đệm. Giới hạn ngữ cảnh model được công bố cũng gắn chặt với tệp thực thi đang hoạt động và phiên đăng nhập hiện tại để giới hạn cũ không bao giờ mang sang tài khoản khác hoặc sau khi nâng cấp.
 - **Effort xuất hiện dưới dạng biến thể.** Tùy chọn mức suy luận được công bố thành hậu tố `#variant` (ví dụ `devin/swe-2-high#max` hoặc biến thể `reasoning_effort` trên Cursor / Grok Build). Không có khóa thinking ở mức plugin.
-- **Foreign-default route và Auto / Account default.** `nd-delegate` để chính phiên ngoại lai quyết định model và không khẳng định năng lực nào ngoài bằng chứng thực. Các phiên đã xác thực nhưng không liệt kê model như GitHub Copilot miễn phí `1.0.121` hiển thị `nd-delegate` là **"Auto / Account default"**; khi chưa có danh mục lưu đệm, nhãn hiển thị là **"Foreign-default route"**.
+- **Foreign-default route và Auto / Account default.** `nd-delegate` để chính phiên ngoại lai quyết định model và không khẳng định năng lực nào ngoài bằng chứng thực. Các phiên đã xác thực nhưng không liệt kê model như GitHub Copilot miễn phí `1.0.122` hiển thị `nd-delegate` là **"Auto / Account default"**; khi chưa có danh mục lưu đệm, nhãn hiển thị là **"Foreign-default route"**.
 
 Đặt `HMOC_STEWARD_STARTUP_DISCOVERY=off` để bỏ qua phép dò khởi động cho một tiến trình.
 
 ## 3. Phiên con, tiếp tục và hủy lượt
 
 - **Tạo phiên con.** Gọi công cụ `subagent` tích hợp với `agent: "devin-delegate"`, `"antigravity-delegate"`, `"claude-acp-delegate"`, `"cursor-delegate"`, hoặc `"github-copilot-delegate"` sẽ tạo một phiên con OpenCode thật. Truyền `model` để ghim model đã công bố, hoặc bỏ trống để giữ mặc định của phiên ngoại lai.
-- **Chạy song song trên OpenCode `2.4.5`.** Các phiên con `subagent` chạy bất đồng bộ, trả `sessionID` ngay và thông báo cho phiên cha khi hoàn tất để nhiều tác vụ độc lập chạy đồng thời.
+- **Chạy song song trên OpenCode `2.4.6`.** Các phiên con `subagent` chạy bất đồng bộ, trả `sessionID` ngay và thông báo cho phiên cha khi hoàn tất để nhiều tác vụ độc lập chạy đồng thời.
 - **Quyền sở hữu lượt và hàng đợi prompt.** Lượt đang chạy tách biệt với binding lưu bền vững; lệnh bổ sung giữa lượt được xếp hàng mượt đến khi lượt hiện tại tất toán, và chuyển Harness hoặc provider gốc sẽ dọn cache driver cũ.
 - **Tiếp tục phiên con.** Truyền `sessionID` của phiên con để nối lại hội thoại. Driver gắn lại phiên ngoại lai bằng `session/load` khi Harness hỗ trợ; nếu không hỗ trợ hoặc lệch tài khoản/kho lưu trữ, binding dừng kèm lỗi rõ ràng thay vì tự mở phiên thay thế.
 - **Hủy lượt.** Hủy lượt ở phiên cha hoặc phiên con gửi `session/cancel` tới phiên ngoại lai và chờ tất toán trước khi giải phóng khóa lượt.
@@ -61,10 +61,10 @@ Các khóa tùy chọn hoạt động trong `harnesses.<id>` ở `opencode.json`
 |---|---|
 | `harnesses.devin.bin` | Tệp thực thi ACP của Devin; ưu tiên hơn `DEVIN_BIN`. |
 | `harnesses.antigravity.bin` | Ghi đè Antigravity tường minh. Thứ tự ưu tiên: `AGY_ACP_BIN`, `harnesses.antigravity.bin`, `agy` trên `PATH` hoặc vị trí chuẩn (`agy acp`), sau đó mới dùng `agy_acp_server.{par,exe}` (`1.4.3`) được quản lý khi thiếu `agy`. |
-| `harnesses["claude-acp"].bin` | Ghi đè Claude Agent ACP (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` ưu tiên trước; dự phòng `npx` `@agentclientprotocol/claude-agent-acp@0.115.0`); khóa cũ `harnesses.claude.bin` phát cảnh báo lúc khởi động và ánh xạ sang `claude-acp`. |
+| `harnesses["claude-acp"].bin` | Ghi đè Claude Agent ACP (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` ưu tiên trước; dự phòng `npx` `@agentclientprotocol/claude-agent-acp@0.115.1`); khóa cũ `harnesses.claude.bin` phát cảnh báo lúc khởi động và ánh xạ sang `claude-acp`. |
 | `harnesses.cursor.bin` | Ghi đè Cursor / Grok Build ACP (`CURSOR_AGENT_BIN` / `GROK_AGENT_BIN` ưu tiên trước; `harnesses["grok-build"]` và `harnesses.grok` phát cảnh báo ngừng khuyến nghị và ánh xạ sang `cursor`). Từ chối tự tải gói chưa xác thực. |
 | `harnesses["github-copilot"].bin` | Ghi đè GitHub Copilot ACP (`COPILOT_ACP_BIN` ưu tiên trước). |
-| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (chọn `@github/copilot@1.0.121 --acp` hoặc `@github/copilot-language-server@1.577.0 --acp` cho `github-copilot`). |
+| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (chọn `@github/copilot@1.0.122 --acp` hoặc `@github/copilot-language-server@1.578.0 --acp` cho `github-copilot`). |
 | `harnesses.<id>.bridge` | `boolean \| "same-provider" \| "same-provider-auto"`, mặc định `true` khi bỏ trống. Điều khiển quyền gọi ngược MCP `opencode_subagent`. |
 
 - Một ghi đè `bin` tường minh không phân giải được sẽ báo lỗi ngay mà không rơi sang ứng viên khác.

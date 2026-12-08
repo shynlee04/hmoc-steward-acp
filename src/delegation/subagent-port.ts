@@ -374,7 +374,7 @@ const awaitForegroundChild = async (
     readSessionContext(ctx, childSessionID),
   ])
   let outcome = typeof settledRow?.outcome === "string" ? settledRow.outcome : undefined
-  // OpenCode 2.4.5's subagent job startup is asynchronous; `session.wait` can
+  // OpenCode 2.4.6's subagent job startup is asynchronous; `session.wait` can
   // return before the child job registers or updates `outcome`, so poll/re-wait
   // briefly before declaring the outcome unreadable.
   for (
@@ -719,7 +719,7 @@ export const createOpenCodeSubagentPort = (
           extracted.sessionID === undefined && progressSessionID !== undefined
             ? { ...extracted, sessionID: progressSessionID }
             : extracted
-        // ADR-15C: OpenCode 2.4.5's builtin `subagent` always reports
+        // ADR-15C: OpenCode 2.4.6's builtin `subagent` always reports
         // `status: "running"` and ignores `background: false`. A foreground bridge
         // call still owes its caller the child's settled outcome, so wait on the
         // session the builtin just launched and settle from its session record.

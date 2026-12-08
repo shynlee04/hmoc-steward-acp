@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto"
 import {
+  extractUserCorrectionFeedback,
   isHostPermissionOutageError,
   isHostPolicyError,
   isHostRequestAbsentError,
+  isTypedUserCorrectionError,
   isTypedUserDeclineError,
 } from "./host-permission-errors"
 
@@ -63,6 +65,8 @@ export type NativeAskResult =
       readonly effect: "allow" | "deny"
       readonly reply?: "once" | "always"
       readonly source?: "policy" | "user"
+      readonly corrected?: boolean
+      readonly feedback?: string
     }
   | { readonly kind: "asked"; readonly id: string }
   | { readonly kind: "duplicate"; readonly id: string }
@@ -75,6 +79,7 @@ export interface HostPermissionAskInput {
   readonly resources: readonly string[]
   readonly save?: readonly string[]
   readonly metadata?: Record<string, unknown>
+  readonly source?: { readonly type: "tool"; readonly messageID: string; readonly id: string }
 }
 
 export interface HostPermissionPort {
@@ -330,7 +335,8 @@ export const createHostPermissionBridge = (
   return {
     ask: async (input) => {
       const nonce = randomUUID()
-      const isolatedSourceMessageID = `${HMOC_GATE_SOURCE_PREFIX}${nonce}`
+      const isolatedSourceMessageID = input.source?.messageID ?? `${HMOC_GATE_SOURCE_PREFIX}${nonce}`
+      const askSource = input.source ?? { type: "tool" as const, messageID: isolatedSourceMessageID, id: nonce }
       const awaitingState: Extract<GateCorrelationState, { readonly kind: "awaiting-asked" }> = {
         kind: "awaiting-asked",
         gateId: input.id,
@@ -353,7 +359,7 @@ export const createHostPermissionBridge = (
           resources: input.resources,
           ...(input.save === undefined ? {} : { save: input.save }),
           metadata: { ...(input.metadata ?? {}), [HMOC_GATE_ID_META]: nonce },
-          source: { type: "tool", messageID: isolatedSourceMessageID, id: nonce },
+          source: askSource,
         })
         const current = gatesByNonce.get(nonce)
         if (current === undefined || current.kind === "awaiting-asked") {
@@ -384,6 +390,17 @@ export const createHostPermissionBridge = (
         }
       } catch (error) {
         if (isHostPermissionOutageError(error)) throw error
+        if (isTypedUserCorrectionError(error)) {
+          const feedback = extractUserCorrectionFeedback(error)
+          return {
+            kind: "decided",
+            id: input.id,
+            effect: "deny",
+            source: "user",
+            corrected: true,
+            ...(feedback === undefined ? {} : { feedback }),
+          }
+        }
         if (isTypedUserDeclineError(error)) {
           return { kind: "decided", id: input.id, effect: "deny", source: "user" }
         }

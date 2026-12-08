@@ -2,6 +2,7 @@ import { classifyModeAgentPair } from "./mode-policy"
 
 export type TrajectorySwitchCause =
   | "harness-switch"
+  | "account-switch"
   | "model-switch"
   | "effort-switch"
   | "mode-switch"
@@ -34,6 +35,7 @@ export interface TrajectoryTransitionInput {
     readonly currentWireModel: string
     readonly currentEffort?: string
     readonly lastSyncedBarrierID?: string
+    readonly accountId?: string
   }
   readonly requested: {
     readonly harness: string
@@ -45,6 +47,7 @@ export interface TrajectoryTransitionInput {
     readonly hostBarrierID?: string
     readonly roleTransition: RoleTransitionKind
     readonly hasForeignRoleCoverage: boolean
+    readonly accountId?: string
   }
   readonly liveCatalog?: LiveSessionCatalogSnapshot
 }
@@ -118,6 +121,10 @@ export function planTrajectoryTransition(
 
   if (bound.harness !== requested.harness) {
     return rotateFresh("harness-switch", barrierField)
+  }
+
+  if ((bound.accountId ?? "default") !== (requested.accountId ?? "default")) {
+    return rotateFresh("account-switch", barrierField)
   }
 
   if (

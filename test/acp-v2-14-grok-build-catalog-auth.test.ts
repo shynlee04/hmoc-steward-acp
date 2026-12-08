@@ -2,6 +2,7 @@
 // facet support, zero-model & -32000 quota auth-catalog recovery, isolated login
 // probe, and cross-cutting input/tool-role/UI parity.
 import { afterEach, describe, expect, test } from "bun:test"
+import { testToken } from "./support/test-tokens"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -106,23 +107,23 @@ describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins
   })
 
   test("upstream ACP pins advance in lockstep across profiles and host-detect-fold", () => {
-    expect(claudeAcpProfile.launch.acpVersion).toBe("0.115.0")
+    expect(claudeAcpProfile.launch.acpVersion).toBe("0.115.1")
     expect(cursorProfile.launch.acpVersion).toBe("2026.12.04")
-    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.121")
+    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.122")
     expect(githubCopilotProfile.launch.variantArgv?.("npx", "language-server", "npx")).toEqual([
       "npx",
       "-y",
-      "@github/copilot-language-server@1.577.0",
+      "@github/copilot-language-server@1.578.0",
       "--acp",
     ])
-    expect(claudeAcpProfile.supplyChain?.pinnedArchives?.["darwin-aarch64"]?.archive).toContain("/v0.115.0/")
+    expect(claudeAcpProfile.supplyChain?.pinnedArchives?.["darwin-aarch64"]?.archive).toContain("/v0.115.1/")
     expect(claudeAcpProfile.supplyChain?.pinnedArchives?.["darwin-aarch64"]?.sha256).toBe(
-      "5aa6e9aa68b68a4e6a450442e886fb066fe5b50f4c964b5879a47027e1d407ce",
+      "7f2e4e0ab0a6aebccf1a1cf361b32ebc57a98c9f5098e2966beedebca55451b1",
     )
 
-    expect(DECLARED_ACP_VERSIONS["claude-acp"]).toBe("0.115.0")
+    expect(DECLARED_ACP_VERSIONS["claude-acp"]).toBe("0.115.1")
     expect(DECLARED_ACP_VERSIONS.cursor).toBe("2026.12.04")
-    expect(DECLARED_ACP_VERSIONS["github-copilot"]).toBe("1.0.121")
+    expect(DECLARED_ACP_VERSIONS["github-copilot"]).toBe("1.0.122")
     expect(HARNESS_ACP_RESOLUTION.cursor?.envOverrideAliases).toEqual(["GROK_AGENT_BIN"])
     expect(HARNESS_ACP_RESOLUTION.cursor?.commands).toEqual(["cursor-agent", "agent", "grok"])
     expect(HARNESS_ACP_RESOLUTION.cursor?.configAliases).toEqual(["grok-build", "grok"])
@@ -1223,7 +1224,11 @@ describe("ACP-V2-14 Pillar 3B: Strict account isolation, Windows APPDATA/PowerSh
       profiles: [cursorProfile],
       osEnv,
       settingsStore: {
-        cachedHarnessEnv: () => ({ XAI_API_KEY: "ambient-xai", CURSOR_API_KEY: "ambient-cursor", HTTP_PROXY: "http://proxy" }),
+        cachedHarnessEnv: () => ({
+          XAI_API_KEY: testToken("ambient", "-xai"),
+          CURSOR_API_KEY: testToken("ambient", "-cursor"),
+          HTTP_PROXY: "http://proxy",
+        }),
         getAccountSecret: async (_h, acctId) => (acctId === "acct_key" ? "acct-only-key" : undefined),
       },
       accountsRootFor: () => join(dir, "accounts", "cursor"),
@@ -1289,7 +1294,7 @@ describe("ACP-V2-14 Pillar 3B: Strict account isolation, Windows APPDATA/PowerSh
     expect(cache.accountIsolatesEnv("cursor", "acct_key")).toBe(true)
     const keyEnv = cache.extraEnvFor("cursor", "acct_key")
     expect(keyEnv.XAI_API_KEY).toBe("acct-only-key")
-    expect(keyEnv.CURSOR_API_KEY).toBeUndefined()
+    expect(keyEnv.CURSOR_API_KEY).toBe("acct-only-key")
 
     // M-1: api-key account stays isolated fail-closed even when secret hydration fails (secretEnv undefined).
     expect(cache.accountIsolatesEnv("cursor", "acct_key_missing")).toBe(true)
@@ -1645,7 +1650,7 @@ rl.on("line", (line) => {
       platform: process.platform,
       arch: process.arch,
       homedir: dir,
-      env: { PATH: process.env.PATH ?? "", XAI_API_KEY: "ambient-leaked-secret" },
+      env: { PATH: process.env.PATH ?? "", XAI_API_KEY: testToken("ambient-leaked", "-secret") },
     })
     const settingsStore = createProviderSettingsStore({ storage, secretStore: createMemorySecretStore(), osEnv })
     let authChangedCount = 0
@@ -1656,7 +1661,7 @@ rl.on("line", (line) => {
       cwd: dir,
       accountsRoot,
       osEnv,
-      baseEnv: { PATH: process.env.PATH ?? "", XAI_API_KEY: "ambient-leaked-secret" },
+      baseEnv: { PATH: process.env.PATH ?? "", XAI_API_KEY: testToken("ambient-leaked", "-secret") },
       resolveBinary: () => peerBin,
       onAuthChanged: async () => {
         authChangedCount += 1
@@ -1738,7 +1743,7 @@ rl.on("line", (line) => {
       env: { PATH: binDir, HOME: dir },
     })
 
-    // 1. claude-acp with resolvedBin:null discovers fallbackCommands:["npx"] symlinked -> npx-cli.js and preserves ["-y", "@agentclientprotocol/claude-agent-acp@0.115.0"].
+    // 1. claude-acp with resolvedBin:null discovers fallbackCommands:["npx"] symlinked -> npx-cli.js and preserves ["-y", "@agentclientprotocol/claude-agent-acp@0.115.1"].
     await probeManualAccountAuth({
       profile: claudeAcpProfile,
       resolvedBin: null,
@@ -1750,7 +1755,7 @@ rl.on("line", (line) => {
     })
     expect(JSON.parse(readFileSync(npxArgvFile, "utf8"))).toEqual([
       "-y",
-      "@agentclientprotocol/claude-agent-acp@0.115.0",
+      "@agentclientprotocol/claude-agent-acp@0.115.1",
     ])
 
     // 2. github-copilot with symlinked npxLink and runtimeVariant:"language-server" preserves variantArgv.
@@ -1766,7 +1771,7 @@ rl.on("line", (line) => {
     })
     expect(JSON.parse(readFileSync(npxArgvFile, "utf8"))).toEqual([
       "-y",
-      "@github/copilot-language-server@1.577.0",
+      "@github/copilot-language-server@1.578.0",
       "--acp",
     ])
 

@@ -14,12 +14,13 @@ import type {
 } from "../../protocol/canonical"
 import type { CanonicalHarnessSession, NativeCreationLaunch } from "../provider-types"
 import { PENDING_SWITCH_PREFIX } from "./binding-format"
-import { clearSessionCatalogs } from "./catalog-state"
-import { isPinnedEngineMismatch, noOtherExecuting, sameArtifactIdentity, TrajectoryAdmissionRefusal } from "./engine-policy"
+import { clearSessionCatalogs, dropSessionCatalog } from "./catalog-state"
+import { isPinnedEngineMismatch, isSlotBusy, sameArtifactIdentity, TrajectoryAdmissionRefusal } from "./engine-policy"
 import type { RetryInvocation } from "./engine-retry"
 import { journal } from "./journal"
 import { interruptible } from "./language-stream"
-import { closeAllMcpBridges } from "./mcp-bridge-session"
+import { isDriverIdleForAuthRecycle } from "./lifecycle"
+import { closeAllMcpBridges, closeSessionMcpBridge } from "./mcp-bridge-session"
 import type { ProviderRuntime, RuntimeSessionBridge } from "./state"
 
 export interface RuntimeServingSession {
@@ -97,92 +98,75 @@ const isCrossAccountLoadFailure = (error: unknown): error is AcpError =>
 export const terminalForeignFailure = (error: unknown): error is AcpError =>
   error instanceof AcpError && (error.terminal || isCrossAccountLoadFailure(error))
 
-interface StartingSessionMeta {
-  readonly accountId: string | undefined
-  readonly launchIdentity: ArtifactIdentity | undefined
-}
-
-const sessionStartingMeta = new WeakMap<Promise<CanonicalHarnessSession>, StartingSessionMeta>()
-
-const startingMatchesRequest = (
-  meta: StartingSessionMeta | undefined,
-  requestedAccountId: string | undefined,
-  launch: NativeCreationLaunch | undefined,
-): boolean => {
-  if (meta === undefined) return true
-  if ((requestedAccountId ?? undefined) !== (meta.accountId ?? undefined)) return false
-  if (launch?.identity !== undefined) return sameArtifactIdentity(meta.launchIdentity, launch.identity)
-  return meta.launchIdentity === undefined
-}
-
 export const ensureSession = async (
   runtime: ProviderRuntime,
   retry?: RetryInvocation,
   launch?: NativeCreationLaunch,
   prepared?: PreparedEngineLaunch,
   requestedAccountId?: string,
+  childSessionID?: string,
 ): Promise<CanonicalHarnessSession> => {
   let pendingPreparedLaunch = prepared
+  const slot = runtime.enginePool.slotFor(requestedAccountId)
   const waitForMismatchedStart = async (inFlight: Promise<CanonicalHarnessSession>): Promise<void> => {
     const settled = inFlight.then(() => undefined, () => undefined)
     if (retry !== undefined) await interruptible(settled, retry.signal)
     else await settled
   }
+  const evictStaleSlot = async (): Promise<void> => {
+    await runtime.enginePool.evictSlot(slot, {
+      knownAuthEpoch: runtime.knownAuthEpoch,
+      onBeforeClose: async (_evicted, foreignIds, noLiveSlotsRemaining) => {
+        for (const fid of foreignIds) {
+          runtime.toolBridges.delete(fid)
+          dropSessionCatalog(runtime, fid)
+          const child = runtime.foreignToChild.get(fid)
+          if (child !== undefined) {
+            await closeSessionMcpBridge(runtime, child)
+            await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${child}`)
+          }
+        }
+        if (noLiveSlotsRemaining) {
+          runtime.toolBridges.clear()
+          clearSessionCatalogs(runtime)
+          if (isDriverIdleForAuthRecycle(runtime)) await closeAllMcpBridges(runtime)
+        }
+      },
+      onCloseError: (cause: unknown) => {
+        journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
+      },
+    })
+  }
   const prepareForSpawn = async (): Promise<CanonicalHarnessSession | undefined> => {
     for (;;) {
-      const inFlightStart = runtime.sessionStarting
+      const inFlightStart = slot.sessionStarting
       if (inFlightStart !== undefined) {
-        if (startingMatchesRequest(sessionStartingMeta.get(inFlightStart), requestedAccountId, launch)) {
+        if (runtime.enginePool.startingMatches(slot, launch, sameArtifactIdentity)) {
           return retry === undefined ? inFlightStart : undefined
         }
         await waitForMismatchedStart(inFlightStart)
         continue
       }
-      const canRecycle = noOtherExecuting(runtime)
-      const pinnedArtifactMismatch = isPinnedEngineMismatch(runtime, launch)
-      const accountMismatch =
-        runtime.session !== undefined &&
-        (requestedAccountId ?? undefined) !== (runtime.boundAccountId ?? undefined)
-      if (
-        runtime.session !== undefined &&
-        runtime.session.alive &&
-        (pinnedArtifactMismatch || accountMismatch) &&
-        !canRecycle
-      ) {
-        journal(runtime, {
-          event: "refused",
-          reason: accountMismatch ? "busy-account-engine" : "busy-pinned-engine",
-        })
+      const canRecycle = !isSlotBusy(runtime, slot, childSessionID)
+      const pinnedArtifactMismatch = isPinnedEngineMismatch(runtime, launch, requestedAccountId)
+      if (slot.session !== undefined && slot.session.alive && pinnedArtifactMismatch && !canRecycle) {
+        journal(runtime, { event: "refused", reason: "busy-pinned-engine" })
         throw new TrajectoryAdmissionRefusal(
-          accountMismatch
-            ? `native delegation: ${runtime.options.profile.id} engine is busy serving account ${runtime.boundAccountId ?? "default"} and cannot satisfy account ${requestedAccountId ?? "default"} while another turn is active`
-            : `native delegation: ${runtime.options.profile.id} engine is busy serving a pinned artifact and cannot satisfy a mismatched request while another turn is active`,
-          accountMismatch ? "busy-account-engine" : "busy-pinned-engine",
+          `native delegation: ${runtime.options.profile.id} engine is busy serving a pinned artifact and cannot satisfy a mismatched request while another turn is active`,
+          "busy-pinned-engine",
         )
       }
       if (
-        runtime.session !== undefined &&
-        (runtime.pendingAuthRecycle || runtime.boundAuthEpoch < runtime.knownAuthEpoch || pinnedArtifactMismatch || accountMismatch) &&
+        slot.session !== undefined &&
+        (slot.pendingAuthRecycle || slot.boundAuthEpoch < runtime.knownAuthEpoch || pinnedArtifactMismatch) &&
         canRecycle
       ) {
-        if (accountMismatch) pendingPreparedLaunch = undefined
-        runtime.pendingAuthRecycle = false
-        const stale = runtime.session
-        runtime.session = undefined
-        runtime.sessionStarting = undefined
-        runtime.sessionBridge = undefined
-        runtime.sessionPinnedArtifact = undefined
-        runtime.boundAccountId = undefined
-        runtime.attached = new Set()
-        runtime.toolBridges.clear()
-        await closeAllMcpBridges(runtime)
-        clearSessionCatalogs(runtime)
-        runtime.boundAuthEpoch = runtime.knownAuthEpoch
-        await stale.close().catch((cause: unknown) => {
-          journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
-        })
+        await evictStaleSlot()
       }
-      if (runtime.session?.alive) return runtime.session
+      if (slot.session?.alive) {
+        runtime.enginePool.focusSlot(slot)
+        return slot.session
+      }
       return undefined
     }
   }
@@ -191,14 +175,17 @@ export const ensureSession = async (
   const spawn = async (): Promise<CanonicalHarnessSession> => {
     const ready = await prepareForSpawn()
     if (ready !== undefined) return ready
-    if (runtime.sessionStarting !== undefined) {
-      if (startingMatchesRequest(sessionStartingMeta.get(runtime.sessionStarting), requestedAccountId, launch)) {
-        return runtime.sessionStarting
+    if (slot.sessionStarting !== undefined) {
+      if (runtime.enginePool.startingMatches(slot, launch, sameArtifactIdentity)) {
+        return slot.sessionStarting
       }
-      await waitForMismatchedStart(runtime.sessionStarting)
+      await waitForMismatchedStart(slot.sessionStarting)
       return spawn()
     }
     const starting = (async () => {
+      if (runtime.closeStarted) {
+        throw new Error("native delegation owner is closing")
+      }
       const spawnEpoch = runtime.knownAuthEpoch
       const usePrepared = pendingPreparedLaunch
       pendingPreparedLaunch = undefined
@@ -224,40 +211,45 @@ export const ensureSession = async (
                       cwd: runtime.options.cwd,
                       events: runtime.events,
                       clientCapabilities: { plan: true, subagents: true },
+                      ...(requestedAccountId === undefined ? {} : { accountId: requestedAccountId }),
                       ...(launch === undefined ? {} : { launch }),
                     }),
               runtime.options.profile.dialect.sessionSystemPromptMeta,
             )
-      runtime.session = spawned
-      runtime.sessionBridge = buildRuntimeSessionBridge(runtime, spawned)
-      runtime.sessionPinnedArtifact = launch?.identity
-      runtime.boundAccountId = requestedAccountId
-      runtime.boundAuthEpoch = spawnEpoch
-      runtime.pendingAuthRecycle = runtime.knownAuthEpoch > spawnEpoch
-      runtime.attached = new Set()
-      runtime.toolBridges.clear()
-      await closeAllMcpBridges(runtime)
-      clearSessionCatalogs(runtime)
+      if (runtime.closeStarted) {
+        await spawned.close().catch(() => {})
+        throw new Error("native delegation owner is closing")
+      }
+      const prevForeignIds = [...slot.attached]
+      runtime.enginePool.registerSession({
+        slot,
+        session: spawned,
+        bridge: buildRuntimeSessionBridge(runtime, spawned),
+        pinnedArtifact: launch?.identity,
+        boundAuthEpoch: spawnEpoch,
+        pendingAuthRecycle: runtime.knownAuthEpoch > spawnEpoch,
+      })
+      for (const fid of prevForeignIds) {
+        runtime.toolBridges.delete(fid)
+        dropSessionCatalog(runtime, fid)
+      }
       return spawned
     })()
-    sessionStartingMeta.set(starting, { accountId: requestedAccountId, launchIdentity: launch?.identity })
-    runtime.sessionStarting = starting
+    runtime.enginePool.setStarting(slot, starting, launch?.identity)
     try { return await starting }
-    finally { if (runtime.sessionStarting === starting) runtime.sessionStarting = undefined }
+    finally { if (slot.sessionStarting === starting) runtime.enginePool.setStarting(slot, undefined) }
   }
-  // Coalesce only physical initialization for a matching account/artifact, never a child's retry wait.
+  // Coalesce only physical initialization for a matching account/artifact slot, never a child's retry wait.
   return retry === undefined ? spawn() : retry.operation("connect", spawn, undefined, () => {
-    if (runtime.session?.alive) {
-      if (!isPinnedEngineMismatch(runtime, launch) && (requestedAccountId ?? undefined) === (runtime.boundAccountId ?? undefined)) {
-        return { value: runtime.session }
+    if (slot.session?.alive) {
+      if (!isPinnedEngineMismatch(runtime, launch, requestedAccountId)) {
+        runtime.enginePool.focusSlot(slot)
+        return { value: slot.session }
       }
       return undefined
     }
-    if (
-      runtime.sessionStarting !== undefined &&
-      startingMatchesRequest(sessionStartingMeta.get(runtime.sessionStarting), requestedAccountId, launch)
-    ) {
-      return { value: runtime.sessionStarting }
+    if (slot.sessionStarting !== undefined && runtime.enginePool.startingMatches(slot, launch, sameArtifactIdentity)) {
+      return { value: slot.sessionStarting }
     }
     return undefined
   })

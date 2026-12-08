@@ -333,7 +333,7 @@ export const createSwitchSupport = (deps: SwitchSupportDeps) => {
       fallbackModelId: deps.profile.sentinelModel,
       allowNewerOverflowOverride: true,
     })
-    if (resolved === undefined) return undefined
+    if (resolved === undefined || resolved.tokens <= 0) return undefined
     const source =
       resolved.source === "operator-override"
         ? "operator-override"

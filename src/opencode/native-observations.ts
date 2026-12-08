@@ -58,22 +58,54 @@ interface Observation {
   lastSignature: string | undefined
   readonly diffs: AcpJson[]
   hasCall: boolean
-  sawUpdateDiff: boolean
   presentation: ObservationPresentation
 }
 
 const newObservation = (): Observation => ({
   data: {}, blocks: [], outputBlocks: undefined, lifecycle: [], lastSignature: undefined, diffs: [],
-  hasCall: false, sawUpdateDiff: false, presentation: { kind: "waiting" },
+  hasCall: false, presentation: { kind: "waiting" },
 })
 
 const isForeignTerminal = (status: AcpJson | undefined): boolean => status !== undefined && FOREIGN_TERMINAL_STATUSES.has(status)
 
-const blockText = (block: AcpJson): string[] =>
-  block !== null && typeof block === "object" && !Array.isArray(block) && block.type === "text" && typeof block.text === "string" ? [block.text] : []
+const blockText = (block: AcpJson): { readonly text: string; readonly nonText: boolean } | undefined => {
+  if (block === null || typeof block !== "object" || Array.isArray(block)) return undefined
+  if (block.type === "text" && typeof block.text === "string") return { text: block.text, nonText: false }
+  if (block.type === "resource") {
+    const label =
+      (typeof block.name === "string" && block.name.trim() !== "" ? block.name.trim() : undefined) ??
+      (typeof block.uri === "string" && block.uri.trim() !== "" ? block.uri.trim() : undefined)
+    const mime = typeof block.mimeType === "string" && block.mimeType.trim() !== "" ? block.mimeType.trim() : undefined
+    const header = label !== undefined
+      ? `[resource ${label}${mime === undefined ? "" : ` (${mime})`}]`
+      : `[resource${mime === undefined ? "" : ` (${mime})`}]`
+    if (typeof block.text === "string" && block.text !== "") {
+      return { text: `${header}\n${block.text}`, nonText: true }
+    }
+    return { text: header, nonText: true }
+  }
+  if (block.type === "image") {
+    const mime = typeof block.mimeType === "string" && block.mimeType.trim() !== "" ? ` ${block.mimeType.trim()}` : ""
+    const uri = typeof block.uri === "string" && block.uri.trim() !== "" ? ` ${block.uri.trim()}` : ""
+    const bytes = typeof block.dataBytes === "number" ? ` (${block.dataBytes}B)` : ""
+    return { text: `[image${mime}${uri}${bytes}]`, nonText: true }
+  }
+  if (block.type === "terminal" && typeof block.terminalId === "string" && block.terminalId.trim() !== "") {
+    return { text: `[terminal ${block.terminalId.trim()}]`, nonText: true }
+  }
+  return undefined
+}
 
-// ACP update content replaces earlier content, so the latest reported text is the output.
-const reportedTextOutput = (blocks: readonly AcpJson[] | undefined): string => (blocks ?? []).flatMap(blockText).join("")
+// ACP update content replaces earlier content, so the latest reported blocks form the output.
+const reportedTextOutput = (blocks: readonly AcpJson[] | undefined): string => {
+  const entries = (blocks ?? []).flatMap((block) => {
+    const entry = blockText(block)
+    return entry === undefined ? [] : [entry]
+  })
+  if (entries.length === 0) return ""
+  if (entries.every((entry) => !entry.nonText)) return entries.map((entry) => entry.text).join("")
+  return entries.map((entry) => entry.text).filter((text) => text !== "").join("\n")
+}
 
 const missingSignals = (state: Observation, hasDerivedOutput = false): AcpJson[] => [
   ...(state.data.foreignToolName === undefined ? ["tool name not reported"] : []),
@@ -131,7 +163,6 @@ export const createNativeObservations = (options: ObservationOptions) => {
       if (observation.event === "update") state.outputBlocks = reported
       for (const block of reported) {
         if (block !== null && typeof block === "object" && !Array.isArray(block) && block.type === "diff") {
-          if (observation.event === "update") state.sawUpdateDiff = true
           if (!state.diffs.some((diff) => JSON.stringify(diff) === JSON.stringify(block))) state.diffs.push(block)
         }
       }
@@ -169,31 +200,43 @@ export const createNativeObservations = (options: ObservationOptions) => {
   const isEmptyRawInput = (raw: unknown): boolean =>
     raw === undefined || isExplicitEmptyObject(raw)
 
+  const hasMeaningfulTitle = (title: AcpJson | undefined, foreignName: string | undefined): boolean => {
+    if (typeof title !== "string") return false
+    const trimmed = title.trim()
+    if (trimmed === "") return false
+    if (foreignName !== undefined && (trimmed === foreignName || trimmed === `Run ${foreignName}`)) return false
+    return true
+  }
+
   const shouldDeferCarrier = (state: Observation, foreignName: string | undefined): boolean => {
     const facts = factsOf(state, foreignName)
-    const native = nativeToolInput(foreignName, state.data, facts, options.profile.observation.tool, false, options.profile.dialect)
+    const native = nativeToolInput(foreignName, state.data, facts, options.profile.observation.tool, false, options.profile.dialect, state.diffs)
     if (native.name === "edit") return true
     const hasNoLocations = state.data.locations === undefined || (Array.isArray(state.data.locations) && state.data.locations.length === 0)
-    // Defer non-terminal streaming tool_call frames whose operands haven't arrived yet
-    // (e.g. Claude Agent ACP sends `rawInput: {}` on initial `tool_call` before refinement).
+    const emptyRawInput = isEmptyRawInput(state.data.rawInput)
     const knownRole =
       facts.toolRole ??
       (foreignName === undefined ? undefined : (options.profile.dialect.toolRole?.(foreignName) ?? standardDialect.toolRole?.(foreignName)))
-    if (
-      knownRole !== undefined &&
-      state.diffs.length === 0 &&
-      hasNoLocations &&
-      ((native.name === options.profile.observation.tool && isEmptyRawInput(state.data.rawInput)) ||
-        (native.name === "subagent" && isExplicitEmptyObject(state.data.rawInput)))
-    ) {
-      return true
+    // Defer non-terminal streaming tool_call frames across all 5 dialects until
+    // operands/identity arrive (Grok 2.0.15 skeletons, Claude non-role TodoWrite, etc.).
+    if (state.diffs.length === 0 && hasNoLocations) {
+      if (native.name === "subagent" && isExplicitEmptyObject(state.data.rawInput)) return true
+      if (
+        native.name === options.profile.observation.tool &&
+        (isExplicitEmptyObject(state.data.rawInput) ||
+          (emptyRawInput && (knownRole !== undefined || !hasMeaningfulTitle(state.data.title, foreignName))))
+      ) {
+        return true
+      }
     }
-    // Defer nameless `kind: "edit"` frames until diff or terminal arrives when requested by the dialect.
+    // Defer in-flight `kind: "edit"` frames lacking diffs until diff or terminal arrives.
     if (
-      options.profile.dialect.deferNamelessEditObservation === true &&
       state.data.kind === "edit" &&
       native.name === options.profile.observation.tool &&
-      state.diffs.length === 0
+      state.diffs.length === 0 &&
+      (facts.editHunkCount ?? 0) <= 1 &&
+      (options.profile.dialect.deferNamelessEditObservation === true ||
+        ((state.data.status === "pending" || state.data.status === "in_progress") && facts.path !== undefined))
     ) {
       return true
     }
@@ -202,8 +245,9 @@ export const createNativeObservations = (options: ObservationOptions) => {
 
   const recordCall = (state: Observation, toolCallId: string): ObservationPart => {
     const foreignName = typeof state.data.foreignToolName === "string" ? state.data.foreignToolName : undefined
-    const promoteDiffObservation = state.diffs.length > 1 || state.sawUpdateDiff
-    const native = nativeToolInput(foreignName, state.data, factsOf(state, foreignName), options.profile.observation.tool, promoteDiffObservation, options.profile.dialect)
+    const facts = factsOf(state, foreignName)
+    const promoteDiffObservation = state.diffs.length > 1 || (facts.editHunkCount ?? 0) > 1
+    const native = nativeToolInput(foreignName, state.data, facts, options.profile.observation.tool, promoteDiffObservation, options.profile.dialect, state.diffs)
     state.presentation = { kind: "called", name: native.name }
     return { type: "tool-call", toolCallId: wireEmittedCallId(toolCallId), toolName: native.name, input: JSON.stringify(native.input), providerExecuted: true,
       providerMetadata: { [options.profile.provider]: { [options.profile.observation.metaKey]: snapshot(state) } } }
@@ -216,15 +260,24 @@ export const createNativeObservations = (options: ObservationOptions) => {
     const failureClass = failed ? facts.failureClass : undefined
     // Provider metadata persists provenance without exposing it in the tool card.
     const text = reportedTextOutput(state.outputBlocks)
-    const derivedPlan = !failed && text === "" && facts.output === undefined ? facts.planText : undefined
-    const upstreamRaw = text !== "" ? text : (facts.output ?? (failed ? (asString(state.data.status) ?? "") : (derivedPlan ?? "")))
+    const structuredOut = facts.output !== undefined && facts.output !== "" ? facts.output : undefined
+    const derivedPlan = !failed && text === "" && structuredOut === undefined ? facts.planText : undefined
+    const upstreamRaw = text !== "" ? text : (structuredOut ?? (failed ? (asString(state.data.status) ?? "") : (derivedPlan ?? "")))
     const upstreamClean = sanitizeUrlsInText(upstreamRaw)
+    const multiHunkDiffText =
+      toolName === options.profile.observation.tool &&
+      state.diffs.length === 0 &&
+      (facts.editHunkCount ?? 0) > 1 &&
+      facts.planText !== undefined &&
+      derivedPlan === undefined
+        ? sanitizeUrlsInText(facts.planText)
+        : undefined
     const diffText =
       toolName === options.profile.observation.tool &&
       state.diffs.length > 0 &&
-      (state.outputBlocks === undefined || state.outputBlocks.length > 0 || state.sawUpdateDiff || state.diffs.length > 1)
+      (state.outputBlocks === undefined || state.outputBlocks.length > 0 || state.diffs.length > 1 || (facts.editHunkCount ?? 0) > 1)
         ? formatObservationDiffs(state.diffs)
-        : undefined
+        : multiHunkDiffText
     const upstream =
       diffText === undefined ? upstreamClean : upstreamClean === "" ? diffText : `${upstreamClean}\n\n${diffText}`
     // NBR-10: attribution runs only on a genuine foreign failure — a

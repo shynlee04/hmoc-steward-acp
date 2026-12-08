@@ -24,6 +24,7 @@ import { createNativeDelegationDriver, createSessionOwnershipRegistry } from "..
 import { admitPermissionScope } from "../../src/opencode/runtime/admission-policy"
 import { ProviderRuntime } from "../../src/opencode/runtime/state"
 import { hostStorage, pluginHostDouble } from "../support/plugin-host"
+import { testToken } from "../support/test-tokens"
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -387,19 +388,19 @@ describe("Challenger adversarial regressions (Gate 2 Shard 1)", () => {
     expect(observedProgress.some((e) => e.data.metadata?.step === "launched")).toBe(true)
   })
 
-  test("permission-coverage: protects Steward/macOS/sibling CLI anchors, rejects file:/etc/passwd single-slash URI, and honors win32 platform case-folding", () => {
+  test("permission-coverage: protects Steward/macOS/sibling CLI anchors (ask-first), rejects file:/etc/passwd single-slash URI, and honors win32 platform case-folding", () => {
     const darwinFloor = foreignPermissionFloor("/tmp/repo", "darwin")
-    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.local/share/hivemind-steward-oc-devin/provider-secrets.json"] })).toMatchObject({ effect: "deny", reason: "protected-anchor" })
-    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.config/opencode/accounts/devin.json"] })).toMatchObject({ effect: "deny", reason: "protected-anchor" })
-    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/Library/Application Support/opencode/opencode.json"] })).toMatchObject({ effect: "deny", reason: "protected-anchor" })
-    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.claude/settings.json"] })).toMatchObject({ effect: "deny", reason: "protected-anchor" })
-    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.cursor/mcp.json"] })).toMatchObject({ effect: "deny", reason: "protected-anchor" })
-    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.config/github-copilot/hosts.json"] })).toMatchObject({ effect: "deny", reason: "protected-anchor" })
-    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.codex/auth.json"] })).toMatchObject({ effect: "deny", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.local/share/hivemind-steward-oc-devin/provider-secrets.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.config/opencode/accounts/devin.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/Library/Application Support/opencode/opencode.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.claude/settings.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.cursor/mcp.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.config/github-copilot/hosts.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.codex/auth.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
 
     // Single-slash file:/ URI cannot escape project subtree check on edit and still hits protected anchors on .env
     expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "edit", resources: ["file:/etc/passwd"] })).toMatchObject({ effect: "ask", reason: "no-permission-rule" })
-    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["file:/tmp/repo/.env"] })).toMatchObject({ effect: "deny", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["file:/tmp/repo/.env"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
 
     // Platform parameter propagates into tightenedScopeClasses so win32 folds case while darwin/linux stay case-exact
     const winFloor = foreignPermissionFloor("C:\\repo", "win32")
@@ -439,7 +440,7 @@ describe("Challenger adversarial regressions (Gate 2 Shard 1)", () => {
           BASH_ENV: "/tmp/evil.sh",
           ENV: "/tmp/evil.sh",
           DEVIN_CLOUD: "1",
-          NPM_TOKEN: "npm_secret",
+          NPM_TOKEN: testToken("npm", "_secret"),
           SAFE_OVERRIDE: "allowed",
         },
         platform,

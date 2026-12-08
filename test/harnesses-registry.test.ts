@@ -95,10 +95,10 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     const profile = RUNTIME_PROFILES.find((p) => p.id === "claude-acp")!
     expect(profile).toBe(claudeAcpProfile)
     expect(claudeAcpAdapter.id).toBe("claude-acp")
-    expect(profile.launch.acpVersion).toBe("0.115.0")
-    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.115.0"])
-    expect(profile.launch.argv("bunx")).toEqual(["bunx", "@agentclientprotocol/claude-agent-acp@0.115.0"])
-    expect(profile.copy.install).toContain("@agentclientprotocol/claude-agent-acp@0.115.0")
+    expect(profile.launch.acpVersion).toBe("0.115.1")
+    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.115.1"])
+    expect(profile.launch.argv("bunx")).toEqual(["bunx", "@agentclientprotocol/claude-agent-acp@0.115.1"])
+    expect(profile.copy.install).toContain("@agentclientprotocol/claude-agent-acp@0.115.1")
 
     // Legacy harnesses.claude option migrates to harnesses["claude-acp"] with deprecation warning,
     // and canonical harnesses["claude-acp"] wins regardless of object key order.
@@ -268,21 +268,21 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     const profile = RUNTIME_PROFILES.find((p) => p.id === "github-copilot")!
     expect(profile).toBe(githubCopilotProfile)
     expect(githubCopilotAdapter.id).toBe("github-copilot")
-    expect(profile.launch.acpVersion).toBe("1.0.121")
-    expect(profile.copy.install).toContain("@github/copilot@1.0.121")
-    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@github/copilot@1.0.121", "--acp"])
+    expect(profile.launch.acpVersion).toBe("1.0.122")
+    expect(profile.copy.install).toContain("@github/copilot@1.0.122")
+    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@github/copilot@1.0.122", "--acp"])
     expect(profile.launch.variantCommand?.("cli")).toBe("copilot")
     expect(profile.launch.variantCommand?.("language-server")).toBe("copilot-language-server")
     expect(profile.launch.variantArgv?.("npx", "cli")).toEqual([
       "npx",
       "-y",
-      "@github/copilot@1.0.121",
+      "@github/copilot@1.0.122",
       "--acp",
     ])
     expect(profile.launch.variantArgv?.("npx", "language-server")).toEqual([
       "npx",
       "-y",
-      "@github/copilot-language-server@1.577.0",
+      "@github/copilot-language-server@1.578.0",
       "--acp",
     ])
     // Symlinked npx/bunx canonicalization matrix is covered in test/launch-resolution.test.ts.
@@ -345,7 +345,7 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     expect(devinDialect.id).toBe("devin")
   })
 
-  test("supply-chain domain helpers and pinned v0.115.0 archives live in harness-profile", () => {
+  test("supply-chain domain helpers and pinned v0.115.1 archives live in harness-profile", () => {
     expect(canonicalHarnessOptionId("claude")).toBe("claude-acp")
     expect(canonicalHarnessOptionId("devin")).toBe("devin")
     expect(isProprietaryClosedCli("devin")).toBe(true)
@@ -374,7 +374,7 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
       "linux-x86_64-musl",
     ])
     for (const target of Object.values(archives ?? {})) {
-      expect(target.archive).toContain("/v0.115.0/")
+      expect(target.archive).toContain("/v0.115.1/")
       expect(target.sha256).toMatch(/^[0-9a-f]{64}$/)
     }
     expect(cursorProfile.supplyChain?.autoDownloadAllowed).toBe(false)

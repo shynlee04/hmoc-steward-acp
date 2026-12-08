@@ -23,6 +23,7 @@ export type ProviderAccountView = {
   readonly active: boolean
   readonly recordedAt: string
   readonly ownership: "opencode-connect" | "steward-local"
+  readonly authStatus?: "verified" | "pending-login" | "auth-failed"
 }
 
 export type ProviderUpdateState = {
@@ -66,10 +67,21 @@ export type ProviderSummaryView = {
   readonly runtimeVariant?: "cli" | "language-server"
 }
 
+export type ProviderPermissionDenyView = {
+  readonly id: string
+  readonly harnessId: string
+  readonly projectRoot: string
+  readonly accountId: string
+  readonly action: string
+  readonly resource: string
+  readonly createdAt: string
+  readonly updatedAt: string
+}
+
 export type ProvidersChangedEvent = {
   readonly scope: ProviderScope
   readonly harnessId?: string
-  readonly reason: "settings" | "auth" | "env" | "update" | "added"
+  readonly reason: "settings" | "auth" | "env" | "update" | "added" | "permissions"
 }
 
 export type ProviderRpcErrorData = { readonly code: string; readonly harnessId?: string }
@@ -133,8 +145,16 @@ const parseAccount = (v: unknown): Res<ProviderAccountView> => {
   if (!isRec(v) || typeof v.active !== "boolean") return fail("invalid account")
   const accountId = reqStr(v.accountId), label = reqStr(v.label), recordedAt = reqStr(v.recordedAt)
   const ownership = parseOwnership(v.ownership)
-  if (!accountId || !label || !recordedAt || !ownership.ok) return fail("invalid account")
-  return ok({ accountId, label, active: v.active, recordedAt, ownership: ownership.value })
+  const rawStatus = v.authStatus
+  const authStatus =
+    rawStatus === undefined ? undefined
+    : rawStatus === "verified" || rawStatus === "pending-login" || rawStatus === "auth-failed" ? rawStatus
+    : null
+  if (!accountId || !label || !recordedAt || !ownership.ok || authStatus === null) return fail("invalid account")
+  return ok({
+    accountId, label, active: v.active, recordedAt, ownership: ownership.value,
+    ...(authStatus === undefined ? {} : { authStatus }),
+  })
 }
 
 const parseUpdateState = (v: unknown): Res<ProviderUpdateState> => {
@@ -167,6 +187,25 @@ const parseDiscoveryView = (v: unknown): Res<ProviderDiscoveryView> => {
     ...(detail === undefined ? {} : { detail }),
   })
 }
+
+const parsePermissionDeny = (v: unknown): Res<ProviderPermissionDenyView> => {
+  if (!isRec(v)) return fail("invalid permission deny")
+  const id = reqStr(v.id), harnessId = reqStr(v.harnessId), projectRoot = reqStr(v.projectRoot)
+  const accountId = reqStr(v.accountId), action = reqStr(v.action), resource = reqStr(v.resource)
+  const createdAt = reqStr(v.createdAt), updatedAt = reqStr(v.updatedAt)
+  return id && harnessId && projectRoot && accountId && action && resource && createdAt && updatedAt
+    ? ok({ id, harnessId, projectRoot, accountId, action, resource, createdAt, updatedAt })
+    : fail("invalid permission deny")
+}
+
+const denyFilterSchema = recSchema<{ readonly projectRoot?: string; readonly accountId?: string; readonly harnessId?: string }>((r) => {
+  const projectRoot = optStr(r, "projectRoot"), accountId = optStr(r, "accountId"), harnessId = optStr(r, "harnessId")
+  return ok({
+    ...(projectRoot === undefined ? {} : { projectRoot }),
+    ...(accountId === undefined ? {} : { accountId }),
+    ...(harnessId === undefined ? {} : { harnessId }),
+  })
+})
 
 const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
   if (!isRec(v) || typeof v.enabled !== "boolean") return fail("invalid provider summary")
@@ -326,13 +365,14 @@ export const STEWARD_PROVIDER_RPC = Rpc.define({
         readonly url?: string
         readonly instructions?: string
         readonly command?: readonly string[]
+        readonly copyCommand?: string
         readonly account?: ProviderAccountView
       }>((r) => {
         const attemptId = reqStr(r.attemptId), harnessId = reqStr(r.harnessId), m = r.mode, st = r.status
         if (!attemptId || !harnessId || (m !== "auto" && m !== "code" && m !== "command" && m !== "key" && m !== "external") || (st !== "pending" && st !== "signed-in")) {
           return fail("invalid auth.start output")
         }
-        const url = optStr(r, "url"), instructions = optStr(r, "instructions")
+        const url = optStr(r, "url"), instructions = optStr(r, "instructions"), copyCommand = optStr(r, "copyCommand")
         const command = Array.isArray(r.command) && r.command.every((c) => typeof c === "string") ? r.command : undefined
         const account = r.account === undefined ? undefined : parseAccount(r.account)
         if (account !== undefined && !account.ok) return account
@@ -341,6 +381,7 @@ export const STEWARD_PROVIDER_RPC = Rpc.define({
           ...(url === undefined ? {} : { url }),
           ...(instructions === undefined ? {} : { instructions }),
           ...(command === undefined ? {} : { command }),
+          ...(copyCommand === undefined ? {} : { copyCommand }),
           ...(account === undefined ? {} : { account: account.value }),
         })
       }),
@@ -398,12 +439,36 @@ export const STEWARD_PROVIDER_RPC = Rpc.define({
       }),
       errors,
     },
+    "providers.permissions.listDenies": {
+      input: denyFilterSchema,
+      output: recSchema<{ readonly denies: readonly ProviderPermissionDenyView[] }>((r) => {
+        const denies = parseArray(r.denies, parsePermissionDeny, "denies")
+        return denies.ok ? ok({ denies: denies.value }) : denies
+      }),
+      errors,
+    },
+    "providers.permissions.clearDeny": {
+      input: recSchema<{ readonly id: string }>((r) => {
+        const id = reqStr(r.id)
+        return id ? ok({ id }) : fail("id required")
+      }),
+      output: recSchema<{ readonly removed: boolean }>((r) => typeof r.removed === "boolean" ? ok({ removed: r.removed }) : fail("invalid clearDeny output")),
+      errors,
+    },
+    "providers.permissions.clearAllDenies": {
+      input: denyFilterSchema,
+      output: recSchema<{ readonly removedCount: number }>((r) =>
+        typeof r.removedCount === "number" && Number.isInteger(r.removedCount) && r.removedCount >= 0
+          ? ok({ removedCount: r.removedCount })
+          : fail("invalid clearAllDenies output")),
+      errors,
+    },
   },
   events: {
     "providers.changed": {
       schema: recSchema<ProvidersChangedEvent>((r) => {
         const scope = parseScope(r.scope), reason = r.reason, harnessId = optStr(r, "harnessId")
-        return scope.ok && (reason === "settings" || reason === "auth" || reason === "env" || reason === "update" || reason === "added")
+        return scope.ok && (reason === "settings" || reason === "auth" || reason === "env" || reason === "update" || reason === "added" || reason === "permissions")
           ? ok({ scope: scope.value, ...(harnessId === undefined ? {} : { harnessId }), reason }) : fail("invalid event")
       }),
     },

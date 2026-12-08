@@ -368,7 +368,7 @@ export const devinProfile: HarnessProfile = {
   ],
   observation: { tool: "devin-observation", metaKey: "devin", permissionPrefix: "devin-" },
   pluginSignIn: true,
-  accountIsolation: { canonicalEnvVar: "DEVIN_API_KEY", envVars: ["DEVIN_API_KEY"] },
+  accountIsolation: { canonicalEnvVar: "WINDSURF_API_KEY", envVars: ["WINDSURF_API_KEY", "DEVIN_API_KEY"] },
   signInAction: { args: ["auth", "login"] },
   supplyChain: {
     proprietaryClosedCli: true,
@@ -387,12 +387,12 @@ export const devinProfile: HarnessProfile = {
   },
 }
 
-const CLAUDE_ACP_VERSION = "0.115.0"
+const CLAUDE_ACP_VERSION = "0.115.1"
 const CLAUDE_ACP_PACKAGE = `@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSION}`
 const CURSOR_ACP_VERSION = "2026.12.04"
-const COPILOT_CLI_VERSION = "1.0.121"
+const COPILOT_CLI_VERSION = "1.0.122"
 const COPILOT_CLI_PACKAGE = `@github/copilot@${COPILOT_CLI_VERSION}`
-const COPILOT_LS_PACKAGE = "@github/copilot-language-server@1.577.0"
+const COPILOT_LS_PACKAGE = "@github/copilot-language-server@1.578.0"
 
 const commandBasenameLower = (bin: string): string => (bin.split(/[\\/]/).pop() ?? "").toLowerCase()
 
@@ -475,33 +475,33 @@ export const claudeAcpProfile: HarnessProfile = {
     pinnedArchives: {
       "darwin-aarch64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-darwin-arm64.zip",
-        sha256: "5aa6e9aa68b68a4e6a450442e886fb066fe5b50f4c964b5879a47027e1d407ce",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-darwin-arm64.zip",
+        sha256: "7f2e4e0ab0a6aebccf1a1cf361b32ebc57a98c9f5098e2966beedebca55451b1",
       },
       "darwin-x86_64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-darwin-x64.zip",
-        sha256: "600ba844bff70f9736c156fe1a4e7dccf144050d4e2d853a0f29e289dd0ee88a",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-darwin-x64.zip",
+        sha256: "284fd393a93d295890e07daa4264e8a1efb285cad73ba158674fe314f14f8c5e",
       },
       "linux-aarch64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-linux-arm64.tar.gz",
-        sha256: "551a8407b52ccc475aee66c3e6bda66fe386aa0f6f364781830d6d5203c33a9f",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-linux-arm64.tar.gz",
+        sha256: "d3592c8a45222e90e6e9f906761cbaf8a803b7eab3cc6840017af912c8cfcf77",
       },
       "linux-x86_64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-linux-x64.tar.gz",
-        sha256: "1548a88e466df76b3db429c3da0cb68fd39148ad55a5e8d857a20ab809076a81",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-linux-x64.tar.gz",
+        sha256: "a0b1b4e23c3472643cd0bd82097ec19ff3e83296e46cd09fa46cd8be0a9c2436",
       },
       "linux-aarch64-musl": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-linux-arm64-musl.tar.gz",
-        sha256: "31d28fd9803e76c930b81cd6ee5d952e16041489d45a2c1c583b9deab6a00784",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-linux-arm64-musl.tar.gz",
+        sha256: "1fb4a11a1a57772550a8aed8653c5cd5eb1e80a863f3ba17cab363516d736f01",
       },
       "linux-x86_64-musl": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.0/claude-agent-acp-linux-x64-musl.tar.gz",
-        sha256: "92405cef603e45cf97f204a1db98c7aa31cf0c536fa15d142621fac26a819266",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-linux-x64-musl.tar.gz",
+        sha256: "24ff2f81e808fffb34700abaf6cc685026bb48e35fdb0bcc705ea5da21e2a698",
       },
     },
   },
@@ -625,7 +625,7 @@ export const githubCopilotProfile: HarnessProfile = {
     canonicalEnvVar: "COPILOT_GITHUB_TOKEN",
     envVars: ["COPILOT_GITHUB_TOKEN", "GH_COPILOT_TOKEN", "GITHUB_COPILOT_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
   },
-  signInAction: { args: ["auth", "login"] },
+  signInAction: { args: ["login"] },
   supplyChain: {
     proprietaryClosedCli: true,
     supportsOpenSourceUpdate: false,
@@ -633,7 +633,7 @@ export const githubCopilotProfile: HarnessProfile = {
   },
   copy: {
     signIn: "sign in with GitHub Copilot",
-    signOut: "copilot auth logout",
+    signOut: "copilot logout",
     install: `install ${COPILOT_CLI_PACKAGE} or set COPILOT_ACP_BIN`,
     providerName: "GitHub Copilot (native delegation)",
     modelName: "GitHub Copilot delegate (foreign session default)",

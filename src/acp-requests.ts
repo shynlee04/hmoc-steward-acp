@@ -161,10 +161,9 @@ export const decodeSessionUpdate = (raw: unknown): SessionUpdate | undefined => 
 const decodePermissionOption = (item: unknown, dialect: WireDialect): PermissionOption | undefined => {
   const opt = asRecord(item)
   if (opt === undefined) return undefined
-  const optionId = asString(opt.optionId)
-  const id = asString(opt.id)
-  const effectiveId = optionId ?? id
-  if (effectiveId === undefined || effectiveId.trim() === "") return undefined
+  const optionId = nonBlankField(opt.optionId)
+  const id = nonBlankField(opt.id)
+  if ((optionId ?? id) === undefined) return undefined
   const name = asString(opt.name)
   const kind = asString(opt.kind)
   const securityWarning = dialect.permissionOptionMeta?.(asRecord(opt._meta) ?? {})?.securityWarning
@@ -211,8 +210,8 @@ const wirePermissionOutcome = (produced: unknown, offered: readonly PermissionOp
   if (record === undefined) return { outcome: "cancelled" }
   if (record.outcome === "cancelled") return { outcome: "cancelled" }
   if (record.outcome === "selected") {
-    const optionId = asString(record.optionId)
-    if (optionId !== undefined && offered.some((o) => (o.optionId ?? o.id) === optionId)) {
+    const optionId = nonBlankField(record.optionId)
+    if (optionId !== undefined && offered.some((o) => (nonBlankField(o.optionId) ?? nonBlankField(o.id)) === optionId)) {
       return { outcome: "selected", optionId }
     }
   }

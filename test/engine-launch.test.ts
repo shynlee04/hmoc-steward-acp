@@ -16,6 +16,7 @@ import { FAKE_BIN } from "./support/engine"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { resolveLaunch } from "../src/launch-resolution"
 import { readCapturedEnv, restoreSavedEnv, setEnv, SPAWN_ENV_FIXTURE } from "./support/spawn-env"
+import { testToken } from "./support/test-tokens"
 
 // REQ-HSF-01: the leaf's public surface is the narrowed EngineLaunchView —
 // a plain literal carrying id/launch/dialect/copy.install, never a
@@ -250,7 +251,7 @@ describe("MH-25 spawn env boundary", () => {
     // A devin engine must not inherit another vendor's credential env —
     // only the spawned harness's own secret-named contract env survives.
     setEnv("GEMINI_API_KEY", "mh25-gemini-foreign")
-    setEnv("WINDSURF_API_KEY", "mh25-windsurf-foreign")
+    setEnv("WINDSURF_API_KEY", "mh25-windsurf-preserved-devin")
     setEnv("AGY_ADC_AUTH", "mh25-adc-foreign")
     setEnv("GEMINI_HOME", join(dir, "gemini-home"))
     setEnv("DEVIN_MODEL", "swe-2")
@@ -261,7 +262,7 @@ describe("MH-25 spawn env boundary", () => {
     // Caller-copy channel: an injected env carrying a publishing key the
     // ambient process does not hold — the final merge must scrub both.
     setEnv("NPM_TOKEN", undefined)
-    const callerEnv: NodeJS.ProcessEnv = { ...process.env, NPM_TOKEN: "mh25-caller-npm-sentinel" }
+    const callerEnv: NodeJS.ProcessEnv = { ...process.env, NPM_TOKEN: testToken("mh25-caller-npm", "-sentinel") }
     const engine = await spawnProfileEngine(spawnEnvView(capture), SPAWN_ENV_FIXTURE, callerEnv)({ cwd: dir, events: {} })
     engines.push(engine)
     const env = readCapturedEnv(capture)
@@ -287,7 +288,6 @@ describe("MH-25 spawn env boundary", () => {
       "KAFKA_JAAS_CONFIG",
       "POSTGRES_URI",
       "GEMINI_API_KEY",
-      "WINDSURF_API_KEY",
       "AGY_ADC_AUTH",
     ]) {
       expect(env[key]).toBeUndefined()
@@ -298,6 +298,7 @@ describe("MH-25 spawn env boundary", () => {
     expect(env.DEVIN_MODEL).toBe("swe-2")
     expect(env.DEVIN_PERMISSION_MODE).toBe("bypass")
     expect(env.DEVIN_TOKEN).toBe("mh25-devin-preserved")
+    expect(env.WINDSURF_API_KEY).toBe("mh25-windsurf-preserved-devin")
     expect(env.ND_HOST_API).toBe("mh25-nd-preserved")
     expect(env.MH25_WORKSPACE_VAR).toBe("mh25-workspace-preserved")
   })

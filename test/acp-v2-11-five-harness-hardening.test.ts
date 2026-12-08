@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { testToken } from "./support/test-tokens"
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -228,12 +229,12 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
     test("scrubSpawnEnv preserves GH_TOKEN/GITHUB_TOKEN/GH_COPILOT_TOKEN/GITHUB_COPILOT_TOKEN/COPILOT_GITHUB_TOKEN for copilotDialect and strips them for devinDialect", () => {
       const env: NodeJS.ProcessEnv = {
         PATH: "/usr/bin",
-        GH_TOKEN: "ghp_ok1",
-        GITHUB_TOKEN: "gho_ok2",
-        GH_COPILOT_TOKEN: "ghc_ok3",
-        GITHUB_COPILOT_TOKEN: "ghcp_ok4",
-        COPILOT_GITHUB_TOKEN: "cgh_ok5",
-        DEVIN_API_KEY: "dev_ok6",
+        GH_TOKEN: testToken("ghp", "_ok1"),
+        GITHUB_TOKEN: testToken("gho", "_ok2"),
+        GH_COPILOT_TOKEN: testToken("ghc", "_ok3"),
+        GITHUB_COPILOT_TOKEN: testToken("ghcp", "_ok4"),
+        COPILOT_GITHUB_TOKEN: testToken("cgh", "_ok5"),
+        DEVIN_API_KEY: testToken("dev", "_ok6"),
       }
       const copilotEnv = scrubSpawnEnv(env, copilotDialect)
       expect(copilotEnv["GH_TOKEN"]).toBe("ghp_ok1")
@@ -263,7 +264,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
       expect(classified).toMatchObject({
         kind: "normalized",
         classificationKind: "mcp",
-        action: "github-copilot-mcp",
+        action: "github_get_issue",
         resources: ["github/get_issue"],
         op: "other",
       })
@@ -338,7 +339,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
       )
       const parts = await collect(res.stream)
       expect(partErrorText(parts)).toBe("")
-      expect(asks.some((a) => a.action === "github-copilot-mcp" && a.resources.includes("github/get_issue"))).toBe(true)
+      expect(asks.some((a) => a.action === "github_get_issue" && a.resources.includes("github/get_issue"))).toBe(true)
       expect(permOutcome).toEqual({ outcome: "selected", optionId: "allow_once" })
     })
 
@@ -643,7 +644,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
         { harnessId: "claude-acp", canonicalVar: "ANTHROPIC_API_KEY", forbiddenVar: "CLAUDE_ACP_API_KEY" },
         { harnessId: "cursor", canonicalVar: "XAI_API_KEY", forbiddenVar: "CURSOR_ACP_API_KEY" },
         { harnessId: "github-copilot", canonicalVar: "COPILOT_GITHUB_TOKEN", forbiddenVar: "GITHUB_COPILOT_API_KEY" },
-        { harnessId: "devin", canonicalVar: "DEVIN_API_KEY", forbiddenVar: undefined },
+        { harnessId: "devin", canonicalVar: "WINDSURF_API_KEY", forbiddenVar: undefined },
         { harnessId: "antigravity", canonicalVar: "GEMINI_API_KEY", forbiddenVar: "ANTIGRAVITY_API_KEY" },
       ] as const
 
@@ -731,8 +732,13 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
       cleanups.push(() => oauth.dispose())
 
       const agyCliCmd = await oauth.start({ harnessId: "antigravity", methodId: "command" })
-      expect(agyCliCmd.command).toEqual(["/opt/bin/agy", "auth", "login"])
+      expect(agyCliCmd.command?.slice(0, 3)).toEqual(["/opt/bin/agy", "acp", "--gemini-dir"])
+      expect(agyCliCmd.command?.slice(4)).toEqual(["--app-data-dir", "antigravity-acp", "--login"])
       await oauth.cancel({ harnessId: "antigravity", attemptId: agyCliCmd.attemptId })
+
+      const agyGlobalCmd = await oauth.start({ harnessId: "antigravity", methodId: "command", isolatedProfile: false })
+      expect(agyGlobalCmd.command).toEqual(["/opt/bin/agy", "acp", "--login"])
+      await oauth.cancel({ harnessId: "antigravity", attemptId: agyGlobalCmd.attemptId })
 
       resolvedBins["antigravity"] = "/opt/bin/agy_acp_server.par"
       const agyParCmd = await oauth.start({ harnessId: "antigravity", methodId: "command" })
@@ -744,12 +750,12 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
       await oauth.cancel({ harnessId: "claude-acp", attemptId: claudeCmd.attemptId })
 
       const copilotCliCmd = await oauth.start({ harnessId: "github-copilot", methodId: "command" })
-      expect(copilotCliCmd.command).toEqual(["/opt/bin/copilot", "auth", "login"])
+      expect(copilotCliCmd.command).toEqual(["/opt/bin/copilot", "login"])
       await oauth.cancel({ harnessId: "github-copilot", attemptId: copilotCliCmd.attemptId })
 
       resolvedBins["github-copilot"] = null
       const copilotNpxCmd = await oauth.start({ harnessId: "github-copilot", methodId: "command" })
-      expect(copilotNpxCmd.command).toEqual(["npx", "-y", "@github/copilot@1.0.121", "auth", "login"])
+      expect(copilotNpxCmd.command).toEqual(["npx", "-y", "@github/copilot@1.0.122", "login"])
       await oauth.cancel({ harnessId: "github-copilot", attemptId: copilotNpxCmd.attemptId })
 
       const devinCmd = await oauth.start({ harnessId: "devin", methodId: "command" })
@@ -773,7 +779,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
           }
           if (msg.method === 'session/new') {
             globalThis.__sesSeq = (globalThis.__sesSeq ?? 0) + 1;
-            const acctTag = process.env.DEVIN_API_KEY === 'acct-1-ok' ? 'a1' : 'a2';
+            const acctTag = process.env.WINDSURF_API_KEY === 'acct-1-ok' ? 'a1' : 'a2';
             send({
               jsonrpc: '2.0',
               id: msg.id,
@@ -802,7 +808,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
               method: 'session/update',
               params: {
                 sessionId: msg.params.sessionId,
-                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'acct-ok:' + (process.env.DEVIN_API_KEY ?? 'none') } },
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'acct-ok:' + (process.env.WINDSURF_API_KEY ?? 'none') } },
               },
             });
             send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
@@ -841,7 +847,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
         {
           harnessId: "devin",
           methodId: "api-key",
-          apiKey: "acct-1-ok",
+          apiKey: testToken("acct-1", "-ok"),
           label: "Acct 1",
         },
         { signal: new AbortController().signal, error: undefined },
@@ -865,7 +871,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
                   [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2-high",
                 },
               },
-              { role: { agent: "build", system: "" } },
+              { ids: ["msg_acct_1"], role: { agent: "build", system: "" } },
             ),
           )
         ).stream,
@@ -882,7 +888,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
         {
           harnessId: "devin",
           methodId: "api-key",
-          apiKey: "acct-2-ok",
+          apiKey: testToken("acct-2", "-ok"),
           label: "Acct 2",
         },
         { signal: new AbortController().signal, error: undefined },
@@ -917,30 +923,38 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
         expect(Reflect.get(decoded2.binding, "accountId")).toBe(acct2Id)
       }
 
-      // Continuing session 1 after switchAccount to acct 2 stays isolated on Acct 1
-      const turn1ContinueParts = await collect(
-        (
-          await driver!.doStream(
-            stamp.call(
-              {
-                prompt: [userMsg("hello acct 1"), { role: "assistant", content: [{ type: "text", text: "acct-ok:acct-1-ok" }] }, userMsg("follow up on acct 1")],
-                headers: {
-                  "x-opencode-session-id": session1,
-                  [NATIVE_DELEGATION_KIND_HEADER]: "primary",
-                  [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2-high",
-                },
-              },
-              { role: { agent: "build", system: "" } },
-            ),
-          )
-        ).stream,
+      // Continuing session 1 after switchAccount to acct 2 rotates fresh onto Acct 2 (ADR-18C A-1)
+      const turn1ContinueCall = stamp.call(
+        {
+          prompt: [userMsg("hello acct 1"), { role: "assistant", content: [{ type: "text", text: "acct-ok:acct-1-ok" }] }, userMsg("follow up after account switch")],
+          headers: {
+            "x-opencode-session-id": session1,
+            [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+            [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2-high",
+          },
+        },
+        {
+          ids: ["msg_acct_1", "msg_acct_1_a", "msg_acct_2"],
+          evidence: "verified",
+          role: { agent: "build", system: "" },
+        },
       )
+      const continueProv = turn1ContinueCall.providerOptions?.[devinProfile.provider]
+      const continueStamp = typeof continueProv === "object" && continueProv !== null ? Reflect.get(continueProv, NATIVE_CONSUMED_KEY) : undefined
+      if (typeof continueStamp === "object" && continueStamp !== null) {
+        Reflect.set(continueStamp, "history", [
+          { id: "msg_acct_1", kind: "user", text: "hello acct 1" },
+          { id: "msg_acct_1_a", kind: "assistant", text: "acct-ok:acct-1-ok" },
+          { id: "msg_acct_2", kind: "user", text: "follow up after account switch" },
+        ])
+      }
+      const turn1ContinueParts = await collect((await driver!.doStream(turn1ContinueCall)).stream)
       expect(partErrorText(turn1ContinueParts)).toBe("")
-      expect(partText(turn1ContinueParts)).toContain("acct-ok:acct-1-ok")
+      expect(partText(turn1ContinueParts)).toContain("acct-ok:acct-2-ok")
       const decoded1After = readSessionBindingDocument(storage.map.get(`${ROOT_BINDING_PREFIX}${session1}`))
       expect(decoded1After.kind).toBe("ok")
       if (decoded1After.kind === "ok") {
-        expect(Reflect.get(decoded1After.binding, "accountId")).toBe(acct1Id)
+        expect(Reflect.get(decoded1After.binding, "accountId")).toBe(acct2Id)
       }
     })
   })

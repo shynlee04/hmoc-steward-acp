@@ -16,6 +16,7 @@ import { STEWARD_PROVIDER_RPC, type ProviderBridgeMode } from "../src/protocol/p
 import { FAKE_BIN } from "./support/engine"
 import { simulatedNativeIds } from "./support/native-inputs"
 import { hostDoubleCalls, hostStorage, pluginHostDouble } from "./support/plugin-host"
+import { testToken } from "./support/test-tokens"
 
 type AcpBinaryProvenance = StewardProviderRpcDeps["acpBinary"][string]
 
@@ -1128,9 +1129,9 @@ fi
     const host = pluginHostDouble({ storage, directory: dir })
     const launchEnv: NodeJS.ProcessEnv = {
       PATH: process.env.PATH ?? "",
-      NPM_TOKEN: "secret-npm-token",
+      NPM_TOKEN: testToken("secret-npm", "-token"),
       DEVIN_CLOUD: "secret-devin-cloud",
-      ANTHROPIC_API_KEY: "secret-foreign-anthropic",
+      ANTHROPIC_API_KEY: testToken("secret-foreign", "-anthropic"),
       NODE_OPTIONS: "--require=/tmp/evil.js",
       LD_PRELOAD: "/tmp/evil.so",
       DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",

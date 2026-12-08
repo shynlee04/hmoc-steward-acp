@@ -12,6 +12,8 @@ import type {
 } from "../core/native-binding"
 import type { BridgeGrantRecord, BridgeCatalog, BridgeContinuationRead } from "./bridge/request"
 import type { ForeignAskStage } from "./foreign-permission"
+import type { GranularDenyDocument } from "../core/granular-deny-store"
+import type { GranularDenyStore } from "./granular-deny-kv"
 import type { AuthStateDocument } from "./harness-auth-state"
 import type { NativeAskResult } from "./host-permission"
 import type { NativeCheckpoint } from "./native-checkpoint"
@@ -38,7 +40,7 @@ import type { LanguageModelV3 } from "@ai-sdk/provider"
 
 export interface NativeDelegationStore {
   get(key: string): Promise<unknown>
-  set(key: string, value: SessionBinding | CatalogEvidence | AuthStateDocument | VerbatimBinding): Promise<void>
+  set(key: string, value: SessionBinding | CatalogEvidence | AuthStateDocument | VerbatimBinding | GranularDenyDocument): Promise<void>
   remove(key: string): Promise<void>
   // Wave 3: implementations that serialize writes across processes publish the
   // lock scope they own so concurrent drivers cannot interleave a read-modify-write.
@@ -100,6 +102,7 @@ export interface NativePermissionBridge {
     readonly resources: readonly string[]
     readonly save?: readonly string[]
     readonly metadata: Record<string, unknown>
+    readonly source?: { readonly type: "tool"; readonly messageID: string; readonly id: string }
   }) => Promise<NativeAskResult>
   readonly stage?: (input: ForeignAskStage) => string
   readonly unstage?: (token: string) => void
@@ -254,6 +257,8 @@ export interface NativeDelegationDriverOptions {
   readonly assertPermission?: (input: NativeFsAssertInput) => Promise<void>
   readonly workspaceGuard?: WorkspaceGuard
   readonly permissionBridge?: NativePermissionBridge
+  readonly granularDenyStore?: GranularDenyStore
+  readonly listHostMcpServers?: () => Promise<readonly string[] | undefined>
   readonly formBridge?: HostFormBridge
   readonly bridgeJournal?: (entry: Record<string, unknown>) => void
   readonly onSelection?: (receipt: NativeSelectionReceipt) => void
@@ -295,6 +300,11 @@ export interface NativeDelegationDriverOptions {
     readonly consume: () => void
   }
   readonly onAuthEpochChange?: (harnessId: string, authEpoch: number) => void | Promise<void>
+  readonly onAccountAuthStatus?: (
+    harnessId: string,
+    accountId: string,
+    status: { readonly status: "needs_auth"; readonly message: string } | undefined,
+  ) => void | Promise<void>
   // Publish after the serialized durable catalog write.
   readonly onCatalogObservation?: (evidence: CatalogEvidence) => void | Promise<void>
   // The reply channel must survive generation teardown while a permission card is open.

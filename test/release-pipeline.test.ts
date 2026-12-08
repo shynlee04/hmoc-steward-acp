@@ -4,6 +4,7 @@
 // docs-only public repository boundary. External network services (npm view,
 // gh api) have dedicated executable stubs; every gate runs for real.
 import { describe, expect, it } from "bun:test"
+import { testToken } from "./support/test-tokens"
 import { execFileSync, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
@@ -355,10 +356,10 @@ it("readback credential fence: ambient npm/GitHub tokens reach no readback child
       REPO_ROOT,
       {
         PATH: `${stubDir}:${process.env.PATH}`,
-        NODE_AUTH_TOKEN: "sentinel-node-credential",
-        NPM_TOKEN: "sentinel-npm-credential",
-        GH_TOKEN: "sentinel-gh-credential",
-        GITHUB_TOKEN: "sentinel-github-credential",
+        NODE_AUTH_TOKEN: testToken("sentinel-node", "-credential"),
+        NPM_TOKEN: testToken("sentinel-npm", "-credential"),
+        GH_TOKEN: testToken("sentinel-gh", "-credential"),
+        GITHUB_TOKEN: testToken("sentinel-github", "-credential"),
       }
     )
     expect(res.stderr).toBe("")
@@ -3880,7 +3881,7 @@ exit 0
             join(caseDir, "publish-receipt.json"),
           ],
           fixture,
-          { NODE_AUTH_TOKEN: "test-token" },
+          { NODE_AUTH_TOKEN: testToken("test", "-token") },
         )
         return { res, published: existsSync(publishedFlag) }
       }

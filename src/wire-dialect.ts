@@ -114,6 +114,11 @@ const DEVIN_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
   exec: "shell",
   bash: "shell",
   shell_command: "shell",
+  read: "read",
+  write: "write",
+  edit: "edit",
+  list: "list",
+  webfetch: "webfetch",
   apply_patch: "patch",
   find_file_by_name: "glob",
   glob: "glob",
@@ -291,7 +296,7 @@ const devinKindClass = (kind: string): FailureClass | undefined => {
 export const devinDialect: WireDialect = {
   id: "devin",
   displayName: "Devin",
-  envPreserve: /^DEVIN_/i,
+  envPreserve: /^(?:DEVIN_|WINDSURF_)/i,
   clientCapabilities: () => ({
     meta: { "cognition.ai/subagentSupport": true },
   }),
@@ -500,8 +505,8 @@ const decodeAntigravitySingleEdit = (
   if (rawEdits === undefined || rawEdits.length !== 1) return existing
   const rec = asPlainRecord(rawEdits[0])
   if (rec === undefined) return existing
-  const oldString = asString(rec.Target) ?? asString(rec.target)
-  const newString = asString(rec.Replacement) ?? asString(rec.replacement)
+  const oldString = asString(rec.Target) ?? asString(rec.target) ?? asString(rec.TargetContent) ?? asString(rec.targetContent) ?? asString(rec.oldString) ?? asString(rec.old_string)
+  const newString = asString(rec.Replacement) ?? asString(rec.replacement) ?? asString(rec.ReplacementContent) ?? asString(rec.replacementContent) ?? asString(rec.newString) ?? asString(rec.new_string)
   return oldString !== undefined && newString !== undefined ? { ...existing, oldString, newString } : existing
 }
 
@@ -613,6 +618,7 @@ const enrichAntigravityFacts = (call: ForeignToolCall, base: ForeignToolFacts): 
   let options = base.options
   let observationTarget = base.observationTarget
   let planText = base.planText
+  let editHunkCount = base.editHunkCount
   if (input !== undefined) {
     if (call.name === "invoke_subagent") {
       const roleDesc = options?.description === undefined ? firstNonBlank(input, ["Role", "role"]) : undefined
@@ -630,7 +636,18 @@ const enrichAntigravityFacts = (call: ForeignToolCall, base: ForeignToolFacts): 
     } else if (call.name === "grep_search") {
       pattern ??= base.query
     } else if (call.name === "edit_file") {
-      options = decodeAntigravitySingleEdit(input, options)
+      const rawEdits = asJsonArray(input.Edits) ?? asJsonArray(input.edits)
+      if (rawEdits !== undefined && rawEdits.length > 1) {
+        editHunkCount = rawEdits.length
+        planText ??= formatMultiEditPlanText(
+          rawEdits,
+          ["Target", "target", "TargetContent", "targetContent", "oldString", "old_string"],
+          ["Replacement", "replacement", "ReplacementContent", "replacementContent", "newString", "new_string"],
+          base.path,
+        )
+      } else {
+        options = decodeAntigravitySingleEdit(input, options)
+      }
     } else if (call.name === "multi_replace_file_content") {
       const chunks = asJsonArray(input.ReplacementChunks) ?? asJsonArray(input.replacementChunks)
       if (chunks !== undefined && chunks.length === 1 && options?.oldString === undefined && options?.newString === undefined) {
@@ -641,7 +658,8 @@ const enrichAntigravityFacts = (call: ForeignToolCall, base: ForeignToolFacts): 
           options = { ...options, oldString, newString }
         }
       } else if (chunks !== undefined && chunks.length > 1) {
-        planText ??= formatMultiEditPlanText(chunks, ["TargetContent", "targetContent"], ["ReplacementContent", "replacementContent"])
+        editHunkCount = chunks.length
+        planText ??= formatMultiEditPlanText(chunks, ["TargetContent", "targetContent"], ["ReplacementContent", "replacementContent"], base.path)
       }
     } else if (call.name === "run_workflow" && options?.description === undefined) {
       const wfDesc =
@@ -666,6 +684,7 @@ const enrichAntigravityFacts = (call: ForeignToolCall, base: ForeignToolFacts): 
     options === base.options &&
     observationTarget === base.observationTarget &&
     planText === base.planText &&
+    editHunkCount === base.editHunkCount &&
     failureClass === undefined
   ) {
     return base
@@ -676,6 +695,7 @@ const enrichAntigravityFacts = (call: ForeignToolCall, base: ForeignToolFacts): 
     ...(options === undefined ? {} : { options }),
     ...(observationTarget === undefined ? {} : { observationTarget }),
     ...(planText === undefined ? {} : { planText }),
+    ...(editHunkCount === undefined ? {} : { editHunkCount }),
     ...(failureClass === undefined ? {} : { failureClass }),
   }
 }

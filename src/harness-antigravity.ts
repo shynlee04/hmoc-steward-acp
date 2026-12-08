@@ -307,7 +307,7 @@ export const antigravityProfile: HarnessProfile = {
   signInAction: { args: ["acp", "--login"] },
   copy: {
     signIn: "sign in with Antigravity",
-    signOut: "agy auth logout",
+    signOut: "sign out in /acp-harnesses (or OpenCode /connect)",
     install: "install the Antigravity CLI or set AGY_ACP_BIN",
     providerName: "Antigravity (native delegation)",
     modelName: "Antigravity delegate (foreign session default)",

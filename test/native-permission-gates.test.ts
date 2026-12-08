@@ -1,4 +1,5 @@
 import { rootParentage, verifiedChildParentage } from "./support/parentage"
+import { testToken } from "./support/test-tokens"
 import { afterEach, describe, expect, test } from "bun:test"
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
@@ -406,7 +407,7 @@ describe("permission-gates: sequential boundary then action (REQ-NDEL-06)", () =
     await bindChild(driver)
 
     const outcome = await ask(captured.events, foreignAsk(FOREIGN, "call-ext-deny", { kind: "write", rawInput: { path: "/etc/passwd" } }))
-    expect(outcome).toEqual({ outcome: "cancelled" })
+    expect(outcome).toEqual({ outcome: "selected", optionId: "perm-reject" })
     expect(bridge.calls).toHaveLength(1)
     expect(bridge.calls[0]?.action).toBe("external_directory")
     expect(bridge.calls[0]?.resources).toEqual(["/etc/*"])
@@ -448,7 +449,7 @@ describe("permission-gates: sequential boundary then action (REQ-NDEL-06)", () =
     await bindChild(driver)
 
     const outcome = await ask(captured.events, foreignAsk(FOREIGN, "call-act-deny", { kind: "edit", rawInput: { path: "/etc/sudoers" } }))
-    expect(outcome).toEqual({ outcome: "cancelled" })
+    expect(outcome).toEqual({ outcome: "selected", optionId: "perm-reject" })
     expect(bridge.calls.map((call) => call.action)).toEqual(["external_directory", "edit"])
     expect(bridge.calls[0]?.resources).toEqual(["/etc/*"])
     expect(bridge.calls[1]?.resources).toEqual(["/etc/sudoers"])
@@ -490,7 +491,7 @@ describe("permission-gates: sequential boundary then action (REQ-NDEL-06)", () =
     expect(bridge.calls[1]?.action).toBe("shell")
     expect(bridge.calls[1]?.resources).toEqual(["make"])
     driver.hostPermissionReply({ requestID: bridge.calls[1]!.id, reply: "reject" })
-    expect(await pending).toEqual({ outcome: "cancelled" })
+    expect(await pending).toEqual({ outcome: "selected", optionId: "perm-reject" })
   })
 
   test("gate-sequence: an existing external directory path operand gates on itself, a missing path on its parent", async () => {
@@ -543,7 +544,7 @@ describe("permission-gates: sequential boundary then action (REQ-NDEL-06)", () =
     await bindChild(driver)
 
     const outcome = await ask(captured.events, foreignAsk(FOREIGN, "call-posix-backslash", { kind: "write", rawInput: { path: `~/${basename(cwd)}\\leaf.txt` } }))
-    expect(outcome).toEqual({ outcome: "cancelled" })
+    expect(outcome).toEqual({ outcome: "selected", optionId: "perm-reject" })
     // The missing operand gates on its parent — home itself — and the deny
     // settles the request before any action card exists.
     expect(bridge.calls).toHaveLength(1)
@@ -615,12 +616,12 @@ describe("permission-gates: sequential boundary then action (REQ-NDEL-06)", () =
     await waitFor(() => bridge.calls.length === 2, "the re-gated action card")
     expect(bridge.calls[1]?.id).not.toBe(bridge.calls[0]?.id)
     driver.hostPermissionReply({ requestID: bridge.calls[1]!.id, reply: "reject" })
-    expect(await mutated).toEqual({ outcome: "cancelled" })
+    expect(await mutated).toEqual({ outcome: "selected", optionId: "perm-reject" })
 
     // The new settlement now owns the key — an identical mutated redelivery
     // replays ITS verdict, still with no inherited allow.
     expect(await ask(captured.events, foreignAsk(FOREIGN, "call-mutate", { kind: "execute", rawInput: { command: "rm -rf /" } })))
-      .toEqual({ outcome: "cancelled" })
+      .toEqual({ outcome: "selected", optionId: "perm-reject" })
     expect(bridge.calls).toHaveLength(2)
   })
 
@@ -643,7 +644,7 @@ describe("permission-gates: sequential boundary then action (REQ-NDEL-06)", () =
 
     await waitFor(() => bridge.calls.length === 2, "the mutated ask's own card")
     driver.hostPermissionReply({ requestID: bridge.calls[1]!.id, reply: "reject" })
-    expect(await mutated).toEqual({ outcome: "cancelled" })
+    expect(await mutated).toEqual({ outcome: "selected", optionId: "perm-reject" })
   })
 
   test("a title-only mutation under the same toolCallId still re-gates — the digest covers every gated field, not just rawInput", async () => {
@@ -1020,7 +1021,7 @@ describe("dialect-operands: toolFacts decoding feeds both gates", () => {
     await bindChild(driver, antigravityProfile)
 
     const outcome = await ask(captured.events, foreignAsk(FOREIGN, "call-pascal", { kind: "write", rawInput: { TargetFile: "/etc/hosts" } }))
-    expect(outcome).toEqual({ outcome: "cancelled" })
+    expect(outcome).toEqual({ outcome: "selected", optionId: "perm-reject" })
     expect(bridge.calls).toHaveLength(1)
     expect(bridge.calls[0]?.action).toBe("external_directory")
     expect(bridge.calls[0]?.resources).toEqual(["/etc/*"])
@@ -2786,7 +2787,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     ])
   })
 
-  test("Tool.Error (Permission.BlockedError / Permission.CorrectedError) returns verbatim message on wire without aborting turn, whereas plain Permission.DeclinedError cancels only the active foreign turn", async () => {
+  test("Tool.Error (Permission.BlockedError / Permission.CorrectedError) and plain Permission.DeclinedError both reject only that single fs/* call without aborting the turn", async () => {
     const dir = externalDir("nbr08-errors-cwd-")
     const log = join(dir, "wire.ndjson")
     const env = { ...process.env, FAKE_ACP_LOG: log, FAKE_ACP_DIALECT: "devin", FAKE_ACP_INITIAL_MODE: "normal" }
@@ -2858,13 +2859,16 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     expect(existsSync(forbiddenFile)).toBe(false)
     expect(countWireMethod(log, "in", "session/cancel")).toBe(0)
 
-    // Turn 2: plain Permission.DeclinedError aborts the active foreign turn via
-    // session/cancel and never touches disk or the second chained operation.
+    // Turn 2: plain Permission.DeclinedError rejects ONLY that single fs/* call
+    // with zero session/cancel and never touches disk, letting `next` succeed.
     const turn2Spec = {
       op: "write" as const,
       path: declineFile,
       content: "never-written",
-      holdAfterMs: 5000,
+      next: {
+        op: "read" as const,
+        path: allowedFile,
+      },
     }
     const turn2 = await collectStream(
       await driver.doStream(
@@ -2876,9 +2880,11 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
         ),
       ),
     )
+    expect(turn2.error).toBeUndefined()
     expect(existsSync(declineFile)).toBe(false)
-    expect(countWireMethod(log, "in", "session/cancel")).toBe(1)
-    expect(turn2.text).toContain("ND-FS-CANCELLED")
+    expect(countWireMethod(log, "in", "session/cancel")).toBe(0)
+    expect(turn2.text).toContain("ND-FS-ERR(-32000): Permission declined by user")
+    expect(turn2.text).toContain("ND-FS-OK(read): allowed-after-feedback")
   })
 
   test("turn ownership: pre-turn fs/* during session/new or session/load, unknown/sibling sessionId, and cancelled+rebound turns are refused with zero disk I/O", async () => {
@@ -3335,12 +3341,12 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
       await bindChild(driver, profile)
 
       const outcome = await ask(captured.events, foreignAsk(FOREIGN, "call-deny-all", { kind: "edit", rawInput: { path: "src/acp.ts" } }))
-      expect(outcome).toEqual({ outcome: "cancelled" })
+      expect(outcome).toEqual({ outcome: "selected", optionId: "perm-reject" })
       // The configured deny decides at the host — one create, no card.
       expect(bridge.calls).toHaveLength(1)
       expect(journal.filter((e) => e.event === "create" && e.kind === "asked")).toHaveLength(0)
       expect(outcomeRows(journal)).toHaveLength(1)
-      expect(outcomeRows(journal)[0]).toMatchObject({ outcome: "cancelled", reason: "host-deny" })
+      expect(outcomeRows(journal)[0]).toMatchObject({ outcome: "selected", optionId: "perm-reject", reason: "host-deny" })
       const message = String(outcomeRows(journal)[0]?.message)
       expect(message).toContain(profile.id)
       expect(message).toContain("call-deny-all")
@@ -3349,7 +3355,7 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
 
       // A redelivery replays the settled refusal — never a second decision.
       expect(await ask(captured.events, foreignAsk(FOREIGN, "call-deny-all", { kind: "edit", rawInput: { path: "src/acp.ts" } })))
-        .toEqual({ outcome: "cancelled" })
+        .toEqual({ outcome: "selected", optionId: "perm-reject" })
       expect(bridge.calls).toHaveLength(1)
       expect(journal.filter((e) => e.event === "replayed")).toHaveLength(1)
     })
@@ -3396,7 +3402,7 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
     expect(bridge.calls.map((call) => call.action)).toEqual(["external_directory", "edit"])
   })
 
-  test("sensitive anchors are never authorized by the floor — .env and .git refuse named on both read and edit", async () => {
+  test("sensitive anchors are never authorized by the floor — .env and .git ask interactively with save suppressed on both read and edit", async () => {
     const mediator = createForeignPermissionMediator({ cwd: process.cwd() })
     const bridge = hostPipelineBridge({ mediator })
     const journal: Record<string, unknown>[] = []
@@ -3408,16 +3414,16 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
       ["call-anchor-nested-env", "read", "config/.env.local"],
       ["call-anchor-git", "edit", ".git/config"],
     ] as const) {
-      expect(await ask(captured.events, foreignAsk(FOREIGN, toolCall, { kind, rawInput: { path } }))).toEqual({ outcome: "cancelled" })
-      expect(outcomeRows(journal).at(-1)).toMatchObject({ outcome: "cancelled", reason: "protected-anchor" })
-      const message = String(outcomeRows(journal).at(-1)?.message)
-      expect(message).toContain(toolCall)
-      expect(message).toContain(kind)
-      expect(message).toContain(path)
+      const pending = ask(captured.events, foreignAsk(FOREIGN, toolCall, { kind, rawInput: { path } }))
+      await waitFor(() => bridge.calls.some((c) => c.metadata["devin.toolCallId"] === toolCall), `ask card for ${toolCall}`)
+      const card = bridge.calls.find((c) => c.metadata["devin.toolCallId"] === toolCall)
+      expect(card?.save).toBeUndefined()
+      driver.hostPermissionReply({ requestID: card!.id, reply: "reject" })
+      expect(await pending).toEqual({ outcome: "selected", optionId: "perm-reject" })
     }
-    // The hook denies inside the host pipeline — one create per ask, no cards.
+    // Protected anchors stay interactive (ask-first) with save suppressed.
     expect(bridge.calls).toHaveLength(3)
-    expect(journal.filter((e) => e.event === "create" && e.kind === "asked")).toHaveLength(0)
+    expect(journal.filter((e) => e.event === "create" && e.kind === "asked")).toHaveLength(3)
     expect(mediator.size()).toBe(0)
   })
 
@@ -3449,8 +3455,8 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
     await bindChild(driver)
 
     expect(await ask(captured.events, foreignAsk(FOREIGN, "call-narrow-denied", { kind: "edit", rawInput: { path: "secret/key.pem" } })))
-      .toEqual({ outcome: "cancelled" })
-    expect(outcomeRows(journal).at(-1)).toMatchObject({ outcome: "cancelled", reason: "host-deny" })
+      .toEqual({ outcome: "selected", optionId: "perm-reject" })
+    expect(outcomeRows(journal).at(-1)).toMatchObject({ outcome: "selected", optionId: "perm-reject", reason: "host-deny" })
 
     // The same ruleset is silent about src/**, so the floor answers there.
     expect(await ask(captured.events, foreignAsk(FOREIGN, "call-narrow-floored", { kind: "edit", rawInput: { path: "src/acp.ts" } })))
@@ -3508,7 +3514,7 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
     await waitFor(() => bridge.calls.length === 1, "the explicit-ask card")
     expect(bridge.calls.map((call) => [call.action, call.resources])).toEqual([["edit", ["docs/guide.md"]]])
     driver.hostPermissionReply({ requestID: bridge.calls[0]!.id, reply: "reject" })
-    expect(await pending).toEqual({ outcome: "cancelled" })
+    expect(await pending).toEqual({ outcome: "selected", optionId: "perm-reject" })
   })
 
   test("a decided host allow names the host rule that won, not the project subtree floor", async () => {
@@ -3704,7 +3710,7 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
     releaseHandshake!()
 
     // B's deny-gated payload can never stamp A's allow: each owns its verdict.
-    expect(await mutated).toEqual({ outcome: "cancelled" })
+    expect(await mutated).toEqual({ outcome: "selected", optionId: "perm-reject" })
     expect(await Promise.race([first.then(() => "resolved" as const), Bun.sleep(100).then(() => "hung" as const)])).toBe("resolved")
     expect(await first).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
     expect(bridge.calls).toHaveLength(2)
@@ -3712,7 +3718,7 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
 
     // B's own settlement owns the key — an identical-B redelivery replays ITS deny.
     expect(await ask(captured.events, foreignAsk(FOREIGN, "call-race", { kind: "execute", rawInput: { command: "rm -rf /" } })))
-      .toEqual({ outcome: "cancelled" })
+      .toEqual({ outcome: "selected", optionId: "perm-reject" })
     held.release()
   })
 
@@ -3803,12 +3809,12 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
     const pending = ask(captured.events, foreignAsk(FOREIGN, "call-nd-card-reject"))
     await waitFor(() => bridge.calls.length === 1, "the ask card")
     driver.hostPermissionReply({ requestID: bridge.calls[0]?.id ?? "", reply: "reject" })
-    expect(await pending).toEqual({ outcome: "cancelled" })
+    expect(await pending).toEqual({ outcome: "selected", optionId: "perm-reject" })
     held.release()
     const parts = await collect(result.stream)
 
     expect(noteDeltas(parts)).toHaveLength(0)
-    expect(outcomeRows(journal).at(-1)).toMatchObject({ outcome: "cancelled" })
+    expect(outcomeRows(journal).at(-1)).toMatchObject({ outcome: "selected", optionId: "perm-reject" })
     expect(outcomeRows(journal).at(-1)?.reason).toBeUndefined()
     expect(parts.at(-1)?.type).toBe("finish")
   })
@@ -3823,14 +3829,15 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
     )
     await waitFor(() => held.state.promptCalls === 1, "prompt in flight")
 
-    expect(await ask(captured.events, foreignAsk(FOREIGN, "call-nd-hostdeny"))).toEqual({ outcome: "cancelled" })
+    expect(await ask(captured.events, foreignAsk(FOREIGN, "call-nd-hostdeny"))).toEqual({ outcome: "selected", optionId: "perm-reject" })
     held.release()
     const parts = await collect(result.stream)
 
     expect(bridge.calls.map((call) => call.action)).toEqual(["shell"])
     const outcome = outcomeRows(journal).at(-1)
     expect(outcome).toMatchObject({
-      outcome: "cancelled",
+      outcome: "selected",
+      optionId: "perm-reject",
       reason: "host-deny",
       action: "shell",
       resources: ["nd-gated call-nd-hostdeny"],
@@ -4054,12 +4061,12 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
       )
       await waitFor(() => held.state.promptCalls === 1, "prompt in flight")
 
-      expect(await ask(captured.events, foreignAsk(FOREIGN, "call-nd40-deny"))).toEqual({ outcome: "cancelled" })
+      expect(await ask(captured.events, foreignAsk(FOREIGN, "call-nd40-deny"))).toEqual({ outcome: "selected", optionId: "perm-reject" })
 
       const routed = ask(captured.events, foreignAsk(FOREIGN, "call-nd40-reject"))
       await waitFor(() => bridge.calls.length === 2, "the reject card")
       driver.hostPermissionReply({ requestID: bridge.calls[1]?.id ?? "", reply: "reject" })
-      expect(await routed).toEqual({ outcome: "cancelled" })
+      expect(await routed).toEqual({ outcome: "selected", optionId: "perm-reject" })
 
       expect(await ask(captured.events, foreignAsk(FOREIGN, "call-nd40-post"))).toEqual({ outcome: "error", reason: "permission-unavailable", message: expect.any(String) })
 
@@ -4108,7 +4115,7 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
         )
         void collect(liveStream.stream).catch(() => {})
         await waitFor(() => held.state.promptCalls === 1, "active turn started")
-        expect(await ask(captured.events, foreignAsk(FOREIGN, "call-nd40-fb-deny"))).toEqual({ outcome: "cancelled" })
+        expect(await ask(captured.events, foreignAsk(FOREIGN, "call-nd40-fb-deny"))).toEqual({ outcome: "selected", optionId: "perm-reject" })
         expect(await ask(captured.events, foreignAsk(FOREIGN, "call-nd40-fb-post"))).toEqual({ outcome: "error", reason: "permission-unavailable", message: expect.any(String) })
         const lines = errors.join("\n")
         expect(lines).toContain('"event":"ask"')
@@ -4396,11 +4403,11 @@ describe("MH-45 broker: staged token, abort kill, and client-fs pairing", () => 
     held.release()
   })
 
-  test("native-fs: a protected anchor refuses at the host — .env is denied even on a bound turn", async () => {
-    const mediator = createForeignPermissionMediator({ cwd: process.cwd() })
+  test("native-fs: a protected anchor asks interactively with save suppressed — .env never auto-allows on a bound turn", async () => {
+    const dir = externalDir("nd-fs-anchor-")
+    const mediator = createForeignPermissionMediator({ cwd: dir })
     const bridge = hostPipelineBridge({ mediator })
     const held = heldTurn()
-    const dir = externalDir("nd-fs-anchor-")
     writeFileSync(join(dir, ".env"), "SECRET=1\n")
     const { driver, captured } = makeBridgeDriver({ store: memoryStore(), bridge, cwd: dir, spawnEngine: held.spawnEngine })
     await driver.doStream(
@@ -4408,8 +4415,12 @@ describe("MH-45 broker: staged token, abort kill, and client-fs pairing", () => 
     )
     await waitFor(() => held.state.promptCalls === 1, "prompt in flight")
 
-    await expect(captured.events!.onReadTextFile!({ sessionId: FOREIGN, path: join(dir, ".env"), line: null, limit: null }))
-      .rejects.toThrow(/Permission denied|anchor/)
+    const pending = captured.events!.onReadTextFile!({ sessionId: FOREIGN, path: join(dir, ".env"), line: null, limit: null })
+    await waitFor(() => bridge.calls.length === 1, "the protected-anchor ask card")
+    expect(bridge.calls[0]?.action).toBe("read")
+    expect(bridge.calls[0]?.save).toBeUndefined()
+    driver.hostPermissionReply({ requestID: bridge.calls[0]!.id, reply: "reject" })
+    await expect(pending).rejects.toThrow(/Permission denied|declined/i)
     expect(mediator.size()).toBe(0)
     held.release()
   })
@@ -4605,14 +4616,14 @@ describe("MH-45: the permission floor folds on its bound platform across all fou
       }
     })
 
-    test(`${target}: reads stay global while protected anchors refuse on the bound platform's wildcard rules`, () => {
+    test(`${target}: reads stay global while protected anchors ask interactively on the bound platform's wildcard rules`, () => {
       expect(decideForeignPermission({ rules: [], floor, action: "read", resources: [outside] }))
         .toEqual({ effect: "allow", reason: "global-read" })
       expect(decideForeignPermission({ rules: [], floor, action: "read", resources: ["config/.env"] }))
-        .toEqual({ effect: "deny", reason: "protected-anchor" })
+        .toEqual({ effect: "ask", reason: "protected-anchor" })
       // `**/.env` vs a differently-cased `.ENV`: win32 folds, POSIX stays exact.
       expect(decideForeignPermission({ rules: [], floor, action: "read", resources: ["config/.ENV"] }))
-        .toEqual(win ? { effect: "deny", reason: "protected-anchor" } : { effect: "allow", reason: "global-read" })
+        .toEqual(win ? { effect: "ask", reason: "protected-anchor" } : { effect: "allow", reason: "global-read" })
     })
 
     test(`${target}: explicit rules keep host last-match precedence — the floor never widens into a deny`, () => {
@@ -4780,8 +4791,8 @@ describe("ND-43: the wire-error sentinel for mediation outages (REQ-NDEL-06)", (
     expect(await pending).toEqual({ outcome: "error", reason: "replies-dropped", message: expect.any(String) })
   })
 
-  test("a reached verdict and a lifecycle settle keep {outcome:'cancelled'} — the outage class is the only error", async () => {
-    // A host-decided deny is a reached verdict — deny-equivalent cancelled.
+  test("a reached verdict selects reject_once and a lifecycle settle keeps {outcome:'cancelled'} — the outage class is the only error", async () => {
+    // A host-decided deny is a reached verdict — selects peer's reject_once when offered.
     const denyJournal: Record<string, unknown>[] = []
     const { driver: denyDriver, captured: denyCaptured } = makeBridgeDriver({
       store: memoryStore(),
@@ -4789,8 +4800,8 @@ describe("ND-43: the wire-error sentinel for mediation outages (REQ-NDEL-06)", (
       journal: (e) => denyJournal.push(e),
     })
     await bindChild(denyDriver)
-    expect(await ask(denyCaptured.events, foreignAsk(FOREIGN, "call-nd43-deny"))).toEqual({ outcome: "cancelled" })
-    expect(outcomeRows(denyJournal).at(-1)).toMatchObject({ outcome: "cancelled", reason: "host-deny" })
+    expect(await ask(denyCaptured.events, foreignAsk(FOREIGN, "call-nd43-deny"))).toEqual({ outcome: "selected", optionId: "perm-reject" })
+    expect(outcomeRows(denyJournal).at(-1)).toMatchObject({ outcome: "selected", optionId: "perm-reject", reason: "host-deny" })
 
     // Driver close on a pending card is the lifecycle settle — cancelled.
     const mediator = createForeignPermissionMediator({ cwd: process.cwd() })
@@ -4894,7 +4905,7 @@ describe("permission-gates: channel-leg cause restoration (ND-53)", () => {
     ensureChannel = adoptChannel(driver, {
       resolveEndpoint: async () => ({
         url: "http://127.0.0.1:4319",
-        auth: { type: "basic", username: "nd-user", password: "nd-pass-s3cret" },
+        auth: { type: "basic", username: "nd-user", password: testToken("nd-pass", "-s3cret") },
       }),
       fetch: failingFetch,
       journal: () => {},
@@ -5403,7 +5414,7 @@ describe("Phase 3D Unit 1.5a: validated URL/MCP gate splitting and external_dire
     })
     await bindChild(driver, antigravityProfile)
 
-    // 1. Validated MCP ask (PascalCase) -> antigravity-mcp with ["<server>/<tool>"].
+    // 1. Validated MCP ask (PascalCase) -> native OpenCode `<server>_<tool>` action with ["<server>/<tool>"].
     const mcpOutcome = await ask(captured.events, {
       sessionId: FOREIGN,
       toolCall: {
@@ -5415,7 +5426,7 @@ describe("Phase 3D Unit 1.5a: validated URL/MCP gate splitting and external_dire
       options: [{ optionId: "perm-allow-once", name: "Allow once", kind: "allow_once" }],
     })
     expect(mcpOutcome).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
-    expect(bridge.calls[0]).toMatchObject({ action: "antigravity-mcp", resources: ["context7/query-docs"] })
+    expect(bridge.calls[0]).toMatchObject({ action: "context7_query-docs", resources: ["context7/query-docs"] })
 
     // 2. Validated URL ask (PascalCase) -> webfetch with [url].
     const urlOutcome = await ask(captured.events, {
@@ -5456,7 +5467,7 @@ describe("Phase 3D Unit 1.5a: validated URL/MCP gate splitting and external_dire
     })
     expect(bridge.calls[3]).toMatchObject({ action: "antigravity-other", resources: ["mcp github/delete_repo"] })
 
-    // 4. Escaping path + validated MCP fact runs external_directory FIRST before antigravity-mcp.
+    // 4. Escaping path + validated MCP fact runs external_directory FIRST before native `<server>_<tool>`.
     await ask(captured.events, {
       sessionId: FOREIGN,
       toolCall: {
@@ -5469,8 +5480,30 @@ describe("Phase 3D Unit 1.5a: validated URL/MCP gate splitting and external_dire
     })
     expect(bridge.calls.slice(4).map((c) => [c.action, c.resources])).toEqual([
       ["external_directory", ["/outside-dir/*"]],
-      ["antigravity-mcp", ["filesystem/export"]],
+      ["filesystem_export", ["filesystem/export"]],
     ])
+
+    // 5. Real Antigravity `call_mcp_tool` emits kind='execute' with PascalCase ServerName/ToolName and nested Arguments.
+    const agyExecuteMcpOutcome = await ask(captured.events, {
+      sessionId: FOREIGN,
+      toolCall: {
+        toolCallId: "call-agy-exec-mcp",
+        title: "MCP Tool opencode_subagent",
+        kind: "execute",
+        rawInput: {
+          ServerName: "opencode-bridge",
+          ToolName: "opencode_subagent",
+          Arguments: { agent: "researcher", prompt: "Inspect" },
+        },
+      },
+      options: [{ optionId: "perm-allow-once", name: "Allow once", kind: "allow_once" }],
+    })
+    expect(agyExecuteMcpOutcome).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    expect(bridge.calls[6]).toMatchObject({
+      action: "opencode-bridge_opencode_subagent",
+      resources: ["opencode-bridge/opencode_subagent"],
+      save: ["opencode-bridge/opencode_subagent"],
+    })
   })
 })
 
@@ -5976,7 +6009,7 @@ describe("Phase 3D Unit 1.5d: preemptTurn, stream abort, driver close, early-can
     expect(await ask(
       cDecline.events,
       foreignAsk(FOREIGN, "call-user-decline", { kind: "other", rawInput: { Url: "https://example.test/decline" } }),
-    )).toEqual({ outcome: "cancelled" })
+    )).toEqual({ outcome: "selected", optionId: "perm-reject" })
     const outcomeRow = journalRows.find((r) => r.event === "outcome" && r.toolCall === "call-user-decline")
     expect(outcomeRow?.reason).toBeUndefined()
 
@@ -6002,8 +6035,8 @@ describe("Phase 3D Unit 1.5d: preemptTurn, stream abort, driver close, early-can
     })
 
     // 4. Client-fs mediation via createHostPermissionBridge:
-    //    - user decline (Permission.DeclinedError) cancels the active foreign turn;
-    //    - feedback rejection (Tool.Error / CorrectedError) preserves feedback message without cancelling the turn.
+    //    - both user decline (Permission.DeclinedError) and feedback rejection (Tool.Error / CorrectedError)
+    //      reject ONLY that single fs/* call without cancelling the active foreign turn.
     let fsAssertMode: "corrected" | "declined" = "corrected"
     let resolveFsPrompt: ((v: { stopReason: string; text: string; thoughts: string }) => void) | undefined
     let cancelCount = 0
@@ -6066,7 +6099,8 @@ describe("Phase 3D Unit 1.5d: preemptTurn, stream abort, driver close, early-can
 
     fsAssertMode = "declined"
     await expect(onRead({ sessionId: FOREIGN, path: fsTarget })).rejects.toThrow(/Permission declined/i)
-    expect(cancelCount).toBe(1)
+    expect(cancelCount).toBe(0)
+    resolveFsPrompt?.({ stopReason: "end_turn", text: "after-decline", thoughts: "" })
     await fsDraining
   })
 })
@@ -6101,23 +6135,26 @@ describe("Phase 3D Remediation Unit 1.5: operand refusal, wildcard-safe save, pr
       foreignAsk(FOREIGN, "bad-url-js", { kind: "fetch", rawInput: { Url: "javascript:alert(1)" } }),
       foreignAsk(FOREIGN, "bad-mcp-star", { kind: "other", rawInput: { ServerName: "bad*srv", ToolName: "run" } }),
       foreignAsk(FOREIGN, "bad-mcp-slash", { kind: "other", rawInput: { ServerName: "srv", ToolName: "a\\b" } }),
-      foreignAsk(FOREIGN, "bad-mcp-orphan", { kind: "other", rawInput: { ToolName: "only_tool" } }),
     ]
     for (const req of malformedCases) {
-      expect(await ask(captured.events, req)).toEqual({ outcome: "cancelled" })
+      expect(await ask(captured.events, req)).toEqual({ outcome: "selected", optionId: "perm-reject" })
     }
     expect(bridge.calls).toHaveLength(0)
     expect(journal.filter((r) => r.event === "refuse" && r.reason === "malformed-operand")).toHaveLength(malformedCases.length)
 
-    // Missing fetch operand degrades to interactive ask-unsaveable (save: undefined, forceAsk: true), never silent cancel.
+    // Non-injection missing/orphan operands degrade to interactive ask-unsaveable (save: undefined, forceAsk: true), never silent cancel.
     const stagedFetch: Array<{ readonly forceAsk?: boolean; readonly op: string }> = []
     stageObserver = (entry) => {
       stagedFetch.push({ forceAsk: entry.forceAsk, op: entry.op })
     }
-    expect(await ask(captured.events, foreignAsk(FOREIGN, "bad-fetch-empty", { kind: "fetch", rawInput: {} })))
-      .toEqual({ outcome: "selected", optionId: "perm-allow-once" })
-    expect(bridge.calls.at(-1)?.save).toBeUndefined()
-    expect(stagedFetch.at(-1)).toEqual({ forceAsk: true, op: "other" })
+    for (const req of [
+      foreignAsk(FOREIGN, "bad-mcp-orphan", { kind: "other", rawInput: { ToolName: "only_tool" } }),
+      foreignAsk(FOREIGN, "bad-fetch-empty", { kind: "fetch", rawInput: {} }),
+    ]) {
+      expect(await ask(captured.events, req)).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+      expect(bridge.calls.at(-1)?.save).toBeUndefined()
+      expect(stagedFetch.at(-1)).toEqual({ forceAsk: true, op: "other" })
+    }
     bridge.calls.length = 0
     stageObserver = undefined
 
@@ -6172,30 +6209,30 @@ describe("Phase 3D Remediation Unit 1.5: operand refusal, wildcard-safe save, pr
       foreignAsk(FOREIGN, "bad-conflict-path", { kind: "read", rawInput: { path: "src/a.ts", file_path: "src/b.ts" } }),
       foreignAsk(FOREIGN, "bad-conflict-pascal", { kind: "read", rawInput: { Path: "src/a.ts", TargetFile: "/etc/passwd" } }),
       foreignAsk(FOREIGN, "bad-conflict-cmd", { kind: "execute", rawInput: { command: "echo ok", CommandLine: "rm -rf /" } }),
-      foreignAsk(FOREIGN, "bad-raw-json", { kind: "read", rawInput: "{bad" }),
-      foreignAsk(FOREIGN, "bad-raw-array-str", { kind: "read", rawInput: "[]" }),
-      foreignAsk(FOREIGN, "bad-raw-array", { kind: "read", rawInput: [] as unknown as Record<string, unknown> }),
       wireAsk(FOREIGN, "bad-loc-row", { kind: "read", rawInput: {} }, { locations: [{ path: 123 as unknown as string }] }),
       wireAsk(FOREIGN, "bad-diff-block", { kind: "edit", rawInput: {} }, { content: [{ type: "diff", path: "", newText: "x" }] }),
       wireAsk(FOREIGN, "bad-diff-newtext", { kind: "edit", rawInput: {} }, { content: [{ type: "diff", path: "src/a.ts" }] }),
       wireAsk(FOREIGN, "bad-content-nonobj", { kind: "edit", rawInput: {} }, { content: ["bad"] }),
-      foreignAsk(FOREIGN, "bad-blank-cmd", { kind: "execute", rawInput: { CommandLine: "   " } }),
       foreignAsk(FOREIGN, "bad-ctrl-cmd", { kind: "execute", rawInput: { CommandLine: "echo\x07ok" } }),
       foreignAsk(FOREIGN, "bad-ctrl-pattern", { kind: "search", rawInput: { pattern: "foo\nbar" } }),
-      foreignAsk(FOREIGN, "bad-blank-query", { kind: "search", rawInput: { query: "   " } }),
     ]
     for (const req of malformedCases) {
-      expect(await ask(captured.events, req)).toEqual({ outcome: "cancelled" })
+      expect(await ask(captured.events, req)).toEqual({ outcome: "selected", optionId: "perm-reject" })
     }
     expect(bridge.calls).toHaveLength(0)
     expect(journal.filter((r) => r.event === "refuse" && r.reason === "malformed-operand")).toHaveLength(malformedCases.length)
 
-    // Missing operands on native kinds degrade to interactive ask-unsaveable (op: "other", save: undefined, forceAsk: true).
+    // Missing or non-injection malformed operands degrade to interactive ask-unsaveable (op: "other", save: undefined, forceAsk: true).
     const stagedMissing: Array<{ readonly forceAsk?: boolean; readonly op: string }> = []
     stageObserver = (entry) => {
       stagedMissing.push({ forceAsk: entry.forceAsk, op: entry.op })
     }
     const missingOperandCases: readonly PermissionRequestParams[] = [
+      foreignAsk(FOREIGN, "bad-raw-json", { kind: "read", rawInput: "{bad" }),
+      foreignAsk(FOREIGN, "bad-raw-array-str", { kind: "read", rawInput: "[]" }),
+      foreignAsk(FOREIGN, "bad-raw-array", { kind: "read", rawInput: [] as unknown as Record<string, unknown> }),
+      foreignAsk(FOREIGN, "bad-blank-cmd", { kind: "execute", rawInput: { CommandLine: "   " } }),
+      foreignAsk(FOREIGN, "bad-blank-query", { kind: "search", rawInput: { query: "   " } }),
       foreignAsk(FOREIGN, "bad-missing-exec", { kind: "execute", title: "Run shell", rawInput: { path: "src/a.ts" } }),
       foreignAsk(FOREIGN, "bad-missing-read", { kind: "read", title: "Read file", rawInput: {} }),
       foreignAsk(FOREIGN, "bad-missing-edit", { kind: "edit", title: "Edit file", rawInput: {} }),

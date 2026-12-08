@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto"
 import { standardDialect, type SessionUpdate } from "../../acp"
+import { FOREIGN_ASK_TOKEN_META } from "../foreign-permission"
 import { createNativeFsMediator, defaultFsIo } from "../native-fs"
-import { foreignEffectVerdict, NATIVE_NON_SPLIT_KINDS } from "../../core/permission-policy"
+import { decideProtectedAnchor, foreignEffectVerdict } from "../../core/permission-policy"
 import { createToolBridge, guardHarnessHost, HostCallbackRefused } from "../../core/tool-bridge"
 import { translateV1SessionUpdate } from "../../protocol/v1-translator"
 import type { CopilotSessionEvent } from "../../wire-dialect"
@@ -8,6 +10,7 @@ import type { NativeDelegationEvents } from "../provider-types"
 import { recordCatalogObservation } from "./catalog-evidence"
 import { learnConfigUpdate, emptySessionCatalog, noteModeObservation } from "./catalog-state"
 import { subagentTrackerFor } from "./foreign-subagents"
+import { releaseHostCard } from "./permission-outcomes"
 import { bridgePermission } from "./permission-requests"
 import { resolveFsLiveTurn, fsAssertFor } from "./permissions-fs"
 import type { ProviderRuntime } from "./state"
@@ -234,9 +237,65 @@ export const buildEngineEvents = (runtime: ProviderRuntime): NativeDelegationEve
       if (rules === undefined) {
         return { kind: "deny", reason: `foreign session ${input.sessionId} carries no admitted scope` }
       }
-      // The armed verdict maps effective `ask` to a pre-action deny —
-      // ask is permission intent, never an allow (MH-27 Unit B, F2).
-      return foreignEffectVerdict(rules, input.action, input.resource)
+      const baseVerdict = foreignEffectVerdict(rules, input.action, input.resource)
+      const anchor = decideProtectedAnchor({ rules, floor: runtime.permissionFloor, action: input.action, resources: [input.resource] })
+      const verdict =
+        baseVerdict.kind === "deny"
+          ? baseVerdict
+          : anchor?.effect === "deny"
+            ? { kind: "deny" as const, reason: `protected anchor denies ${input.action} on ${input.resource}` }
+            : anchor?.effect === "ask"
+              ? { kind: "ask" as const, reason: `protected anchor asks for ${input.action} on ${input.resource}` }
+              : baseVerdict
+      if (verdict.kind !== "ask") return verdict
+      const bridge = runtime.options.permissionBridge
+      const live = runtime.activeForeignTurns.get(routedSessionId)
+      if (runtime.closeStarted || bridge === undefined || live === undefined || live.signal?.aborted) {
+        return { kind: "deny", reason: `${verdict.reason} — no active host permission bridge/turn available` }
+      }
+      const gateId = `per_fe_${randomUUID().slice(0, 16)}`
+      const op = input.action === "read" ? "read" : input.action === "edit" ? "write" : "other"
+      let cardReleased = false
+      const releaseCardOnce = (): void => {
+        if (cardReleased) return
+        cardReleased = true
+        releaseHostCard(runtime, live.nativeSessionID, gateId)
+      }
+      live.signal?.addEventListener("abort", releaseCardOnce, { once: true })
+      const token = bridge.stage?.({
+        sessionID: live.nativeSessionID,
+        ...(live.agent === undefined ? {} : { agent: live.agent }),
+        action: input.action,
+        resources: [input.resource],
+        op,
+        rules,
+        ...(anchor?.effect === "ask" ? { forceAsk: true } : {}),
+      })
+      try {
+        const res = await bridge.ask({
+          id: gateId,
+          sessionID: live.nativeSessionID,
+          ...(live.agent === undefined ? {} : { agent: live.agent }),
+          action: input.action,
+          resources: [input.resource],
+          metadata: {
+            [`${runtime.options.profile.observation.metaKey}.bridge`]: "native-delegation",
+            ...(token === undefined ? {} : { [FOREIGN_ASK_TOKEN_META]: token }),
+          },
+        })
+        if (res.kind === "asked") releaseCardOnce()
+        if (runtime.closeStarted || live.signal?.aborted) {
+          releaseCardOnce()
+          return { kind: "deny", reason: `${verdict.reason} — turn aborted or driver closed` }
+        }
+        if (res.kind === "decided" && res.effect === "allow") return { kind: "allow" }
+        return { kind: "deny", reason: (res.kind === "decided" ? res.feedback : undefined) ?? verdict.reason }
+      } catch {
+        return { kind: "deny", reason: verdict.reason }
+      } finally {
+        live.signal?.removeEventListener("abort", releaseCardOnce)
+        if (token !== undefined) bridge.unstage?.(token)
+      }
     },
     onUpdate: (sessionId, update, meta) => {
       const subRoute = runtime.subagentSessionToParent.get(sessionId)
@@ -288,12 +347,10 @@ export const buildEngineEvents = (runtime: ProviderRuntime): NativeDelegationEve
           const rawKind = typeof update.kind === "string" && update.kind.length > 0 ? update.kind.toLowerCase() : undefined
           const priorKind = bridge.kindOf?.(update.toolCallId)
           const effectiveKind = rawKind ?? (typeof priorKind === "string" && priorKind.length > 0 ? priorKind.toLowerCase() : undefined)
-          const isProtectedKind =
-            effectiveKind !== undefined &&
-            effectiveKind !== "read" &&
-            (effectiveKind === "fetch" || NATIVE_NON_SPLIT_KINDS.has(effectiveKind))
-          if ((hint.mcpServer !== undefined || hint.mcpTool !== undefined) && !isProtectedKind) {
-            const dialect = runtime.options.profile.dialect
+          const dialect = runtime.options.profile.dialect
+          const conflictingNativeRole =
+            effectiveMeta.toolName !== undefined && dialect.toolRole?.(effectiveMeta.toolName) !== undefined
+          if ((hint.mcpServer !== undefined || hint.mcpTool !== undefined) && !conflictingNativeRole) {
             const existingFacts =
               (dialect.toolFacts ?? standardDialect.toolFacts)?.({
                 ...(effectiveMeta.toolName === undefined ? {} : { name: effectiveMeta.toolName }),
@@ -329,14 +386,15 @@ export const buildEngineEvents = (runtime: ProviderRuntime): NativeDelegationEve
           }
         }
       }
+      const eventSession = runtime.enginePool.slotForForeign(sessionId)?.session ?? runtime.session
       const identifiedPlan = effectiveUpdate.sessionUpdate === "plan_update" || effectiveUpdate.sessionUpdate === "plan_removed"
-      const planNegotiated = runtime.session?.capabilities?.clientCapabilities?.plan === true
+      const planNegotiated = eventSession?.capabilities?.clientCapabilities?.plan === true
       const translated = identifiedPlan && !planNegotiated ? undefined : translateV1SessionUpdate(effectiveUpdate)
       const projection = translated?.kind === "translated" ? bridge.observe(translated.update) : undefined
       if (subRoute === undefined) {
         if (effectiveUpdate.sessionUpdate === "config_option_update") {
           learnConfigUpdate(runtime, sessionId, effectiveUpdate.configOptions)
-          recordCatalogObservation(runtime, "config_option_update", runtime.session, sessionId, runtime.foreignToChild.get(sessionId), effectiveUpdate, new Date().toISOString())
+          recordCatalogObservation(runtime, "config_option_update", eventSession, sessionId, runtime.foreignToChild.get(sessionId), effectiveUpdate, new Date().toISOString())
         }
         if (effectiveUpdate.sessionUpdate === "current_mode_update" && typeof effectiveUpdate.currentModeId === "string") {
           const catalog = runtime.sessionCatalogs.get(sessionId)

@@ -334,7 +334,7 @@ export const reconcileAmbiguous = async (
     authorizeServing = preGate.authorizeServingSession ?? authorizeServing
   }
   pinnedLaunch ??= resolvePinnedArtifactLaunch(runtime, binding.harnessPolicy)
-  const connecting = ensureSession(runtime, retry, pinnedLaunch, preparedLaunch, binding.accountId)
+  const connecting = ensureSession(runtime, retry, pinnedLaunch, preparedLaunch, binding.accountId, binding.childSessionID)
   let session = retry === undefined ? await connecting : await interruptible(connecting, retry.signal)
   const refused = harnessPolicyArtifactRefusal(runtime.options.profile.id, binding.harnessPolicy, session.provenance)
   if (refused !== undefined) return paused(refused.reason, { message: refused.message })
@@ -346,16 +346,17 @@ export const reconcileAmbiguous = async (
   }
   const replayed: SessionUpdate[] = []
   const hostSessionId = key.startsWith(PENDING_SWITCH_PREFIX) ? key : binding.childSessionID
-  runtime.attached.delete(binding.foreignSessionID)
+  runtime.enginePool.detachForeign(binding.foreignSessionID)
   const resumeWithRetry = async (
     targetHost: string,
     sid: string,
     cwd: string,
     resumeInput?: { readonly mcpServers?: readonly import("../../acp").McpServerEntry[]; readonly systemPrompt?: string },
   ) => {
-    const doResume = async () =>
-      unwrapBridge(
-        await runtime.sessionBridge!.resumeSession({
+    const doResume = async () => {
+      const slot = runtime.enginePool.slotForSession(session) ?? runtime.enginePool.peekSlot(binding.accountId)
+      return unwrapBridge(
+        await (slot?.sessionBridge ?? runtime.sessionBridge)!.resumeSession({
           hostSessionId: targetHost,
           cwd,
           request: {
@@ -367,12 +368,13 @@ export const reconcileAmbiguous = async (
           ...(resumeInput === undefined ? {} : { input: resumeInput }),
         }),
       )
+    }
     return retry === undefined
       ? doResume()
       : retry.operation(
           "load",
           async () => {
-            session = await interruptible(ensureSession(runtime, retry, pinnedLaunch, undefined, binding.accountId), retry.signal)
+            session = await interruptible(ensureSession(runtime, retry, pinnedLaunch, undefined, binding.accountId, binding.childSessionID), retry.signal)
             const innerRefused = harnessPolicyArtifactRefusal(runtime.options.profile.id, binding.harnessPolicy, session.provenance)
             if (innerRefused !== undefined) throw new ArtifactDriftRefusal(innerRefused.message, "artifact-identity-drift")
             authorizeServing?.(session)
@@ -406,12 +408,12 @@ export const reconcileAmbiguous = async (
     },
   })
   if (attached.kind === "replay-rejected") {
-    runtime.attached.delete(binding.foreignSessionID)
+    runtime.enginePool.detachForeign(binding.foreignSessionID)
     await closeSessionMcpBridge(runtime, hostSessionId)
     return paused(attached.reason)
   }
   if (attached.kind === "rotate-fresh") {
-    runtime.attached.delete(binding.foreignSessionID)
+    runtime.enginePool.detachForeign(binding.foreignSessionID)
     await closeSessionMcpBridge(runtime, hostSessionId)
     return { kind: "fresh-fallback", reason: attached.reason }
   }
@@ -426,12 +428,12 @@ export const reconcileAmbiguous = async (
     return paused("load-failed", { message: error instanceof Error ? error.message : String(error) })
   }
   if (attached.verdict?.kind === "refused") {
-    runtime.attached.delete(binding.foreignSessionID)
+    runtime.enginePool.detachForeign(binding.foreignSessionID)
     await closeSessionMcpBridge(runtime, hostSessionId)
     return paused("settings-refused")
   }
   if (attached.verdict?.kind === "unconfirmed") {
-    runtime.attached.delete(binding.foreignSessionID)
+    runtime.enginePool.detachForeign(binding.foreignSessionID)
     await closeSessionMcpBridge(runtime, hostSessionId)
   }
   // Continuity: a verified echo plus an inspectable replayed tail settles the

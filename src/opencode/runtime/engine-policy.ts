@@ -19,6 +19,7 @@ import {
 import { type PreparedEngineLaunch, markPinnedArtifactLaunch, resolveLiveEngineFsCoverage } from "../../engine-launch"
 import type { HarnessProfile } from "../../harness-profile"
 import type { CanonicalHarnessSession, NativeCreationLaunch, OwnedTrajectoryBinding } from "../provider-types"
+import type { EnginePoolSlot } from "./engine-pool"
 import { journal } from "./journal"
 import type { ProviderRuntime } from "./state"
 
@@ -228,45 +229,67 @@ export const resolvePinnedArtifactLaunch = (
 export const isPinnedEngineMismatch = (
   runtime: ProviderRuntime,
   launch?: NativeCreationLaunch,
+  requestedAccountId?: string,
 ): boolean => {
-  if (runtime.session === undefined) return false
+  const slot = runtime.enginePool.peekSlot(requestedAccountId)
+  if (slot?.session === undefined) return false
   if (launch?.identity !== undefined) {
-    return !sameArtifactIdentity(runtime.session.provenance?.identity, launch.identity)
+    return !sameArtifactIdentity(slot.session.provenance?.identity, launch.identity)
   }
-  return runtime.sessionPinnedArtifact !== undefined
+  return slot.sessionPinnedArtifact !== undefined
 }
 
-export const noOtherExecuting = (runtime: ProviderRuntime): boolean =>
-  runtime.inFlight.size <= 1 &&
-  [...runtime.inFlight.values()].every((claimEntry) => claimEntry.phase === "admission") &&
-  runtime.pendingByRequest.size === 0
+export const isSlotBusy = (
+  runtime: ProviderRuntime,
+  slot: EnginePoolSlot,
+  ignoreAdmittingChildSessionID?: string,
+): boolean => {
+  for (const [foreignId] of runtime.activeForeignTurns.entries()) {
+    const ownerSlot = runtime.enginePool.slotForForeign(foreignId)
+    if (ownerSlot === slot || (ownerSlot === undefined && runtime.sessionAccountIds.get(foreignId) === slot.accountId)) {
+      return true
+    }
+  }
+  for (const pending of runtime.pendingByRequest.values()) {
+    const ownerSlot = runtime.enginePool.slotForForeign(pending.foreignSessionID)
+    if (ownerSlot === slot || (ownerSlot === undefined && runtime.sessionAccountIds.get(pending.foreignSessionID) === slot.accountId)) {
+      return true
+    }
+  }
+  for (const [childId, claim] of runtime.inFlight.entries()) {
+    if (childId === ignoreAdmittingChildSessionID && claim.phase === "admission") continue
+    if (runtime.admissionAccountIds.has(childId)) {
+      if (runtime.admissionAccountIds.get(childId) === slot.accountId) return true
+    } else if (runtime.enginePool.liveSlots().length <= 1) {
+      return true
+    }
+  }
+  return false
+}
 
 export const resolveAdmissionCoverage = (
   runtime: ProviderRuntime,
   pinnedLaunch?: NativeCreationLaunch,
   requestedAccountId?: string,
+  childSessionID?: string,
 ): {
   readonly preparedLaunch?: PreparedEngineLaunch
   readonly effectiveCoverage?: NativeForeignCoverage
 } => {
-  const canRecycle = noOtherExecuting(runtime)
-  const pinnedArtifactMismatch = isPinnedEngineMismatch(runtime, pinnedLaunch)
-  const accountMismatch =
-    runtime.session !== undefined &&
-    (requestedAccountId ?? undefined) !== (runtime.boundAccountId ?? undefined)
-  if (runtime.session !== undefined && runtime.session.alive && (pinnedArtifactMismatch || accountMismatch) && !canRecycle) {
+  const slot = runtime.enginePool.peekSlot(requestedAccountId)
+  const canRecycle = slot === undefined ? true : !isSlotBusy(runtime, slot, childSessionID)
+  const pinnedArtifactMismatch = isPinnedEngineMismatch(runtime, pinnedLaunch, requestedAccountId)
+  if (slot?.session !== undefined && slot.session.alive && pinnedArtifactMismatch && !canRecycle) {
     throw new TrajectoryAdmissionRefusal(
-      accountMismatch
-        ? `native delegation: ${runtime.options.profile.id} engine is busy serving account ${runtime.boundAccountId ?? "default"} and cannot satisfy account ${requestedAccountId ?? "default"} while another turn is active`
-        : `native delegation: ${runtime.options.profile.id} engine is busy serving a pinned artifact and cannot satisfy a mismatched request while another turn is active`,
-      accountMismatch ? "busy-account-engine" : "busy-pinned-engine",
+      `native delegation: ${runtime.options.profile.id} engine is busy serving a pinned artifact and cannot satisfy a mismatched request while another turn is active`,
+      "busy-pinned-engine",
     )
   }
   const willRecycleEngine =
-    runtime.session !== undefined &&
-    (runtime.pendingAuthRecycle || runtime.boundAuthEpoch < runtime.knownAuthEpoch || pinnedArtifactMismatch || accountMismatch) &&
+    slot?.session !== undefined &&
+    (slot.pendingAuthRecycle || slot.boundAuthEpoch < runtime.knownAuthEpoch || pinnedArtifactMismatch) &&
     canRecycle
-  const reusableEngine = runtime.session !== undefined && runtime.session.alive && !willRecycleEngine ? runtime.session : undefined
+  const reusableEngine = slot?.session !== undefined && slot.session.alive && !willRecycleEngine ? slot.session : undefined
   if (reusableEngine !== undefined) {
     if (runtime.options.prepareEngine !== undefined || runtime.options.fsTakeoverEvidence !== undefined) {
       return {

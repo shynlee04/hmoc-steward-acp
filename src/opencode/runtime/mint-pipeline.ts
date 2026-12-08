@@ -63,7 +63,7 @@ export const mintFreshTrajectoryPipeline = async (
     readonly bound: SessionBinding | undefined
     readonly parentage: Exclude<NativeSessionParentage, { kind: "unknown" }>
     readonly isSwitch: boolean
-    readonly switchCause: "harness" | "model" | "compaction" | "mode" | "role-tightened" | undefined
+    readonly switchCause: "harness" | "account-switch" | "model" | "compaction" | "mode" | "role-tightened" | undefined
     readonly foreignResume: boolean
     readonly pendingSwitchKey: string
     readonly targetKey: string

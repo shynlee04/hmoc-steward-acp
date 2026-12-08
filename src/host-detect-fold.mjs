@@ -133,9 +133,9 @@ export const RUNTIME_HARNESS_IDS = Object.freeze([
 // pin (PATH resolution may select another version than the observed one).
 export const DECLARED_ACP_VERSIONS = Object.freeze({
   antigravity: "1.4.3",
-  "claude-acp": "0.115.0",
+  "claude-acp": "0.115.1",
   cursor: "2026.12.04",
-  "github-copilot": "1.0.121",
+  "github-copilot": "1.0.122",
 })
 
 // Per-harness acp-binary resolution — the same launch contract the

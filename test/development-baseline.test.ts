@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, symlinkSync } from "node:fs"
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, symlinkSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
 import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
@@ -112,6 +112,49 @@ test("CLI rejects stale installed SDK even when the selected host matches the ma
   expect(result.text).toContain("bun install --frozen-lockfile")
 }, BASELINE_TIMEOUT_MS)
 
+test("CLI --deps-root reads installed packages and the default tsgo from an alternate tree while --root keeps lock and bundle authority", () => {
+  const f = fixture()
+  const deps = mkdtempSync(join(tmpdir(), "mh28-deps-root-"))
+  roots.push(deps)
+  cpSync(join(f.root, "node_modules"), join(deps, "node_modules"), { recursive: true })
+  mkdirSync(join(deps, "node_modules/.bin"), { recursive: true })
+  const depsTsgo = join(deps, "node_modules/.bin/tsgo")
+  writeFileSync(depsTsgo, `#!/bin/sh\necho 'Version ${f.manifest.runtime.tsgo}'\n`)
+  chmodSync(depsTsgo, 0o755)
+  writeFileSync(join(f.root, "node_modules/@opencode/plugin/package.json"), JSON.stringify({ name: "@opencode/plugin", version: "2.1.1" }))
+  const run = (extra: string[] = []) => {
+    const result = Bun.spawnSync([process.execPath, cli, "--root", f.root, "--host", f.host, "--agy", f.agy, "--devin", f.devin, "--acp", f.acp, "--json", ...extra], {
+      env: { ...process.env, BUN_ENV: "test" }, stdout: "pipe", stderr: "pipe", timeout: 15000,
+    })
+    return { exit: result.exitCode, text: result.stdout.toString(), error: result.stderr.toString() }
+  }
+
+  const stale = run()
+  expect(stale.exit).toBe(1)
+  expect(stale.text).toContain(`@opencode/plugin installed: expected ${f.manifest.dependencies["@opencode/plugin"]}, observed 2.1.1`)
+
+  const split = run(["--deps-root", deps])
+  expect(split.error).toBe("")
+  expect(split.exit).toBe(0)
+  expect(split.text).toContain('"status": "aligned"')
+  expect(split.text).toContain(`@opencode/plugin installed: expected ${f.manifest.dependencies["@opencode/plugin"]}, observed ${f.manifest.dependencies["@opencode/plugin"]}`)
+  expect(split.text).toContain(`tsgo runtime: expected Version ${f.manifest.runtime.tsgo}, observed Version ${f.manifest.runtime.tsgo}`)
+
+  const zod = join(f.root, ".agents/skills/stack-zod/SKILL.md")
+  const currentZod = readFileSync(zod, "utf8")
+  writeFileSync(zod, "**Pin:** `stack:zod` `version:4.5.4`\n")
+  const staleBundle = run(["--deps-root", deps])
+  expect(staleBundle.exit).toBe(1)
+  expect(staleBundle.text).toContain("stack-zod freshness: expected CURRENT, observed STALE")
+  writeFileSync(zod, currentZod)
+
+  const lock = join(f.root, "bun.lock")
+  writeFileSync(lock, readFileSync(lock, "utf8").replace("effect@4.1.0", "effect@4.0.0-rc.112"))
+  const staleLock = run(["--deps-root", deps])
+  expect(staleLock.exit).toBe(1)
+  expect(staleLock.text).toContain("effect locked: expected 4.1.0, observed 4.0.0-rc.112")
+}, BASELINE_TIMEOUT_MS)
+
 test("CLI accepts Bun JSONC trailing commas but rejects malformed lock syntax", () => {
   const f = fixture(), path = join(f.root, "bun.lock")
   const body = readFileSync(path, "utf8")
@@ -133,7 +176,7 @@ test("CLI rejects peer-floor and nested override drift against the approved mani
   expect(result.text).toContain("@opencode/theme/@opentui/core override")
 }, BASELINE_TIMEOUT_MS)
 
-test("approved dependency tuple is literal: OpenCode 2.4.5, OpenTUI 0.9.13, Bun 1.4.5, and unchanged peer floors", () => {
+test("approved dependency tuple is literal: OpenCode 2.4.6, OpenTUI 0.9.13, Bun 1.4.5, and unchanged peer floors", () => {
   const manifest = developmentBaselineSchema.parse(JSON.parse(readFileSync("scripts/development-baseline.json", "utf8")))
   const pkg = JSON.parse(readFileSync("package.json", "utf8")) as {
     dependencies?: Record<string, string>
@@ -141,11 +184,11 @@ test("approved dependency tuple is literal: OpenCode 2.4.5, OpenTUI 0.9.13, Bun 
     peerDependencies?: Record<string, string>
   }
   expect(manifest.runtime.bun).toBe("1.4.5")
-  expect(manifest.dependencies["@opencode/plugin"]).toBe("2.4.5")
+  expect(manifest.dependencies["@opencode/plugin"]).toBe("2.4.6")
   expect(manifest.dependencies["@opentui/core"]).toBe("0.9.13")
   expect(manifest.peerDeclarations["@opencode/plugin"]).toBe(">=2.1.4 <3")
   expect(manifest.peerDeclarations["@opentui/core"]).toBe(">=0.8.4")
-  expect(pkg.dependencies?.["@opencode/plugin"] ?? pkg.devDependencies?.["@opencode/plugin"]).toBe("2.4.5")
+  expect(pkg.dependencies?.["@opencode/plugin"] ?? pkg.devDependencies?.["@opencode/plugin"]).toBe("2.4.6")
   expect(pkg.peerDependencies?.["@opencode/plugin"]).toBe(">=2.1.4 <3")
   expect(pkg.peerDependencies?.["@opentui/core"]).toBe(">=0.8.4")
 }, BASELINE_TIMEOUT_MS)
@@ -160,7 +203,7 @@ test("CLI rejects an unapproved plugin version and peer floors against the liter
   writeFileSync(path, JSON.stringify(pkg))
   const result = f.run()
   expect(result.exit).toBe(1)
-  expect(result.text).toContain("@opencode/plugin installed: expected 2.4.5, observed 2.1.4")
+  expect(result.text).toContain("@opencode/plugin installed: expected 2.4.6, observed 2.1.4")
   expect(result.text).toContain("@opencode/plugin peer declaration: expected >=2.1.4 <3, observed >=2.1.4")
   expect(result.text).toContain("@opentui/core peer declaration: expected >=0.8.4, observed >=0.5.14")
 }, BASELINE_TIMEOUT_MS)

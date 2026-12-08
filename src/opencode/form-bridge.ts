@@ -89,7 +89,7 @@ const schemaToFormFields = (
   return [{ key: "response", type: "string", title: message !== "" ? message : "Response", required: true }]
 }
 
-// OpenCode v2.4.5 FormState:
+// OpenCode v2.4.6 FormState:
 //   { status: "pending" }
 //   | { status: "answered"; answer: FormAnswer }
 //   | { status: "cancelled"; message?: string }

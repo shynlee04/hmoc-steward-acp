@@ -199,7 +199,7 @@ export const recordCatalogObservation = (
     // the reader partitions the tail on, never a doc-inherited claim.
     harness: runtime.evidenceHarness,
     ...(session?.provenance === undefined ? {} : { acpBinary: session.provenance }),
-    authEpoch: runtime.boundAuthEpoch,
+    authEpoch: runtime.enginePool.slotForForeign(foreignSessionID)?.boundAuthEpoch ?? runtime.boundAuthEpoch,
     cwd: runtime.options.cwd,
     ...(model === undefined ? {} : { model }),
     ...(thinking === undefined ? {} : { thinking }),
@@ -218,8 +218,9 @@ export const recordCatalogObservation = (
 export const latestEvidenceClaim = async (runtime: ProviderRuntime, foreignSessionID: string, postWriteOnly: boolean, childSessionID: string): Promise<ForeignCurrentClaim | undefined> => {
   const doc = parseCatalogEvidence(await runtime.options.storage.get(catalogEvidenceKey(runtime.options.profile.id)).catch(() => undefined))
   if (doc === undefined) return undefined
-  const acpBinary = runtime.session?.provenance ?? doc.acpBinary
-  const authEpoch = runtime.session !== undefined ? runtime.boundAuthEpoch : (doc.authEpoch ?? runtime.knownAuthEpoch)
+  const owningSlot = runtime.enginePool.slotForForeign(foreignSessionID) ?? runtime.enginePool.currentSlot()
+  const acpBinary = owningSlot?.session?.provenance ?? doc.acpBinary
+  const authEpoch = owningSlot?.session !== undefined ? owningSlot.boundAuthEpoch : (doc.authEpoch ?? runtime.knownAuthEpoch)
   const inScopeRows = doc.updates.filter(
     (row) =>
       row.foreignSessionID === foreignSessionID &&

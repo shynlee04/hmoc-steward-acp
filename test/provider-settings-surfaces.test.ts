@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -47,6 +47,28 @@ const buildFreshGuiBundle = async (): Promise<string> => {
     naming: "gui-experimental.cjs",
   })
   return cachedFreshGuiBundlePath
+}
+
+const loadCjsBundleWithRequire = (
+  bundleSource: string,
+  customRequire: (id: string) => unknown,
+): { exports: unknown } => {
+  const loadDir = mkdtempSync(join(tmpdir(), "steward-gui-load-"))
+  try {
+    const wrapperPath = join(loadDir, "load-gui.cjs")
+    writeFileSync(
+      wrapperPath,
+      `module.exports = function(exports, require, module) {\n${bundleSource}\n};\n`,
+      "utf8",
+    )
+    const load: unknown = createRequire(wrapperPath)(wrapperPath)
+    if (typeof load !== "function") throw new Error("GUI bundle loader is not callable")
+    const cjsMod: { exports: unknown } = { exports: {} }
+    Reflect.apply(load, undefined, [cjsMod.exports, customRequire, cjsMod])
+    return cjsMod
+  } finally {
+    rmSync(loadDir, { recursive: true, force: true })
+  }
 }
 
 const sampleProviders = (): ProviderSummaryView[] => [
@@ -735,8 +757,7 @@ const mountGuiBundleHarness = async (options: {
     if (id === "@opencode/schema/rpc") return { Rpc: { define: (def: Record<string, unknown>) => def } }
     throw new Error(`Unexpected external in GUI test: ${id}`)
   }
-  const cjsMod: { exports: unknown } = { exports: {} }
-  new Function("exports", "require", "module", bundleSource)(cjsMod.exports, bundleRequire, cjsMod)
+  const cjsMod = loadCjsBundleWithRequire(bundleSource, bundleRequire)
   const bundlePlugin =
     cjsMod.exports !== null && typeof cjsMod.exports === "object" && "default" in cjsMod.exports
       ? cjsMod.exports.default
@@ -1279,9 +1300,7 @@ describe("Provider settings TUI/GUI surfaces & CJS bundle (R4)", () => {
       }
       throw new Error(`Disallowed external require at CJS load: ${id}`)
     }
-    const cjsModule: { exports: unknown } = { exports: {} }
-    const evaluator = new Function("exports", "require", "module", bundleSource)
-    evaluator(cjsModule.exports, stubRequire, cjsModule)
+    const cjsModule = loadCjsBundleWithRequire(bundleSource, stubRequire)
     const loaded = cjsModule.exports
     const exportedPlugin: unknown =
       loaded !== null && typeof loaded === "object" && "default" in loaded ? loaded.default : loaded

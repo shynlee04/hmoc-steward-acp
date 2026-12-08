@@ -95,7 +95,7 @@ const OUTAGE_FAILURE_CLASSES: ReadonlySet<ConsentPostFailureClass> = new Set([
 export const isHostPermissionOutageError = (error: unknown): boolean => {
   if (error instanceof ConsentEndpointUnresolvedError || error instanceof ConsentPostStatusError) return true
   if (findErrorTag(error, ["Session.NotFoundError", "NotFoundError"])) return true
-  if (isTypedUserDeclineError(error) || isHostPolicyError(error)) return false
+  if (isTypedUserDeclineError(error) || isTypedUserCorrectionError(error) || isHostPolicyError(error)) return false
   if (error instanceof Error && transportErrorCode(error) !== undefined) return true
   return OUTAGE_FAILURE_CLASSES.has(classifyConsentPostError(error))
 }
@@ -104,10 +104,31 @@ export const isTypedUserDeclineError = (error: unknown): boolean =>
   findErrorTag(error, ["Permission.DeclinedError"]) ||
   (error instanceof Error && error.name === "Permission.DeclinedError")
 
+export const isTypedUserCorrectionError = (error: unknown): boolean =>
+  findErrorTag(error, ["Permission.CorrectedError"]) ||
+  (error instanceof Error && (error.name === "Permission.CorrectedError" || error.name === "CorrectedError"))
+
+export const extractUserCorrectionFeedback = (error: unknown, maxDepth = 6): string | undefined => {
+  const seen = new Set<unknown>()
+  const queue: Array<{ readonly value: unknown; readonly depth: number }> = [{ value: error, depth: 0 }]
+  while (queue.length > 0) {
+    const entry = queue.shift()!
+    if (entry.depth > maxDepth || typeof entry.value !== "object" || entry.value === null || seen.has(entry.value)) continue
+    seen.add(entry.value)
+    const fb = Reflect.get(entry.value, "feedback")
+    if (typeof fb === "string" && fb.trim() !== "") return fb.trim()
+    const inner = Reflect.get(entry.value, "error")
+    const cause = Reflect.get(entry.value, "cause")
+    if (inner !== undefined) queue.push({ value: inner, depth: entry.depth + 1 })
+    if (cause !== undefined) queue.push({ value: cause, depth: entry.depth + 1 })
+  }
+  return error instanceof Error && error.message.trim() !== "" ? error.message.trim() : undefined
+}
+
 export const isHostPolicyError = (error: unknown): boolean => {
-  if (findErrorTag(error, ["Permission.BlockedError", "Permission.CorrectedError"])) return true
+  if (findErrorTag(error, ["Permission.BlockedError"])) return true
   if (errorTag(error) === "Tool.Error") return true
-  return error instanceof Error && (error.name === "BlockedError" || error.name === "CorrectedError")
+  return error instanceof Error && error.name === "BlockedError"
 }
 
 export const isHostRequestAbsentError = (error: unknown): boolean => {

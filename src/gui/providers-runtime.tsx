@@ -1,13 +1,13 @@
 /** @jsxImportSource solid-js */
 import type { Context } from "@opencode/plugin/gui"
-import { Show, createEffect, createMemo, createSignal, on } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on } from "solid-js"
 import {
   authMethodForSummary,
   harnessUiDescriptor,
   supportsFromSourceUi,
   type HarnessAuthMethodValue,
 } from "../harness-ui-descriptors"
-import type { ProviderBridgeMode, ProviderSummaryView } from "../protocol/provider-rpc"
+import type { ProviderBridgeMode, ProviderPermissionDenyView, ProviderSummaryView } from "../protocol/provider-rpc"
 import { accountOwnershipLabel } from "../protocol/provider-ui-format"
 
 export type RuntimeAuthPending = {
@@ -17,6 +17,7 @@ export type RuntimeAuthPending = {
   readonly url?: string
   readonly instructions?: string
   readonly command?: readonly string[]
+  readonly copyCommand?: string
 }
 
 export interface ProvidersRuntimeProps {
@@ -25,6 +26,7 @@ export interface ProvidersRuntimeProps {
   readonly scopeKey?: string
   readonly busy: boolean
   readonly pendingAuth: RuntimeAuthPending | undefined
+  readonly denies?: readonly ProviderPermissionDenyView[]
   readonly onSetBinaryPath: (harnessId: string, binaryPath: string | null) => Promise<void>
   readonly onSetBridgeMode: (harnessId: string, bridge: ProviderBridgeMode) => Promise<void>
   readonly onSetRuntimeVariant: (harnessId: string, runtimeVariant: "cli" | "language-server") => Promise<void>
@@ -33,13 +35,17 @@ export interface ProvidersRuntimeProps {
   readonly onAuthStart: (input: {
     readonly harnessId: string
     readonly methodId?: string
+    readonly label?: string
     readonly apiKey?: string
+    readonly isolatedProfile?: boolean
   }) => Promise<void>
   readonly onAuthComplete: (harnessId: string, attemptId: string, codeOrRedirect?: string) => Promise<void>
   readonly onAuthCancel: (harnessId: string, attemptId?: string) => Promise<void>
   readonly onAuthSwitchAccount: (harnessId: string, accountId: string) => Promise<void>
   readonly onAuthRenameAccount: (harnessId: string, accountId: string, label: string) => Promise<void>
   readonly onAuthLogout: (harnessId: string, accountId?: string) => Promise<void>
+  readonly onClearDeny?: (id: string) => Promise<void>
+  readonly onClearAllDenies?: (harnessId: string) => Promise<void>
 }
 
 type BridgeSelectValue = "cross-provider" | "same-provider" | "same-provider-auto" | "disabled"
@@ -59,6 +65,8 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
   const [showKeyForm, setShowKeyForm] = createSignal(false)
   const [showRenameForm, setShowRenameForm] = createSignal(false)
   const [renameDraft, setRenameDraft] = createSignal("")
+  const [newAccountLabel, setNewAccountLabel] = createSignal("")
+  const [profileMode, setProfileMode] = createSignal<"isolated" | "global">("isolated")
 
   const resetKey = createMemo(() => `${props.scopeKey ?? ""}\0${props.provider.harnessId}`)
   createEffect(
@@ -71,6 +79,8 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
         setShowKeyForm(false)
         setShowRenameForm(false)
         setRenameDraft("")
+        setNewAccountLabel("")
+        setProfileMode("isolated")
         setApiKeyDraft("")
         setCodeDraft("")
       },
@@ -81,6 +91,8 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
   const activeAccount = () => props.provider.accounts.find((a) => a.active) ?? props.provider.accounts[0]
   const activeAccountId = () => activeAccount()?.accountId
   const activeAccountIsConnect = () => activeAccount()?.ownership === "opencode-connect"
+  const nonActiveLocalAccounts = () =>
+    props.provider.accounts.filter((a) => a.ownership === "steward-local" && a.accountId !== activeAccountId())
   const pendingForCurrent = () =>
     props.pendingAuth !== undefined && props.pendingAuth.harnessId === props.provider.harnessId
       ? props.pendingAuth
@@ -100,21 +112,29 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
       return
     }
     const methodId = method === "oauth" ? undefined : method
+    const trimmedLabel = newAccountLabel().trim()
     await props.onAuthStart({
       harnessId: props.provider.harnessId,
       ...(methodId === undefined ? {} : { methodId }),
+      ...(trimmedLabel === "" ? {} : { label: trimmedLabel }),
+      isolatedProfile: profileMode() === "isolated",
     })
+    setNewAccountLabel("")
   }
 
   const submitApiKey = async () => {
     const trimmed = apiKeyDraft().trim()
     if (trimmed === "") return
+    const trimmedLabel = newAccountLabel().trim()
     await props.onAuthStart({
       harnessId: props.provider.harnessId,
       methodId: "api-key",
       apiKey: trimmed,
+      ...(trimmedLabel === "" ? {} : { label: trimmedLabel }),
+      isolatedProfile: profileMode() === "isolated",
     })
     setApiKeyDraft("")
+    setNewAccountLabel("")
     setShowKeyForm(false)
   }
 
@@ -201,6 +221,32 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
         </div>
       </div>
 
+      <div class="sacp-row">
+        <div class="sacp-row-copy">
+          <div class="sacp-row-title">New account options</div>
+          <div class="sacp-row-desc">Optional label and credential directory isolation mode applied when adding or connecting an account.</div>
+        </div>
+        <div class="sacp-row-control">
+          <ctx.ui.TextInput
+            label="New account label"
+            placeholder="Optional account label"
+            value={newAccountLabel()}
+            disabled={props.busy}
+            onInput={setNewAccountLabel}
+          />
+          <ctx.ui.Select<"isolated" | "global">
+            label="Credential directory mode"
+            options={[
+              { value: "isolated", label: "Isolated per-account directory" },
+              { value: "global", label: "Shared global CLI profile" },
+            ]}
+            value={profileMode()}
+            disabled={props.busy}
+            onChange={setProfileMode}
+          />
+        </div>
+      </div>
+
       <Show when={props.provider.accounts.length > 0}>
         <div class="sacp-row">
           <div class="sacp-row-copy">
@@ -257,6 +303,28 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
             </ctx.ui.Button>
           </div>
         </div>
+        <Show when={nonActiveLocalAccounts().length > 0}>
+          <div class="sacp-row">
+            <div class="sacp-row-copy">
+              <div class="sacp-row-title">Other Steward-local accounts</div>
+              <div class="sacp-row-desc">Sign out inactive local accounts without switching the active account.</div>
+            </div>
+            <div class="sacp-row-control">
+              <For each={nonActiveLocalAccounts()}>
+                {(acct) => (
+                  <ctx.ui.Button
+                    variant="ghost-muted"
+                    size="small"
+                    disabled={props.busy}
+                    onClick={() => void props.onAuthLogout(props.provider.harnessId, acct.accountId)}
+                  >
+                    {`Sign out ${acct.label}`}
+                  </ctx.ui.Button>
+                )}
+              </For>
+            </div>
+          </div>
+        </Show>
       </Show>
 
       <Show when={showRenameForm() && activeAccount() !== undefined && !activeAccountIsConnect()}>
@@ -361,15 +429,15 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
                 </div>
               )}
             </Show>
-            <Show when={pending().command}>
-              {(cmd) => (
+            <Show when={pending().copyCommand ?? pending().command?.join(" ")}>
+              {(cmdText) => (
                 <div class="sacp-row-control" style={{ "justify-content": "flex-start" }}>
-                  <code class="sacp-mono" style={{ "font-size": "12px" }}>{cmd().join(" ")}</code>
+                  <code class="sacp-mono" style={{ "font-size": "12px" }}>{cmdText()}</code>
                   <ctx.ui.IconButton
                     icon="copy"
                     label="Copy command"
                     size="small"
-                    onClick={() => void ctx.system.copy(cmd().join(" "))}
+                    onClick={() => void ctx.system.copy(cmdText())}
                   />
                 </div>
               )}
@@ -553,6 +621,42 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
           </Show>
         </div>
       </div>
+
+      <Show when={(props.denies ?? []).length > 0}>
+        <div class="sacp-row">
+          <div class="sacp-row-copy">
+            <div class="sacp-row-title">Saved permission denies</div>
+            <div class="sacp-row-desc">
+              Exact per-account denies persisted by Steward for {props.provider.displayName}. Clearing restores ask-first mediation.
+            </div>
+            <For each={props.denies ?? []}>
+              {(deny) => (
+                <div class="sacp-row-control" style={{ "justify-content": "space-between", "margin-top": "4px" }}>
+                  <code class="sacp-mono" style={{ "font-size": "12px" }}>{`${deny.action}: ${deny.resource} [${deny.accountId}]`}</code>
+                  <ctx.ui.Button
+                    variant="ghost-muted"
+                    size="small"
+                    disabled={props.busy}
+                    onClick={() => void props.onClearDeny?.(deny.id)}
+                  >
+                    {`Clear ${deny.action}`}
+                  </ctx.ui.Button>
+                </div>
+              )}
+            </For>
+          </div>
+          <div class="sacp-row-control">
+            <ctx.ui.Button
+              variant="ghost-muted"
+              size="small"
+              disabled={props.busy}
+              onClick={() => void props.onClearAllDenies?.(props.provider.harnessId)}
+            >
+              Clear all denies
+            </ctx.ui.Button>
+          </div>
+        </div>
+      </Show>
     </section>
   )
 }

@@ -350,7 +350,32 @@ export interface ToolDiff {
   readonly newText: string
 }
 
-export type ToolBlock = { readonly type: "text"; readonly text: string } | ToolDiff
+export interface ToolResourceBlock {
+  readonly type: "resource"
+  readonly uri?: string
+  readonly name?: string
+  readonly mimeType?: string
+  readonly text?: string
+}
+
+export interface ToolImageBlock {
+  readonly type: "image"
+  readonly mimeType?: string
+  readonly uri?: string
+  readonly dataBytes?: number
+}
+
+export interface ToolTerminalBlock {
+  readonly type: "terminal"
+  readonly terminalId: string
+}
+
+export type ToolBlock =
+  | { readonly type: "text"; readonly text: string }
+  | ToolDiff
+  | ToolResourceBlock
+  | ToolImageBlock
+  | ToolTerminalBlock
 
 
 export type AcpJson = null | string | number | boolean | AcpJson[] | { [key: string]: AcpJson }

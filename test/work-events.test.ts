@@ -3,6 +3,7 @@ import type { OpenCodeEvent } from "@opencode/client"
 import type { DiscoveredEndpoint } from "../src/opencode/native-host"
 import { consentPostErrorCode } from "../src/opencode/host-permission"
 import { openNativeWorkEvents } from "../src/delegation/work-events"
+import { testToken } from "./support/test-tokens"
 
 const encoder = new TextEncoder()
 
@@ -530,7 +531,7 @@ describe("MH-23 work-events foundation (openNativeWorkEvents)", () => {
   test("a coded fetch failure keeps its allowlisted cause code through sanitization and never leaks secrets or unknown fields", async () => {
     const secretEndpoint: DiscoveredEndpoint = {
       url: "http://127.0.0.1:4319",
-      auth: { type: "basic", username: "nd-user", password: "nd-pass-s3cret" },
+      auth: { type: "basic", username: "nd-user", password: testToken("nd-pass", "-s3cret") },
     }
     const throwing = (message: string, code: string) =>
       asFetch(async () => {

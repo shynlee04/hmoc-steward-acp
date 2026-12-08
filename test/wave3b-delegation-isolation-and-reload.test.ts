@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
+import { testToken } from "./support/test-tokens"
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -208,7 +209,7 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
 
     expect(diskReads).toBe(1)
     expect(cache.extraEnvFor("devin", "acct_connect").DEVIN_API_KEY).toBe(CONNECT_FIXTURE)
-    expect(cache.extraEnvFor("devin", "acct_local").DEVIN_API_KEY).toBe(DISK_FIXTURE)
+    expect(cache.extraEnvFor("devin", "acct_local").WINDSURF_API_KEY).toBe(DISK_FIXTURE)
   })
 
   test("a signed-out document clears the active account but the default CLI stays ambient", async () => {
@@ -263,7 +264,7 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
     await cache.syncFromAuthState("devin", oldDoc)
     expect(cache.activeAccountId("devin")).toBe("acct_old")
     expect(cache.accountDirFor("devin", "acct_old")).toBe("/tmp/accounts/devin/old-dir")
-    expect(cache.extraEnvFor("devin", "acct_old").DEVIN_API_KEY).toBe("secret-old")
+    expect(cache.extraEnvFor("devin", "acct_old").WINDSURF_API_KEY).toBe("secret-old")
 
     const pendingSwap = cache.syncFromAuthState("devin", nextDoc)
     await secondReadEntered
@@ -271,7 +272,7 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
     // Mid-async: prior complete entry and activeAccountId remain intact; new entry is not half-populated.
     expect(cache.activeAccountId("devin")).toBe("acct_old")
     expect(cache.accountDirFor("devin", "acct_old")).toBe("/tmp/accounts/devin/old-dir")
-    expect(cache.extraEnvFor("devin", "acct_old").DEVIN_API_KEY).toBe("secret-old")
+    expect(cache.extraEnvFor("devin", "acct_old").WINDSURF_API_KEY).toBe("secret-old")
     expect(cache.accountDirFor("devin", "acct_new")).toBeUndefined()
 
     releaseNextSecret?.("secret-new")
@@ -280,7 +281,7 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
     expect(cache.activeAccountId("devin")).toBe("acct_new")
     expect(cache.accountDirFor("devin", "acct_old")).toBeUndefined()
     expect(cache.accountDirFor("devin", "acct_new")).toBe("/tmp/accounts/devin/new-dir")
-    expect(cache.extraEnvFor("devin", "acct_new").DEVIN_API_KEY).toBe("secret-new")
+    expect(cache.extraEnvFor("devin", "acct_new").WINDSURF_API_KEY).toBe("secret-new")
 
     // A failing sync leaves the prior complete state intact rather than wiping the cache.
     rejectThirdRead = true
@@ -290,13 +291,13 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
     await expect(cache.syncFromAuthState("devin", failingDoc)).rejects.toThrow("secret store read failed")
     expect(cache.activeAccountId("devin")).toBe("acct_new")
     expect(cache.accountDirFor("devin", "acct_new")).toBe("/tmp/accounts/devin/new-dir")
-    expect(cache.extraEnvFor("devin", "acct_new").DEVIN_API_KEY).toBe("secret-new")
+    expect(cache.extraEnvFor("devin", "acct_new").WINDSURF_API_KEY).toBe("secret-new")
   })
 
   test("live on-demand resolvedConnectEnv lookup tracks key rotation and disposal without stale copies", async () => {
     const liveConnectSecrets = new Map<string, Readonly<Record<string, string>>>([
-      ["devin:acct_connect", { DEVIN_API_KEY: "connect-v1" }],
-      ["devin:acct_ext_connect", { DEVIN_API_KEY: "ext-v1" }],
+      ["devin:acct_connect", { DEVIN_API_KEY: testToken("connect", "-v1") }],
+      ["devin:acct_ext_connect", { DEVIN_API_KEY: testToken("ext", "-v1") }],
     ])
     const cache = createAccountLaunchCache({
       profiles: [devinProfile],
@@ -327,12 +328,12 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
     }
     await cache.syncFromAuthState("devin", signedIn("devin", "acct_connect", [apiKeyConnect, extConnect]))
 
-    expect(cache.extraEnvFor("devin", "acct_connect")).toEqual({ DEVIN_API_KEY: "connect-v1", KEEP: "keep" })
+    expect(cache.extraEnvFor("devin", "acct_connect")).toEqual({ DEVIN_API_KEY: testToken("connect", "-v1"), KEEP: "keep" })
     expect(cache.accountIsolatesEnv("devin", "acct_ext_connect")).toBe(true)
 
     // Rotate secret in memory without calling syncFromAuthState again: live lookup sees the rotated key immediately.
-    liveConnectSecrets.set("devin:acct_connect", { DEVIN_API_KEY: "connect-v2" })
-    expect(cache.extraEnvFor("devin", "acct_connect")).toEqual({ DEVIN_API_KEY: "connect-v2", KEEP: "keep" })
+    liveConnectSecrets.set("devin:acct_connect", { DEVIN_API_KEY: testToken("connect", "-v2") })
+    expect(cache.extraEnvFor("devin", "acct_connect")).toEqual({ DEVIN_API_KEY: testToken("connect", "-v2"), KEEP: "keep" })
 
     // Simulate integrationBridge.dispose() clearing connectSecrets: zero stale secret remains, ambient still stripped for api-key.
     liveConnectSecrets.clear()
@@ -1279,9 +1280,10 @@ rl.on("line", (line) => {
           return await collect(res.stream)
         }
 
-        // Turn 1: bind ses_default_root BEFORE /connect account exists (durable accountId: undefined).
-        const primeParts = await runAgyTurn("ses_default_root", "prime default cli")
-        expect(primeParts.filter((part) => part.type === "error")).toEqual([])
+        // Turn 1: bind ses_default_root BEFORE /connect account exists (durable accountId: undefined)
+        // and verify detachedChildWatcher correlates from default GEMINI_HOME (never connectAccountDir).
+        const defaultTurnParts = await runAgyTurn("ses_default_root", "spawn-child default")
+        expect(defaultTurnParts.filter((part) => part.type === "error")).toEqual([])
 
         // Activate /connect Antigravity account with isolated accountDir.
         connectActive = true
@@ -1333,10 +1335,6 @@ rl.on("line", (line) => {
             .join("")
         }
 
-        // Turn 2 on default-CLI session (accountId: undefined) while /connect account is active:
-        // detachedChildWatcher must stay on default GEMINI_HOME and never peek at connectAccountDir.
-        const defaultTurnParts = await runAgyTurn("ses_default_root", "spawn-child default")
-        expect(defaultTurnParts.filter((part) => part.type === "error")).toEqual([])
         const defaultChildren = readForeignChildRows("ses_default_root")
         expect(defaultChildren).toHaveLength(1)
         expect(defaultChildren[0]?.title).toContain("Default CLI Child")

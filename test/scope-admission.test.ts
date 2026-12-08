@@ -493,22 +493,21 @@ describe("mh27-ask-intent: effective ask is permission intent, never an allow", 
     expect(verdict).toEqual({ kind: "admit", policy: frozen })
   })
 
-  test("foreignEffectVerdict: an armed ask never returns allow — no host ask-mediation channel is wired for foreign effects, so it denies pre-action with a truthful reason", () => {
+  test("foreignEffectVerdict: an armed ask never returns allow — returns ask for runtime host-bridge mediation (ADR-18A P-5)", () => {
     const rules: readonly NativePermissionRule[] = [
       allowAll,
       { action: "read", resource: "*.env", effect: "ask" },
       { action: "shell", resource: "rm *", effect: "deny" },
     ]
     const asked = foreignEffectVerdict(rules, "read", "prod.env")
-    expect(asked.kind).toBe("deny")
+    expect(asked.kind).toBe("ask")
     expect(asked.reason).toContain("ask")
     expect(asked.reason).not.toContain("denies")
     expect(foreignEffectVerdict(rules, "read", "src/ok.ts").kind).toBe("allow")
     expect(foreignEffectVerdict(rules, "shell", "rm -rf /").kind).toBe("deny")
-    // The no-match default is `ask` — a class the ruleset never mentions
-    // refuses the same way, never a silent allow.
+    // The no-match default is `ask` — never a silent allow.
     const sparse = foreignEffectVerdict([{ action: "read", resource: "*", effect: "allow" }], "shell", "ls")
-    expect(sparse.kind).toBe("deny")
+    expect(sparse.kind).toBe("ask")
     expect(sparse.reason).toContain("ask")
   })
 })
@@ -897,9 +896,9 @@ describe("MH-27 host-availability: OpenCode v2.2.1 browser + browser-skill marke
   test("availability rules are ignored, never converted to an allow — only genuine intent resolves the effect", () => {
     const sparse = mergedFor([{ action: "read", resource: "*", effect: "allow" }, ...HOST_221_SUFFIX])
     expect(scopeRuleEffect(sparse, "browser", "*")).toBe("ask")
-    expect(foreignEffectVerdict(sparse, "browser", "*").kind).toBe("deny")
+    expect(foreignEffectVerdict(sparse, "browser", "*").kind).toBe("ask")
     expect(scopeRuleEffect(sparse, "skill", "report")).toBe("ask")
-    expect(foreignEffectVerdict(sparse, "skill", "report").kind).toBe("deny")
+    expect(foreignEffectVerdict(sparse, "skill", "report").kind).toBe("ask")
 
     const hostDefault = mergedFor([...HOST_DEFAULT, ...OPERATOR_ALLOWS, ...HOST_221_SUFFIX])
     // The host default `* * allow` governs the class exactly as it does for
@@ -957,24 +956,24 @@ describe("MH-49: credential-narrow anchors join the protected-deny floor", () =>
 
   for (const file of CREDENTIAL_FILES) {
     test(`read ~/${file} — the global-read allowance stops at the anchor`, () => {
-      expect(decide("read", `${HOME}/${file}`)).toEqual({ effect: "deny", reason: "protected-anchor" })
+      expect(decide("read", `${HOME}/${file}`)).toEqual({ effect: "ask", reason: "protected-anchor" })
     })
 
-    test(`edit ${file} — relative and in-project absolute write forms deny identically`, () => {
-      expect(decide("edit", file)).toEqual({ effect: "deny", reason: "protected-anchor" })
-      expect(decide("edit", `${TEST_FLOOR.cwd}/${file}`)).toEqual({ effect: "deny", reason: "protected-anchor" })
-      expect(decide("edit", `${HOME}/${file}`)).toEqual({ effect: "deny", reason: "protected-anchor" })
+    test(`edit ${file} — relative and in-project absolute write forms ask identically`, () => {
+      expect(decide("edit", file)).toEqual({ effect: "ask", reason: "protected-anchor" })
+      expect(decide("edit", `${TEST_FLOOR.cwd}/${file}`)).toEqual({ effect: "ask", reason: "protected-anchor" })
+      expect(decide("edit", `${HOME}/${file}`)).toEqual({ effect: "ask", reason: "protected-anchor" })
     })
   }
 
-  test("one credential resource in a multi-resource ask refuses the whole gate — deny never dilutes", () => {
+  test("one credential resource in a multi-resource ask requires ask for the whole gate — protected anchor never dilutes", () => {
     const verdict = decideForeignPermission({
       rules: [],
       floor: TEST_FLOOR,
       action: "read",
       resources: ["src/index.ts", `${HOME}/.netrc`],
     })
-    expect(verdict).toEqual({ effect: "deny", reason: "protected-anchor" })
+    expect(verdict).toEqual({ effect: "ask", reason: "protected-anchor" })
   })
 
   test("explicit host rules keep their order over the floor — deny wins, allow is honored, ask asks", () => {
@@ -1025,13 +1024,13 @@ describe("MH-49: credential-narrow anchors join the protected-deny floor", () =>
     expect(decide("edit", "src/scope-admission.ts")).toEqual({ effect: "allow", reason: "project-subtree" })
   })
 
-  test("the anchor is a file-action boundary — a shell class on a credential path keeps its no-rule ask", () => {
-    expect(decide("shell", `${HOME}/.netrc`)).toEqual({ effect: "ask", reason: "no-permission-rule" })
+  test("shell commands touching a credential anchor also trigger protected-anchor ask (ADR-18A M-1)", () => {
+    expect(decide("shell", `${HOME}/.netrc`)).toEqual({ effect: "ask", reason: "protected-anchor" })
   })
 
-  test("pre-existing hard-deny anchors are unchanged", () => {
+  test("pre-existing protected anchors downgrade to ask-first (ADR-18A P-1)", () => {
     for (const anchored of [`${HOME}/.env`, `${HOME}/.aws/credentials`, `${HOME}/.ssh/id_ed25519`]) {
-      expect(decide("read", anchored)).toEqual({ effect: "deny", reason: "protected-anchor" })
+      expect(decide("read", anchored)).toEqual({ effect: "ask", reason: "protected-anchor" })
     }
   })
 })

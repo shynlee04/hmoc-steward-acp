@@ -170,7 +170,7 @@ for (const withAnswer of [true, false]) {
         status: "completed", blocks: [{ type: "text", textChars: "replaced latest output".length }, { type: "diff", path: "/foreign/read.ts", newLines: 2, oldLines: 2 }],
         lifecycle: [{ event: "call", status: "pending" }, { event: "update", status: "in_progress" }, { event: "update", status: "in_progress" }, { event: "update", status: "completed" }],
       })
-      expect(results(session.parts)[1]).toMatchObject({ toolName: "shell", isError: true, result: { type: "error", value: "failed" } })
+      expect(results(session.parts)[1]).toMatchObject({ toolName: "shell", isError: true, result: { type: "error", value: "actual foreign execution failure" } })
       expect(provenance(results(session.parts)[1])).toMatchObject({ rawOutputChars: JSON.stringify({ error: "actual foreign execution failure", code: "EXEC_DENIED" }).length,
         childSessionID: CHILD, turn: 1, toolCallId: "cards-exec", foreignToolName: "exec", status: "failed", canceled: true,
         rawInputChars: JSON.stringify({ command: `touch '${join(session.dir, "MUST-NOT-EXECUTE")}'`, cwd: session.dir }).length,
@@ -271,14 +271,14 @@ test("ND-23: interleaved sparse updates converge once with structured diffs, err
     await session.until(() => results(session.parts).length === 3)
     expect(calls(session.parts).map((part) => part.toolCallId)).toEqual(["foreign-mcp#3", "foreign-edit#2", "foreign-cancel#4"])
     expect(results(session.parts).map((part) => part.toolCallId)).toEqual(["foreign-mcp#3", "foreign-edit#2", "foreign-cancel#4"])
-    expect(JSON.parse(calls(session.parts)[1]!.input)).toEqual({ kind: "edit", target: "/foreign/a.ts" })
+    expect(JSON.parse(calls(session.parts)[1]!.input)).toEqual({ path: "/foreign/a.ts", oldString: "old\n", newString: "new\n" })
     const edit = results(session.parts)[1]!
     expect(edit).toMatchObject({
-      toolName: "devin-observation",
+      toolName: "edit",
       isError: true,
       result: {
         type: "error",
-        value: "failed\n\n--- a//foreign/a.ts\n+++ b//foreign/a.ts\n@@\n-old\n+new",
+        value: "foreign edit refused",
       },
     })
     expect(provenance(edit)).toMatchObject({ rawOutputChars: JSON.stringify({ error: "foreign edit refused", code: "DENIED" }).length,
@@ -287,10 +287,10 @@ test("ND-23: interleaved sparse updates converge once with structured diffs, err
         blocks: [{ type: "diff", path: "/foreign/a.ts", newLines: 2, oldLines: 2 }],
       terminalExit: { terminalId: "foreign-terminal", exitCode: 2, signal: null } })
     expect(results(session.parts)[0]).toMatchObject({ toolName: "devin-observation", isError: false,
-      result: { type: "text", value: "" } })
+      result: { type: "text", value: "actual result" } })
     expect(provenance(results(session.parts)[0])).toMatchObject({ rawOutputChars: JSON.stringify({ matches: ["actual result"] }).length, foreignToolName: "mcp.acme.search", rawInputChars: JSON.stringify({ query: "actual query" }).length })
     expect(results(session.parts)[2]).toMatchObject({ toolName: "devin-observation", isError: true,
-      result: { type: "error", value: "cancelled" } })
+      result: { type: "error", value: "user stopped foreign work" } })
     expect(provenance(results(session.parts)[2])).toMatchObject({ rawOutputChars: JSON.stringify({ reason: "user stopped foreign work" }).length, status: "cancelled", missing: expect.arrayContaining(["input not reported"]) })
     expect(provenance(edit)).toMatchObject({ lifecycle: [
       { event: "call", status: "pending" }, { event: "update", status: "in_progress" }, { event: "update", status: "failed" },
@@ -353,16 +353,10 @@ test("ND-23: per-ID lifecycle retains running detail before its result; foreign 
     { type: "diff", path: join(session.dir, "edit-target.txt"), newLines: 2, oldLines: 2 },
   ] })
   expect(results(session.parts)[0]).toMatchObject({
-    toolName: "devin-observation",
+    toolName: "edit",
     result: {
       type: "text",
-      value: [
-        `--- a/${join(session.dir, "edit-target.txt")}`,
-        `+++ b/${join(session.dir, "edit-target.txt")}`,
-        "@@",
-        "-local original",
-        "+foreign rewrite",
-      ].join("\n"),
+      value: "",
     },
   })
   expect(results(session.parts)[1]?.result).toEqual({ type: "text", value: "write step one" })
@@ -486,7 +480,7 @@ test("ND-23: incomplete known schemas and malformed fields stay generic with hon
   expect(results(session.parts)).toHaveLength(2)
   expect(results(session.parts)[1]).toMatchObject({ isError: true, result: { type: "error", value: "failed" } })
   expect(provenance(results(session.parts)[1])).toMatchObject({ rawInput: null, rawOutput: null, locations: [], missing: ["tool name not reported"] })
-  expect(JSON.parse(calls(session.parts)[1]!.input)).toEqual({ kind: "foreign tool" })
+  expect(JSON.parse(calls(session.parts)[1]!.input)).toEqual({ kind: "foreign tool", name: "foreign tool" })
   expect(provenance(calls(session.parts)[1])).toMatchObject({
     missing: ["tool name not reported", "status not reported", "result not reported"], rawInput: null, locations: [],
   })
@@ -683,18 +677,18 @@ test("ACP empty replacement: only a real empty collection normalizes to empty bl
   }
 })
 
-test("ND-23: scripted webfetch frame with {url} only stays a generic card, never the host webfetch schema", async () => {
+test("ND-23: scripted Devin webfetch frame with {url} maps to native webfetch card (ADR-18B T-4)", async () => {
   const session = await open([...SCRIPTED_WEBFETCH_FRAMES])
   await session.release()
   const id = SCRIPTED_WEBFETCH_ID
   expect(calls(session.parts)).toHaveLength(1)
-  expect(calls(session.parts)[0]).toMatchObject({ toolCallId: id, toolName: "devin-observation", providerExecuted: true })
+  expect(calls(session.parts)[0]).toMatchObject({ toolCallId: id, toolName: "webfetch", providerExecuted: true })
   const card = JSON.parse(calls(session.parts)[0]!.input)
-  expect(card).toEqual({ kind: "webfetch", target: "https://opencode.ai/v2/docs/cli/acp/" })
+  expect(card).toEqual({ url: "https://opencode.ai/v2/docs/cli/acp/", format: "markdown" })
   expect(provenance(calls(session.parts)[0])).toMatchObject({ foreignToolName: "webfetch", kind: "fetch", title: "Fetched https://opencode.ai/v2/docs/cli/acp/",
     rawInputChars: JSON.stringify({ url: "https://opencode.ai/v2/docs/cli/acp/" }).length })
   expect(results(session.parts)).toHaveLength(1)
-  expect(results(session.parts)[0]).toMatchObject({ toolCallId: id, toolName: "devin-observation" })
+  expect(results(session.parts)[0]).toMatchObject({ toolCallId: id, toolName: "webfetch" })
   expect(provenance(results(session.parts)[0])).toMatchObject({ status: "completed" })
   expect(reasoning(session.parts)).toBe("")
   expect(answer(session.parts)).toBe("")
@@ -763,13 +757,15 @@ test("ND-23 generic heading: unknown foreign tools present one bounded {kind,tar
     ["known-grep", "grep", true],
   ])
   const mcp = input("generic-mcp")
-  expect(Object.keys(mcp).sort()).toEqual(["kind", "target"])
+  expect(Object.keys(mcp).sort()).toEqual(["description", "kind", "name", "path", "query", "target"])
   expect(mcp.kind).toBe("mcp.acme.search")
   expect(mcp.target).toBe("/foreign/deep/tree")
+  expect(mcp).not.toHaveProperty("command")
+  expect(mcp).not.toHaveProperty("page")
   expect(provenance(calls(session.parts).find((part) => part.toolCallId === "generic-mcp"))).toMatchObject({ foreignToolName: "mcp.acme.search", title: "Search the archive", status: "pending",
     rawInputChars: JSON.stringify({ query: hugeQuery, path: "/foreign/deep/tree", command: `touch '${join(session.dir, "MUST-NOT-EXECUTE")}'`, page: 3 }).length })
   const plain = input("generic-plain")
-  expect(Object.keys(plain).sort()).toEqual(["kind"])
+  expect(Object.keys(plain).sort()).toEqual(["kind", "name"])
   expect(plain.kind).toBe("foreign-custom")
   expect(provenance(calls(session.parts).find((part) => part.toolCallId === "generic-plain"))).toHaveProperty("rawInputChars", JSON.stringify({ value: 42 }).length)
   const titledNameless = input("generic-titled-nameless")
@@ -781,8 +777,8 @@ test("ND-23 generic heading: unknown foreign tools present one bounded {kind,tar
   expect(echo.kind).toBe("acme.echo")
   expect(provenance(calls(session.parts).find((part) => part.toolCallId === "generic-echo-title"))).toHaveProperty("title", "acme.echo")
   const incomplete = input("generic-incomplete-edit")
-  expect(Object.keys(incomplete).sort()).toEqual(["kind", "target"])
-  expect(incomplete).toMatchObject({ kind: "edit", target: "/foreign/a.ts" })
+  expect(Object.keys(incomplete).sort()).toEqual(["description", "kind", "name", "path", "target"])
+  expect(incomplete).toMatchObject({ kind: "edit", target: "/foreign/a.ts", name: "edit", path: "/foreign/a.ts" })
   const grep = input("known-grep")
   expect(grep).not.toHaveProperty("summary")
   expect(grep).not.toHaveProperty("kind")
@@ -812,10 +808,10 @@ test("ND-23 generic heading: unknown foreign tools present one bounded {kind,tar
   expect(readFileSync(session.wire, "utf8")).not.toContain('"method":"terminal/create"')
 })
 
-test("ND-23 generic heading: control characters strip and each heading primitive is bounded at 96 code points — captured fields stay exact", async () => {
+test("ND-23 generic heading: control characters strip and each heading primitive is bounded at 240 code points — captured fields stay exact", async () => {
   const controlled = "Loading\x00\x1B\n\tpage"
-  const longTitle = `stretch${"🚀".repeat(110)}end`
-  const longName = `acme.${"🚀".repeat(110)}`
+  const longTitle = `stretch${"🚀".repeat(260)}end`
+  const longName = `acme.${"🚀".repeat(260)}`
   const session = await open([
     { sessionUpdate: "tool_call", toolCallId: "generic-controls", title: controlled, rawInput: { a: 1 },
       _meta: { [DEVIN_WIRE.meta.inferenceToolName]: "acme.loader" } },
@@ -829,17 +825,19 @@ test("ND-23 generic heading: control characters strip and each heading primitive
   await session.release()
   const input = (id: string) => JSON.parse(calls(session.parts).find((part) => part.toolCallId === id)!.input)
   const controls = input("generic-controls")
-  expect(Object.keys(controls).sort()).toEqual(["kind"])
+  expect(Object.keys(controls).sort()).toEqual(["description", "kind", "name"])
   expect(controls.kind).toBe("acme.loader")
+  expect(controls.description).toBe("Loadingpage")
   expect(provenance(calls(session.parts).find((part) => part.toolCallId === "generic-controls"))).toHaveProperty("title", controlled)
   const long = input("generic-long")
   expect(long.kind).toBe("acme.slow")
+  expect(Array.from(long.description)).toHaveLength(240)
   expect(provenance(calls(session.parts).find((part) => part.toolCallId === "generic-long"))).toMatchObject({ title: longTitle, rawInputChars: JSON.stringify({ b: 2 }).length })
   const controlledName = input("generic-controlled-name")
   expect(controlledName.kind).toBe("acmenaughty")
   expect(provenance(calls(session.parts).find((part) => part.toolCallId === "generic-controlled-name"))).toHaveProperty("foreignToolName", "acme\nnaughty")
   const bounded = input("generic-long-name")
-  expect(Array.from(bounded.kind)).toHaveLength(96)
+  expect(Array.from(bounded.kind)).toHaveLength(240)
   expect(bounded.kind.startsWith("acme.🚀")).toBe(true)
   expect(provenance(calls(session.parts).find((part) => part.toolCallId === "generic-long-name"))).toHaveProperty("foreignToolName", longName)
   expect(results(session.parts).map((part) => [part.toolCallId, part.isError, part.result])).toEqual([
@@ -904,7 +902,13 @@ for (const dialect of FAKE_DIALECTS) {
       expect(JSON.parse(calls(session.parts)[0]!.input)).toEqual({ path: "/foreign/std-read.ts", offset: 1, limit: 3 })
       expect(provenance(results(session.parts)[0])).toMatchObject({ foreignToolName: "read", status: "completed" })
       expect(provenance(results(session.parts)[1])).toMatchObject({ foreignToolName: "read", status: "completed" })
-      expect(JSON.parse(calls(session.parts)[2]!.input)).toEqual({ kind: "mystery_tool", target: "/foreign/mystery.txt" })
+      expect(JSON.parse(calls(session.parts)[2]!.input)).toEqual({
+        kind: "mystery_tool",
+        target: "/foreign/mystery.txt",
+        name: "mystery_tool",
+        description: "mystery_tool: /foreign/mystery.txt",
+        path: "/foreign/mystery.txt",
+      })
       expect(provenance(results(session.parts)[2])).toMatchObject({ foreignToolName: "mystery_tool", status: "completed" })
       expect(provenance(results(session.parts)[3])).toMatchObject({ foreignToolName: "read", status: "completed" })
       if (dialect === "devin") {
@@ -1286,10 +1290,16 @@ test("MH-22: Antigravity file tools normalize to native read/write/edit cards wi
       oldString: "before\n",
       newString: "after\n",
     }],
-    ["mh22-edit-no-baseline", "antigravity-observation", { kind: "edit_file", target: "/repo/src/no-baseline.ts" }],
-    ["mh22-nameless-no-baseline", "antigravity-observation", { kind: "edit", target: "/repo/src/nameless-no-baseline.ts" }],
-    ["mh22-multi-diff", "antigravity-observation", { kind: "edit_file" }],
-    ["mh22-multi-loc", "antigravity-observation", { kind: "view_file" }],
+    ["mh22-edit-no-baseline", "write", { path: "/repo/src/no-baseline.ts", content: "mystery replacement\n" }],
+    ["mh22-nameless-no-baseline", "write", { path: "/repo/src/nameless-no-baseline.ts", content: "mystery content\n" }],
+    ["mh22-multi-diff", "antigravity-observation", {
+      kind: "edit_file",
+      target: "/repo/src/a.ts (+1)",
+      name: "edit_file",
+      description: "Edit 2 files (2 hunks): /repo/src/a.ts, /repo/src/b.ts",
+      path: "/repo/src/a.ts",
+    }],
+    ["mh22-multi-loc", "antigravity-observation", { kind: "view_file", name: "view_file" }],
     ["mh22-view-skill-md", "read", { path: "/repo/.agents/skills/stack-bun/SKILL.md" }],
     ["mh22-edit-small-interior", "edit", {
       path: "/repo/src/small-interior.ts",
@@ -1736,7 +1746,7 @@ test("MH-30: delegate-name normalization keeps absent wire fields unreported —
   expect(JSON.parse(calls(parts)[0]!.input)).toEqual({})
   expect(JSON.parse(calls(parts)[1]!.input)).toEqual({ description: "Review the diff", background: true })
   expect(JSON.parse(calls(parts)[2]!.input)).toEqual({ description: "Bare string task" })
-  expect(JSON.parse(calls(parts)[3]!.input)).toEqual({ kind: "foreign tool" })
+  expect(JSON.parse(calls(parts)[3]!.input)).toEqual({ kind: "foreign tool", name: "foreign tool" })
   expect(JSON.parse(calls(parts)[4]!.input)).toEqual({ description: `scan ${"x".repeat(91)}` })
   expect(provenance(calls(parts)[4]!)).toHaveProperty("title", longTitle)
   const nameless = results(parts).find((part) => part.toolCallId === "mh30-nameless-sub")!
@@ -2060,7 +2070,7 @@ test("NBR-10 host-decided: a permission-bridge refusal never surfaces as a forei
         { optionId: "perm-reject", name: "Reject", kind: "reject_once" },
       ],
     }
-    expect(await events.current!.onPermission!(ask)).toEqual({ outcome: "cancelled" })
+    expect(await events.current!.onPermission!(ask)).toEqual({ outcome: "selected", optionId: "perm-reject" })
     update({ sessionUpdate: "tool_call_update", toolCallId: "ref-host", status: "failed", rawOutput: nbr10Denial(session.dir) })
     // The control: the identical denial text on a call the host never
     // refused still confirms — suppression is toolCallId-correlated, not
@@ -2357,7 +2367,13 @@ test("Phase 3D 1.4: Antigravity 1.5.22 tools map to native read/write/shell/patc
   })
   expect(byId.get("agy-multi-hunk")).toEqual({
     name: "antigravity-observation",
-    input: { kind: "edit_file", target: "/repo/src/app.ts" },
+    input: {
+      kind: "edit_file",
+      target: "/repo/src/app.ts",
+      name: "edit_file",
+      description: "Edit 2 hunks in /repo/src/app.ts",
+      path: "/repo/src/app.ts",
+    },
   })
   expect(results(parts).find((part) => part.toolCallId === "agy-multi-hunk")?.result).toEqual({
     type: "text",
@@ -2376,14 +2392,25 @@ test("Phase 3D 1.4: Antigravity 1.5.22 tools map to native read/write/shell/patc
   })
   expect(byId.get("agy-multi-hunk-missing-base")).toEqual({
     name: "antigravity-observation",
-    input: { kind: "edit_file", target: "/repo/src/app.ts" },
+    input: {
+      kind: "edit_file",
+      target: "/repo/src/app.ts",
+      name: "edit_file",
+      description: "Edit 2 hunks in /repo/src/app.ts",
+      path: "/repo/src/app.ts",
+    },
   })
   expect(byId.get("agy-send-msg")).toEqual({
     name: "antigravity-observation",
-    input: { kind: "send_message", target: "conv-123" },
+    input: {
+      kind: "send_message",
+      target: "conv-123",
+      name: "send_message",
+      description: "send_message: conv-123",
+    },
   })
   for (const name of vendorOwned) {
-    expect(byId.get(`agy-vendor-${name}`)).toEqual({ name: "antigravity-observation", input: { kind: name } })
+    expect(byId.get(`agy-vendor-${name}`)).toEqual({ name: "antigravity-observation", input: { kind: name, name } })
   }
   const multiHunkCall = calls(parts).find((part) => part.toolCallId === "agy-multi-hunk")!
   expect(JSON.stringify(agyProvenance(multiHunkCall))).not.toContain("oldText")
@@ -2719,6 +2746,9 @@ describe("Phase 3D Remediation Unit 1.4: reserved call-IDs (#6), GenericTool dif
     expect(JSON.parse((doneEff.parts[0] as Extract<LanguageModelV3StreamPart, { type: "tool-call" }>).input)).toEqual({
       kind: "edit_file",
       target: "/repo/src/app.ts",
+      name: "edit_file",
+      description: "Edit 2 hunks in /repo/src/app.ts",
+      path: "/repo/src/app.ts",
     })
     expect((doneEff.parts[1] as Extract<LanguageModelV3StreamPart, { type: "tool-result" }>).result).toEqual({
       type: "text",
@@ -2901,23 +2931,26 @@ describe("Phase 3D Remediation Unit 1.4: reserved call-IDs (#6), GenericTool dif
     expect(byId.get("t-read")).toEqual({ toolName: "read", input: { path: "/repo/a.ts", offset: 1, limit: 20 } })
     expect(byId.get("t-write")).toEqual({ toolName: "write", input: { path: "/repo/b.ts", content: "export const x = 1\n" } })
     expect(byId.get("t-edit")).toEqual({ toolName: "edit", input: { path: "/repo/c.ts", oldString: "old", newString: "new" } })
-    expect(byId.get("t-edit-multi")).toEqual({ toolName: "antigravity-observation", input: { kind: "edit_file", target: "/repo/m.ts" } })
+    expect(byId.get("t-edit-multi")).toEqual({
+      toolName: "antigravity-observation",
+      input: { kind: "edit_file", target: "/repo/m.ts", name: "edit_file", description: "Edit 2 hunks in /repo/m.ts", path: "/repo/m.ts" },
+    })
     expect(byId.get("t-cmd")).toEqual({ toolName: "shell", input: { command: "bun run dev", workdir: "/repo", timeout: 500, background: true } })
     expect(byId.get("t-web")).toEqual({ toolName: "websearch", input: { query: "opencode v2" } })
     expect(byId.get("t-sub")).toEqual({ toolName: "subagent", input: { description: "Reviewer", agent: "reviewer", prompt: "Audit", model: "inherit" } })
     expect(byId.get("t-wf")).toEqual({ toolName: "subagent", input: { description: "/repo/workflows/ci.py" } })
-    expect(byId.get("t-task")).toEqual({ toolName: "antigravity-observation", input: { kind: "manage_task", target: "status task-1" } })
-    expect(byId.get("t-ask")).toEqual({ toolName: "antigravity-observation", input: { kind: "ask_question", target: "Deploy to https://host.dev/?api_key=REDACTED now?" } })
-    expect(byId.get("t-focus")).toEqual({ toolName: "antigravity-observation", input: { kind: "update_focus", target: "Bridging tools" } })
-    expect(byId.get("t-steps")).toEqual({ toolName: "antigravity-observation", input: { kind: "update_steps", target: "1/2 steps" } })
-    expect(byId.get("t-steps-fail")).toEqual({ toolName: "antigravity-observation", input: { kind: "update_steps", target: "1/2 steps (1 failed)" } })
-    expect(byId.get("t-sched")).toEqual({ toolName: "antigravity-observation", input: { kind: "schedule", target: "in 30s: Wake up" } })
-    expect(byId.get("t-msg")).toEqual({ toolName: "antigravity-observation", input: { kind: "send_message", target: "parent-1" } })
-    expect(byId.get("t-def")).toEqual({ toolName: "antigravity-observation", input: { kind: "define_subagent", target: "auditor" } })
-    expect(byId.get("t-msub")).toEqual({ toolName: "antigravity-observation", input: { kind: "manage_subagents", target: "kill conv-a, conv-b" } })
-    expect(byId.get("t-acct")).toEqual({ toolName: "antigravity-observation", input: { kind: "list_plugin_accounts", target: "firebase" } })
-    expect(byId.get("t-mkt")).toEqual({ toolName: "antigravity-observation", input: { kind: "search_marketplace", target: "plugin: postgres mcp, sqlite" } })
-    expect(byId.get("t-img")).toEqual({ toolName: "antigravity-observation", input: { kind: "generate_image", target: "diagram" } })
+    expect(byId.get("t-task")).toEqual({ toolName: "antigravity-observation", input: { kind: "manage_task", target: "status task-1", name: "manage_task", description: "manage_task: status task-1" } })
+    expect(byId.get("t-ask")).toEqual({ toolName: "antigravity-observation", input: { kind: "ask_question", target: "Deploy to https://host.dev/?api_key=REDACTED now?", name: "ask_question", description: "ask_question: Deploy to https://host.dev/?api_key=REDACTED now?" } })
+    expect(byId.get("t-focus")).toEqual({ toolName: "antigravity-observation", input: { kind: "update_focus", target: "Bridging tools", name: "update_focus", description: "update_focus: Bridging tools" } })
+    expect(byId.get("t-steps")).toEqual({ toolName: "antigravity-observation", input: { kind: "update_steps", target: "1/2 steps", name: "update_steps", description: "update_steps: 1/2 steps" } })
+    expect(byId.get("t-steps-fail")).toEqual({ toolName: "antigravity-observation", input: { kind: "update_steps", target: "1/2 steps (1 failed)", name: "update_steps", description: "update_steps: 1/2 steps (1 failed)" } })
+    expect(byId.get("t-sched")).toEqual({ toolName: "antigravity-observation", input: { kind: "schedule", target: "in 30s: Wake up", name: "schedule", description: "schedule: in 30s: Wake up" } })
+    expect(byId.get("t-msg")).toEqual({ toolName: "antigravity-observation", input: { kind: "send_message", target: "parent-1", name: "send_message", description: "send_message: parent-1" } })
+    expect(byId.get("t-def")).toEqual({ toolName: "antigravity-observation", input: { kind: "define_subagent", target: "auditor", name: "define_subagent", description: "define_subagent: auditor" } })
+    expect(byId.get("t-msub")).toEqual({ toolName: "antigravity-observation", input: { kind: "manage_subagents", target: "kill conv-a, conv-b", name: "manage_subagents", description: "manage_subagents: kill conv-a, conv-b" } })
+    expect(byId.get("t-acct")).toEqual({ toolName: "antigravity-observation", input: { kind: "list_plugin_accounts", target: "firebase", name: "list_plugin_accounts", description: "list_plugin_accounts: firebase" } })
+    expect(byId.get("t-mkt")).toEqual({ toolName: "antigravity-observation", input: { kind: "search_marketplace", target: "plugin: postgres mcp, sqlite", name: "search_marketplace", description: "search_marketplace: plugin: postgres mcp, sqlite" } })
+    expect(byId.get("t-img")).toEqual({ toolName: "antigravity-observation", input: { kind: "generate_image", target: "diagram", name: "generate_image", description: "generate_image: diagram" } })
 
     const stepsResult = results(allParts).find((r) => r.toolCallId === "t-steps")!
     expect(stepsResult.result).toEqual({ type: "text", value: "- [x] Step A\n- [~] Step B" })

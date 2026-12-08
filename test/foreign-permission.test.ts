@@ -162,7 +162,7 @@ describe("MH-45 broker: the foreign-permission evaluate hook answers only verifi
     expect(evaluation.effect).toBe("ask")
   })
 
-  test("floor: protected anchors deny on reads and edits — .env, nested env, and ~/.ssh", () => {
+  test("floor: protected anchors downgrade to ask on reads and edits — .env, nested env, and ~/.ssh", () => {
     const mediator = createForeignPermissionMediator({ cwd })
     for (const [action, op, resource] of [
       ["read", "read", ".env"],
@@ -174,11 +174,11 @@ describe("MH-45 broker: the foreign-permission evaluate hook answers only verifi
       const staged = stage({ action, resources: [resource], op: op as ForeignPermissionOp })
       const evaluation = evaluationFor(staged, mediator.stage(staged))
       mediator.evaluate(evaluation)
-      expect(evaluation.effect).toBe("deny")
+      expect(evaluation.effect).toBe("ask")
     }
   })
 
-  test("a staged host deny is attributed to the host rule, not the protected anchor (CS-DBG-01)", () => {
+  test("a staged host deny is attributed to the host rule while protected anchors default to ask (CS-DBG-01 / ADR-18A)", () => {
     const mediator = createForeignPermissionMediator({ cwd })
 
     const hostDenied = stage({ rules: [{ action: "edit", resource: "*", effect: "deny" }] })
@@ -190,8 +190,7 @@ describe("MH-45 broker: the foreign-permission evaluate hook answers only verifi
     const anchored = stage({ action: "read", resources: [".env"], op: "read" })
     const anchorEval = evaluationFor(anchored, mediator.stage(anchored))
     mediator.evaluate(anchorEval)
-    expect(anchorEval.effect).toBe("deny")
-    expect(anchorEval.message).toBe("the project floor never authorizes read on .env (protected anchor)")
+    expect(anchorEval.effect).toBe("ask")
   })
 
   test("floor: shell and unknown actions stay ask — no class is inferred from a title", () => {
@@ -526,7 +525,7 @@ describe("MH-45 broker: the foreign-permission evaluate hook answers only verifi
       }).effect,
     ).toBe("deny")
 
-    // Parity with mediator protected-anchor handling when `directDecision.effect === "allow"`:
+    // Parity with mediator protected-anchor handling when `directDecision.effect === "allow"` (ADR-18A ask-first):
     expect(
       decideStagedScope({
         rules: [{ action: "*", resource: "*", effect: "allow" }],
@@ -535,7 +534,7 @@ describe("MH-45 broker: the foreign-permission evaluate hook answers only verifi
         op: "other",
         resources: sshGlob,
       }),
-    ).toEqual({ effect: "deny", reason: "protected-anchor" })
+    ).toEqual({ effect: "ask", reason: "protected-anchor" })
     expect(
       decideStagedScope({
         rules: [
