@@ -660,6 +660,7 @@ export const PUBLIC_REPO_REQUIRED_GITHUB = new Map<string, "file" | "dir">([
   ["workflows", "dir"],
   ["ISSUE_TEMPLATE", "dir"],
   ["FUNDING.yml", "file"],
+  ["dependabot.yml", "file"],
 ])
 
 export const PUBLIC_REPO_REQUIRED_WORKFLOWS = new Set([
