@@ -6,7 +6,7 @@ This tutorial takes you from an OpenCode V2 installation to your first turn with
 
 ## 1. Check prerequisites per Harness
 
-You need OpenCode V2 on `PATH` (or `~/.opencode/bin/opencode`) matching the `@opencode/plugin` peer range `>=2.1.4 <3` (baseline `2.4.6`). OpenCode V1 hosts cannot load this plugin. Run `npx hmoc-steward-acp --check` to inspect OpenCode V2 and your available Harness executables without writing any configuration files, or `npx hmoc-steward-acp --diagnostics` for a redacted environment summary.
+You need OpenCode V2 on `PATH` (or `~/.opencode/bin/opencode`) matching the `@opencode/plugin` peer range `>=2.1.4 <3` (baseline `2.5.0`). OpenCode V1 hosts cannot load this plugin. Run `npx hmoc-steward-acp --check` to inspect OpenCode V2 and your available Harness executables without writing any configuration files, or `npx hmoc-steward-acp --diagnostics` for a redacted environment summary.
 
 You can use any subset of the five active Harnesses across macOS, Linux, WSL, and Windows:
 
@@ -26,10 +26,10 @@ Three rules govern executable detection:
 
 ## 2. Install hmoc-steward-acp
 
-Documentation for `0.7.4`. Install the plugin globally through OpenCode:
+Documentation for `0.7.5`. Install the plugin globally through OpenCode:
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.7.4
+opencode plugin add hmoc-steward-acp@0.7.5
 ```
 
 Alternatively, run the shipped installer to check OpenCode V2 and Harness availability and wire `opencode.json` automatically:
@@ -42,7 +42,7 @@ npx hmoc-steward-acp --diagnostics   # redacted diagnostic report (add --json fo
 npx hmoc-steward-acp --force         # wire opencode.json even if no Harness CLI is installed yet
 ```
 
-For manual project-only installation, add `"hmoc-steward-acp@0.7.4"` to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older package entry instead of adding a duplicate.
+For manual project-only installation, add `"hmoc-steward-acp@0.7.5"` to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older package entry instead of adding a duplicate.
 
 ## 3. Run first turns with free opencode/big-pickle
 

@@ -246,6 +246,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
 export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
   readonly freshTrajectory: boolean
   readonly bound: SessionBinding | undefined
+  readonly activeAuthAccountId?: string
   readonly key?: string
   readonly childSessionID: string
   readonly requestTag: string | undefined
@@ -342,6 +343,8 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
   // pausing strictly when the irreducible payload still exceeds an explicit bound.
   const needsSeedBoundCheck = freshTrajectory || (plan.catchUpRows ?? []).length > 0
   let seedBound: { readonly tokens: number; readonly source: string } | undefined
+  const ownedBoundForSeed = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
+  const seedAccountId = freshTrajectory ? input.activeAuthAccountId : ownedBoundForSeed?.accountId
   if (needsSeedBoundCheck) {
     const boundPolicy = prefetchedCreationPolicy?.policy ??
       (freshTrajectory || typeof runtime.options.creationPolicy === "function" || runtime.options.creationPolicy === undefined
@@ -354,6 +357,7 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
       childSessionID,
       (switchVerdict.kind === "switch" ? switchVerdict.resolvedModel : undefined) ?? explicitModel ?? requestedModel,
       boundPolicy,
+      seedAccountId,
     )
   }
 

@@ -15,13 +15,15 @@ import type {
 import type { CanonicalHarnessSession, NativeCreationLaunch } from "../provider-types"
 import { PENDING_SWITCH_PREFIX } from "./binding-format"
 import { clearSessionCatalogs, dropSessionCatalog } from "./catalog-state"
+import { buildEngineEvents } from "./engine-events"
 import { isPinnedEngineMismatch, isSlotBusy, sameArtifactIdentity, TrajectoryAdmissionRefusal } from "./engine-policy"
+import type { EnginePoolSlot } from "./engine-pool"
 import type { RetryInvocation } from "./engine-retry"
 import { journal } from "./journal"
 import { interruptible } from "./language-stream"
 import { isDriverIdleForAuthRecycle } from "./lifecycle"
 import { closeAllMcpBridges, closeSessionMcpBridge } from "./mcp-bridge-session"
-import type { ProviderRuntime, RuntimeSessionBridge } from "./state"
+import { resolveFsTakeoverEvidence, type ProviderRuntime, type RuntimeSessionBridge } from "./state"
 
 export interface RuntimeServingSession {
   readonly alive: boolean
@@ -66,13 +68,17 @@ export const unwrapBridge = <T>(result: SessionBridgeResult<T>): T => {
   throw new Error(failure.detail)
 }
 
-const buildRuntimeSessionBridge = (runtime: ProviderRuntime, session: CanonicalHarnessSession): RuntimeSessionBridge =>
+const buildRuntimeSessionBridge = (
+  runtime: ProviderRuntime,
+  session: CanonicalHarnessSession,
+  slot: EnginePoolSlot,
+): RuntimeSessionBridge =>
   createSessionBridge({
     client: session.client,
     authorize: async (input) => {
       if (runtime.closeStarted && input.operation !== "cancel") return { kind: "refused", reason: "native delegation owner is closing" }
       if (input.operation !== "new" && input.foreignSessionId !== undefined) {
-        const owner = runtime.foreignToChild.get(input.foreignSessionId)
+        const owner = runtime.foreignToChild.getFor(slot.accountKey, input.foreignSessionId)
         if (owner !== undefined && owner !== input.hostSessionId && input.hostSessionId !== `${PENDING_SWITCH_PREFIX}${owner}`) {
           return {
             kind: "refused",
@@ -87,16 +93,22 @@ const buildRuntimeSessionBridge = (runtime: ProviderRuntime, session: CanonicalH
 // MH-28: the shared session-load classifier owns the code/pattern table;
 // native keeps the operation guard (`session/load` only) and the
 // AcpError narrowing callers rely on for `wireMessage` copy.
-const isCrossAccountLoadFailure = (error: unknown): error is AcpError =>
+const isCrossAccountLoadFailure = (
+  error: unknown,
+  crossAccountLoadPatterns?: readonly RegExp[],
+): error is AcpError =>
   error instanceof AcpError &&
   error.operation === "load" &&
-  classifySessionLoadError(error).isCrossAccountOrStoreError
+  classifySessionLoadError(error, crossAccountLoadPatterns).isCrossAccountOrStoreError
 
 // A foreign error is terminal when the boundary says so — a recognized
-// dialect failure class, permanent code evidence, or a cross-account/GEMINI_HOME
+// dialect failure class, permanent code evidence, or a cross-account
 // session/load store mismatch (MH-19). Vendor kind strings never reach this module (REQ-HARN-02).
-export const terminalForeignFailure = (error: unknown): error is AcpError =>
-  error instanceof AcpError && (error.terminal || isCrossAccountLoadFailure(error))
+export const terminalForeignFailure = (
+  error: unknown,
+  crossAccountLoadPatterns?: readonly RegExp[],
+): error is AcpError =>
+  error instanceof AcpError && (error.terminal || isCrossAccountLoadFailure(error, crossAccountLoadPatterns))
 
 export const ensureSession = async (
   runtime: ProviderRuntime,
@@ -118,9 +130,9 @@ export const ensureSession = async (
       knownAuthEpoch: runtime.knownAuthEpoch,
       onBeforeClose: async (_evicted, foreignIds, noLiveSlotsRemaining) => {
         for (const fid of foreignIds) {
-          runtime.toolBridges.delete(fid)
-          dropSessionCatalog(runtime, fid)
-          const child = runtime.foreignToChild.get(fid)
+          runtime.toolBridges.deleteFor(slot.accountKey, fid)
+          dropSessionCatalog(runtime, fid, slot.accountKey, true)
+          const child = runtime.foreignToChild.getFor(slot.accountKey, fid)
           if (child !== undefined) {
             await closeSessionMcpBridge(runtime, child)
             await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${child}`)
@@ -189,14 +201,16 @@ export const ensureSession = async (
       const spawnEpoch = runtime.knownAuthEpoch
       const usePrepared = pendingPreparedLaunch
       pendingPreparedLaunch = undefined
+      const fsTakeoverEvidence = resolveFsTakeoverEvidence(runtime)
+      const slotEvents = buildEngineEvents(runtime, slot.accountId)
       const launchInput = {
         cwd: runtime.options.cwd,
-        events: runtime.events,
+        events: slotEvents,
         clientCapabilities: { plan: true, subagents: true },
         ...(requestedAccountId === undefined ? {} : { accountId: requestedAccountId }),
         ...(launch === undefined ? {} : { launch }),
         hostPermissionAssertAvailable: runtime.fsCapable,
-        ...(runtime.options.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: runtime.options.fsTakeoverEvidence }),
+        ...(fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence }),
       }
       const spawned: CanonicalHarnessSession =
         runtime.options.openSession !== undefined
@@ -209,7 +223,7 @@ export const ensureSession = async (
                   ? await runtime.options.prepareEngine(launchInput).spawn()
                   : await runtime.options.spawnEngine({
                       cwd: runtime.options.cwd,
-                      events: runtime.events,
+                      events: slotEvents,
                       clientCapabilities: { plan: true, subagents: true },
                       ...(requestedAccountId === undefined ? {} : { accountId: requestedAccountId }),
                       ...(launch === undefined ? {} : { launch }),
@@ -224,14 +238,14 @@ export const ensureSession = async (
       runtime.enginePool.registerSession({
         slot,
         session: spawned,
-        bridge: buildRuntimeSessionBridge(runtime, spawned),
+        bridge: buildRuntimeSessionBridge(runtime, spawned, slot),
         pinnedArtifact: launch?.identity,
         boundAuthEpoch: spawnEpoch,
         pendingAuthRecycle: runtime.knownAuthEpoch > spawnEpoch,
       })
       for (const fid of prevForeignIds) {
-        runtime.toolBridges.delete(fid)
-        dropSessionCatalog(runtime, fid)
+        runtime.toolBridges.deleteFor(slot.accountKey, fid)
+        dropSessionCatalog(runtime, fid, slot.accountKey, true)
       }
       return spawned
     })()

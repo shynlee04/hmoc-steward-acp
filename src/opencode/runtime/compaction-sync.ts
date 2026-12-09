@@ -14,6 +14,7 @@ import {
 } from "./compaction-codec"
 import { journal } from "./journal"
 import { asNumber } from "./language-stream"
+import { accountKeyOf, mapGet, mapHas } from "./runtime-account-maps"
 import { normalizeSteerSelection } from "./session-ownership"
 import { type CompactionWaiter, type ProviderRuntime, runtimeForDriver } from "./state"
 
@@ -29,16 +30,15 @@ export type CompactionSyncResult =
   | { readonly kind: "synced"; readonly result: SessionCompactionResult }
   | { readonly kind: "fallback"; readonly reason: string }
 
-type CompactCapableClient = CanonicalHarnessSession["client"] & {
-  readonly compactSession?: (sessionId: string, signal?: AbortSignal) => Promise<unknown>
-}
+type CompactCapableClient = CanonicalHarnessSession["client"] & { readonly compactSession?: (sessionId: string, signal?: AbortSignal) => Promise<unknown> }
 
 const slotForAccount = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
   accountId: string | undefined,
+  scoped = accountId !== undefined,
 ) => {
-  const direct = runtime.enginePool.slotForForeign(foreignSessionID)
+  const direct = runtime.enginePool.slotForForeign(foreignSessionID, scoped ? accountKeyOf(accountId) : undefined)
   if (direct !== undefined && direct.accountId === accountId) return direct
   return runtime.enginePool.peekSlot(accountId)
 }
@@ -49,24 +49,23 @@ export const detectForeignCompactionCapability = (
   persistedSupportsCompact?: boolean,
   persistedCompactKind?: "acp-native" | "slash-command",
   accountId?: string,
+  scoped = accountId !== undefined,
 ): ForeignCompactionCapability => {
-  const slotSession = slotForAccount(runtime, foreignSessionID, accountId)?.session
+  const slotSession = slotForAccount(runtime, foreignSessionID, accountId, scoped)?.session
   const client: CompactCapableClient | undefined = slotSession?.client
-  const agentCaps = slotSession?.capabilities?.initialized?.agentCapabilities
-  const caps = asPlainRecord(agentCaps)
+  const caps = asPlainRecord(slotSession?.capabilities?.initialized?.agentCapabilities)
   const sessionCaps = caps !== undefined ? asPlainRecord(caps["sessionCapabilities"]) : undefined
   const nativeAdvertised =
     caps?.["compaction"] === true || isPlainRecord(caps?.["compaction"]) ||
     sessionCaps?.["compaction"] === true || isPlainRecord(sessionCaps?.["compaction"])
   if (nativeAdvertised && typeof client?.compactSession === "function") return { kind: "acp-native" }
-  if (runtime.foreignCommands.has(foreignSessionID)) {
-    const compact = (runtime.foreignCommands.get(foreignSessionID) ?? []).find(
+  if (mapHas(runtime.foreignCommands, foreignSessionID, accountId, scoped)) {
+    const compact = (mapGet(runtime.foreignCommands, foreignSessionID, accountId, scoped) ?? []).find(
       (cmd) => cmd.name.replace(/^\/+/, "").toLowerCase() === "compact",
     )
-    if (compact !== undefined) {
-      return { kind: "slash-command", command: compact.name.startsWith("/") ? compact.name : `/${compact.name}` }
-    }
-    return { kind: "none" }
+    return compact !== undefined
+      ? { kind: "slash-command", command: compact.name.startsWith("/") ? compact.name : `/${compact.name}` }
+      : { kind: "none" }
   }
   if (nativeAdvertised) return { kind: "none" }
   if (persistedSupportsCompact === true && persistedCompactKind !== "acp-native") {
@@ -90,6 +89,7 @@ const dispatchAndAwaitCompaction = async (input: {
   readonly runtime: ProviderRuntime
   readonly session: CanonicalHarnessSession
   readonly foreignSessionID: string
+  readonly accountId?: string
   readonly capability: Exclude<ForeignCompactionCapability, { readonly kind: "none" }>
   readonly timeoutMs: number
   readonly signal?: AbortSignal
@@ -97,7 +97,7 @@ const dispatchAndAwaitCompaction = async (input: {
   | { readonly ok: true; readonly summary: string; readonly usage?: { readonly update: SessionUpdate; readonly meta: UpdateMeta } }
   | { readonly ok: false; readonly reason: string }
 > => {
-  const { runtime, session, foreignSessionID, capability, timeoutMs } = input
+  const { runtime, session, foreignSessionID, accountId, capability, timeoutMs } = input
   const chunks: string[] = []
   const agentChunks: string[] = []
   let activeId: string | undefined
@@ -145,7 +145,7 @@ const dispatchAndAwaitCompaction = async (input: {
     },
   }
 
-  runtime.compactionWaiters.set(foreignSessionID, waiter)
+  runtime.compactionWaiters.setFor(accountId, foreignSessionID, waiter)
   const controller = new AbortController()
   const onExternalAbort = (): void => {
     controller.abort(input.signal?.reason)
@@ -271,7 +271,7 @@ const dispatchAndAwaitCompaction = async (input: {
     input.signal?.removeEventListener("abort", onExternalAbort)
     if (onControllerAbort !== undefined) controller.signal.removeEventListener("abort", onControllerAbort)
     if (timer !== undefined) clearTimeout(timer)
-    if (runtime.compactionWaiters.get(foreignSessionID) === waiter) runtime.compactionWaiters.delete(foreignSessionID)
+    if (runtime.compactionWaiters.getFor(accountId, foreignSessionID) === waiter) runtime.compactionWaiters.deleteFor(accountId, foreignSessionID)
   }
 }
 
@@ -292,20 +292,19 @@ export const runSyncedCompaction = async (
   }
   const bound: OwnedTrajectoryBinding = read.binding
   const foreignSessionID = bound.foreignSessionID
-  const session = slotForAccount(runtime, foreignSessionID, bound.accountId)?.session
-  if (session === undefined || !session.alive) {
-    return { kind: "fallback", reason: "unattached" }
-  }
-  if (!runtime.attached.has(foreignSessionID) || runtime.foreignToChild.get(foreignSessionID) !== input.sessionID) {
+  const accountId = bound.accountId
+  const session = slotForAccount(runtime, foreignSessionID, accountId, true)?.session
+  if (session === undefined || !session.alive) return { kind: "fallback", reason: "unattached" }
+  if (!runtime.isForeignAttached(accountId, foreignSessionID, true) || runtime.foreignToChild.getFor(accountId, foreignSessionID) !== input.sessionID) {
     return { kind: "fallback", reason: "foreign-session-unattached" }
   }
   const isBusy = () =>
-    runtime.inFlight.has(input.sessionID) || runtime.settlingTurns.has(input.sessionID) || runtime.activeForeignTurns.has(foreignSessionID)
+    runtime.inFlight.has(input.sessionID) || runtime.settlingTurns.has(input.sessionID) || runtime.activeForeignTurns.hasFor(accountId, foreignSessionID)
   // Claim the turn, settlement, foreign-turn and compaction slots in one
   // synchronous step before the first await. A microtask gap here lets a
   // concurrent admission observe `inFlight` empty while the compaction lock is
   // already visible, so both writers interleave on one foreign session.
-  if (isBusy() || runtime.compactionLocks.has(foreignSessionID)) return { kind: "fallback", reason: "busy" }
+  if (isBusy() || runtime.compactionLocks.hasFor(accountId, foreignSessionID)) return { kind: "fallback", reason: "busy" }
   if (bound.phase !== "acknowledged") {
     return { kind: "fallback", reason: `binding-phase-${bound.phase}` }
   }
@@ -333,12 +332,12 @@ export const runSyncedCompaction = async (
       return { kind: "fallback", reason: "pending-switch-unresolved" }
     }
   }
-  const capability = detectForeignCompactionCapability(runtime, foreignSessionID, bound.supportsCompact, bound.compactKind, bound.accountId)
+  const capability = detectForeignCompactionCapability(runtime, foreignSessionID, bound.supportsCompact, bound.compactKind, accountId, true)
   if (capability.kind === "none") return { kind: "fallback", reason: "unsupported" }
-  if (!runtime.attached.has(foreignSessionID) || runtime.foreignToChild.get(foreignSessionID) !== input.sessionID) {
+  if (!runtime.isForeignAttached(accountId, foreignSessionID, true) || runtime.foreignToChild.getFor(accountId, foreignSessionID) !== input.sessionID) {
     return { kind: "fallback", reason: "foreign-session-unattached" }
   }
-  if (isBusy() || runtime.compactionLocks.has(foreignSessionID)) return { kind: "fallback", reason: "busy" }
+  if (isBusy() || runtime.compactionLocks.hasFor(accountId, foreignSessionID)) return { kind: "fallback", reason: "busy" }
   if (!session.alive || runtime.closeStarted) return { kind: "fallback", reason: "unattached" }
 
   let result: CompactionSyncResult = { kind: "fallback", reason: "unattached" }
@@ -349,20 +348,15 @@ export const runSyncedCompaction = async (
   const settled = new Promise<void>((resolve) => { resolveSettled = resolve })
   let resolveLock!: () => void
   const lock = new Promise<void>((resolve) => { resolveLock = resolve })
-  const modeAgent =
-    runtime.actingAgents.get(input.sessionID) ??
-    bound.currentModeAgent ??
-    runtime.options.profile.internalAgent
+  const modeAgent = runtime.actingAgents.get(input.sessionID) ?? bound.currentModeAgent ?? runtime.options.profile.internalAgent
   runtime.actingAgents.set(input.sessionID, modeAgent)
   const boundView = currentSettingsView(bound)
-  const transportRef =
-    boundView.currentTransportRef ?? boundView.creationTransportRef ?? boundView.creationApplied?.model ?? ""
-  const leaseSelection =
-    transportRef === "" ? undefined : normalizeSteerSelection(transportRef, runtime.options.profile.provider)
+  const transportRef = boundView.currentTransportRef ?? boundView.creationTransportRef ?? boundView.creationApplied?.model ?? ""
+  const leaseSelection = transportRef === "" ? undefined : normalizeSteerSelection(transportRef, runtime.options.profile.provider)
   runtime.inFlight.set(input.sessionID, compactionClaim)
   runtime.settlingTurns.set(input.sessionID, settled)
-  runtime.compactionLocks.set(foreignSessionID, lock)
-  runtime.activeForeignTurns.set(foreignSessionID, {
+  runtime.compactionLocks.setFor(accountId, foreignSessionID, lock)
+  runtime.activeForeignTurns.setFor(accountId, foreignSessionID, {
     nativeSessionID: input.sessionID,
     agent: modeAgent,
     cwd: runtime.options.cwd,
@@ -392,6 +386,7 @@ export const runSyncedCompaction = async (
         runtime,
         session,
         foreignSessionID,
+        accountId,
         capability,
         timeoutMs: input.timeoutMs ?? COMPACTION_SYNC_TIMEOUT_MS,
         signal: compactionController.signal,
@@ -451,7 +446,7 @@ export const runSyncedCompaction = async (
         if (write !== undefined) await write.catch(() => { })
         if (typeof update.size === "number" && Number.isSafeInteger(update.size) && update.size > 0) {
           contextLimit = update.size
-          const model = runtime.sessionCatalogs.get(foreignSessionID)?.model?.currentValue ?? view.creationApplied?.model
+          const model = runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.model?.currentValue ?? view.creationApplied?.model
           if (model !== undefined) runtime.publishedContextLimits.set(model, update.size)
         }
         tokens = {
@@ -475,18 +470,10 @@ export const runSyncedCompaction = async (
       }
     } finally {
       runtime.ownershipRegistry.endTurn(input.sessionID, runtime.options.profile.id, compactionTurnId)
-      if (runtime.activeForeignTurns.get(foreignSessionID)?.turnId === compactionTurnId) {
-        runtime.activeForeignTurns.delete(foreignSessionID)
-      }
-      if (runtime.inFlight.get(input.sessionID) === compactionClaim) {
-        runtime.inFlight.delete(input.sessionID)
-      }
-      if (runtime.settlingTurns.get(input.sessionID) === settled) {
-        runtime.settlingTurns.delete(input.sessionID)
-      }
-      if (runtime.compactionLocks.get(foreignSessionID) === lock) {
-        runtime.compactionLocks.delete(foreignSessionID)
-      }
+      if (runtime.activeForeignTurns.getFor(accountId, foreignSessionID)?.turnId === compactionTurnId) runtime.activeForeignTurns.deleteFor(accountId, foreignSessionID)
+      if (runtime.inFlight.get(input.sessionID) === compactionClaim) runtime.inFlight.delete(input.sessionID)
+      if (runtime.settlingTurns.get(input.sessionID) === settled) runtime.settlingTurns.delete(input.sessionID)
+      if (runtime.compactionLocks.getFor(accountId, foreignSessionID) === lock) runtime.compactionLocks.deleteFor(accountId, foreignSessionID)
       resolveSettled()
       resolveLock()
     }

@@ -8,6 +8,7 @@ import {
   resolveOsDirs,
   type CrossOsEnv,
 } from "../cross-os-platform"
+import { REGISTERED_PROFILES, type HarnessProfile } from "../harness-profile"
 import { boundedJournalMessage, isSafeAccountDirSegment, type AuthJournalSink } from "./harness-auth-state"
 
 export interface AccountDirFs {
@@ -23,7 +24,7 @@ export interface AccountCleanupContext {
 
 export interface AccountDirOps {
   accountsRootFor(harnessId: string): string
-  ensureIsolatedAccountDir(harnessId: string, accountId: string): Promise<string>
+  ensureIsolatedAccountDir(harnessId: string, accountId: string, requiredSubdirs?: readonly string[]): Promise<string>
   writeAntigravityGeminiApiSettings(accountDir: string): Promise<void>
   removeIsolatedAccountDirSafe(
     harnessId: string,
@@ -38,10 +39,9 @@ export interface AccountDirOps {
   onCleanupError(harnessId: string, step: string, accountId?: string): (error: unknown) => void
 }
 
-const XDG_SUBDIR_HARNESSES: ReadonlySet<string> = new Set(["devin", "cursor", "github-copilot"])
-
 export const createAccountDirOps = (deps: {
   readonly osEnv: CrossOsEnv
+  readonly profiles?: readonly HarnessProfile[]
   readonly accountsRoot?: string
   readonly accountsRootFor?: (harnessId: string) => string
   readonly caller: string
@@ -84,15 +84,22 @@ export const createAccountDirOps = (deps: {
     }
   }
 
-  const ensureIsolatedAccountDir = async (harnessId: string, accountId: string): Promise<string> => {
+  const ensureIsolatedAccountDir = async (
+    harnessId: string,
+    accountId: string,
+    requiredSubdirs?: readonly string[],
+  ): Promise<string> => {
     if (!isSafeAccountDirSegment(accountId)) {
       throw new Error(`${harnessId}: unsafe account directory segment "${accountId}"`)
     }
     const accountDir = p.join(accountsRootFor(harnessId), accountId)
     await fsPort.mkdir(accountDir)
-    if (XDG_SUBDIR_HARNESSES.has(harnessId)) {
-      await fsPort.mkdir(p.join(accountDir, "config"))
-      await fsPort.mkdir(p.join(accountDir, "data"))
+    const subdirs =
+      requiredSubdirs ??
+      (deps.profiles ?? REGISTERED_PROFILES).find((entry) => entry.id === harnessId)?.accountIsolation?.mountLayout?.requiredSubdirs ??
+      []
+    for (const subdir of subdirs) {
+      await fsPort.mkdir(p.join(accountDir, subdir))
     }
     if (isWindowsPlatform(osEnv.platform)) {
       await fsPort.mkdir(p.join(accountDir, "appdata"))

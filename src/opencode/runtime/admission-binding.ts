@@ -193,13 +193,14 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
         return stoppedError(new Error(`native delegation: session binding for ${childSessionID} is bound to foreign session ${bound.foreignSessionID} whose creation admission never completed — paused with no foreign effects`))
       }
       if (!foreignHarness) {
-        const owner = runtime.foreignToChild.get(bound.foreignSessionID)
+        const owner = runtime.foreignToChild.getFor(bound.accountId, bound.foreignSessionID)
         if (owner !== undefined && owner !== childSessionID) {
           release()
           journal(runtime, { event: "refused", reason: "competing-writer", session: childSessionID, owner, foreignSession: bound.foreignSessionID })
           return stoppedError(new Error(`native delegation: foreign trajectory ${bound.foreignSessionID} is owned by child ${owner}; a second writer for ${childSessionID} is refused`))
         }
-        runtime.foreignToChild.set(bound.foreignSessionID, childSessionID)
+        runtime.foreignToChild.setFor(bound.accountId, bound.foreignSessionID, childSessionID)
+        runtime.childAccountIds.set(childSessionID, bound.accountId)
       }
       // No account-switch bypass here: an unacknowledged turn reconciles
       // under the bound account first (its mount threads the old account);
@@ -257,7 +258,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
           return reconciled
         }
         if (reconciled.kind === "fresh-fallback") {
-          const evicted = evictForeignBinding(runtime, targetBound.foreignSessionID, childSessionID)
+          const evicted = evictForeignBinding(runtime, targetBound.foreignSessionID, childSessionID, targetBound.accountId, true)
           if (evicted !== undefined) await evicted
           bound = undefined
           prePermission = undefined
@@ -268,7 +269,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
             recoveryNote = `[recovered] turn ${reconciled.recovery.turn} settled from the foreign trajectory (${answered ? "assistant answer replayed" : "no answer recorded"})`
           }
         } else {
-          const reconcileDrift = runtime.refusedForeign.get(bound.foreignSessionID)
+          const reconcileDrift = runtime.refusedForeign.getFor(bound.accountId, bound.foreignSessionID)
           release()
           journal(runtime, { event: "admission-paused", reason: reconciled.reason, proof: reconciled.proof, phase: reconciled.phase, session: childSessionID, foreignSession: bound.foreignSessionID, turn: bound.turn })
           return stoppedError(
@@ -296,7 +297,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
   // explicit `undefined` for default-CLI) so watchers never fall back to
   // the ambient engine account, without clobbering parent or cross-harness ids.
   if (bound !== undefined && isOwnedTrajectoryBinding(bound) && bound.harness === runtime.options.profile.id) {
-    runtime.sessionAccountIds.set(bound.foreignSessionID, bound.accountId)
+    runtime.sessionAccountIds.setFor(bound.accountId, bound.foreignSessionID, bound.accountId)
   }
   return { kind: "ready" as const, parentage, key, bound, recoveryNote, prePermission }
 }

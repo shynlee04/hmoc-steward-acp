@@ -251,7 +251,7 @@ export interface NativeDelegationDriverOptions {
   // Resolve artifact identity and enforcement coverage before spawning.
   readonly prepareEngine?: NativePrepareEngine
   readonly openSession?: OpenHarnessSession
-  readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence
+  readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence | (() => EngineFsTakeoverEvidence | undefined)
   // Only a matching serving artifact and unrestricted intent can skip the mode assertion.
   readonly harnessPolicyEvidence?: HarnessOwnedPolicyEvidence
   readonly assertPermission?: (input: NativeFsAssertInput) => Promise<void>
@@ -267,7 +267,6 @@ export interface NativeDelegationDriverOptions {
   readonly detachedChildWatcher?: DetachedSubagentWatcherFactory
   readonly detachedChildPollMs?: number
   readonly holdEmptySubagentSpawnAck?: boolean
-  readonly antigravityChildPollMs?: number
   readonly foreignReplayUnattachedTimeoutMs?: number
   readonly subagentAskGraceMs?: number
   readonly subagentBootstrapWaitMs?: number

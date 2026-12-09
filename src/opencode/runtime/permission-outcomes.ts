@@ -5,6 +5,7 @@ import type { NativePermissionBridge } from "../provider-types"
 import { journal } from "./journal"
 import type { PermissionGate } from "./permission-gates"
 import { requestKeyFor, askIdentityFor } from "./permission-requests"
+import { mapGet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
 // MH-45 (REQ-HARN-29): a named settle detail — the stable machine-readable
@@ -68,10 +69,17 @@ interface OutageEvidence {
   readonly evaluate: "entered" | "not-observed"
 }
 
-export const recordHostDecided = (runtime: ProviderRuntime, request: PermissionRequestParams): void => {
+export const recordHostDecided = (
+  runtime: ProviderRuntime,
+  request: PermissionRequestParams,
+  accountId?: string,
+  scoped = accountId !== undefined,
+): void => {
   const toolCall = bindingText(request.toolCall?.toolCallId)
-  const routedSessionId = runtime.subagentSessionToParent.get(request.sessionId)?.parentForeignSessionId ?? request.sessionId
-  const child = runtime.foreignToChild.get(routedSessionId)
+  const routedSessionId =
+    mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)?.parentForeignSessionId ??
+    request.sessionId
+  const child = mapGet(runtime.foreignToChild, routedSessionId, accountId, scoped)
   if (toolCall === undefined || child === undefined) return
   let calls = runtime.hostDecidedToolCalls.get(child)
   if (calls === undefined) runtime.hostDecidedToolCalls.set(child, calls = new Set())
@@ -85,11 +93,19 @@ export const releaseHostCard = (runtime: ProviderRuntime, sessionID: string, req
   void runtime.options.permissionBridge?.reject?.({ sessionID, requestID }).catch(() => { })
 }
 
-export const surfaceOutcomeNote = (runtime: ProviderRuntime, key: string, identity: string, foreignSessionID: string, detail: NativeOutcomeDetail | undefined): void => {
+export const surfaceOutcomeNote = (
+  runtime: ProviderRuntime,
+  key: string,
+  identity: string,
+  foreignSessionID: string,
+  detail: NativeOutcomeDetail | undefined,
+  accountId?: string,
+  scoped = accountId !== undefined,
+): void => {
   const noteKey = `${key}:${identity}`
   if (detail === undefined || runtime.notedAsks.has(noteKey)) return
   runtime.notedAsks.add(noteKey)
-  runtime.noteCollectors.get(foreignSessionID)?.(detail)
+  mapGet(runtime.noteCollectors, foreignSessionID, accountId, scoped)?.(detail)
 }
 
 // MH-45 (REQ-HARN-29): the named refusals. Each settles reject and journals
@@ -384,9 +400,17 @@ export const mapOutcome = (runtime: ProviderRuntime, reply: "once" | "always" | 
       return { outcome: "cancelled" as const }
     }
     const named = noAllowOnceDetail(runtime, toolCall)
-    const routedSessionId = runtime.subagentSessionToParent.get(request.sessionId)?.parentForeignSessionId ?? request.sessionId
+    const pendingKey = requestKeyFor(request)
+    const pending = runtime.pendingByRequest.get(pendingKey)
+    const routedSessionId =
+      mapGet(
+        runtime.subagentSessionToParent,
+        request.sessionId,
+        pending?.accountId,
+        pending?.scoped,
+      )?.parentForeignSessionId ?? request.sessionId
     recordHostDecided(runtime, request)
-    surfaceOutcomeNote(runtime, requestKeyFor(request), askIdentityFor(request), routedSessionId, named)
+    surfaceOutcomeNote(runtime, pendingKey, askIdentityFor(request), routedSessionId, named)
     journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: named.reason, message: named.message })
     return wireOutcome(named)
   }

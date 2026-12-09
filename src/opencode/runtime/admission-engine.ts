@@ -92,18 +92,18 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     }
     // MH-26: a mid-turn re-attach is still a fresh attach — a marked or
     // newly-refused load cannot feed a retried prompt.
-    const marked = runtime.refusedForeign.get(sid)
+    const marked = runtime.refusedForeign.getFor(slot.accountId, sid)
     if (marked !== undefined) {
       throw new SessionRestoreError(new Error(settingsRefusalMessage(childSessionID, sid, marked.drifts, input.parentage?.kind)))
     }
     // The live claim must still name this child — a re-minted id
     // rebound to another child must never carry this child's writes,
     // and mere `attached` membership is not ownership proof.
-    const claimOwner = runtime.foreignToChild.get(sid)
+    const claimOwner = runtime.foreignToChild.getFor(slot.accountId, sid)
     if (claimOwner !== undefined && claimOwner !== childSessionID) {
       throw new SessionRestoreError(new Error(`native delegation: foreign session ${sid} is owned by child ${claimOwner} on this engine — refusing to route ${childSessionID}'s write into another child's session`))
     }
-    const alreadyAttached = runtime.attached.has(sid)
+    const alreadyAttached = runtime.isForeignAttached(slot.accountId, sid, true)
     if (alreadyAttached) {
       if (claimOwner === undefined) {
         throw new SessionRestoreError(new Error(`native delegation: foreign session ${sid} is attached without an ownership claim — refusing to route ${childSessionID}'s write`))
@@ -167,7 +167,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
             derivedRegime: input.derivedRegime,
             assertedMode: targetAssertedMode,
             ...(input.askingPermissionsFacet === undefined ? {} : { permissionsFacet: input.askingPermissionsFacet }),
-          })
+          }, slot.accountId, true)
           if (!askingCheck.ok) {
             journal(runtime, {
               event: "refused",
@@ -193,6 +193,8 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
             ...(restoreFromPlan ? { forceModeRestore: true } : {}),
             ...(targetModeCandidates === undefined ? {} : { modeCandidates: targetModeCandidates }),
             ...(input.askingPermissionsFacet === undefined ? {} : { permissionsFacet: input.askingPermissionsFacet }),
+            accountId: slot.accountId,
+            scoped: true,
           },
         )
         restoredWithoutBypass.delete(sid)
@@ -278,7 +280,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
       }
     }, sid),
     cancelSession: async (hostSessionId, sid) => {
-      if (physicalPromptInFlight && runtime.foreignToChild.get(sid) === childSessionID && slot.sessionBridge !== undefined) {
+      if (physicalPromptInFlight && runtime.foreignToChild.getFor(slot.accountId, sid) === childSessionID && slot.sessionBridge !== undefined) {
         unwrapBridge(await slot.sessionBridge.cancelSession({
           hostSessionId,
           cwd: runtime.options.cwd,

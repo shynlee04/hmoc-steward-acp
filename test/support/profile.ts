@@ -1,5 +1,4 @@
 import type { HarnessProfile } from "../../src/harness-profile"
-import { cwdScopedSessionListBoundary } from "../../src/session-list-scope"
 import {
   asNumber,
   asRecord,
@@ -302,7 +301,6 @@ export const claudeFixtureProfile: HarnessProfile = {
   modelFacet: true,
   thinkingFacet: true,
   effortOptionIds: ["effort"],
-  engineBoundary: cwdScopedSessionListBoundary("claude fixture engine boundary refuses session/list without cwd"),
   observation: { tool: "claude-observation", metaKey: "claude", permissionPrefix: "claude-" },
   pluginSignIn: false,
   copy: {
@@ -335,7 +333,6 @@ export const cursorFixtureProfile: HarnessProfile = {
   defaultRank: false,
   modelFacet: true,
   thinkingFacet: false,
-  engineBoundary: cwdScopedSessionListBoundary("cursor fixture engine boundary refuses session/list without cwd"),
   observation: { tool: "cursor-observation", metaKey: "cursor", permissionPrefix: "cursor-" },
   pluginSignIn: false,
   copy: {

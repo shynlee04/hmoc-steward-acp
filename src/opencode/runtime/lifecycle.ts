@@ -6,6 +6,7 @@ import { cancelSessionMcpBridgeInFlight, closeAllMcpBridges, closeSessionMcpBrid
 import { driverCloseDetail, turnCancelledDetail } from "./permission-outcomes"
 import { cancelTurnPermissions, clearTurnSettledAsks, settleRequest } from "./permission-requests"
 import { releaseFsWaiters } from "./permissions-fs"
+import { accountKeyOf, mapDelete, mapGet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
 const SESSION_CANCEL_SETTLE_MS = 5_000
@@ -45,18 +46,21 @@ const recycleUnresponsiveTransport = async (
   runtime: ProviderRuntime,
   fallbackClose?: () => Promise<void>,
   foreignSessionID?: string,
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): Promise<void> => {
+  const poolKey = scoped ? accountKeyOf(accountId) : undefined
   const targetSlot = foreignSessionID === undefined
     ? runtime.enginePool.currentSlot()
-    : runtime.enginePool.slotForForeign(foreignSessionID) ?? runtime.enginePool.currentSlot()
+    : runtime.enginePool.slotForForeign(foreignSessionID, poolKey) ?? (scoped ? runtime.enginePool.peekSlot(accountId) : undefined) ?? runtime.enginePool.currentSlot()
   if (targetSlot !== undefined && targetSlot.session !== undefined) {
     await runtime.enginePool.evictSlot(targetSlot, {
       knownAuthEpoch: runtime.knownAuthEpoch,
       onBeforeClose: async (_slot, foreignIds, noLiveSlotsRemaining) => {
         for (const fid of foreignIds) {
-          runtime.toolBridges.delete(fid)
-          dropSessionCatalog(runtime, fid)
-          const child = runtime.foreignToChild.get(fid)
+          runtime.toolBridges.deleteFor(targetSlot.accountKey, fid)
+          dropSessionCatalog(runtime, fid, targetSlot.accountKey, true)
+          const child = runtime.foreignToChild.getFor(targetSlot.accountKey, fid)
           if (child !== undefined) {
             await closeSessionMcpBridge(runtime, child)
             await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${child}`)
@@ -82,40 +86,49 @@ const recycleUnresponsiveTransport = async (
 }
 
 export const evictSessionMaps = (runtime: ProviderRuntime, sessionID: string): void => {
-  const foreignIDs: string[] = []
-  for (const [foreignID, childID] of runtime.foreignToChild.entries()) {
-    if (childID === sessionID) foreignIDs.push(foreignID)
+  const claims: Array<readonly [string | undefined, string]> = []
+  for (const [entryKey, foreignID, childID] of runtime.foreignToChild.scopedEntries()) {
+    if (childID === sessionID) claims.push([entryKey, foreignID])
   }
-  for (const foreignID of foreignIDs) {
-    evictForeignBinding(runtime, foreignID, sessionID)
-    runtime.attached.delete(foreignID)
-    runtime.enforcedScopes.delete(foreignID)
+  for (const [entryKey, foreignID] of claims) {
+    const entryScoped = entryKey !== undefined
+    evictForeignBinding(runtime, foreignID, sessionID, entryKey, entryScoped)
+    if (entryScoped) runtime.enginePool.detachForeign(foreignID, entryKey)
+    else runtime.attached.delete(foreignID)
+    mapDelete(runtime.enforcedScopes, foreignID, entryKey, entryScoped)
     runtime.options.workspaceGuard?.setPlanWriteAllowed?.(foreignID, false)
-    runtime.sinks.delete(foreignID)
-    runtime.turnAcceptance.delete(foreignID)
-    runtime.noteCollectors.delete(foreignID)
-    runtime.toolCallHints.delete(foreignID)
-    runtime.sessionAccountIds.delete(foreignID)
+    mapDelete(runtime.sinks, foreignID, entryKey, entryScoped)
+    mapDelete(runtime.turnAcceptance, foreignID, entryKey, entryScoped)
+    mapDelete(runtime.noteCollectors, foreignID, entryKey, entryScoped)
+    mapDelete(runtime.toolCallHints, foreignID, entryKey, entryScoped)
+    mapDelete(runtime.sessionAccountIds, foreignID, entryKey, entryScoped)
     const deltaPrefix = `${foreignID}\0`
-    for (const key of [...runtime.subagentDeltas.keys()]) {
-      if (key.startsWith(deltaPrefix)) runtime.subagentDeltas.delete(key)
+    for (const [ak, key] of runtime.subagentDeltas.scopedEntries()) {
+      if (key.startsWith(deltaPrefix) && (!entryScoped || ak === undefined || ak === entryKey)) {
+        mapDelete(runtime.subagentDeltas, key, ak, ak !== undefined)
+      }
     }
     const frontierPrefix = `${foreignID}:`
-    for (const key of [...runtime.turnFrontierIds.keys()]) {
-      if (key.startsWith(frontierPrefix)) runtime.turnFrontierIds.delete(key)
+    for (const [ak, key] of runtime.turnFrontierIds.scopedEntries()) {
+      if (key.startsWith(frontierPrefix) && (!entryScoped || ak === undefined || ak === entryKey)) {
+        mapDelete(runtime.turnFrontierIds, key, ak, ak !== undefined)
+      }
     }
-    dropSessionCatalog(runtime, foreignID)
-    clearTurnSettledAsks(runtime, foreignID)
+    dropSessionCatalog(runtime, foreignID, entryKey, entryScoped)
+    clearTurnSettledAsks(runtime, foreignID, undefined, entryKey, entryScoped)
   }
-  for (const [foreignID, lease] of [...runtime.activeOwnershipTurns.entries()]) {
+  for (const [entryKey, foreignID, lease] of runtime.activeOwnershipTurns.scopedEntries()) {
     if (lease.childSessionID !== sessionID) continue
-    runtime.activeOwnershipTurns.delete(foreignID)
+    mapDelete(runtime.activeOwnershipTurns, foreignID, entryKey, entryKey !== undefined)
     runtime.ownershipRegistry.endTurn(lease.childSessionID, runtime.options.profile.id, lease.turnId)
     const frontierPrefix = `${foreignID}:`
-    for (const key of [...runtime.turnFrontierIds.keys()]) {
-      if (key.startsWith(frontierPrefix)) runtime.turnFrontierIds.delete(key)
+    for (const [ak, key] of runtime.turnFrontierIds.scopedEntries()) {
+      if (key.startsWith(frontierPrefix) && (entryKey === undefined || ak === undefined || ak === entryKey)) {
+        mapDelete(runtime.turnFrontierIds, key, ak, ak !== undefined)
+      }
     }
   }
+  runtime.childAccountIds.delete(sessionID)
   const activeClaim = runtime.inFlight.get(sessionID)
   if (activeClaim?.turnId !== undefined) {
     runtime.ownershipRegistry.endTurn(sessionID, runtime.options.profile.id, activeClaim.turnId)
@@ -200,19 +213,21 @@ export const settleBoundedCancel = async (
   // ADR-15A: a cancel that outlived the settle deadline still releases the
   // session's in-flight foreground MCP calls before the transport recycles.
   cancelSessionMcpBridgeInFlight(runtime, input.hostSessionId, input.childSessionID)
+  const accountId = runtime.childAccountIds.get(input.childSessionID)
+  const scoped = runtime.childAccountIds.has(input.childSessionID)
   cancelTurnPermissions(runtime, input.foreignSessionID, input.childSessionID, input.turnId)
-  clearTurnSettledAsks(runtime, input.foreignSessionID, input.turnId)
-  if (runtime.sinks.get(input.foreignSessionID) === input.emit) {
-    runtime.sinks.delete(input.foreignSessionID)
-    runtime.turnAcceptance.delete(input.foreignSessionID)
+  clearTurnSettledAsks(runtime, input.foreignSessionID, input.turnId, accountId, scoped)
+  if (mapGet(runtime.sinks, input.foreignSessionID, accountId, scoped) === input.emit) {
+    mapDelete(runtime.sinks, input.foreignSessionID, accountId, scoped)
+    mapDelete(runtime.turnAcceptance, input.foreignSessionID, accountId, scoped)
   }
-  if (runtime.noteCollectors.get(input.foreignSessionID) === input.collectOutcomeNote) {
-    runtime.noteCollectors.delete(input.foreignSessionID)
+  if (mapGet(runtime.noteCollectors, input.foreignSessionID, accountId, scoped) === input.collectOutcomeNote) {
+    mapDelete(runtime.noteCollectors, input.foreignSessionID, accountId, scoped)
   }
-  runtime.turnFrontierIds.delete(`${input.foreignSessionID}:${input.turnNumber}`)
-  const activeLease = runtime.activeOwnershipTurns.get(input.foreignSessionID)
+  mapDelete(runtime.turnFrontierIds, `${input.foreignSessionID}:${input.turnNumber}`, accountId, scoped)
+  const activeLease = mapGet(runtime.activeOwnershipTurns, input.foreignSessionID, accountId, scoped)
   if (activeLease !== undefined && (activeLease.signal === undefined || activeLease.signal === input.claimSignal)) {
-    runtime.activeOwnershipTurns.delete(input.foreignSessionID)
+    mapDelete(runtime.activeOwnershipTurns, input.foreignSessionID, accountId, scoped)
     runtime.ownershipRegistry.endTurn(activeLease.childSessionID, runtime.options.profile.id, activeLease.turnId)
   }
   const currentClaim = runtime.inFlight.get(input.childSessionID)
@@ -227,7 +242,7 @@ export const settleBoundedCancel = async (
   }
   input.markSettled()
   try { input.streamState.controller?.close() } catch {}
-  await recycleUnresponsiveTransport(runtime, input.closeSession, input.foreignSessionID)
+  await recycleUnresponsiveTransport(runtime, input.closeSession, input.foreignSessionID, accountId, scoped)
   settleIdle(runtime)
 }
 
@@ -254,8 +269,8 @@ export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
   for (const [key, pending] of [...runtime.pendingByRequest.entries()]) settleRequest(runtime, key, "reject", driverCloseDetail(runtime, pending.toolCall))
   releaseFsWaiters(runtime)
   const replayDrained = runtime.foreignReplayChannels.disposeAll()
-  for (const [foreignSessionID, tracker] of [...runtime.subagentsByForeign]) {
-    runtime.subagentsByForeign.delete(foreignSessionID)
+  for (const [entryKey, foreignSessionID, tracker] of runtime.subagentsByForeign.scopedEntries()) {
+    mapDelete(runtime.subagentsByForeign, foreignSessionID, entryKey, entryKey !== undefined)
     const releasing = tracker.release()
     runtime.releasingSubagents.add(releasing)
     void releasing.then(() => runtime.releasingSubagents.delete(releasing))
@@ -313,12 +328,15 @@ export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
       }
       runtime.inFlight.clear()
       runtime.activeForeignTurns.clear()
-      for (const [foreignID, lease] of [...runtime.activeOwnershipTurns.entries()]) {
-        runtime.activeOwnershipTurns.delete(foreignID)
+      for (const [entryKey, foreignID, lease] of runtime.activeOwnershipTurns.scopedEntries()) {
+        mapDelete(runtime.activeOwnershipTurns, foreignID, entryKey, entryKey !== undefined)
         runtime.ownershipRegistry.endTurn(lease.childSessionID, runtime.options.profile.id, lease.turnId)
       }
       runtime.turnFrontierIds.clear()
-      for (const [foreignSessionID, childSessionID] of runtime.foreignToChild) evictForeignBinding(runtime, foreignSessionID, childSessionID)
+      for (const [entryKey, foreignSessionID, childSessionID] of runtime.foreignToChild.scopedEntries()) {
+        evictForeignBinding(runtime, foreignSessionID, childSessionID, entryKey, entryKey !== undefined)
+      }
+      runtime.childAccountIds.clear()
       await Promise.all(runtime.releasingSubagents)
       runtime.admittedKeys.clear()
       runtime.enforcedScopes.clear()

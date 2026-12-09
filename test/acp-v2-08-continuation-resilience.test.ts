@@ -1006,7 +1006,7 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
         prepareProfileEngine(
           githubCopilotProfile,
           () => ({ optionBin: npxBin, runtimeVariant: "language-server" }),
-          { ...process.env, FAKE_ACP_DIALECT: "github-copilot", FAKE_ACP_LOG: wireLog },
+          { ...process.env, FAKE_ACP_DIALECT: "github-copilot", FAKE_ACP_VARIANT: "language-server", FAKE_ACP_LOG: wireLog },
         )
 
       const prep1 = makePrepared(join(dir, "wire-1.ndjson"))
@@ -1090,7 +1090,7 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
         const prep = prepareProfileEngine(
           githubCopilotProfile,
           () => ({ optionBin: npxBin, runtimeVariant: variant }),
-          { ...process.env, FAKE_ACP_DIALECT: "github-copilot", FAKE_ACP_LOG: wireLog },
+          { ...process.env, FAKE_ACP_DIALECT: "github-copilot", FAKE_ACP_VARIANT: variant, FAKE_ACP_LOG: wireLog },
         )
         return createNativeDelegationDriver({
           profile: githubCopilotProfile,

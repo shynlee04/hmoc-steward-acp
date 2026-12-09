@@ -144,7 +144,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
   if (forkParentSessionID !== undefined && forkParentSessionID !== childSessionID) {
     const forkSource = await readSessionBinding(runtime, forkParentSessionID).catch(() => undefined)
     if (forkSource?.read.kind === "ok" && forkSource.read.binding.foreignSessionID === created.sessionId) {
-      runtime.enginePool.unbindHost(hostSessionId, created.sessionId)
+      runtime.enginePool.unbindHost(hostSessionId, created.sessionId, serving.slot.accountKey)
       throw new Error(
         `native delegation: session/new for forked session ${childSessionID} returned fork source ${forkParentSessionID}'s foreign session ${created.sessionId} — refusing colliding session takeover`,
       )
@@ -152,6 +152,8 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
   }
   const createdObs = created.observation ?? {}
   const createdAt = new Date().toISOString()
+  const servingSlot = serving.slot
+  const effectiveAccountId = servingSlot.accountId
   // A minted id carrying another child's claim is a recycled foreign
   // id — reclaimable ONLY as dead-lifetime residue: unattached on this
   // engine, no live turn or sink, its claim's child not in flight. A
@@ -160,27 +162,27 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
   // cancel/delete on the id (that would hit the live owner's session).
   // A dead-lifetime reclaim evicts the bogus claim's routing state and
   // rebinds to the real owner, journaled — never a silent remap.
-  const staleClaim = runtime.foreignToChild.get(created.sessionId)
+  const staleClaim = runtime.foreignToChild.getFor(effectiveAccountId, created.sessionId)
   if (
-    runtime.attached.has(created.sessionId) ||
-    runtime.activeForeignTurns.has(created.sessionId) ||
-    runtime.sinks.has(created.sessionId) ||
+    runtime.isForeignAttached(effectiveAccountId, created.sessionId, true) ||
+    runtime.activeForeignTurns.hasFor(effectiveAccountId, created.sessionId) ||
+    runtime.sinks.hasFor(effectiveAccountId, created.sessionId) ||
     (staleClaim !== undefined && staleClaim !== childSessionID && runtime.inFlight.has(staleClaim))
   ) {
-    runtime.enginePool.unbindHost(hostSessionId, created.sessionId)
+    runtime.enginePool.unbindHost(hostSessionId, created.sessionId, servingSlot.accountKey)
     throw new Error(
       `native delegation: session/new returned foreign session ${created.sessionId} still live on this engine${staleClaim === undefined || staleClaim === childSessionID ? "" : ` under child ${staleClaim}`} — refusing colliding session takeover`,
     )
   }
-  const releasedPriorBinding = staleClaim === undefined ? undefined : evictForeignBinding(runtime, created.sessionId, staleClaim)
+  const releasedPriorBinding = staleClaim === undefined ? undefined : evictForeignBinding(runtime, created.sessionId, staleClaim, effectiveAccountId, true)
   if (staleClaim !== undefined && staleClaim !== childSessionID) {
     journal(runtime, { event: "foreign-session-reclaimed", session: childSessionID, priorClaim: staleClaim, foreignSession: created.sessionId })
-    runtime.enforcedScopes.delete(created.sessionId)
+    runtime.enforcedScopes.deleteFor(effectiveAccountId, created.sessionId)
   }
-  learnSession(runtime, created.sessionId, createdObs, "session/new")
+  learnSession(runtime, created.sessionId, createdObs, "session/new", effectiveAccountId, true)
   const planCandidates = modeCandidateList(runtime.options.profile.planMode, runtime.options.profile.planModes)
   const rawBaseline = planCandidates.length > 0 && (parentage.kind === "root" || isPrimaryModeAgent(admittedPolicy))
-    ? runtime.sessionCatalogs.get(created.sessionId)?.mode?.currentModeId?.trim()
+    ? runtime.sessionCatalogs.getFor(effectiveAccountId, created.sessionId)?.mode?.currentModeId?.trim()
     : undefined
   const trimmedBaseline = rawBaseline ? rawBaseline : undefined
   const delegatedFallback = runtime.options.profile.delegatedMode.trim()
@@ -194,34 +196,33 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
       planMode: runtime.options.profile.planMode,
       ...(runtime.options.profile.planModes === undefined ? {} : { planModes: runtime.options.profile.planModes }),
       permissionMediationAvailable: runtime.fsCapable && runtime.options.permissionBridge !== undefined,
-      availableModeIds: runtime.sessionCatalogs.get(created.sessionId)?.mode?.availableModeIds ?? [],
+      availableModeIds: runtime.sessionCatalogs.getFor(effectiveAccountId, created.sessionId)?.mode?.availableModeIds ?? [],
     })
     if (stage2.kind === "refused") {
-      runtime.enginePool.unbindHost(hostSessionId, created.sessionId)
+      runtime.enginePool.unbindHost(hostSessionId, created.sessionId, servingSlot.accountKey)
       journal(runtime, { event: "refused", reason: stage2.reason, session: childSessionID, agent: "plan", denied: ["edit"], uncovered: ["edit"] })
       throw new TrajectoryAdmissionRefusal(`native delegation: ${stage2.detail}`, "plan-mode-refused")
     }
   } else {
     const askingStage2 = verifyLiveAskingPosture(runtime, created.sessionId, {
       derivedRegime: input.derivedRegime, assertedMode: input.assertedMode, permissionsFacet: input.askingPermissionsFacet,
-    })
+    }, effectiveAccountId, true)
     if (!askingStage2.ok) {
-      runtime.enginePool.unbindHost(hostSessionId, created.sessionId)
+      runtime.enginePool.unbindHost(hostSessionId, created.sessionId, servingSlot.accountKey)
       journal(runtime, { event: "refused", reason: askingStage2.reason, session: childSessionID })
       throw new TrajectoryAdmissionRefusal(`native delegation: ${askingStage2.detail}`, "scope-refused")
     }
   }
-  const servingSlot = serving.slot
-  const effectiveAccountId = servingSlot.accountId
   const recoveredEpoch = await markAccountAuthVerified(runtime, effectiveAccountId)
-  runtime.sessionAccountIds.set(created.sessionId, effectiveAccountId)
-  recordCatalogObservation(runtime, "session/new", session, created.sessionId, childSessionID, createdObs, createdAt)
+  runtime.sessionAccountIds.setFor(effectiveAccountId, created.sessionId, effectiveAccountId)
+  recordCatalogObservation(runtime, "session/new", session, created.sessionId, childSessionID, createdObs, createdAt, effectiveAccountId, true)
   if (recoveredEpoch !== undefined) {
     await runtime.evidenceQueue
     await notifyAuthEpochAdvance(runtime, recoveredEpoch)
   }
   runtime.enginePool.attachForeign(servingSlot, created.sessionId)
-  runtime.foreignToChild.set(created.sessionId, childSessionID)
+  runtime.foreignToChild.setFor(effectiveAccountId, created.sessionId, childSessionID)
+  runtime.childAccountIds.set(childSessionID, effectiveAccountId)
   if (releasedPriorBinding !== undefined) await releasedPriorBinding
   // The bound marker lands with its init provenance BEFORE any policy
   // write runs — a failed half-init keeps the record, and a later
@@ -233,7 +234,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
     prefetchedCreationPolicy?.policy?.thinking !== undefined ||
     (prefetchedCreationPolicy === undefined && runtime.options.creationPolicy !== undefined)
   const servingVersion = observedServingVersion(session)
-  const supportsCompact = detectForeignCompactionCapability(runtime, created.sessionId, undefined, undefined, effectiveAccountId).kind !== "none"
+  const supportsCompact = detectForeignCompactionCapability(runtime, created.sessionId, undefined, undefined, effectiveAccountId, true).kind !== "none"
   const initFields = input.initialBindingFields
   const fresh: OwnedTrajectoryBinding = {
     kind: "owned-trajectory",
@@ -278,12 +279,13 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
   try {
     await persistBinding(runtime, targetKey, fresh)
   } catch (error) {
-    if (runtime.foreignToChild.get(created.sessionId) === childSessionID) {
-      runtime.foreignToChild.delete(created.sessionId)
-      runtime.sessionAccountIds.delete(created.sessionId)
+    if (runtime.foreignToChild.getFor(effectiveAccountId, created.sessionId) === childSessionID) {
+      runtime.foreignToChild.deleteFor(effectiveAccountId, created.sessionId)
+      runtime.childAccountIds.delete(childSessionID)
+      runtime.sessionAccountIds.deleteFor(effectiveAccountId, created.sessionId)
     }
-    runtime.enginePool.detachForeign(created.sessionId)
-    runtime.enginePool.unbindHost(hostSessionId, created.sessionId)
+    runtime.enginePool.detachForeign(created.sessionId, servingSlot.accountKey)
+    runtime.enginePool.unbindHost(hostSessionId, created.sessionId, servingSlot.accountKey)
     throw error
   }
   signal.throwIfAborted()
@@ -301,7 +303,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
     await persistBinding(runtime, targetKey, partialAdmitted)
   }
   try {
-    applied = await admitInitSettings(runtime, session, hostSessionId, created.sessionId, childSessionID, requestedModel, explicitModel, persistPartialApplied, prefetchedCreationPolicy, requestTag)
+    applied = await admitInitSettings(runtime, session, hostSessionId, created.sessionId, childSessionID, requestedModel, explicitModel, persistPartialApplied, prefetchedCreationPolicy, requestTag, effectiveAccountId, true)
   } catch (err) {
     const initFailover = await failoverInitOnQuota(runtime, {
       error: err,
@@ -341,8 +343,8 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
       // no longer matches any durable row, so it must not stay attached
       // in `attached`/`foreignToChild`/`sessionBridge`.
       if (isSwitch || rollbackReason !== undefined) {
-        evictForeignBinding(runtime, created.sessionId, childSessionID)
-        runtime.enginePool.unbindHost(hostSessionId, created.sessionId)
+        evictForeignBinding(runtime, created.sessionId, childSessionID, effectiveAccountId, true)
+        runtime.enginePool.unbindHost(hostSessionId, created.sessionId, servingSlot.accountKey)
         journal(runtime, {
           event: isSwitch ? "evicted-switch-candidate" : "evicted-failed-init-session",
           session: childSessionID,
@@ -376,7 +378,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
       throw err
     }
   }
-  const catalogAfterInit = runtime.sessionCatalogs.get(created.sessionId)
+  const catalogAfterInit = runtime.sessionCatalogs.getFor(effectiveAccountId, created.sessionId)
   const initModel = applied?.model ?? catalogAfterInit?.model?.currentValue
   const initThinking = applied?.thinking ?? catalogAfterInit?.thinking?.currentValue
   const currentTransportRef = initModel !== undefined
@@ -395,19 +397,19 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
     await persistBinding(runtime, targetKey, admitted)
   } catch (error) {
     if (isSwitch) {
-      evictForeignBinding(runtime, created.sessionId, childSessionID)
-      runtime.enginePool.unbindHost(hostSessionId, created.sessionId)
+      evictForeignBinding(runtime, created.sessionId, childSessionID, effectiveAccountId, true)
+      runtime.enginePool.unbindHost(hostSessionId, created.sessionId, servingSlot.accountKey)
     }
     throw error
   }
-  const effectiveModel = runtime.sessionCatalogs.get(created.sessionId)?.model?.currentValue
+  const effectiveModel = runtime.sessionCatalogs.getFor(effectiveAccountId, created.sessionId)?.model?.currentValue
   if (effectiveModel !== undefined) {
-    const recheck = await runtime.switchSupport.seedContextBound(childSessionID, effectiveModel, prefetchedCreationPolicy?.policy)
+    const recheck = await runtime.switchSupport.seedContextBound(childSessionID, effectiveModel, prefetchedCreationPolicy?.policy, effectiveAccountId)
     const estimate = Math.ceil(plan.text.length / 4)
     if (recheck !== undefined && estimate > recheck.tokens) {
       if (isSwitch) {
-        evictForeignBinding(runtime, created.sessionId, childSessionID)
-        runtime.enginePool.unbindHost(hostSessionId, created.sessionId)
+        evictForeignBinding(runtime, created.sessionId, childSessionID, effectiveAccountId, true)
+        runtime.enginePool.unbindHost(hostSessionId, created.sessionId, servingSlot.accountKey)
         await runtime.options.storage.remove(pendingSwitchKey).catch(() => { })
         journal(runtime, { event: "evicted-switch-candidate", session: childSessionID, foreignSession: created.sessionId })
       } else {
@@ -425,14 +427,14 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
       throw new Error(`native delegation: transcript seed for ${childSessionID} is ~${estimate} tokens against the confirmed model's ${recheck.tokens}-token ${recheck.source} bound — paused after admission, prior trajectory preserved`)
     }
   }
-  const boundSelection = boundSelectionFor(runtime, created.sessionId)
+  const boundSelection = boundSelectionFor(runtime, created.sessionId, effectiveAccountId, true)
   let freshBridge: OwnedTrajectoryBinding["bridge"]
   try {
     freshBridge = isBridgeEnabled(runtime.options.bridge) ? (admitted.bridge ?? (await mintBridgeGrant(runtime, childSessionID, boundSelection))) : admitted.bridge
   } catch (error) {
     if (isSwitch) {
-      evictForeignBinding(runtime, created.sessionId, childSessionID)
-      runtime.enginePool.unbindHost(hostSessionId, created.sessionId)
+      evictForeignBinding(runtime, created.sessionId, childSessionID, effectiveAccountId, true)
+      runtime.enginePool.unbindHost(hostSessionId, created.sessionId, servingSlot.accountKey)
     }
     throw error
   }

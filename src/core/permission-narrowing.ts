@@ -173,12 +173,20 @@ const EXPLICIT_CORE_ASK_CLASSES: ReadonlySet<string> = new Set([
   "subagent",
 ])
 
+const CLIENT_FS_CAPABLE_ACTIONS: ReadonlySet<string> = new Set([
+  "read",
+  "edit",
+  "external_directory",
+])
+
 const channelCoversAskClass = (channel: NativeForeignCoverageChannel, klass: string): boolean =>
   channel.askMediation === "host-owned" &&
+  (channel.id !== "client-fs" || CLIENT_FS_CAPABLE_ACTIONS.has(klass)) &&
   (channel.actions.includes(klass) || (!EXPLICIT_CORE_ASK_CLASSES.has(klass) && channel.actions.includes("*")))
 
 const channelCoversDenyClass = (channel: NativeForeignCoverageChannel, klass: string): boolean => {
   if (channel.denyInterception === false) return false
+  if (channel.id === "client-fs" && !CLIENT_FS_CAPABLE_ACTIONS.has(klass)) return false
   if (channel.denyActions !== undefined) return channel.denyActions.includes(klass)
   return channel.actions.includes(klass)
 }

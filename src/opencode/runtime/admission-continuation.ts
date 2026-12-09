@@ -117,31 +117,36 @@ const checkPreAttachMarks = async (
   const { childSessionID, stampRead, deliveredIds, targetKey, switchVerdict, wireModel, release } = input
   const { session } = input.serving
   const actor = input.parentage.kind
-  const marked = runtime.refusedForeign.get(bound.foreignSessionID)
+  const marked = runtime.refusedForeign.getFor(bound.accountId, bound.foreignSessionID)
   if (marked !== undefined) {
     release()
     journalDriftVerdict(runtime, "marked", bound.foreignSessionID, childSessionID, marked, bound.turn)
     return stoppedError(new Error(settingsRefusalMessage(childSessionID, bound.foreignSessionID, marked.drifts, actor)))
   }
-  const hasUnconfirmed = runtime.unconfirmedForeign.has(bound.foreignSessionID)
-  const hasAttachedCatalog = runtime.attached.has(bound.foreignSessionID) && runtime.sessionCatalogs.has(bound.foreignSessionID)
+  const hasUnconfirmed = runtime.unconfirmedForeign.hasFor(bound.accountId, bound.foreignSessionID)
+  const hasAttachedCatalog =
+    runtime.isForeignAttached(bound.accountId, bound.foreignSessionID, true) &&
+    runtime.sessionCatalogs.hasFor(bound.accountId, bound.foreignSessionID)
   if (hasUnconfirmed || hasAttachedCatalog) {
-    const fresh = evaluateResumeVerdict(frozenCreationSettings(currentSettingsView(bound)), runtime.sessionCatalogs.get(bound.foreignSessionID))
+    const fresh = evaluateResumeVerdict(
+      frozenCreationSettings(currentSettingsView(bound)),
+      runtime.sessionCatalogs.getFor(bound.accountId, bound.foreignSessionID),
+    )
     if (fresh.kind === "refused") {
-      runtime.unconfirmedForeign.delete(bound.foreignSessionID)
-      runtime.refusedForeign.set(bound.foreignSessionID, fresh)
+      runtime.unconfirmedForeign.deleteFor(bound.accountId, bound.foreignSessionID)
+      runtime.refusedForeign.setFor(bound.accountId, bound.foreignSessionID, fresh)
       release()
       journalDriftVerdict(runtime, "marked", bound.foreignSessionID, childSessionID, fresh, bound.turn)
       return stoppedError(new Error(settingsRefusalMessage(childSessionID, bound.foreignSessionID, fresh.drifts, actor)))
     }
     if (fresh.kind === "unconfirmed") {
-      if (!hasUnconfirmed) runtime.unconfirmedForeign.set(bound.foreignSessionID, fresh)
+      if (!hasUnconfirmed) runtime.unconfirmedForeign.setFor(bound.accountId, bound.foreignSessionID, fresh)
       journalDriftVerdict(runtime, "marked", bound.foreignSessionID, childSessionID, fresh, bound.turn)
       const gateResult = await resumePauseGate(runtime, { actor, childSessionID, stampRead, deliveredIds, targetKey, session }, bound, fresh)
       release()
       return { kind: "stopped" as const, result: gateResult }
     }
-    runtime.unconfirmedForeign.delete(bound.foreignSessionID)
+    runtime.unconfirmedForeign.deleteFor(bound.accountId, bound.foreignSessionID)
   }
   if (switchVerdict.kind === "refused") {
     release()
@@ -169,7 +174,7 @@ const resolvePostLoadSwitch = async (
   if (wasAttached || wireModel === undefined || effectiveInPlace === undefined) {
     return { kind: "continue", effectiveInPlace }
   }
-  const observed = runtime.sessionCatalogs.get(foreignSessionID)
+  const observed = runtime.sessionCatalogs.getFor(bound.accountId, foreignSessionID)
   if (observed === undefined) {
     return { kind: "continue", effectiveInPlace }
   }
@@ -209,23 +214,24 @@ const buildContinuationBinding = (
 ): { readonly sent: OwnedTrajectoryBinding; readonly text: string } => {
   const { childSessionID, admittedPolicy, digest, plan, wireModel, driverNotes, releaseRequestClaim } = input
   const foreignSessionID = effectiveBound.foreignSessionID
-  const seeded = bridgeSeedText(runtime, effectiveBound.bridge, childSessionID, input.text, boundSelectionFor(runtime, foreignSessionID), {
+  const accountId = effectiveBound.accountId
+  const seeded = bridgeSeedText(runtime, effectiveBound.bridge, childSessionID, input.text, boundSelectionFor(runtime, foreignSessionID, accountId, true), {
     suppressInstructions: mcpActive || runtime.mcpBridges.has(childSessionID),
   })
   const nextView = currentSettingsView(effectiveBound)
-  const appliedModel = nextView.creationApplied?.model ?? runtime.sessionCatalogs.get(foreignSessionID)?.model?.currentValue ?? effectiveBound.creationCatalog?.model
+  const appliedModel = nextView.creationApplied?.model ?? runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.model?.currentValue ?? effectiveBound.creationCatalog?.model
   const appliedThinking = effectiveBound.currentApplied?.thinkingCleared === true
     ? undefined
-    : (nextView.creationApplied?.thinking ?? runtime.sessionCatalogs.get(foreignSessionID)?.thinking?.currentValue ?? effectiveBound.creationCatalog?.thinking)
+    : (nextView.creationApplied?.thinking ?? runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.thinking?.currentValue ?? effectiveBound.creationCatalog?.thinking)
   const nextTransportRef = inPlaceOutcome?.kind === "applied" && appliedModel !== undefined
     ? (appliedThinking !== undefined ? `${appliedModel}#${appliedThinking}` : appliedModel)
     : effectiveBound.currentTransportRef
   const effectiveBaselineModeId = effectiveBound.baselineModeId ?? loadedBaselineModeId
   const nextModeAgent = initialModeAgent ?? effectiveBound.currentModeAgent
-  const nextSyncedBarrierID = input.hostBarrierID !== undefined && runtime.syncedInPlaceBarriers.get(foreignSessionID)?.has(input.hostBarrierID)
+  const nextSyncedBarrierID = input.hostBarrierID !== undefined && runtime.syncedInPlaceBarriers.getFor(accountId, foreignSessionID)?.has(input.hostBarrierID)
     ? input.hostBarrierID
     : effectiveBound.lastSyncedBarrierID
-  const compactCapability = detectForeignCompactionCapability(runtime, foreignSessionID, undefined, undefined, effectiveBound.accountId)
+  const compactCapability = detectForeignCompactionCapability(runtime, foreignSessionID, undefined, undefined, accountId, true)
   const supportsCompact = effectiveBound.supportsCompact === true || compactCapability.kind !== "none"
   const compactKind = compactCapability.kind !== "none" ? compactCapability.kind : effectiveBound.compactKind
   const sent: OwnedTrajectoryBinding = {
@@ -253,7 +259,7 @@ const buildContinuationBinding = (
   }
   if (inPlaceOutcome?.kind === "applied") {
     releaseRequestClaim()
-    const confirmed = runtime.sessionCatalogs.get(foreignSessionID)
+    const confirmed = runtime.sessionCatalogs.getFor(accountId, foreignSessionID)
     const resolution = effectiveInPlace?.outcome
     const evidence = resolution === undefined ? "" : resolution.kind === "substituted" ? `; substituted "${resolution.substitution}"` : resolution.kind === "alias" ? `; alias via "${resolution.aliasSource}"` : ""
     driverNotes.push(`[switched] selection "${wireModel ?? "?"}" applied in place on the same trajectory: model "${confirmed?.model?.currentValue ?? "?"}"${confirmed?.thinking?.currentValue === undefined ? "" : `, thinking "${confirmed.thinking.currentValue}"`}${evidence} — confirmed by the live catalog`)
@@ -290,7 +296,7 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
   const preAttachStop = await checkPreAttachMarks(runtime, input, bound)
   if (preAttachStop !== undefined) return preAttachStop
 
-  const wasAttached = runtime.attached.has(bound.foreignSessionID)
+  const wasAttached = runtime.isForeignAttached(bound.accountId, bound.foreignSessionID, true)
   const attachedLoad = await attachForeignSession({
     runtime, binding: bound, sessionID: childSessionID, session, hostSessionId: childSessionID,
     allowNeverPromptedFallback: bound.foreignAck === null, driftJournalTag: "load",
@@ -302,7 +308,7 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
     return stoppedError(new Error(`native delegation: ${actor} ${childSessionID} replay rejected (${attachedLoad.reason})`))
   }
   if (attachedLoad.kind === "rotate-fresh") {
-    const evicted = evictForeignBinding(runtime, bound.foreignSessionID, childSessionID)
+    const evicted = evictForeignBinding(runtime, bound.foreignSessionID, childSessionID, bound.accountId, true)
     if (evicted !== undefined) await evicted
     return mintTrajectory(runtime, input, initialBindingFields, {
       mintBound: undefined, mintIsSwitch: false, mintSwitchCause: undefined, mintTargetKey: input.key, mintSwitchVerdict: input.switchVerdict, usePrepared: false,
@@ -323,7 +329,7 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
       planMode: runtime.options.profile.planMode,
       ...(runtime.options.profile.planModes === undefined ? {} : { planModes: runtime.options.profile.planModes }),
       permissionMediationAvailable: runtime.fsCapable && runtime.options.permissionBridge !== undefined,
-      availableModeIds: runtime.sessionCatalogs.get(bound.foreignSessionID)?.mode?.availableModeIds ?? [],
+      availableModeIds: runtime.sessionCatalogs.getFor(bound.accountId, bound.foreignSessionID)?.mode?.availableModeIds ?? [],
     })
     if (stage2.kind === "refused") {
       release()
@@ -335,7 +341,7 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
       derivedRegime: input.derivedRegime,
       assertedMode: input.assertedMode,
       permissionsFacet: input.askingPermissionsFacet,
-    })
+    }, bound.accountId, true)
     if (!askingStage2.ok) {
       release()
       journal(runtime, { event: "refused", reason: askingStage2.reason, session: childSessionID })
@@ -398,7 +404,7 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
     bound.baselineModeId === undefined && runtime.options.profile.planMode !== undefined &&
     (input.parentage.kind === "root" || isPrimaryModeAgent(admittedPolicy)) && !isPlanAgentScope(bound.scopePolicy)
       ? (() => {
-          const modeId = runtime.sessionCatalogs.get(foreignSessionID)?.mode?.currentModeId
+          const modeId = runtime.sessionCatalogs.getFor(bound.accountId, foreignSessionID)?.mode?.currentModeId
           return modeId !== undefined && modeId.trim() !== "" ? modeId : undefined
         })()
       : undefined

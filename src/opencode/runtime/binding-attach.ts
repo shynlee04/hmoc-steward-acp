@@ -16,6 +16,7 @@ import { markAccountAuthVerified, notifyAuthEpochAdvance } from "./engine-auth"
 import { unwrapBridge, type RuntimeServingSession } from "./engine-session"
 import { journal } from "./journal"
 import { closeSessionMcpBridge, openRuntimeSessionMcpBridge } from "./mcp-bridge-session"
+import { accountKeyOf } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
 export interface AttachForeignSessionInput {
@@ -53,11 +54,11 @@ export type AttachForeignSessionResult =
 const liveCatalogSnapshotOf = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
-  binding?: Pick<OwnedTrajectoryBinding, "supportsCompact" | "baselineModeId">,
+  binding?: Pick<OwnedTrajectoryBinding, "supportsCompact" | "baselineModeId" | "accountId">,
 ): LiveSessionCatalogSnapshot | undefined =>
   buildLiveCatalogSnapshot({
     profile: runtime.options.profile,
-    observed: runtime.sessionCatalogs.get(foreignSessionID),
+    observed: runtime.sessionCatalogs.getFor(binding?.accountId, foreignSessionID),
     ...(binding?.baselineModeId === undefined ? {} : { baselineModeId: binding.baselineModeId }),
     ...(binding?.supportsCompact === undefined ? {} : { supportsCompact: binding.supportsCompact }),
   })
@@ -82,8 +83,8 @@ export async function attachForeignSession(
   const foreignSessionID = binding.foreignSessionID
   const hostSessionId = input.hostSessionId ?? sessionID
 
-  if (runtime.attached.has(foreignSessionID)) {
-    const owner = runtime.foreignToChild.get(foreignSessionID)
+  if (runtime.isForeignAttached(binding.accountId, foreignSessionID, true)) {
+    const owner = runtime.foreignToChild.getFor(binding.accountId, foreignSessionID)
     if (owner !== sessionID) {
       return {
         kind: "error",
@@ -92,7 +93,7 @@ export async function attachForeignSession(
         ),
       }
     }
-    const existing = runtime.sessionCatalogs.get(foreignSessionID)
+    const existing = runtime.sessionCatalogs.getFor(binding.accountId, foreignSessionID)
     const snapshot = liveCatalogSnapshotOf(runtime, foreignSessionID, binding)
     const mcpActive =
       runtime.mcpBridges.get(hostSessionId) !== undefined ||
@@ -111,7 +112,7 @@ export async function attachForeignSession(
     }
   }
 
-  const claimOwner = runtime.foreignToChild.get(foreignSessionID)
+  const claimOwner = runtime.foreignToChild.getFor(binding.accountId, foreignSessionID)
   if (claimOwner !== undefined && claimOwner !== sessionID) {
     return {
       kind: "error",
@@ -120,7 +121,10 @@ export async function attachForeignSession(
       ),
     }
   }
-  if (claimOwner === undefined) runtime.foreignToChild.set(foreignSessionID, sessionID)
+  if (claimOwner === undefined) {
+    runtime.foreignToChild.setFor(binding.accountId, foreignSessionID, sessionID)
+    runtime.childAccountIds.set(sessionID, binding.accountId)
+  }
 
   const owningSlot = resolveAccountSlot(runtime, binding.accountId, input.session)
   const session = input.session ?? owningSlot?.session
@@ -146,7 +150,7 @@ export async function attachForeignSession(
     }
   }
 
-  dropSessionCatalog(runtime, foreignSessionID)
+  dropSessionCatalog(runtime, foreignSessionID, binding.accountId, true)
   const mcp = await openRuntimeSessionMcpBridge(runtime, session, {
     bridgeKey: hostSessionId,
     parentSessionID: sessionID,
@@ -178,7 +182,7 @@ export async function attachForeignSession(
   }
 
   const sink = input.onReplayUpdate
-  if (sink !== undefined) runtime.sinks.set(foreignSessionID, sink)
+  if (sink !== undefined) runtime.sinks.setFor(binding.accountId, foreignSessionID, sink)
   let loaded: LoadSessionResult
   try {
     let resumed: { readonly observation?: LoadSessionResult }
@@ -223,25 +227,30 @@ export async function attachForeignSession(
       })
       return { kind: "rotate-fresh", cause: "fallback", reason: "never-prompted-load-32602" }
     }
-    if (error instanceof AcpError && error.operation === "load" && classifySessionLoadError(error).isCrossAccountOrStoreError) {
+    if (
+      error instanceof AcpError &&
+      error.operation === "load" &&
+      classifySessionLoadError(error, runtime.options.profile.crossAccountLoadPatterns).isCrossAccountOrStoreError
+    ) {
+      const storeLabel = runtime.options.profile.accountIsolation?.storeLabel ?? "current account store"
       return {
         kind: "error",
         error: new Error(
-          `native delegation: foreign session ${foreignSessionID} could not be loaded via session/load in the current account/GEMINI_HOME store (${error.wireMessage}) — cross-account resume is refused; re-authenticate via ${runtime.options.profile.copy.signIn} or start a new delegated child session`,
+          `native delegation: foreign session ${foreignSessionID} could not be loaded via session/load in the ${storeLabel} (${error.wireMessage}) — cross-account resume is refused; re-authenticate via ${runtime.options.profile.copy.signIn} or start a new delegated child session`,
           { cause: error },
         ),
       }
     }
     return { kind: "error", error }
   } finally {
-    if (sink !== undefined && runtime.sinks.get(foreignSessionID) === sink) {
-      runtime.sinks.delete(foreignSessionID)
+    if (sink !== undefined && runtime.sinks.getFor(binding.accountId, foreignSessionID) === sink) {
+      runtime.sinks.deleteFor(binding.accountId, foreignSessionID)
     }
   }
 
   const observedAt = new Date().toISOString()
-  learnSession(runtime, foreignSessionID, loaded, "session/load")
-  recordCatalogObservation(runtime, "session/load", session, foreignSessionID, sessionID, loaded, observedAt)
+  learnSession(runtime, foreignSessionID, loaded, "session/load", binding.accountId, true)
+  recordCatalogObservation(runtime, "session/load", session, foreignSessionID, sessionID, loaded, observedAt, binding.accountId, true)
   if (input.verifyReplayed !== undefined) {
     const replayCheck = input.verifyReplayed()
     if (!replayCheck.ok) {
@@ -267,7 +276,7 @@ export async function attachForeignSession(
     }
     const written = new Set<string>()
     for (;;) {
-      const catalog = runtime.sessionCatalogs.get(foreignSessionID)
+      const catalog = runtime.sessionCatalogs.getFor(binding.accountId, foreignSessionID)
       const decision = decideContinuationReconciliation(frozen, catalog)
       if (decision.kind === "checked") {
         verdict = decision.verdict
@@ -282,12 +291,12 @@ export async function attachForeignSession(
       written.add(facet)
       let confirmed: string | undefined
       try {
-        confirmed = await initConfigWrite(runtime, writeSession, hostSessionId, foreignSessionID, live.optionId, target)
+        confirmed = await initConfigWrite(runtime, writeSession, hostSessionId, foreignSessionID, live.optionId, target, binding.accountId, true)
       } catch {
         journal(runtime, { event: "continuation-reassert", session: sessionID, foreignSession: foreignSessionID, facet, outcome: "rejected" })
       }
       if (confirmed !== target) {
-        const evaluated = evaluateResumeVerdict(frozen, runtime.sessionCatalogs.get(foreignSessionID))
+        const evaluated = evaluateResumeVerdict(frozen, runtime.sessionCatalogs.getFor(binding.accountId, foreignSessionID))
         verdict =
           evaluated.kind === "clean"
             ? { kind: "unconfirmed", drifts: [{ facet, frozen: target, reported: confirmed ?? "<unconfirmed>" }], unverified: [facet] }
@@ -297,16 +306,16 @@ export async function attachForeignSession(
       }
       journal(runtime, { event: "continuation-reassert", session: sessionID, foreignSession: foreignSessionID, facet, outcome: "confirmed" })
     }
-    if (verdict.kind === "refused") runtime.refusedForeign.set(foreignSessionID, verdict)
-    else if (verdict.kind === "unconfirmed") runtime.unconfirmedForeign.set(foreignSessionID, verdict)
+    if (verdict.kind === "refused") runtime.refusedForeign.setFor(binding.accountId, foreignSessionID, verdict)
+    else if (verdict.kind === "unconfirmed") runtime.unconfirmedForeign.setFor(binding.accountId, foreignSessionID, verdict)
     journalDriftVerdict(runtime, input.driftJournalTag ?? "load", foreignSessionID, sessionID, verdict, binding.turn)
   } catch (error) {
-    runtime.enginePool.detachForeign(foreignSessionID)
+    runtime.enginePool.detachForeign(foreignSessionID, accountKeyOf(binding.accountId))
     await closeOpenedMcp()
     return { kind: "error", error }
   }
 
-  const finalCatalog = runtime.sessionCatalogs.get(foreignSessionID)
+  const finalCatalog = runtime.sessionCatalogs.getFor(binding.accountId, foreignSessionID)
   const snapshot = liveCatalogSnapshotOf(runtime, foreignSessionID, binding)
   return {
     kind: "attached",

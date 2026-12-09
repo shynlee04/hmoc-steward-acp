@@ -142,6 +142,41 @@ export const DECLARED_ACP_VERSIONS = Object.freeze({
   "github-copilot": "1.0.122",
 })
 
+export const DECLARED_ACP_VERSIONS_BY_TARGET = Object.freeze({
+  antigravity: Object.freeze({
+    "darwin-arm64": "1.4.3",
+    "darwin-x64": "1.4.3",
+    "win32-x64": "1.4.3",
+    "win32-arm64": "1.4.3",
+    "linux-x64": "1.5.2",
+    "linux-arm64": "1.5.2",
+  }),
+})
+
+const isStandaloneAgyCliPath = (resolvedPath) => {
+  if (typeof resolvedPath !== "string" || resolvedPath === "") return false
+  const base = (resolvedPath.split(/[\\/]/).pop() ?? "").toLowerCase()
+  return /^agy(?:$|[.-])/.test(base)
+}
+
+export const declaredAcpVersionFor = (harnessId, platform, arch, resolvedPath) => {
+  if (harnessId === "antigravity" && isStandaloneAgyCliPath(resolvedPath)) {
+    return null
+  }
+  const byTarget = DECLARED_ACP_VERSIONS_BY_TARGET[harnessId]
+  if (byTarget !== undefined && typeof platform === "string" && platform !== "") {
+    if (typeof arch === "string" && arch !== "") {
+      const exact = byTarget[`${platform}-${arch}`]
+      if (exact !== undefined) return exact
+    }
+    const prefix = `${platform}-`
+    for (const [target, version] of Object.entries(byTarget)) {
+      if (target.startsWith(prefix)) return version
+    }
+  }
+  return DECLARED_ACP_VERSIONS[harnessId] ?? null
+}
+
 // Per-harness acp-binary resolution — the same launch contract the
 // runtime profiles declare, projected to the fields a prompt-free
 // installer needs: the env claim, the flat option alias, the default
@@ -212,6 +247,7 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
     fallbackCommands: Object.freeze(["npx"]),
     homeFallback: Object.freeze([
       Object.freeze({ base: "home", relPath: ".local/bin/copilot", extensions: Object.freeze([".exe", ".cmd"]) }),
+      Object.freeze({ base: "home", relPath: ".local/bin/copilot-language-server", extensions: Object.freeze([".exe", ".cmd"]) }),
     ]),
     managedInstall: false,
   }),

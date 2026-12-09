@@ -359,7 +359,7 @@ export interface NativeRegistrationDeps {
   readonly spawnEngine: NativeSpawnEngine
   readonly prepareEngine?: NativePrepareEngine
   readonly openSession?: OpenHarnessSession
-  readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence
+  readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence | (() => EngineFsTakeoverEvidence | undefined)
   readonly assertPermission?: (input: NativeFsAssertInput) => Promise<void>
   readonly workspaceGuard?: WorkspaceGuard
   readonly permissionBridge?: NativePermissionBridge

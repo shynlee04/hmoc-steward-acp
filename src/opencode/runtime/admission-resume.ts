@@ -34,6 +34,7 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
 }, pausedBinding: OwnedTrajectoryBinding, paused: Extract<ContinuationDriftVerdict, { readonly kind: "unconfirmed" }>): Promise<LanguageModelV3StreamResult> => {
   const { childSessionID, stampRead, deliveredIds, targetKey, session } = input
   const sid = pausedBinding.foreignSessionID
+  const accountId = pausedBinding.accountId
   const nonce = resumePauseNonce(sid, paused)
   const pauseText = (frozen: FrozenCreationSettings, verdict: Extract<ContinuationDriftVerdict, { readonly kind: "unconfirmed" }>, note?: string): string =>
     resumePauseMessage({
@@ -42,8 +43,8 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
       foreignSessionID: sid,
       frozen,
       verdict,
-      catalog: runtime.sessionCatalogs.get(sid),
-      offers: resumeOffers(frozen, verdict, runtime.sessionCatalogs.get(sid)),
+      catalog: runtime.sessionCatalogs.getFor(accountId, sid),
+      offers: resumeOffers(frozen, verdict, runtime.sessionCatalogs.getFor(accountId, sid)),
       nonce: resumePauseNonce(sid, verdict),
     }) + (note === undefined ? "" : `\n${note}`)
   const consumed = new Set(pausedBinding.consumedInputs ?? [])
@@ -58,7 +59,7 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
       ...(applied === undefined ? {} : { currentApplied: applied }),
     }
     const nextView = currentSettingsView(nextBinding)
-    const appliedModel = nextView.creationApplied?.model ?? runtime.sessionCatalogs.get(sid)?.model?.currentValue ?? pausedBinding.creationCatalog?.model
+    const appliedModel = nextView.creationApplied?.model ?? runtime.sessionCatalogs.getFor(accountId, sid)?.model?.currentValue ?? pausedBinding.creationCatalog?.model
     const appliedThinking = nextBinding.currentApplied?.thinkingCleared === true ? undefined : nextView.creationApplied?.thinking
     const nextTransportRef =
       applied !== undefined && appliedModel !== undefined
@@ -76,7 +77,7 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
     ids: readonly string[],
     note: string,
   ): Promise<LanguageModelV3StreamResult> => {
-    runtime.unconfirmedForeign.set(sid, verdict)
+    runtime.unconfirmedForeign.setFor(accountId, sid, verdict)
     if (ids.length > 0) await persistResolved(ids)
     journal(runtime, { event: "resume-resolution", outcome, childSession: childSessionID, foreignSession: sid, turn: pausedBinding.turn, pause: resumePauseNonce(sid, verdict) })
     return { stream: refusalStream(new Error(pauseText(frozen, verdict, note))) }
@@ -106,7 +107,7 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
     return { stream: errorStream(new Error(`native delegation: continuation paused — aborted by the caller; zero prompts sent and the session stays paused (pause ${nonce})`)) }
   }
   if (resolution.choice === "accept-live") {
-    const catalog = runtime.sessionCatalogs.get(sid)
+    const catalog = runtime.sessionCatalogs.getFor(accountId, sid)
     const frozen = frozenCreationSettings(currentSettingsView(pausedBinding))
     if (!resumeOffers(frozen, paused, catalog).acceptLive) {
       return stillPaused(frozen, paused, "not-offered", [markerRow.id], `accept-live is not offered — not every frozen facet is positively observed`)
@@ -122,12 +123,12 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
       frozenTo.push(`${facet} "${observed}"`)
     }
     await persistResolved([markerRow.id], applied)
-    runtime.unconfirmedForeign.delete(sid)
+    runtime.unconfirmedForeign.deleteFor(accountId, sid)
     journal(runtime, { event: "resume-resolution", outcome: "resolved", choice: "accept-live", childSession: childSessionID, foreignSession: sid, turn: pausedBinding.turn })
     return { stream: noteStream(`native delegation: resume resolved — frozen settings re-bound to the observed live ${frozenTo.join(", ")}; the next prompt proceeds`, "resume-resolved") }
   }
   if (resolution.choice === "choose-other") {
-    const catalog = runtime.sessionCatalogs.get(sid)
+    const catalog = runtime.sessionCatalogs.getFor(accountId, sid)
     const frozen = frozenCreationSettings(currentSettingsView(pausedBinding))
     const facet = resolution.facet
     const liveFacet = catalog?.[facet]
@@ -142,7 +143,7 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
     }
     let confirmed: string | undefined
     try {
-      confirmed = await initConfigWrite(runtime, session, childSessionID, sid, liveFacet.optionId, resolution.value)
+      confirmed = await initConfigWrite(runtime, session, childSessionID, sid, liveFacet.optionId, resolution.value, accountId, true)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       writeJournal({ facet, choice: "choose-other", requested: resolution.value, outcome: "refused", message })
@@ -150,16 +151,16 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
     }
     writeJournal({ facet, choice: "choose-other", requested: resolution.value, outcome: confirmed === resolution.value ? "confirmed" : confirmed === undefined ? "unconfirmed" : "misconfirmed", ...(confirmed === undefined ? {} : { confirmed }) })
     if (confirmed !== resolution.value) {
-      const after = evaluateResumeVerdict(frozen, runtime.sessionCatalogs.get(sid))
+      const after = evaluateResumeVerdict(frozen, runtime.sessionCatalogs.getFor(accountId, sid))
       if (after.kind !== "unconfirmed") {
         if (after.kind === "refused") {
-          runtime.unconfirmedForeign.delete(sid)
-          runtime.refusedForeign.set(sid, after)
+          runtime.unconfirmedForeign.deleteFor(accountId, sid)
+          runtime.refusedForeign.setFor(accountId, sid, after)
           await persistResolved([markerRow.id])
           journal(runtime, { event: "resume-resolution", outcome: "escalated-refused", childSession: childSessionID, foreignSession: sid, turn: pausedBinding.turn })
           return { stream: errorStream(new Error(settingsRefusalMessage(childSessionID, sid, after.drifts))) }
         }
-        runtime.unconfirmedForeign.delete(sid)
+        runtime.unconfirmedForeign.deleteFor(accountId, sid)
         await persistResolved([markerRow.id])
         journal(runtime, { event: "resume-resolution", outcome: "resolved", choice: "choose-other", childSession: childSessionID, foreignSession: sid, turn: pausedBinding.turn })
         return { stream: noteStream(`native delegation: resume resolved — the catalog's own answer left every frozen facet clean; the next prompt proceeds`, "resume-resolved") }
@@ -172,44 +173,44 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
     await persistResolved([markerRow.id], applied)
     const refrozenBinding = currentSettingsView({ ...pausedBinding, currentApplied: applied })
     const afterFrozen = frozenCreationSettings(refrozenBinding)
-    const after = evaluateResumeVerdict(afterFrozen, runtime.sessionCatalogs.get(sid))
+    const after = evaluateResumeVerdict(afterFrozen, runtime.sessionCatalogs.getFor(accountId, sid))
     if (after.kind === "refused") {
-      runtime.unconfirmedForeign.delete(sid)
-      runtime.refusedForeign.set(sid, after)
+      runtime.unconfirmedForeign.deleteFor(accountId, sid)
+      runtime.refusedForeign.setFor(accountId, sid, after)
       journal(runtime, { event: "resume-resolution", outcome: "escalated-refused", childSession: childSessionID, foreignSession: sid, turn: pausedBinding.turn })
       return { stream: errorStream(new Error(settingsRefusalMessage(childSessionID, sid, after.drifts))) }
     }
     if (after.kind === "unconfirmed") {
       return stillPaused(afterFrozen, after, "resolved-facet", [], `choose-other re-froze ${facet} to "${confirmed}" — the remaining paused facets are named again below`)
     }
-    runtime.unconfirmedForeign.delete(sid)
+    runtime.unconfirmedForeign.deleteFor(accountId, sid)
     journal(runtime, { event: "resume-resolution", outcome: "resolved", choice: "choose-other", facet, value: confirmed, childSession: childSessionID, foreignSession: sid, turn: pausedBinding.turn })
     return { stream: noteStream(`native delegation: resume resolved — ${facet} re-frozen to "${confirmed}" from the live catalog's advertised values; the next prompt proceeds`, "resume-resolved") }
   }
   if (resolution.choice === "restore") {
-    const catalog = runtime.sessionCatalogs.get(sid)
+    const catalog = runtime.sessionCatalogs.getFor(accountId, sid)
     const frozen = frozenCreationSettings(currentSettingsView(pausedBinding))
     const offers = resumeOffers(frozen, paused, catalog)
     if (offers.restore.length === 0) {
       return stillPaused(frozen, paused, "not-offered", [markerRow.id], `restore is not offered — no paused facet carries a confirmed frozen value`)
     }
     for (const { facet, target } of offers.restore) {
-      const liveFacet = runtime.sessionCatalogs.get(sid)?.[facet]
+      const liveFacet = runtime.sessionCatalogs.getFor(accountId, sid)?.[facet]
       if (liveFacet === undefined || (liveFacet.values.length > 0 && !liveFacet.values.includes(target))) {
         writeJournal({ facet, choice: "restore", requested: target, outcome: "unadvertised" })
         continue
       }
       try {
-        const confirmed = await initConfigWrite(runtime, session, childSessionID, sid, liveFacet.optionId, target)
+        const confirmed = await initConfigWrite(runtime, session, childSessionID, sid, liveFacet.optionId, target, accountId, true)
         writeJournal({ facet, choice: "restore", requested: target, outcome: confirmed === target ? "confirmed" : confirmed === undefined ? "unconfirmed" : "misconfirmed", ...(confirmed === undefined ? {} : { confirmed }) })
       } catch (error) {
         writeJournal({ facet, choice: "restore", requested: target, outcome: "refused", message: error instanceof Error ? error.message : String(error) })
       }
     }
-    const after = evaluateResumeVerdict(frozen, runtime.sessionCatalogs.get(sid))
+    const after = evaluateResumeVerdict(frozen, runtime.sessionCatalogs.getFor(accountId, sid))
     if (after.kind === "refused") {
-      runtime.unconfirmedForeign.delete(sid)
-      runtime.refusedForeign.set(sid, after)
+      runtime.unconfirmedForeign.deleteFor(accountId, sid)
+      runtime.refusedForeign.setFor(accountId, sid, after)
       await persistResolved([markerRow.id])
       journal(runtime, { event: "resume-resolution", outcome: "escalated-refused", childSession: childSessionID, foreignSession: sid, turn: pausedBinding.turn })
       return { stream: errorStream(new Error(settingsRefusalMessage(childSessionID, sid, after.drifts))) }
@@ -217,7 +218,7 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
     if (after.kind === "unconfirmed") {
       return stillPaused(frozen, after, "restore-unconfirmed", [markerRow.id], `restore ran one confirmed-write attempt per paused facet and the catalog still cannot confirm`)
     }
-    runtime.unconfirmedForeign.delete(sid)
+    runtime.unconfirmedForeign.deleteFor(accountId, sid)
     await persistResolved([markerRow.id])
     journal(runtime, { event: "resume-resolution", outcome: "resolved", choice: "restore", childSession: childSessionID, foreignSession: sid, turn: pausedBinding.turn })
     return { stream: noteStream(`native delegation: resume resolved — the frozen settings were restored and confirmed against the re-read catalog; the next prompt proceeds`, "resume-resolved") }

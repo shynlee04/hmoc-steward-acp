@@ -16,6 +16,7 @@ import {
   validateEnvKey,
 } from "./provider-secret-keys"
 import { createScopedLockPool } from "../core/scoped-lock"
+import { reservedHarnessIdsFromProfiles } from "../harness-profile"
 import { isPlainRecord } from "../protocol/plain-record"
 import type {
   ProviderBridgeMode,
@@ -28,11 +29,7 @@ const PROVIDER_SETTINGS_GLOBAL_KEY = "provider-settings/global"
 const PROVIDER_SETTINGS_PROJECT_PREFIX = "provider-settings/project/"
 
 const SAFE_HARNESS_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
-const DEFAULT_RESERVED_HARNESS_IDS: ReadonlySet<string> = new Set([
-  "antigravity", "antigravity-native", "devin", "devin-native",
-  "claude-acp", "claude-native", "claude", "cursor", "cursor-native", "grok", "grok-build",
-  "github-copilot", "github-copilot-acp", "freebuff", "freebuff-native",
-])
+const DEFAULT_RESERVED_HARNESS_IDS: ReadonlySet<string> = reservedHarnessIdsFromProfiles()
 
 export interface ProviderOverrideRecord {
   readonly enabled?: boolean

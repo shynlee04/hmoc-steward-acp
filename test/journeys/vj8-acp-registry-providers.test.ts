@@ -8,7 +8,14 @@ import { registerContextReplay } from "../../src/delegation/context-replay"
 import { registerHarnessDelegation } from "../../src/delegation/native-registration"
 import type { EngineLaunchInput, PreparedEngineLaunch } from "../../src/engine-launch"
 import type { HarnessEngine } from "../../src/engine-port"
-import { RUNTIME_PROFILES } from "../../src/harness-profile"
+import { antigravityProfile } from "../../src/harness-antigravity"
+import {
+  claudeAcpProfile,
+  cursorProfile,
+  devinProfile,
+  githubCopilotProfile,
+  RUNTIME_PROFILES,
+} from "../../src/harness-profile"
 import { canonicalSessionOpenerFor } from "../../src/harnesses/registry"
 import { createV1CanonicalClient } from "../../src/harnesses/v1-session"
 import { NATIVE_DELEGATION_KIND_HEADER } from "../../src/opencode/provider-adapter"
@@ -39,20 +46,36 @@ afterEach(async () => {
 
 const EXPECTED_DIALECT_AGENT_INFO = {
   devin: { name: "fake-devin", title: "Fake Devin", version: "0.0.0-fake" },
-  "claude-acp": { name: "claude-agent-acp", title: "Claude Agent ACP", version: "0.114.0" },
-  cursor: { name: "cursor-agent-acp", title: "Cursor", version: "2026.12.02" },
-  "github-copilot": { name: "github-copilot-acp", title: "GitHub Copilot", version: "1.0.119" },
+  antigravity: { name: "antigravity-acp", title: "Antigravity", version: "0.0.0-agy" },
+  "claude-acp": { name: "claude-agent-acp", title: "Claude Agent ACP", version: "0.115.1" },
+  cursor: { name: "cursor-agent-acp", title: "Cursor", version: "2026.12.04" },
+  "github-copilot": { name: "github-copilot-acp", title: "GitHub Copilot", version: "1.0.122" },
 } as const
 
-describe("VJ-8 ACP registry multi-harness vertical slice (R5: devin, claude-acp, cursor, github-copilot)", () => {
-  for (const harnessId of ["devin", "claude-acp", "cursor", "github-copilot"] as const) {
-    test(`${harnessId} completes, streams dialect tool_call + usage_update + subagents, and syncs /compact`, async () => {
+describe("VJ-8 ACP registry multi-harness vertical slice (devin, antigravity, claude-acp, cursor, github-copilot)", () => {
+  test("fake agentInfo versions match RUNTIME_PROFILES acpVersion pins", () => {
+    const byId = new Map(RUNTIME_PROFILES.map((p) => [p.id, p] as const))
+    expect(byId.get("claude-acp")).toBe(claudeAcpProfile)
+    expect(byId.get("cursor")).toBe(cursorProfile)
+    expect(byId.get("github-copilot")).toBe(githubCopilotProfile)
+    expect(byId.get("antigravity")).toBe(antigravityProfile)
+    expect(byId.get("devin")).toBe(devinProfile)
+
+    expect<string | undefined>(claudeAcpProfile.launch.acpVersion).toBe(EXPECTED_DIALECT_AGENT_INFO["claude-acp"].version)
+    expect<string | undefined>(cursorProfile.launch.acpVersion).toBe(EXPECTED_DIALECT_AGENT_INFO.cursor.version)
+    expect<string | undefined>(githubCopilotProfile.launch.acpVersion).toBe(EXPECTED_DIALECT_AGENT_INFO["github-copilot"].version)
+    expect(antigravityProfile.launch.acpVersion).toBe("1.4.3")
+    expect(devinProfile.launch.acpVersion).toBeUndefined()
+  })
+
+  for (const harnessId of ["devin", "antigravity", "claude-acp", "cursor", "github-copilot"] as const) {
+    test(`${harnessId} completes, streams dialect tool_call + usage_update + subagent/compaction contract`, async () => {
       const profile = RUNTIME_PROFILES.find((p) => p.id === harnessId)
       expect(profile).toBeDefined()
       if (profile === undefined) throw new Error(`missing profile for ${harnessId}`)
 
       const cwd = makeTempDir(`vj8-${harnessId}-`)
-      const seenUpdates: Array<{ readonly update: SessionUpdate; readonly meta: UpdateMeta }> = []
+      const seenUpdates: Array<{ readonly sessionId: string; readonly update: SessionUpdate; readonly meta: UpdateMeta }> = []
       const seenObservations: WireObservation[] = []
 
       // 1. Canonical opener spawning test/fake-acp.ts over real stdio JSON-RPC with each harness's explicit dialect.
@@ -96,8 +119,8 @@ describe("VJ-8 ACP registry multi-harness vertical slice (R5: devin, claude-acp,
         cwd,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, subagents: true },
         events: {
-          onUpdate: (_sessionId, update, meta) => {
-            seenUpdates.push({ update, meta })
+          onUpdate: (sessionId, update, meta) => {
+            seenUpdates.push({ sessionId, update, meta })
           },
           onObservation: (observation) => {
             seenObservations.push(observation)
@@ -139,18 +162,27 @@ describe("VJ-8 ACP registry multi-harness vertical slice (R5: devin, claude-acp,
         const resolvedToolRole =
           decodedToolFacts?.toolRole ??
           (toolCallEntry.meta.toolName === undefined ? undefined : profile.dialect.toolRole?.(toolCallEntry.meta.toolName))
-        expect(resolvedToolRole).toBe("shell")
         expect(decodedToolFacts?.command).toBe("echo u1")
 
         if (harnessId === "devin") {
+          expect(resolvedToolRole).toBe("shell")
           expect(toolCallEntry.meta.toolName).toBe("exec")
           expect(toolCallEntry.meta.commandNames).toEqual(["echo"])
+        } else if (harnessId === "antigravity") {
+          // Antigravity strips all vendor _meta keys on ACP updates; command decodes from rawInput and ACP kind is "execute".
+          expect(resolvedToolRole).toBeUndefined()
+          expect(toolCallEntry.update.kind).toBe("execute")
+          expect(toolCallEntry.meta.toolName).toBeUndefined()
+          expect(toolCallEntry.meta.commandNames).toBeUndefined()
         } else if (harnessId === "claude-acp") {
+          expect(resolvedToolRole).toBe("shell")
           expect(toolCallEntry.meta.toolName).toBe("Bash")
         } else if (harnessId === "cursor") {
+          expect(resolvedToolRole).toBe("shell")
           expect(toolCallEntry.meta.toolName).toBeUndefined()
           expect(isRecord(toolCallEntry.update.rawInput) ? toolCallEntry.update.rawInput["_toolName"] : undefined).toBe("shell")
         } else if (harnessId === "github-copilot") {
+          expect(resolvedToolRole).toBe("shell")
           expect(toolCallEntry.meta.toolName).toBe("bash")
           expect(seenObservations).toContainEqual({
             type: "copilotEvent",
@@ -165,34 +197,66 @@ describe("VJ-8 ACP registry multi-harness vertical slice (R5: devin, claude-acp,
 
         const subagentStarted = seenUpdates.find((entry) => entry.meta.subagentStarted?.agentId === "sub-1")?.meta.subagentStarted
         const subagentCompleted = seenUpdates.find((entry) => entry.meta.subagentCompleted?.agentId === "sub-1")?.meta.subagentCompleted
-        expect(subagentStarted).toMatchObject({ agentId: "sub-1", title: "Scout the repo" })
-        expect(subagentCompleted).toMatchObject({ agentId: "sub-1", success: true })
-        if (harnessId === "cursor") {
-          expect(subagentStarted?.model).toBe("composer-1")
-          expect(subagentCompleted?.summary).toBe("3 modules mapped")
-          expect(seenUpdates.some((entry) => entry.update.sessionUpdate === "subagent_spawned")).toBe(true)
-          expect(seenUpdates.some((entry) => entry.update.sessionUpdate === "subagent_state_update")).toBe(true)
+        if (harnessId === "antigravity") {
+          // Contrast: Antigravity exposes zero ACP wire subagent frames (detached children come from disk watchers).
+          expect(subagentStarted).toBeUndefined()
+          expect(subagentCompleted).toBeUndefined()
         } else {
-          expect(seenUpdates.some((entry) => entry.meta.subagentParent === "sub-1")).toBe(true)
-          if (harnessId === "claude-acp") {
+          expect(subagentStarted).toMatchObject({ agentId: "sub-1", title: "Scout the repo" })
+          expect(subagentCompleted).toMatchObject({ agentId: "sub-1", success: true })
+          if (harnessId === "cursor") {
+            expect(subagentStarted?.model).toBe("composer-1")
             expect(subagentCompleted?.summary).toBe("3 modules mapped")
-            expect(seenUpdates.some((entry) => entry.update.sessionUpdate === "subagent_update")).toBe(true)
-          } else if (harnessId === "github-copilot") {
-            expect(subagentCompleted?.summary).toBe("3 modules mapped")
+            expect(seenUpdates.some((entry) => entry.update.sessionUpdate === "subagent_spawned")).toBe(true)
+            expect(seenUpdates.some((entry) => entry.update.sessionUpdate === "subagent_state_update")).toBe(true)
             expect(
-              seenObservations.some(
-                (obs) => obs.type === "copilotEvent" && obs.event.eventType === "subagent.started" && obs.event.agentId === "sub-1",
+              seenUpdates.some(
+                (entry) =>
+                  entry.sessionId === "sub-1" &&
+                  entry.update.sessionUpdate === "tool_call" &&
+                  entry.update.toolCallId === "sub-call-1",
               ),
             ).toBe(true)
-            expect(
-              seenObservations.some(
-                (obs) =>
-                  obs.type === "copilotEvent" &&
-                  obs.event.eventType === "subagent.completed" &&
-                  obs.event.agentId === "sub-1" &&
-                  obs.event.success === true,
-              ),
-            ).toBe(true)
+          } else {
+            expect(seenUpdates.some((entry) => entry.meta.subagentParent === "sub-1")).toBe(true)
+            if (harnessId === "claude-acp") {
+              expect(subagentCompleted?.summary).toBe("3 modules mapped")
+              expect(seenUpdates.some((entry) => entry.update.sessionUpdate === "subagent_update")).toBe(true)
+              expect(
+                seenUpdates.some(
+                  (entry) =>
+                    entry.update.sessionUpdate === "tool_call" &&
+                    entry.update.toolCallId === "sub-call-1" &&
+                    entry.meta.subagentParent === "sub-1" &&
+                    entry.meta.toolName === "Read",
+                ),
+              ).toBe(true)
+            } else if (harnessId === "github-copilot") {
+              expect(subagentCompleted?.summary).toBe("3 modules mapped")
+              expect(
+                seenUpdates.some(
+                  (entry) =>
+                    entry.update.sessionUpdate === "tool_call" &&
+                    entry.update.toolCallId === "sub-call-1" &&
+                    entry.meta.subagentParent === "sub-1" &&
+                    entry.meta.toolName === "view",
+                ),
+              ).toBe(true)
+              expect(
+                seenObservations.some(
+                  (obs) => obs.type === "copilotEvent" && obs.event.eventType === "subagent.started" && obs.event.agentId === "sub-1",
+                ),
+              ).toBe(true)
+              expect(
+                seenObservations.some(
+                  (obs) =>
+                    obs.type === "copilotEvent" &&
+                    obs.event.eventType === "subagent.completed" &&
+                    obs.event.agentId === "sub-1" &&
+                    obs.event.success === true,
+                ),
+              ).toBe(true)
+            }
           }
         }
 
@@ -201,7 +265,7 @@ describe("VJ-8 ACP registry multi-harness vertical slice (R5: devin, claude-acp,
         if (usageEntry === undefined) throw new Error(`missing usage_update for ${harnessId}`)
         expect(usageEntry.update["used"]).toBe(1234)
         expect(usageEntry.update["size"]).toBe(262000)
-        if (harnessId === "cursor") {
+        if (harnessId === "cursor" || harnessId === "antigravity") {
           expect(usageEntry.meta.inputTokens).toBeUndefined()
           expect(usageEntry.meta.outputTokens).toBeUndefined()
         } else {
@@ -259,11 +323,13 @@ describe("VJ-8 ACP registry multi-harness vertical slice (R5: devin, claude-acp,
             )
             return { text: "", thoughts: "", stopReason: "end_turn" }
           }
-          capturedEvents?.onUpdate?.(
-            sid,
-            { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", description: "Compact" }] },
-            {},
-          )
+          if (harnessId !== "antigravity") {
+            capturedEvents?.onUpdate?.(
+              sid,
+              { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", description: "Compact" }] },
+              {},
+            )
+          }
           capturedEvents?.onUpdate?.(
             sid,
             { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `ok:${harnessId}` } },
@@ -349,20 +415,31 @@ describe("VJ-8 ACP registry multi-harness vertical slice (R5: devin, claude-acp,
         result: undefined,
       }
       await compactionHook!.callback(compactEvent)
-      expect(sentPrompts).toContain("/compact")
-      expect(compactEvent.result).toEqual({
-        summary: `${harnessId} summary`,
-        metadata: {
-          source: "native-delegation",
-          fold: "foreign-synced",
-          foreignSessionID: `${harnessId}-compact-1`,
-          stewardCompaction: {
-            mode: "in-place",
-            harness: harnessId,
-            foreignSessionID: `${harnessId}-compact-1`,
+      if (harnessId === "antigravity") {
+        // Contrast: Antigravity exposes no /compact command or native compaction -> falls back to Steward bound checkpoint fold (never "foreign-synced").
+        expect(sentPrompts).not.toContain("/compact")
+        expect(compactEvent.result).toMatchObject({
+          metadata: {
+            source: "native-delegation",
+            fold: "bound",
           },
-        },
-      })
+        })
+      } else {
+        expect(sentPrompts).toContain("/compact")
+        expect(compactEvent.result).toEqual({
+          summary: `${harnessId} summary`,
+          metadata: {
+            source: "native-delegation",
+            fold: "foreign-synced",
+            foreignSessionID: `${harnessId}-compact-1`,
+            stewardCompaction: {
+              mode: "in-place",
+              harness: harnessId,
+              foreignSessionID: `${harnessId}-compact-1`,
+            },
+          },
+        })
+      }
     })
   }
 })

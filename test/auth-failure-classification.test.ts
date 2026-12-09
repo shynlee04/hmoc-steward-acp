@@ -20,7 +20,6 @@ import { claudeFixtureProfile } from "./support/profile"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { cursorFixtureProfile, freebuffFixtureDialect, freebuffFixtureProfile } from "./support/profile"
 import { prepareProfileEngine, spawnProfileEngine } from "../src/engine-launch"
-import { delegationEngineHooks } from "../src/session-list-scope"
 import { AcpError } from "../src/acp"
 import { devinDialect, standardDialect } from "../src/wire-dialect"
 import { DEVIN_WIRE } from "./support/dialect-fixtures"
@@ -157,11 +156,10 @@ const driverCall = (profile: { readonly provider: string; readonly id: string },
   )
 
 const driverFor = (profile: typeof devinProfile | typeof claudeFixtureProfile, store: MemoryStore, log: string): NativeDelegationDriver => {
-  const base = {
+  const hooks = {
     spawnEngine: spawnProfileEngine(profile, () => ({ optionBin: FAKE_BIN }), process.env),
     prepareEngine: prepareProfileEngine(profile, () => ({ optionBin: FAKE_BIN }), process.env),
   }
-  const hooks = delegationEngineHooks(profile, base)
   const driver = createNativeDelegationDriver({
     profile,
     cwd: process.cwd(),

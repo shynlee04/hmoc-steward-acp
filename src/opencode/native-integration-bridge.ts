@@ -40,15 +40,11 @@ const isolatedProp = (obj: unknown): boolean => {
   const raw = isPlainRecord(obj) ? obj["isolatedProfile"] : undefined
   return raw === true || raw === "isolated" || raw === "true"
 }
-const externalLoginLabel = (profile: HarnessProfile): string =>
-  profile.id === "claude-acp" ? "claude auth login"
-  : profile.id === "antigravity" ? "agy acp --login"
-  : profile.id === "github-copilot" ? "copilot login"
-  : profile.id === "cursor" ? "grok login / cursor-agent login"
-  : profile.id === "devin" ? "devin auth login"
-  : profile.launch.defaultCommand ?? profile.id
-const apiKeyEnvFor = (profile: HarnessProfile, keyVar: string, value: string): Readonly<Record<string, string>> =>
-  profile.id === "cursor" ? { XAI_API_KEY: value, CURSOR_API_KEY: value } : { [keyVar]: value }
+const populateKeyEnv = (profile: HarnessProfile, keyVar: string, value: string): Readonly<Record<string, string>> => {
+  const vars = profile.accountIsolation?.populateEnvVars
+  const targetVars = vars !== undefined && vars.length > 0 ? vars : [keyVar]
+  return Object.fromEntries(targetVars.map((envName) => [envName, value]))
+}
 const isOAuthMethodID = (value: string): value is OAuthMethodID => value.trim().length > 0
 const isIntegrationInfo = (value: unknown): value is IntegrationInfo =>
   isPlainRecord(value) && typeof value["id"] === "string" && Array.isArray(value["connections"])
@@ -106,6 +102,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
   const p = pathFor(osEnv.platform)
   const accountDirs = createAccountDirOps({
     osEnv,
+    profiles: deps.profiles,
     accountsRootFor: (harnessId) => deps.oauth.accountsRootFor(harnessId),
     caller: "native-integration-bridge",
     ...(deps.fs === undefined ? {} : { fs: deps.fs }),
@@ -208,7 +205,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     })
     editor.method.update({
       integrationID: profile.provider,
-      method: { id: EXTERNAL_METHOD_ID, type: "external", label: `Use vendor CLI login (${externalLoginLabel(profile)})`, form: isolatedProfileForm(false) },
+      method: { id: EXTERNAL_METHOD_ID, type: "external", label: `Use vendor CLI login (${profile.accountIsolation?.signInLabel ?? profile.copy.signIn})`, form: isolatedProfileForm(false) },
     })
     const envVars = profile.accountIsolation?.envVars ?? []
     if (envVars.length > 0) {
@@ -370,7 +367,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
       if (!liveAccountIds.has(cacheKey.slice(prefix.length))) connectSecrets.delete(cacheKey)
     }
     for (const [accountId, value] of plan.connectKeys) {
-      connectSecrets.set(connectCacheKey(profile.id, accountId), apiKeyEnvFor(profile, keyVar, value))
+      connectSecrets.set(connectCacheKey(profile.id, accountId), populateKeyEnv(profile, keyVar, value))
     }
     // Synchronize launch cache inside the serialized Tier 1 lock immediately after
     // KV commit and connectSecrets update so Stage 2 vs Stage 4 can never race.

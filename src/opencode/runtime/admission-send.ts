@@ -94,10 +94,11 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
   const { session } = input.serving
   const hostSessionId = isSwitch ? targetKey : childSessionID
   let { effectiveModel } = input
+  const accountId = sent.accountId
   // The enforcement surface a covered channel invokes is armed
   // before the mode assertion and the prompt — exactly the frozen
   // ruleset this admission proved.
-  runtime.enforcedScopes.set(foreignSessionID, sent.scopePolicy?.rules ?? [])
+  runtime.enforcedScopes.setFor(accountId, foreignSessionID, sent.scopePolicy?.rules ?? [])
   const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
   const { restoreFromPlan, targetAssertedMode, targetModeCandidates } = resolveBypassAssertionTarget({
     freshTrajectory,
@@ -122,7 +123,7 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
   signal.throwIfAborted()
   effectiveModel =
     effectiveModel ??
-    runtime.sessionCatalogs.get(foreignSessionID)?.model?.currentValue ??
+    runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.model?.currentValue ??
     currentSettingsView(sent).creationApplied?.model
   // Final policy revalidation (ADR-009): an init config write may change
   // mode, and an earlier assert cannot authorize a known non-bypass
@@ -131,6 +132,8 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
     forceModeRestore: restoreFromPlan,
     ...(targetModeCandidates === undefined ? {} : { modeCandidates: targetModeCandidates }),
     ...(input.askingPermissionsFacet === undefined ? {} : { permissionsFacet: input.askingPermissionsFacet }),
+    accountId,
+    scoped: true,
   })
   signal.throwIfAborted()
   runtime.options.workspaceGuard?.setPlanWriteAllowed?.(foreignSessionID, allowPlanWrite)
@@ -142,7 +145,7 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
   await persistBinding(runtime, targetKey, sent)
   served?.consume()
   recordSelection(runtime, selectionStamp, currentSettingsView(sent).creationApplied?.receipts)
-  const catalog = runtime.sessionCatalogs.get(sent.foreignSessionID)
+  const catalog = runtime.sessionCatalogs.getFor(accountId, sent.foreignSessionID)
   journal(runtime, {
     event: "session-policy",
     childSession: childSessionID,
@@ -159,7 +162,7 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
     // Observed mode is the last foreign-reported value, verbatim, with
     // its wire source; effective policy and its provenance are separate.
     mode: catalog?.mode?.currentModeId ?? null,
-    mode_source: runtime.modeProvenance.get(sent.foreignSessionID)?.source ?? null,
+    mode_source: runtime.modeProvenance.getFor(accountId, sent.foreignSessionID)?.source ?? null,
     effective_mode: policy.kind === "harness-owned" ? null : targetAssertedMode,
     mode_derivation: modeDerivation,
     policy_provenance: policy,
@@ -222,8 +225,9 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
     ...(selection === undefined ? {} : { selection }),
     ...(defaultEffort === undefined ? {} : { defaultEffort }),
   })
-  runtime.activeOwnershipTurns.set(foreignSessionID, { childSessionID, turnId, signal })
-  runtime.turnFrontierIds.set(
+  runtime.activeOwnershipTurns.setFor(accountId, foreignSessionID, { childSessionID, turnId, signal })
+  runtime.turnFrontierIds.setFor(
+    accountId,
     `${foreignSessionID}:${sent.turn}`,
     computeFrontierInputIds(sent, prior, input.stampRead, freshTrajectory),
   )

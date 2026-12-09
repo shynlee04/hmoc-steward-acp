@@ -7,11 +7,10 @@ import { catalogEvidenceKey, parseCatalogEvidence } from "../acp-session-core"
 import type { CatalogEvidence } from "../acp-session-core"
 import { resolveAcpBinary, resolveDetectedBinaryPath } from "../launch-resolution"
 import type { AcpBinaryProvenance, ConfiguredLaunch } from "../launch-resolution"
-import { prepareProfileEngine } from "../engine-launch"
+import { buildProductionFsTakeoverEvidence, prepareProfileEngine } from "../engine-launch"
 import { parseSetupOptions, resolveOptionsBin, resolveOptionsBridgeMode, resolveOptionsRuntimeVariant, type HarnessRuntimeVariant, type ResolvedBridgeMode } from "../project-options"
 import { defaultRuntimeVariantFor, RUNTIME_PROFILES } from "../harness-profile"
 import type { HarnessProfile } from "../harness-profile"
-import { delegationEngineHooks } from "../session-list-scope"
 import { boundedJournalMessage, readAuthState } from "../opencode/harness-auth-state"
 import { createGranularDenyKvStore } from "../opencode/granular-deny-kv"
 import { createNativeIntegrationBridge, type NativeIntegrationBridge } from "../opencode/native-integration-bridge"
@@ -41,6 +40,7 @@ import { WorkspaceExcludedError, workspaceExclusionFor } from "../workspace-excl
 
 export { PLUGIN_ID }
 export { bridgeCatalogPort, type BridgeCatalogHost } from "./bridge-catalog-port"
+export { buildProductionFsTakeoverEvidence } from "../engine-launch"
 
 // MH-47: host-boundary projections for reader qualification. Every host row
 // is validated once here — a malformed member means the fact is absent, and
@@ -496,17 +496,23 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       acpBinary[profile.id] = resolveAcpBinary(profile.launch, baseLaunchFor(profile), ctx.location.directory, launchEnv)
     }
     const cell = dispatchCellFor(profile.provider, profile.sentinelModel, ctx.location)
-    const engineHooks = delegationEngineHooks(profile, {
-      spawnEngine: async (input) => preparedEngineFor(profile)(input).spawn(),
-      prepareEngine: preparedEngineFor(profile),
-    })
-    const openSession = canonicalSessionOpenerFor(profile.id, engineHooks.prepareEngine)
+    const prepareEngine = preparedEngineFor(profile)
+    const spawnEngine: Parameters<typeof registerHarnessDelegation>[0]["spawnEngine"] = async (input) =>
+      prepareEngine(input).spawn()
+    const openSession = canonicalSessionOpenerFor(profile.id, prepareEngine)
     const registration = await registerHarnessDelegation({
       ctx,
       pluginId: PLUGIN_ID,
       profile,
-      ...engineHooks,
+      spawnEngine,
+      prepareEngine,
       ...(openSession === undefined ? {} : { openSession }),
+      fsTakeoverEvidence: () =>
+        buildProductionFsTakeoverEvidence(
+          profile,
+          acpBinary[profile.id],
+          hostCapabilities.kind === "admitted",
+        ),
       ...(profile.id === "antigravity"
         ? {
             detachedChildWatcher: (opts) => {
@@ -553,6 +559,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
           harness: profile.id,
           acpBinary: acpBinary[profile.id]!,
           authEpoch: liveAuthEpoch[profile.id] ?? 0,
+          accountId: accountLaunchCache.activeAccountId(profile.id) ?? "default",
           cwd: ctx.location.directory,
         }),
       },

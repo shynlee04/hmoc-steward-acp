@@ -1,6 +1,8 @@
+import { isOwnedTrajectoryBinding } from "../../core/native-binding"
 import type { SessionBinding, SessionBindingRead } from "../provider-types"
 import { PENDING_SWITCH_PREFIX, readSessionBindingDocument, switchedOutKeyFor, BINDING_PREFIX, ROOT_BINDING_PREFIX } from "./binding-format"
 import { journal } from "./journal"
+import { mapGet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
 export type SessionBindingMutation = (current: SessionBindingRead) => SessionBinding | undefined
@@ -71,8 +73,10 @@ const writeBinding = async (runtime: ProviderRuntime, key: string, proposed: Ses
   // Live evidence folds only while this record's child still owns the
   // foreign claim on the current engine — a re-minted id claimed by
   // another child must never leak its serving witness into this row.
-  const ownsLiveClaim = runtime.foreignToChild.get(record.foreignSessionID) === record.childSessionID
-  const witness = (ownsLiveClaim ? runtime.servingWitnesses.get(record.foreignSessionID) : undefined) ?? record.servingWitness
+  const recordAccountId = isOwnedTrajectoryBinding(record) ? record.accountId : runtime.childAccountIds.get(record.childSessionID)
+  const recordScoped = isOwnedTrajectoryBinding(record) || runtime.childAccountIds.has(record.childSessionID)
+  const ownsLiveClaim = mapGet(runtime.foreignToChild, record.foreignSessionID, recordAccountId, recordScoped) === record.childSessionID
+  const witness = (ownsLiveClaim ? mapGet(runtime.servingWitnesses, record.foreignSessionID, recordAccountId, recordScoped) : undefined) ?? record.servingWitness
   await runtime.options.storage.set(key, {
     ...record,
     ...(witness === undefined ? {} : { servingWitness: witness }),

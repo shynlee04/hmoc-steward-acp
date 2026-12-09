@@ -54,12 +54,16 @@
 // FAKE_ACP_NATIVE_COMPACT=1 (advertise native compaction capability in initialize
 // and handle session/compact by emitting compaction_summary_chunk +
 // compaction_update completed notifications).
+// FAKE_ACP_VARIANT (optional per-dialect behavioral variant:
+//   github-copilot: "cli" | "language-server"
+//   antigravity:    "agy-cli" | "agy-par")
 // FAKE_ACP_AUTH_REQUIRED=1 (session/new answers the standard -32000
 // "Authentication required" error with a data.message body).
 // FAKE_ACP_AUTH_KIND (errorKind on the wire-errors session/new refusal —
 // defaults to Unauthenticated).
 
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 
 // CLI-mode shims: this file doubles as a fake `devin` binary, not just the
 // `acp` subcommand. `--version` answers immediately; `-p <prompt>` prints a
@@ -133,12 +137,37 @@ const log = (direction: "in" | "out", msg: Rpc | Record<string, unknown>) => {
 // `allow_always` permission options gain `agy.security.warning`, and
 // `initialize` answers with the antigravity agent identity.
 const DIALECT = process.env.FAKE_ACP_DIALECT ?? "devin"
+const VARIANT = process.env.FAKE_ACP_VARIANT
 const IS_ANTIGRAVITY = DIALECT === "antigravity"
+const IS_AGY_CLI = IS_ANTIGRAVITY && VARIANT === "agy-cli"
+const IS_AGY_PAR = IS_ANTIGRAVITY && VARIANT === "agy-par"
 const IS_CLAUDE_ACP = DIALECT === "claude-acp"
 const IS_CURSOR = DIALECT === "cursor"
 const IS_COPILOT = DIALECT === "github-copilot"
+const IS_COPILOT_LS = IS_COPILOT && VARIANT === "language-server"
+const IS_COPILOT_CLI = IS_COPILOT && VARIANT === "cli"
 const IS_CUSTOM_VENDOR_DIALECT = IS_CLAUDE_ACP || IS_CURSOR || IS_COPILOT
 const NATIVE_COMPACT = process.env.FAKE_ACP_NATIVE_COMPACT === "1"
+
+const extractCliArgValue = (flag: string): string | undefined => {
+  for (let i = 2; i < process.argv.length; i++) {
+    const arg = process.argv[i]
+    if (arg === flag) return process.argv[i + 1]
+    if (arg !== undefined && arg.startsWith(`${flag}=`)) return arg.slice(flag.length + 1)
+  }
+  return undefined
+}
+const hasCliArgFlag = (flag: string): boolean =>
+  process.argv.slice(2).some((arg) => arg === flag || arg.startsWith(`${flag}=`))
+
+if (IS_AGY_PAR && hasCliArgFlag("--gemini-dir")) {
+  if (LOG) appendFileSync(LOG, JSON.stringify({ event: "rejected-arg", arg: "--gemini-dir" }) + "\n")
+  process.stderr.write("agy_acp_server.par: error: unrecognized argument '--gemini-dir'\n")
+  process.exit(2)
+}
+
+const AGY_CLI_GEMINI_DIR = IS_AGY_CLI ? extractCliArgValue("--gemini-dir") : undefined
+const AGY_PAR_GEMINI_HOME = IS_AGY_PAR ? process.env.GEMINI_HOME : undefined
 
 // FAKE_ACP_DIALECT "freebuff": the worker's standard-ACP `_meta` carriers.
 // FAKE_ACP_FREEBUFF_SESSION (JSON lease observation, or a JSON array
@@ -285,9 +314,178 @@ const DEFAULT_CONFIG = [
   },
 ]
 
+const variantDefaultConfig = (): Record<string, unknown>[] => {
+  if (IS_COPILOT_LS) {
+    return [
+      {
+        id: "mode",
+        name: "Session Mode",
+        category: "mode",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Agent", description: "Interactive agent mode" },
+          { value: "plan", name: "Plan", description: "Plan before implementing" },
+        ],
+      },
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gpt-4.1-copilot-ls",
+        options: [
+          { value: "gpt-4.1-copilot-ls", name: "GPT-4.1 (Language Server)" },
+          { value: "claude-sonnet-4-ls", name: "Claude Sonnet 4 (LS)" },
+        ],
+      },
+      {
+        id: "reasoning_effort",
+        name: "Reasoning Effort",
+        category: "thought_level",
+        type: "select",
+        currentValue: "medium",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+        ],
+      },
+    ]
+  }
+  if (IS_COPILOT_CLI) {
+    return [
+      {
+        id: "mode",
+        name: "Session Mode",
+        category: "mode",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Agent", description: "Interactive agent mode" },
+          { value: "plan", name: "Plan", description: "Plan before implementing" },
+          { value: "autopilot", name: "Autopilot", description: "Autonomous execution" },
+        ],
+      },
+      {
+        id: "allow_all",
+        name: "Permissions",
+        category: "permissions",
+        type: "select",
+        currentValue: "off",
+        options: [
+          { value: "off", name: "Manual" },
+          { value: "on", name: "Allow All" },
+        ],
+      },
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gpt-5.4",
+        options: [
+          { value: "gpt-5.4", name: "GPT-5.4" },
+          { value: "claude-sonnet-4.5", name: "Claude Sonnet 4.5" },
+        ],
+      },
+      {
+        id: "reasoning_effort",
+        name: "Reasoning Effort",
+        category: "thought_level",
+        type: "select",
+        currentValue: "high",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "Extra High" },
+        ],
+      },
+    ]
+  }
+  if (IS_AGY_PAR) {
+    return [
+      {
+        id: "mode",
+        name: "Session Mode",
+        category: "mode",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default" },
+          { value: "plan", name: "Plan" },
+        ],
+      },
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gemini-4-hydrogen",
+        options: [{ value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" }],
+      },
+      {
+        id: "thinking_level",
+        name: "Thinking",
+        category: "thought_level",
+        type: "select",
+        currentValue: "medium",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ]
+  }
+  if (IS_AGY_CLI) {
+    return [
+      {
+        id: "mode",
+        name: "Session Mode",
+        category: "mode",
+        type: "select",
+        currentValue: "default",
+        options: [
+          { value: "default", name: "Default" },
+          { value: "auto_edit", name: "Auto Edit" },
+          { value: "plan", name: "Plan" },
+          { value: "yolo", name: "Yolo" },
+        ],
+      },
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gemini-4-argon",
+        options: [
+          { value: "gemini-4-argon", name: "Gemini 4 Argon" },
+          { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+        ],
+      },
+      {
+        id: "thinking_level",
+        name: "Thinking",
+        category: "thought_level",
+        type: "select",
+        currentValue: "xhigh",
+        options: [
+          { value: "fast", name: "Fast" },
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "Extra High" },
+        ],
+      },
+    ]
+  }
+  return DEFAULT_CONFIG
+}
+
 const configPath = process.env.FAKE_ACP_CONFIG
 let configOptions: Record<string, unknown>[] =
-  configPath && existsSync(configPath) ? (JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>[]) : DEFAULT_CONFIG
+  configPath && existsSync(configPath) ? (JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>[]) : variantDefaultConfig()
 if (!configPath && process.env.FAKE_ACP_INITIAL_MODE !== undefined) {
   const initMode = process.env.FAKE_ACP_INITIAL_MODE
   configOptions = configOptions.map((option) => {
@@ -583,6 +781,26 @@ const emitDialectSubagents = (tag = sessionId) => {
     )
     update(
       {
+        sessionUpdate: "tool_call",
+        toolCallId: "sub-call-1",
+        kind: "read",
+        title: "Read package.json",
+        rawInput: { file_path: "/repo/package.json" },
+        _meta: { claudeCode: { toolName: "Read", parentToolUseId: "sub-1" } },
+      },
+      tag,
+    )
+    update(
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "sub-call-1",
+        status: "completed",
+        _meta: { claudeCode: { toolName: "Read", parentToolUseId: "sub-1" } },
+      },
+      tag,
+    )
+    update(
+      {
         sessionUpdate: "agent_message_chunk",
         content: { type: "text", text: "subagent note" },
         _meta: { claudeCode: { parentToolUseId: "sub-1" } },
@@ -614,6 +832,31 @@ const emitDialectSubagents = (tag = sessionId) => {
     )
     update(
       {
+        sessionUpdate: "tool_call",
+        toolCallId: "sub-call-1",
+        kind: "read",
+        title: "Read package.json",
+        rawInput: { _toolName: "read", path: "/repo/package.json" },
+      },
+      "sub-1",
+    )
+    update(
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "sub-call-1",
+        status: "completed",
+      },
+      "sub-1",
+    )
+    update(
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "subagent note" },
+      },
+      "sub-1",
+    )
+    update(
+      {
         sessionUpdate: "subagent_state_update",
         subagentSessionId: "sub-1",
         state: "completed",
@@ -633,10 +876,15 @@ const emitDialectSubagents = (tag = sessionId) => {
         sessionId: tag,
         data: {
           agentId: "sub-1",
-          agentDisplayName: "Scout the repo",
+          agentDisplayName: IS_COPILOT_LS ? "LS Scout the repo" : "Scout the repo",
           agentType: "explore",
           toolCallId: "sub-1",
           toolName: "task",
+          ...(IS_COPILOT_LS
+            ? { executionMode: "language-server", model: "gpt-4.1-copilot-ls", agentDescription: "Copilot LS agent" }
+            : IS_COPILOT_CLI
+              ? { executionMode: "cli", model: "gpt-5.4", agentDescription: "Copilot CLI agent" }
+              : {}),
         },
       },
     })
@@ -651,7 +899,7 @@ const emitDialectSubagents = (tag = sessionId) => {
             toolName: "task",
             subagentStarted: {
               agentId: "sub-1",
-              agentDisplayName: "Scout the repo",
+              agentDisplayName: IS_COPILOT_LS ? "LS Scout the repo" : "Scout the repo",
               task: "Read the layout",
               agentType: "explore",
             },
@@ -662,8 +910,44 @@ const emitDialectSubagents = (tag = sessionId) => {
     )
     update(
       {
+        sessionUpdate: "tool_call",
+        toolCallId: "sub-call-1",
+        kind: "read",
+        title: "View package.json",
+        rawInput: { path: "/repo/package.json" },
+        _meta: { "github.com/copilot": { toolName: "view", agentId: "sub-1" } },
+      },
+      tag,
+    )
+    update(
+      {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "sub-call-1",
+        status: "completed",
+        _meta: { "github.com/copilot": { toolName: "view", agentId: "sub-1" } },
+      },
+      tag,
+    )
+    if (IS_COPILOT_LS) {
+      out({
+        jsonrpc: "2.0",
+        method: "github.com/copilot/sessionEvent",
+        params: {
+          type: "assistant.message_delta",
+          sessionId: tag,
+          data: {
+            agentId: "sub-1",
+            deltaContent: "ls subagent note",
+            executionMode: "language-server",
+            model: "gpt-4.1-copilot-ls",
+          },
+        },
+      })
+    }
+    update(
+      {
         sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "subagent note" },
+        content: { type: "text", text: IS_COPILOT_LS ? "ls subagent note" : "subagent note" },
         _meta: { "github.com/copilot": { agentId: "sub-1" } },
       },
       tag,
@@ -846,13 +1130,22 @@ const scriptBasic = async (text: string) => {
       rawInput: { _toolName: "shell", command: `echo ${text}` },
     })
   } else if (IS_COPILOT) {
+    const copilotToolName = IS_COPILOT_LS ? "powershell" : "bash"
     out({
       jsonrpc: "2.0",
       method: "github.com/copilot/sessionEvent",
       params: {
         type: "tool.execution_start",
         sessionId,
-        data: { toolCallId: "call-fake-1", toolName: "bash" },
+        data: {
+          toolCallId: "call-fake-1",
+          toolName: copilotToolName,
+          ...(IS_COPILOT_LS
+            ? { executionMode: "language-server", model: "gpt-4.1-copilot-ls" }
+            : IS_COPILOT_CLI
+              ? { executionMode: "cli", model: "gpt-5.4" }
+              : {}),
+        },
       },
     })
     update({
@@ -862,7 +1155,7 @@ const scriptBasic = async (text: string) => {
       kind: "execute",
       content: [{ type: "content", content: { type: "text", text: `echo ${text}` } }],
       rawInput: { command: `echo ${text}` },
-      _meta: { "github.com/copilot": { toolName: "bash" } },
+      _meta: { "github.com/copilot": { toolName: copilotToolName } },
     })
   } else {
     update({
@@ -885,6 +1178,11 @@ const scriptBasic = async (text: string) => {
   if (process.env.FAKE_ACP_SUBAGENTS === "1") emitDialectSubagents(sessionId)
   update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "pong: " } })
   update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+  if (IS_AGY_PAR) {
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` [agy-par geminiHome=${AGY_PAR_GEMINI_HOME ?? "unset"}]` } })
+  } else if (IS_AGY_CLI) {
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: ` [agy-cli geminiDir=${AGY_CLI_GEMINI_DIR ?? "unset"}]` } })
+  }
   emitUsageUpdate(1234, 262000, 1100, 134)
   if (DELAY_MS > 0) await sleep(DELAY_MS)
   finishPrompt("end_turn")
@@ -1398,6 +1696,36 @@ const permEffect = (toolCallId: string, command: string) => {
   if (process.env.FAKE_ACP_EFFECT) appendFileSync(process.env.FAKE_ACP_EFFECT, `effect ${toolCallId}: ${command}\n`)
 }
 
+const permToolCall = (toolCallId: string, flavor: string, command: string): Record<string, unknown> => {
+  if (IS_CLAUDE_ACP) {
+    return {
+      toolCallId,
+      title: `Gated ${flavor}`,
+      kind: "execute",
+      rawInput: { command },
+      _meta: { claudeCode: { toolName: "Bash" } },
+    }
+  }
+  if (IS_CURSOR) {
+    return {
+      toolCallId,
+      title: `Gated ${flavor}`,
+      kind: "execute",
+      rawInput: { _toolName: "shell", command },
+    }
+  }
+  if (IS_COPILOT) {
+    return {
+      toolCallId,
+      title: `Gated ${flavor}`,
+      kind: "execute",
+      rawInput: { command },
+      _meta: { "github.com/copilot": { toolName: "bash" } },
+    }
+  }
+  return { toolCallId, title: `Gated ${flavor}`, kind: "execute", rawInput: { command } }
+}
+
 const permRequest = (
   reqId: string,
   toolCallId: string,
@@ -1437,7 +1765,7 @@ const permRequest = (
     method: "session/request_permission",
     params: {
       sessionId,
-      toolCall: { toolCallId, title: `Gated ${flavor}`, kind: "execute", rawInput: { command } },
+      toolCall: permToolCall(toolCallId, flavor, command),
       options: offered,
     },
   })
@@ -1450,7 +1778,7 @@ const scriptPermissions = async (text: string) => {
   const toolCallId = `call-perm-${flavor.toLowerCase()}`
   const command = `nd-gated-${flavor.toLowerCase()}`
   update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `ND-PERM-ASK ${flavor}. ` } })
-  update({ sessionUpdate: "tool_call", toolCallId, title: `Gated ${flavor}`, kind: "execute", rawInput: { command } })
+  update({ sessionUpdate: "tool_call", ...permToolCall(toolCallId, flavor, command) })
   const options = flavor === "REJECTONLY" ? [{ optionId: "perm-reject", name: "Reject", kind: "reject_once" }] : undefined
   permRequest(`srv-ndperm-${flavor.toLowerCase()}`, toolCallId, command, flavor, options)
   if (flavor === "DUPE") {
@@ -2059,10 +2387,13 @@ const agentCapabilitiesForInit = (): Record<string, unknown> => {
 }
 
 const agentInfoForDialect = (): Record<string, unknown> => {
+  if (IS_AGY_CLI) return { name: "agy-acp", title: "Antigravity CLI", version: "1.5.26" }
+  if (IS_AGY_PAR) return { name: "agy-acp-server", title: "Antigravity Managed Server", version: "1.4.3" }
   if (IS_ANTIGRAVITY) return { name: "antigravity-acp", title: "Antigravity", version: "0.0.0-agy" }
-  if (IS_CLAUDE_ACP) return { name: "claude-agent-acp", title: "Claude Agent ACP", version: "0.114.0" }
-  if (IS_CURSOR) return { name: "cursor-agent-acp", title: "Cursor", version: "2026.12.02" }
-  if (IS_COPILOT) return { name: "github-copilot-acp", title: "GitHub Copilot", version: "1.0.119" }
+  if (IS_CLAUDE_ACP) return { name: "claude-agent-acp", title: "Claude Agent ACP", version: "0.115.1" }
+  if (IS_CURSOR) return { name: "cursor-agent-acp", title: "Cursor", version: "2026.12.04" }
+  if (IS_COPILOT_LS) return { name: "copilot-language-server", title: "GitHub Copilot Language Server", version: "1.578.0" }
+  if (IS_COPILOT) return { name: "github-copilot-acp", title: "GitHub Copilot", version: "1.0.122" }
   return { name: "fake-devin", title: "Fake Devin", version: "0.0.0-fake" }
 }
 
@@ -2153,7 +2484,11 @@ const onRequest = async (msg: Rpc) => {
     }
     case "session/new": {
       if (replayRounds && replayRound(method, id, params)) return
-      if (process.env.FAKE_ACP_AUTH_REQUIRED === "1") {
+      if (
+        process.env.FAKE_ACP_AUTH_REQUIRED === "1" ||
+        (IS_AGY_PAR && AGY_PAR_GEMINI_HOME !== undefined && AGY_PAR_GEMINI_HOME !== "" && existsSync(join(AGY_PAR_GEMINI_HOME, "auth-required"))) ||
+        (IS_AGY_CLI && AGY_CLI_GEMINI_DIR !== undefined && AGY_CLI_GEMINI_DIR !== "" && existsSync(join(AGY_CLI_GEMINI_DIR, "auth-required")))
+      ) {
         respondError(
           id,
           "Authentication required",

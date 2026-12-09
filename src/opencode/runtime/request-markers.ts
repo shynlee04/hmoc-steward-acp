@@ -7,10 +7,10 @@ import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 // The kind marker rides the mutable `headers` map the host's `model.request`
 // hook hands a plugin (d0-identity-kinds: injected headers reach `doStream`
 // verbatim). This plugin writes it and this driver reads it — the
-// `x-devin-` prefix keeps it distinct from host-owned `x-opencode-*`
-// identity headers and Devin's `cognition.ai/*` wire meta. Only this
-// plugin's own hook may write it.
-export const NATIVE_DELEGATION_KIND_HEADER = "x-devin-kind"
+// `x-steward-` prefix keeps it distinct from host-owned `x-opencode-*`
+// identity headers and vendor wire meta. Only this plugin's own hook may
+// write it.
+export const NATIVE_DELEGATION_KIND_HEADER = "x-steward-kind"
 
 // The `model.request` hook's side of the marker contract: it stamps the
 // host's SessionRequestKind onto the headers the driver later reads. A
@@ -29,7 +29,7 @@ export const markNativeDelegationKind = (input: { readonly kind: string; readonl
 // which is no variant — composing `id#default` would read a fabricated
 // variant into the foreign selection. Only this plugin's own hook may
 // write the marker.
-export const NATIVE_DELEGATION_MODEL_HEADER = "x-devin-model-id"
+export const NATIVE_DELEGATION_MODEL_HEADER = "x-steward-model-id"
 
 export const markNativeDelegationModel = (input: {
   readonly model: { readonly id: string; readonly variant?: string }
@@ -48,7 +48,7 @@ export const markNativeDelegationModel = (input: {
 // THIS request — the only fact that separates the request's own plant
 // from a rival or abandoned row on the same child. Only this plugin's own
 // hook may write the key.
-export const NATIVE_DELEGATION_FORK_HEADER = "x-devin-fork-session-id"
+export const NATIVE_DELEGATION_FORK_HEADER = "x-steward-fork-session-id"
 
 export const markNativeDelegationFork = (input: {
   readonly forkSessionID: string | undefined

@@ -19,13 +19,13 @@ import {
 } from "../src/cross-os-platform.mjs"
 // Detection fold pure leaves come from the shared plain-JS fold, never a bin-local copy.
 import {
-  ACP_VERSION_SURFACES, CLI_VERSION_SURFACES, DECLARED_ACP_VERSIONS, HARNESS_ACP_RESOLUTION,
-  RUNTIME_HARNESS_IDS, TESTED_BASELINES, UNVERIFIED_SURFACE, parseVersionReport, verdictOf,
+  ACP_VERSION_SURFACES, CLI_VERSION_SURFACES, DECLARED_ACP_VERSIONS, DECLARED_ACP_VERSIONS_BY_TARGET, HARNESS_ACP_RESOLUTION,
+  RUNTIME_HARNESS_IDS, TESTED_BASELINES, UNVERIFIED_SURFACE, declaredAcpVersionFor, parseVersionReport, verdictOf,
 } from "../src/host-detect-fold.mjs"
 import { formatDiagnosticsCliOutput, formatEditInvariantFailure } from "../src/core/conflict-diagnostics.mjs"
 
 const PKG = "hmoc-steward-acp"
-const VERSION = "0.7.4"
+const VERSION = "0.7.5"
 // The package's @opencode/plugin and @opencode/theme peer interval. Update
 // these bounds with package.json, not independently.
 const HOST_MIN_VERSION = { major: 2, minor: 1, patch: 4 }
@@ -272,14 +272,18 @@ const harnessPosture = async (id, resolved, managedSelection = false) => {
       detectedDetail = "probe-error"
     }
   }
+  const targetDeclared = declaredAcpVersionFor(id, hostCtx.platform, hostCtx.arch, resolved)
   const spec = HARNESS_ACP_RESOLUTION[id]
+  const resolvedBase = typeof resolved === "string" ? (resolved.split(/[\\/]/).pop() ?? "").toLowerCase() : ""
   const linuxArchiveManaged =
     id === "antigravity" &&
     hostCtx.platform === "linux" &&
     typeof resolved === "string" &&
-    /antigravity-acp\/1\.5\.2\/.*agy_acp_server\.par$/.test(resolved.replaceAll("\\", "/"))
+    targetDeclared !== null &&
+    resolved.replaceAll("\\", "/").includes(`/antigravity-acp/${targetDeclared}/`) &&
+    /^agy_acp_server/.test(resolvedBase)
   const versionWitness = (spec?.managedInstall !== true || managedSelection) && !linuxArchiveManaged
-  const declared = linuxArchiveManaged ? "1.5.2" : (versionWitness ? DECLARED_ACP_VERSIONS[id] ?? null : null)
+  const declared = linuxArchiveManaged ? targetDeclared : (versionWitness ? targetDeclared : null)
   const testedBaseline = linuxArchiveManaged ? null : (versionWitness ? TESTED_BASELINES[id] ?? null : null)
   const detail = linuxArchiveManaged ? `${detectedDetail}; archive-only-unmeasured` : detectedDetail
   return { path: resolved ?? null, detected, detectedDetail: detail, declared, testedBaseline, ...verdictOf({ detected, declared, testedBaseline }) }
@@ -531,10 +535,12 @@ if (invalidClaims.length && !cli.diagnostics) {
 const AGY_BINARY_NAME = { darwin: "agy_acp_server.par", win32: "agy_acp_server.exe" }
 const managedAgy = (() => {
   try {
-    const os = platformOfTarget(resolveSupportedTarget(hostCtx.platform, hostCtx.arch))
+    const targetKey = resolveSupportedTarget(hostCtx.platform, hostCtx.arch)
+    const os = platformOfTarget(targetKey)
     if (os === undefined || AGY_BINARY_NAME[os] === undefined) return undefined
+    const agyVersion = (targetKey !== undefined && DECLARED_ACP_VERSIONS_BY_TARGET.antigravity?.[targetKey]) || AGY_ACP_VERSION
     const data = resolveOsDirs(hostCtx).data
-    const dir = resolveManagedArtifactDir(data, "hivemind-steward-oc-devin", "antigravity-acp", AGY_ACP_VERSION, os)
+    const dir = resolveManagedArtifactDir(data, "hivemind-steward-oc-devin", "antigravity-acp", agyVersion, os)
     const p = resolveManagedAcpBinaryPath(dir, AGY_BINARY_NAME[os])
     return safeIsExeFile(p) ? p : undefined
   } catch {

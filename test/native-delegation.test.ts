@@ -675,7 +675,7 @@ describe("native policy review regressions (ND-16 cycle 2)", () => {
       })
       drivers.push(driver)
       const parts = await collect((await driver.doStream(callOptions({
-        ...childHeaders(CHILD, "primary"), "x-devin-model-id": "new",
+        ...childHeaders(CHILD, "primary"), "x-steward-model-id": "new",
       }, [userMsg("owned task")]))).stream)
       expect(partTypes(parts)).toEqual(["stream-start", "error"])
       const error = parts.find((part) => part.type === "error")
@@ -727,7 +727,7 @@ describe("native policy review regressions (ND-16 cycle 2)", () => {
       })
       drivers.push(driver)
       const parts = await collect((await driver.doStream(callOptions({
-        ...childHeaders(CHILD, "primary"), "x-devin-model-id": "new",
+        ...childHeaders(CHILD, "primary"), "x-steward-model-id": "new",
       }, [userMsg("owned task")]))).stream)
       expect(parts.at(-1)?.type).toBe("finish")
       expect(journal.filter((entry) => entry.event === "session-policy-error")).toEqual([])
@@ -1421,9 +1421,9 @@ describe("native delegation driver", () => {
     markNativeDelegationKind(input)
     expect(input.headers).toEqual({
       "x-opencode-session-id": CHILD,
-      "x-devin-kind": "compaction",
+      "x-steward-kind": "compaction",
     })
-    expect(NATIVE_DELEGATION_KIND_HEADER).toBe("x-devin-kind")
+    expect(NATIVE_DELEGATION_KIND_HEADER).toBe("x-steward-kind")
   })
 
   test("a bound-not-sent binding left by a crash recovers through session/load, not session/new", async () => {
@@ -2256,7 +2256,7 @@ describe("freebuff admission consent mediation (FB-SAFETY)", () => {
 })
 
 // REQ-NDEL-08 — model mediation. The native model selection arrives
-// per-request on the x-devin-model-id header (stamped by the
+// per-request on the x-steward-model-id header (stamped by the
 // model.request hook — the literal below mirrors
 // NATIVE_DELEGATION_MODEL_HEADER so the pre-implementation run fails on
 // behavior, not a missing export). The driver learns the foreign model
@@ -2267,7 +2267,7 @@ describe("freebuff admission consent mediation (FB-SAFETY)", () => {
 // via cancel or a new session. An unadvertised selection fails closed; no
 // selection (or the driver's own delegate id) writes nothing.
 describe("model mediation (REQ-NDEL-08)", () => {
-  const MODEL_HEADER = "x-devin-model-id"
+  const MODEL_HEADER = "x-steward-model-id"
   const childModelHeaders = (modelId: string): Record<string, string> => ({
     ...childHeaders(CHILD, "primary"),
     [MODEL_HEADER]: modelId,
@@ -2424,7 +2424,7 @@ describe("model mediation (REQ-NDEL-08)", () => {
     // one confirmed set_config_option write before the first prompt.
     const first = await collect(
       (await driver.doStream(callOptions(
-        { ...childHeaders(CHILD, "primary"), "x-devin-model-id": "adaptive" },
+        { ...childHeaders(CHILD, "primary"), "x-steward-model-id": "adaptive" },
         [userMsg("scout the repo")],
       ))).stream,
     )
@@ -2986,13 +2986,13 @@ describe("model mediation (REQ-NDEL-08)", () => {
     const { markNativeDelegationModel } = await import("../src/opencode/provider-adapter")
     const headers: Record<string, string> = {}
     markNativeDelegationModel({ model: { id: "ghost-9" }, headers })
-    expect(headers["x-devin-model-id"]).toBe("ghost-9")
+    expect(headers["x-steward-model-id"]).toBe("ghost-9")
     // The host's canonical no-variant value is the literal "default" —
     // stamping `ghost-9#default` would fabricate a variant.
     markNativeDelegationModel({ model: { id: "ghost-9", variant: "default" }, headers })
-    expect(headers["x-devin-model-id"]).toBe("ghost-9")
+    expect(headers["x-steward-model-id"]).toBe("ghost-9")
     markNativeDelegationModel({ model: { id: "ghost-9", variant: "pro" }, headers })
-    expect(headers["x-devin-model-id"]).toBe("ghost-9#pro")
+    expect(headers["x-steward-model-id"]).toBe("ghost-9#pro")
   })
 
   // A stub foreign session observed on model `old` whose model write answers
@@ -5095,7 +5095,7 @@ describe("MH-24/MH-27 admission-state guards", () => {
     const store = memoryStore()
     const journal: Record<string, unknown>[] = []
     const driver = makeDriver(store, { log, journal: (entry) => journal.push(entry) })
-    const headers = { ...childHeaders(CHILD, "primary"), "x-devin-model-id": "ghost-model" }
+    const headers = { ...childHeaders(CHILD, "primary"), "x-steward-model-id": "ghost-model" }
 
     const first = await collect(
       (await driver.doStream(callOptions(headers, [userMsg("first task")]))).stream,
@@ -5135,7 +5135,7 @@ describe("MH-24/MH-27 admission-state guards", () => {
     // `swe-2-high#medium` asks the carrier row's own facet for `medium`
     // against its `max` default: an exact facet claim — one confirmed
     // creation write; the verbatim header is the ref.
-    const headers = { ...childHeaders(CHILD, "primary"), "x-devin-model-id": "swe-2-high#medium" }
+    const headers = { ...childHeaders(CHILD, "primary"), "x-steward-model-id": "swe-2-high#medium" }
 
     const first = await collect(
       (await driver.doStream(callOptions(headers, [userMsg("first task")]))).stream,
@@ -7876,7 +7876,7 @@ describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => 
     const fbStamp = fbIds.stamp(fbPrompt, { evidence: "verified" })
     const parts = await collect((await driverC.doStream({
       prompt: fbPrompt,
-      headers: { ...childHeaders(CHILD, "primary"), "x-devin-model-id": "beta" },
+      headers: { ...childHeaders(CHILD, "primary"), "x-steward-model-id": "beta" },
       providerOptions: {
         freebuff: {
           [NATIVE_CONSUMED_KEY]: {

@@ -196,7 +196,7 @@ const callFor = (childSessionID: string, kind = "primary"): LanguageModelV3CallO
   prompt: [{ role: "user", content: [{ type: "text", text: "continue the work" }] }],
   headers: {
     "x-opencode-session-id": childSessionID,
-    "x-devin-kind": kind,
+    "x-steward-kind": kind,
   },
 })
 
@@ -554,7 +554,7 @@ describe("ND-38 dormant compaction fence", () => {
     prompt: [{ role: "user", content: [{ type: "text", text: "summarize the work" }] }],
     headers: {
       "x-opencode-session-id": childSessionID,
-      "x-devin-kind": kind,
+      "x-steward-kind": kind,
     },
   })
   // A generation that adopted, served and closed leaves the real dormant

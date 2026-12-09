@@ -1,4 +1,4 @@
-import { bindingRecord, bindingText } from "../../core/native-binding"
+import { bindingRecord, bindingText, isOwnedTrajectoryBinding } from "../../core/native-binding"
 import { readAuthState, resolveActiveAuthAccountId } from "../harness-auth-state"
 import { NATIVE_CONSUMED_KEY, consumedClaimDigest, readConsumedStamp } from "../native-inputs"
 import { decodeNativeSelectionStamp, NATIVE_SELECTION_KEY } from "../selection-provenance"
@@ -19,6 +19,7 @@ import { TrajectoryAdmissionRefusal } from "./engine-policy"
 import { type RetryInvocation, retryInvocation } from "./engine-retry"
 import { evictForeignBinding } from "./foreign-subagents"
 import { readNativeCheckpoint } from "./inspection"
+import { accountKeyOf, mapHas } from "./runtime-account-maps"
 import { journal } from "./journal"
 import { finishedStream, errorStream, refusalStream, interruptible } from "./language-stream"
 import { settleIdle, steerSettleDeadlineMs } from "./lifecycle"
@@ -203,11 +204,11 @@ const admitStream = async (
 
   let parentSessionID: string | undefined
   let resolvedAccountId: string | undefined
-  let activeSwitchCandidate: { readonly foreignSessionID: string; readonly targetKey: string } | undefined
+  let activeSwitchCandidate: { readonly foreignSessionID: string; readonly targetKey: string; readonly accountId?: string } | undefined
   const rollbackSwitchCandidate = (): void => {
     if (activeSwitchCandidate !== undefined) {
-      evictForeignBinding(runtime, activeSwitchCandidate.foreignSessionID, childSessionID)
-      runtime.enginePool.unbindHost(activeSwitchCandidate.targetKey, activeSwitchCandidate.foreignSessionID)
+      evictForeignBinding(runtime, activeSwitchCandidate.foreignSessionID, childSessionID, activeSwitchCandidate.accountId, true)
+      runtime.enginePool.unbindHost(activeSwitchCandidate.targetKey, activeSwitchCandidate.foreignSessionID, accountKeyOf(activeSwitchCandidate.accountId))
     }
   }
   try {
@@ -221,7 +222,8 @@ const admitStream = async (
     const recovered = await recoverBinding(runtime, { ...request, activeAuthAccountId })
     if (recovered.kind === "stopped") return recovered.result
     if (recovered.parentage.kind === "child") parentSessionID = recovered.parentage.parentID
-    if (recovered.bound !== undefined && runtime.compactionLocks.has(recovered.bound.foreignSessionID)) {
+    const recoveredOwned = recovered.bound !== undefined && isOwnedTrajectoryBinding(recovered.bound) ? recovered.bound : undefined
+    if (recovered.bound !== undefined && mapHas(runtime.compactionLocks, recovered.bound.foreignSessionID, recoveredOwned?.accountId, recoveredOwned !== undefined)) {
       release()
       journal(runtime, { event: "refused", reason: "compaction-in-flight", session: childSessionID, foreignSession: recovered.bound.foreignSessionID })
       const actor = recovered.parentage.kind === "root" ? "session" : "child"
@@ -269,7 +271,7 @@ const admitStream = async (
     })
     if (trajectory.kind === "stopped") return trajectory.result
     if (trajectory.isSwitch) {
-      activeSwitchCandidate = { foreignSessionID: trajectory.foreignSessionID, targetKey: trajectory.targetKey }
+      activeSwitchCandidate = { foreignSessionID: trajectory.foreignSessionID, targetKey: trajectory.targetKey, accountId: trajectory.sent.accountId }
     }
     return await deliverAdmissionTurn(runtime, {
       ...request, ...binding, ...delivery, ...permission, ...prepared, ...trajectory, cursor, serving,

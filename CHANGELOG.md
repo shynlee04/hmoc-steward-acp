@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.7.5 — 2026-12-09
+
+Patch release aligning **OpenCode `2.5.0`**, **Agy `1.5.26`**, and
+**`@agentclientprotocol/sdk@2.13.2`** while completing cross-Harness hardening
+and regression coverage across all five active providers. Non-attested npm
+release; interactive owner acceptance remains pending.
+
+### Changed
+
+- **OpenCode `2.5.0` baseline alignment:** Verified `@opencode/plugin@2.5.0`,
+  `@opencode/client@2.5.0`, `@opencode/theme@2.5.0`, `@opentui/*@0.9.13`, and
+  `@agentclientprotocol/sdk@2.13.2` compatibility with zero Promise, provider, or
+  permission contract regressions.
+- **Profile-owned authentication consolidation and isolated vendor sign-out:**
+  Moved sign-in commands, sign-out actions, labels, API-key env vars, and
+  isolated mount layouts onto each Harness profile; unified manual sign-in
+  verification probes through the main launch pipeline (preserving Linux CA
+  injection, managed artifact integrity checks, and Windows command-processor
+  resolution); and wired bounded isolated-directory CLI/ACP vendor sign-out
+  (skipping API-key and global accounts while preserving macOS Antigravity
+  Keychain safety).
+- **Dynamic pre-action client-FS coverage for Claude Agent ACP:** Wired live
+  executable provenance for qualified `claude-acp` launches so host-mediated
+  `fs/read_text_file` and `fs/write_text_file` permissions evaluate pre-action
+  through OpenCode's permission pipeline, stay strictly scoped to `read`,
+  `edit`, and `external_directory`, and fail closed on identity drift or
+  fallback runners.
+- **Per-account pool isolation, catalog partitioning, and variant parity:**
+  Partitioned workspace engine pools, runtime session maps, and catalog
+  evidence scopes by `accountId` so sibling accounts minting identical foreign
+  session IDs never collide or leak model catalogs; generated reserved Harness
+  IDs directly from profile metadata; differentiated Copilot CLI vs
+  language-server and standalone `agy acp` vs managed `agy_acp_server.par`
+  wire behavior; expanded real-subprocess wire, discovery, auth-required, and
+  installer parity across all five Harnesses; and fixed cross-OS Antigravity
+  `--uid=` forwarding and per-target installer fold versions.
+
+### Removed
+
+- **Dead and legacy compatibility surface retirement:** Removed unused
+  `session/list` boundary wrappers, legacy mode-derivation shims, undeclared
+  model-alias tables, vendor-named universal request headers and spawn-ack hold
+  aliases, and hardcoded per-vendor branches in shared runtime seams.
+
+### Fixed
+
+- **Audit-fix regression locks:** Added direct behavioral regression coverage
+  for quota-failover policy stripping and `id-encoded` effort skips, prior
+  same-account pool detachment, zero-catalog post-auth verification promotion,
+  in-place Copilot URI `plan` switching, one-shot legacy-version catalog
+  invalidation, legacy secret key rotation and removal error propagation, and
+  Windows case-insensitive spawn environment variable folding.
+
 ## 0.7.4 — 2026-12-09
 
 Patch release closing the cross-Harness audit conflicts from `0.7.3` plus a

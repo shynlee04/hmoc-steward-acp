@@ -87,7 +87,6 @@ export interface ForeignSubagentTrackerDeps {
   readonly env?: CrossOsEnv
   readonly detachedChildWatcher?: DetachedSubagentWatcherFactory
   readonly detachedChildPollMs?: number
-  readonly antigravityPollMs?: number
   readonly onRegisterChildSession?: (subagentSessionId: string, agentId: string) => void
   readonly onUnregisterChildSession?: (subagentSessionId: string) => void
 }

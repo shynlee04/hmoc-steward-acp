@@ -18,9 +18,9 @@ export const recycleIdleDriverEngine = async (runtime: ProviderRuntime): Promise
       knownAuthEpoch: runtime.knownAuthEpoch,
       onBeforeClose: async (_evicted, foreignIds, noLiveSlotsRemaining) => {
         for (const fid of foreignIds) {
-          runtime.toolBridges.delete(fid)
-          dropSessionCatalog(runtime, fid)
-          const child = runtime.foreignToChild.get(fid)
+          runtime.toolBridges.deleteFor(slot.accountKey, fid)
+          dropSessionCatalog(runtime, fid, slot.accountKey, true)
+          const child = runtime.foreignToChild.getFor(slot.accountKey, fid)
           if (child !== undefined) {
             await closeSessionMcpBridge(runtime, child)
             await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${child}`)

@@ -29,6 +29,7 @@ export type ModelCapabilityRecord = {
   readonly harness: string
   readonly acpBinary: CatalogBinaryStamp
   readonly authEpoch: number
+  readonly accountId?: string
   readonly cwd: string
   readonly observedAt?: string
   readonly promptCapabilities: PromptCapabilities

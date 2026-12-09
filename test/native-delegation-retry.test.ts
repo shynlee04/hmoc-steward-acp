@@ -23,7 +23,7 @@ afterEach(async () => {
 })
 const call = (child = "ses_retry-child", prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "one owned task" }] }]) =>
   stampCallNative({
-    headers: { "x-opencode-session-id": child, "x-devin-kind": "primary" },
+    headers: { "x-opencode-session-id": child, "x-steward-kind": "primary" },
     prompt,
   })
 const collect = async (stream: ReadableStream<LanguageModelV3StreamPart>) => {
@@ -516,7 +516,7 @@ for (const mutation of ["new", "mode", "config-mode", "config-model"] as const) 
       const abort = new AbortController()
       const request = call()
       const result = await f.driver.doStream({ ...request, abortSignal: abort.signal,
-        headers: { ...request.headers, ...(mutation === "config-model" ? { "x-devin-model-id": "adaptive" } : {}) } })
+        headers: { ...request.headers, ...(mutation === "config-model" ? { "x-steward-model-id": "adaptive" } : {}) } })
       const reader = result.stream.getReader()
       await pending
       let cancelledMethods: string[] = []

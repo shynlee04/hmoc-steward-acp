@@ -1,6 +1,6 @@
 # Operations guide
 
-English is canonical. See also the [Vietnamese operations guide](./operations.vi.md). Documentation for `0.7.4`.
+English is canonical. See also the [Vietnamese operations guide](./operations.vi.md). Documentation for `0.7.5`.
 
 This reference explains how `hmoc-steward-acp` behaves during daily operation: what registers at load, how catalog discovery governs model selection, how child sessions run and cancel, how OpenCode permissions govern foreign actions, and how sessions survive compaction and restarts.
 
@@ -31,7 +31,7 @@ Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip startup discovery for a single 
 ## 3. Child sessions, continuation, and cancellation
 
 - **Starting a child session.** Calling OpenCode's builtin `subagent` tool with `agent: "devin-delegate"`, `"antigravity-delegate"`, `"claude-acp-delegate"`, `"cursor-delegate"`, or `"github-copilot-delegate"` creates a genuine OpenCode child session. Pass `model` to pin a published model, or omit it to use the foreign session's default.
-- **Concurrent execution on OpenCode `2.4.6`.** Builtin `subagent` children run asynchronously, returning `sessionID` promptly and notifying the parent upon completion so independent tasks can overlap.
+- **Concurrent execution on OpenCode `2.5.0`.** Builtin `subagent` children run asynchronously, returning `sessionID` promptly and notifying the parent upon completion so independent tasks can overlap.
 - **Turn ownership and mid-turn queueing.** Active turns remain isolated from persisted session bindings; mid-turn prompt steers queue cleanly until the active turn settles, and switching Harnesses or native providers clears stale driver caches.
 - **Continuation.** Pass the child `sessionID` to resume the conversation. Under the same account, the driver re-attaches to the existing foreign trajectory via `session/load` when supported, or `session/resume` when the Harness prefers resume; if neither is supported, the binding stops with an explicit error instead of silently starting a new session. When the **active account has changed**, continuation instead rotates deliberately: a fresh foreign trajectory is seeded from OpenCode history under the new account and the old binding is archived as switched-out (this also applies when the old binding was left interrupted by a crash). An interrupted binding under the **same** account pauses visibly with a named reason until reconciled. A turn still running under the old account is never interrupted by a switch — a new admission during that turn is refused with a wait-for-settlement message.
 - **Cancellation.** Aborting a parent or child turn sends `session/cancel` to the bound foreign session and waits for settlement before releasing the turn lock.

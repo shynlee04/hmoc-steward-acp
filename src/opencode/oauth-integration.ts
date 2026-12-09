@@ -13,8 +13,22 @@ import {
   renameAccount as renameStoredAccount, resolveIsolatedAccountMount, switchActiveAccount, withAuthHarnessLock,
   type AccountOwnership, type AuthAccountRecord, type AuthJournalSink, type AuthStateDocument, type AuthStateStorage, type OAuthBinaryKind,
 } from "./harness-auth-state"
-import { isLegacyAgyServerBinary, probeManualAccountAuth, resolveManualSignInCommand, type ManualAccountAuthProber } from "./oauth-login-probe"
+import {
+  formatShellCmd,
+  isLegacyAgyServerBinary,
+  probeManualAccountAuth,
+  resolveManualSignInCommand,
+  type ManualAccountAuthProber,
+} from "./oauth-login-probe"
+import {
+  defaultAcpLogout,
+  executeProfileSignOut,
+  type AcpLogoutRunner,
+  type CliLogoutRunner,
+} from "./oauth-signout"
 import type { ProviderSettingsStore } from "./provider-settings-store"
+
+export type { AcpLogoutRunner, CliLogoutRunner }
 
 export interface AuthSpawnResult {
   readonly pid?: number
@@ -26,7 +40,6 @@ export interface AuthSpawnResult {
 }
 
 export type AuthProcessSpawner = (input: { readonly argv: readonly string[]; readonly cwd: string; readonly env: Readonly<Record<string, string>> }) => AuthSpawnResult
-export type AcpLogoutRunner = (input: { readonly argv: readonly string[]; readonly cwd: string; readonly env: Readonly<Record<string, string>>; readonly timeoutMs: number }) => Promise<void>
 export type OAuthAccountFs = AccountDirFs
 
 export interface AuthStartResult {
@@ -85,7 +98,6 @@ const URL_LINE_RE = /https:\/\/[^\s"'<>]+/
 const URL_COMPLETE_RE = /(https:\/\/[^\s"'<>]+)(?=[\s"'<>])/
 const DEFAULT_START_TIMEOUT_MS = 15_000
 const DEFAULT_COMPLETE_TIMEOUT_MS = 30_000
-const DEFAULT_LOGOUT_TIMEOUT_MS = 5_000
 
 const defaultSpawner: AuthProcessSpawner = ({ argv, cwd, env }) => {
   const proc = bunSpawn([...argv], { cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
@@ -93,22 +105,6 @@ const defaultSpawner: AuthProcessSpawner = ({ argv, cwd, env }) => {
     pid: proc.pid,
     stdin: { write: (chunk) => proc.stdin.write(chunk), end: () => proc.stdin.end() },
     stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, kill: (signal) => proc.kill(signal),
-  }
-}
-
-const defaultAcpLogout: AcpLogoutRunner = async ({ argv, cwd, env, timeoutMs }) => {
-  const proc = bunSpawn([...argv], { cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
-  const timer = setTimeout(() => { void terminateSubprocess(proc, { graceMs: 500 }) }, timeoutMs)
-  try {
-    proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "hmoc-steward-oc-devin", version: "0.1.0" } } })}\n`)
-    proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "logout", params: {} })}\n`)
-    proc.stdin.end()
-    await Promise.race([proc.exited, new Promise((resolve) => setTimeout(resolve, timeoutMs))])
-  } catch {
-    // Best-effort logout before local profile directory removal.
-  } finally {
-    clearTimeout(timer)
-    await terminateSubprocess(proc, { graceMs: 500 }).catch(() => undefined)
   }
 }
 
@@ -165,25 +161,6 @@ export const isLegacyAgyServer = (binaryPath: string, platform: string): boolean
 export const canonicalApiKeyVar = (profile: HarnessProfile): string =>
   profile.accountIsolation?.canonicalEnvVar ?? `${profile.id.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`
 
-const formatShellCmd = (
-  env: Readonly<Record<string, string>>,
-  cmd: readonly string[],
-  platform: string,
-  windowsShell: "powershell" | "cmd" = "powershell",
-): string => {
-  const entries = Object.entries(env)
-  if (isWindowsPlatform(platform)) {
-    if (windowsShell === "powershell") {
-      const q = (s: string): string => `'${s.replaceAll("'", "''")}'`
-      return `${entries.length > 0 ? `${entries.map(([k, v]) => `$env:${k}=${q(v)}`).join("; ")}; ` : ""}& ${cmd.map(q).join(" ")}`
-    }
-    const q = (s: string): string => (/[\s"&|<>^()]/.test(s) ? `"${s.replaceAll('"', '\\"')}"` : s)
-    return `${entries.length > 0 ? `${entries.map(([k, v]) => `set "${k}=${v}"`).join(" && ")} && ` : ""}${cmd.map(q).join(" ")}`
-  }
-  const q = (s: string): string => (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`)
-  return `${entries.length > 0 ? `${entries.map(([k, v]) => `${k}=${q(v)}`).join(" ")} ` : ""}${cmd.map(q).join(" ")}`
-}
-
 export const createOAuthIntegrationController = (deps: {
   readonly profiles: readonly HarnessProfile[]
   readonly storage: AuthStateStorage
@@ -199,6 +176,7 @@ export const createOAuthIntegrationController = (deps: {
   readonly baseEnv?: NodeJS.ProcessEnv
   readonly spawnProcess?: AuthProcessSpawner
   readonly runAcpLogout?: AcpLogoutRunner
+  readonly runCliLogout?: CliLogoutRunner
   readonly probeManualAuth?: ManualAccountAuthProber
   readonly startTimeoutMs?: number
   readonly completeTimeoutMs?: number
@@ -207,7 +185,7 @@ export const createOAuthIntegrationController = (deps: {
   const osEnv = deps.osEnv ?? resolveCrossOsEnv()
   const p = pathFor(osEnv.platform)
   const accountDirs = createAccountDirOps({
-    osEnv, caller: "oauth-integration",
+    osEnv, caller: "oauth-integration", profiles: deps.profiles,
     ...(deps.accountsRoot === undefined ? {} : { accountsRoot: deps.accountsRoot }),
     ...(deps.fs === undefined ? {} : { fs: deps.fs }),
     ...(deps.bridgeJournal === undefined ? {} : { bridgeJournal: deps.bridgeJournal }),
@@ -239,12 +217,19 @@ export const createOAuthIntegrationController = (deps: {
       .catch(accountDirs.onCleanupError(profile.id, "remove-account-secret", account.accountId))
     if (account.accountDir === undefined) return
     const accountDir = p.join(accountDirs.accountsRootFor(profile.id), account.accountDir)
-    const bin = deps.resolveBinary(profile.id) ?? profile.launch.defaultCommand
-    if (profile.id === "antigravity" && bin !== undefined && !isLegacyAgyServer(bin, osEnv.platform) && !isDarwinPlatform(osEnv.platform)) {
-      const argv = normalizeSpawnArgv([bin, "acp", "--gemini-dir", accountDir, "--app-data-dir", "antigravity-acp"], osEnv)
-      await acpLogout({ argv, cwd: deps.cwd, env: scrubbedEnv(profile), timeoutMs: DEFAULT_LOGOUT_TIMEOUT_MS })
-        .catch(accountDirs.onCleanupError(profile.id, "acp-logout", account.accountId))
-    }
+    const bin = deps.resolveBinary(profile.id) ?? undefined
+    await executeProfileSignOut({
+      profile,
+      account,
+      accountDir,
+      resolvedBin: bin,
+      cwd: deps.cwd,
+      osEnv,
+      baseEnv: scrubbedEnv(profile),
+      runAcpLogout: acpLogout,
+      ...(deps.runCliLogout === undefined ? {} : { runCliLogout: deps.runCliLogout }),
+      onCleanupError: accountDirs.onCleanupError,
+    })
     await accountDirs.removeIsolatedAccountDirSafe(profile.id, accountDir, { accountId: account.accountId })
   }
 
@@ -343,7 +328,7 @@ export const createOAuthIntegrationController = (deps: {
     const mode: AuthStartResult["mode"] = input.methodId === "external" ? "external" : "command"
     const shouldIsolate = mode === "command" ? input.isolatedProfile !== false : input.isolatedProfile === true
     const accountDir = shouldIsolate ? await accountDirs.ensureIsolatedAccountDir(profile.id, accountId) : undefined
-    const runningAgyBinaryKind = profile.id === "antigravity"
+    const runningAgyBinaryKind = profile.accountIsolation?.mountLayout?.mode === "agy-dual"
       ? (resolvedBin !== null && isLegacyAgyServer(resolvedBin, osEnv.platform) ? "agy-par" as const : "agy-cli" as const)
       : undefined
     const oauthBinaryKind: OAuthBinaryKind = mode === "external" ? "external" : (runningAgyBinaryKind ?? "vendor-cli")
@@ -356,20 +341,22 @@ export const createOAuthIntegrationController = (deps: {
       ...(accountDir === undefined ? {} : { accountDir }), markCommitted: () => { committed = true }, abortCleanup,
     })
     const mount = resolveIsolatedAccountMount({
-      harnessId: profile.id, accountDir, oauthBinaryKind, platform: osEnv.platform,
+      harnessId: profile.id, mountLayout: profile.accountIsolation?.mountLayout, accountDir, oauthBinaryKind, platform: osEnv.platform,
       ...(runningAgyBinaryKind === undefined ? {} : { runningAgyBinaryKind }),
     })
     const mountEnv = mount.ok ? mount.env : {}
     const loginCommand: readonly string[] =
-      mount.ok && mount.extraArgs !== undefined && mount.extraArgs.length > 0 && profile.id === "antigravity"
+      mount.ok && mount.extraArgs !== undefined && mount.extraArgs.length > 0 && profile.signInAction?.acpSubcommand !== undefined
         ? (effectiveCommand.at(-1) === "--login"
             ? [...effectiveCommand.slice(0, -1), ...mount.extraArgs, "--login"]
             : [...effectiveCommand, ...mount.extraArgs])
         : effectiveCommand
     const copyCommand = formatShellCmd(mountEnv, loginCommand, osEnv.platform)
-    const keychainNote = isDarwinPlatform(osEnv.platform) &&
-      (profile.id === "github-copilot" || (profile.id === "antigravity" && runningAgyBinaryKind !== "agy-par"))
-      ? " Note: macOS Keychain credentials may be shared across isolated directories for this CLI."
+    const keychainNote = (profile.accountIsolation?.sharedKeychainPlatforms?.includes(osEnv.platform) ?? false) &&
+      runningAgyBinaryKind !== "agy-par"
+      ? (profile.signOutAction !== undefined && profile.signOutAction.kind !== "none" && profile.signOutAction.skipPlatforms?.includes(osEnv.platform)
+        ? " Note: macOS Keychain credentials may be shared across isolated directories for this CLI, and single-account sign-out skips Keychain revocation."
+        : " Note: macOS Keychain credentials may be shared across isolated directories for this CLI.")
       : ""
     const baseInstructions = profile.signInAction?.instructions ?? (isWindowsPlatform(osEnv.platform)
       ? `Run in PowerShell: "${formatShellCmd(mountEnv, loginCommand, osEnv.platform, "powershell")}" (or in cmd.exe: "${formatShellCmd(mountEnv, loginCommand, osEnv.platform, "cmd")}"), then confirm completion.`

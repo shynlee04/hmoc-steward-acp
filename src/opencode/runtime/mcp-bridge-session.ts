@@ -6,7 +6,7 @@ import { startSessionMcpBridge } from "../mcp-bridge/server"
 import type { CanonicalHarnessSession, SessionMcpBridge } from "../provider-types"
 import { bridgeContinuationNow, bridgeDepthAllowed, hasSameProviderCustomAgents, isBridgeEnabled } from "./bridge-grants"
 import { resolveAdmissionCoverage } from "./engine-policy"
-import type { ProviderRuntime } from "./state"
+import { resolveFsTakeoverEvidence, type ProviderRuntime } from "./state"
 
 const sessionAcceptsHttpMcp = (
   session: Pick<CanonicalHarnessSession, "capabilities">,
@@ -85,8 +85,9 @@ const resolveBridgeForeignCoverage = (
   runtime: ProviderRuntime,
   session: Pick<CanonicalHarnessSession, "capabilities">,
 ): NativeForeignCoverage => {
+  const fsTakeoverEvidence = resolveFsTakeoverEvidence(runtime)
   if (
-    (runtime.options.prepareEngine !== undefined || runtime.options.fsTakeoverEvidence !== undefined) &&
+    (runtime.options.prepareEngine !== undefined || fsTakeoverEvidence !== undefined) &&
     runtime.session?.provenance !== undefined &&
     session.capabilities.clientCapabilities !== undefined
   ) {
@@ -99,7 +100,7 @@ const resolveBridgeForeignCoverage = (
       {
         events: runtime.events,
         hostPermissionAssertAvailable: runtime.fsCapable,
-        ...(runtime.options.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: runtime.options.fsTakeoverEvidence }),
+        ...(fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence }),
       },
     )
   }

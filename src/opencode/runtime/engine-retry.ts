@@ -81,7 +81,7 @@ export const retryInvocation = (runtime: ProviderRuntime, childSessionID: string
             reportedStartupFailure = error
             throw error
           }
-          if (terminalForeignFailure(error)) {
+          if (terminalForeignFailure(error, runtime.options.profile.crossAccountLoadPatterns)) {
             if (
               operation === "prompt" &&
               !observedAcceptance &&

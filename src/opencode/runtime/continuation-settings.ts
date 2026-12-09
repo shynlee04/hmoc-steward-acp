@@ -39,16 +39,17 @@ export const writeInPlaceSettings = async (
     journal(runtime, { event: "in-place-write", childSession: childSessionID, foreignSession: foreignSessionID, ...row })
   }
   const view = currentSettingsView(bound)
+  const accountId = bound.accountId
   const priorModel = view.creationApplied?.model ?? bound.creationCatalog?.model
   const attemptModelRollback = async (): Promise<string> => {
     if (priorModel === undefined || priorModel === selection.resolvedModel) return ""
-    const liveModel = runtime.sessionCatalogs.get(foreignSessionID)?.model
+    const liveModel = runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.model
     if (liveModel === undefined || !liveModel.values.includes(priorModel)) {
       note({ facet: "model", requested: priorModel, outcome: "rollback-failed", reason: "prior-unadvertised" })
       return `; model rollback to "${priorModel}" could not run (left at "${selection.resolvedModel ?? "?"}")`
     }
     try {
-      const confirmed = await initConfigWrite(runtime, session, hostSessionId, foreignSessionID, liveModel.optionId, priorModel)
+      const confirmed = await initConfigWrite(runtime, session, hostSessionId, foreignSessionID, liveModel.optionId, priorModel, accountId, true)
       if (confirmed === priorModel) {
         note({ facet: "model", requested: priorModel, outcome: "rollback-ok" })
         return `; model rolled back to "${priorModel}"`
@@ -70,7 +71,7 @@ export const writeInPlaceSettings = async (
     | { readonly kind: "fallback"; readonly cause: string; readonly applied?: string }
     | { readonly kind: "skipped" }
   > => {
-    const live = runtime.sessionCatalogs.get(foreignSessionID)?.[facet]
+    const live = runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.[facet]
     if (live === undefined || !live.values.includes(target)) {
       const advertised = live === undefined ? "the bound session advertises no such facet" : live.values.join(", ")
       note({ facet, requested: target, outcome: "refused", reason: facet === "thinking" ? "unadvertised-variant" : "unadvertised" })
@@ -85,7 +86,7 @@ export const writeInPlaceSettings = async (
     if (live.currentValue === target) return { kind: "skipped" }
     let confirmed: string | undefined
     try {
-      confirmed = await initConfigWrite(runtime, session, hostSessionId, foreignSessionID, live.optionId, target)
+      confirmed = await initConfigWrite(runtime, session, hostSessionId, foreignSessionID, live.optionId, target, accountId, true)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       note({ facet, requested: target, outcome: "refused", message })
@@ -146,18 +147,18 @@ export const writeInPlaceSettings = async (
         applied = refrozenApplied(applied, "model", outcome.confirmed)
         landed.push({ facet: "model", value: outcome.confirmed })
         wrote = true
-        const postModelThinking = runtime.sessionCatalogs.get(foreignSessionID)?.thinking?.currentValue
+        const postModelThinking = runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.thinking?.currentValue
         if (
           postModelThinking !== undefined &&
           (selection.resolvedEffort === undefined || postModelThinking !== selection.resolvedEffort)
         ) {
-          recordModelDefaultEffort(runtime, foreignSessionID, outcome.confirmed, postModelThinking)
+          recordModelDefaultEffort(runtime, foreignSessionID, outcome.confirmed, postModelThinking, accountId, true)
         }
       } else if (applied?.model !== selection.resolvedModel) {
         applied = refrozenApplied(applied, "model", selection.resolvedModel)
       }
       if (selection.resolvedEffort === undefined) {
-        const postThinking = runtime.sessionCatalogs.get(foreignSessionID)?.thinking
+        const postThinking = runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.thinking
         const priorThinking =
           applied?.thinking ??
           applied?.receipts?.thinking?.applied ??
@@ -186,7 +187,7 @@ export const writeInPlaceSettings = async (
     }
   }
   if (selection.resolvedEffort !== undefined) {
-    const postCatalog = runtime.sessionCatalogs.get(foreignSessionID)
+    const postCatalog = runtime.sessionCatalogs.getFor(accountId, foreignSessionID)
     const postThinking = postCatalog?.thinking
     const skipFacetlessIdEncoded =
       selection.outcome?.effortClaim?.kind === "id-encoded" && postThinking === undefined

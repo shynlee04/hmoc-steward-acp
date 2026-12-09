@@ -15,6 +15,7 @@ import { journal } from "./journal"
 import { interruptible, errorStream } from "./language-stream"
 import { closeSessionMcpBridge, promoteSessionMcpBridge } from "./mcp-bridge-session"
 import { headerValue, NATIVE_DELEGATION_MODEL_HEADER } from "./request-markers"
+import { mapHas } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 
@@ -42,7 +43,7 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
   // mutated in place; the seed is the stamp's verified transcript plus
   // every prior consumed id, delivered exactly once. A same-binding
   // admission keeps the delta planner.
-  // The switch signal is the wire ref (`x-devin-model-id`) — the
+  // The switch signal is the wire ref (`x-steward-model-id`) — the
   // explicitSelection CLAIM carries a public continuation's supplied
   // selection for zero-write mediation only, never a switch (the tool
   // forwards the child's own ref on that seam).
@@ -133,13 +134,14 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
     !accountSwitch &&
     bound !== undefined &&
     bound.harness === runtime.options.profile.id &&
-    (runtime.refusedForeign.has(bound.foreignSessionID) || runtime.unconfirmedForeign.has(bound.foreignSessionID))
+    (mapHas(runtime.refusedForeign, bound.foreignSessionID, ownedBound?.accountId, ownedBound !== undefined) ||
+      mapHas(runtime.unconfirmedForeign, bound.foreignSessionID, ownedBound?.accountId, ownedBound !== undefined))
   let switchVerdict: SwitchVerdict = ownedBound === undefined || stickyPausedOrRefused || accountSwitch
     ? { kind: "none" }
     : await runtime.switchSupport.resolveSwitchVerdict({
       bound: currentSettingsView(ownedBound),
       wireModel,
-      observed: runtime.sessionCatalogs.get(ownedBound.foreignSessionID),
+      observed: runtime.sessionCatalogs.getFor(ownedBound.accountId, ownedBound.foreignSessionID),
       explicitOrigin: selectionStamp?.origin === "explicit-model",
     })
   // F3: an unverifiable switch target pauses BEFORE any foreign effect —
@@ -187,7 +189,7 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
       (bound.scopePolicy?.posture === "resolved" ? bound.scopePolicy.agent : undefined) ??
       "build"
     const syncedBarrierID =
-      hostBarrierID !== undefined && runtime.syncedInPlaceBarriers.get(bound.foreignSessionID)?.has(hostBarrierID)
+      hostBarrierID !== undefined && runtime.syncedInPlaceBarriers.getFor(bound.accountId, bound.foreignSessionID)?.has(hostBarrierID)
         ? hostBarrierID
         : bound.lastSyncedBarrierID
     const isQuotaForwarded =
@@ -219,10 +221,10 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
         targetTransportRef = wireModel
       }
     }
-    const observed = runtime.sessionCatalogs.get(bound.foreignSessionID)
+    const observed = runtime.sessionCatalogs.getFor(bound.accountId, bound.foreignSessionID)
     transitionDecision = planTrajectoryTransition({
       parentage: input.parentage?.kind === "root" ? "root" : "child",
-      attachment: runtime.attached.has(bound.foreignSessionID) ? "warm" : "cold",
+      attachment: runtime.isForeignAttached(bound.accountId, bound.foreignSessionID, true) ? "warm" : "cold",
       bound: {
         harness: bound.harness,
         foreignSessionID: bound.foreignSessionID,

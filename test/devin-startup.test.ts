@@ -45,7 +45,7 @@ test(`ND-22 missing selected executable ends the real driver once, preserving it
   })
   try {
     const result = await driver.doStream(stampCallNative({
-      headers: { "x-opencode-session-id": "ses_startup", "x-devin-kind": "primary" },
+      headers: { "x-opencode-session-id": "ses_startup", "x-steward-kind": "primary" },
       prompt: [{ role: "user", content: [{ type: "text", text: "do not dispatch" }] }], abortSignal: abort.signal,
     }))
     const parts: LanguageModelV3StreamPart[] = []

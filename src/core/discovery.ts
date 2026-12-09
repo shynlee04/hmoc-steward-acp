@@ -11,9 +11,7 @@ import {
   catalogBinaryStampEqual,
   catalogEvidenceKey,
   evaluateCatalogEvidenceScope,
-  isCanonicalIsoTimestamp,
   normalizeWorkspaceIdentity,
-  parseCatalogBinaryStamp,
   parseCatalogEvidence,
 } from "./catalog-evidence"
 import type {
@@ -23,6 +21,14 @@ import type {
   CatalogMetadata,
   CatalogScopeKind,
 } from "./catalog-evidence"
+import {
+  CATALOG_DISCOVERY_DISCLOSURE,
+  artifactIdentityKey,
+  parseDiscoveryReceipt,
+  type DiscoveryOutcome,
+  type DiscoveryReceiptShape,
+  type DiscoveryTeardown,
+} from "./discovery-helpers"
 import { catalogEvidenceLocks } from "./scoped-lock"
 
 const CATALOG_DISCOVERY_PREFIX = "catalog-discovery/"
@@ -65,19 +71,6 @@ export const SESSION_PROBE_DISCLOSURES: SessionProbeDisclosures = Object.freeze(
     "does not prove task completion or prompt execution",
   ]),
 })
-
-// The startup probe's own disclosure, carried on every receipt: it may create
-// a durable vendor record, the vendor itself performs network/auth and
-// credential validation and may initialize its own user MCP servers, it sends
-// no prompt or sign-in and forwards no MCP servers, and the runner always
-// attempts to close the owned process.
-const CATALOG_DISCOVERY_DISCLOSURE: readonly string[] = Object.freeze([
-  "startup discovery may create a durable vendor record via session/new; session/close is used when advertised, but neither session/close nor process teardown deletes a record the vendor retains",
-  "the vendor process performs its own network and auth validation against vendor services and validates existing tokens or credentials; discovery never reads, stores or refreshes them",
-  "the vendor may initialize its own user-configured MCP servers during startup; discovery forwards no MCP server entries (mcpServers: [])",
-  "startup discovery sends zero session/prompt frames, starts no task and never calls authenticate",
-  "the runner always attempts to close the owned discovery process after an attempted probe, including a spawn that resolves only after the probe is bounded; a close failure is recorded as close-failed",
-])
 
 export const startupDiscoveryEnabled = (env: NodeJS.ProcessEnv): boolean => {
   const value = env.HMOC_STEWARD_STARTUP_DISCOVERY
@@ -144,11 +137,13 @@ export const buildScopedCatalogEvidence = (input: {
   readonly harness: string
   readonly acpBinary: { readonly path: string; readonly version: string | null; readonly identity?: ArtifactIdentity; readonly package?: string }
   readonly authEpoch: number
+  readonly accountId?: string
   readonly cwd: string
   readonly catalog: SessionCatalogSnapshot
   readonly priorUpdates?: readonly CatalogEvidenceObservation[]
 }): CatalogEvidence => {
   const { harness, acpBinary, authEpoch, cwd, catalog, priorUpdates = [] } = input
+  const accountId = input.accountId ?? "default"
   const stamp: CatalogBinaryStamp = {
     path: acpBinary.path,
     version: acpBinary.version,
@@ -162,6 +157,7 @@ export const buildScopedCatalogEvidence = (input: {
     harness,
     acpBinary: stamp,
     authEpoch,
+    accountId,
     cwd,
     ...(catalog.models.length > 0 || catalog.currentModel !== null || catalog.catalog !== undefined
       ? { model: { choices: [...catalog.models], ...(catalog.currentModel === null ? {} : { current: catalog.currentModel }), ...(catalog.catalog === undefined ? {} : { catalog: catalog.catalog }) } }
@@ -180,6 +176,7 @@ export const buildScopedCatalogEvidence = (input: {
     harness,
     acpBinary: stamp,
     authEpoch,
+    accountId,
     cwd,
     observedAt: catalog.observedAt,
     models: [...catalog.models],
@@ -198,79 +195,11 @@ export const buildScopedCatalogEvidence = (input: {
 
 // --- Discovery receipt ------------------------------------------------------
 
-export type CatalogDiscoveryOutcome =
-  | "observed" | "no-catalog" | "auth-required" | "launch-unresolved" | "timeout" | "failed"
-
-export type CatalogDiscoveryTeardown =
-  | "session-closed+process-closed" | "process-closed" | "not-spawned" | "close-failed"
-
-// Diagnostic only: a receipt never contributes a provider model row. Rows come
-// exclusively from the validated CatalogEvidence written from the same launch
-// stamp. `acpBinary` is absent only when the launch itself was unresolved.
-export type CatalogDiscoveryReceipt = {
-  readonly v: 1
-  readonly harness: string
-  readonly attemptedAt: string
-  readonly outcome: CatalogDiscoveryOutcome
-  readonly source: "session/new"
-  readonly timeoutMs: number
-  readonly teardown: CatalogDiscoveryTeardown
-  readonly acpBinary?: CatalogBinaryStamp
-  readonly authEpoch: number
-  readonly cwd: string
-  readonly foreignSessionID?: string
-  readonly observedAt?: string
-  readonly detail?: string
-  readonly disclosure: readonly string[]
-}
-
-const asNonEmptyString = (value: unknown): string | undefined =>
-  typeof value === "string" && value.length > 0 ? value : undefined
-
-const isOutcome = (value: unknown): value is CatalogDiscoveryOutcome =>
-  value === "observed" || value === "no-catalog" || value === "auth-required" ||
-  value === "launch-unresolved" || value === "timeout" || value === "failed"
-
-const isTeardown = (value: unknown): value is CatalogDiscoveryTeardown =>
-  value === "session-closed+process-closed" || value === "process-closed" ||
-  value === "not-spawned" || value === "close-failed"
-
-// Strict decode of the stored receipt: a malformed receipt is absent evidence,
-// never a guessed outcome. Unknown future fields stay tolerated.
-export const parseCatalogDiscoveryReceipt = (raw: unknown): CatalogDiscoveryReceipt | undefined => {
-  if (!isPlainRecord(raw) || raw.v !== 1) return undefined
-  const record = raw
-  const harness = asNonEmptyString(record.harness)
-  const attemptedAt = asNonEmptyString(record.attemptedAt)
-  if (harness === undefined || attemptedAt === undefined || !isCanonicalIsoTimestamp(attemptedAt)) return undefined
-  if (!isOutcome(record.outcome) || record.source !== "session/new") return undefined
-  if (typeof record.timeoutMs !== "number" || !Number.isSafeInteger(record.timeoutMs) || record.timeoutMs <= 0 || !isTeardown(record.teardown)) return undefined
-  const acpBinary = record.acpBinary === undefined ? undefined : parseCatalogBinaryStamp(record.acpBinary)
-  if (record.acpBinary !== undefined && acpBinary === undefined) return undefined
-  if (typeof record.authEpoch !== "number" || !Number.isSafeInteger(record.authEpoch) || record.authEpoch < 0) return undefined
-  const cwd = asNonEmptyString(record.cwd)
-  if (cwd === undefined) return undefined
-  const foreignSessionID = record.foreignSessionID === undefined ? undefined : asNonEmptyString(record.foreignSessionID)
-  if (record.foreignSessionID !== undefined && foreignSessionID === undefined) return undefined
-  const observedAt = record.observedAt === undefined ? undefined : asNonEmptyString(record.observedAt)
-  if (record.observedAt !== undefined && (observedAt === undefined || !isCanonicalIsoTimestamp(observedAt))) return undefined
-  const detail = record.detail === undefined ? undefined : asNonEmptyString(record.detail)
-  if (record.detail !== undefined && detail === undefined) return undefined
-  if (!Array.isArray(record.disclosure)) return undefined
-  const disclosure: string[] = []
-  for (const entry of record.disclosure) {
-    const value = asNonEmptyString(entry)
-    if (value === undefined) return undefined
-    disclosure.push(value)
-  }
-  return {
-    v: 1, harness, attemptedAt, outcome: record.outcome, source: "session/new", timeoutMs: record.timeoutMs, teardown: record.teardown,
-    ...(acpBinary === undefined ? {} : { acpBinary }), authEpoch: record.authEpoch, cwd,
-    ...(foreignSessionID === undefined ? {} : { foreignSessionID }),
-    ...(observedAt === undefined ? {} : { observedAt }),
-    ...(detail === undefined ? {} : { detail }), disclosure,
-  }
-}
+export type CatalogDiscoveryOutcome = DiscoveryOutcome
+export type CatalogDiscoveryTeardown = DiscoveryTeardown
+export type CatalogDiscoveryReceipt = DiscoveryReceiptShape
+export const parseCatalogDiscoveryReceipt = (raw: unknown): CatalogDiscoveryReceipt | undefined =>
+  parseDiscoveryReceipt(raw)
 
 // --- Suppression ------------------------------------------------------------
 
@@ -280,6 +209,7 @@ interface CatalogDiscoveryExpectation {
   readonly harness: string
   readonly acpBinary: CatalogBinaryStamp | null
   readonly authEpoch: number
+  readonly accountId?: string
   readonly cwd: string
 }
 
@@ -289,6 +219,7 @@ const receiptScopeMatches = (
   scopeKind: CatalogScopeKind,
 ): boolean => {
   if (receipt.harness !== expected.harness || receipt.authEpoch !== expected.authEpoch) return false
+  if (expected.accountId !== undefined && receipt.accountId !== expected.accountId) return false
   if (scopeKind === "workspace-observation" && normalizeWorkspaceIdentity(receipt.cwd) !== normalizeWorkspaceIdentity(expected.cwd)) {
     return false
   }
@@ -312,9 +243,15 @@ const freshEvidenceForScope = (
   if (expected.acpBinary === null) return undefined
   const evidence = parseCatalogEvidence(raw)
   if (evidence === undefined || evidence.harness !== expected.harness) return undefined
+  const scopeBase = {
+    harness: expected.harness,
+    acpBinary: expected.acpBinary,
+    authEpoch: expected.authEpoch,
+    ...(expected.accountId === undefined ? {} : { accountId: expected.accountId }),
+  }
   const target = scopeKind === "provider-catalog"
-    ? { kind: "provider-catalog" as const, harness: expected.harness, acpBinary: expected.acpBinary, authEpoch: expected.authEpoch }
-    : { kind: "workspace-observation" as const, harness: expected.harness, acpBinary: expected.acpBinary, authEpoch: expected.authEpoch, cwd: expected.cwd }
+    ? { kind: "provider-catalog" as const, ...scopeBase }
+    : { kind: "workspace-observation" as const, ...scopeBase, cwd: expected.cwd }
   return evaluateCatalogEvidenceScope(evidence, target).status === "fresh" ? evidence : undefined
 }
 
@@ -352,6 +289,7 @@ export interface CatalogDiscoveryCandidate {
   readonly profile: EffortProfile
   readonly acpBinary: CatalogBinaryStamp | null
   readonly authEpoch: number
+  readonly accountId?: string
   readonly cwd: string
   // Resolution is deferred into the bounded run: a throwing prepare is a
   // launch-unresolved receipt, never a setup failure.
@@ -375,6 +313,7 @@ export interface StartupDiscoveryProfile {
     readonly package?: string
   }
   readonly authEpoch: number
+  readonly accountId?: string
   readonly cwd: string
   // The recorded sign-in state the setup owner already holds. Deriving the
   // `signed-out` skip here keeps the runner from re-reading auth state.
@@ -396,6 +335,7 @@ const startupDiscoveryCandidate = (input: StartupDiscoveryProfile): CatalogDisco
       ...(input.acpBinary.package === undefined ? {} : { package: input.acpBinary.package }),
     },
   authEpoch: input.authEpoch,
+  ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
   cwd: input.cwd,
   ...(input.signIn === "signed-out" ? { skip: "signed-out" as const } : {}),
   prepare: input.prepare,
@@ -724,6 +664,7 @@ const classifyCatalogProbe = async (
         harness: candidate.harness,
         acpBinary,
         authEpoch: candidate.authEpoch,
+        accountId: candidate.accountId ?? "default",
         cwd: candidate.cwd,
         catalog,
         ...(prior === undefined ? {} : { priorUpdates: prior.updates }),
@@ -833,6 +774,7 @@ const buildReceipt = (
   timeoutMs,
   ...(candidate.acpBinary === null ? {} : { acpBinary: candidate.acpBinary }),
   authEpoch: candidate.authEpoch,
+  accountId: candidate.accountId ?? "default",
   cwd: candidate.cwd,
   disclosure: CATALOG_DISCOVERY_DISCLOSURE,
   outcome: run.outcome,
@@ -856,6 +798,7 @@ const runCandidate = async (
     harness: candidate.harness,
     acpBinary: candidate.acpBinary,
     authEpoch: candidate.authEpoch,
+    accountId: candidate.accountId ?? "default",
     cwd: candidate.cwd,
   }
   const scopeKind: CatalogScopeKind = ports.scopeKind ?? "workspace-observation"
@@ -892,31 +835,14 @@ interface InFlightDiscovery {
 
 const inFlight = new Map<string, InFlightDiscovery>()
 
-const artifactIdentityKey = (stamp: CatalogBinaryStamp | null): readonly unknown[] | null =>
-  stamp === null
-    ? null
-    : [
-      stamp.path,
-      stamp.version ?? null,
-      stamp.package ?? null,
-      stamp.identity === undefined
-        ? null
-        : {
-          path: stamp.identity.path,
-          realpath: stamp.identity.realpath,
-          sha256: stamp.identity.sha256,
-          dependencies: stamp.identity.dependencies.map((dep) => [dep.path, dep.realpath, dep.sha256]),
-        },
-    ]
-
 // Deterministic single-flight key: under `provider-catalog`, multiple
 // workspaces in one host server share one probe for `(harness, authEpoch,
-// acpBinary)`; under `workspace-observation`, `cwd` stays part of the key.
+// accountId, acpBinary)`; under `workspace-observation`, `cwd` stays part of the key.
 const inFlightKey = (candidate: CatalogDiscoveryCandidate, scopeKind: CatalogScopeKind): string =>
   JSON.stringify(
     scopeKind === "provider-catalog"
-      ? [scopeKind, candidate.harness, candidate.authEpoch, candidate.skip ?? null, artifactIdentityKey(candidate.acpBinary)]
-      : [scopeKind, candidate.harness, candidate.authEpoch, candidate.skip ?? null, normalizeWorkspaceIdentity(candidate.cwd), artifactIdentityKey(candidate.acpBinary)],
+      ? [scopeKind, candidate.harness, candidate.authEpoch, candidate.accountId ?? "default", candidate.skip ?? null, artifactIdentityKey(candidate.acpBinary)]
+      : [scopeKind, candidate.harness, candidate.authEpoch, candidate.accountId ?? "default", candidate.skip ?? null, normalizeWorkspaceIdentity(candidate.cwd), artifactIdentityKey(candidate.acpBinary)],
   )
 
 const abortedDiscoveryResult = (

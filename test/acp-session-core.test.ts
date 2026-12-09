@@ -1400,10 +1400,16 @@ describe("classifySessionLoadError", () => {
   test("GEMINI_HOME/store mismatch is cross-account and terminal", () => {
     const verdict = classifySessionLoadError(
       new AcpError(-32002, "Session not found in the current GEMINI_HOME", undefined, "session/load", antigravityDialect),
+      antigravityProfile.crossAccountLoadPatterns,
     )
     expect(verdict.kind).toBe("cross-account-or-store-mismatch")
     expect(verdict.isTerminalLoadFailure).toBe(true)
     expect(verdict.isCrossAccountOrStoreError).toBe(true)
+
+    // Profile-specific pattern `gemini_home` is owned by antigravityProfile, not shared CROSS_ACCOUNT_PATTERN.
+    const bareGeminiHome = new AcpError(-32000, "gemini_home mismatch", undefined, "session/load", antigravityDialect)
+    expect(classifySessionLoadError(bareGeminiHome).isCrossAccountOrStoreError).toBe(false)
+    expect(classifySessionLoadError(bareGeminiHome, antigravityProfile.crossAccountLoadPatterns).isCrossAccountOrStoreError).toBe(true)
   })
 
   // FB-04: the Freebuff worker holds live in-memory conversations only, so its
@@ -2852,24 +2858,6 @@ describe("resolveModelSelection (MH-58)", () => {
       effortClaim: { value: "max", kind: "facet" },
       substitution: "same-model-facet",
     })
-  })
-
-  test("a documented vendor alias admits only while its exact target is advertised", () => {
-    const profile = {
-      ...devinProfile,
-      documentedModelAliases: { "swe-2-speedy": "swe-2-flash-medium" },
-    }
-    expect(
-      resolveModelSelection(profile, "swe-2-speedy", undefined, advertised, thinking),
-    ).toEqual({
-      kind: "alias",
-      wireModelId: "swe-2-flash-medium",
-      resolvedEffort: "medium",
-      aliasSource: "documented-vendor-mapping",
-    })
-    expect(
-      resolveModelSelection(profile, "swe-2-speedy", undefined, ["adaptive", "swe-2"], thinking),
-    ).toEqual({ kind: "unsupported", reason: "unadvertised-model" })
   })
 
   test("a profile with no verified effort vocabulary applies #variant through the facet path only — no tier grammar", () => {

@@ -473,7 +473,7 @@ describe("FS containment hardening, MCP bridge validation, and OAuth stream/quot
         profiles: [
           {
             ...devinProfile,
-            signInAction: { args: ["auth", "login", "--label", "a b"] },
+            signInAction: { target: { kind: "acp-or-default" }, args: ["auth", "login", "--label", "a b"] },
           },
         ],
         storage: { get: async () => undefined, set: async () => undefined },

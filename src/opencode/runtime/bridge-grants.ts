@@ -6,6 +6,7 @@ import type { BridgeCatalog, BridgeContinuationRead } from "../bridge/request"
 import type { OwnedTrajectoryBinding } from "../provider-types"
 import { foreignHarnessOwnerOfAgent, isProviderAllowedByBridge, isSameProviderBridgeAgent } from "../subagent-policy"
 import { journal } from "./journal"
+import { mapGet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
 const BRIDGE_MAX_DEPTH_DEFAULT = 2
@@ -56,8 +57,13 @@ export const bridgeContinuationNow = async (runtime: ProviderRuntime, sessionID:
 // ladder actually resolves plus a facet-carried effort — never a
 // declared-family spelling or an unadvertised stem. An unproven pair
 // returns undefined and `self` refuses rather than fabricate a model.
-export const boundSelectionFor = (runtime: ProviderRuntime, foreignSessionID: string): string | undefined => {
-  const catalog = runtime.sessionCatalogs.get(foreignSessionID)
+export const boundSelectionFor = (
+  runtime: ProviderRuntime,
+  foreignSessionID: string,
+  accountId?: string,
+  scoped = accountId !== undefined,
+): string | undefined => {
+  const catalog = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)
   const current = catalog?.model?.currentValue
   if (current === undefined || current === "") return undefined
   const [carrier, variant] = current.split("#")

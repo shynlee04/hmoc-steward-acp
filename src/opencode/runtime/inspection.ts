@@ -103,34 +103,42 @@ export const inspectChild = async (runtime: ProviderRuntime, childSessionID: str
   // pre-write `session/new` row), the actual-serving witness (turn-level
   // only), and the reattach drift verdict evaluated over that exact pair.
   // Attachment bookkeeping can survive engine death or a pending auth recycle.
+  const slot = runtime.enginePool.peekSlot(binding.accountId)
+  const slotSession = slot?.session ?? runtime.session
+  const slotPendingRecycle = slot?.pendingAuthRecycle ?? runtime.pendingAuthRecycle
+  const slotAuthEpoch = slot?.boundAuthEpoch ?? runtime.boundAuthEpoch
   const engineLive =
-    runtime.session !== undefined &&
-    runtime.session.alive &&
-    !runtime.pendingAuthRecycle &&
-    runtime.boundAuthEpoch >= runtime.knownAuthEpoch
+    slotSession !== undefined &&
+    slotSession.alive &&
+    !slotPendingRecycle &&
+    slotAuthEpoch >= runtime.knownAuthEpoch
   // A foreign id is live state ONLY for the child that owns its claim on
   // this engine — a re-minted id live-claimed by another child can never
   // leak its attach, catalog, verdict or witness into this
   // inspection; the durable binding fields stay the fallback authority.
-  const liveOwner = runtime.foreignToChild.get(binding.foreignSessionID)
+  const liveOwner = runtime.foreignToChild.getFor(binding.accountId, binding.foreignSessionID)
   const ownedForeign = liveOwner === childSessionID
   const alienOwned = liveOwner !== undefined && !ownedForeign
-  const liveAttached = engineLive && ownedForeign && runtime.attached.has(binding.foreignSessionID)
-  const hasLiveCatalog = liveAttached && runtime.sessionCatalogs.has(binding.foreignSessionID)
+  const liveAttached = engineLive && ownedForeign && runtime.isForeignAttached(binding.accountId, binding.foreignSessionID, true)
+  const hasLiveCatalog = liveAttached && runtime.sessionCatalogs.hasFor(binding.accountId, binding.foreignSessionID)
   const liveClaim = hasLiveCatalog
-    ? (runtime.foreignCurrents.get(binding.foreignSessionID) ?? foreignClaimFromCatalog(runtime.sessionCatalogs.get(binding.foreignSessionID)))
+    ? (runtime.foreignCurrents.getFor(binding.accountId, binding.foreignSessionID) ??
+      foreignClaimFromCatalog(runtime.sessionCatalogs.getFor(binding.accountId, binding.foreignSessionID)))
     : undefined
   const hasWriteReceipts = binding.creationApplied?.receipts !== undefined || binding.currentApplied?.receipts !== undefined
   const evidenceClaim = hasLiveCatalog || alienOwned
     ? undefined
-    : await latestEvidenceClaim(runtime, binding.foreignSessionID, hasWriteReceipts, childSessionID)
+    : await latestEvidenceClaim(runtime, binding.foreignSessionID, hasWriteReceipts, childSessionID, binding.accountId, true)
   const currentClaim = hasLiveCatalog
     ? liveClaim
     : (evidenceClaim ?? durableBindingCurrent(currentSettingsView(binding)))
   const verdict =
-    (ownedForeign ? runtime.refusedForeign.get(binding.foreignSessionID) ?? runtime.unconfirmedForeign.get(binding.foreignSessionID) : undefined) ??
+    (ownedForeign
+      ? runtime.refusedForeign.getFor(binding.accountId, binding.foreignSessionID) ??
+        runtime.unconfirmedForeign.getFor(binding.accountId, binding.foreignSessionID)
+      : undefined) ??
     (hasLiveCatalog
-      ? evaluateResumeVerdict(frozenCreationSettings(currentSettingsView(binding)), runtime.sessionCatalogs.get(binding.foreignSessionID))
+      ? evaluateResumeVerdict(frozenCreationSettings(currentSettingsView(binding)), runtime.sessionCatalogs.getFor(binding.accountId, binding.foreignSessionID))
       : evaluateContinuationDrift(frozenCreationSettings(currentSettingsView(binding)), currentClaim ?? {}))
   // The same pause predicates admission applies — local-record verdict
   // only, never a foreign readiness assertion. SET-16: a refused verdict
@@ -147,7 +155,7 @@ export const inspectChild = async (runtime: ProviderRuntime, childSessionID: str
     // NBR-09: an ambiguous pending-switch candidate pauses the bound
     // inspection too — the trajectory's ownership is mid-transition.
     pendingSwitch?.ambiguous === true
-  const serving = (ownedForeign ? runtime.servingWitnesses.get(binding.foreignSessionID) : undefined) ?? binding.servingWitness
+  const serving = (ownedForeign ? runtime.servingWitnesses.getFor(binding.accountId, binding.foreignSessionID) : undefined) ?? binding.servingWitness
   return {
     kind: "bound",
     foreignSessionID: binding.foreignSessionID,

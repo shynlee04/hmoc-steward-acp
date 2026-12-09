@@ -258,19 +258,19 @@ export const antigravityProfile: HarnessProfile = {
     // Official `agy` CLI and wrappers (including symlinks named `agy` pointing
     // to another binary name) enter ACP via `acp`; canonical `agy_acp_server.*`
     // and test binaries run directly with platform registry args.
-    argv: (bin, discovered) => {
-      const targetPlatform = targetPlatformOfPath(bin)
-      const canonicalBase = pathFor(targetPlatform).basename(bin).toLowerCase()
+    argv: (bin, discovered, targetPlatform) => {
+      const resolvedPlatform = targetPlatform ?? targetPlatformOfPath(bin)
+      const canonicalBase = pathFor(resolvedPlatform).basename(bin).toLowerCase()
       if (/^agy_acp_server/.test(canonicalBase)) {
-        return [bin, ...(antigravityPlatform(targetPlatform)?.args ?? [])]
+        return [bin, ...(antigravityPlatform(resolvedPlatform)?.args ?? [])]
       }
       const discoveredBase = discovered === undefined
         ? undefined
-        : pathFor(targetPlatformOfPath(discovered)).basename(discovered).toLowerCase()
+        : pathFor(targetPlatform ?? targetPlatformOfPath(discovered)).basename(discovered).toLowerCase()
       if (/^agy(?:$|[.-])/.test(canonicalBase) || (discoveredBase !== undefined && /^agy(?:$|[.-])/.test(discoveredBase))) {
         return [bin, "acp"]
       }
-      return [bin, ...(antigravityPlatform(targetPlatform)?.args ?? [])]
+      return [bin, ...(antigravityPlatform(resolvedPlatform)?.args ?? [])]
     },
   },
   dialect: antigravityDialect,
@@ -303,10 +303,33 @@ export const antigravityProfile: HarnessProfile = {
   effortVocabulary: ["fast", "low", "medium", "high", "xhigh", "max"],
   effortSelection: "strict-facet",
   subagentQuotaFailover: "gemini-4-hydrogen#xhigh",
+  crossAccountLoadPatterns: [/gemini_home/i],
   observation: { tool: "antigravity-observation", metaKey: "antigravity", permissionPrefix: "antigravity-" },
   pluginSignIn: true,
-  accountIsolation: { canonicalEnvVar: "GEMINI_API_KEY", envVars: ["GEMINI_API_KEY"] },
-  signInAction: { args: ["acp", "--login"] },
+  accountIsolation: {
+    canonicalEnvVar: "GEMINI_API_KEY",
+    envVars: ["GEMINI_API_KEY"],
+    signInLabel: "agy acp --login",
+    storeLabel: "account/GEMINI_HOME store",
+    mountLayout: {
+      mode: "agy-dual",
+      requiredSubdirs: [],
+      xdgDataSuffix: "antigravity-acp",
+    },
+    sharedKeychainPlatforms: ["darwin"],
+  },
+  signInAction: {
+    target: { kind: "acp-or-default" },
+    args: ["acp", "--login"],
+    legacyServerArgs: ["--login"],
+    acpSubcommand: ["acp", "--login"],
+  },
+  signOutAction: {
+    kind: "acp-rpc",
+    acpArgs: ["acp", "--gemini-dir"],
+    skipPlatforms: ["darwin"],
+    requiresIsolatedDir: true,
+  },
   copy: {
     signIn: "sign in with Antigravity",
     signOut: "sign out in /acp-harnesses (or OpenCode /connect)",

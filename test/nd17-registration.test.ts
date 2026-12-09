@@ -538,15 +538,18 @@ describe("MH-51 foreign-default route on the published provider seam", () => {
       current?: string | null
       harness?: string
       authEpoch?: number
+      accountId?: string
     } = {},
   ) => {
     const models = stamp.models ?? ["fixture-default", "fixture-choice"]
     const current = stamp.current === undefined ? models[0] : stamp.current
+    const accountId = stamp.accountId ?? "default"
     return {
       v: 1 as const,
       harness: stamp.harness ?? "devin",
       acpBinary,
       authEpoch: stamp.authEpoch ?? 0,
+      accountId,
       cwd: stamp.cwd ?? dir,
       observedAt,
       models,
@@ -558,6 +561,7 @@ describe("MH-51 foreign-default route on the published provider seam", () => {
           harness: stamp.harness ?? "devin",
           acpBinary,
           authEpoch: stamp.authEpoch ?? 0,
+          accountId,
           cwd: stamp.cwd ?? dir,
           model: {
             choices: models,

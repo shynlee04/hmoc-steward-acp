@@ -374,6 +374,7 @@ export const registerStewardProviderRpc = async (
     readonly harnessId: string
     readonly acpBinary: AcpBinaryProvenance | undefined
     readonly authEpoch: number
+    readonly accountId?: string
   }): Promise<boolean> => {
     const expectedPath = input.acpBinary?.path ?? null
     if (expectedPath === null) return false
@@ -393,6 +394,7 @@ export const registerStewardProviderRpc = async (
         ...(input.acpBinary?.package === undefined ? {} : { package: input.acpBinary.package }),
       },
       authEpoch: input.authEpoch,
+      accountId: input.accountId ?? "default",
     })
     const normalizeCwd = (dir: string): string => normalizeWorkspaceIdentity(dir, osEnv.platform)
     for (let i = parsed.updates.length - 1; i >= 0; i -= 1) {
@@ -444,6 +446,7 @@ export const registerStewardProviderRpc = async (
           harnessId: profile.id,
           acpBinary: deps.acpBinary[profile.id],
           authEpoch: deps.resolveAuthEpoch?.(profile.id) ?? 0,
+          accountId: "default",
         })
       : false
     const authStatus: ProviderSummaryView["authStatus"] =

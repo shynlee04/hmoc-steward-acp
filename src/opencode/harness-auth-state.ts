@@ -3,6 +3,7 @@
 // Uses `type` aliases (not `interface`) to satisfy Schema.Json for ctx.storage.
 import { createScopedLockPool } from "../core/scoped-lock"
 import { isWindowsPlatform, pathFor } from "../cross-os-platform"
+import { REGISTERED_PROFILES, type IsolatedMountLayout } from "../harness-profile"
 import { isPlainRecord } from "../protocol/plain-record"
 import { sanitizeUrlsInText } from "./native-observation-format"
 
@@ -452,6 +453,7 @@ export type IsolatedAccountMount =
 export const resolveIsolatedAccountMount = (input: {
   readonly harnessId: string
   readonly accountDir: string | undefined
+  readonly mountLayout?: IsolatedMountLayout
   readonly oauthBinaryKind?: OAuthBinaryKind
   readonly runningAgyBinaryKind?: "agy-cli" | "agy-par"
   readonly runningBinaryLabel?: string
@@ -465,23 +467,30 @@ export const resolveIsolatedAccountMount = (input: {
     ? { APPDATA: p.join(accountDir, "appdata"), LOCALAPPDATA: p.join(accountDir, "localappdata") }
     : {}
   const xdgEnv = { XDG_CONFIG_HOME: p.join(accountDir, "config"), XDG_DATA_HOME: p.join(accountDir, "data"), ...winEnv }
-  if (harnessId === "claude-acp") return { ok: true, env: { CLAUDE_CONFIG_DIR: accountDir, ...winEnv } }
-  if (harnessId === "github-copilot") return { ok: true, env: { COPILOT_HOME: accountDir, ...xdgEnv } }
-  if (harnessId === "cursor") return { ok: true, env: { CURSOR_CONFIG_DIR: accountDir, GROK_HOME: accountDir, ...xdgEnv } }
-  if (harnessId === "devin") return { ok: true, env: xdgEnv, extraArgs: ["--process-model", "in-process"] }
-  if (harnessId === "antigravity") {
-    const running = input.runningAgyBinaryKind ?? "agy-cli"
-    const stored = input.oauthBinaryKind
-    if ((stored === "agy-cli" && running === "agy-par") || (stored === "agy-par" && running === "agy-cli")) {
-      const acct = input.accountLabel ?? "active account"
-      const binNote = input.runningBinaryLabel ? ` (${input.runningBinaryLabel})` : ""
-      return {
-        ok: false,
-        reason: `antigravity: account "${acct}" was signed in with "${stored}" OAuth storage, which conflicts with the active "${running}" binary${binNote}. Switch the Antigravity binary back to "${stored}" or reconnect this account via /connect or /acp-harnesses.`,
-      }
-    }
-    if (running === "agy-par") return { ok: true, env: { GEMINI_HOME: accountDir, AGY_ACP_FORCE_FILE_STORAGE: "1", ...winEnv } }
-    return { ok: true, env: { ...winEnv }, extraArgs: ["--gemini-dir", accountDir, "--app-data-dir", "antigravity-acp"] }
+  const layout = input.mountLayout ?? REGISTERED_PROFILES.find((entry) => entry.id === harnessId)?.accountIsolation?.mountLayout
+  if (layout === undefined) return { ok: true, env: xdgEnv }
+  if (layout.mode === "claude-config-dir") return { ok: true, env: { CLAUDE_CONFIG_DIR: accountDir, ...winEnv } }
+  if (layout.mode === "copilot-home-xdg") return { ok: true, env: { COPILOT_HOME: accountDir, ...xdgEnv } }
+  if (layout.mode === "cursor-grok-xdg") return { ok: true, env: { CURSOR_CONFIG_DIR: accountDir, GROK_HOME: accountDir, ...xdgEnv } }
+  if (layout.mode === "xdg-all") {
+    return { ok: true, env: xdgEnv, ...(layout.extraArgs?.length ? { extraArgs: layout.extraArgs } : {}) }
   }
-  return { ok: true, env: xdgEnv }
+  const _exhaustive: "agy-dual" = layout.mode
+  void _exhaustive
+  const running = input.runningAgyBinaryKind ?? "agy-cli"
+  const stored = input.oauthBinaryKind
+  if ((stored === "agy-cli" && running === "agy-par") || (stored === "agy-par" && running === "agy-cli")) {
+    const acct = input.accountLabel ?? "active account"
+    const binNote = input.runningBinaryLabel ? ` (${input.runningBinaryLabel})` : ""
+    return {
+      ok: false,
+      reason: `${harnessId}: account "${acct}" was signed in with "${stored}" OAuth storage, which conflicts with the active "${running}" binary${binNote}. Switch the Antigravity binary back to "${stored}" or reconnect this account via /connect or /acp-harnesses.`,
+    }
+  }
+  if (running === "agy-par") return { ok: true, env: { GEMINI_HOME: accountDir, AGY_ACP_FORCE_FILE_STORAGE: "1", ...winEnv } }
+  return {
+    ok: true,
+    env: { ...winEnv },
+    extraArgs: ["--gemini-dir", accountDir, ...(layout.xdgDataSuffix ? ["--app-data-dir", layout.xdgDataSuffix] : [])],
+  }
 }

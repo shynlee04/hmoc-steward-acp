@@ -87,7 +87,7 @@ const drive = async (driver: NativeDelegationDriver, sessionID: string) => {
     headers: {
       "x-opencode-session-id": sessionID,
       "x-opencode-parent-session-id": "ses_parent",
-      "x-devin-kind": "primary",
+      "x-steward-kind": "primary",
     },
   } as LanguageModelV3CallOptions)
   const { stream } = await driver.doStream(call)

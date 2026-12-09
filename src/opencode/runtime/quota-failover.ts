@@ -11,6 +11,7 @@ import { admitInitSettings } from "./creation-settings"
 import type { RuntimeServingSession } from "./engine-session"
 import { journal } from "./journal"
 import { interruptible } from "./language-stream"
+import { mapGet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 import type { Turn } from "./turn-stream"
 
@@ -59,6 +60,8 @@ const resolveTarget = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
   failedModel: string | undefined,
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): { readonly target: string; readonly modelId: string; readonly effort?: string; readonly fromLabel: string } | undefined => {
   const raw = runtime.options.profile.subagentQuotaFailover
   if (typeof raw !== "string" || raw.trim() === "") return undefined
@@ -66,7 +69,7 @@ const resolveTarget = (
   const parsed = splitCompositeSelection(target)
   if (parsed.id === "" || parsed.variant === "" || parsed.variant?.includes("#")) return undefined
   if (failedModel === parsed.id) return undefined
-  const activeEffort = runtime.sessionCatalogs.get(foreignSessionID)?.thinking?.currentValue
+  const activeEffort = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)?.thinking?.currentValue
   const fromLabel = failedModel === undefined
     ? runtime.options.profile.sentinelModel
     : activeEffort === undefined
@@ -134,16 +137,18 @@ const validateFailoverTarget = async (
   foreignSessionID: string,
   childSessionID: string,
   resolved: { readonly target: string; readonly modelId: string; readonly effort?: string },
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): Promise<
   | { readonly ok: true; readonly selection: Exclude<ReturnType<typeof resolveModelSelection>, { readonly kind: "unsupported" }> }
   | { readonly ok: false; readonly reason: string }
 > => {
-  const catalog = runtime.sessionCatalogs.get(foreignSessionID)
+  const catalog = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)
   const advertisedModels = catalog?.model?.values
   if (advertisedModels === undefined) return { ok: false, reason: "no-advertised-catalog" }
   const evidence =
     catalog?.vendorCatalog === undefined && catalog?.model?.currentValue !== resolved.modelId
-      ? (await runtime.evidenceQueue.catch(() => { }), await runtime.switchSupport.evidenceModelFacet(foreignSessionID, childSessionID))
+      ? (await runtime.evidenceQueue.catch(() => { }), await runtime.switchSupport.evidenceModelFacet(foreignSessionID, childSessionID, accountId))
       : undefined
   const effortChoices = resolveSessionEffortChoices({
     profile: runtime.options.profile,
@@ -203,12 +208,14 @@ export const failoverInitOnQuota = async (
     input.prefetchedCreationPolicy?.policy?.model ??
     (input.requestedModel === runtime.delegateModel ? undefined : input.requestedModel)
   const currentStem = requested === undefined ? undefined : splitCompositeSelection(requested).id
-  const startupModel = runtime.sessionCatalogs.get(input.foreignSessionID)?.model?.currentValue
+  const accountId = runtime.childAccountIds.get(input.childSessionID)
+  const scoped = runtime.childAccountIds.has(input.childSessionID)
+  const startupModel = mapGet(runtime.sessionCatalogs, input.foreignSessionID, accountId, scoped)?.model?.currentValue
   const failedModel = currentStem ?? startupModel
-  const resolved = resolveTarget(runtime, input.foreignSessionID, failedModel)
+  const resolved = resolveTarget(runtime, input.foreignSessionID, failedModel, accountId, scoped)
   if (resolved === undefined) return { kind: "not-applicable" }
   const fromLabel = requested ?? resolved.fromLabel
-  const validation = await validateFailoverTarget(runtime, input.foreignSessionID, input.childSessionID, resolved)
+  const validation = await validateFailoverTarget(runtime, input.foreignSessionID, input.childSessionID, resolved, accountId, scoped)
   if (!validation.ok) {
     journal(runtime, {
       event: "quota-failover",
@@ -222,7 +229,7 @@ export const failoverInitOnQuota = async (
     })
     return { kind: "not-applicable" }
   }
-  const catalogBeforeFailover = runtime.sessionCatalogs.get(input.foreignSessionID)
+  const catalogBeforeFailover = mapGet(runtime.sessionCatalogs, input.foreignSessionID, accountId, scoped)
   const priorModel = catalogBeforeFailover?.model?.currentValue
   const priorEffort = catalogBeforeFailover?.thinking?.currentValue
   const partials: NonNullable<OwnedTrajectoryBinding["creationApplied"]>[] = []
@@ -279,8 +286,8 @@ export const failoverInitOnQuota = async (
     }
   } catch (failoverError) {
     const reason = failoverError instanceof Error ? failoverError.message : String(failoverError)
-    const liveCatalog = runtime.sessionCatalogs.get(input.foreignSessionID)
-    const liveClaim = runtime.foreignCurrents.get(input.foreignSessionID)
+    const liveCatalog = mapGet(runtime.sessionCatalogs, input.foreignSessionID, accountId, scoped)
+    const liveClaim = mapGet(runtime.foreignCurrents, input.foreignSessionID, accountId, scoped)
     const liveModel = liveCatalog?.model?.currentValue ?? liveClaim?.model
     const liveEffort = liveCatalog?.thinking?.currentValue ?? liveClaim?.thinking
     const modelDrifted = liveModel !== undefined && liveModel !== priorModel
@@ -338,15 +345,16 @@ export const failoverPromptOnQuota = async (
     return { kind: "unavailable" }
   }
   const foreignSessionID = turn.sent.foreignSessionID
+  const accountId = turn.sent.accountId
   const view = currentSettingsView(turn.sent)
   const activeModel =
-    runtime.sessionCatalogs.get(foreignSessionID)?.model?.currentValue ??
+    runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.model?.currentValue ??
     view.creationApplied?.model ??
     turn.effectiveModel
-  const resolved = resolveTarget(runtime, foreignSessionID, activeModel)
+  const resolved = resolveTarget(runtime, foreignSessionID, activeModel, accountId, true)
   if (resolved === undefined) return { kind: "unavailable" }
 
-  const validation = await validateFailoverTarget(runtime, foreignSessionID, turn.childSessionID, resolved)
+  const validation = await validateFailoverTarget(runtime, foreignSessionID, turn.childSessionID, resolved, accountId, true)
   if (!validation.ok) {
     journal(runtime, {
       event: "quota-failover",
@@ -412,7 +420,7 @@ export const failoverPromptOnQuota = async (
   const nextView = currentSettingsView(nextPriorBase)
   const appliedModel =
     nextView.creationApplied?.model ??
-    runtime.sessionCatalogs.get(foreignSessionID)?.model?.currentValue ??
+    runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.model?.currentValue ??
     selection.wireModelId
   const appliedThinking =
     nextPriorBase.currentApplied?.thinkingCleared === true

@@ -15,6 +15,7 @@ import { ensureSession, terminalForeignFailure, unwrapBridge } from "./engine-se
 import { journal } from "./journal"
 import { interruptible } from "./language-stream"
 import { closeSessionMcpBridge } from "./mcp-bridge-session"
+import { accountKeyOf } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
 // DFT-F2 (MH-42): the proof a pause may cite. A settlement the driver
@@ -346,7 +347,7 @@ export const reconcileAmbiguous = async (
   }
   const replayed: SessionUpdate[] = []
   const hostSessionId = key.startsWith(PENDING_SWITCH_PREFIX) ? key : binding.childSessionID
-  runtime.enginePool.detachForeign(binding.foreignSessionID)
+  runtime.enginePool.detachForeign(binding.foreignSessionID, accountKeyOf(binding.accountId))
   const resumeWithRetry = async (
     targetHost: string,
     sid: string,
@@ -408,12 +409,12 @@ export const reconcileAmbiguous = async (
     },
   })
   if (attached.kind === "replay-rejected") {
-    runtime.enginePool.detachForeign(binding.foreignSessionID)
+    runtime.enginePool.detachForeign(binding.foreignSessionID, accountKeyOf(binding.accountId))
     await closeSessionMcpBridge(runtime, hostSessionId)
     return paused(attached.reason)
   }
   if (attached.kind === "rotate-fresh") {
-    runtime.enginePool.detachForeign(binding.foreignSessionID)
+    runtime.enginePool.detachForeign(binding.foreignSessionID, accountKeyOf(binding.accountId))
     await closeSessionMcpBridge(runtime, hostSessionId)
     return { kind: "fresh-fallback", reason: attached.reason }
   }
@@ -421,19 +422,19 @@ export const reconcileAmbiguous = async (
     const error = attached.error
     if (error instanceof ArtifactDriftRefusal) return paused("artifact-identity-drift", { message: error.message })
     if (error instanceof TrajectoryAdmissionRefusal) throw error
-    if (terminalForeignFailure(error) || error instanceof LaunchResolutionError) {
+    if (terminalForeignFailure(error, runtime.options.profile.crossAccountLoadPatterns) || error instanceof LaunchResolutionError) {
       paused("load-failed", { message: error.message })
       throw error
     }
     return paused("load-failed", { message: error instanceof Error ? error.message : String(error) })
   }
   if (attached.verdict?.kind === "refused") {
-    runtime.enginePool.detachForeign(binding.foreignSessionID)
+    runtime.enginePool.detachForeign(binding.foreignSessionID, accountKeyOf(binding.accountId))
     await closeSessionMcpBridge(runtime, hostSessionId)
     return paused("settings-refused")
   }
   if (attached.verdict?.kind === "unconfirmed") {
-    runtime.enginePool.detachForeign(binding.foreignSessionID)
+    runtime.enginePool.detachForeign(binding.foreignSessionID, accountKeyOf(binding.accountId))
     await closeSessionMcpBridge(runtime, hostSessionId)
   }
   // Continuity: a verified echo plus an inspectable replayed tail settles the

@@ -124,7 +124,7 @@ const effortCarrierSiblings = (
 // would land on, so a per-model catalog can never attribute another
 // row's variants to the stem the ladder actually checks.
 export const resolveModelSelection = (
-  profile: Pick<HarnessProfile, "effortVocabulary" | "effortSelection" | "documentedModelAliases" | "parameterizedModelPicker">,
+  profile: Pick<HarnessProfile, "effortVocabulary" | "effortSelection" | "parameterizedModelPicker">,
   requestedModelId: string,
   explicitEffort: string | undefined,
   advertisedModelIds: readonly string[],
@@ -206,7 +206,7 @@ const resolveCarrierFacetArm = (
 }
 
 const resolveStrictFacetSelection = (
-  profile: Pick<HarnessProfile, "effortVocabulary" | "documentedModelAliases">,
+  profile: Pick<HarnessProfile, "effortVocabulary">,
   requestedModelId: string,
   explicitEffort: string | undefined,
   advertised: ReadonlySet<string>,
@@ -215,10 +215,6 @@ const resolveStrictFacetSelection = (
   if (explicitEffort === undefined) {
     if (advertised.has(requestedModelId)) {
       return { kind: "exact", wireModelId: requestedModelId }
-    }
-    const documented = profile.documentedModelAliases?.[requestedModelId]
-    if (documented !== undefined && advertised.has(documented)) {
-      return { kind: "alias", wireModelId: documented, aliasSource: "documented-vendor-mapping" }
     }
     return { kind: "unsupported", reason: "unadvertised-model" }
   }
@@ -244,7 +240,7 @@ const resolveStrictFacetSelection = (
 }
 
 const resolveModelSelectionOutcome = (
-  profile: Pick<HarnessProfile, "effortVocabulary" | "effortSelection" | "documentedModelAliases" | "parameterizedModelPicker">,
+  profile: Pick<HarnessProfile, "effortVocabulary" | "effortSelection" | "parameterizedModelPicker">,
   requestedModelId: string,
   explicitEffort: string | undefined,
   advertisedModelIds: readonly string[],
@@ -265,16 +261,6 @@ const resolveModelSelectionOutcome = (
         kind: "exact",
         wireModelId: requestedModelId,
         ...(impliedTier === undefined ? {} : { resolvedEffort: impliedTier }),
-      }
-    }
-    const documented = profile.documentedModelAliases?.[requestedModelId]
-    if (documented !== undefined && advertised.has(documented)) {
-      const targetTier = vocabulary === undefined ? undefined : splitEncodedTier(documented, vocabulary)?.tier
-      return {
-        kind: "alias",
-        wireModelId: documented,
-        ...(targetTier === undefined ? {} : { resolvedEffort: targetTier }),
-        aliasSource: "documented-vendor-mapping",
       }
     }
     // Decision-144 bare family: an unadvertised stem backed by exactly one
@@ -663,7 +649,7 @@ export interface SessionLoadErrorClassification {
 }
 
 const CROSS_ACCOUNT_PATTERN =
-  /gemini_home|cross[- ]account|not belong to the current account|different account|not found in the current|session store|store mismatch|unauthorized|forbidden|access denied|permission denied|invalid session|corrupt/i
+  /cross[- ]account|not belong to the current account|different account|not found in the current|session store|store mismatch|unauthorized|forbidden|access denied|permission denied|invalid session|corrupt/i
 const NOT_FOUND_PATTERN = /\bsession\b[^.!]*\bnot found\b|\bnot found\b|does not exist|no such session|no recorded trajectory|deleted in another client/i
 
 /**
@@ -674,7 +660,10 @@ const NOT_FOUND_PATTERN = /\bsession\b[^.!]*\bnot found\b|\bnot found\b|does not
  * errors. The native delegation driver and diagnostics consume this —
  * neither re-implements the pattern table.
  */
-export const classifySessionLoadError = (error: unknown): SessionLoadErrorClassification => {
+export const classifySessionLoadError = (
+  error: unknown,
+  extraCrossAccountPatterns?: readonly RegExp[],
+): SessionLoadErrorClassification => {
   const facts = acpErrorFacts(error)
   const message = error instanceof Error ? error.message : String(error)
   const wireText = facts === undefined
@@ -695,7 +684,11 @@ export const classifySessionLoadError = (error: unknown): SessionLoadErrorClassi
   // verdict is dialect-owned and load-scoped; every other harness keeps the
   // message/code fallback untouched.
   const dialectNotFound = loadScopeOperation && facts?.loadFailure === "not-found"
-  const crossAccount = loadScopeOperation && !dialectNotFound && (CROSS_ACCOUNT_PATTERN.test(text) || (code === -32002))
+  const matchedProfilePattern = extraCrossAccountPatterns?.some((pattern) => pattern.test(text)) ?? false
+  const crossAccount =
+    loadScopeOperation &&
+    !dialectNotFound &&
+    (CROSS_ACCOUNT_PATTERN.test(text) || matchedProfilePattern || code === -32002)
   const notFound = !crossAccount && (dialectNotFound || NOT_FOUND_PATTERN.test(text))
   const invalidParams = !crossAccount && !notFound && (code === -32602 || facts?.permanentFailure === "invalid request")
 

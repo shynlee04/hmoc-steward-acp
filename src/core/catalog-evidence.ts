@@ -3,8 +3,9 @@
 import type { ConfigOption, ConfigOptionChoice } from "../acp"
 import type { SessionVendorCatalog } from "../wire-dialect"
 import { workspaceIdentity } from "../cross-os-platform"
-import type { ArtifactIdentity, ArtifactDependencyIdentity } from "../cross-os-platform"
+import type { ArtifactIdentity } from "../cross-os-platform"
 import { asPlainRecord } from "../protocol/plain-record"
+import { parseArtifactIdentity, parseMetadataSectionsAndRows, sameArtifactIdentity } from "./catalog-metadata"
 
 const asString = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined)
 
@@ -75,6 +76,7 @@ export type CatalogEvidenceObservation = {
   readonly harness?: string
   readonly acpBinary?: CatalogBinaryStamp
   readonly authEpoch?: number
+  readonly accountId?: string
   readonly cwd?: string
   readonly model?: CatalogFacetEvidence
   readonly thinking?: CatalogFacetEvidence
@@ -100,6 +102,7 @@ export type CatalogScopeStamp = {
   readonly harness: string
   readonly acpBinary: CatalogBinaryStamp
   readonly authEpoch: number
+  readonly accountId?: string
   readonly cwd: string
   readonly observedAt: string
 }
@@ -111,6 +114,7 @@ export type CatalogScopeMismatchField =
   | "acpBinary.identity"
   | "acpBinary.package"
   | "authEpoch"
+  | "accountId"
   | "cwd"
 
 export type CatalogSource = "live-session" | "cached-session" | "none"
@@ -138,6 +142,7 @@ export type CatalogEvidence = {
   readonly harness: string
   readonly acpBinary?: CatalogBinaryStamp
   readonly authEpoch?: number
+  readonly accountId?: string
   readonly cwd?: string
   readonly observedAt?: string
   readonly models?: readonly string[]
@@ -169,10 +174,6 @@ const asEpochMs = (value: unknown): number | undefined =>
 
 const CATALOG_METADATA_TOP_KEYS: ReadonlySet<string> = new Set([
   "fetchId", "version", "issuedAt", "refreshAt", "recommendedKey", "fallbackKey", "sections", "rows",
-])
-const CATALOG_METADATA_SECTION_KEYS: ReadonlySet<string> = new Set(["id", "label", "tooltip"])
-const CATALOG_METADATA_ROW_KEYS: ReadonlySet<string> = new Set([
-  "key", "label", "access", "opensAt", "efforts", "defaultEffort", "reasoningEffort",
 ])
 
 // --- Catalog metadata -------------------------------------------------------
@@ -206,55 +207,8 @@ export const parseCatalogMetadata = (value: unknown): CatalogMetadata | undefine
   if (record.recommendedKey !== undefined && asNonEmptyString(record.recommendedKey) === undefined) return undefined
   if (record.fallbackKey !== undefined && asNonEmptyString(record.fallbackKey) === undefined) return undefined
 
-  let sections: CatalogMetadataSection[] | undefined
-  if (record.sections !== undefined) {
-    if (!Array.isArray(record.sections)) return undefined
-    sections = []
-    for (const rawSec of record.sections) {
-      const sec = asPlainRecord(rawSec)
-      if (sec === undefined) return undefined
-      for (const k of Object.keys(sec)) {
-        if (!CATALOG_METADATA_SECTION_KEYS.has(k)) return undefined
-      }
-      const id = asNonEmptyString(sec.id)
-      if (id === undefined) return undefined
-      if (sec.label !== undefined && asNonEmptyString(sec.label) === undefined) return undefined
-      if (sec.tooltip !== undefined && asNonEmptyString(sec.tooltip) === undefined) return undefined
-      sections.push({
-        id,
-        ...(sec.label === undefined ? {} : { label: asNonEmptyString(sec.label)! }),
-        ...(sec.tooltip === undefined ? {} : { tooltip: asNonEmptyString(sec.tooltip)! }),
-      })
-    }
-  }
-
-  const rows: CatalogMetadataRow[] = []
-  for (const rawRow of record.rows) {
-    const row = asPlainRecord(rawRow)
-    if (row === undefined) return undefined
-    for (const k of Object.keys(row)) {
-      if (!CATALOG_METADATA_ROW_KEYS.has(k)) return undefined
-    }
-    const key = asNonEmptyString(row.key)
-    if (key === undefined) return undefined
-    if (row.label !== undefined && asNonEmptyString(row.label) === undefined) return undefined
-    if (row.access !== undefined && asNonEmptyString(row.access) === undefined) return undefined
-    if (row.opensAt !== undefined && asEpochMs(row.opensAt) === undefined) return undefined
-    const rawEfforts = row.efforts
-    if (rawEfforts !== undefined && (!isStringArray(rawEfforts) || rawEfforts.some((e) => e.length === 0))) return undefined
-    if (row.defaultEffort !== undefined && asNonEmptyString(row.defaultEffort) === undefined) return undefined
-    if (row.reasoningEffort !== undefined && asNonEmptyString(row.reasoningEffort) === undefined) return undefined
-    rows.push({
-      key,
-      ...(row.label === undefined ? {} : { label: asNonEmptyString(row.label)! }),
-      ...(row.access === undefined ? {} : { access: asNonEmptyString(row.access)! }),
-      ...(row.opensAt === undefined ? {} : { opensAt: asEpochMs(row.opensAt)! }),
-      ...(rawEfforts === undefined ? {} : { efforts: [...rawEfforts] }),
-      ...(row.defaultEffort === undefined ? {} : { defaultEffort: asNonEmptyString(row.defaultEffort)! }),
-      ...(row.reasoningEffort === undefined ? {} : { reasoningEffort: asNonEmptyString(row.reasoningEffort)! }),
-    })
-  }
-
+  const decoded = parseMetadataSectionsAndRows(record.sections, record.rows)
+  if (decoded === undefined) return undefined
   return {
     fetchId,
     ...(record.version === undefined ? {} : { version: asNonEmptyString(record.version)! }),
@@ -262,8 +216,8 @@ export const parseCatalogMetadata = (value: unknown): CatalogMetadata | undefine
     ...(record.refreshAt === undefined ? {} : { refreshAt: asEpochMs(record.refreshAt)! }),
     ...(record.recommendedKey === undefined ? {} : { recommendedKey: asNonEmptyString(record.recommendedKey)! }),
     ...(record.fallbackKey === undefined ? {} : { fallbackKey: asNonEmptyString(record.fallbackKey)! }),
-    ...(sections === undefined ? {} : { sections }),
-    rows,
+    ...(decoded.sections === undefined ? {} : { sections: decoded.sections }),
+    rows: decoded.rows,
   }
 }
 
@@ -335,31 +289,6 @@ const parseSessionVendorCatalog = (value: unknown): SessionVendorCatalog | undef
   return { availableModelIds: [...record.availableModelIds] }
 }
 
-const parseArtifactIdentity = (value: unknown): ArtifactIdentity | undefined => {
-  const record = asPlainRecord(value)
-  if (record === undefined) return undefined
-  const path = asNonEmptyString(record.path)
-  const realpath = asNonEmptyString(record.realpath)
-  const sha256 = asNonEmptyString(record.sha256)
-  if (path === undefined || realpath === undefined || sha256 === undefined || !Array.isArray(record.dependencies)) {
-    return undefined
-  }
-  const dependencies: ArtifactDependencyIdentity[] = []
-  for (const raw of record.dependencies) {
-    const dep = asPlainRecord(raw)
-    const depPath = asNonEmptyString(dep?.path)
-    if (dep === undefined || depPath === undefined) return undefined
-    if (dep.realpath !== null && dep.realpath !== undefined && asNonEmptyString(dep.realpath) === undefined) return undefined
-    if (dep.sha256 !== null && dep.sha256 !== undefined && asNonEmptyString(dep.sha256) === undefined) return undefined
-    dependencies.push({
-      path: depPath,
-      realpath: asNonEmptyString(dep.realpath) ?? null,
-      sha256: asNonEmptyString(dep.sha256) ?? null,
-    })
-  }
-  return { path, realpath, sha256, dependencies }
-}
-
 export const parseCatalogBinaryStamp = (value: unknown): CatalogBinaryStamp | undefined => {
   if (typeof value === "string" && value.length > 0) {
     return { path: value, version: null }
@@ -409,6 +338,11 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
       return undefined
     }
     authEpoch = record.authEpoch
+  }
+  let accountId: string | undefined
+  if (record.accountId !== undefined) {
+    accountId = asNonEmptyString(record.accountId)
+    if (accountId === undefined) return undefined
   }
   let cwd: string | undefined
   if (record.cwd !== undefined) {
@@ -469,6 +403,7 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
     let rowHarness: string | undefined
     let rowAcpBinary: CatalogBinaryStamp | undefined
     let rowAuthEpoch: number | undefined
+    let rowAccountId: string | undefined
     let rowCwd: string | undefined
     if (entry.harness !== undefined) {
       rowHarness = asNonEmptyString(entry.harness)
@@ -481,6 +416,10 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
     if (entry.authEpoch !== undefined) {
       if (typeof entry.authEpoch !== "number" || !Number.isSafeInteger(entry.authEpoch) || entry.authEpoch < 0) return undefined
       rowAuthEpoch = entry.authEpoch
+    }
+    if (entry.accountId !== undefined) {
+      rowAccountId = asNonEmptyString(entry.accountId)
+      if (rowAccountId === undefined) return undefined
     }
     if (entry.cwd !== undefined) {
       rowCwd = asNonEmptyString(entry.cwd)
@@ -516,6 +455,7 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
       ...(rowHarness === undefined ? {} : { harness: rowHarness }),
       ...(rowAcpBinary === undefined ? {} : { acpBinary: rowAcpBinary }),
       ...(rowAuthEpoch === undefined ? {} : { authEpoch: rowAuthEpoch }),
+      ...(rowAccountId === undefined ? {} : { accountId: rowAccountId }),
       ...(rowCwd === undefined ? {} : { cwd: rowCwd }),
       ...(model === undefined ? {} : { model }),
       ...(thinking === undefined ? {} : { thinking }),
@@ -530,6 +470,7 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
     harness,
     ...(acpBinary === undefined ? {} : { acpBinary }),
     ...(authEpoch === undefined ? {} : { authEpoch }),
+    ...(accountId === undefined ? {} : { accountId }),
     ...(cwd === undefined ? {} : { cwd }),
     ...(observedAt === undefined ? {} : { observedAt }),
     ...(rawModels === undefined ? {} : { models: [...rawModels] }),
@@ -544,31 +485,6 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
     ...(catalog === undefined ? {} : { catalog }),
     updates,
   }
-}
-
-// Two identity claims agree only when both are absent or every digest and
-// dependency row matches — an absent stored claim never certifies bytes.
-// Paths compare through host path identity (win32 folds case/separators,
-// POSIX stays exact) instead of raw string equality.
-const sameArtifactIdentity = (
-  a: ArtifactIdentity | undefined,
-  b: ArtifactIdentity | undefined,
-  normalizePath: (path: string) => string = workspaceIdentity,
-): boolean => {
-  if (a === undefined || b === undefined) return a === b
-  const samePath = (x: string | null, y: string | null): boolean =>
-    x === y || (x !== null && y !== null && normalizePath(x) === normalizePath(y))
-  return (
-    samePath(a.realpath, b.realpath) &&
-    a.sha256 === b.sha256 &&
-    a.dependencies.length === b.dependencies.length &&
-    a.dependencies.every(
-      (dep, index) =>
-        normalizePath(dep.path) === normalizePath(b.dependencies[index]!.path) &&
-        samePath(dep.realpath, b.dependencies[index]!.realpath) &&
-        dep.sha256 === b.dependencies[index]!.sha256,
-    )
-  )
 }
 
 // --- Artifact and workspace identity ----------------------------------------
@@ -595,6 +511,7 @@ export interface CatalogRowScopeExpectation {
     readonly package?: string
   }
   readonly authEpoch?: number
+  readonly accountId?: string
   readonly cwd?: string
 }
 
@@ -614,6 +531,7 @@ export interface CatalogScopeIdentity {
     readonly package?: string
   }
   readonly authEpoch: number
+  readonly accountId?: string
 }
 
 export type CatalogEvidenceScopeExpectation =
@@ -653,6 +571,7 @@ export const catalogMembershipExpectation = (
     harness: expected.harness,
     acpBinary: expected.acpBinary,
     authEpoch: expected.authEpoch,
+    ...(expected.accountId === undefined ? {} : { accountId: expected.accountId }),
   }
   switch (expected.kind) {
     case "provider-catalog":
@@ -679,6 +598,7 @@ export const classifyRowScope = (
     readonly harness?: string
     readonly acpBinary?: CatalogBinaryStamp
     readonly authEpoch?: number
+    readonly accountId?: string
     readonly cwd?: string
   },
   expected: CatalogRowScopeExpectation,
@@ -709,6 +629,9 @@ export const classifyRowScope = (
   if (expected.authEpoch !== undefined && stamped.authEpoch !== undefined && stamped.authEpoch !== expected.authEpoch) {
     mismatchedFields.push("authEpoch")
   }
+  if (expected.accountId !== undefined && stamped.accountId !== undefined && stamped.accountId !== expected.accountId) {
+    mismatchedFields.push("accountId")
+  }
   if (
     expected.cwd !== undefined &&
     stamped.cwd !== undefined &&
@@ -726,6 +649,7 @@ export const classifyRowScope = (
         // cannot prove it served (or avoided) the pinned package variant.
         (expected.acpBinary.package ?? null) !== (stamped.acpBinary?.package ?? null))) ||
     (expected.authEpoch !== undefined && stamped.authEpoch === undefined) ||
+    (expected.accountId !== undefined && stamped.accountId === undefined) ||
     (expected.cwd !== undefined && stamped.cwd === undefined)
   return unprovable ? { kind: "unknown-scope" } : { kind: "in-scope" }
 }
@@ -742,6 +666,7 @@ export const catalogEvidenceRowInScope = (
 const sameBoundObservationScope = (a: CatalogEvidenceObservation, b: CatalogEvidenceObservation): boolean =>
   a.harness === b.harness &&
   a.authEpoch === b.authEpoch &&
+  a.accountId === b.accountId &&
   a.cwd === b.cwd &&
   (a.acpBinary === undefined
     ? b.acpBinary === undefined
@@ -851,6 +776,7 @@ export const evaluateCatalogEvidenceScope = (
     harness: parsed.harness,
     acpBinary: parsed.acpBinary,
     authEpoch: parsed.authEpoch,
+    ...(parsed.accountId === undefined ? {} : { accountId: parsed.accountId }),
     cwd: parsed.cwd,
     observedAt: parsed.observedAt,
   }
@@ -861,7 +787,13 @@ export const evaluateCatalogEvidenceScope = (
   // stamp keeps it regardless.
   const membership = catalogMembershipExpectation(expected)
   const verdict = classifyRowScope(
-    { harness: parsed.harness, acpBinary: parsed.acpBinary, authEpoch: parsed.authEpoch, cwd: parsed.cwd },
+    {
+      harness: parsed.harness,
+      acpBinary: parsed.acpBinary,
+      authEpoch: parsed.authEpoch,
+      ...(parsed.accountId === undefined ? {} : { accountId: parsed.accountId }),
+      cwd: parsed.cwd,
+    },
     membership,
     normalizeCwd,
   )

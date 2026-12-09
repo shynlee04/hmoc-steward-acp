@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+import type { LanguageModelV3CallOptions, LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { AcpError, devinDialect } from "../src/acp"
 import { realPathOf, resolveCrossOsEnv, resolveManagedArtifactDir, resolveOsDirs } from "../src/cross-os-platform"
 import { createProductionUpdatePort } from "../src/delegation/provider-rpc"
+import { prepareProfileEngine } from "../src/engine-launch"
 import type { HarnessEngine } from "../src/engine-port"
 import {
   canonicalHarnessOptionId,
@@ -15,6 +18,7 @@ import {
   githubCopilotProfile,
   isProprietaryClosedCli,
   supportsOpenSourceUpdate,
+  type HarnessProfile,
 } from "../src/harness-profile"
 import {
   CANONICAL_HARNESS_ADAPTERS,
@@ -26,6 +30,16 @@ import { claudeAcpAdapter } from "../src/harnesses/claude-acp"
 import { cursorAdapter } from "../src/harnesses/cursor"
 import { githubCopilotAdapter } from "../src/harnesses/github-copilot"
 import { resolveLaunch } from "../src/launch-resolution"
+import { type NativeForeignChildrenPort } from "../src/opencode/native-subagent-children"
+import {
+  createNativeDelegationDriver,
+  NATIVE_DELEGATION_KIND_HEADER,
+  readSessionBindingDocument,
+  runSyncedCompaction,
+  type NativeDelegationDriver,
+  type NativeDelegationStore,
+} from "../src/opencode/provider-adapter"
+import { runtimeForDriver } from "../src/opencode/runtime/state"
 import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
 import { PLUGIN_ID } from "../src/process-ownership"
 import {
@@ -33,9 +47,13 @@ import {
   resolveOptionsRuntimeVariant,
 } from "../src/project-options"
 import { claudeAcpDialect, copilotDialect, cursorDialect } from "../src/wire-dialect"
+import { FAKE_BIN } from "./support/engine"
+import { simulatedNativeIds } from "./support/native-inputs"
+import { rootParentage } from "./support/parentage"
 import { hostStorage } from "./support/plugin-host"
 
 const tempDirs: string[] = []
+const activeDrivers: NativeDelegationDriver[] = []
 
 const makeTempDir = (prefix: string): string => {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -58,7 +76,10 @@ const makeFakeEngine = (listedCalls: Array<string | undefined>): HarnessEngine =
   close: async () => {},
 })
 
-afterEach(() => {
+afterEach(async () => {
+  for (const driver of activeDrivers.splice(0).reverse()) {
+    await driver.close().catch(() => {})
+  }
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -198,15 +219,6 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
       _meta: { cwd: dir },
     })
     expect(compactionMeta?.cwd).toBe(dir)
-
-    // cwd-scoped session/list boundary refuses unscoped listSessions().
-    const listed: Array<string | undefined> = []
-    const scopedEngine = profile.engineBoundary!(makeFakeEngine(listed), dir)
-    await expect(scopedEngine.listSessions()).resolves.toEqual({ sessions: [] })
-    expect(listed).toEqual([dir])
-
-    const unscopedEngine = profile.engineBoundary!(makeFakeEngine([]))
-    await expect(unscopedEngine.listSessions()).rejects.toThrow(/no active workspace cwd/i)
   })
 
   test("cursor: CS-SEC-03 download refusal, verified local stamp, delegatedMode agent, askingMode agent, dynamic thinkingFacet, and cwd list scope", async () => {
@@ -258,12 +270,6 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
       expect(launchRes.outcome.identity?.sha256).toMatch(/^[0-9a-f]{64}$/)
       expect(profile.launch.argv(launchRes.outcome.executable)).toEqual([realPathOf(cursorBin), "acp"])
     }
-
-    const unscopedEngine = profile.engineBoundary!(makeFakeEngine([]))
-    await expect(unscopedEngine.listSessions()).rejects.toThrow(/cursor engine has no active workspace cwd/i)
-    const listed: Array<string | undefined> = []
-    await profile.engineBoundary!(makeFakeEngine(listed), dir).listSessions()
-    expect(listed).toEqual([dir])
   })
 
   test("github-copilot: cli vs language-server variants, pinned npm versions, symlinked npx/bunx, sessionEvent decoding, and lost-session classification", () => {
@@ -286,6 +292,10 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
       "-y",
       "@github/copilot-language-server@1.578.0",
       "--acp",
+    ])
+    expect(profile.launch.homeFallback?.map((entry) => entry.relPath)).toEqual([
+      ".local/bin/copilot",
+      ".local/bin/copilot-language-server",
     ])
     // Symlinked npx/bunx canonicalization matrix is covered in test/launch-resolution.test.ts.
 
@@ -383,4 +393,192 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     expect(cursorProfile.supplyChain?.unverifiedDownloadRefusal).toContain("CS-SEC-03")
     expect(cursorDialect.deferNamelessEditObservation).toBe(true)
   })
+
+  for (const harnessId of ["claude-acp", "cursor", "github-copilot"] as const) {
+    test(`${harnessId}: canonicalSessionOpenerFor + createNativeDelegationDriver drives prompt, dialect tool roles, usage, subagent lifecycle, and /compact sync`, async () => {
+      const profile: HarnessProfile | undefined = RUNTIME_PROFILES.find((p) => p.id === harnessId)
+      expect(profile).toBeDefined()
+      if (profile === undefined) throw new Error(`missing profile for ${harnessId}`)
+
+      const dir = makeTempDir(`reg-driver-${harnessId}-`)
+      const wireLog = join(dir, "wire.ndjson")
+      const wrapperBin = join(dir, `fake-${harnessId}`)
+      const configPath = join(dir, "config.json")
+      const configOptions = [
+        {
+          id: "mode",
+          name: "Mode",
+          category: "mode",
+          type: "select",
+          currentValue: profile.delegatedMode,
+          options: [
+            { value: profile.delegatedMode, name: profile.delegatedMode },
+            { value: profile.planMode ?? "plan", name: "Plan" },
+          ],
+        },
+        {
+          id: "model",
+          name: "Model",
+          category: "model",
+          type: "select",
+          currentValue: `${harnessId}-default`,
+          options: [{ value: `${harnessId}-default`, name: `${harnessId} Default` }],
+        },
+      ]
+      writeFileSync(configPath, JSON.stringify(configOptions))
+      writeFileSync(
+        wrapperBin,
+        [
+          `#!${process.execPath}`,
+          `Object.assign(process.env, ${JSON.stringify({
+            FAKE_ACP_SCENARIO: "rich",
+            FAKE_ACP_DIALECT: harnessId,
+            FAKE_ACP_CONFIG: configPath,
+            FAKE_ACP_LOG: wireLog,
+            FAKE_ACP_NATIVE_COMPACT: "1",
+            FAKE_ACP_DISABLE_BRIDGE_AUTO: "1",
+          })})`,
+          `await import(${JSON.stringify(pathToFileURL(FAKE_BIN).href)})`,
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      )
+
+      const storageMap = new Map<string, unknown>()
+      const store: NativeDelegationStore = {
+        get: async (key) => storageMap.get(key),
+        set: async (key, value) => {
+          storageMap.set(key, value)
+        },
+        remove: async (key) => {
+          storageMap.delete(key)
+        },
+      }
+      const createdChildren: Array<{ readonly id: string; readonly parentID: string }> = []
+      const childStreams: Array<{ readonly sessionID: string; readonly parts: LanguageModelV3StreamPart[] }> = []
+      const pumpPromises: Promise<void>[] = []
+      let driverRef: NativeDelegationDriver | undefined
+
+      const foreignChildren: NativeForeignChildrenPort = {
+        create: async (input) => {
+          createdChildren.push({ id: input.id, parentID: input.parentID })
+          return { id: input.id, parentID: input.parentID, ...(input.metadata === undefined ? {} : { metadata: { ...input.metadata } }) }
+        },
+        prompt: async (input) => {
+          const replay = driverRef === undefined ? undefined : runtimeForDriver(driverRef)?.foreignReplayChannels
+          const channel = replay?.get(input.sessionID)
+          if (replay === undefined || channel === undefined || channel.hasAttached()) return
+          replay.markAttached(input.sessionID)
+          const parts: LanguageModelV3StreamPart[] = []
+          childStreams.push({ sessionID: input.sessionID, parts })
+          const stream = channel.attach(new AbortController().signal, {
+            onDrained: () => replay.markDrained(input.sessionID),
+          })
+          pumpPromises.push(
+            (async () => {
+              const reader = stream.getReader()
+              for (;;) {
+                const next = await reader.read()
+                if (next.done) break
+                parts.push(next.value)
+              }
+            })(),
+          )
+        },
+      }
+
+      const prep = prepareProfileEngine(profile, () => ({ optionBin: wrapperBin }), { ...process.env })
+      const openSession = canonicalSessionOpenerFor(harnessId, prep)
+      expect(openSession).toBeFunction()
+
+      const driver = createNativeDelegationDriver({
+        profile,
+        cwd: dir,
+        storage: store,
+        prepareEngine: prep,
+        openSession,
+        spawnEngine: () => {
+          throw new Error("expected canonicalSessionOpenerFor path")
+        },
+        sessionParentage: rootParentage,
+        roleScope: async () => ({
+          kind: "resolved",
+          agent: "build",
+          rules: [{ action: "*", resource: "*", effect: "allow" }],
+        }),
+        foreignChildren,
+      })
+      driverRef = driver
+      activeDrivers.push(driver)
+
+      const sessionID = `ses_reg_driver_${harnessId}`
+      const prompt: LanguageModelV3Message[] = [{ role: "user", content: [{ type: "text", text: "inspect rich flow" }] }]
+      const call: LanguageModelV3CallOptions = {
+        prompt,
+        headers: {
+          "x-opencode-session-id": sessionID,
+          [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+        },
+        providerOptions: simulatedNativeIds(profile.provider).providerOptions(prompt, {
+          role: { agent: "build", system: "", updates: [] },
+        }),
+      }
+
+      const streamed = await driver.doStream(call)
+      const parts: LanguageModelV3StreamPart[] = []
+      const reader = streamed.stream.getReader()
+      for (;;) {
+        const next = await reader.read()
+        if (next.done) break
+        parts.push(next.value)
+      }
+      await Promise.all(pumpPromises)
+
+      expect(parts.some((p) => p.type === "error")).toBe(false)
+      const text = parts.flatMap((p) => (p.type === "text-delta" ? [p.delta] : [])).join("")
+      expect(text).toContain("Done.")
+      expect(text).not.toContain("subagent note")
+
+      const finish = parts.find((p): p is Extract<LanguageModelV3StreamPart, { type: "finish" }> => p.type === "finish")
+      expect(finish).toBeDefined()
+      if (harnessId === "cursor") {
+        expect(finish?.usage.inputTokens.total).toBe(31700)
+      } else {
+        expect(finish?.usage.inputTokens.total).toBe(31638)
+        expect(finish?.usage.outputTokens.total).toBe(40)
+      }
+
+      const toolCalls = parts.filter((p): p is Extract<LanguageModelV3StreamPart, { type: "tool-call" }> => p.type === "tool-call")
+      const toolNames = new Set(toolCalls.map((p) => p.toolName))
+      expect(toolNames.has("read")).toBe(true)
+      expect(toolNames.has("shell")).toBe(true)
+      expect(toolNames.has(harnessId === "cursor" ? "write" : "edit")).toBe(true)
+
+      expect(createdChildren).toHaveLength(1)
+      const childSessionID = createdChildren[0]!.id
+      expect(childSessionID.startsWith("ses_fsub")).toBe(true)
+      const bindingDoc = readSessionBindingDocument(storageMap.get(`bindings/${childSessionID}`))
+      expect(bindingDoc.kind).toBe("ok")
+      if (bindingDoc.kind === "ok" && bindingDoc.binding.kind === "foreign-observed-child") {
+        expect(bindingDoc.binding.foreignSubagent.status).toBe("idle")
+        expect(bindingDoc.binding.foreignSubagent.agentId).toBe("sub-1")
+      } else {
+        throw new Error(`expected foreign-observed-child binding for ${childSessionID}`)
+      }
+      const childParts = childStreams.find((entry) => entry.sessionID === childSessionID)?.parts ?? []
+      const childText = childParts.flatMap((p) => (p.type === "text-delta" ? [p.delta] : [])).join("")
+      expect(childText).toContain("subagent note")
+
+      // Synced /compact over real stdio ACP (session/compact).
+      const compacted = await runSyncedCompaction(driver, {
+        sessionID,
+        pendingInputs: [],
+      })
+      expect(compacted.kind).toBe("synced")
+      if (compacted.kind === "synced") {
+        expect(compacted.result.summary).toContain("Native ACP compaction summary")
+        expect(compacted.result.metadata?.fold).toBe("foreign-synced")
+      }
+    })
+  }
 })

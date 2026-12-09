@@ -175,7 +175,7 @@ export const createForeignSubagentTracker = (
 
   const ensureDetachedWatcher = (): DetachedSubagentWatcherPort | undefined => {
     if (deps.detachedChildWatcher === undefined) return undefined
-    const pollMs = deps.detachedChildPollMs ?? deps.antigravityPollMs
+    const pollMs = deps.detachedChildPollMs
     detachedWatcher ??= deps.detachedChildWatcher({
       rootSessionId: foreignSessionID,
       ...(deps.env === undefined ? {} : { env: deps.env }),

@@ -1,5 +1,6 @@
 import type { ArtifactIdentity } from "../../cross-os-platform"
 import type { CanonicalHarnessSession, NativeCreationLaunch } from "../provider-types"
+import { accountKeyOf, foreignAttachmentKey } from "./runtime-account-maps"
 import type { RuntimeSessionBridge } from "./state"
 
 export interface EnginePoolSlot {
@@ -31,13 +32,13 @@ export interface WorkspaceEnginePool {
   slotFor(accountId: string | undefined): EnginePoolSlot
   peekSlot(accountId: string | undefined): EnginePoolSlot | undefined
   slotForSession(session: object | undefined): EnginePoolSlot | undefined
-  slotForForeign(foreignSessionID: string): EnginePoolSlot | undefined
+  slotForForeign(foreignSessionID: string, accountId?: string): EnginePoolSlot | undefined
   allSlots(): readonly EnginePoolSlot[]
   liveSlots(): readonly EnginePoolSlot[]
   currentSlot(): EnginePoolSlot | undefined
   focusSlot(slot: EnginePoolSlot): void
   attachForeign(slot: EnginePoolSlot, foreignSessionID: string): void
-  detachForeign(foreignSessionID: string): void
+  detachForeign(foreignSessionID: string, accountId?: string): void
   replaceSharedAttached(next: Set<string>): void
   registerSession(input: {
     readonly slot: EnginePoolSlot
@@ -55,7 +56,7 @@ export interface WorkspaceEnginePool {
   startingMatches(slot: EnginePoolSlot, launch: NativeCreationLaunch | undefined, sameIdentity: (a: ArtifactIdentity | undefined, b: ArtifactIdentity | undefined) => boolean): boolean
   markAllStaleForAuthEpoch(knownAuthEpoch: number): void
   markAccountPendingRecycle(accountId: string | undefined): void
-  unbindHost(hostSessionId: string, foreignSessionID?: string): void
+  unbindHost(hostSessionId: string, foreignSessionID?: string, accountId?: string): void
   rebindHost(fromHostSessionId: string, toHostSessionId: string): void
   evictSlot(slot: EnginePoolSlot, hooks: EvictSlotHooks): Promise<void>
   closeAll(hooks: CloseAllHooks): Promise<void>
@@ -74,9 +75,6 @@ export interface WorkspaceEnginePool {
   currentPendingAuthRecycle(): boolean
   setCurrentPendingAuthRecycle(pending: boolean): void
 }
-
-const accountKeyOf = (accountId: string | undefined): string =>
-  accountId === undefined ? "default" : accountId
 
 const slotKeyOf = (cwd: string, accountId: string | undefined): string =>
   `${cwd}\0${accountKeyOf(accountId)}`
@@ -153,43 +151,87 @@ export const createWorkspaceEnginePool = (
     return undefined
   }
 
-  const slotForForeign = (foreignSessionID: string): EnginePoolSlot | undefined => {
-    const direct = foreignToSlot.get(foreignSessionID)
-    if (direct !== undefined) return direct
+  const slotForForeign = (foreignSessionID: string, accountId?: string): EnginePoolSlot | undefined => {
+    if (accountId !== undefined) {
+      const ak = accountKeyOf(accountId)
+      const direct = foreignToSlot.get(foreignAttachmentKey(ak, foreignSessionID))
+      if (direct !== undefined) return direct
+      const acctSlot = slots.get(`${cwd}\0${ak}`)
+      if (acctSlot !== undefined && acctSlot.attached.has(foreignSessionID)) return acctSlot
+      return undefined
+    }
+    const cur = currentSlot()
+    if (cur !== undefined) {
+      const curDirect = foreignToSlot.get(foreignAttachmentKey(cur.accountKey, foreignSessionID))
+      if (curDirect !== undefined) return curDirect
+      if (cur.attached.has(foreignSessionID)) return cur
+    }
     for (const slot of slots.values()) {
+      const direct = foreignToSlot.get(foreignAttachmentKey(slot.accountKey, foreignSessionID))
+      if (direct !== undefined) return direct
       if (slot.attached.has(foreignSessionID)) return slot
     }
-    if (attachedRef.has(foreignSessionID)) return currentSlot()
+    if (attachedRef.has(foreignSessionID)) return cur
     return undefined
   }
 
   const attachForeign = (slot: EnginePoolSlot, foreignSessionID: string): void => {
-    // One owner per foreign id: detach any prior slot claiming the same id
-    // (identical vendor session ids across isolated accounts must not
-    // leave two slots believing they own the attachment).
-    const prior = foreignToSlot.get(foreignSessionID)
+    // One owner per (accountKey, foreignSessionID): detach only any prior slot
+    // sharing this slot's accountKey so two distinct accountKey slots may hold
+    // identical foreign session IDs concurrently without clobbering each other.
+    const key = foreignAttachmentKey(slot.accountKey, foreignSessionID)
+    const prior = foreignToSlot.get(key)
     if (prior !== undefined && prior !== slot) prior.attached.delete(foreignSessionID)
     slot.attached.add(foreignSessionID)
     attachedRef.add(foreignSessionID)
-    foreignToSlot.set(foreignSessionID, slot)
+    foreignToSlot.set(key, slot)
   }
 
-  const detachForeign = (foreignSessionID: string): void => {
-    const owner = foreignToSlot.get(foreignSessionID)
-    owner?.attached.delete(foreignSessionID)
-    foreignToSlot.delete(foreignSessionID)
+  const stillAttachedElsewhere = (foreignSessionID: string): boolean => {
+    for (const slot of slots.values()) {
+      if (slot.attached.has(foreignSessionID)) return true
+    }
+    return false
+  }
+
+  const detachForeign = (foreignSessionID: string, accountId?: string): void => {
+    if (accountId !== undefined) {
+      const ak = accountKeyOf(accountId)
+      const key = foreignAttachmentKey(ak, foreignSessionID)
+      const owner = foreignToSlot.get(key) ?? slots.get(`${cwd}\0${ak}`)
+      owner?.attached.delete(foreignSessionID)
+      foreignToSlot.delete(key)
+      if (!stillAttachedElsewhere(foreignSessionID)) attachedRef.delete(foreignSessionID)
+      return
+    }
+    for (const slot of slots.values()) {
+      slot.attached.delete(foreignSessionID)
+      foreignToSlot.delete(foreignAttachmentKey(slot.accountKey, foreignSessionID))
+    }
     attachedRef.delete(foreignSessionID)
   }
 
   const replaceSharedAttached = (next: Set<string>): void => {
     attachedRef = next
+    const retained = new Set<string>()
+    for (const slot of slots.values()) {
+      for (const fid of [...slot.attached]) {
+        if (next.has(fid)) {
+          retained.add(fid)
+          foreignToSlot.set(foreignAttachmentKey(slot.accountKey, fid), slot)
+        } else {
+          slot.attached.delete(fid)
+          foreignToSlot.delete(foreignAttachmentKey(slot.accountKey, fid))
+        }
+      }
+    }
     const target = currentSlot()
-    for (const slot of slots.values()) slot.attached.clear()
-    foreignToSlot.clear()
     if (target !== undefined) {
       for (const fid of next) {
-        target.attached.add(fid)
-        foreignToSlot.set(fid, target)
+        if (!retained.has(fid)) {
+          target.attached.add(fid)
+          foreignToSlot.set(foreignAttachmentKey(target.accountKey, fid), target)
+        }
       }
     }
   }
@@ -206,7 +248,7 @@ export const createWorkspaceEnginePool = (
     slot.sessionPinnedArtifact = pinnedArtifact
     slot.boundAuthEpoch = boundAuthEpoch
     slot.pendingAuthRecycle = pendingAuthRecycle
-    for (const fid of [...slot.attached]) detachForeign(fid)
+    for (const fid of [...slot.attached]) detachForeign(fid, slot.accountKey)
     sessionToSlot.set(session, slot)
     focused = slot
   }
@@ -248,9 +290,9 @@ export const createWorkspaceEnginePool = (
     }
   }
 
-  const unbindHost = (hostSessionId: string, foreignSessionID?: string): void => {
+  const unbindHost = (hostSessionId: string, foreignSessionID?: string, accountId?: string): void => {
     if (foreignSessionID !== undefined) {
-      const owner = slotForForeign(foreignSessionID)
+      const owner = slotForForeign(foreignSessionID, accountId)
       if (owner?.sessionBridge !== undefined) {
         owner.sessionBridge.unbind(hostSessionId, foreignSessionID)
         return
@@ -275,7 +317,7 @@ export const createWorkspaceEnginePool = (
     slot.sessionStarting = undefined
     slot.sessionBridge = undefined
     slot.sessionPinnedArtifact = undefined
-    for (const fid of foreignIds) detachForeign(fid)
+    for (const fid of foreignIds) detachForeign(fid, slot.accountKey)
     slot.boundAuthEpoch = hooks.knownAuthEpoch
     const remainingLive = liveSlots().length
     const noLiveSlotsRemaining = remainingLive === 0
@@ -393,8 +435,9 @@ export const createWorkspaceEnginePool = (
         target.pendingAuthRecycle = cur.pendingAuthRecycle
         for (const fid of [...cur.attached]) {
           cur.attached.delete(fid)
+          foreignToSlot.delete(foreignAttachmentKey(cur.accountKey, fid))
           target.attached.add(fid)
-          foreignToSlot.set(fid, target)
+          foreignToSlot.set(foreignAttachmentKey(target.accountKey, fid), target)
         }
         sessionToSlot.set(target.session, target)
         cur.session = undefined

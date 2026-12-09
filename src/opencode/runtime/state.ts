@@ -4,6 +4,7 @@ import { currentSettingsView, isOwnedTrajectoryBinding } from "../../core/native
 import type { ForeignCurrentClaim, ContinuationDriftVerdict } from "../../continuation-provenance"
 import { resolveCrossOsEnv, type ArtifactIdentity } from "../../cross-os-platform"
 import type { ConfigWriteContext } from "../../core/harness-session"
+import type { EngineFsTakeoverEvidence } from "../../engine-launch"
 import type { SessionBridge } from "../../core/session-bridge"
 import type { BridgePending } from "../bridge/request"
 import type { NativeLiveTurn } from "../native-fs"
@@ -40,6 +41,7 @@ import { journal } from "./journal"
 import { settleIdle } from "./lifecycle"
 import type { NativeAskSettlement, NativeOutcomeDetail } from "./permission-outcomes"
 import { createPermissionRouter, type PermissionRouter } from "./permission-router"
+import { AccountPartitionedMap, accountKeyOf, mapGet, mapSet } from "./runtime-account-maps"
 import { createSessionOwnershipRegistry, type SessionOwnershipRegistry } from "./session-ownership"
 
 export type RuntimeSessionBridge = SessionBridge<
@@ -64,39 +66,40 @@ export class ProviderRuntime {
   knownAuthEpoch = 0
   readonly admissionAccountIds = new Map<string, string | undefined>()
   readonly authEpochListeners = new Set<(harnessId: string, authEpoch: number) => void | Promise<void>>()
-  readonly sinks = new Map<string, (update: SessionUpdate, meta: UpdateMeta, projection?: ToolProjection) => void>()
-  readonly turnAcceptance = new Map<string, (source: TurnCallbackSource) => void>()
+  readonly sinks = new AccountPartitionedMap<(update: SessionUpdate, meta: UpdateMeta, projection?: ToolProjection) => void>()
+  readonly turnAcceptance = new AccountPartitionedMap<(source: TurnCallbackSource) => void>()
   readonly inFlight = new Map<string, ChildTurnClaim>()
-  readonly activeForeignTurns = new Map<string, NativeLiveTurn>()
+  readonly activeForeignTurns = new AccountPartitionedMap<NativeLiveTurn>()
   readonly settlingTurns = new Map<string, Promise<void>>()
   readonly foreignReplayChannels: ForeignSubagentReplayRegistry
   activeTurnSeq = 0
   fsAskSeq = 0
   readonly fsCapable: boolean
-  readonly foreignToChild = new Map<string, string>()
-  readonly toolBridges = new Map<string, ToolBridge>()
+  readonly foreignToChild = new AccountPartitionedMap<string>()
+  readonly childAccountIds = new Map<string, string | undefined>()
+  readonly toolBridges = new AccountPartitionedMap<ToolBridge>()
   readonly mcpBridges = new Map<string, SessionMcpBridge>()
-  readonly subagentsByForeign = new Map<string, ForeignSubagentTracker>()
+  readonly subagentsByForeign = new AccountPartitionedMap<ForeignSubagentTracker>()
   // A recorded `undefined` is an EXPLICIT default-CLI binding, distinct
   // from an absent entry (no recorded binding): readers must use
-  // `has()` before falling back to the ambient engine account.
-  readonly sessionAccountIds = new Map<string, string | undefined>()
-  readonly subagentSessionToParent = new Map<string, { readonly parentForeignSessionId: string; readonly agentId: string }>()
-  readonly subagentDeltas = new Map<string, { copilot: string; acp: string }>()
-  readonly toolCallHints = new Map<string, Map<string, { readonly toolName?: string; readonly mcpServer?: string; readonly mcpTool?: string }>>()
+  // `has()` / `hasFor()` before falling back to the ambient engine account.
+  readonly sessionAccountIds = new AccountPartitionedMap<string | undefined>()
+  readonly subagentSessionToParent = new AccountPartitionedMap<{ readonly parentForeignSessionId: string; readonly agentId: string }>()
+  readonly subagentDeltas = new AccountPartitionedMap<{ sessionEvent: string; acp: string }>()
+  readonly toolCallHints = new AccountPartitionedMap<Map<string, { readonly toolName?: string; readonly mcpServer?: string; readonly mcpTool?: string }>>()
   readonly releasingSubagents = new Set<Promise<void>>()
   readonly admittedKeys = new Map<string, string>()
   readonly bridgeNonceOwner = new Map<string, string>()
   readonly bridgeEmittedTurn = new Map<string, number>()
   readonly bridgePendings = new Map<string, BridgePending>()
   readonly settledTurns = new Map<string, OwnedTrajectoryBinding>()
-  readonly sessionCatalogs = new Map<string, ForeignSessionCatalog>()
-  readonly modelDefaultEfforts = new Map<string, Map<string, string | undefined>>()
-  readonly foreignCurrents = new Map<string, ForeignCurrentClaim>()
-  readonly refusedForeign = new Map<string, Extract<ContinuationDriftVerdict, { readonly kind: "refused" }>>()
-  readonly unconfirmedForeign = new Map<string, Extract<ContinuationDriftVerdict, { readonly kind: "unconfirmed" }>>()
-  readonly servingWitnesses = new Map<string, { readonly model?: string; readonly thinking?: string; readonly observedAt: string }>()
-  readonly modeProvenance = new Map<string, ModeProvenance>()
+  readonly sessionCatalogs = new AccountPartitionedMap<ForeignSessionCatalog>()
+  readonly modelDefaultEfforts = new AccountPartitionedMap<Map<string, string | undefined>>()
+  readonly foreignCurrents = new AccountPartitionedMap<ForeignCurrentClaim>()
+  readonly refusedForeign = new AccountPartitionedMap<Extract<ContinuationDriftVerdict, { readonly kind: "refused" }>>()
+  readonly unconfirmedForeign = new AccountPartitionedMap<Extract<ContinuationDriftVerdict, { readonly kind: "unconfirmed" }>>()
+  readonly servingWitnesses = new AccountPartitionedMap<{ readonly model?: string; readonly thinking?: string; readonly observedAt: string }>()
+  readonly modeProvenance = new AccountPartitionedMap<ModeProvenance>()
   modeObservationSeq = 0
   readonly evidenceHarness: string
   readonly evidenceKey: string
@@ -107,25 +110,27 @@ export class ProviderRuntime {
     readonly turnId: string
     readonly toolCall: string
     readonly identity: string
+    readonly accountId?: string
+    readonly scoped?: boolean
     readonly isSubagent?: boolean
     readonly waiters: Array<(settled: NativeAskSettlement) => void>
     readonly gateWaiters: Map<string, (verdict: { readonly reply: "once" | "always" | "reject"; readonly source: "user" | "policy" }) => void>
   }>()
   readonly pendingByGate = new Map<string, string>()
   readonly fsGateWaiters = new Map<string, { readonly sessionID: string; readonly resolve: (verdict: FsGateReply) => void }>()
-  readonly settledAsks = new Map<string, { readonly foreignSessionID: string; readonly turnId: string; readonly toolCall: string; readonly reply: "once" | "always" | "reject"; readonly detail?: NativeOutcomeDetail; readonly identity: string }>()
+  readonly settledAsks = new AccountPartitionedMap<{ readonly foreignSessionID: string; readonly turnId: string; readonly toolCall: string; readonly reply: "once" | "always" | "reject"; readonly detail?: NativeOutcomeDetail; readonly identity: string }>()
   readonly hostDecidedToolCalls = new Map<string, Set<string>>()
   readonly journaledReachability = new Map<string, Set<string>>()
   readonly crossOsEnv = resolveCrossOsEnv()
-  readonly noteCollectors = new Map<string, (detail: NativeOutcomeDetail) => void>()
+  readonly noteCollectors = new AccountPartitionedMap<(detail: NativeOutcomeDetail) => void>()
   readonly notedAsks = new Set<string>()
   readonly activeStreams = new Set<() => Promise<void>>()
   readonly admissionPreempters = new Map<string, () => Promise<void>>()
   readonly deletedSessions = new Set<string>()
   readonly publishedContextLimits = new Map<string, number>()
-  readonly foreignCommands = new Map<string, readonly AvailableCommand[]>()
-  readonly compactionWaiters = new Map<string, CompactionWaiter>()
-  readonly compactionLocks = new Map<string, Promise<void>>()
+  readonly foreignCommands = new AccountPartitionedMap<readonly AvailableCommand[]>()
+  readonly compactionWaiters = new AccountPartitionedMap<CompactionWaiter>()
+  readonly compactionLocks = new AccountPartitionedMap<Promise<void>>()
   readonly steeringChildren = new Set<string>()
   readonly steerQueues = new Map<string, Promise<void>>()
   readonly activeReplayStreams = new Set<() => Promise<void>>()
@@ -140,7 +145,7 @@ export class ProviderRuntime {
   readonly clock: NativeRetryClock
   readonly permissionFloor: ReturnType<typeof foreignPermissionFloor>
   readonly granularDenies: GranularDenyStore
-  readonly enforcedScopes = new Map<string, readonly NativePermissionRule[]>()
+  readonly enforcedScopes = new AccountPartitionedMap<readonly NativePermissionRule[]>()
   readonly actingAgents = new Map<string, string>()
   readonly delegateModel: string
   readonly presentedErrors = new WeakSet<Error>()
@@ -148,9 +153,9 @@ export class ProviderRuntime {
   readonly permissionRouter: PermissionRouter
   readonly events: NativeDelegationEvents
   readonly ownershipRegistry: SessionOwnershipRegistry
-  readonly activeOwnershipTurns = new Map<string, { readonly childSessionID: string; readonly turnId: string; readonly signal?: AbortSignal }>()
-  readonly turnFrontierIds = new Map<string, ReadonlySet<string>>()
-  readonly syncedInPlaceBarriers = new Map<string, Set<string>>()
+  readonly activeOwnershipTurns = new AccountPartitionedMap<{ readonly childSessionID: string; readonly turnId: string; readonly signal?: AbortSignal }>()
+  readonly turnFrontierIds = new AccountPartitionedMap<ReadonlySet<string>>()
+  readonly syncedInPlaceBarriers = new AccountPartitionedMap<Set<string>>()
   readonly unregisterOwnershipEviction: () => void
 
   constructor(
@@ -183,8 +188,11 @@ export class ProviderRuntime {
       profile: options.profile,
       journal: (entry) => journal(this, entry),
       removeRow: (key) => options.storage.remove(key),
-      claimForeignBinding: (foreignSessionID, childSessionID) => this.foreignToChild.set(foreignSessionID, childSessionID),
-      evictForeignBinding: (foreignSessionID, childSessionID) => evictForeignBinding(this, foreignSessionID, childSessionID),
+      claimForeignBinding: (foreignSessionID, childSessionID, accountId) => {
+        this.foreignToChild.setFor(accountId, foreignSessionID, childSessionID)
+        this.childAccountIds.set(childSessionID, accountId)
+      },
+      evictForeignBinding: (foreignSessionID, childSessionID, accountId) => evictForeignBinding(this, foreignSessionID, childSessionID, accountId),
     })
     this.clock = this.options.retryClock ?? {
       now: () => performance.now(),
@@ -217,8 +225,10 @@ export class ProviderRuntime {
         acpBinaryProvenance: this.session?.provenance,
         boundAuthEpoch: this.boundAuthEpoch,
         knownAuthEpoch: this.knownAuthEpoch,
+        boundAccountId: this.boundAccountId,
       }),
       sessionCatalogs: this.sessionCatalogs,
+      sessionCatalogFor: (foreignSessionID, accountId) => this.sessionCatalogs.getFor(accountId, foreignSessionID),
       writeEvidenceRow: (row) => writeEvidenceRow(this, row),
       evidenceQueue: () => this.evidenceQueue,
     })
@@ -237,9 +247,9 @@ export class ProviderRuntime {
         ) {
           return
         }
-        for (const [foreignID, childID] of [...this.foreignToChild.entries()]) {
+        for (const [accountKey, foreignID, childID] of this.foreignToChild.scopedEntries()) {
           if (childID === sessionID) {
-            void evictForeignBinding(this, foreignID, sessionID)
+            void evictForeignBinding(this, foreignID, sessionID, accountKey)
           }
         }
         this.admittedKeys.delete(sessionID)
@@ -270,6 +280,16 @@ export class ProviderRuntime {
     this._attached = value
     this.enginePool.replaceSharedAttached(value)
   }
+
+  isForeignAttached(accountId: string | undefined, foreignSessionID: string, scoped = accountId !== undefined): boolean {
+    const hasSlotAttachment = this.enginePool.allSlots().some((slot) => slot.attached.has(foreignSessionID))
+    if (hasSlotAttachment) {
+      return scoped
+        ? this.enginePool.slotForForeign(foreignSessionID, accountKeyOf(accountId)) !== undefined
+        : this.enginePool.slotForForeign(foreignSessionID) !== undefined
+    }
+    return this._attached.has(foreignSessionID)
+  }
 }
 
 type ChildTurnClaim =
@@ -293,17 +313,26 @@ export const registerDriverRuntime = (driver: object, runtime: ProviderRuntime):
 
 export const runtimeForDriver = (driver: object): ProviderRuntime | undefined => driverRuntimes.get(driver)
 
+export const resolveFsTakeoverEvidence = (
+  runtime: Pick<ProviderRuntime, "options">,
+): EngineFsTakeoverEvidence | undefined => {
+  const raw = runtime.options.fsTakeoverEvidence
+  return typeof raw === "function" ? raw() : raw
+}
+
 export const recordModelDefaultEffort = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
   modelID: string,
   effort: string | undefined,
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): void => {
   if (effort === undefined || modelID === "") return
-  let byModel = runtime.modelDefaultEfforts.get(foreignSessionID)
+  let byModel = mapGet(runtime.modelDefaultEfforts, foreignSessionID, accountId, scoped)
   if (byModel === undefined) {
     byModel = new Map()
-    runtime.modelDefaultEfforts.set(foreignSessionID, byModel)
+    mapSet(runtime.modelDefaultEfforts, foreignSessionID, byModel, accountId, scoped)
   }
   byModel.set(modelID, effort)
 }
@@ -318,16 +347,18 @@ export const resolveCatalogDefaultEffort = (
   if (effectiveModel === undefined || effectiveModel === runtime.options.profile.sentinelModel) {
     return undefined
   }
-  const catalog = runtime.sessionCatalogs.get(foreignSessionID)
+  const owned = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
+  const scoped = owned !== undefined
+  const accountId = owned?.accountId
+  const catalog = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)
   const modelOption = findCatalogFacet(catalog?.rawConfigOptions, "model")
   const modelCatalog = modelOption === undefined ? undefined : extractOptionCatalogMetadata(modelOption)
   const rowDefault = modelCatalog?.rows.find((row) => row.key === effectiveModel)?.defaultEffort
   if (rowDefault !== undefined) return rowDefault
 
-  const recordedDefault = runtime.modelDefaultEfforts.get(foreignSessionID)?.get(effectiveModel)
+  const recordedDefault = mapGet(runtime.modelDefaultEfforts, foreignSessionID, accountId, scoped)?.get(effectiveModel)
   if (recordedDefault !== undefined) return recordedDefault
 
-  const owned = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
   if (owned?.creationCatalog?.model === effectiveModel && owned.creationCatalog.thinking !== undefined) {
     return owned.creationCatalog.thinking
   }

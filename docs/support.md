@@ -1,6 +1,6 @@
 # Support and safety reference
 
-English is canonical. See also the [Vietnamese support and safety reference](./support.vi.md). Documentation for `0.7.4`.
+English is canonical. See also the [Vietnamese support and safety reference](./support.vi.md). Documentation for `0.7.5`.
 
 Use this reference to diagnose failures across the five supported Harnesses, export redacted compatibility diagnostics, understand the vendor authentication boundary, verify permission and cancellation behavior, and check platform limits.
 
@@ -53,7 +53,7 @@ Start from the OpenCode model picker, the exact error message, and `npx hmoc-ste
 - **Claude ACP vendor-child visibility.** Claude Agent/Task child sessions correlate through the shared projection, but Claude cold-restart continuity and Desktop visibility of vendor-spawned children are covered by fixtures only and are less established than the lead routes (Devin, Antigravity). A missing Claude child card after restart is a known evidence gap, not proof that no child ran.
 - **Management UI and `/connect` sync.** OpenCode owns the session viewer, model picker, and native `/connect` multi-account flows. TUI `/acp-harnesses` (`steward.acp.harnesses`, aliases `/harnesses`, `/acp`) and Desktop **Settings** > **ACP Harnesses** stay synchronized with `/connect` while exposing health, binary overrides, bridge modes, runtime variants, and harness-scoped environment variables.
 - **Builtin `subagent` carrier.** Child delegation uses OpenCode's builtin `subagent` tool with `devin-delegate`, `antigravity-delegate`, `claude-acp-delegate`, `cursor-delegate`, or `github-copilot-delegate`.
-- **Distribution and source repository.** Install the package from npm (`opencode plugin add hmoc-steward-acp@0.7.4` or `npx hmoc-steward-acp`). The public repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) ships the product source, root test suite, CI checks, and end-user documentation, and does not accept external pull requests.
+- **Distribution and source repository.** Install the package from npm (`opencode plugin add hmoc-steward-acp@0.7.5` or `npx hmoc-steward-acp`). The public repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) ships the product source, root test suite, CI checks, and end-user documentation, and does not accept external pull requests.
 
 ## 6. Related guides and security reporting
 

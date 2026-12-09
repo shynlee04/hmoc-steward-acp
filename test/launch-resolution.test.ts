@@ -130,7 +130,7 @@ for (const selection of ["default-missing", "default-non-executable", "absolute-
     try {
       const parts: LanguageModelV3StreamPart[] = []
       const result = await driver.doStream(stampCallNative({
-        headers: { "x-opencode-session-id": "ses_selected", "x-devin-kind": "primary" },
+        headers: { "x-opencode-session-id": "ses_selected", "x-steward-kind": "primary" },
         prompt: [{ role: "user", content: [{ type: "text", text: "never send" }] }], abortSignal: abort.signal
       }))
       for await (const part of result.stream) parts.push(part)
@@ -198,7 +198,7 @@ for (const failure of ["missing-interpreter", "unknown-filesystem", "generic-ENO
         expect(raw).toHaveProperty("code", "ENOENT")
       }
       const result = await driver.doStream(stampCallNative({
-        headers: { "x-opencode-session-id": "ses_transient", "x-devin-kind": "primary" },
+        headers: { "x-opencode-session-id": "ses_transient", "x-steward-kind": "primary" },
         prompt: [{ role: "user", content: [{ type: "text", text: "recover once" }] }], abortSignal: abort.signal
       }))
       const parts: LanguageModelV3StreamPart[] = []
@@ -248,7 +248,7 @@ test("ND-22 disappearance during load recovery stops once at the nested startup 
   })
   try {
     const result = await driver.doStream(stampCallNative({
-      headers: { "x-opencode-session-id": "ses_disappeared", "x-devin-kind": "primary" },
+      headers: { "x-opencode-session-id": "ses_disappeared", "x-steward-kind": "primary" },
       prompt: [{ role: "user", content: [{ type: "text", text: "never send" }] }], abortSignal: abort.signal
     }))
     const parts: LanguageModelV3StreamPart[] = []
@@ -756,12 +756,13 @@ describe("Phase 3D 1.2: Antigravity agy-primary + managed fallback across 4-OS m
               },
         )
 
-        // Verified primary + companion resolve as managed target version without appending `acp`.
+        // Verified primary + companion resolve as managed target version without appending `acp`,
+        // preserving `--uid=` on Linux targets even when evaluated cross-OS.
         const resolved = resolveLaunch(verifiedManagedSpec, {}, cwd, env, { platform, arch, io })
         expect(resolved.outcome).toMatchObject({
           kind: "resolved",
           executable: managedBin,
-          argv: [managedBin],
+          argv: lin ? [managedBin, "--uid="] : [managedBin],
           acpBinarySource: "managed",
           acpBinaryVersion: managedVersion,
           identity: {

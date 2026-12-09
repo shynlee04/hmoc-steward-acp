@@ -22,6 +22,7 @@ import { closeSessionMcpBridge, promoteSessionMcpBridge } from "./mcp-bridge-ses
 import type { NativeOutcomeDetail } from "./permission-outcomes"
 import { cancelTurnPermissions } from "./permission-requests"
 import { hasTurnSideEffects, type TurnSideEffects } from "./quota-failover"
+import { accountKeyOf, mapDelete, mapGet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 import type { Turn } from "./turn-stream"
 import type { LanguageModelV3FinishReason, LanguageModelV3Usage, LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -104,7 +105,7 @@ export const emitTurnPrelude = (
     enqueue({ type: "text-end", id: receiptId })
   } else if (effortReceipt === undefined && isRoot && turn.effortRequested !== true) {
     const observationId = `effort-observed-${turnId}`
-    const observed = runtime.sessionCatalogs.get(turn.sent.foreignSessionID)?.thinking?.currentValue
+    const observed = runtime.sessionCatalogs.getFor(turn.sent.accountId, turn.sent.foreignSessionID)?.thinking?.currentValue
     enqueue({ type: "text-start", id: observationId })
     enqueue({ type: "text-delta", id: observationId, delta: effortObservationLine(observed) })
     enqueue({ type: "text-end", id: observationId })
@@ -123,7 +124,7 @@ export const recoverFailedTurn = async (
         ...(activeTurn.authorizeReconcileSession === undefined ? {} : { authorizeServingSession: activeTurn.authorizeReconcileSession }),
       })
     } catch (recoveryError) {
-      if (terminalForeignFailure(recoveryError) || recoveryError instanceof LaunchResolutionError || recoveryError instanceof TrajectoryAdmissionRefusal) {
+      if (terminalForeignFailure(recoveryError, runtime.options.profile.crossAccountLoadPatterns) || recoveryError instanceof LaunchResolutionError || recoveryError instanceof TrajectoryAdmissionRefusal) {
         return recoveryError
       }
     }
@@ -132,7 +133,7 @@ export const recoverFailedTurn = async (
   if (activeTurn.retry.promptDelivery() !== "possible" && !hasTurnSideEffects(sideEffects)) {
     await persistBinding(runtime, activeTurn.key, activeTurn.prior).catch(() => { })
     if (activeTurn.promotion !== undefined) {
-      runtime.enginePool.unbindHost(activeTurn.hostSessionId, activeTurn.sent.foreignSessionID)
+      runtime.enginePool.unbindHost(activeTurn.hostSessionId, activeTurn.sent.foreignSessionID, accountKeyOf(activeTurn.sent.accountId))
       await closeSessionMcpBridge(runtime, activeTurn.hostSessionId)
     }
   }
@@ -145,30 +146,24 @@ export const clearTurnSinks = (
   emit: unknown,
   collectOutcomeNote: unknown,
   expected?: string | AbortSignal,
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): void => {
-  const sinkMatches = runtime.sinks.get(foreignSessionID) === emit
+  const sinkMatches = mapGet(runtime.sinks, foreignSessionID, accountId, scoped) === emit
   if (sinkMatches) {
-    runtime.sinks.delete(foreignSessionID)
-    runtime.turnAcceptance.delete(foreignSessionID)
+    mapDelete(runtime.sinks, foreignSessionID, accountId, scoped)
+    mapDelete(runtime.turnAcceptance, foreignSessionID, accountId, scoped)
   }
-  if (runtime.noteCollectors.get(foreignSessionID) === collectOutcomeNote) {
-    runtime.noteCollectors.delete(foreignSessionID)
+  if (mapGet(runtime.noteCollectors, foreignSessionID, accountId, scoped) === collectOutcomeNote) {
+    mapDelete(runtime.noteCollectors, foreignSessionID, accountId, scoped)
   }
-  const activeLease = runtime.activeOwnershipTurns.get(foreignSessionID)
+  const activeLease = mapGet(runtime.activeOwnershipTurns, foreignSessionID, accountId, scoped)
   if (activeLease === undefined) return
   const leaseMatches =
-    typeof expected === "string"
-      ? activeLease.turnId === expected
-      : expected !== undefined
-        ? activeLease.signal === expected
-        : sinkMatches
+    typeof expected === "string" ? activeLease.turnId === expected : expected !== undefined ? activeLease.signal === expected : sinkMatches
   if (!leaseMatches) return
-  runtime.activeOwnershipTurns.delete(foreignSessionID)
-  runtime.ownershipRegistry.endTurn(
-    activeLease.childSessionID,
-    runtime.options.profile.id,
-    activeLease.turnId,
-  )
+  mapDelete(runtime.activeOwnershipTurns, foreignSessionID, accountId, scoped)
+  runtime.ownershipRegistry.endTurn(activeLease.childSessionID, runtime.options.profile.id, activeLease.turnId)
 }
 
 const isDeliverableRowKind = (kind: unknown): boolean =>
@@ -275,7 +270,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
         : "completed"
     const priorIds = new Set(turn.prior.consumedInputs ?? [])
     const turnFrontierKey = `${turn.sent.foreignSessionID}:${turn.sent.turn}`
-    const frontierIds = runtime.turnFrontierIds.get(turnFrontierKey) ?? frontierIdsFromDeliveryText(turn.sent.sentText, priorIds)
+    const frontierIds = runtime.turnFrontierIds.getFor(turn.sent.accountId, turnFrontierKey) ?? frontierIdsFromDeliveryText(turn.sent.sentText, priorIds)
     const nextDispositions: Record<string, InputDisposition> = { ...(turn.sent.inputDispositions ?? {}) }
     for (const id of turn.sent.consumedInputs ?? []) {
       if (!priorIds.has(id)) {
@@ -295,7 +290,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
     }
     await persistSettlement(runtime, turn.key, acked)
     const activeTurn = runtime.ownershipRegistry.activeStateOf(turn.childSessionID)?.activeTurn
-    const activeLease = runtime.activeOwnershipTurns.get(turn.sent.foreignSessionID)
+    const activeLease = runtime.activeOwnershipTurns.getFor(turn.sent.accountId, turn.sent.foreignSessionID)
     const ownsActiveLease =
       !streamState.cancelTimedOut &&
       !turn.retry.signal.aborted &&
@@ -336,7 +331,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
         })
       if (promoted) {
         await runtime.options.storage.remove(turn.key).catch(() => { })
-        evictForeignBinding(runtime, turn.promotion.replaces, turn.childSessionID)
+        evictForeignBinding(runtime, turn.promotion.replaces, turn.childSessionID, turn.prior.accountId, true)
         runtime.enginePool.rebindHost(turn.hostSessionId, turn.childSessionID)
         await promoteSessionMcpBridge(runtime, turn.hostSessionId, turn.childSessionID)
         // The replaced trajectory's bridge calls die with its key; any
@@ -479,9 +474,9 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
     })
   }
   turn.retry.signal.removeEventListener("abort", onAbort)
-  runtime.turnFrontierIds.delete(`${turn.sent.foreignSessionID}:${turn.sent.turn}`)
+  runtime.turnFrontierIds.deleteFor(turn.sent.accountId, `${turn.sent.foreignSessionID}:${turn.sent.turn}`)
   cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID)
-  clearTurnSinks(runtime, turn.sent.foreignSessionID, emit, collectOutcomeNote, turn.retry.signal)
+  clearTurnSinks(runtime, turn.sent.foreignSessionID, emit, collectOutcomeNote, turn.retry.signal, turn.sent.accountId, true)
   if (runtime.inFlight.get(turn.childSessionID)?.signal === turn.retry.signal) {
     runtime.inFlight.delete(turn.childSessionID)
   }

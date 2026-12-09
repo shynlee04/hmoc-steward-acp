@@ -57,7 +57,7 @@ const fixture = (scenario: "retry" | "observations", overrides: Partial<NativeDe
   })
   const collect = async (text = "one owned task", signal = abort.signal) => {
     const response = await driver.doStream(stampCallNative({
-      headers: { "x-opencode-session-id": CHILD, "x-devin-kind": "primary" },
+      headers: { "x-opencode-session-id": CHILD, "x-steward-kind": "primary" },
       prompt: [{ role: "user", content: [{ type: "text", text }] }],
       abortSignal: signal,
     }))

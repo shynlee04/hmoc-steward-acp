@@ -3,7 +3,6 @@
 // config-resolution modules stay id-free, reading every fixed identity off
 // the profile objects they are handed. A profile is data plus small
 // adapters; shared driver logic never moves in here.
-import type { HarnessEngine } from "./engine-port"
 import {
   HARNESS_PERMISSION_METADATA,
   harnessPermissionMetadataFor,
@@ -11,7 +10,6 @@ import {
 } from "./core/harness-permission-config"
 import { modeCandidateList, resolveAdvertisedMode } from "./core/mode-policy"
 import type { LaunchSpec } from "./launch-resolution"
-import { cwdScopedSessionListBoundary } from "./session-list-scope"
 import type { WireDialect } from "./wire-dialect"
 import { claudeAcpDialect, copilotDialect, cursorDialect, devinDialect } from "./wire-dialect"
 import { antigravityProfile } from "./harness-antigravity"
@@ -124,21 +122,14 @@ export interface HarnessProfile {
   // child subagent sessions that hit terminal foreign quota/credit exhaustion before
   // turn side effects. Undeclared disables automatic subagent quota failover.
   readonly subagentQuotaFailover?: string
-  // Documented vendor model-name aliases (REQ-HARN-26 alias evidence form
-  // 3): spelling -> exact advertised target id. A mapping admits only while
-  // its target is advertised — it never conjures an unobserved row.
-  readonly documentedModelAliases?: Readonly<Record<string, string>>
+  // Vendor-specific error patterns that identify a cross-account / store-mismatch
+  // failure on `session/load`.
+  readonly crossAccountLoadPatterns?: readonly RegExp[]
   // `false` declares a registered-but-opt-in Harness: it resolves a view
   // and answers explicit selectors, but the unconfigured rank order never
   // carries it (FB-01 Freebuff — no auto-enable, no fallback seat).
   // Undeclared means every registered id keeps its default-rank seat.
   readonly defaultRank?: boolean
-  // REQ-CUR-02: the profile-owned engine boundary, declared as data — the
-  // delegation server wraps whichever engine the launch path produces;
-  // undeclared means the spawned engine is used verbatim. The delegation
-  // path binds no workspace override. Generic so the launch pair's `spawn`
-  // keeps the driver's concrete engine type.
-  readonly engineBoundary?: <T extends HarnessEngine>(engine: T, workspaceCwd?: string) => T
   readonly observation: {
     readonly tool: string
     readonly metaKey: string
@@ -149,20 +140,74 @@ export interface HarnessProfile {
   // becomes permanently unavailable after an auth failure.
   readonly pluginSignIn: boolean
   readonly accountIsolation?: AccountIsolationSpec
-  readonly signInAction?: SignInActionSpec
+  readonly signInAction?: HarnessCliCommandSpec
+  readonly signOutAction?: HarnessSignOutSpec
   readonly copy: HarnessCopy
   readonly configAliases?: readonly string[]
   readonly supplyChain?: HarnessSupplyChainPolicy
+  readonly clientFsTakeover?: ClientFsTakeoverQualification
+}
+
+export interface ClientFsTakeoverQualification {
+  readonly readTextFile: boolean
+  readonly writeTextFile: boolean
+  readonly evidence: string
+}
+
+export type CliActionBinaryTarget =
+  | { readonly kind: "acp-or-default" }
+  | { readonly kind: "cli-companion" }
+  | { readonly kind: "variant-cli" }
+  | { readonly kind: "grok-or-cursor" }
+
+export interface HarnessCliCommandSpec {
+  readonly target: CliActionBinaryTarget
+  readonly args: readonly string[]
+  readonly legacyServerArgs?: readonly string[]
+  readonly acpSubcommand?: readonly string[]
+  readonly stripArgvFlags?: readonly string[]
+  readonly instructions?: string
+}
+
+export type HarnessSignOutSpec =
+  | {
+      readonly kind: "cli"
+      readonly target: CliActionBinaryTarget
+      readonly args: readonly string[]
+      readonly stripArgvFlags?: readonly string[]
+      readonly skipPlatforms?: readonly string[]
+      readonly isolatedOnly?: boolean
+    }
+  | {
+      readonly kind: "acp-rpc"
+      readonly acpArgs?: readonly string[]
+      readonly skipPlatforms?: readonly string[]
+      readonly requiresIsolatedDir?: boolean
+    }
+  | {
+      readonly kind: "none"
+    }
+
+export interface IsolatedMountLayout {
+  readonly mode:
+    | "xdg-all"
+    | "claude-config-dir"
+    | "copilot-home-xdg"
+    | "cursor-grok-xdg"
+    | "agy-dual"
+  readonly requiredSubdirs: readonly string[]
+  readonly extraArgs?: readonly string[]
+  readonly xdgDataSuffix?: string
 }
 
 export interface AccountIsolationSpec {
   readonly canonicalEnvVar: string
   readonly envVars: readonly string[]
-}
-
-export interface SignInActionSpec {
-  readonly args: readonly string[]
-  readonly instructions?: string
+  readonly populateEnvVars?: readonly string[]
+  readonly signInLabel?: string
+  readonly mountLayout?: IsolatedMountLayout
+  readonly storeLabel?: string
+  readonly sharedKeychainPlatforms?: readonly string[]
 }
 
 export interface PinnedArchiveArtifact {
@@ -200,35 +245,6 @@ export const assertDelegatedMode = (
   }
 }
 
-
-export type DelegatedModeDerivation =
-  | { readonly kind: "mode"; readonly mode: string; readonly regime: "delegated" | "asking" }
-  | { readonly kind: "refuse"; readonly reason: "edit-ask-without-asking-mode" }
-
-// `deny` keeps the delegated mode: scope admission owns the pre-prompt
-// refusal (or the evidenced interception that admits it), as before ND-57.
-// Retained for the legacy profile test entrypoints
-// (legacy/tests/{claude,cursor,freebuff}-profile.test.ts, built by
-// test/active-surface-quarantine.test.ts; allowlisted compat export);
-// production derivation is deriveAskingPosture below.
-export const deriveDelegatedMode = (
-  edit: "allow" | "ask" | "deny",
-  profile: Pick<HarnessProfile, "delegatedMode" | "askingMode">,
-): DelegatedModeDerivation => {
-  switch (edit) {
-    case "allow":
-    case "deny":
-      return { kind: "mode", mode: profile.delegatedMode, regime: "delegated" }
-    case "ask":
-      return profile.askingMode === undefined
-        ? { kind: "refuse", reason: "edit-ask-without-asking-mode" }
-        : { kind: "mode", mode: profile.askingMode, regime: "asking" }
-    default: {
-      const unreachable: never = edit
-      throw new Error(`unknown effective edit rule ${String(unreachable)}`)
-    }
-  }
-}
 
 export type AskingPostureDerivation =
   | {
@@ -314,7 +330,14 @@ export const devinProfile: HarnessProfile = {
       { base: "localAppData", relPath: "devin/cli/bin/devin.exe" },
       { base: "localAppData", relPath: "Microsoft/WindowsApps/devin.exe" },
     ],
-    cliCompanion: { command: "devin", homeFallback: [{ base: "home", relPath: ".local/bin/devin" }] },
+    cliCompanion: {
+      command: "devin",
+      homeFallback: [
+        { base: "home", relPath: ".local/bin/devin", extensions: [".exe", ".cmd"] },
+        { base: "localAppData", relPath: "devin/cli/bin/devin.exe" },
+        { base: "localAppData", relPath: "Microsoft/WindowsApps/devin.exe" },
+      ],
+    },
     argv: (bin) => [bin, "acp"],
   },
   dialect: devinDialect,
@@ -334,8 +357,23 @@ export const devinProfile: HarnessProfile = {
   effortSelection: "encoded-tier-ladder",
   observation: { tool: "devin-observation", metaKey: "devin", permissionPrefix: "devin-" },
   pluginSignIn: true,
-  accountIsolation: { canonicalEnvVar: "WINDSURF_API_KEY", envVars: ["WINDSURF_API_KEY", "DEVIN_API_KEY"] },
-  signInAction: { args: ["auth", "login"] },
+  accountIsolation: {
+    canonicalEnvVar: "WINDSURF_API_KEY",
+    envVars: ["WINDSURF_API_KEY", "DEVIN_API_KEY"],
+    signInLabel: "devin auth login",
+    mountLayout: {
+      mode: "xdg-all",
+      requiredSubdirs: ["config", "data"],
+      extraArgs: ["--process-model", "in-process"],
+    },
+  },
+  signInAction: { target: { kind: "acp-or-default" }, args: ["auth", "login"] },
+  signOutAction: {
+    kind: "cli",
+    target: { kind: "acp-or-default" },
+    args: ["auth", "logout"],
+    isolatedOnly: true,
+  },
   supplyChain: {
     proprietaryClosedCli: true,
     supportsOpenSourceUpdate: false,
@@ -415,6 +453,13 @@ export const claudeAcpProfile: HarnessProfile = {
     homeFallback: [
       { base: "home", relPath: ".local/bin/claude-agent-acp", extensions: [".exe", ".cmd"] },
     ],
+    cliCompanion: {
+      command: "claude",
+      homeFallback: [
+        { base: "home", relPath: ".local/bin/claude", extensions: [".exe", ".cmd"] },
+        { base: "home", relPath: ".claude/local/claude", extensions: [".exe", ".cmd"] },
+      ],
+    },
     argv: (bin, discovered) => packageRunnerArgv(bin, CLAUDE_ACP_PACKAGE, [], discovered),
   },
   dialect: claudeAcpDialect,
@@ -428,12 +473,30 @@ export const claudeAcpProfile: HarnessProfile = {
   effortOptionIds: ["effort", "thought_level", "thinking"],
   effortVocabulary: ["low", "medium", "high", "xhigh", "max"],
   effortSelection: "strict-facet",
-  engineBoundary: cwdScopedSessionListBoundary("claude-acp engine has no active workspace cwd for session/list"),
   observation: { tool: "claude-acp-observation", metaKey: "claude-acp", permissionPrefix: "claude-" },
   pluginSignIn: true,
-  accountIsolation: { canonicalEnvVar: "ANTHROPIC_API_KEY", envVars: ["ANTHROPIC_API_KEY"] },
-  signInAction: { args: ["auth", "login"] },
+  accountIsolation: {
+    canonicalEnvVar: "ANTHROPIC_API_KEY",
+    envVars: ["ANTHROPIC_API_KEY"],
+    signInLabel: "claude auth login",
+    mountLayout: {
+      mode: "claude-config-dir",
+      requiredSubdirs: [],
+    },
+  },
+  signInAction: { target: { kind: "cli-companion" }, args: ["auth", "login"] },
+  signOutAction: {
+    kind: "cli",
+    target: { kind: "cli-companion" },
+    args: ["auth", "logout"],
+    isolatedOnly: true,
+  },
   configAliases: ["claude"],
+  clientFsTakeover: {
+    readTextFile: true,
+    writeTextFile: true,
+    evidence: "claude-agent-acp routes workspace fs/read_text_file and fs/write_text_file through host-mediated client FS handlers",
+  },
   supplyChain: {
     autoDownloadAllowed: true,
     proprietaryClosedCli: false,
@@ -508,9 +571,9 @@ export const cursorProfile: HarnessProfile = {
     cliCompanion: {
       command: "cursor-agent",
       homeFallback: [
-        { base: "home", relPath: ".local/bin/cursor-agent" },
-        { base: "home", relPath: ".grok/bin/agent-host" },
-        { base: "home", relPath: ".local/bin/grok" },
+        { base: "home", relPath: ".local/bin/cursor-agent", extensions: [".exe", ".cmd"] },
+        { base: "home", relPath: ".grok/bin/agent-host", extensions: [".exe", ".cmd"] },
+        { base: "home", relPath: ".local/bin/grok", extensions: [".exe", ".cmd"] },
       ],
     },
     argv: (bin) => [bin, "acp"],
@@ -525,11 +588,25 @@ export const cursorProfile: HarnessProfile = {
   modelFacet: true,
   parameterizedModelPicker: true,
   effortOptionIds: ["reasoning_effort", "effort", "thought_level", "thinking"],
-  engineBoundary: cwdScopedSessionListBoundary("cursor engine has no active workspace cwd for session/list"),
   observation: { tool: "cursor-observation", metaKey: "cursor", permissionPrefix: "cursor-" },
   pluginSignIn: true,
-  accountIsolation: { canonicalEnvVar: "XAI_API_KEY", envVars: ["CURSOR_API_KEY", "XAI_API_KEY"] },
-  signInAction: { args: ["login"] },
+  accountIsolation: {
+    canonicalEnvVar: "XAI_API_KEY",
+    envVars: ["CURSOR_API_KEY", "XAI_API_KEY"],
+    populateEnvVars: ["CURSOR_API_KEY", "XAI_API_KEY"],
+    signInLabel: "grok login / cursor-agent login",
+    mountLayout: {
+      mode: "cursor-grok-xdg",
+      requiredSubdirs: ["config", "data"],
+    },
+  },
+  signInAction: { target: { kind: "grok-or-cursor" }, args: ["login"] },
+  signOutAction: {
+    kind: "cli",
+    target: { kind: "grok-or-cursor" },
+    args: ["logout"],
+    isolatedOnly: true,
+  },
   supplyChain: {
     autoDownloadAllowed: false,
     proprietaryClosedCli: true,
@@ -569,6 +646,7 @@ export const githubCopilotProfile: HarnessProfile = {
     fallbackCommands: ["npx"],
     homeFallback: [
       { base: "home", relPath: ".local/bin/copilot", extensions: [".exe", ".cmd"] },
+      { base: "home", relPath: ".local/bin/copilot-language-server", extensions: [".exe", ".cmd"] },
     ],
     argv: (bin, discovered) => copilotArgvFor(bin, "cli", discovered),
     variantArgv: (bin, runtimeVariant, discovered) => copilotArgvFor(bin, runtimeVariant, discovered),
@@ -590,8 +668,26 @@ export const githubCopilotProfile: HarnessProfile = {
   accountIsolation: {
     canonicalEnvVar: "COPILOT_GITHUB_TOKEN",
     envVars: ["COPILOT_GITHUB_TOKEN", "GH_COPILOT_TOKEN", "GITHUB_COPILOT_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"],
+    signInLabel: "copilot login",
+    mountLayout: {
+      mode: "copilot-home-xdg",
+      requiredSubdirs: ["config", "data"],
+    },
+    sharedKeychainPlatforms: ["darwin"],
   },
-  signInAction: { args: ["login"] },
+  signInAction: {
+    target: { kind: "variant-cli" },
+    args: ["login"],
+    stripArgvFlags: ["--acp"],
+  },
+  signOutAction: {
+    kind: "cli",
+    target: { kind: "variant-cli" },
+    args: ["logout"],
+    stripArgvFlags: ["--acp"],
+    skipPlatforms: ["darwin"],
+    isolatedOnly: true,
+  },
   supplyChain: {
     proprietaryClosedCli: true,
     supportsOpenSourceUpdate: false,
@@ -687,3 +783,24 @@ export const supportsOpenSourceUpdate = (harnessId: string): boolean =>
 
 export const defaultRuntimeVariantFor = (harnessId: string): "cli" | "language-server" | undefined =>
   PROFILE_BY_ID.get(harnessId)?.supplyChain?.defaultRuntimeVariant
+
+export interface ReservedHarnessSource {
+  readonly id: string
+  readonly provider: string
+  readonly historicalProviders?: readonly string[]
+  readonly configAliases?: readonly string[]
+}
+
+export const reservedHarnessIdsFromProfiles = (
+  profiles: readonly ReservedHarnessSource[] = REGISTERED_PROFILES,
+  quarantined: readonly ReservedHarnessSource[] = QUARANTINED_HARNESS_METADATA,
+): ReadonlySet<string> => {
+  const ids = new Set<string>()
+  for (const entry of [...profiles, ...quarantined]) {
+    for (const raw of [entry.id, entry.provider, ...(entry.historicalProviders ?? []), ...(entry.configAliases ?? [])]) {
+      const normalized = raw.trim()
+      if (normalized !== "") ids.add(normalized)
+    }
+  }
+  return ids
+}

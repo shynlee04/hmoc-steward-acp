@@ -258,7 +258,6 @@ const LEGACY_BUILD_COMPAT_ALLOWLIST = new Set<string>([
   "src/cross-os-platform.mjs#extractFixedZipMembers",
   "src/delegation/native-registration.ts#nativeProviderPackage",
   "src/engine-launch.ts#spawnProfileEngine",
-  "src/harness-profile.ts#deriveDelegatedMode",
   "src/harness-profile.ts#providerIDsOf",
   "src/harness-profile.ts#providerPrefixesOf",
   "src/host-compatibility.ts#hostDiagnosticLine",
@@ -270,7 +269,6 @@ const LEGACY_BUILD_COMPAT_ALLOWLIST = new Set<string>([
   "src/project-options.ts#DECLARED_POLICY_SCOPE",
   "src/project-options.ts#DEFAULT_POLICY_SCOPE",
   "src/project-options.ts#optionValue",
-  "src/session-list-scope.ts#engineBoundaryHooks",
   "src/workspace-exclusion.ts#workspaceAdmissionFor",
 ])
 

@@ -77,9 +77,11 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
       harnessId === "antigravity" && agyBin !== undefined
         ? (isLegacyAgyServer(agyBin, deps.osEnv.platform) ? "agy-par" : "agy-cli")
         : undefined
+    const profile = profileFor(harnessId)
     const mount = resolveIsolatedAccountMount({
       harnessId,
       accountDir,
+      mountLayout: profile?.accountIsolation?.mountLayout,
       oauthBinaryKind: cached?.oauthBinaryKind,
       runningAgyBinaryKind,
       runningBinaryLabel: agyBin,
@@ -138,6 +140,7 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
   }
 
   const localSecretEnvFor = async (
+    profile: HarnessProfile | undefined,
     harnessId: string,
     account: AuthAccountRecord,
     keyName: string | undefined,
@@ -145,17 +148,20 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
     if (account.ownership.kind !== "steward-local" || keyName === undefined) return undefined
     const secret = await deps.settingsStore.getAccountSecret(harnessId, account.accountId, keyName)
     if (secret === undefined || secret === "") return undefined
-    return harnessId === "cursor" ? { XAI_API_KEY: secret, CURSOR_API_KEY: secret } : { [keyName]: secret }
+    const vars = profile?.accountIsolation?.populateEnvVars
+    const targetVars = vars !== undefined && vars.length > 0 ? vars : [keyName]
+    return Object.fromEntries(targetVars.map((envName) => [envName, secret]))
   }
 
   const applyAuthState = async (harnessId: string, recorded: AuthStateDocument | undefined): Promise<void> => {
     const accountsRoot = deps.accountsRootFor(harnessId)
-    const keyName = profileFor(harnessId)?.accountIsolation?.canonicalEnvVar
+    const profile = profileFor(harnessId)
+    const keyName = profile?.accountIsolation?.canonicalEnvVar
     const nextActiveAccountId = resolveActiveAuthAccountId(recorded)
     const nextEntries: Array<readonly [string, CachedAccountLaunch]> = []
     for (const account of recorded?.accounts ?? []) {
       const accountDir = resolveAccountDirFor(recorded, account.accountId, accountsRoot, deps.osEnv.platform)
-      const secretEnv = await localSecretEnvFor(harnessId, account, keyName)
+      const secretEnv = await localSecretEnvFor(profile, harnessId, account, keyName)
       nextEntries.push([
         keyOf(harnessId, account.accountId),
         {

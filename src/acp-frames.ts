@@ -218,6 +218,7 @@ export const composeSpawnEnv = (
   baseEnv: NodeJS.ProcessEnv,
   explicitEnv: Readonly<Record<string, string>> | undefined,
   dialect: WireDialect,
+  platform?: string,
 ): Record<string, string> => {
   const scrubbed = scrubSpawnEnv(baseEnv, dialect)
   if (explicitEnv === undefined) return stripLoaderEnv(scrubbed)
@@ -229,7 +230,7 @@ export const composeSpawnEnv = (
       return !SPAWN_ENV_EXPLICIT_RESERVED.has(upper) && !isLoaderInjectionKey(upper)
     }),
   )
-  const merged = mergePlatformEnv(scrubbed, filteredExplicit)
+  const merged = mergePlatformEnv(scrubbed, filteredExplicit, platform)
   const definedOnly = Object.fromEntries(
     Object.entries(merged).filter((entry): entry is [string, string] => entry[1] !== undefined),
   )

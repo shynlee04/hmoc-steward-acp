@@ -1,6 +1,6 @@
 // Neutral engine-launch leaf: the one owner of Harness ACP engine spawning.
 // It imports no host plugin, delegation driver, or Harness profile module.
-import { Acp, bindExplicitSpawnEnv, markPreparedSpawnEnv, scrubSpawnEnv } from "./acp"
+import { Acp, bindExplicitSpawnEnv, markPreparedSpawnEnv, scrubSpawnEnv, stripLoaderEnv } from "./acp"
 import type { CatalogBinaryStamp } from "./acp-session-core"
 import { catalogBinaryStampEqual } from "./acp-session-core"
 import type { EngineSpawnInput } from "./engine-port"
@@ -11,8 +11,13 @@ import {
   resolveLaunch,
   selectLaunchCandidate,
   verifyManagedLaunchTarget,
+  type AcpBinaryProvenance,
+  type ConfiguredLaunch,
+  type ExecutableTarget,
+  type LaunchOutcome,
+  type LaunchResolution,
+  type LaunchSpec,
 } from "./launch-resolution"
-import type { ConfiguredLaunch, LaunchOutcome, LaunchResolution, LaunchSpec } from "./launch-resolution"
 import {
   isWindowsPlatform,
   mergeExplicitHarnessEnv,
@@ -48,6 +53,45 @@ export interface EngineFsTakeoverEvidence {
   readonly evidence: string
 }
 
+export interface FsTakeoverProfileView {
+  readonly id: string
+  readonly clientFsTakeover?: {
+    readonly readTextFile: boolean
+    readonly writeTextFile: boolean
+    readonly evidence: string
+  }
+}
+
+export const buildProductionFsTakeoverEvidence = (
+  profile: FsTakeoverProfileView,
+  provenance: AcpBinaryProvenance | undefined,
+  hostAdmitted: boolean,
+): EngineFsTakeoverEvidence | undefined => {
+  const qualification = profile.clientFsTakeover
+  if (
+    qualification === undefined ||
+    !hostAdmitted ||
+    provenance === undefined ||
+    provenance.path === null ||
+    provenance.identity === undefined ||
+    provenance.packageRunnerFallback === true
+  ) {
+    return undefined
+  }
+  return {
+    harness: profile.id,
+    acpBinary: {
+      path: provenance.path,
+      version: provenance.version,
+      identity: provenance.identity,
+      ...(provenance.package === undefined ? {} : { package: provenance.package }),
+    },
+    readTextFile: qualification.readTextFile,
+    writeTextFile: qualification.writeTextFile,
+    evidence: qualification.evidence,
+  }
+}
+
 export interface PreparedForeignCoverageChannel {
   readonly id: string
   readonly actions: readonly string[]
@@ -68,6 +112,10 @@ export interface EngineLaunchInput extends EngineSpawnInput {
   readonly launch?: Extract<LaunchOutcome, { readonly kind: "resolved" }>
   readonly hostPermissionAssertAvailable?: boolean
   readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence
+  readonly requestTimeoutMs?: number
+  readonly extraArgs?: readonly string[]
+  readonly osTarget?: ExecutableTarget
+  readonly allowExplicitLookupOverrideStrip?: boolean
 }
 
 export interface PreparedEngineLaunch {
@@ -82,6 +130,7 @@ export interface PreparedEngineLaunch {
   }
   readonly foreignCoverage: PreparedForeignCoverage
   readonly commandProcessor?: string
+  readonly resolvedLaunch?: Extract<LaunchOutcome, { readonly kind: "resolved" }>
   readonly spawn: () => Promise<Acp>
 }
 
@@ -252,22 +301,56 @@ export const prepareProfileEngine = (
     const upper = key.toUpperCase()
     return Object.entries(envMap).some(([k, v]) => v !== undefined && k.toUpperCase() === upper)
   }
+  const stripEnvKeys = (
+    envMap: Record<string, string>,
+    keys: readonly string[],
+    platform: string,
+  ): Record<string, string> => {
+    if (keys.length === 0) return envMap
+    const next = { ...envMap }
+    if (!isWindowsPlatform(platform)) {
+      for (const key of keys) delete next[key]
+      return next
+    }
+    const upper = new Set(keys.map((key) => key.toUpperCase()))
+    for (const key of Object.keys(next)) {
+      if (upper.has(key.toUpperCase())) delete next[key]
+    }
+    return next
+  }
   const withLinuxCaDefaults = (
     launchEnv: Record<string, string>,
     launchCtx: CrossOsEnv,
+    osTarget?: ExecutableTarget,
   ): { readonly launchEnv: Record<string, string>; readonly launchCtx: CrossOsEnv } => {
     if (launchCtx.platform !== "linux") return { launchEnv, launchCtx }
     if (launchEnv.SSL_CERT_FILE !== undefined || launchEnv.NODE_EXTRA_CA_CERTS !== undefined) {
       return { launchEnv, launchCtx }
     }
-    const caBundle = probeLinuxCaBundle(launchCtx)
+    const caBundle = probeLinuxCaBundle(launchCtx, osTarget?.io)
     if (caBundle === undefined) return { launchEnv, launchCtx }
     const enriched = { ...launchEnv, SSL_CERT_FILE: caBundle, NODE_EXTRA_CA_CERTS: caBundle }
-    return { launchEnv: enriched, launchCtx: resolveCrossOsEnv({ env: enriched }) }
+    return {
+      launchEnv: enriched,
+      launchCtx: resolveCrossOsEnv({
+        platform: osTarget?.platform,
+        arch: osTarget?.arch,
+        homedir: osTarget?.homedir,
+        env: enriched,
+      }),
+    }
   }
-  const effectiveEnv = (accountId?: string): { readonly launchEnv: Record<string, string>; readonly launchCtx: CrossOsEnv } => {
-    const baseScrubbedEnv = scrubSpawnEnv({ ...env }, view.dialect)
-    const baseCtx = resolveCrossOsEnv({ env: baseScrubbedEnv })
+  const effectiveEnv = (
+    accountId?: string,
+    osTarget?: ExecutableTarget,
+  ): { readonly launchEnv: Record<string, string>; readonly launchCtx: CrossOsEnv } => {
+    const baseScrubbedEnv = stripLoaderEnv(scrubSpawnEnv({ ...env }, view.dialect))
+    const baseCtx = resolveCrossOsEnv({
+      platform: osTarget?.platform,
+      arch: osTarget?.arch,
+      homedir: osTarget?.homedir,
+      env: baseScrubbedEnv,
+    })
     const isolateAccount = accountId !== undefined && (shouldIsolateAccount === undefined || shouldIsolateAccount(accountId))
     if (isolateAccount && view.accountIsolation?.envVars !== undefined && view.accountIsolation.envVars.length > 0) {
       const stripUpper = new Set(view.accountIsolation.envVars.map((v) => v.toUpperCase()))
@@ -301,12 +384,21 @@ export const prepareProfileEngine = (
     const cleaned = Object.fromEntries(
       Object.entries(merged).filter((entry): entry is [string, string] => entry[1] !== undefined),
     )
-    const withCa = withLinuxCaDefaults(cleaned, resolveCrossOsEnv({ env: cleaned }))
+    const withCa = withLinuxCaDefaults(
+      cleaned,
+      resolveCrossOsEnv({
+        platform: osTarget?.platform,
+        arch: osTarget?.arch,
+        homedir: osTarget?.homedir,
+        env: cleaned,
+      }),
+      osTarget,
+    )
     const boundEnv = effectiveExtra === undefined ? withCa.launchEnv : bindExplicitSpawnEnv(withCa.launchEnv, effectiveExtra)
     return { launchEnv: markPreparedSpawnEnv(boundEnv), launchCtx: withCa.launchCtx }
   }
-  const assertExecutable = (bin: string, launched: string, launchCtx: CrossOsEnv): void => {
-    const verify = verifyExecutableFile(launched, launchCtx)
+  const assertExecutable = (bin: string, launched: string, launchCtx: CrossOsEnv, io?: PlatformIo): void => {
+    const verify = verifyExecutableFile(launched, launchCtx, io)
     if (!verify.ok) {
       throw new LaunchResolutionError(
         bin,
@@ -317,10 +409,16 @@ export const prepareProfileEngine = (
       )
     }
   }
-  const assertManagedIntegrity = (bin: string, launched: string, launchEnv: Record<string, string>, identityPath?: string): boolean => {
+  const assertManagedIntegrity = (
+    bin: string,
+    launched: string,
+    launchEnv: Record<string, string>,
+    identityPath?: string,
+    osTarget?: ExecutableTarget,
+  ): boolean => {
     const candidates = identityPath !== undefined && identityPath !== launched ? [identityPath, launched] : [launched]
     for (const candidate of candidates) {
-      const managedCheck = verifyManagedLaunchTarget(view.launch, candidate, launchEnv)
+      const managedCheck = verifyManagedLaunchTarget(view.launch, candidate, launchEnv, osTarget)
       if (managedCheck.kind === "failed") {
         const member = managedCheck.member === undefined ? "" : ` member=${managedCheck.member}`
         const detail = managedCheck.detail === undefined ? "" : `; detail ${managedCheck.detail}`
@@ -336,7 +434,7 @@ export const prepareProfileEngine = (
     return false
   }
   return (input: EngineLaunchInput): PreparedEngineLaunch => {
-    const { launchEnv, launchCtx } = effectiveEnv(input.accountId)
+    const { launchEnv, launchCtx } = effectiveEnv(input.accountId, input.osTarget)
     const frozen = input.launch
     let bin: string
     let resolved: LaunchResolution
@@ -346,8 +444,8 @@ export const prepareProfileEngine = (
         const configuredLaunch = configured(input.accountId)
         const discovered = frozen.identity?.path ?? frozen.executable
         const baseArgv = view.launch.variantArgv !== undefined
-          ? view.launch.variantArgv(frozen.executable, configuredLaunch.runtimeVariant, discovered)
-          : view.launch.argv(frozen.executable, discovered)
+          ? view.launch.variantArgv(frozen.executable, configuredLaunch.runtimeVariant, discovered, launchCtx.platform)
+          : view.launch.argv(frozen.executable, discovered, launchCtx.platform)
         const rebuilt = configuredLaunch.extraArgs !== undefined && configuredLaunch.extraArgs.length > 0
           ? [...baseArgv, ...configuredLaunch.extraArgs]
           : baseArgv
@@ -359,10 +457,15 @@ export const prepareProfileEngine = (
       }
     } else {
       const configuredLaunch = typeof configured === "function" ? configured(input.accountId) : { optionBin: configured }
-      const selected = selectLaunchCandidate(view.launch, configuredLaunch, launchEnv)
+      const hasExplicitOptionBin = configuredLaunch.optionBin !== undefined && configuredLaunch.optionBin.trim() !== ""
+      const lookupEnv =
+        input.allowExplicitLookupOverrideStrip === true && hasExplicitOptionBin
+          ? stripEnvKeys(launchEnv, [view.launch.envOverride, ...(view.launch.envOverrideAliases ?? [])], launchCtx.platform)
+          : launchEnv
+      const selected = selectLaunchCandidate(view.launch, configuredLaunch, lookupEnv, input.osTarget)
       if (selected === undefined) throw new Error(`${view.id}: no launch command — ${view.copy.install}`)
       bin = selected.command
-      resolved = resolveLaunch(view.launch, configuredLaunch, input.cwd, launchEnv)
+      resolved = resolveLaunch(view.launch, configuredLaunch, input.cwd, lookupEnv, input.osTarget)
     }
     try {
       if (resolved.outcome.kind !== "resolved") {
@@ -394,9 +497,9 @@ export const prepareProfileEngine = (
       let launched = resolved.outcome.executable
       let managedVerified = false
       if (frozen !== undefined) {
-        assertExecutable(bin, launched, launchCtx)
+        assertExecutable(bin, launched, launchCtx, input.osTarget?.io)
         if (frozen.identity !== undefined) {
-          const verdict = verifyArtifactIdentity(frozen.identity)
+          const verdict = verifyArtifactIdentity(frozen.identity, input.osTarget?.io)
           if (!verdict.ok) {
             throw new LaunchResolutionError(
               bin,
@@ -406,14 +509,15 @@ export const prepareProfileEngine = (
             )
           }
         }
-        managedVerified = assertManagedIntegrity(bin, launched, launchEnv, frozen.identity?.path)
+        managedVerified = assertManagedIntegrity(bin, launched, launchEnv, frozen.identity?.path, input.osTarget)
       } else {
-        launched = realPathOf(launched)
-        assertExecutable(bin, launched, launchCtx)
+        launched = realPathOf(launched, launchCtx, input.osTarget?.io)
+        assertExecutable(bin, launched, launchCtx, input.osTarget?.io)
       }
       const identity = resolved.outcome.identity ?? readArtifactIdentity(
         launched,
         view.launch.artifactDependencies?.(launched) ?? [],
+        input.osTarget?.io,
       )
       const acpBinarySource =
         resolved.outcome.acpBinarySource ?? (frozen !== undefined && managedVerified ? "managed" : undefined)
@@ -439,19 +543,23 @@ export const prepareProfileEngine = (
         identity,
         ...(provenance.package === undefined ? {} : { package: provenance.package }),
       })
-      const commandProcessor = resolveLaunchCommandProcessor(launched, launch.argv[0], launchCtx)
-      const preparedArgv = Object.freeze([...launch.argv])
+      const commandProcessor = resolveLaunchCommandProcessor(launched, launch.argv[0], launchCtx, input.osTarget?.io)
+      const preparedArgv = Object.freeze([
+        ...launch.argv,
+        ...(input.extraArgs ?? []),
+      ])
       const decision = resolveEffectiveFsDecision(view, acpBinaryProvenance, input)
 
       return Object.freeze({
         acpBinaryProvenance,
         clientCapabilities: decision.clientCapabilities,
         foreignCoverage: decision.foreignCoverage,
+        resolvedLaunch: launch,
         ...(commandProcessor !== undefined ? { commandProcessor } : {}),
         spawn: async () => {
           try {
-            assertExecutable(bin, launched, launchCtx)
-            const verdict = verifyArtifactIdentity(identity)
+            assertExecutable(bin, launched, launchCtx, input.osTarget?.io)
+            const verdict = verifyArtifactIdentity(identity, input.osTarget?.io)
             if (!verdict.ok) {
               throw new LaunchResolutionError(
                 bin,
@@ -460,8 +568,8 @@ export const prepareProfileEngine = (
                 `${view.id}: artifact changed since launch was resolved; refusing foreign startup`,
               )
             }
-            assertManagedIntegrity(bin, launched, launchEnv, identity.path)
-            if (commandProcessor !== undefined && !verifyExecutableFile(commandProcessor, launchCtx).ok) {
+            assertManagedIntegrity(bin, launched, launchEnv, identity.path, input.osTarget)
+            if (commandProcessor !== undefined && !verifyExecutableFile(commandProcessor, launchCtx, input.osTarget?.io).ok) {
               throw new Error(`${view.id}: pinned Windows command processor (cmd.exe) changed since launch was resolved`)
             }
             return await Acp.spawn({
@@ -475,6 +583,7 @@ export const prepareProfileEngine = (
               env: launchEnv,
               acpBinaryProvenance,
               commandProcessor,
+              ...(input.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: input.requestTimeoutMs }),
             })
           } catch (error) {
             return rewordLaunchError(view, error)

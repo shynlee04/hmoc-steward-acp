@@ -4,7 +4,7 @@ import type { FenceHold } from "../bridge/directive"
 import type { createNativeObservations } from "../native-observations"
 import type { ForeignSubagentTracker } from "../native-subagent-children"
 import type { TurnSideEffects } from "./quota-failover"
-import { shouldHoldAntigravitySubagentResult } from "./foreign-subagents"
+import { shouldHoldEmptySubagentSpawnAck } from "./foreign-subagents"
 import type { ProviderRuntime } from "./state"
 import type { TurnStreamState } from "./turn-settlement"
 import type { Turn } from "./turn-stream"
@@ -132,7 +132,7 @@ export const createTurnUpdateEmitter = (input: TurnUpdateEmitterInput): TurnUpda
         return
       }
       sideEffects.toolCalls += 1
-      const effect = observations.observe(observation, shouldHoldAntigravitySubagentResult(runtime, foreignSubagents, observation, meta))
+      const effect = observations.observe(observation, shouldHoldEmptySubagentSpawnAck(runtime, foreignSubagents, observation, meta))
       foreignSubagents?.observe(observation, meta)
       if (effect.kind === "accepted") {
         input.closeBlocks()

@@ -1,17 +1,19 @@
 // Isolated manual-login verification probe (ADR-17A): executes a bounded
 // zero-prompt ACP `initialize` + `session/new` (and `session/close` when
-// advertised) under the target account's isolated environment before
-// `oauth-integration.ts` commits `"signed-in"`. Zero sync `node:fs`.
+// advertised) under the target account's isolated environment via
+// `prepareProfileEngine` before `oauth-integration.ts` commits `"signed-in"`.
 import { realpath } from "node:fs/promises"
-import { Acp, bindExplicitSpawnEnv, markPreparedSpawnEnv, scrubSpawnEnv, stripLoaderEnv } from "../acp"
+import { scrubSpawnEnv, stripLoaderEnv, type Acp } from "../acp"
 import {
   isWindowsPlatform,
   mergeExplicitHarnessEnv,
+  mergePlatformEnv,
   pathFor,
   type CrossOsEnv,
 } from "../cross-os-platform"
-import type { HarnessProfile } from "../harness-profile"
-import { resolveLaunch } from "../launch-resolution"
+import { prepareProfileEngine } from "../engine-launch"
+import type { HarnessCliCommandSpec, HarnessProfile } from "../harness-profile"
+import type { ConfiguredLaunch, ExecutableTarget } from "../launch-resolution"
 import {
   boundedJournalMessage,
   resolveIsolatedAccountMount,
@@ -25,9 +27,49 @@ const GROK_BIN_SEGMENT_RE = /[/\\]\.grok[/\\]bin[/\\]/i
 export const isLegacyAgyServerBinary = (binaryPath: string, platform: string): boolean =>
   /^agy_acp_server/i.test(pathFor(platform).basename(binaryPath))
 
+export const formatShellCmd = (
+  env: Readonly<Record<string, string>>,
+  cmd: readonly string[],
+  platform: string,
+  windowsShell: "powershell" | "cmd" = "powershell",
+): string => {
+  const entries = Object.entries(env)
+  if (isWindowsPlatform(platform)) {
+    if (windowsShell === "powershell") {
+      const q = (s: string): string => `'${s.replaceAll("'", "''")}'`
+      return `${entries.length > 0 ? `${entries.map(([k, v]) => `$env:${k}=${q(v)}`).join("; ")}; ` : ""}& ${cmd.map(q).join(" ")}`
+    }
+    const q = (s: string): string => (/[\s"&|<>^()]/.test(s) ? `"${s.replaceAll('"', '\\"')}"` : s)
+    return `${entries.length > 0 ? `${entries.map(([k, v]) => `set "${k}=${v}"`).join(" && ")} && ` : ""}${cmd.map(q).join(" ")}`
+  }
+  const q = (s: string): string => (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`)
+  return `${entries.length > 0 ? `${entries.map(([k, v]) => `${k}=${q(v)}`).join(" ")} ` : ""}${cmd.map(q).join(" ")}`
+}
+
 const isUnifiedGrokBuildPath = (binaryPath: string, platform: string): boolean => {
   const base = pathFor(platform).basename(binaryPath)
   return GROK_BINARY_BASENAME_RE.test(base) || GROK_BIN_SEGMENT_RE.test(binaryPath)
+}
+
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+
+const matchesCommandBasename = (basename: string, command: string): boolean =>
+  new RegExp(`^${escapeRegExp(command)}(?:\\.(?:exe|cmd|ps1))?$`, "i").test(basename)
+
+const isPackageRunnerBinary = (binaryPath: string, platform: string): boolean => {
+  const base = pathFor(platform).basename(binaryPath).toLowerCase()
+  return (
+    base === "npx" ||
+    base === "npx.cmd" ||
+    base === "npx.exe" ||
+    base === "npx.ps1" ||
+    base === "npx-cli.js" ||
+    base === "npx-cli" ||
+    base === "bunx" ||
+    base === "bunx.cmd" ||
+    base === "bunx.exe" ||
+    base === "bunx.ps1"
+  )
 }
 
 export const resolveManualSignInCommand = async (
@@ -35,33 +77,59 @@ export const resolveManualSignInCommand = async (
   resolvedBin: string | null,
   platform: string,
 ): Promise<readonly string[]> => {
+  const spec: HarnessCliCommandSpec = profile.signInAction ?? {
+    target: { kind: "acp-or-default" },
+    args: ["auth", "login"],
+  }
   const base = resolvedBin === null ? "" : pathFor(platform).basename(resolvedBin)
-  if (profile.id === "claude-acp") return ["claude", "auth", "login"]
-  if (profile.id === "github-copilot") {
-    if (resolvedBin !== null && /^copilot(?:\.(?:exe|cmd|ps1))?$/i.test(base)) {
-      return [resolvedBin, "login"]
+  switch (spec.target.kind) {
+    case "cli-companion": {
+      const companion = profile.launch.cliCompanion?.command ?? profile.launch.defaultCommand ?? profile.id
+      return [companion, ...spec.args]
     }
-    const runner = profile.launch.argv("npx").filter((arg) => arg !== "--acp")
-    return [...runner, "login"]
-  }
-  if (profile.id === "antigravity") {
-    if (resolvedBin !== null && isLegacyAgyServerBinary(resolvedBin, platform)) return [resolvedBin, "--login"]
-    if (resolvedBin !== null && /^agy(?:\.(?:exe|cmd|ps1))?$/i.test(base)) return [resolvedBin, "acp", "--login"]
-    return ["agy", "acp", "--login"]
-  }
-  if (profile.id === "cursor") {
-    if (resolvedBin !== null) {
-      const targetReal = await realpath(resolvedBin).catch(() => resolvedBin)
-      if (isUnifiedGrokBuildPath(resolvedBin, platform) || isUnifiedGrokBuildPath(targetReal, platform)) {
-        if (/^grok(?:\.(?:exe|cmd|ps1))?$/i.test(base)) return [resolvedBin, "login"]
-        return ["grok", "login"]
+    case "variant-cli": {
+      const defaultCmd = profile.launch.variantCommand?.("cli") ?? profile.launch.defaultCommand ?? profile.id
+      if (resolvedBin !== null && matchesCommandBasename(base, defaultCmd)) {
+        return [resolvedBin, ...spec.args]
       }
-      return [resolvedBin, "login"]
+      const runner =
+        resolvedBin !== null && isPackageRunnerBinary(resolvedBin, platform)
+          ? resolvedBin
+          : (profile.launch.fallbackCommands?.[0] ?? defaultCmd)
+      const stripFlags = new Set(spec.stripArgvFlags ?? [])
+      const runnerArgv = profile.launch.argv(runner).filter((arg) => !stripFlags.has(arg))
+      return [...runnerArgv, ...spec.args]
     }
-    return ["cursor-agent", "login"]
+    case "grok-or-cursor": {
+      if (resolvedBin !== null) {
+        const targetReal = await realpath(resolvedBin).catch(() => resolvedBin)
+        if (isUnifiedGrokBuildPath(resolvedBin, platform) || isUnifiedGrokBuildPath(targetReal, platform)) {
+          if (/^grok(?:\.(?:exe|cmd|ps1))?$/i.test(base)) return [resolvedBin, ...spec.args]
+          return ["grok", ...spec.args]
+        }
+        return [resolvedBin, ...spec.args]
+      }
+      return [profile.launch.defaultCommand ?? profile.id, ...spec.args]
+    }
+    case "acp-or-default": {
+      if (spec.legacyServerArgs !== undefined && resolvedBin !== null && isLegacyAgyServerBinary(resolvedBin, platform)) {
+        return [resolvedBin, ...spec.legacyServerArgs]
+      }
+      if (spec.acpSubcommand !== undefined) {
+        const companionCmd = profile.launch.cliCompanion?.command ?? profile.launch.defaultCommand ?? profile.id
+        if (resolvedBin !== null && matchesCommandBasename(base, companionCmd)) {
+          return [resolvedBin, ...spec.acpSubcommand]
+        }
+        return [companionCmd, ...spec.acpSubcommand]
+      }
+      const bin = resolvedBin ?? profile.launch.defaultCommand ?? profile.id
+      return [bin, ...spec.args]
+    }
+    default: {
+      const unreachable: never = spec.target
+      throw new Error(`${profile.id}: unsupported sign-in target ${String(unreachable)}`)
+    }
   }
-  const bin = resolvedBin ?? profile.launch.defaultCommand ?? profile.id
-  return [bin, ...(profile.signInAction?.args ?? ["auth", "login"])]
 }
 
 const stripEnvKeys = (
@@ -80,17 +148,6 @@ const stripEnvKeys = (
   }
 }
 
-const hasEnvKey = (
-  envMap: Readonly<Record<string, string | undefined>>,
-  key: string,
-  platform: string,
-): boolean => {
-  if (envMap[key] !== undefined) return true
-  if (!isWindowsPlatform(platform)) return false
-  const upper = key.toUpperCase()
-  return Object.entries(envMap).some(([k, v]) => v !== undefined && k.toUpperCase() === upper)
-}
-
 export interface ManualAccountAuthProbeInput {
   readonly profile: HarnessProfile
   readonly resolvedBin: string | null
@@ -102,63 +159,73 @@ export interface ManualAccountAuthProbeInput {
   readonly oauthBinaryKind: OAuthBinaryKind
   readonly runtimeVariant?: "cli" | "language-server"
   readonly timeoutMs?: number
+  readonly osTarget?: ExecutableTarget
 }
 
 export type ManualAccountAuthProber = (input: ManualAccountAuthProbeInput) => Promise<void>
 
 export const probeManualAccountAuth: ManualAccountAuthProber = async (input) => {
   const { profile, resolvedBin, cwd, osEnv, baseEnv, settingsEnv, accountDir, oauthBinaryKind, runtimeVariant } = input
-  const scrubbed = stripLoaderEnv(scrubSpawnEnv({ ...baseEnv }, profile.dialect))
   const isolated = accountDir !== undefined
-  const strippedSettings: Record<string, string> = { ...settingsEnv }
   const isoVars = profile.accountIsolation?.envVars ?? []
-  if (isolated) {
-    stripEnvKeys(scrubbed, isoVars, osEnv.platform)
-    stripEnvKeys(strippedSettings, isoVars, osEnv.platform)
-  }
+  const strippedSettings: Record<string, string> = { ...settingsEnv }
+  if (isolated) stripEnvKeys(strippedSettings, isoVars, osEnv.platform)
 
+  const scrubbedBase = stripLoaderEnv(scrubSpawnEnv({ ...baseEnv }, profile.dialect))
   const lookupBase: Record<string, string> = {}
   for (const [k, v] of Object.entries(osEnv.env)) {
     if (v !== undefined) lookupBase[k] = v
   }
-  const lookupEnv = mergeExplicitHarnessEnv(
-    mergeExplicitHarnessEnv(lookupBase, scrubbed, osEnv.platform),
-    strippedSettings,
-    osEnv.platform,
+  const mergedBase = mergePlatformEnv(lookupBase, scrubbedBase, osEnv.platform)
+  const cleanBase = Object.fromEntries(
+    Object.entries(mergedBase).filter((entry): entry is [string, string] => entry[1] !== undefined),
   )
-  if (isolated) stripEnvKeys(lookupEnv, isoVars, osEnv.platform)
+
   const hasExplicitBin = resolvedBin !== null && resolvedBin.trim() !== ""
-  if (hasExplicitBin) {
-    stripEnvKeys(
-      lookupEnv,
-      [profile.launch.envOverride, ...(profile.launch.envOverrideAliases ?? [])],
-      osEnv.platform,
+  const configured = (): ConfiguredLaunch => ({
+    ...(hasExplicitBin ? { optionBin: resolvedBin } : {}),
+    ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
+  })
+  const osTarget: ExecutableTarget = input.osTarget ?? {
+    platform: osEnv.platform,
+    arch: osEnv.arch,
+    homedir: osEnv.homedir,
+  }
+  const probeAccountId = isolated ? "manual-probe" : undefined
+  const timeoutMs = input.timeoutMs ?? DEFAULT_LOGIN_PROBE_TIMEOUT_MS
+
+  let preflight
+  try {
+    const preflightPrepare = prepareProfileEngine(
+      profile,
+      configured,
+      cleanBase,
+      strippedSettings,
+      () => isolated,
+    )
+    preflight = preflightPrepare({
+      cwd,
+      events: {},
+      ...(probeAccountId === undefined ? {} : { accountId: probeAccountId }),
+      osTarget,
+      allowExplicitLookupOverrideStrip: true,
+    })
+  } catch (error) {
+    throw new Error(
+      `${profile.id}: sign-in verification failed (${boundedJournalMessage(error)}); complete login in your terminal and try again`,
     )
   }
 
-  const launch = resolveLaunch(
-    profile.launch,
-    {
-      ...(hasExplicitBin ? { optionBin: resolvedBin } : {}),
-      ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
-    },
-    cwd,
-    lookupEnv,
-    { platform: osEnv.platform, arch: osEnv.arch, homedir: osEnv.homedir },
-  )
-  if (launch.outcome.kind !== "resolved") {
-    throw new Error(`${profile.id}: sign-in verification failed (CLI launch unresolved: ${launch.outcome.reason})`)
-  }
-  const bin = launch.outcome.executable
-
+  const bin = preflight.acpBinaryProvenance.path ?? (hasExplicitBin ? resolvedBin : profile.launch.defaultCommand ?? profile.id)
   const runningAgyBinaryKind: "agy-cli" | "agy-par" | undefined =
-    profile.id === "antigravity"
+    profile.accountIsolation?.mountLayout?.mode === "agy-dual"
       ? (isLegacyAgyServerBinary(bin, osEnv.platform) || (hasExplicitBin && isLegacyAgyServerBinary(resolvedBin, osEnv.platform))
         ? "agy-par"
         : "agy-cli")
       : undefined
   const mount = resolveIsolatedAccountMount({
     harnessId: profile.id,
+    mountLayout: profile.accountIsolation?.mountLayout,
     accountDir,
     oauthBinaryKind,
     runningAgyBinaryKind,
@@ -167,42 +234,31 @@ export const probeManualAccountAuth: ManualAccountAuthProber = async (input) => 
   })
   if (!mount.ok) throw new Error(mount.reason)
 
-  const defaults = profile.dialect.defaultSpawnEnv
-  const missingDefaults: Record<string, string> = {}
-  if (defaults !== undefined) {
-    for (const [k, v] of Object.entries(defaults)) {
-      if (!hasEnvKey(scrubbed, k, osEnv.platform) && !hasEnvKey(strippedSettings, k, osEnv.platform)) {
-        missingDefaults[k] = v
-      }
-    }
-  }
-  const extra: Record<string, string> = {
-    ...missingDefaults,
-    ...strippedSettings,
-    ...mount.env,
-  }
-  const merged = mergeExplicitHarnessEnv(scrubbed, extra, osEnv.platform)
-  const cleaned = Object.fromEntries(
-    Object.entries(merged).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  const extra = mergeExplicitHarnessEnv(strippedSettings, mount.env, osEnv.platform)
+  const cleanExtra = Object.fromEntries(
+    Object.entries(extra).filter((entry): entry is [string, string] => entry[1] !== undefined),
   )
-  const preparedEnv = markPreparedSpawnEnv(bindExplicitSpawnEnv(cleaned, extra))
-
-  const rawArgv = mount.extraArgs !== undefined && mount.extraArgs.length > 0
-    ? [...launch.outcome.argv, ...mount.extraArgs]
-    : [...launch.outcome.argv]
-  const timeoutMs = input.timeoutMs ?? DEFAULT_LOGIN_PROBE_TIMEOUT_MS
 
   let client: Acp | undefined
   try {
-    client = await Acp.spawn({
-      argv: rawArgv,
+    const prepare = prepareProfileEngine(
+      profile,
+      configured,
+      cleanBase,
+      cleanExtra,
+      () => isolated,
+    )
+    const prepared = prepare({
       cwd,
-      autoApprove: false,
-      dialect: profile.dialect,
-      spec: profile.launch,
-      env: preparedEnv,
+      events: {},
+      ...(probeAccountId === undefined ? {} : { accountId: probeAccountId }),
+      ...(preflight.resolvedLaunch === undefined ? {} : { launch: preflight.resolvedLaunch }),
+      ...(mount.extraArgs === undefined ? {} : { extraArgs: mount.extraArgs }),
       requestTimeoutMs: timeoutMs,
+      osTarget,
+      allowExplicitLookupOverrideStrip: true,
     })
+    client = await prepared.spawn()
     const session = await client.newSession(cwd, [])
     if (session.sessionId.trim() === "") {
       throw new Error("session/new returned an empty sessionId")

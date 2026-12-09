@@ -109,6 +109,7 @@ export const providerCatalogPublicationInput = (
     harness: scope.harness,
     acpBinary: scope.acpBinary,
     authEpoch: scope.authEpoch,
+    ...(scope.accountId === undefined ? {} : { accountId: scope.accountId }),
   }
   const doc = parseCatalogEvidence(raw)
   const evidence: CatalogEvidence | undefined =
@@ -126,6 +127,7 @@ export const providerCatalogPublicationInput = (
             ...(scope.acpBinary.package === undefined ? {} : { package: scope.acpBinary.package }),
           },
           authEpoch: scope.authEpoch,
+          ...(scope.accountId === undefined ? {} : { accountId: scope.accountId }),
           cwd: scope.cwd,
           updates: doc.updates,
         }
@@ -393,6 +395,7 @@ export const projectCatalogToProviderModels = (
       harness: catalogEvidence.harness,
       ...(catalogEvidence.acpBinary === undefined ? {} : { acpBinary: catalogEvidence.acpBinary }),
       ...(catalogEvidence.authEpoch === undefined ? {} : { authEpoch: catalogEvidence.authEpoch }),
+      ...(catalogEvidence.accountId === undefined ? {} : { accountId: catalogEvidence.accountId }),
       ...(catalogScopeJoinsCwd(kind) && catalogEvidence.cwd !== undefined
         ? { cwd: catalogEvidence.cwd }
         : {}),

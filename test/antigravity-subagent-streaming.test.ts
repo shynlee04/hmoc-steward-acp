@@ -211,7 +211,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       bindingKey: (id) => `binding:${id}`,
       replay: h.replay,
       env: h.env,
-      antigravityPollMs: 20,
+      detachedChildPollMs: 20,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
 
@@ -427,7 +427,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       bindingKey: (id) => `binding:${id}`,
       replay: h.replay,
       env: h.env,
-      antigravityPollMs: 20,
+      detachedChildPollMs: 20,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
 
@@ -499,7 +499,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       bindingKey: (id) => `binding:${id}`,
       replay: h.replay,
       env: h.env,
-      antigravityPollMs: 15,
+      detachedChildPollMs: 15,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
 
@@ -703,7 +703,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       bindingKey: (id) => `binding:${id}`,
       replay: h.replay,
       env: h.env,
-      antigravityPollMs: 15,
+      detachedChildPollMs: 15,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
 
@@ -891,7 +891,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       bindingKey: (id) => `binding:${id}`,
       replay: h.replay,
       env: h.env,
-      antigravityPollMs: 15,
+      detachedChildPollMs: 15,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
 
@@ -952,7 +952,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
         cwd: "/tmp/repo",
         storage,
         foreignChildren: h.port,
-        antigravityChildPollMs: 15,
+        detachedChildPollMs: 15,
         detachedChildWatcher: createAntigravityChildWatcher,
         sessionParentage: async () => ({ kind: "root" }),
         spawnEngine: async () => { throw new Error("unused") },
@@ -1169,7 +1169,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       bindingKey: (id) => `binding:${id}`,
       replay: h.replay,
       env: h.env,
-      antigravityPollMs: 15,
+      detachedChildPollMs: 15,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
     tracker.observe(
@@ -1252,7 +1252,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       bindingKey: (id) => `binding:${id}`,
       replay: h.replay,
       env: h.env,
-      antigravityPollMs: 15,
+      detachedChildPollMs: 15,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
     for (const [callId, role, typeName] of [
@@ -1330,7 +1330,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       bindingKey: (id) => `binding:${id}`,
       replay: h.replay,
       env: h.env,
-      antigravityPollMs: 15,
+      detachedChildPollMs: 15,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
     tracker.observe(
@@ -1766,7 +1766,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       bindingKey: (id) => `binding:${id}`,
       replay: h.replay,
       env: h.env,
-      antigravityPollMs: 15,
+      detachedChildPollMs: 15,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
     for (const [callId, role, typeName] of [
@@ -1836,7 +1836,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       storage: { get: async (key) => h.storage.get(key) },
       journal: (entry) => h.journal.push(entry),
       read: h.read, persist: h.persist, bindingKey: (id) => `binding:${id}`, replay: h.replay,
-      env: h.env, antigravityPollMs: 15,
+      env: h.env, detachedChildPollMs: 15,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
     tracker.observe(
@@ -1882,7 +1882,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       storage: { get: async (key) => h.storage.get(key) },
       journal: (entry) => h.journal.push(entry),
       read: h.read, persist: h.persist, bindingKey: (id) => `binding:${id}`, replay: h.replay,
-      env: h.env, antigravityPollMs: 15,
+      env: h.env, detachedChildPollMs: 15,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
     // Initial call arrives without rawInput; batch Subagents arrives only on completed update!
@@ -1929,7 +1929,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       storage: { get: async (key) => h.storage.get(key) },
       journal: (entry) => h.journal.push(entry),
       read: h.read, persist: h.persist, bindingKey: (id) => `binding:${id}`, replay: h.replay,
-      env: h.env, antigravityPollMs: 15,
+      env: h.env, detachedChildPollMs: 15,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
 
@@ -2013,7 +2013,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       bindingKey: (id) => `binding:${id}`,
       replay: h.replay,
       env: envWithoutGeminiHome,
-      antigravityPollMs: 15,
+      detachedChildPollMs: 15,
       detachedChildWatcher: (opts) => createAntigravityChildWatcher({ ...opts, geminiHome: () => accountDir }),
     })
 
@@ -2125,7 +2125,7 @@ describe("UAT-2 parent card description <-> child session title prefix alignment
       bindingKey: (id) => `binding:${id}`,
       replay: h.replay,
       env: h.env,
-      antigravityPollMs: 15,
+      detachedChildPollMs: 15,
       detachedChildWatcher: createAntigravityChildWatcher,
     })
 

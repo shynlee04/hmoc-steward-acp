@@ -7,6 +7,7 @@ import { type NativeRoleScope, type NativePermissionRule, assertNever, decidePro
 import type { NativeDelegationDriverOptions } from "../provider-types"
 import { granularDenyDetail, releaseHostCard, userCorrectedDetail } from "./permission-outcomes"
 import { representableActionSave, representableExternalSave } from "./permission-operands"
+import { mapGet, mapHas } from "./runtime-account-maps"
 import type { FsGateReply, ProviderRuntime } from "./state"
 
 // MH-27/MH-45: the one fresh role-scope read shape both brokered paths
@@ -48,10 +49,15 @@ const fsBrokerRoleRules = async (
   }
 }
 
-const activeFsForeignSessionId = (runtime: ProviderRuntime, sessionID: string): string | undefined => {
+const activeFsForeignSessionId = (
+  runtime: ProviderRuntime,
+  sessionID: string,
+): { readonly foreignSessionId: string; readonly accountKey: string | undefined } | undefined => {
   if (runtime.closeStarted || runtime.deletedSessions.has(sessionID)) return undefined
-  for (const [foreignSessionId, live] of runtime.activeForeignTurns.entries()) {
-    if (live.nativeSessionID === sessionID && !live.signal?.aborted) return foreignSessionId
+  for (const [accountKey, foreignSessionId, live] of runtime.activeForeignTurns.scopedEntries()) {
+    if (live.nativeSessionID === sessionID && !live.signal?.aborted) {
+      return { foreignSessionId, accountKey }
+    }
   }
   return undefined
 }
@@ -59,26 +65,34 @@ const activeFsForeignSessionId = (runtime: ProviderRuntime, sessionID: string): 
 const hasLiveFsTurn = (runtime: ProviderRuntime, sessionID: string): boolean =>
   activeFsForeignSessionId(runtime, sessionID) !== undefined
 
-const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async (input: NativeFsAssertInput): Promise<void> => {
+const fsBrokerAssert = (
+  runtime: ProviderRuntime,
+  op: "read" | "write",
+  boundAccountId?: string,
+  scoped = false,
+) => async (input: NativeFsAssertInput): Promise<void> => {
   const bridge = runtime.options.permissionBridge
   if (bridge === undefined) throw new Error("permission mediation unavailable: no host permission bridge wired")
   if (!hasLiveFsTurn(runtime, input.sessionID)) {
     throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
   }
   const liveRules = await fsBrokerRoleRules(runtime.options.roleScope, input)
-  const foreignSessionId = activeFsForeignSessionId(runtime, input.sessionID)
-  if (foreignSessionId === undefined) {
+  const active = activeFsForeignSessionId(runtime, input.sessionID)
+  if (active === undefined) {
     throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
   }
+  const foreignSessionId = active.foreignSessionId
+  const noteAccountId = scoped ? boundAccountId : active.accountKey
+  const noteScoped = scoped || active.accountKey !== undefined
   if (liveRules === undefined) {
     throw Object.assign(
       new Error(`native fs mediation refused: the fresh role scope for session "${input.sessionID}" could not be resolved — the ${op} gate was refused before any host ask`),
       { _tag: "Tool.Error" },
     )
   }
-  const activeAccountId = runtime.sessionAccountIds.has(foreignSessionId)
-    ? runtime.sessionAccountIds.get(foreignSessionId)
-    : runtime.boundAccountId
+  const activeAccountId = mapHas(runtime.sessionAccountIds, foreignSessionId, noteAccountId, noteScoped)
+    ? mapGet(runtime.sessionAccountIds, foreignSessionId, noteAccountId, noteScoped)
+    : (noteScoped ? noteAccountId : runtime.boundAccountId)
   if (input.action !== "external_directory" && input.resources.length === 1) {
     const resource = input.resources[0]!
     const matchedDeny = await runtime.granularDenies.match({ harnessId: runtime.options.profile.id, projectRoot: runtime.options.cwd, accountId: activeAccountId, action: input.action, resource })
@@ -88,7 +102,7 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
     const denyEval = evaluateGranularDenyPrecedence({ rules: liveRules, action: input.action, resource, matchedDeny, platform: runtime.crossOsEnv.platform })
     if (denyEval.kind === "granular-deny") {
       const detail = granularDenyDetail(runtime, input.action, resource, "client-fs")
-      runtime.noteCollectors.get(foreignSessionId)?.(detail)
+      mapGet(runtime.noteCollectors, foreignSessionId, noteAccountId, noteScoped)?.(detail)
       throw Object.assign(new Error(detail.message), { _tag: "Tool.Error" })
     }
   }
@@ -196,7 +210,7 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
       if (result.effect === "allow") return
       if (result.corrected === true || (typeof result.feedback === "string" && result.feedback.trim() !== "")) {
         const detail = userCorrectedDetail(runtime, input.action, input.resources, "client-fs", result.feedback)
-        runtime.noteCollectors.get(foreignSessionId)?.(detail)
+        mapGet(runtime.noteCollectors, foreignSessionId, noteAccountId, noteScoped)?.(detail)
         throw Object.assign(new Error(result.feedback ?? "Permission declined with feedback"), {
           _tag: "Permission.CorrectedError",
           ...(result.feedback === undefined ? {} : { feedback: result.feedback }),
@@ -229,14 +243,26 @@ const fsBrokerAssert = (runtime: ProviderRuntime, op: "read" | "write") => async
   }
 }
 
-export const fsAssertFor = (runtime: ProviderRuntime, op: "read" | "write"): ((input: NativeFsAssertInput) => Promise<void>) =>
+export const fsAssertFor = (
+  runtime: ProviderRuntime,
+  op: "read" | "write",
+  accountId?: string,
+  scoped = accountId !== undefined,
+): ((input: NativeFsAssertInput) => Promise<void>) =>
   runtime.options.permissionBridge === undefined
-    ? runtime.options.assertPermission ?? fsBrokerAssert(runtime, op)
-    : fsBrokerAssert(runtime, op)
+    ? runtime.options.assertPermission ?? fsBrokerAssert(runtime, op, accountId, scoped)
+    : fsBrokerAssert(runtime, op, accountId, scoped)
 
-export const resolveFsLiveTurn = (runtime: ProviderRuntime, foreignSessionId: string): NativeLiveTurn | undefined => {
-  const routed = runtime.subagentSessionToParent.get(foreignSessionId)?.parentForeignSessionId ?? foreignSessionId
-  return runtime.activeForeignTurns.get(routed)
+export const resolveFsLiveTurn = (
+  runtime: ProviderRuntime,
+  foreignSessionId: string,
+  accountId?: string,
+  scoped = accountId !== undefined,
+): NativeLiveTurn | undefined => {
+  const routed =
+    mapGet(runtime.subagentSessionToParent, foreignSessionId, accountId, scoped)?.parentForeignSessionId ??
+    foreignSessionId
+  return mapGet(runtime.activeForeignTurns, routed, accountId, scoped)
 }
 
 export const releaseFsWaiters = (runtime: ProviderRuntime, childSessionID?: string): void => {

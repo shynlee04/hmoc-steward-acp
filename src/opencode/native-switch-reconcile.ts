@@ -23,6 +23,7 @@ export interface SwitchBinding {
   readonly harness: string
   readonly foreignSessionID: string
   readonly childSessionID: string
+  readonly accountId?: string
   readonly creationTransportRef?: string
   readonly quotaFailover?: { readonly from: string; readonly to: string }
   readonly creationCatalog?: {
@@ -63,8 +64,8 @@ export const createPendingSwitchReconcile = (deps: {
   readonly profile: HarnessProfile
   readonly journal: (entry: Record<string, unknown>) => void
   readonly removeRow: (key: string) => Promise<void>
-  readonly claimForeignBinding: (foreignSessionID: string, childSessionID: string) => void
-  readonly evictForeignBinding: (foreignSessionID: string, childSessionID: string) => void
+  readonly claimForeignBinding: (foreignSessionID: string, childSessionID: string, accountId?: string) => void
+  readonly evictForeignBinding: (foreignSessionID: string, childSessionID: string, accountId?: string) => void
 }) => {
   return async <B extends SwitchCandidateBinding>(input: {
     readonly childSessionID: string
@@ -135,12 +136,12 @@ export const createPendingSwitchReconcile = (deps: {
       await input.persistCanonical(input.canonicalKey, candidate)
       await deps.removeRow(input.pendingSwitchKey).catch(() => { })
       if (bound.foreignSessionID !== candidate.foreignSessionID) {
-        deps.evictForeignBinding(bound.foreignSessionID, input.childSessionID)
+        deps.evictForeignBinding(bound.foreignSessionID, input.childSessionID, bound.accountId)
       }
-      deps.claimForeignBinding(candidate.foreignSessionID, input.childSessionID)
+      deps.claimForeignBinding(candidate.foreignSessionID, input.childSessionID, candidate.accountId)
       return { kind: "resolved", bound: candidate }
     }
-    deps.evictForeignBinding(candidate.foreignSessionID, input.childSessionID)
+    deps.evictForeignBinding(candidate.foreignSessionID, input.childSessionID, candidate.accountId)
     deps.journal({ event: "discarded-switch-candidate", session: input.childSessionID, foreignSession: candidate.foreignSessionID })
     await deps.removeRow(input.pendingSwitchKey).catch(() => { })
     return { kind: "resolved", bound }

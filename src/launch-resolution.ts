@@ -169,11 +169,22 @@ export const declaredFallbackTargets = (
   target?: ExecutableTarget,
 ): readonly string[] => {
   const ctx = ctxFor(env, target)
-  if (command !== spec.defaultCommand || resolveEnvOverride(spec, env, ctx.platform) !== undefined) {
+  const isVariantCommand =
+    command !== spec.defaultCommand &&
+    spec.variantCommand !== undefined &&
+    (command === spec.variantCommand("cli") || command === spec.variantCommand("language-server"))
+  if ((command !== spec.defaultCommand && !isVariantCommand) || resolveEnvOverride(spec, env, ctx.platform) !== undefined) {
     return []
   }
-  const homeTargets = spec.homeFallback === undefined ? [] : expandFallbackCandidates(spec.homeFallback, ctx)
-  const managedTarget = effectiveManagedInstall(spec, env, ctx)
+  const fallbackSpecs = isVariantCommand
+    ? (spec.homeFallback ?? []).filter((entry) => {
+        const leaf = entry.relPath.split(/[\\/]/).pop()?.toLowerCase() ?? ""
+        const cmdLower = command.toLowerCase()
+        return leaf === cmdLower || leaf.startsWith(`${cmdLower}.`)
+      })
+    : (spec.homeFallback ?? [])
+  const homeTargets = fallbackSpecs.length === 0 ? [] : expandFallbackCandidates(fallbackSpecs, ctx)
+  const managedTarget = command === spec.defaultCommand ? effectiveManagedInstall(spec, env, ctx) : undefined
   return managedTarget === undefined || homeTargets.includes(managedTarget)
     ? homeTargets
     : [...homeTargets, managedTarget]
@@ -267,11 +278,12 @@ export interface LaunchSpec {
     readonly binary: string
     readonly members: readonly ArtifactMember[]
   } | undefined
-  readonly argv: (bin: string, discovered?: string) => readonly string[]
+  readonly argv: (bin: string, discovered?: string, targetPlatform?: string) => readonly string[]
   readonly variantArgv?: (
     bin: string,
     runtimeVariant: "cli" | "language-server" | undefined,
     discovered?: string,
+    targetPlatform?: string,
   ) => readonly string[]
 }
 
@@ -553,8 +565,8 @@ export const resolveLaunch = (
       artifactDependencies: (selected) => spec.artifactDependencies?.(realPathOf(selected, ctx, target?.io) ?? selected) ?? [],
     }, target?.io)
     const baseArgv = spec.variantArgv !== undefined
-      ? spec.variantArgv(executable, configured.runtimeVariant, probe.resolved)
-      : spec.argv(executable, probe.resolved)
+      ? spec.variantArgv(executable, configured.runtimeVariant, probe.resolved, ctx.platform)
+      : spec.argv(executable, probe.resolved, ctx.platform)
     const finalArgv = configured.extraArgs !== undefined && configured.extraArgs.length > 0
       ? [...baseArgv, ...configured.extraArgs]
       : baseArgv

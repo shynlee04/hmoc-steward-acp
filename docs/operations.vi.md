@@ -1,9 +1,9 @@
 # Hướng dẫn vận hành (Operations)
 
 > [!NOTE]
-> English is canonical ([operations.md](./operations.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.7.4`.
+> English is canonical ([operations.md](./operations.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.7.5`.
 
-Tài liệu này mô tả hành vi vận hành hằng ngày của `hmoc-steward-acp`: những thành phần đăng ký lúc nạp plugin, cách khám phá danh mục chi phối việc chọn model, cách phiên con chạy và hủy, cơ chế OpenCode kiểm soát quyền và lưu **Allow always** theo dự án, và cách phiên duy trì liên tục qua compaction và khởi động lại. Tài liệu cho `0.7.4`.
+Tài liệu này mô tả hành vi vận hành hằng ngày của `hmoc-steward-acp`: những thành phần đăng ký lúc nạp plugin, cách khám phá danh mục chi phối việc chọn model, cách phiên con chạy và hủy, cơ chế OpenCode kiểm soát quyền và lưu **Allow always** theo dự án, và cách phiên duy trì liên tục qua compaction và khởi động lại. Tài liệu cho `0.7.5`.
 
 ## 1. Thành phần đăng ký khi nạp plugin
 
@@ -32,7 +32,7 @@ Tham chiếu model có dạng `provider/model` hoặc `provider/model#variant`. 
 ## 3. Phiên con, tiếp tục và hủy lượt
 
 - **Tạo phiên con.** Gọi công cụ `subagent` tích hợp với `agent: "devin-delegate"`, `"antigravity-delegate"`, `"claude-acp-delegate"`, `"cursor-delegate"`, hoặc `"github-copilot-delegate"` sẽ tạo một phiên con OpenCode thật. Truyền `model` để ghim model đã công bố, hoặc bỏ trống để giữ mặc định của phiên ngoại lai.
-- **Chạy song song trên OpenCode `2.4.6`.** Các phiên con `subagent` chạy bất đồng bộ, trả `sessionID` ngay và thông báo cho phiên cha khi hoàn tất để nhiều tác vụ độc lập chạy đồng thời.
+- **Chạy song song trên OpenCode `2.5.0`.** Các phiên con `subagent` chạy bất đồng bộ, trả `sessionID` ngay và thông báo cho phiên cha khi hoàn tất để nhiều tác vụ độc lập chạy đồng thời.
 - **Quyền sở hữu lượt và hàng đợi prompt.** Lượt đang chạy tách biệt với binding lưu bền vững; lệnh bổ sung giữa lượt được xếp hàng mượt đến khi lượt hiện tại tất toán, và chuyển Harness hoặc provider gốc sẽ dọn cache driver cũ.
 - **Tiếp tục phiên con.** Truyền `sessionID` của phiên con để nối lại hội thoại. Cùng tài khoản: driver gắn lại quỹ đạo ngoại lai hiện có qua `session/load` khi được hỗ trợ, hoặc `session/resume` khi Harness ưu tiên resume; nếu không hỗ trợ cả hai, binding dừng kèm lỗi rõ ràng thay vì tự mở phiên thay thế. Khi **tài khoản đang hoạt động thay đổi**: việc tiếp tục luân chuyển có chủ đích — một quỹ đạo ngoại lai mới được gieo từ lịch sử OpenCode dưới tài khoản mới, còn binding cũ được lưu vào hồ sơ switched-out (kể cả khi binding cũ bị gián đoạn do crash). Binding bị gián đoạn dưới **cùng** tài khoản sẽ tạm dừng rõ ràng kèm lý do có tên. Lượt chạy vẫn đang diễn ra dưới tài khoản cũ không bao giờ bị chuyển tài khoản làm gián đoạn — admission mới trong lúc lượt đó chạy sẽ bị từ chối kèm thông báo chờ tất toán.
 - **Hủy lượt.** Hủy lượt ở phiên cha hoặc phiên con gửi `session/cancel` tới phiên ngoại lai và chờ tất toán trước khi giải phóng khóa lượt.

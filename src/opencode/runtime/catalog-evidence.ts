@@ -14,6 +14,7 @@ import {
 import type { ForeignCurrentClaim } from "../../continuation-provenance"
 import type { CanonicalHarnessSession } from "../provider-types"
 import { journal } from "./journal"
+import { accountKeyOf, mapGet, mapHas } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 import { catalogEvidenceLocks } from "../../core/scoped-lock"
 
@@ -66,6 +67,7 @@ const persistEvidenceRow = async (runtime: ProviderRuntime, row: CatalogEvidence
         harness: prev.harness,
         ...(prev.acpBinary === undefined ? {} : { acpBinary: prev.acpBinary }),
         ...(prev.authEpoch === undefined ? {} : { authEpoch: prev.authEpoch }),
+        ...(prev.accountId === undefined ? {} : { accountId: prev.accountId }),
         ...(prev.cwd === undefined ? {} : { cwd: prev.cwd }),
       }
     // Recovering from a prior signed-out lockout on the same binary + cwd
@@ -85,6 +87,7 @@ const persistEvidenceRow = async (runtime: ProviderRuntime, row: CatalogEvidence
       ? {
         ...docScope,
         authEpoch: row.authEpoch,
+        ...(row.accountId === undefined ? {} : { accountId: row.accountId }),
       }
       : docScope
     const inDocScope = (entry: CatalogEvidenceObservation): boolean =>
@@ -101,11 +104,13 @@ const persistEvidenceRow = async (runtime: ProviderRuntime, row: CatalogEvidence
     const sessionAuthVerified = scopedUpdates.length > 0 ? freshest.sessionAuthVerified : (freshest.sessionAuthVerified ?? prev?.sessionAuthVerified)
     const catalog = scopedUpdates.length > 0 ? freshest.model?.catalog : (freshest.model?.catalog ?? prev?.catalog)
     const docAuthEpoch = sameBinaryCwdEpochAdvance ? row.authEpoch : prev?.authEpoch
+    const docAccountId = sameBinaryCwdEpochAdvance ? (row.accountId ?? prev?.accountId) : prev?.accountId
     const doc: CatalogEvidence = {
       v: 1,
       harness: runtime.evidenceHarness,
       ...(prev?.acpBinary === undefined ? {} : { acpBinary: prev.acpBinary }),
       ...(docAuthEpoch === undefined ? {} : { authEpoch: docAuthEpoch }),
+      ...(docAccountId === undefined ? {} : { accountId: docAccountId }),
       ...(prev?.cwd === undefined ? {} : { cwd: prev.cwd }),
       ...(scopeMatches
         ? {
@@ -177,6 +182,8 @@ export const recordCatalogObservation = (
   childSessionID: string | undefined,
   carrier: Pick<LoadSessionResult, "configOptions" | "vendorCatalog" | "vendorCatalogStatus">,
   observedAt: string,
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): void => {
   const { configOptions, vendorCatalog, vendorCatalogStatus } = carrier
   if (vendorCatalogStatus === "malformed") {
@@ -188,6 +195,13 @@ export const recordCatalogObservation = (
   const model = extractCatalogFacetEvidence(findCatalogFacet(configOptions, "model"))
   const thinking = extractCatalogFacetEvidence(findCatalogFacet(configOptions, "effort", runtime.options.profile))
   const permissions = extractCatalogFacetEvidence(findCatalogFacet(configOptions, "permissions", runtime.options.profile))
+  const owningSlot = runtime.enginePool.slotForForeign(foreignSessionID, scoped ? accountKeyOf(accountId) : undefined)
+  const resolvedAccountId = scoped
+    ? accountId
+    : (owningSlot?.accountId ??
+      (mapHas(runtime.sessionAccountIds, foreignSessionID)
+        ? mapGet(runtime.sessionAccountIds, foreignSessionID)
+        : runtime.boundAccountId))
   writeEvidenceRow(runtime, {
     source,
     observedAt,
@@ -195,11 +209,11 @@ export const recordCatalogObservation = (
     ...(childSessionID === undefined ? {} : { childSessionID }),
     // Per-row scope (MH-28 S-2/P-5): the harness this driver owns, the
     // binary the OBSERVING engine was actually spawned against, the auth
-    // epoch that engine bound at, and this lane's cwd — the full scope
-    // the reader partitions the tail on, never a doc-inherited claim.
+    // epoch that engine bound at, the resolved account, and this lane's cwd.
     harness: runtime.evidenceHarness,
     ...(session?.provenance === undefined ? {} : { acpBinary: session.provenance }),
-    authEpoch: runtime.enginePool.slotForForeign(foreignSessionID)?.boundAuthEpoch ?? runtime.boundAuthEpoch,
+    authEpoch: owningSlot?.boundAuthEpoch ?? runtime.boundAuthEpoch,
+    accountId: resolvedAccountId ?? "default",
     cwd: runtime.options.cwd,
     ...(model === undefined ? {} : { model }),
     ...(thinking === undefined ? {} : { thinking }),
@@ -215,12 +229,24 @@ export const recordCatalogObservation = (
 // id's rows attribute only to the child that wrote them (unattributed
 // legacy rows stay admissible), and skipping pre-write `session/new`
 // rows when creation writes ran via RPC response only (`postWriteOnly`).
-export const latestEvidenceClaim = async (runtime: ProviderRuntime, foreignSessionID: string, postWriteOnly: boolean, childSessionID: string): Promise<ForeignCurrentClaim | undefined> => {
+export const latestEvidenceClaim = async (
+  runtime: ProviderRuntime,
+  foreignSessionID: string,
+  postWriteOnly: boolean,
+  childSessionID: string,
+  accountId?: string,
+  scoped = accountId !== undefined,
+): Promise<ForeignCurrentClaim | undefined> => {
   const doc = parseCatalogEvidence(await runtime.options.storage.get(catalogEvidenceKey(runtime.options.profile.id)).catch(() => undefined))
   if (doc === undefined) return undefined
-  const owningSlot = runtime.enginePool.slotForForeign(foreignSessionID) ?? runtime.enginePool.currentSlot()
+  const effectiveScoped = scoped || runtime.childAccountIds.has(childSessionID)
+  const effectiveAccountId = scoped ? accountId : runtime.childAccountIds.get(childSessionID)
+  const owningSlot =
+    runtime.enginePool.slotForForeign(foreignSessionID, effectiveScoped ? accountKeyOf(effectiveAccountId) : undefined) ??
+    (effectiveScoped ? runtime.enginePool.peekSlot(effectiveAccountId) : runtime.enginePool.currentSlot())
   const acpBinary = owningSlot?.session?.provenance ?? doc.acpBinary
   const authEpoch = owningSlot?.session !== undefined ? owningSlot.boundAuthEpoch : (doc.authEpoch ?? runtime.knownAuthEpoch)
+  const expectedAccountId = effectiveScoped ? (effectiveAccountId ?? "default") : (owningSlot?.accountId ?? "default")
   const inScopeRows = doc.updates.filter(
     (row) =>
       row.foreignSessionID === foreignSessionID &&
@@ -234,6 +260,7 @@ export const latestEvidenceClaim = async (runtime: ProviderRuntime, foreignSessi
         cwd: runtime.options.cwd,
         ...(acpBinary === undefined ? {} : { acpBinary }),
         authEpoch,
+        accountId: expectedAccountId,
       }),
   )
   const freshest = freshestCatalogFacetEvidence(inScopeRows)

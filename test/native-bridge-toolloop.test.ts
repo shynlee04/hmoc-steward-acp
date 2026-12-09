@@ -736,7 +736,7 @@ const seededBridgeCall = (
   model?: string,
 ): LanguageModelV3CallOptions => ({
   prompt,
-  headers: { ...driverHeaders(DRIVER_CHILD), ...(model === undefined ? {} : { "x-devin-model-id": model }) },
+  headers: { ...driverHeaders(DRIVER_CHILD), ...(model === undefined ? {} : { "x-steward-model-id": model }) },
   providerOptions: { "devin": { [NATIVE_CONSUMED_KEY]: stamp } } as never,
 })
 

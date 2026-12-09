@@ -22,7 +22,8 @@ import type { HarnessProfile } from "../../harness-profile"
 import type { CanonicalHarnessSession, NativeCreationLaunch, OwnedTrajectoryBinding } from "../provider-types"
 import type { EnginePoolSlot } from "./engine-pool"
 import { journal } from "./journal"
-import type { ProviderRuntime } from "./state"
+import { accountKeyOf, mapGet, mapHas } from "./runtime-account-maps"
+import { resolveFsTakeoverEvidence, type ProviderRuntime } from "./state"
 
 // MH-27: the serving-engine recheck can refuse the same scope after engine
 // coalescing. It is thrown before any foreign call, so it surfaces exactly
@@ -171,8 +172,8 @@ export const resolvePinnedArtifactLaunch = (
   if (pin === undefined || pin.harness !== runtime.options.profile.id) return undefined
   let artifact = pin.acpBinary
   const spec = runtime.options.profile.launch
+  const platform = resolveCrossOsEnv().platform
   if (runtime.options.prepareEngine !== undefined) {
-    const platform = resolveCrossOsEnv().platform
     const resolvedLinkRealpath = safeRealPathOf(pin.acpBinary.path)
     if (
       resolvedLinkRealpath !== undefined &&
@@ -219,8 +220,8 @@ export const resolvePinnedArtifactLaunch = (
     }
   }
   const baseArgv = spec.variantArgv !== undefined
-    ? spec.variantArgv(artifact.realpath, undefined, artifact.path)
-    : spec.argv(artifact.realpath, artifact.path)
+    ? spec.variantArgv(artifact.realpath, undefined, artifact.path, platform)
+    : spec.argv(artifact.realpath, artifact.path, platform)
   // The pin's package is authoritative on cold restart: variant-agnostic
   // argv reconstruction would otherwise relaunch the default variant's
   // package through the same runner (e.g. Copilot CLI for an LS pin).
@@ -277,15 +278,32 @@ export const isSlotBusy = (
   slot: EnginePoolSlot,
   ignoreAdmittingChildSessionID?: string,
 ): boolean => {
-  for (const [foreignId] of runtime.activeForeignTurns.entries()) {
-    const ownerSlot = runtime.enginePool.slotForForeign(foreignId)
-    if (ownerSlot === slot || (ownerSlot === undefined && runtime.sessionAccountIds.get(foreignId) === slot.accountId)) {
+  for (const [entryKey, foreignId] of runtime.activeForeignTurns.scopedEntries()) {
+    const ownerSlot = runtime.enginePool.slotForForeign(foreignId, entryKey)
+    if (
+      ownerSlot === slot ||
+      (ownerSlot === undefined &&
+        (entryKey !== undefined
+          ? entryKey === slot.accountKey
+          : mapHas(runtime.sessionAccountIds, foreignId)
+            ? mapGet(runtime.sessionAccountIds, foreignId) === slot.accountId
+            : runtime.enginePool.liveSlots().length <= 1))
+    ) {
       return true
     }
   }
   for (const pending of runtime.pendingByRequest.values()) {
-    const ownerSlot = runtime.enginePool.slotForForeign(pending.foreignSessionID)
-    if (ownerSlot === slot || (ownerSlot === undefined && runtime.sessionAccountIds.get(pending.foreignSessionID) === slot.accountId)) {
+    const ownerSlot = runtime.enginePool.slotForForeign(
+      pending.foreignSessionID,
+      pending.scoped ? accountKeyOf(pending.accountId) : undefined,
+    )
+    if (
+      ownerSlot === slot ||
+      (ownerSlot === undefined &&
+        (pending.scoped
+          ? accountKeyOf(pending.accountId) === slot.accountKey
+          : mapGet(runtime.sessionAccountIds, pending.foreignSessionID) === slot.accountId))
+    ) {
       return true
     }
   }
@@ -323,8 +341,9 @@ export const resolveAdmissionCoverage = (
     (slot.pendingAuthRecycle || slot.boundAuthEpoch < runtime.knownAuthEpoch || pinnedArtifactMismatch) &&
     canRecycle
   const reusableEngine = slot?.session !== undefined && slot.session.alive && !willRecycleEngine ? slot.session : undefined
+  const fsTakeoverEvidence = resolveFsTakeoverEvidence(runtime)
   if (reusableEngine !== undefined) {
-    if (runtime.options.prepareEngine !== undefined || runtime.options.fsTakeoverEvidence !== undefined) {
+    if (runtime.options.prepareEngine !== undefined || fsTakeoverEvidence !== undefined) {
       return {
         effectiveCoverage: resolveLiveEngineFsCoverage(
           runtime.options.profile,
@@ -335,7 +354,7 @@ export const resolveAdmissionCoverage = (
           {
             events: runtime.events,
             hostPermissionAssertAvailable: runtime.fsCapable,
-            ...(runtime.options.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: runtime.options.fsTakeoverEvidence }),
+            ...(fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence }),
           },
         ),
       }
@@ -351,7 +370,7 @@ export const resolveAdmissionCoverage = (
         ...(requestedAccountId === undefined ? {} : { accountId: requestedAccountId }),
         ...(pinnedLaunch === undefined ? {} : { launch: pinnedLaunch }),
         hostPermissionAssertAvailable: runtime.fsCapable,
-        ...(runtime.options.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: runtime.options.fsTakeoverEvidence }),
+        ...(fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence }),
       })
       return {
         preparedLaunch,
@@ -386,7 +405,8 @@ export const verifyServingEngineCoverage = (
   coverageOf: (coverage: NativeForeignCoverage | undefined) => NativeForeignCoverage | undefined,
   parentage?: "child" | "root" | "unknown",
 ): void => {
-  if (runtime.options.prepareEngine === undefined && runtime.options.fsTakeoverEvidence === undefined) return
+  const fsTakeoverEvidence = resolveFsTakeoverEvidence(runtime)
+  if (runtime.options.prepareEngine === undefined && fsTakeoverEvidence === undefined) return
   const servingCoverage = coverageOf(
     resolveLiveEngineFsCoverage(
       runtime.options.profile,
@@ -397,7 +417,7 @@ export const verifyServingEngineCoverage = (
       {
         events: runtime.events,
         hostPermissionAssertAvailable: runtime.fsCapable,
-        ...(runtime.options.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: runtime.options.fsTakeoverEvidence }),
+        ...(fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence }),
       },
     ),
   )

@@ -31,6 +31,7 @@ import {
 import { activePermissionTurn, pinnedAskId, settleRequest, gateIdFor } from "./permission-requests"
 import { resolveVerifiedSubagentScope, type SubagentPermissionTarget } from "./permission-router"
 import { readFreshRoleScope } from "./permissions-fs"
+import { mapGet, mapHas } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 import { stat } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -90,12 +91,16 @@ const planGates = async (
   runtime: ProviderRuntime,
   request: PermissionRequestParams,
   liveRules: readonly NativePermissionRule[] = [],
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): Promise<GatePlanResult> => {
   const env = resolveCrossOsEnv()
   const dialect = runtime.options.profile.dialect
-  const routedSessionId = runtime.subagentSessionToParent.get(request.sessionId)?.parentForeignSessionId ?? request.sessionId
+  const routedSessionId =
+    mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)?.parentForeignSessionId ??
+    request.sessionId
   const toolCallHint = typeof request.toolCall?.toolCallId === "string"
-    ? runtime.toolCallHints.get(routedSessionId)?.get(request.toolCall.toolCallId)
+    ? mapGet(runtime.toolCallHints, routedSessionId, accountId, scoped)?.get(request.toolCall.toolCallId)
     : undefined
   const directName = typeof request.toolCall?.name === "string" && request.toolCall.name.trim() !== ""
     ? request.toolCall.name
@@ -214,16 +219,18 @@ export const runGates = (
     const optionId = option.optionId ?? option.id
     return [{ ...(optionId === undefined ? {} : { optionId }), ...warning }]
   })
+  const accountId = runtime.childAccountIds.get(childSessionID)
+  const scoped = runtime.childAccountIds.has(childSessionID)
   const routedSessionId =
     subagentTarget?.parentForeignSessionId ??
-    runtime.subagentSessionToParent.get(request.sessionId)?.parentForeignSessionId ??
+    mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)?.parentForeignSessionId ??
     request.sessionId
   const isTurnLive = (): boolean => {
     if (runtime.closeStarted) return false
     if (subagentTarget !== undefined) {
-      return !subagentTarget.route.abortController.signal.aborted && runtime.permissionRouter.isRouteActive(subagentTarget.subagentSessionId)
+      return !subagentTarget.route.abortController.signal.aborted && runtime.permissionRouter.isRouteActive(subagentTarget.subagentSessionId, accountId, scoped)
     }
-    return activePermissionTurn(runtime, routedSessionId, childSessionID, turnId) !== undefined
+    return activePermissionTurn(runtime, routedSessionId, childSessionID, turnId, accountId, scoped) !== undefined
   }
   const stopIfTurnDisarmed = (): boolean => {
     if (isTurnLive()) return false
@@ -286,7 +293,7 @@ export const runGates = (
         }
       }
       const liveRules: readonly NativePermissionRule[] = scope.kind === "resolved" ? scope.rules : []
-      const planned = await planGates(runtime, request, liveRules)
+      const planned = await planGates(runtime, request, liveRules, accountId, scoped)
       if (stopIfTurnDisarmed()) return
       if (planned.kind === "refused") {
         const detail = malformedOperandDetail(runtime, toolCall, planned.detail)
@@ -305,9 +312,9 @@ export const runGates = (
         }
       }
       let allGatesExplicitAlways = plan.length > 0
-      const activeAccountId = runtime.sessionAccountIds.has(routedSessionId)
-        ? runtime.sessionAccountIds.get(routedSessionId)
-        : runtime.boundAccountId
+      const activeAccountId = mapHas(runtime.sessionAccountIds, routedSessionId, accountId, scoped)
+        ? mapGet(runtime.sessionAccountIds, routedSessionId, accountId, scoped)
+        : (scoped ? accountId : runtime.boundAccountId)
       for (const gate of plan) {
         if (stopIfTurnDisarmed()) return
         const pending = runtime.pendingByRequest.get(key)

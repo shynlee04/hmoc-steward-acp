@@ -15,6 +15,7 @@ import { settleRequest } from "./runtime/permission-requests"
 import { handleHostPermissionReply } from "./runtime/permission-router"
 import { releaseFsWaiters } from "./runtime/permissions-fs"
 export { isLiteralWildcardSafe } from "./runtime/permission-operands"
+import { mapGet } from "./runtime/runtime-account-maps"
 import {
   createSessionOwnershipRegistry,
   normalizeSteerSelection,
@@ -174,14 +175,14 @@ export const createNativeDelegationDriver = (
       ) {
         return true
       }
-      for (const [foreignID, turn] of runtime.activeForeignTurns.entries()) {
-        if (turn.nativeSessionID === childSessionID && runtime.subagentsByForeign.get(foreignID)?.hasActiveForegroundSubagents?.() === true) {
+      for (const [entryKey, foreignID, turn] of runtime.activeForeignTurns.scopedEntries()) {
+        if (turn.nativeSessionID === childSessionID && mapGet(runtime.subagentsByForeign, foreignID, entryKey, entryKey !== undefined)?.hasActiveForegroundSubagents?.() === true) {
           return true
         }
       }
       if (runtime.inFlight.has(childSessionID)) {
-        for (const [foreignID, mappedChildID] of runtime.foreignToChild.entries()) {
-          if (mappedChildID === childSessionID && runtime.subagentsByForeign.get(foreignID)?.hasActiveForegroundSubagents?.() === true) {
+        for (const [entryKey, foreignID, mappedChildID] of runtime.foreignToChild.scopedEntries()) {
+          if (mappedChildID === childSessionID && mapGet(runtime.subagentsByForeign, foreignID, entryKey, entryKey !== undefined)?.hasActiveForegroundSubagents?.() === true) {
             return true
           }
         }
@@ -267,8 +268,13 @@ export const serializeChildSteer = async (
       ? eligibility.read.binding.foreignSessionID
       : [...runtime.foreignToChild.entries()].find(([, childID]) => childID === childSessionID)?.[0]
     const bound = eligibility.read.kind === "ok" ? eligibility.read.binding : undefined
+    const boundOwned = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
     const boundEffectiveModel =
-      (foreignID === undefined ? undefined : runtime.sessionCatalogs.get(foreignID)?.model?.currentValue) ??
+      (foreignID === undefined
+        ? undefined
+        : (boundOwned !== undefined
+            ? runtime.sessionCatalogs.getFor(boundOwned.accountId, foreignID)
+            : mapGet(runtime.sessionCatalogs, foreignID, runtime.childAccountIds.get(childSessionID), runtime.childAccountIds.has(childSessionID)))?.model?.currentValue) ??
       (bound !== undefined && isOwnedTrajectoryBinding(bound)
         ? (currentSettingsView(bound).creationApplied?.model ?? bound.creationCatalog?.model)
         : undefined)
@@ -435,10 +441,10 @@ export const syncInPlaceCompactionBarrier = async (
     }
     if (skipped) return false
   }
-  let synced = runtime.syncedInPlaceBarriers.get(read.binding.foreignSessionID)
+  let synced = runtime.syncedInPlaceBarriers.getFor(read.binding.accountId, read.binding.foreignSessionID)
   if (synced === undefined) {
     synced = new Set()
-    runtime.syncedInPlaceBarriers.set(read.binding.foreignSessionID, synced)
+    runtime.syncedInPlaceBarriers.setFor(read.binding.accountId, read.binding.foreignSessionID, synced)
   }
   synced.add(barrierID)
   return true

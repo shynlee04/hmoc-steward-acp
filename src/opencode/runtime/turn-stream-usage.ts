@@ -89,7 +89,7 @@ export const createUsageBoundTracker = (
     if (size === undefined) return
     const view = currentSettingsView(sent)
     const model =
-      runtime.sessionCatalogs.get(view.foreignSessionID)?.model?.currentValue ??
+      runtime.sessionCatalogs.getFor(sent.accountId, view.foreignSessionID)?.model?.currentValue ??
       view.creationApplied?.model
     clearTimer()
     pending = { update, sent, childSessionID, size, model }

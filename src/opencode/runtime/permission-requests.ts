@@ -22,6 +22,7 @@ import {
   type NativeAskSettlement,
 } from "./permission-outcomes"
 import { releaseFsWaiters } from "./permissions-fs"
+import { accountKeyOf, foreignAttachmentKey, mapDelete, mapGet, mapSet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
 export const requestKeyFor = (request: PermissionRequestParams): string =>
@@ -81,9 +82,12 @@ export const activePermissionTurn = (
   foreignSessionID: string,
   childSessionID: string,
   expectedTurnId?: string,
+  accountId?: string,
+  scoped = accountId !== undefined || runtime.childAccountIds.has(childSessionID),
 ): NativeLiveTurn | undefined => {
   if (runtime.closeStarted) return undefined
-  const live = runtime.activeForeignTurns.get(foreignSessionID)
+  const effectiveAccountId = accountId !== undefined ? accountId : runtime.childAccountIds.get(childSessionID)
+  const live = mapGet(runtime.activeForeignTurns, foreignSessionID, effectiveAccountId, scoped)
   if (live === undefined || live.nativeSessionID !== childSessionID) return undefined
   if (live.signal?.aborted) return undefined
   if (expectedTurnId !== undefined && String(live.turnId) !== expectedTurnId) return undefined
@@ -94,10 +98,17 @@ export const clearTurnSettledAsks = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
   turnId?: string,
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): void => {
-  for (const [key, entry] of [...runtime.settledAsks.entries()]) {
-    if (entry.foreignSessionID === foreignSessionID && (turnId === undefined || entry.turnId === turnId)) {
-      runtime.settledAsks.delete(key)
+  const targetKey = scoped ? accountKeyOf(accountId) : undefined
+  for (const [entryKey, key, entry] of runtime.settledAsks.scopedEntries()) {
+    if (
+      entry.foreignSessionID === foreignSessionID &&
+      (turnId === undefined || entry.turnId === turnId) &&
+      (!scoped || entryKey === undefined || entryKey === targetKey)
+    ) {
+      mapDelete(runtime.settledAsks, key, entryKey, entryKey !== undefined)
     }
   }
   if (turnId !== undefined) {
@@ -117,15 +128,21 @@ export const settleRequest = (runtime: ProviderRuntime, key: string, reply: "onc
   }
   for (const waiter of pending.gateWaiters.values()) waiter({ reply: "reject", source: "policy" })
   const toolCall = pending.toolCall
-  surfaceOutcomeNote(runtime, key, `${pending.turnId}:${pending.identity}`, pending.foreignSessionID, detail)
-  runtime.settledAsks.set(key, {
-    foreignSessionID: pending.foreignSessionID,
-    turnId: pending.turnId,
-    toolCall,
-    identity: pending.identity,
-    reply,
-    ...(detail === undefined ? {} : { detail }),
-  })
+  surfaceOutcomeNote(runtime, key, `${pending.turnId}:${pending.identity}`, pending.foreignSessionID, detail, pending.accountId, pending.scoped)
+  mapSet(
+    runtime.settledAsks,
+    key,
+    {
+      foreignSessionID: pending.foreignSessionID,
+      turnId: pending.turnId,
+      toolCall,
+      identity: pending.identity,
+      reply,
+      ...(detail === undefined ? {} : { detail }),
+    },
+    pending.accountId,
+    pending.scoped,
+  )
   journal(runtime, { event: "settled", askId: pinnedAskId(key), toolCall, reply, ...(detail === undefined ? {} : { reason: detail.reason }) })
   for (const waiter of pending.waiters) waiter({ reply, ...(detail === undefined ? {} : { detail }) })
   settleIdle(runtime)
@@ -137,17 +154,24 @@ export const cancelTurnPermissions = (runtime: ProviderRuntime, foreignSessionID
       settleRequest(runtime, key, "reject", turnCancelledDetail(runtime, pending.toolCall))
     }
   }
-  clearTurnSettledAsks(runtime, foreignSessionID, turnId)
+  clearTurnSettledAsks(runtime, foreignSessionID, turnId, runtime.childAccountIds.get(childSessionID), runtime.childAccountIds.has(childSessionID))
   releaseFsWaiters(runtime, childSessionID)
 }
 
-export const bridgePermission = async (runtime: ProviderRuntime, request: PermissionRequestParams, reGated = false): Promise<unknown> => {
+export const bridgePermission = async (
+  runtime: ProviderRuntime,
+  request: PermissionRequestParams,
+  accountId?: string,
+  scoped = accountId !== undefined,
+  reGated = false,
+): Promise<unknown> => {
   const bridge = runtime.options.permissionBridge
-  const key = requestKeyFor(request)
+  const rawKey = requestKeyFor(request)
+  const key = scoped ? foreignAttachmentKey(accountKeyOf(accountId), rawKey) : rawKey
   const identity = askIdentityFor(request)
-  const askId = pinnedAskId(key)
+  const askId = pinnedAskId(rawKey)
   const toolCall = bindingText(request.toolCall?.toolCallId) ?? ""
-  const target = await runtime.permissionRouter.resolveTarget(request.sessionId)
+  const target = await runtime.permissionRouter.resolveTarget(request.sessionId, accountId, scoped)
   if (target.kind === "orphan") {
     journal(runtime, { event: "orphan", askId, toolCall, foreignSession: request.sessionId })
     return mapOutcome(runtime, "reject", request, askId, orphanDetail(runtime, toolCall, request.sessionId))
@@ -169,22 +193,22 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
       })
       : []
     if (validOptions.length === 0) {
-      recordHostDecided(runtime, request)
+      recordHostDecided(runtime, request, accountId, scoped)
       journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: "malformed-options" })
       return { outcome: "cancelled" as const }
     }
-    const liveTurn = subagentTarget !== undefined ? undefined : activePermissionTurn(runtime, routedSessionId, childSessionID)
+    const liveTurn = subagentTarget !== undefined ? undefined : activePermissionTurn(runtime, routedSessionId, childSessionID, undefined, accountId, scoped)
     const livenessSignal = subagentTarget !== undefined ? subagentTarget.route.abortController.signal : liveTurn?.signal
     const isActive = (expectedTurnId?: string): boolean => {
       if (runtime.closeStarted) return false
       if (subagentTarget !== undefined) {
-        return !subagentTarget.route.abortController.signal.aborted && runtime.permissionRouter.isRouteActive(subagentTarget.subagentSessionId)
+        return !subagentTarget.route.abortController.signal.aborted && runtime.permissionRouter.isRouteActive(subagentTarget.subagentSessionId, accountId, scoped)
       }
-      return activePermissionTurn(runtime, routedSessionId, childSessionID, expectedTurnId) !== undefined
+      return activePermissionTurn(runtime, routedSessionId, childSessionID, expectedTurnId, accountId, scoped) !== undefined
     }
     if (!isActive()) {
       const detail = runtime.closeStarted ? driverCloseDetail(runtime, toolCall) : turnCancelledDetail(runtime, toolCall)
-      surfaceOutcomeNote(runtime, key, identity, routedSessionId, detail)
+      surfaceOutcomeNote(runtime, key, identity, routedSessionId, detail, accountId, scoped)
       return mapOutcome(runtime, "reject", request, askId, detail)
     }
     const turnId = subagentTarget !== undefined
@@ -193,13 +217,13 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
     const noteIdentity = `${turnId}:${identity}`
     const refuseInactive = (): unknown => {
       const detail = runtime.closeStarted ? driverCloseDetail(runtime, toolCall) : turnCancelledDetail(runtime, toolCall)
-      surfaceOutcomeNote(runtime, key, noteIdentity, routedSessionId, detail)
+      surfaceOutcomeNote(runtime, key, noteIdentity, routedSessionId, detail, accountId, scoped)
       return mapOutcome(runtime, "reject", request, askId, detail)
     }
     if (runtime.options.profile.dialect.isClarificationInteractionRequest?.(request) === true) {
       const formBridge = runtime.options.formBridge
       if (formBridge === undefined) {
-        recordHostDecided(runtime, request)
+        recordHostDecided(runtime, request, accountId, scoped)
         journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: "form-bridge-unavailable" })
         return { outcome: "cancelled" as const }
       }
@@ -239,7 +263,7 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
         })
       } catch {
         if (!isActive(turnId)) return refuseInactive()
-        recordHostDecided(runtime, request)
+        recordHostDecided(runtime, request, accountId, scoped)
         journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: "form-ask-failed" })
         return { outcome: "cancelled" as const }
       } finally {
@@ -247,7 +271,7 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
       }
       if (!isActive(turnId)) return refuseInactive()
       if (formOutcome.action !== "accept") {
-        recordHostDecided(runtime, request)
+        recordHostDecided(runtime, request, accountId, scoped)
         journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: `form-${formOutcome.action}` })
         return { outcome: "cancelled" as const }
       }
@@ -257,7 +281,7 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
       const labelMatches = answer === undefined ? [] : normalizedOptions.filter((opt) => opt.label === answer)
       const matched = exactMatch ?? (labelMatches.length === 1 ? labelMatches[0] : undefined)
       if (matched === undefined) {
-        recordHostDecided(runtime, request)
+        recordHostDecided(runtime, request, accountId, scoped)
         journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: "form-invalid-choice" })
         return { outcome: "cancelled" as const }
       }
@@ -266,7 +290,7 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
     }
     if (bridge === undefined) {
       const detail = unavailableDetail(runtime, toolCall)
-      surfaceOutcomeNote(runtime, key, noteIdentity, routedSessionId, detail)
+      surfaceOutcomeNote(runtime, key, noteIdentity, routedSessionId, detail, accountId, scoped)
       return mapOutcome(runtime, "reject", request, askId, detail)
     }
     if (runtime.options.ensureWorkEvents !== undefined) {
@@ -287,12 +311,12 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
           fallback: "the host event channel was unreachable, absent, or failed",
         })
         const detail = channelUnavailableDetail(runtime, toolCall, error, evidence, cls)
-        surfaceOutcomeNote(runtime, key, noteIdentity, routedSessionId, detail)
+        surfaceOutcomeNote(runtime, key, noteIdentity, routedSessionId, detail, accountId, scoped)
         return mapOutcome(runtime, "reject", request, askId, detail)
       }
       if (!isActive(turnId)) return refuseInactive()
     }
-    const settled = runtime.settledAsks.get(key)
+    const settled = mapGet(runtime.settledAsks, key, accountId, scoped)
     if (settled !== undefined && settled.turnId === turnId && settled.identity === identity) {
       if (!isActive(turnId)) return refuseInactive()
       journal(runtime, { event: "replayed", askId, toolCall, reply: settled.reply })
@@ -309,7 +333,7 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
       journal(runtime, { event: "re-gate", askId, toolCall })
       await new Promise<NativeAskSettlement>((resolve) => existing.waiters.push(resolve))
       if (!isActive(turnId)) return refuseInactive()
-      return await bridgePermission(runtime, request, true)
+      return await bridgePermission(runtime, request, accountId, scoped, true)
     }
     if (!isActive(turnId)) return refuseInactive()
     if (settled !== undefined && !reGated) journal(runtime, { event: "re-gate", askId, toolCall })
@@ -329,6 +353,8 @@ export const bridgePermission = async (runtime: ProviderRuntime, request: Permis
       turnId,
       toolCall,
       identity,
+      ...(accountId === undefined ? {} : { accountId }),
+      ...(scoped ? { scoped: true } : {}),
       ...(subagentTarget !== undefined ? { isSubagent: true } : {}),
       waiters,
       gateWaiters: new Map<string, (verdict: { readonly reply: "once" | "always" | "reject"; readonly source: "user" | "policy" }) => void>(),

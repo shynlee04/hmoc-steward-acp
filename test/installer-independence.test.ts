@@ -3,13 +3,29 @@
 // project config dir. No real host config, no real CLI probes, no network.
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parse } from "jsonc-parser"
 import { antigravityProfile, resolveAntigravityBinaryName } from "../src/harness-antigravity"
-import { devinProfile, REGISTERED_PROFILES, RUNTIME_PROFILES } from "../src/harness-profile"
+import {
+  claudeAcpProfile,
+  cursorProfile,
+  devinProfile,
+  githubCopilotProfile,
+  REGISTERED_PROFILES,
+  RUNTIME_PROFILES,
+} from "../src/harness-profile"
+import { resolveLaunch } from "../src/launch-resolution"
+import {
+  DECLARED_ACP_VERSIONS,
+  DECLARED_ACP_VERSIONS_BY_TARGET,
+  HARNESS_ACP_RESOLUTION,
+  REGISTERED_HARNESS_IDS,
+  RUNTIME_HARNESS_IDS,
+  declaredAcpVersionFor,
+} from "../src/host-detect-fold.mjs"
 import { INSTALLER_TIMEOUT_MS } from "./support/timeouts"
 
 const INSTALLER = fileURLToPath(new URL("../bin/hmoc-steward-acp.mjs", import.meta.url))
@@ -427,12 +443,13 @@ describe("REL-01 installer", () => {
       expect(agyTable).toContain(`${platform}: "${resolveAntigravityBinaryName(platform)}"`)
     }
 
-    // Both devin and antigravity fallback tables ride the fold's HARNESS_ACP_RESOLUTION —
+    // All 5 profile fallback/command/variant tables ride the fold's HARNESS_ACP_RESOLUTION —
     // the bin holds no vendor-fact copies anymore.
     const foldSrc = readFileSync(fileURLToPath(new URL("../src/host-detect-fold.mjs", import.meta.url)), "utf8")
     const resolutionSection = foldSrc.slice(foldSrc.indexOf("export const HARNESS_ACP_RESOLUTION"))
-    for (const profile of [devinProfile, antigravityProfile] as const) {
-      const pattern = new RegExp(`\\n  ${profile.id}: Object\\.freeze\\(\\{([\\s\\S]*?)\\n  \\}\\),`)
+    for (const profile of REGISTERED_PROFILES) {
+      const escapedId = profile.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      const pattern = new RegExp(`\\n  "?${escapedId}"?: Object\\.freeze\\(\\{([\\s\\S]*?)\\n  \\}\\),`)
       const fallbackBlock = resolutionSection.match(pattern)?.[1] ?? ""
       expect(fallbackBlock, profile.id).not.toBe("")
       const declared = profile.launch.homeFallback ?? []
@@ -449,53 +466,79 @@ describe("REL-01 installer", () => {
       expect(installerExtensions, profile.id).toEqual(
         declared.filter((s) => s.extensions !== undefined).map((s) => (s.extensions ?? []).join(",")),
       )
+
+      const fallbackMatch = fallbackBlock.match(/fallbackCommands: Object\.freeze\(\[([^\]]*)\]\)/)
+      const installerFallbacks = fallbackMatch === null
+        ? []
+        : [...fallbackMatch[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!)
+      expect(installerFallbacks, `${profile.id} fallbackCommands`).toEqual([...(profile.launch.fallbackCommands ?? [])])
+
+      const commandsMatch = fallbackBlock.match(/commands: Object\.freeze\(\[([^\]]*)\]\)/)
+      const installerCommands = commandsMatch === null
+        ? []
+        : [...commandsMatch[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!)
+      expect(installerCommands, `${profile.id} commands`).toEqual([...(profile.launch.commands ?? [])])
+
+      const variantMatch = fallbackBlock.match(/variantCommand: "([^"]+)"/)?.[1]
+      expect(variantMatch, `${profile.id} variantCommand`).toBe(profile.launch.variantCommand?.("language-server"))
+
+      if (profile.id === "antigravity") {
+        expect(profile.launch.acpVersionForTarget?.("darwin", "arm64")).toBe("1.4.3")
+        expect(profile.launch.acpVersionForTarget?.("win32", "x64")).toBe("1.4.3")
+        expect(profile.launch.acpVersionForTarget?.("linux", "x64")).toBe("1.5.2")
+        expect(installerSrc).toContain("declaredAcpVersionFor")
+        expect(installerSrc).not.toContain('"1.5.2"')
+        expect(foldSrc).toContain("DECLARED_ACP_VERSIONS_BY_TARGET")
+      } else {
+        expect(profile.launch.acpVersionForTarget).toBeUndefined()
+      }
     }
   }, INSTALLER_TIMEOUT_MS)
 
-  test("installer-detection-registry-parity: the fold's registered harness tables match the profile declarations", async () => {
+  test("installer-detection-registry-parity: the fold's registered harness tables match the profile declarations", () => {
     // The fold's plain-JS registry tables are the installer's detection
     // contract — pinned equal to the TypeScript profile registry field by
     // field so a profile edit never drifts silently from what --check
     // resolves and reports.
-    const fold = (await import("../src/host-detect-fold.mjs")) as {
-      REGISTERED_HARNESS_IDS: readonly string[]
-      RUNTIME_HARNESS_IDS: readonly string[]
-      DECLARED_ACP_VERSIONS: Readonly<Record<string, string>>
-      HARNESS_ACP_RESOLUTION: Readonly<
-        Record<
-          string,
-          {
-            envOverride: string | null
-            envOverrideAliases?: readonly string[]
-            optionBin: string | null
-            defaultCommand: string | null
-            commands?: readonly string[]
-            configAliases?: readonly string[]
-            homeFallback: readonly { base: string; relPath: string }[]
-            managedInstall: boolean
-          }
-        >
-      >
-    }
-    expect(fold.REGISTERED_HARNESS_IDS).toEqual(REGISTERED_PROFILES.map((profile) => profile.id))
-    expect(fold.RUNTIME_HARNESS_IDS).toEqual(RUNTIME_PROFILES.map((profile) => profile.id))
+    expect(REGISTERED_HARNESS_IDS).toEqual(REGISTERED_PROFILES.map((profile) => profile.id))
+    expect(RUNTIME_HARNESS_IDS).toEqual(RUNTIME_PROFILES.map((profile) => profile.id))
     for (const profile of REGISTERED_PROFILES) {
-      const spec = fold.HARNESS_ACP_RESOLUTION[profile.id]
+      const spec = HARNESS_ACP_RESOLUTION[profile.id]
       expect(spec, profile.id).toBeDefined()
       if (spec !== undefined) {
-        expect(Reflect.get(spec, "precedence"), `${profile.id} precedence`).toBe(profile.launch.precedence)
+        expect(spec.precedence, `${profile.id} precedence`).toBe(profile.launch.precedence ?? "env-first")
       }
       expect(spec?.envOverride).toBe(profile.launch.envOverride)
       expect(spec?.envOverrideAliases ?? []).toEqual(profile.launch.envOverrideAliases ?? [])
       expect(spec?.optionBin).toBe(profile.options.bin ?? null)
       expect(spec?.defaultCommand).toBe(profile.launch.defaultCommand ?? null)
       expect(spec?.commands ?? []).toEqual(profile.launch.commands ?? [])
+      expect(spec?.variantCommand).toBe(profile.launch.variantCommand?.("language-server"))
+      expect(spec?.fallbackCommands ?? []).toEqual(profile.launch.fallbackCommands ?? [])
       expect(spec?.configAliases ?? []).toEqual(profile.configAliases ?? [])
       expect((spec?.homeFallback ?? []).map((s) => `${s.base} ${s.relPath}`)).toEqual(
         (profile.launch.homeFallback ?? []).map((s) => `${s.base} ${s.relPath}`),
       )
       expect(spec?.managedInstall).toBe(profile.launch.managedInstallFor !== undefined)
-      expect(fold.DECLARED_ACP_VERSIONS[profile.id] ?? null).toBe(profile.launch.acpVersion ?? null)
+      expect(DECLARED_ACP_VERSIONS[profile.id] ?? null).toBe(profile.launch.acpVersion ?? null)
+      if (profile.launch.acpVersionForTarget !== undefined) {
+        const byTarget = DECLARED_ACP_VERSIONS_BY_TARGET[profile.id]
+        expect(byTarget, `${profile.id} DECLARED_ACP_VERSIONS_BY_TARGET`).toBeDefined()
+        for (const [platform, arch] of [
+          ["darwin", "arm64"],
+          ["darwin", "x64"],
+          ["win32", "x64"],
+          ["win32", "arm64"],
+          ["linux", "x64"],
+          ["linux", "arm64"],
+        ] as const) {
+          const expected = profile.launch.acpVersionForTarget(platform, arch) ?? null
+          expect(byTarget?.[`${platform}-${arch}`] ?? null, `${profile.id} ${platform}-${arch}`).toBe(expected)
+          expect(declaredAcpVersionFor(profile.id, platform, arch), `${profile.id} declaredAcpVersionFor ${platform}-${arch}`).toBe(expected)
+        }
+        expect(declaredAcpVersionFor(profile.id, "linux", "x64", "/usr/local/bin/agy")).toBeNull()
+        expect(declaredAcpVersionFor(profile.id, "linux", "x64", "/opt/managed/agy_acp_server.par")).toBe("1.5.2")
+      }
     }
   }, INSTALLER_TIMEOUT_MS)
 
@@ -512,13 +555,18 @@ describe("REL-01 installer", () => {
       const missing = join(f.root, "absent-binary")
       const projectArg = ["--project", f.project]
 
-      // Invalid explicit env overrides are never bypassed by --force.
+      // Invalid explicit env overrides are never bypassed by --force across all 5 profiles + aliases.
       const badEnvCases: [Partial<Env>, string][] = [
         [{ DEVIN_BIN: missing }, "DEVIN_BIN"],
         [{ DEVIN_BIN: dir }, "DEVIN_BIN"],
         [{ DEVIN_BIN: nonExe }, "DEVIN_BIN"],
         [{ AGY_ACP_BIN: dir }, "AGY_ACP_BIN"],
         [{ AGY_ACP_BIN: nonExe }, "AGY_ACP_BIN"],
+        [{ CLAUDE_ACP_BIN: missing }, "CLAUDE_ACP_BIN"],
+        [{ CLAUDE_CODE_ACP: nonExe }, "CLAUDE_CODE_ACP"],
+        [{ CURSOR_AGENT_BIN: dir }, "CURSOR_AGENT_BIN"],
+        [{ GROK_AGENT_BIN: missing }, "GROK_AGENT_BIN"],
+        [{ COPILOT_ACP_BIN: nonExe }, "COPILOT_ACP_BIN"],
       ]
       for (const [env, bad] of badEnvCases) {
         const r = run([...projectArg, "--force"], envFor(f, env))
@@ -526,8 +574,8 @@ describe("REL-01 installer", () => {
         expect(r.err).toContain(bad)
       }
 
-      // Existing plugin-option overrides fail closed too — for the harness's
-      // nested bin facet and the legacy flat alias, even under --force, and
+      // Existing plugin-option overrides fail closed too — for every harness's
+      // nested bin facet, configAliases, and flat alias, even under --force, and
       // even when a same-harness PATH default is present. A set-but-wrong-typed
       // value is an invalid claim, never silently skipped.
       const optionCases: { options: Record<string, unknown>; needle: string }[] = [
@@ -537,6 +585,15 @@ describe("REL-01 installer", () => {
         { options: { antigravity_bin: 42 }, needle: "antigravity_bin" },
         { options: { harnesses: { devin: { bin: 0 } } }, needle: "harnesses.devin.bin" },
         { options: { harnesses: { devin: { bin: "" } } }, needle: "harnesses.devin.bin" },
+        { options: { claude_bin: missing }, needle: "claude_bin" },
+        { options: { harnesses: { "claude-acp": { bin: nonExe } } }, needle: "harnesses.claude-acp.bin" },
+        { options: { harnesses: { claude: { bin: dir } } }, needle: "harnesses.claude.bin" },
+        { options: { cursor_bin: nonExe }, needle: "cursor_bin" },
+        { options: { harnesses: { cursor: { bin: missing } } }, needle: "harnesses.cursor.bin" },
+        { options: { harnesses: { grok: { bin: dir } } }, needle: "harnesses.grok.bin" },
+        { options: { harnesses: { "grok-build": { bin: 7 } } }, needle: "harnesses.grok-build.bin" },
+        { options: { copilot_bin: missing }, needle: "copilot_bin" },
+        { options: { harnesses: { "github-copilot": { bin: nonExe } } }, needle: "harnesses.github-copilot.bin" },
       ]
       for (const { options, needle } of optionCases) {
         writeFileSync(
@@ -548,92 +605,182 @@ describe("REL-01 installer", () => {
         expect(r.err).toContain(needle)
       }
 
-      // Valid overrides satisfy their harness: an absolute executable file
-      // path and a bare PATH binary name both resolve.
-      writeFileSync(join(f.project, "opencode.json"), "{}")
-      const abs = run(projectArg, envFor(f, { DEVIN_BIN: devinExe }))
-      expect(abs.code).toBe(0)
-
+      // Valid overrides satisfy each of the 5 harnesses independently with no other harness present.
       writeFileSync(join(f.project, "opencode.json"), "{}")
       const bare = run(projectArg, envFor(f, { DEVIN_BIN: "devin" }))
       expect(bare.code).toBe(0)
 
-      // A valid option bin satisfies Antigravity with no devin at all.
-      writeFileSync(
-        join(f.project, "opencode.json"),
-        JSON.stringify({ plugins: [{ package: "hivemind-steward-oc-devin", options: { antigravity_bin: agyExe } }] }),
-      )
-      const viaOption = run(projectArg, { PATH: f.bin, HOME: f.home, XDG_CONFIG_HOME: f.xdgConfig, XDG_DATA_HOME: f.xdgData })
-      expect(viaOption.code).toBe(0)
+      for (const profile of REGISTERED_PROFILES) {
+        const exePath = exe(f.root, `valid-${profile.id}`)
+        writeFileSync(join(f.project, "opencode.json"), "{}")
+        const viaEnv = run(projectArg, envFor(f, { [profile.launch.envOverride]: exePath }))
+        expect(viaEnv.code, `${profile.id} env override`).toBe(0)
+
+        const optionBinKey = profile.options.bin
+        if (optionBinKey !== undefined) {
+          writeFileSync(
+            join(f.project, "opencode.json"),
+            JSON.stringify({ plugins: [{ package: "hivemind-steward-oc-devin", options: { [optionBinKey]: exePath } }] }),
+          )
+          const viaFlatOption = run(projectArg, { PATH: f.bin, HOME: f.home, XDG_CONFIG_HOME: f.xdgConfig, XDG_DATA_HOME: f.xdgData })
+          expect(viaFlatOption.code, `${profile.id} flat option`).toBe(0)
+        }
+
+        writeFileSync(
+          join(f.project, "opencode.json"),
+          JSON.stringify({
+            plugins: [{ package: "hmoc-steward-acp", options: { harnesses: { [profile.id]: { bin: exePath } } } }],
+          }),
+        )
+        const viaNestedOption = run(projectArg, { PATH: f.bin, HOME: f.home, XDG_CONFIG_HOME: f.xdgConfig, XDG_DATA_HOME: f.xdgData })
+        expect(viaNestedOption.code, `${profile.id} nested option`).toBe(0)
+      }
     } finally {
       f.cleanup()
     }
   }, INSTALLER_TIMEOUT_MS)
 
-  test("installer-binary-precedence-parity: Devin prefers harnesses.devin.bin over DEVIN_BIN while Antigravity prefers AGY_ACP_BIN over harnesses.antigravity.bin, still failing closed on any invalid claim", () => {
+  test("installer-binary-precedence-parity: Devin prefers harnesses.devin.bin over DEVIN_BIN while Antigravity, Claude, Cursor, and Copilot prefer env over option, still failing closed on any invalid claim", () => {
     const f = fixture("precedence")
     try {
       opencodeStub(f.bin)
-      const envDevin = exe(f.root, "env-devin")
-      const optDevin = exe(f.root, "opt-devin")
-      const envAgy = exe(f.root, "env-agy")
-      const optAgy = exe(f.root, "opt-agy")
       const missing = join(f.root, "absent-bin")
       const config = join(f.project, "opencode.json")
 
-      writeFileSync(
-        config,
-        JSON.stringify({
-          plugins: [
-            {
-              package: "hmoc-steward-acp",
-              options: {
-                harnesses: {
-                  devin: { bin: optDevin },
-                  antigravity: { bin: optAgy },
-                },
-              },
-            },
-          ],
-        }),
-      )
-      const bothValid = run(["--check", "--project", f.project], envFor(f, { DEVIN_BIN: envDevin, AGY_ACP_BIN: envAgy }))
-      expect(bothValid.code, bothValid.err).toBe(0)
-      expect(bothValid.out).toContain(`devin ${optDevin}`)
-      expect(bothValid.out).not.toContain(`devin ${envDevin}`)
-      expect(bothValid.out).toContain(`antigravity ${envAgy}`)
-      expect(bothValid.out).not.toContain(`antigravity ${optAgy}`)
-
-      // Even when the higher-precedence claim is valid, an invalid lower-precedence claim still fails closed.
-      const badLowerDevinEnv = run(
-        ["--check", "--project", f.project],
-        envFor(f, { DEVIN_BIN: missing, AGY_ACP_BIN: envAgy }),
-      )
-      expect(badLowerDevinEnv.code).toBe(2)
-      expect(badLowerDevinEnv.err).toContain("DEVIN_BIN")
+      const envBins: Record<string, string> = {}
+      const optBins: Record<string, string> = {}
+      const envOverrides: Record<string, string> = {}
+      const harnessOptions: Record<string, { bin: string }> = {}
+      for (const profile of REGISTERED_PROFILES) {
+        const envBin = exe(f.root, `env-${profile.id}`)
+        const optBin = exe(f.root, `opt-${profile.id}`)
+        envBins[profile.id] = envBin
+        optBins[profile.id] = optBin
+        envOverrides[profile.launch.envOverride] = envBin
+        harnessOptions[profile.id] = { bin: optBin }
+      }
 
       writeFileSync(
         config,
         JSON.stringify({
-          plugins: [
-            {
-              package: "hmoc-steward-acp",
-              options: {
-                harnesses: {
-                  devin: { bin: optDevin },
-                  antigravity: { bin: missing },
-                },
-              },
-            },
-          ],
+          plugins: [{ package: "hmoc-steward-acp", options: { harnesses: harnessOptions } }],
         }),
       )
-      const badLowerAgyOpt = run(
-        ["--check", "--project", f.project],
-        envFor(f, { DEVIN_BIN: envDevin, AGY_ACP_BIN: envAgy }),
-      )
-      expect(badLowerAgyOpt.code).toBe(2)
-      expect(badLowerAgyOpt.err).toContain("harnesses.antigravity.bin")
+      const allValid = run(["--check", "--project", f.project], envFor(f, envOverrides))
+      expect(allValid.code, allValid.err).toBe(0)
+      for (const profile of REGISTERED_PROFILES) {
+        const envBin = envBins[profile.id]!
+        const optBin = optBins[profile.id]!
+        if (profile.launch.precedence === "configured-first") {
+          expect(allValid.out, `${profile.id} configured-first`).toContain(`${profile.id} ${optBin}`)
+          expect(allValid.out, `${profile.id} configured-first`).not.toContain(`${profile.id} ${envBin}`)
+        } else {
+          expect(allValid.out, `${profile.id} env-first`).toContain(`${profile.id} ${envBin}`)
+          expect(allValid.out, `${profile.id} env-first`).not.toContain(`${profile.id} ${optBin}`)
+        }
+      }
+
+      // Even when the higher-precedence claim is valid, an invalid lower-precedence claim still fails closed for every profile.
+      for (const profile of REGISTERED_PROFILES) {
+        if (profile.launch.precedence === "configured-first") {
+          writeFileSync(
+            config,
+            JSON.stringify({
+              plugins: [{ package: "hmoc-steward-acp", options: { harnesses: harnessOptions } }],
+            }),
+          )
+          const badEnv = run(
+            ["--check", "--project", f.project],
+            envFor(f, { ...envOverrides, [profile.launch.envOverride]: missing }),
+          )
+          expect(badEnv.code, `${profile.id} bad lower env`).toBe(2)
+          expect(badEnv.err).toContain(profile.launch.envOverride)
+        } else {
+          writeFileSync(
+            config,
+            JSON.stringify({
+              plugins: [
+                {
+                  package: "hmoc-steward-acp",
+                  options: { harnesses: { ...harnessOptions, [profile.id]: { bin: missing } } },
+                },
+              ],
+            }),
+          )
+          const badOpt = run(["--check", "--project", f.project], envFor(f, envOverrides))
+          expect(badOpt.code, `${profile.id} bad lower option`).toBe(2)
+          expect(badOpt.err).toContain(`harnesses.${profile.id}.bin`)
+        }
+      }
+    } finally {
+      f.cleanup()
+    }
+  }, INSTALLER_TIMEOUT_MS)
+
+  test("installer-launch-resolution-parity-all-five: commands, variantCommand, homeFallback, fallbackCommands, and acpVersionForTarget resolve consistently across all 5 profiles", () => {
+    const f = fixture("launch-all5")
+    try {
+      opencodeStub(f.bin)
+
+      // 1. Cursor commands (`grok` on PATH), Copilot `variantCommand` (`copilot-language-server` on PATH),
+      //    and `homeFallback` across all 5 profiles in `--check`.
+      const grokPath = exe(f.bin, "grok")
+      const copilotLsPath = exe(f.bin, "copilot-language-server")
+      const devinHome = join(f.home, ".local", "bin", "devin")
+      const agyHome = join(f.home, ".local", "bin", "agy")
+      const claudeHome = join(f.home, ".local", "bin", "claude-agent-acp")
+      mkdirSync(join(f.home, ".local", "bin"), { recursive: true })
+      writeFileSync(devinHome, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+      writeFileSync(agyHome, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+      writeFileSync(claudeHome, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+
+      const checkCmds = run(["--check", "--project", f.project], envFor(f))
+      expect(checkCmds.code).toBe(0)
+      expect(checkCmds.out).toContain(`devin ${devinHome}`)
+      expect(checkCmds.out).toContain(`antigravity ${agyHome}`)
+      expect(checkCmds.out).toContain(`claude-acp ${claudeHome}`)
+      expect(checkCmds.out).toContain(`cursor ${grokPath}`)
+      expect(checkCmds.out).toContain(`github-copilot ${copilotLsPath}`)
+
+      // 2. Grok `~/.grok/bin/agent-host` and Copilot `~/.local/bin/copilot` homeFallback when PATH has only opencode.
+      rmSync(grokPath, { force: true })
+      rmSync(copilotLsPath, { force: true })
+      mkdirSync(join(f.home, ".grok", "bin"), { recursive: true })
+      const grokHostHome = exe(join(f.home, ".grok", "bin"), "agent-host")
+      const copilotHome = exe(join(f.home, ".local", "bin"), "copilot")
+
+      const checkHomeFallbacks = run(["--check", "--project", f.project], envFor(f))
+      expect(checkHomeFallbacks.code).toBe(0)
+      expect(checkHomeFallbacks.out).toContain(`cursor ${grokHostHome}`)
+      expect(checkHomeFallbacks.out).toContain(`github-copilot ${copilotHome}`)
+
+      // 3. Runtime `resolveLaunch` resolves `fallbackCommands` (`npx`) when default CLI/homeFallback are absent
+      //    for `claude-acp` and `github-copilot`, and `antigravityProfile.launch.acpVersionForTarget` differentiates targets.
+      const npxOnlyDir = join(f.root, "npx-only")
+      mkdirSync(npxOnlyDir, { recursive: true })
+      const npxBin = exe(npxOnlyDir, "npx")
+      const emptyHome = join(f.root, "empty-home")
+      mkdirSync(emptyHome, { recursive: true })
+      for (const pkgProfile of [claudeAcpProfile, githubCopilotProfile] as const) {
+        const res = resolveLaunch(pkgProfile.launch, {}, f.project, {
+          PATH: npxOnlyDir,
+          HOME: emptyHome,
+        })
+        expect(res.outcome.kind).toBe("resolved")
+        if (res.outcome.kind === "resolved") {
+          expect(res.outcome.executable).toBe(realpathSync(npxBin))
+          expect(res.outcome.resolvedViaFallbackCommand).toBe(true)
+          expect(res.outcome.resolvedViaPackageRunner).toBe(true)
+          expect(res.outcome.acpBinaryVersion).toBe(pkgProfile.launch.acpVersion)
+        }
+      }
+      expect(devinProfile.launch.acpVersionForTarget).toBeUndefined()
+      expect(claudeAcpProfile.launch.acpVersionForTarget).toBeUndefined()
+      expect(cursorProfile.launch.acpVersionForTarget).toBeUndefined()
+      expect(githubCopilotProfile.launch.acpVersionForTarget).toBeUndefined()
+      expect(antigravityProfile.launch.acpVersionForTarget?.("darwin", "arm64")).toBe("1.4.3")
+      expect(antigravityProfile.launch.acpVersionForTarget?.("win32", "arm64")).toBe("1.4.3")
+      expect(antigravityProfile.launch.acpVersionForTarget?.("linux", "x64")).toBe("1.5.2")
     } finally {
       f.cleanup()
     }

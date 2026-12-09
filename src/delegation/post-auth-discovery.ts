@@ -100,6 +100,7 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
       profile,
       acpBinary: binary,
       authEpoch,
+      accountId: accountId ?? "default",
       cwd: deps.cwd,
       ...(signInState === undefined ? {} : { signIn: signInState }),
       prepare: () =>
@@ -120,7 +121,8 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
       return undefined
     }))
     if (parsed === undefined || parsed.harness !== harnessId) return undefined
-    const verdict = evaluateCatalogEvidenceScope(parsed, { kind: "provider-catalog", harness: harnessId, acpBinary: binary, authEpoch })
+    const accountId = deps.readActiveAccountId(harnessId) ?? "default"
+    const verdict = evaluateCatalogEvidenceScope(parsed, { kind: "provider-catalog", harness: harnessId, acpBinary: binary, authEpoch, accountId })
     return verdict.status === "fresh" ? parsed : undefined
   }
 

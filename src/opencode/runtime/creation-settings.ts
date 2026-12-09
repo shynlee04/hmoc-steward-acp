@@ -18,6 +18,7 @@ import type { RuntimeServingSession } from "./engine-session"
 import { recordCatalogObservation } from "./catalog-evidence"
 import { emptySessionCatalog, adoptWriteResponse } from "./catalog-state"
 import { journal } from "./journal"
+import { mapGet, mapSet } from "./runtime-account-maps"
 import { type ProviderRuntime, recordModelDefaultEffort } from "./state"
 
 // A CLEAN catalog admission verdict — the fresh wire catalog refused the
@@ -82,8 +83,10 @@ export const initConfigWrite = async (
   foreignSessionID: string,
   configId: string,
   desired: string,
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): Promise<string | undefined> => {
-  const base = runtime.sessionCatalogs.get(foreignSessionID) ?? emptySessionCatalog()
+  const base = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped) ?? emptySessionCatalog()
   const result = await executeConfigOptionWrite({
     engine: {
       setConfigOption: async (sessionId, optionId, value) => {
@@ -107,17 +110,20 @@ export const initConfigWrite = async (
   // (ADR-009) and the thinking revalidation below. A non-catalog or
   // malformed response carries nothing to learn.
   if (result.catalog !== base) {
-    const notifiedDuringWrite = runtime.sessionCatalogs.get(foreignSessionID)?.rawConfigOptions !== base.rawConfigOptions
-    adoptWriteResponse(runtime, foreignSessionID, result.catalog.rawConfigOptions)
+    const notifiedDuringWrite =
+      mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)?.rawConfigOptions !== base.rawConfigOptions
+    adoptWriteResponse(runtime, foreignSessionID, result.catalog.rawConfigOptions, accountId, scoped)
     if (!notifiedDuringWrite) {
       recordCatalogObservation(
         runtime,
         "session/set_config_option",
         session,
         foreignSessionID,
-        runtime.foreignToChild.get(foreignSessionID),
+        mapGet(runtime.foreignToChild, foreignSessionID, accountId, scoped),
         { configOptions: result.catalog.rawConfigOptions },
         new Date().toISOString(),
+        accountId,
+        scoped,
       )
     }
   }
@@ -138,7 +144,11 @@ export const admitInitSettings = async (
   onPartialApplied?: (partial: NonNullable<OwnedTrajectoryBinding["creationApplied"]>) => Promise<void>,
   prefetchedPolicy?: { readonly policy?: NativeCreationPolicy; readonly error?: unknown },
   requestID?: string,
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): Promise<OwnedTrajectoryBinding["creationApplied"]> => {
+  const effectiveAccountId = accountId !== undefined ? accountId : runtime.childAccountIds.get(childSessionID)
+  const effectiveScoped = scoped || runtime.childAccountIds.has(childSessionID)
   if (prefetchedPolicy?.error !== undefined) throw prefetchedPolicy.error
   const policy = prefetchedPolicy !== undefined
     ? prefetchedPolicy.policy
@@ -168,10 +178,11 @@ export const admitInitSettings = async (
     if (policy?.thinking !== undefined) return reject("thinking", policy.thinking, "profile has no thinking facet")
     if (selection?.variant !== undefined) return reject("thinking", selection.variant, "unadvertised-variant — profile has no effort facet")
   }
-  const modelCatalog = () => runtime.sessionCatalogs.get(foreignSessionID)?.model
-  const write = (configId: string, value: string) => initConfigWrite(runtime, session, hostSessionId, foreignSessionID, configId, value)
+  const modelCatalog = () => mapGet(runtime.sessionCatalogs, foreignSessionID, effectiveAccountId, effectiveScoped)?.model
+  const write = (configId: string, value: string) =>
+    initConfigWrite(runtime, session, hostSessionId, foreignSessionID, configId, value, effectiveAccountId, effectiveScoped)
   const updatePostWriteCurrent = (facet: "model" | "thinking", confirmed: string | undefined): void => {
-    const existing = runtime.foreignCurrents.get(foreignSessionID)
+    const existing = mapGet(runtime.foreignCurrents, foreignSessionID, effectiveAccountId, effectiveScoped)
     const next: ForeignCurrentClaim = {
       ...(facet === "model"
         ? confirmed === undefined ? {} : { model: confirmed }
@@ -180,19 +191,29 @@ export const admitInitSettings = async (
         ? confirmed === undefined ? {} : { thinking: confirmed }
         : existing?.thinking === undefined ? {} : { thinking: existing.thinking }),
     }
-    if (next.model === undefined && next.thinking === undefined) runtime.foreignCurrents.delete(foreignSessionID)
-    else runtime.foreignCurrents.set(foreignSessionID, next)
+    if (next.model === undefined && next.thinking === undefined) {
+      if (effectiveScoped) runtime.foreignCurrents.deleteFor(effectiveAccountId, foreignSessionID)
+      else runtime.foreignCurrents.delete(foreignSessionID)
+    } else {
+      mapSet(runtime.foreignCurrents, foreignSessionID, next, effectiveAccountId, effectiveScoped)
+    }
   }
   const repairReadback = (facet: "model" | "thinking", effective: string | undefined): void => {
-    const catalog = runtime.sessionCatalogs.get(foreignSessionID)
+    const catalog = mapGet(runtime.sessionCatalogs, foreignSessionID, effectiveAccountId, effectiveScoped)
     const learned = catalog?.[facet]
     if (catalog === undefined || learned === undefined || learned.currentValue === effective) return
-    runtime.sessionCatalogs.set(foreignSessionID, { ...catalog, [facet]: { ...learned, currentValue: effective } })
+    mapSet(
+      runtime.sessionCatalogs,
+      foreignSessionID,
+      { ...catalog, [facet]: { ...learned, currentValue: effective } },
+      effectiveAccountId,
+      effectiveScoped,
+    )
   }
   const applied: { model?: string; thinking?: string; receipts?: FrozenAppliedReceipts } = {}
   const receipts: { model?: FrozenFacetReceipt; thinking?: FrozenFacetReceipt } = {}
   const settleEffort = async (desired: string): Promise<void> => {
-    const thinking = runtime.sessionCatalogs.get(foreignSessionID)?.thinking
+    const thinking = mapGet(runtime.sessionCatalogs, foreignSessionID, effectiveAccountId, effectiveScoped)?.thinking
     if (thinking === undefined || !thinking.values.includes(desired)) {
       return reject(
         "thinking",
@@ -235,7 +256,7 @@ export const admitInitSettings = async (
     applied.thinking = desired
   }
   if (selection !== undefined) {
-    const sessionCatalog = runtime.sessionCatalogs.get(foreignSessionID)
+    const sessionCatalog = mapGet(runtime.sessionCatalogs, foreignSessionID, effectiveAccountId, effectiveScoped)
     const advertisedModels = sessionCatalog?.model?.values
     if (advertisedModels === undefined) return reject("model", requested ?? selection.id, "no-advertised-catalog")
     const immutableCurrent =
@@ -245,7 +266,7 @@ export const admitInitSettings = async (
     if (immutableCurrent !== undefined && selection.id === immutableCurrent) {
       const desiredEffort = selection.variant ?? policy?.thinking
       if (desiredEffort !== undefined) {
-        const thinking = runtime.sessionCatalogs.get(foreignSessionID)?.thinking
+        const thinking = mapGet(runtime.sessionCatalogs, foreignSessionID, effectiveAccountId, effectiveScoped)?.thinking
         if (thinking === undefined || !thinking.values.includes(desiredEffort)) {
           return reject(
             "thinking",
@@ -325,14 +346,23 @@ export const admitInitSettings = async (
         confirmed = observed
         const desiredEffort =
           outcome.effortClaim?.kind === "facet" ||
-          (outcome.effortClaim?.kind === "id-encoded" && runtime.sessionCatalogs.get(foreignSessionID)?.thinking !== undefined)
+          (outcome.effortClaim?.kind === "id-encoded" &&
+            mapGet(runtime.sessionCatalogs, foreignSessionID, effectiveAccountId, effectiveScoped)?.thinking !== undefined)
             ? outcome.effortClaim.value
             : outcome.effortClaim === undefined
               ? policy?.thinking
               : undefined
-        const postModelThinking = runtime.sessionCatalogs.get(foreignSessionID)?.thinking?.currentValue
+        const postModelThinking =
+          mapGet(runtime.sessionCatalogs, foreignSessionID, effectiveAccountId, effectiveScoped)?.thinking?.currentValue
         if (postModelThinking !== undefined && (desiredEffort === undefined || postModelThinking !== desiredEffort)) {
-          recordModelDefaultEffort(runtime, foreignSessionID, confirmed, postModelThinking)
+          recordModelDefaultEffort(
+            runtime,
+            foreignSessionID,
+            confirmed,
+            postModelThinking,
+            effectiveAccountId,
+            effectiveScoped,
+          )
         }
       }
       repairReadback("model", confirmed)
@@ -360,7 +390,9 @@ export const admitInitSettings = async (
         // live facet after the model write's relearn. A facetless row carries
         // its tier in the id alone (no invented write); a live facet that
         // cannot express the request keeps the strict refusal.
-        if (runtime.sessionCatalogs.get(foreignSessionID)?.thinking !== undefined) await settleEffort(outcome.effortClaim.value)
+        if (mapGet(runtime.sessionCatalogs, foreignSessionID, effectiveAccountId, effectiveScoped)?.thinking !== undefined) {
+          await settleEffort(outcome.effortClaim.value)
+        }
       } else if (outcome.effortClaim === undefined && policy?.thinking !== undefined) await settleEffort(policy.thinking)
     }
   } else {

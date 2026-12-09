@@ -33,6 +33,7 @@ export interface CatalogPublishScope {
   | CatalogBinaryStamp
   | { readonly path: string | null; readonly version: string | null; readonly identity?: CatalogBinaryStamp["identity"]; readonly package?: string }
   readonly authEpoch: number
+  readonly accountId?: string
   readonly cwd: string
 }
 
@@ -235,6 +236,7 @@ export const createCatalogPublisher = (deps: CatalogPublishDeps): CatalogPublish
           harness: newest.harness,
           acpBinary: newest.acpBinary,
           authEpoch: newest.authEpoch,
+          ...(newest.accountId === undefined ? {} : { accountId: newest.accountId }),
           cwd: newest.cwd,
         }
       }

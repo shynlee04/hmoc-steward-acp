@@ -2,6 +2,7 @@ import type { ConfigOption, LoadSessionResult } from "../../acp"
 import { type ForeignSessionCatalog, learnSessionCatalog, findCatalogFacet, mergeConfigOptionsIntoCatalog } from "../../acp-session-core"
 import { foreignClaimFromCatalog, type ContinuationDriftVerdict } from "../../continuation-provenance"
 import { journal } from "./journal"
+import { mapDelete, mapGet, mapSet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
 // The foreign session's observed config catalog (REQ-NDEL-08) is the SHARED
@@ -44,30 +45,47 @@ export interface ModeProvenance {
 
 export const emptySessionCatalog = (): ForeignSessionCatalog => ({ rawConfigOptions: [], otherOptions: new Map() })
 
-const noteForeignCurrent = (runtime: ProviderRuntime, foreignSessionID: string, catalog: ForeignSessionCatalog | undefined): void => {
+const noteForeignCurrent = (
+  runtime: ProviderRuntime,
+  foreignSessionID: string,
+  catalog: ForeignSessionCatalog | undefined,
+  accountId?: string,
+  scoped = accountId !== undefined,
+): void => {
   const claim = foreignClaimFromCatalog(catalog)
-  if (claim === undefined) runtime.foreignCurrents.delete(foreignSessionID)
-  else runtime.foreignCurrents.set(foreignSessionID, claim)
+  if (claim === undefined) mapDelete(runtime.foreignCurrents, foreignSessionID, accountId, scoped)
+  else mapSet(runtime.foreignCurrents, foreignSessionID, claim, accountId, scoped)
 }
 
 // Every authoritative mode observation gets a new stamp; that alone
 // invalidates an earlier set_mode acknowledgment on the same attachment
 // (ADR-009 policy lifetime — the returned record carries no ack).
-export const noteModeObservation = (runtime: ProviderRuntime, foreignSessionID: string, source: ModeObservationSource): void => {
-  runtime.modeProvenance.set(foreignSessionID, { source, observation: ++runtime.modeObservationSeq })
+export const noteModeObservation = (
+  runtime: ProviderRuntime,
+  foreignSessionID: string,
+  source: ModeObservationSource,
+  accountId?: string,
+  scoped = accountId !== undefined,
+): void => {
+  mapSet(runtime.modeProvenance, foreignSessionID, { source, observation: ++runtime.modeObservationSeq }, accountId, scoped)
 }
 
 // Catalog state and its provenance are one attachment's evidence — they
 // are dropped together so a recycled/re-attached session starts clean.
 // The drift verdict rides the same lifetime: it was evaluated over that
 // attachment's catalog, so a fresh load always re-evaluates honestly.
-export const dropSessionCatalog = (runtime: ProviderRuntime, foreignSessionID: string): void => {
-  runtime.sessionCatalogs.delete(foreignSessionID)
-  runtime.foreignCurrents.delete(foreignSessionID)
-  runtime.modeProvenance.delete(foreignSessionID)
-  runtime.refusedForeign.delete(foreignSessionID)
-  runtime.unconfirmedForeign.delete(foreignSessionID)
-  runtime.servingWitnesses.delete(foreignSessionID)
+export const dropSessionCatalog = (
+  runtime: ProviderRuntime,
+  foreignSessionID: string,
+  accountId?: string,
+  scoped = accountId !== undefined,
+): void => {
+  mapDelete(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)
+  mapDelete(runtime.foreignCurrents, foreignSessionID, accountId, scoped)
+  mapDelete(runtime.modeProvenance, foreignSessionID, accountId, scoped)
+  mapDelete(runtime.refusedForeign, foreignSessionID, accountId, scoped)
+  mapDelete(runtime.unconfirmedForeign, foreignSessionID, accountId, scoped)
+  mapDelete(runtime.servingWitnesses, foreignSessionID, accountId, scoped)
 }
 
 export const clearSessionCatalogs = (runtime: ProviderRuntime): void => {
@@ -159,21 +177,23 @@ export const learnSession = (
     readonly vendorCatalog?: LoadSessionResult["vendorCatalog"]
   },
   source: ModeObservationSource,
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): ForeignSessionCatalog => {
-  const previous = runtime.sessionCatalogs.get(foreignSessionID)
+  const previous = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)
   const learned = learnSessionCatalog(
     { configOptions: result.configOptions, modes: result.modes, vendorCatalog: result.vendorCatalog },
     runtime.options.profile,
   )
   const merged = previous === undefined ? learned : mergeSessionEvidence(previous, learned, result)
-  runtime.sessionCatalogs.set(foreignSessionID, merged)
-  noteForeignCurrent(runtime, foreignSessionID, merged)
+  mapSet(runtime.sessionCatalogs, foreignSessionID, merged, accountId, scoped)
+  noteForeignCurrent(runtime, foreignSessionID, merged, accountId, scoped)
   if (result.modes !== undefined || findCatalogFacet(result.configOptions, "mode", runtime.options.profile) !== undefined) {
-    noteModeObservation(runtime, foreignSessionID, source)
+    noteModeObservation(runtime, foreignSessionID, source, accountId, scoped)
   } else if (merged.mode === undefined) {
     // The response carried no mode evidence and none survives from a
     // tagged observation either — provenance has nothing left to describe.
-    runtime.modeProvenance.delete(foreignSessionID)
+    mapDelete(runtime.modeProvenance, foreignSessionID, accountId, scoped)
   }
   return merged
 }
@@ -187,21 +207,23 @@ export const learnConfigUpdate = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
   configOptions: ReadonlyArray<ConfigOption> | undefined,
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): void => {
   if (configOptions === undefined) return
   const merged = mergeConfigOptionsIntoCatalog(
-    runtime.sessionCatalogs.get(foreignSessionID) ?? emptySessionCatalog(),
+    mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped) ?? emptySessionCatalog(),
     configOptions,
     runtime.options.profile,
   )
-  runtime.sessionCatalogs.set(foreignSessionID, merged)
-  noteForeignCurrent(runtime, foreignSessionID, merged)
+  mapSet(runtime.sessionCatalogs, foreignSessionID, merged, accountId, scoped)
+  noteForeignCurrent(runtime, foreignSessionID, merged, accountId, scoped)
   if (findCatalogFacet(configOptions, "mode", runtime.options.profile) !== undefined) {
-    noteModeObservation(runtime, foreignSessionID, "config_option_update")
+    noteModeObservation(runtime, foreignSessionID, "config_option_update", accountId, scoped)
   } else if (merged.mode === undefined) {
     // The complete frame retired every mode source — the provenance
     // record (and any ack riding it) has nothing left to describe.
-    runtime.modeProvenance.delete(foreignSessionID)
+    mapDelete(runtime.modeProvenance, foreignSessionID, accountId, scoped)
   }
   // A surviving independent `modes` catalog keeps its own provenance.
 }
@@ -219,19 +241,21 @@ export const adoptWriteResponse = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
   responseOptions: ReadonlyArray<ConfigOption>,
+  accountId?: string,
+  scoped = accountId !== undefined,
 ): void => {
   const merged = mergeConfigOptionsIntoCatalog(
-    runtime.sessionCatalogs.get(foreignSessionID) ?? emptySessionCatalog(),
+    mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped) ?? emptySessionCatalog(),
     responseOptions,
     runtime.options.profile,
   )
-  runtime.sessionCatalogs.set(foreignSessionID, merged)
-  noteForeignCurrent(runtime, foreignSessionID, merged)
+  mapSet(runtime.sessionCatalogs, foreignSessionID, merged, accountId, scoped)
+  noteForeignCurrent(runtime, foreignSessionID, merged, accountId, scoped)
   if (findCatalogFacet(responseOptions, "mode", runtime.options.profile) !== undefined) {
-    noteModeObservation(runtime, foreignSessionID, "session/set_config_option")
+    noteModeObservation(runtime, foreignSessionID, "session/set_config_option", accountId, scoped)
   } else if (merged.mode === undefined) {
     // The complete response retired every mode source — the provenance
     // record (and any ack riding it) has nothing left to describe.
-    runtime.modeProvenance.delete(foreignSessionID)
+    mapDelete(runtime.modeProvenance, foreignSessionID, accountId, scoped)
   }
 }

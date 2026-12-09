@@ -97,9 +97,10 @@ describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins
     expect(cursorProfile.launch.envOverrideAliases).toEqual(["GROK_AGENT_BIN"])
     expect(cursorProfile.launch.homeFallback?.map((entry) => entry.relPath)).toContain(".grok/bin/agent-host")
 
-    expect(cursorProfile.accountIsolation).toEqual({
+    expect(cursorProfile.accountIsolation).toMatchObject({
       canonicalEnvVar: "XAI_API_KEY",
       envVars: ["CURSOR_API_KEY", "XAI_API_KEY"],
+      populateEnvVars: ["CURSOR_API_KEY", "XAI_API_KEY"],
     })
     expect(cursorProfile.effortOptionIds).toContain("reasoning_effort")
     expect(cursorProfile.copy.providerName).toContain("Cursor / Grok Build")
@@ -1024,6 +1025,7 @@ rl.on("line", (line) => {
       harness: "github-copilot",
       acpBinary: { path: bin, version: "1.0.121" },
       authEpoch: 0,
+      accountId: "default",
       cwd: dir,
       observedAt: "2026-12-07T10:00:00.000Z",
       sessionAuthVerified: true,
@@ -1035,6 +1037,7 @@ rl.on("line", (line) => {
           harness: "github-copilot",
           acpBinary: { path: bin, version: "1.0.121" },
           authEpoch: 0,
+          accountId: "default",
           cwd: dir,
           sessionAuthVerified: true,
         },

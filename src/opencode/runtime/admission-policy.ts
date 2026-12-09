@@ -107,8 +107,8 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
       admissionFloor,
     ) === "tightened"
   const liveCatalog =
-    bound !== undefined && input.switchCause === undefined && runtime.attached.has(bound.foreignSessionID)
-      ? runtime.sessionCatalogs.get(bound.foreignSessionID)
+    ownedBound !== undefined && input.switchCause === undefined && runtime.isForeignAttached(ownedBound.accountId, ownedBound.foreignSessionID, true)
+      ? runtime.sessionCatalogs.getFor(ownedBound.accountId, ownedBound.foreignSessionID)
       : undefined
   const liveAvailableModes = liveCatalog?.mode?.availableModeIds
   const permissionMediationAvailable = runtime.options.permissionBridge !== undefined

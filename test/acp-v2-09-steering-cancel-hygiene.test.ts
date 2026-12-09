@@ -36,7 +36,7 @@ import { rootParentage } from "./support/parentage"
 import { hostDoubleCalls, hostStorage, pluginHostDouble, setHostAppVersion } from "./support/plugin-host"
 import { restoreSavedEnv, setEnv } from "./support/spawn-env"
 
-const FORK_HEADER = "x-devin-fork-session-id"
+const FORK_HEADER = "x-steward-fork-session-id"
 const FAKE_LAUNCHED = realPathOf(FAKE_BIN)
 const FAKE_STAMP = { path: FAKE_LAUNCHED, version: null, identity: readArtifactIdentity(FAKE_LAUNCHED) }
 
@@ -1028,7 +1028,7 @@ describe("ACP-V2-09: Post-admit steering, cancellation fencing, lifecycle GC, an
     expect(partErrorText(sibParts)).toBe("")
   })
 
-  test("FORK_HEADER & SDK Align: model.request stamps x-devin-fork-session-id for forked sessions, and NativeSelectionObserver works via model.request + session.model.selected/session.agent.selected without experimental.model.resolve", async () => {
+  test("FORK_HEADER & SDK Align: model.request stamps x-steward-fork-session-id for forked sessions, and NativeSelectionObserver works via model.request + session.model.selected/session.agent.selected without experimental.model.resolve", async () => {
     const dir = scratchDir()
     const log = join(dir, "wire.ndjson")
     const booted = await bootPluginHost({ dir, log, scenario: "basic" })
@@ -1039,7 +1039,7 @@ describe("ACP-V2-09: Post-admit steering, cancellation fencing, lifecycle GC, an
     expect(sessionHookNames).toContain("model.request")
     expect(sessionHookNames).toContain("fork")
 
-    // 2. model.request stamps x-devin-fork-session-id when session is forked (via fork hook or SessionRow.fork).
+    // 2. model.request stamps x-steward-fork-session-id when session is forked (via fork hook or SessionRow.fork).
     const parentID = "ses_fork_source"
     const forkedID = "ses_fork_child"
     const unhookedForkID = "ses_fork_row_only"
