@@ -1,3 +1,4 @@
+import { mergePlatformEnv, RESERVED_HARNESS_ENV } from "./cross-os-platform.mjs"
 import type { WireDialect, UpdateMeta } from "./wire-dialect"
 import {
   asNumber,
@@ -187,9 +188,12 @@ export const scrubSpawnEnv = (env: NodeJS.ProcessEnv, dialect: WireDialect): Rec
   )
 }
 
-const SPAWN_ENV_EXPLICIT_RESERVED: ReadonlySet<string> = new Set([
-  "DEVIN_CLOUD", "NPM_HMOC_STEWARD_KEY", "HMOC_PUBLIC_DEPLOY_KEY", "NPM_TOKEN", "NODE_AUTH_TOKEN", "DOTENV_KEY", "PATH", "PATHEXT",
-])
+// Canonical reserved set lives in cross-os-platform (shared with settings
+// validation); the explicit-bind reserve is that set minus loader keys,
+// which bindExplicitSpawnEnv rejects separately via isLoaderInjectionKey.
+const SPAWN_ENV_EXPLICIT_RESERVED: ReadonlySet<string> = new Set(
+  [...RESERVED_HARNESS_ENV].filter((key) => !LOADER_ENV_KEYS.has(key)),
+)
 const explicitSpawnEnvs = new WeakMap<object, Readonly<Record<string, string>>>()
 
 // Binds explicitly configured per-harness / shared-global env vars to a launch
@@ -205,6 +209,32 @@ export const bindExplicitSpawnEnv = (env: Record<string, string>, explicitEnv: R
 }
 
 export const explicitSpawnEnvFor = (env: object): Readonly<Record<string, string>> | undefined => explicitSpawnEnvs.get(env)
+
+// Spawn env composition: scrub the ambient base first, then merge
+// operator-bound explicit vars verbatim (loader keys still stripped last).
+// Merging before scrubbing would silently delete explicitly configured
+// secret env vars whose names match secret families.
+export const composeSpawnEnv = (
+  baseEnv: NodeJS.ProcessEnv,
+  explicitEnv: Readonly<Record<string, string>> | undefined,
+  dialect: WireDialect,
+): Record<string, string> => {
+  const scrubbed = scrubSpawnEnv(baseEnv, dialect)
+  if (explicitEnv === undefined) return stripLoaderEnv(scrubbed)
+  // Defense for direct callers: reserved/loader keys never enter via the
+  // explicit side either (bindExplicitSpawnEnv already filters its own).
+  const filteredExplicit = Object.fromEntries(
+    Object.entries(explicitEnv).filter(([key]) => {
+      const upper = key.toUpperCase()
+      return !SPAWN_ENV_EXPLICIT_RESERVED.has(upper) && !isLoaderInjectionKey(upper)
+    }),
+  )
+  const merged = mergePlatformEnv(scrubbed, filteredExplicit)
+  const definedOnly = Object.fromEntries(
+    Object.entries(merged).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  )
+  return stripLoaderEnv(definedOnly)
+}
 
 const STDERR_CREDENTIAL_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g,

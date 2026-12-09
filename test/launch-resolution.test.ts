@@ -25,6 +25,7 @@ import { claudeAcpProfile, devinProfile, githubCopilotProfile } from "../src/har
 import type { HarnessProfile } from "../src/harness-profile"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { claudeFixtureProfile, cursorFixtureProfile, freebuffFixtureProfile } from "./support/profile"
+import { classifyRowScope } from "../src/core/catalog-evidence"
 
 const SCRATCH = realpathSync(tmpdir())
 const FAKE = new URL("./fake-acp.ts", import.meta.url).href
@@ -299,7 +300,7 @@ describe("E2 configured-bin version at admission", () => {
     readonly source: AcpBinarySource
   }[] = [
     { profile: devinProfile, configured: { optionBin: "" }, version: null, source: "options" },
-    { profile: claudeFixtureProfile, configured: { optionBin: "" }, version: "0.99.1", source: "options" },
+    { profile: claudeFixtureProfile, configured: { optionBin: "" }, version: null, source: "options" },
     { profile: cursorFixtureProfile, configured: { optionBin: "" }, version: null, source: "options" },
     { profile: freebuffFixtureProfile, configured: { optionBin: "" }, version: null, source: "options" },
     { profile: antigravityProfile, configured: { optionBin: "" }, version: null, source: "options" },
@@ -316,8 +317,9 @@ describe("E2 configured-bin version at admission", () => {
         expect(provenance.path).toBe(realpathSync(bin))
         expect(provenance.version).toBe(row.version)
         expect(provenance.source).toBe(row.source)
-        // The frozen digest is the fake's own bytes — the version label is
-        // declared, not measured.
+        // The frozen digest is the fake's own bytes; version stays null for
+        // direct binaries (detection happens via --version probes, never a
+        // profile constant masquerading as the installed build).
         expect(provenance.identity?.sha256).toHaveLength(64)
         expect(existsSync(f.log)).toBe(false)
       } finally { f.close() }
@@ -388,6 +390,94 @@ describe("E2 configured-bin version at admission", () => {
 // MH-28 1A: the migrated lookup reaches win32 targets through the injected
 // target/io seam — deterministic on this host, zero spawns, zero foreign
 // bytes executed.
+describe("ACP-V2-33 Copilot package-runner route identity", () => {
+  test("CLI and language-server variants stamp distinct package identity through the same npx runner and partition catalog scope", () => {
+    const f = fixture()
+    try {
+      const runner = join(f.path, "npx")
+      writeFileSync(runner, "#!/bin/sh\nexit 99\n", { mode: 0o700 })
+      const env = { ...f.env, PATH: f.path }
+      const stampFor = (runtimeVariant: "cli" | "language-server") => {
+        const resolution = resolveLaunch(githubCopilotProfile.launch, { runtimeVariant }, f.cwd, env)
+        if (resolution.outcome.kind !== "resolved") throw new Error(`expected resolved ${runtimeVariant}`)
+        return resolveAcpBinary(githubCopilotProfile.launch, { runtimeVariant }, f.cwd, env, resolution)
+      }
+      const cli = stampFor("cli")
+      const ls = stampFor("language-server")
+      expect(cli.package).toBe("@github/copilot@1.0.122")
+      expect(ls.package).toBe("@github/copilot-language-server@1.578.0")
+      expect(cli.version).toBe("1.0.122")
+      expect(ls.version).toBe("1.578.0")
+      const toStamp = (p: typeof cli) => {
+        if (p.path === null) throw new Error("expected resolved binary path")
+        return { path: p.path, version: p.version, ...(p.identity === undefined ? {} : { identity: p.identity }), ...(p.package === undefined ? {} : { package: p.package }) }
+      }
+      const cliRow = { harness: "github-copilot", acpBinary: toStamp(cli), authEpoch: 1 }
+      const lsExpected = { harness: "github-copilot", acpBinary: toStamp(ls), authEpoch: 1 }
+      expect(classifyRowScope(cliRow, lsExpected).kind).toBe("foreign-scope")
+      expect(classifyRowScope(cliRow, { harness: "github-copilot", acpBinary: toStamp(cli), authEpoch: 1 }).kind).toBe("in-scope")
+      expect(classifyRowScope(cliRow, { harness: "github-copilot", acpBinary: toStamp(cli), authEpoch: 2 }).kind).toBe("foreign-scope")
+      // Package field isolation: identical runner path+version, different package only.
+      const sameVersionLs = { ...toStamp(ls), version: cli.version }
+      const pkgOnly = classifyRowScope(cliRow, { harness: "github-copilot", acpBinary: sameVersionLs, authEpoch: 1 })
+      expect(pkgOnly.kind).toBe("foreign-scope")
+      if (pkgOnly.kind === "foreign-scope") expect(pkgOnly.mismatchedFields).toContain("acpBinary.package")
+      // One-sided package (stamped row predates package identity): unprovable, never in-scope.
+      const cliStamp = toStamp(cli)
+      const legacyStamp = { path: cliStamp.path, version: cliStamp.version, ...(cliStamp.identity === undefined ? {} : { identity: cliStamp.identity }) }
+      expect(classifyRowScope(
+        { harness: "github-copilot", acpBinary: legacyStamp, authEpoch: 1 },
+        { harness: "github-copilot", acpBinary: toStamp(cli), authEpoch: 1 },
+      ).kind).toBe("unknown-scope")
+    } finally {
+      f.close()
+    }
+  })
+})
+
+describe("ACP-V2-33 symlinked package runners keep package identity", () => {
+  test("npx -> npx-cli.js symlink stamps distinct CLI/LS packages and versions", () => {
+    const f = fixture()
+    try {
+      const cliJs = join(f.path, "npx-cli.js")
+      writeFileSync(cliJs, "#!/bin/sh\nexit 99\n", { mode: 0o700 })
+      symlinkSync(cliJs, join(f.path, "npx"))
+      const env = { ...f.env, PATH: f.path }
+      const stampFor = (runtimeVariant: "cli" | "language-server") => {
+        const resolution = resolveLaunch(githubCopilotProfile.launch, { runtimeVariant }, f.cwd, env)
+        if (resolution.outcome.kind !== "resolved") throw new Error(`expected resolved ${runtimeVariant}`)
+        return resolveAcpBinary(githubCopilotProfile.launch, { runtimeVariant }, f.cwd, env, resolution)
+      }
+      const cli = stampFor("cli")
+      const ls = stampFor("language-server")
+      expect(cli.package).toBe("@github/copilot@1.0.122")
+      expect(ls.package).toBe("@github/copilot-language-server@1.578.0")
+      expect(cli.version).toBe("1.0.122")
+      expect(ls.version).toBe("1.578.0")
+    } finally {
+      f.close()
+    }
+  })
+
+  test("bunx -> bun symlink stamps the language-server package", () => {
+    const f = fixture()
+    try {
+      const bunReal = join(f.path, "bun")
+      symlinkSync(process.execPath, bunReal)
+      const bunxLink = join(f.path, "bunx")
+      symlinkSync(bunReal, bunxLink)
+      const env = { ...f.env, PATH: f.path }
+      const resolution = resolveLaunch(githubCopilotProfile.launch, { optionBin: bunxLink, runtimeVariant: "language-server" }, f.cwd, env)
+      if (resolution.outcome.kind !== "resolved") throw new Error("expected resolved bunx language-server")
+      const provenance = resolveAcpBinary(githubCopilotProfile.launch, { optionBin: bunxLink, runtimeVariant: "language-server" }, f.cwd, env, resolution)
+      expect(provenance.package).toBe("@github/copilot-language-server@1.578.0")
+      expect(provenance.version).toBe("1.578.0")
+    } finally {
+      f.close()
+    }
+  })
+})
+
 describe("MH-28 resolveExecutable on an injected win32 target", () => {
   const win32 = { platform: "win32", arch: "x64" as const }
   const env = {

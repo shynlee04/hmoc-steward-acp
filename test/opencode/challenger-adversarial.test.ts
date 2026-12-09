@@ -395,6 +395,10 @@ describe("Challenger adversarial regressions (Gate 2 Shard 1)", () => {
     expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/Library/Application Support/opencode/opencode.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
     expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.claude/settings.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
     expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.cursor/mcp.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.grok/auth.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.config/grok/token"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.devin"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
+    expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "shell", resources: ["cat .grok/auth.json"] })).toMatchObject({ effect: "ask" })
     expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.config/github-copilot/hosts.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
     expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.codex/auth.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
 

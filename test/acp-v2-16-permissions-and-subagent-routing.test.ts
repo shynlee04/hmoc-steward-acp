@@ -42,6 +42,7 @@ import {
 import { NATIVE_CONSUMED_KEY } from "../src/opencode/native-inputs"
 import { startSessionMcpBridge } from "../src/opencode/mcp-bridge/server"
 import { runSyncedCompaction } from "../src/opencode/runtime/compaction-sync"
+import { buildScopedCoverage } from "../src/opencode/runtime/mode-settings"
 import { runtimeForDriver } from "../src/opencode/runtime/state"
 import { admitOpenCodeHost } from "../src/opencode/plugin"
 import { createOpenCodeSubagentPort } from "../src/delegation/subagent-port"
@@ -229,7 +230,7 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
 
   test("admitOpenCodeHost exposes foreignPermissionMediator sharing per-cwd registry across reloads and attaches stage/unstage/evaluateWitnessed onto permissionBridge", () => {
     const cwd = tempWorkspace("acp-v2-16-reload-")
-    const port = { permission: { assert: async () => {} }, location: { directory: cwd } }
+    const port = { permission: { assert: async () => {}, hook: async () => ({ dispose: async () => {} }) }, location: { directory: cwd } }
     const gen1 = admitOpenCodeHost(port)
     const gen2 = admitOpenCodeHost(port)
     expect(gen1.kind).toBe("admitted")
@@ -270,7 +271,7 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
     expect(evalHook).toBeDefined()
 
     // Stage through a second admission sharing the same per-cwd registry (same process reload contract).
-    const peerHost = admitOpenCodeHost({ permission: { assert: async () => {} }, location: { directory: cwd } })
+    const peerHost = admitOpenCodeHost({ permission: { assert: async () => {}, hook: async () => ({ dispose: async () => {} }) }, location: { directory: cwd } })
     expect(peerHost.kind).toBe("admitted")
     if (peerHost.kind !== "admitted") return
 
@@ -320,6 +321,7 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
     let orderMeta: Record<string, unknown> | undefined
     const orderedHost = admitOpenCodeHost({
       permission: {
+        hook: async () => ({ dispose: async () => {} }),
         assert: (input) => {
           orderMeta = input.metadata
           return new Promise<void>((resolve) => { resolveOrderAssert = resolve })
@@ -377,7 +379,7 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
     orderedHost.permissionBridge.unstage!(stagedOrderToken)
   })
 
-  test("setupDelegation stays alive and disarms evaluate witness when ctx.permission.hook throws or is absent", async () => {
+  test("setupDelegation refuses when ctx.permission.hook throws during evaluate registration or is absent — forced asks cannot degrade silently", async () => {
     const cwd = tempWorkspace("acp-v2-16-hookfail-")
     const double = pluginHostDouble({ directory: cwd })
     const brokenPermission = {
@@ -386,12 +388,74 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
         throw new Error("evaluate hook unsupported")
       },
     }
-    const dispose = await setupDelegation({
+    await expect(setupDelegation({
       ...double.context,
       permission: brokenPermission,
+    })).rejects.toThrow(/permission\.hook/)
+
+    const absentDouble = pluginHostDouble({ directory: cwd })
+    expect(Reflect.deleteProperty(absentDouble.context.permission, "hook")).toBe(true)
+    await expect(setupDelegation(absentDouble.context)).rejects.toThrow(/permission\.hook/)
+  })
+
+  test("buildScopedCoverage labels pre-spawn asking evidence provisional and narrows unmediated coverage to edit-only", async () => {
+    const cwd = tempWorkspace("acp-v2-16-liveverify-")
+    const withBridge = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd,
+      storage: memoryStore(),
+      sessionParentage: rootParentage,
+      permissionBridge: {
+        ask: async (ask) => ({ kind: "decided", id: ask.id, effect: "allow", reply: "once", source: "user" }),
+      },
+      spawnEngine: async () => {
+        throw new Error("unused in builder seam test")
+      },
     })
-    disposers.push(dispose)
-    expect(double.languages.get("devin")).toBeDefined()
+    drivers.push(withBridge)
+    const runtime = runtimeForDriver(withBridge)
+    expect(runtime).toBeDefined()
+    if (runtime === undefined) return
+    const baseInput = {
+      planTarget: false,
+      regime: "asking" as const,
+      mode: "normal",
+      liveCatalog: undefined,
+      permissionsFacet: undefined,
+      autoBridgeReady: false,
+      grantEnabled: false,
+    }
+    // No live modes yet (pre-spawn): profile candidates stand in
+    // PROVISIONALLY — the channel exists for stage-1 scope admission but
+    // its evidence must not claim live verification (stage-2 re-checks
+    // against the real catalog after session/new).
+    const unverified = buildScopedCoverage(runtime, { ...baseInput, availableModes: undefined })(undefined)
+    const provisionalChannel = unverified?.channels.find((c) => c.id === "asking-mode")
+    expect(provisionalChannel).toBeDefined()
+    expect(provisionalChannel?.evidence).toContain("provisional")
+    const verified = buildScopedCoverage(runtime, { ...baseInput, availableModes: ["normal", "plan"] })(undefined)
+    const verifiedChannel = verified?.channels.find((c) => c.id === "asking-mode")
+    expect(verifiedChannel).toBeDefined()
+    expect(verifiedChannel?.evidence).not.toContain("provisional")
+
+    const withoutBridge = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd,
+      storage: memoryStore(),
+      sessionParentage: rootParentage,
+      spawnEngine: async () => {
+        throw new Error("unused in builder seam test")
+      },
+    })
+    drivers.push(withoutBridge)
+    const bareRuntime = runtimeForDriver(withoutBridge)
+    expect(bareRuntime).toBeDefined()
+    if (bareRuntime === undefined) return
+    // Without a host bridge the channel narrows to edit-only degraded
+    // coverage (foreign asks still settle through the driver bridge).
+    const unmediated = buildScopedCoverage(bareRuntime, { ...baseInput, availableModes: ["normal", "plan"] })(undefined)
+    const unmediatedAsking = unmediated?.channels.find((c) => c.id === "asking-mode")
+    expect(unmediatedAsking?.actions).toEqual(["edit"])
   })
 
   test("v2.4.5 omitted-origin directAlways requires evaluateObserved && hostSaveAllowed && !hostRequiredFresh && !evaluateWitnessDisarmed && !autoResolved && saveRequested", async () => {

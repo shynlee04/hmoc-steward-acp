@@ -539,7 +539,7 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
 
     expect(cursorProfile.launch.acpVersion).toBe("2026.12.04")
     expect(cursorProfile.thinkingFacet).toBeUndefined()
-    expect(cursorProfile.askingMode).toBe("agent")
+    expect(cursorProfile.askingMode).toBeUndefined()
     expect(cursorProfile.delegatedMode).toBe("agent")
 
     expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.122")

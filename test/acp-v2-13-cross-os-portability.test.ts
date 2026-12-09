@@ -160,7 +160,7 @@ describe("ACP-V2-13: Cross-OS hardening, Node.js portability, Linux Antigravity 
       }
     }, 10_000)
 
-    test("resolveSupportedTarget and antigravityInstallOffer support linux-x64 and linux-arm64 at 1.5.2 while keeping ANTIGRAVITY_REGISTRY.version === 1.4.3", () => {
+    test("resolveSupportedTarget covers linux-x64/arm64 while archive-only 1.5.2 rows emit no install offer", () => {
       expect(ANTIGRAVITY_REGISTRY.version).toBe("1.4.3")
       expect(TESTED_BASELINES.antigravity).toBe("1.4.3")
 
@@ -169,17 +169,10 @@ describe("ACP-V2-13: Cross-OS hardening, Node.js portability, Linux Antigravity 
       expect(linuxX64Target).toBe("linux-x64")
       expect(linuxArm64Target).toBe("linux-arm64")
 
-      const x64Offer = antigravityInstallOffer(process.env, "linux", "x64")
-      expect(x64Offer).toBeDefined()
-      expect(x64Offer?.version).toBe("1.5.2")
-      expect(x64Offer?.sha256).toBe("99dd8612450805011619d7b8447ce374c289e00549d8557f36790e1dd6256852")
-      expect(x64Offer?.target).toBe("linux-x64")
-
-      const arm64Offer = antigravityInstallOffer(process.env, "linux", "arm64")
-      expect(arm64Offer).toBeDefined()
-      expect(arm64Offer?.version).toBe("1.5.2")
-      expect(arm64Offer?.sha256).toBe("e729e05ef54ef0763e48900032466b47fa7c9939cde257f93ba49410ab577acb")
-      expect(arm64Offer?.target).toBe("linux-arm64")
+      // No measured members on Linux: the managed artifact can never be
+      // launch-selected, so no offer is made (env-pointed binaries still work).
+      expect(antigravityInstallOffer(process.env, "linux", "x64")).toBeUndefined()
+      expect(antigravityInstallOffer(process.env, "linux", "arm64")).toBeUndefined()
     }, 10_000)
 
     test("Linux 1.5.2 archive-only managed par is refused by installer without --force and never mislabeled consistent 1.4.3 by --check", () => {

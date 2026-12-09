@@ -6,6 +6,7 @@ import { catalogBinaryStampEqual } from "./acp-session-core"
 import type { EngineSpawnInput } from "./engine-port"
 import {
   LaunchResolutionError,
+  replacePackageSpecInArgv,
   resolveAcpProvenance,
   resolveLaunch,
   selectLaunchCandidate,
@@ -347,9 +348,11 @@ export const prepareProfileEngine = (
         const baseArgv = view.launch.variantArgv !== undefined
           ? view.launch.variantArgv(frozen.executable, configuredLaunch.runtimeVariant, discovered)
           : view.launch.argv(frozen.executable, discovered)
-        const argv = configuredLaunch.extraArgs !== undefined && configuredLaunch.extraArgs.length > 0
+        const rebuilt = configuredLaunch.extraArgs !== undefined && configuredLaunch.extraArgs.length > 0
           ? [...baseArgv, ...configuredLaunch.extraArgs]
           : baseArgv
+        // Pinned package wins over current runtimeVariant on cold restart.
+        const argv = frozen.package === undefined ? rebuilt : replacePackageSpecInArgv(rebuilt, frozen.package)
         resolved = { source: "default", outcome: { ...frozen, argv } }
       } else {
         resolved = { source: "default", outcome: frozen }
@@ -417,12 +420,15 @@ export const prepareProfileEngine = (
       const acpBinaryVersion =
         resolved.outcome.acpBinaryVersion !== undefined
           ? resolved.outcome.acpBinaryVersion
-          : (frozen !== undefined && managedVerified ? (view.launch.acpVersion ?? null) : undefined)
+          : (frozen !== undefined && managedVerified
+            ? (view.launch.acpVersionForTarget?.(launchCtx.platform, launchCtx.arch) ?? view.launch.acpVersion ?? null)
+            : undefined)
       const launch: Extract<LaunchOutcome, { readonly kind: "resolved" }> = {
         kind: "resolved",
         executable: launched,
         argv: resolved.outcome.argv,
         identity,
+        ...(resolved.outcome.package === undefined ? {} : { package: resolved.outcome.package }),
         ...(acpBinarySource === undefined ? {} : { acpBinarySource }),
         ...(acpBinaryVersion === undefined ? {} : { acpBinaryVersion }),
       }
@@ -431,6 +437,7 @@ export const prepareProfileEngine = (
         path: launched,
         version: provenance.version,
         identity,
+        ...(provenance.package === undefined ? {} : { package: provenance.package }),
       })
       const commandProcessor = resolveLaunchCommandProcessor(launched, launch.argv[0], launchCtx)
       const preparedArgv = Object.freeze([...launch.argv])

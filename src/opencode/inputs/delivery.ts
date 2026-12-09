@@ -247,6 +247,7 @@ export const planDelivery = (input: {
     tail: continuations.map(bridgeResultBlock),
     omitEmptyTranscript: true,
     ...(input.escapeSlashCommands === undefined ? {} : { escapeSlashCommands: input.escapeSlashCommands }),
+    ...(input.seedBound === undefined ? { allowMarkerOmit: true } : {}),
     maxChars: resolveSeedCharBudget(input.seedBound),
   })
   return {
@@ -362,6 +363,7 @@ export const planSeed = (input: {
     pending,
     ...(latest === undefined ? {} : { latest }),
     ...(input.escapeSlashCommands === undefined ? {} : { escapeSlashCommands: input.escapeSlashCommands }),
+    ...(input.seedBound === undefined ? { allowMarkerOmit: true } : {}),
     maxChars: Math.max(0, resolveSeedCharBudget(input.seedBound) - (input.reservedTailChars ?? 0)),
   })
   return {

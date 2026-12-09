@@ -235,7 +235,7 @@ export const ensureSession = async (
       }
       return spawned
     })()
-    runtime.enginePool.setStarting(slot, starting, launch?.identity)
+    runtime.enginePool.setStarting(slot, starting, launch)
     try { return await starting }
     finally { if (slot.sessionStarting === starting) runtime.enginePool.setStarting(slot, undefined) }
   }

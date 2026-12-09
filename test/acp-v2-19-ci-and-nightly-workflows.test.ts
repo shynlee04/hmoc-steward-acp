@@ -534,14 +534,14 @@ describe("ACP-V2-19 Slice 2: upstream version alignment checker and nightly work
     const opentuiCore = report.items.find((i) => i.id === "opentui-core")
     expect(opentuiCore?.status).toBe("informational-drift")
     expect(opentuiCore?.pinHold?.heldTo).toBe("opencode")
-    expect(opentuiCore?.pinHold?.heldVersion).toBe("2.4.6")
+    expect(opentuiCore?.pinHold?.heldVersion).toBe("2.5.0")
 
     const docsItem = report.items.find((i) => i.id === "devin-acp-docs")
     expect(docsItem?.status).toBe("informational-drift")
 
     const md = mod.formatMarkdownReport(report)
     expect(md).toContain("@opentui/core")
-    expect(md).toContain("v2.4.6")
+    expect(md).toContain("v2.5.0")
     expect(md).toContain("informational-drift")
   })
 

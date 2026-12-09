@@ -646,21 +646,24 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     })
   }
   registrations.push(await ctx.tool.hook("execute.before", nativeBuiltinSelectionGuard(activeProfiles)))
-  if (typeof ctx.permission?.hook === "function") {
-    try {
-      registrations.push(
-        await ctx.permission.hook("evaluate", (event) => {
-          foreignPermissionMediator.evaluate(event)
-          permissionBridge.observeEvaluate(event)
-          for (const cell of dispatchCells) cell.deliverEvaluate(event)
-        }),
-      )
-    } catch (error) {
-      permissionBridge.disarmEvaluateWitness()
-      bridgeJournal?.({ event: "permission-hook-unavailable", message: boundedJournalMessage(error) })
-    }
-  } else {
-    permissionBridge.disarmEvaluateWitness()
+  // permission.hook is a required admission contract (see host-compatibility):
+  // without the evaluate rewrite, forced asks silently degrade to host rules.
+  // Registration failure therefore refuses setup instead of disarming.
+  try {
+    registrations.push(
+      await ctx.permission.hook("evaluate", (event) => {
+        foreignPermissionMediator.evaluate(event)
+        permissionBridge.observeEvaluate(event)
+        for (const cell of dispatchCells) cell.deliverEvaluate(event)
+      }),
+    )
+  } catch (error) {
+    throw new HostCompatibilityError({
+      feature: "delegation",
+      version: admission.version,
+      missingContract: "permission.hook",
+      remedy: `Update OpenCode to a release that provides a working permission.hook (evaluate registration failed: ${boundedJournalMessage(error)}).`,
+    })
   }
   registrations.push(...await registerContextReplay(ctx))
   const providerRpc = await registerStewardProviderRpc({
@@ -688,7 +691,15 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     osEnv,
     launchEnv,
     granularDenyStore,
-    updatePort: createProductionUpdatePort({ acpBinary, profiles: mountedProfiles, settingsStore: trackedSettingsStore, osEnv, launchEnv }),
+    updatePort: createProductionUpdatePort({
+      acpBinary,
+      profiles: mountedProfiles,
+      settingsStore: trackedSettingsStore,
+      resolveBinaryFor: (profile, explicitBin) =>
+        resolveAcpBinary(profile.launch, baseLaunchFor(profile, explicitBin), ctx.location.directory, launchEnv),
+      osEnv,
+      launchEnv,
+    }),
   })
   notifyProviderRpcChanged = providerRpc.notifyChanged
   registrations.push(providerRpc)

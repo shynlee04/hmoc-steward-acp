@@ -205,6 +205,12 @@ export interface AcpBinaryProvenance {
   // dependencies) when the launch resolution could read it — scope-stamp
   // evidence that a same-version byte change can never impersonate.
   readonly identity?: ArtifactIdentity
+  // The pinned package spec (`name@version`) the runner argv selects, when
+  // the launch resolves through a package runner (npx/bunx). Two variants
+  // can share one runner binary while selecting different packages — the
+  // runner digest alone never distinguishes them, so scope stamps carry
+  // the package separately from the runner identity.
+  readonly package?: string
   // True when resolution fell back to an unconfigured package runner (e.g. npx)
   // rather than an installed local ACP binary — startup catalog discovery skips
   // unsolicited package downloads while on-demand turns can still invoke it.
@@ -293,6 +299,9 @@ export type LaunchOutcome =
     // Frozen byte identity (realpath + sha256 + dependencies) read at
     // resolution; spawn re-verifies it before any foreign startup.
     readonly identity?: ArtifactIdentity
+    // Pinned package spec selected by a runner argv (`npx -y <pkg>`,
+    // `bunx <pkg>` / `bunx x <pkg>`); absent for direct-binary launches.
+    readonly package?: string
     readonly acpBinarySource?: AcpBinarySource
     readonly acpBinaryVersion?: string | null
     readonly resolvedViaFallbackCommand?: boolean
@@ -420,6 +429,52 @@ export const verifyManagedLaunchTarget = (
 
 // Declared fallbacks (`homeFallback` + trailing `managedInstall`) apply only
 // when no explicit override was selected.
+// Positional package identity for runner argv forms (`npx -y <pkg>`,
+// `bunx <pkg>`, `bunx x <pkg>`): the token the runner will fetch and exec.
+// Returns undefined for direct-binary argv, where no package selection
+// exists and the executable's own identity is the whole story.
+const packageTokenIndex = (argv: readonly string[]): number => {
+  // Runner argv forms survive executable canonicalization only in their
+  // argument shape (`npx` realpaths to `npx-cli.js`, `bunx` to `bun`), so
+  // detect the package position by shape first, then by runner name.
+  const yIdx = argv.indexOf("-y", 1)
+  if (yIdx > 0 && argv[yIdx + 1] !== undefined) return yIdx + 1
+  if (argv[1] === "x") return 2
+  const bin = (argv[0] ?? "").split(/[\\/]/).pop()?.toLowerCase()
+  const arg1 = argv[1]
+  if (arg1 === undefined || arg1.startsWith("-")) return -1
+  if (bin === "npx" || bin === "npx.cmd" || bin === "npx.exe" || bin === "npx.ps1" || bin === "npx-cli.js" || bin === "npx-cli") return 1
+  if (bin === "bunx" || bin === "bunx.cmd" || bin === "bunx.exe" || bin === "bunx.ps1") return 1
+  return -1
+}
+
+export const packageSpecFromArgv = (argv: readonly string[]): string | undefined => {
+  const index = packageTokenIndex(argv)
+  if (index < 0) return undefined
+  const token = argv[index]
+  return token === undefined || token.startsWith("-") ? undefined : token
+}
+
+export const packageVersionFromSpec = (pkg: string): string | undefined => {
+  const at = pkg.lastIndexOf("@")
+  if (at <= 0) return undefined
+  const version = pkg.slice(at + 1)
+  return version.length > 0 && !version.includes("/") ? version : undefined
+}
+
+// Re-pin a runner argv to `pkg` in place (same token position); a
+// direct-binary argv has no package token to replace and passes through.
+export const replacePackageSpecInArgv = (
+  argv: readonly string[],
+  pkg: string,
+): readonly string[] => {
+  const index = packageTokenIndex(argv)
+  if (index < 0 || argv[index] === undefined) return argv
+  const next = [...argv]
+  next[index] = pkg
+  return next
+}
+
 export const resolveLaunch = (
   spec: LaunchSpec,
   configured: ConfiguredLaunch,
@@ -500,19 +555,32 @@ export const resolveLaunch = (
     const baseArgv = spec.variantArgv !== undefined
       ? spec.variantArgv(executable, configured.runtimeVariant, probe.resolved)
       : spec.argv(executable, probe.resolved)
+    const finalArgv = configured.extraArgs !== undefined && configured.extraArgs.length > 0
+      ? [...baseArgv, ...configured.extraArgs]
+      : baseArgv
+    // A runner-selected package is the serving artifact: stamp its pinned
+    // spec and derive the serving version from it, never from the profile's
+    // default-variant version (CLI vs language-server share one runner).
+    const pkg = packageSpecFromArgv(finalArgv)
+    const pkgVersion = pkg === undefined ? undefined : packageVersionFromSpec(pkg)
     return {
       source: first.source,
       outcome: {
         kind: "resolved",
         executable,
-        argv: configured.extraArgs !== undefined && configured.extraArgs.length > 0
-          ? [...baseArgv, ...configured.extraArgs]
-          : baseArgv,
+        argv: finalArgv,
         ...(identity === undefined ? {} : { identity }),
+        ...(pkg === undefined ? {} : { package: pkg }),
         acpBinarySource,
-        acpBinaryVersion: acpBinarySource === "managed"
-          ? spec.acpVersionForTarget?.(ctx.platform, ctx.arch) ?? spec.acpVersion ?? null
-          : spec.managedManifest === undefined ? spec.acpVersionForTarget?.(ctx.platform, ctx.arch) ?? spec.acpVersion ?? null : null,
+        // Version is detection, not declaration: package tokens and
+        // manifest-verified managed artifacts carry a version; a direct
+        // local binary reports null (callers probe --version) so a pinned
+        // profile constant never masquerades as the installed build.
+        acpBinaryVersion: pkgVersion !== undefined
+          ? pkgVersion
+          : acpBinarySource === "managed"
+            ? spec.acpVersionForTarget?.(ctx.platform, ctx.arch) ?? spec.acpVersion ?? null
+            : null,
         ...(resolvedViaFallbackCommand ? { resolvedViaFallbackCommand: true } : {}),
         ...(resolvedViaPackageRunner ? { resolvedViaPackageRunner: true } : {}),
       },
@@ -607,13 +675,13 @@ export const resolveDetectedBinaryPath = (
 export const resolveAcpProvenance = (
   spec: LaunchSpec,
   outcome: LaunchOutcome,
-): Pick<AcpBinaryProvenance, "path" | "version" | "identity"> => {
+): Pick<AcpBinaryProvenance, "path" | "version" | "identity" | "package"> => {
   const resolvedPath = outcome.kind === "resolved" ? outcome.executable : null
   const identity = outcome.kind === "resolved" ? outcome.identity : undefined
   const identityField = identity === undefined ? {} : { identity }
+  const pkg = outcome.kind === "resolved" ? outcome.package : undefined
+  const packageField = pkg === undefined ? {} : { package: pkg }
   const carriedVersion = outcome.kind === "resolved" ? outcome.acpBinaryVersion : undefined
-  const version = carriedVersion !== undefined
-    ? carriedVersion
-    : spec.managedManifest === undefined ? spec.acpVersion ?? null : null
-  return { path: resolvedPath, version, ...identityField }
+  const version = carriedVersion !== undefined ? carriedVersion : null
+  return { path: resolvedPath, version, ...identityField, ...packageField }
 }

@@ -23,6 +23,7 @@ import {
   type ProviderSummaryView,
   type ProvidersChangedEvent,
 } from "../src/protocol/provider-rpc"
+import { REGISTERED_PROFILES, supportsOpenSourceUpdate } from "../src/harness-profile"
 import { accountOwnershipLabel, formatRelativeChecked } from "../src/protocol/provider-ui-format"
 import { ProvidersDialog } from "../src/tui/providers-dialog"
 import { createProvidersTuiState } from "../src/tui/providers-state"
@@ -1333,10 +1334,20 @@ describe("Provider settings TUI/GUI surfaces & CJS bundle (R4)", () => {
     expect(formatRelativeChecked("2026-12-03T10:00:00.000Z", "Checked ", nowMs)).toBe("Checked 2026-12-03")
     expect(formatRelativeChecked(null, "Checked ", nowMs)).toBe("Not checked yet")
 
+    // Derived from profile supply-chain policy: only claude-acp (and the
+    // steward pseudo-harness) support open-source updates; Copilot's
+    // proprietary CLI/LS must never offer an always-refused action.
     expect(supportsFromSourceUi("claude-acp")).toBe(true)
-    expect(supportsFromSourceUi("github-copilot")).toBe(true)
+    expect(supportsFromSourceUi("github-copilot")).toBe(false)
     expect(supportsFromSourceUi("devin")).toBe(false)
+    expect(supportsFromSourceUi("antigravity")).toBe(false)
+    expect(supportsFromSourceUi("cursor")).toBe(false)
     expect(supportsFromSourceUi("steward")).toBe(false)
+    // Parity: descriptor visibility must match profile supply-chain policy
+    // for every registered harness (the RPC refuses fromSource on false).
+    for (const profile of REGISTERED_PROFILES) {
+      expect(harnessUiDescriptor(profile.id).showFromSourceOption).toBe(supportsOpenSourceUpdate(profile.id))
+    }
 
     expect(accountOwnershipLabel("opencode-connect")).toBe("OpenCode /connect")
     expect(accountOwnershipLabel("steward-local")).toBe("Steward local")

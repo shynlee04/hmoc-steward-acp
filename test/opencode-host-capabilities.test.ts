@@ -35,6 +35,9 @@ const recordingPermission = (denial?: Error) => ({
     this.requests.push(input)
     if (denial !== undefined) throw denial
   },
+  async hook() {
+    return { dispose: async () => {} }
+  },
 })
 
 const admitted = (permission = recordingPermission(), overrides: Partial<typeof deps> = {}) => {
@@ -69,7 +72,12 @@ test("admitted host forwards a permission ask to OpenCode and returns its approv
   })
 })
 
-test("admitted host optionally binds permission.reply while keeping assert-only hosts admitted", async () => {
+test("host without permission.hook is refused — forced asks cannot be enforced", () => {
+  const capabilities = createHostCapabilities({ permission: { assert: async () => {} } }, deps)
+  expect(capabilities).toEqual({ kind: "refused", missingContract: "permission.hook" })
+})
+
+test("admitted host optionally binds permission.reply when the host provides it", async () => {
   type PermissionReplyInput = Parameters<Plugin.Context["permission"]["reply"]>[0]
   let rejectAssert: ((error: Error) => void) | undefined
   let capturedCorrelation: unknown
@@ -83,6 +91,9 @@ test("admitted host optionally binds permission.reply while keeping assert-only 
     async reply(input: PermissionReplyInput) {
       if (this.marker !== "bound-this") throw new Error("lost permission this binding")
       replies.push(input)
+    },
+    async hook() {
+      return { dispose: async () => {} }
     },
   }
   const capabilities = createHostCapabilities({ permission }, deps)

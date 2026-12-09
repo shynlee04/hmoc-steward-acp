@@ -26,10 +26,10 @@ Three rules govern executable detection:
 
 ## 2. Install hmoc-steward-acp
 
-Documentation for `0.7.3`. Install the plugin globally through OpenCode:
+Documentation for `0.7.4`. Install the plugin globally through OpenCode:
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.7.3
+opencode plugin add hmoc-steward-acp@0.7.4
 ```
 
 Alternatively, run the shipped installer to check OpenCode V2 and Harness availability and wire `opencode.json` automatically:
@@ -42,7 +42,7 @@ npx hmoc-steward-acp --diagnostics   # redacted diagnostic report (add --json fo
 npx hmoc-steward-acp --force         # wire opencode.json even if no Harness CLI is installed yet
 ```
 
-For manual project-only installation, add `"hmoc-steward-acp@0.7.3"` to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older package entry instead of adding a duplicate.
+For manual project-only installation, add `"hmoc-steward-acp@0.7.4"` to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older package entry instead of adding a duplicate.
 
 ## 3. Run first turns with free opencode/big-pickle
 

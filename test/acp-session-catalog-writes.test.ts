@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { bindExplicitSpawnEnv, explicitSpawnEnvFor, scrubSpawnEnv, scrubStderrTail, stripLoaderEnv } from "../src/acp-frames"
+import { bindExplicitSpawnEnv, composeSpawnEnv, explicitSpawnEnvFor, scrubSpawnEnv, scrubStderrTail, stripLoaderEnv } from "../src/acp-frames"
 import type { ConfigOption } from "../src/acp"
 import {
   decodeConfigOptionsResponse,
@@ -471,6 +471,26 @@ describe("Spawn env, stderr scrubbing, and provider settings reserved keys", () 
       devinProfile.dialect,
     )
     expect(scrubbed).toEqual({ SAFE: "1" })
+
+    // Explicitly configured secret env vars survive spawn composition:
+    // scrubbing applies to the ambient base, never to operator-bound vars.
+    const withExplicit = bindExplicitSpawnEnv({}, {
+      OPENAI_API_KEY: "sk-test",
+      CUSTOM_MCP_TOKEN: "tok",
+      GITHUB_TOKEN: "ght",
+      DATABASE_URL: "postgres://x",
+    })
+    const composed = composeSpawnEnv(
+      { PATH: "/usr/bin", HOME: "/home/u", AMBIENT_SECRET_KEY: "ambient" },
+      explicitSpawnEnvFor(withExplicit),
+      devinProfile.dialect,
+    )
+    expect(composed["OPENAI_API_KEY"]).toBe("sk-test")
+    expect(composed["CUSTOM_MCP_TOKEN"]).toBe("tok")
+    expect(composed["GITHUB_TOKEN"]).toBe("ght")
+    expect(composed["DATABASE_URL"]).toBe("postgres://x")
+    expect(composed["PATH"]).toBe("/usr/bin")
+    expect(composed["AMBIENT_SECRET_KEY"]).toBeUndefined()
     expect(stripLoaderEnv({ GLIBC_TUNABLES: "glibc.malloc.check=1", ZDOTDIR: "/evil", OK: "2" })).toEqual({ OK: "2" })
 
     const redacted = scrubStderrTail("Authorization: Bearer sk-abc1234567890xyz https://user:secretpass@host/path sk-ant-secret987654321")

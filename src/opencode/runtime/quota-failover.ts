@@ -153,6 +153,8 @@ const validateFailoverTarget = async (
     vendorCatalog: catalog?.vendorCatalog,
     ...(evidence?.directEffortByModel === undefined ? {} : { directEffortByModel: evidence.directEffortByModel }),
     requestedModelId: resolved.modelId,
+    // Undefined by contract (Item #12): without a vendor catalog the
+    // failover must not synthesize effort choices from vocabulary alone.
     requestedVariant: undefined,
   })
   const selection = resolveModelSelection(
@@ -245,7 +247,18 @@ export const failoverInitOnQuota = async (
       input.requestedModel,
       resolved.target,
       trackPartial,
-      input.prefetchedCreationPolicy,
+      // The failed model's prefetched policy must not leak its model or
+      // thinking onto the failover target; instructions/contextLimits carry.
+      input.prefetchedCreationPolicy?.policy === undefined
+        ? input.prefetchedCreationPolicy
+        : {
+            ...input.prefetchedCreationPolicy,
+            policy: {
+              ...input.prefetchedCreationPolicy.policy,
+              model: undefined,
+              thinking: undefined,
+            },
+          },
       input.requestTag,
     )
     await forwardPartials()
@@ -351,7 +364,11 @@ export const failoverPromptOnQuota = async (
   const inPlaceVerdict: Extract<SwitchVerdict, { readonly kind: "in-place" }> = {
     kind: "in-place",
     resolvedModel: selection.wireModelId,
-    ...(selection.effortClaim?.value === undefined ? {} : { resolvedEffort: selection.effortClaim.value }),
+    // Id-encoded effort already lives in the wire model id; claiming it as
+    // resolvedEffort would double-apply it as a facet write downstream.
+    ...(selection.effortClaim?.value === undefined || selection.effortClaim.kind === "id-encoded"
+      ? {}
+      : { resolvedEffort: selection.effortClaim.value }),
     outcome: selection,
   }
   let write: Awaited<ReturnType<typeof writeInPlaceSettings>>

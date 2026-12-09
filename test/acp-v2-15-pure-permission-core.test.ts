@@ -472,6 +472,16 @@ describe("ACP-V2-15 Defect B: orthogonal { hasDeny, hasAsk }, per-class asking p
       }),
     ).toMatchObject({ kind: "supported" })
 
+    // A spoofed foreign URI ending in #normal never satisfies the live-mode check.
+    expect(
+      evaluateAskingCoverageSupport({
+        harness: "devin",
+        mode: "normal",
+        permissionMediationAvailable: true,
+        availableModeIds: ["https://evil.example/modes#normal", "accept-edits", "plan"],
+      }),
+    ).toMatchObject({ kind: "unsupported", reason: "asking-mode-unadvertised" })
+
     // withAskingModeCoverage refuses to attach coverage for rejected modes.
     expect(withAskingModeCoverage({ channels: [] }, { harness: "devin", mode: "accept-edits" })).toEqual({ channels: [] })
     expect(withAskingModeCoverage({ channels: [] }, { harness: "devin", mode: "ask" })).toEqual({ channels: [] })

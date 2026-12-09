@@ -31,7 +31,7 @@ export interface CatalogPublishScope {
   readonly harness: string
   readonly acpBinary:
   | CatalogBinaryStamp
-  | { readonly path: string | null; readonly version: string | null; readonly identity?: CatalogBinaryStamp["identity"] }
+  | { readonly path: string | null; readonly version: string | null; readonly identity?: CatalogBinaryStamp["identity"]; readonly package?: string }
   readonly authEpoch: number
   readonly cwd: string
 }

@@ -448,7 +448,7 @@ describe("Rev-W4B quota-failover rollback failure", () => {
   test("a failed init-failover rollback evicts the half-switched session and preserves the reason", async () => {
     const dir = scratchDir("wave3b-rollback-")
     const store = memoryStore()
-    const profile: HarnessProfile = { ...devinProfile, modelFamilies: [], subagentQuotaFailover: "model-beta#xhigh" }
+    const profile: HarnessProfile = { ...devinProfile, subagentQuotaFailover: "model-beta#xhigh" }
     const events: Array<Record<string, unknown>> = []
     const driver = createNativeDelegationDriver({
       profile,

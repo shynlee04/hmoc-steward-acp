@@ -1335,7 +1335,7 @@ const dispose = await plugin.setup({
       return { ...registration, events: { emit: async () => {} } };
     },
   },
-  permission: { assert: async () => {}, reply: async () => {} },
+  permission: { assert: async () => {}, reply: async () => {}, hook: async () => registration },
   session: {
     hook: async (name) => { hooks.push("session:" + name); return registration; },
     create: async () => ({ id: "ses_probe" }),

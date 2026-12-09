@@ -151,6 +151,7 @@ export const createProductionUpdatePort = (deps: {
   readonly acpBinary: Record<string, AcpBinaryProvenance>
   readonly profiles: readonly HarnessProfile[]
   readonly settingsStore: ProviderSettingsStore
+  readonly resolveBinaryFor?: (profile: HarnessProfile, explicitBin: string | null | undefined) => AcpBinaryProvenance
   readonly osEnv?: CrossOsEnv
   readonly launchEnv?: NodeJS.ProcessEnv
   readonly resolveExpectedSha256?: (input: {
@@ -321,10 +322,13 @@ export const createProductionUpdatePort = (deps: {
       const effectiveBin = deps.settingsStore.cachedBinaryPath(harnessId) ?? staged.binaryPath
       const profile = deps.profiles.find((entry) => entry.id === harnessId)
       if (profile !== undefined) {
-        deps.acpBinary[profile.id] = {
-          ...(deps.acpBinary[profile.id] ?? { path: effectiveBin, version: staged.version, source: "managed" }),
+        // Recompute provenance wholesale like setBinaryPath/setRuntimeVariant:
+        // spreading the previous stamp would fuse the old binary's identity
+        // or runner package onto the updated binary's path/version.
+        deps.acpBinary[profile.id] = deps.resolveBinaryFor?.(profile, effectiveBin) ?? {
           path: effectiveBin,
           version: staged.version,
+          source: "managed" as const,
         }
       }
       return {
@@ -370,23 +374,25 @@ export const registerStewardProviderRpc = async (
     readonly harnessId: string
     readonly acpBinary: AcpBinaryProvenance | undefined
     readonly authEpoch: number
-    readonly cwd: string
   }): Promise<boolean> => {
     const expectedPath = input.acpBinary?.path ?? null
     if (expectedPath === null) return false
     const raw = await deps.storage.get(catalogEvidenceKey(input.harnessId)).catch(() => undefined)
     const parsed = parseCatalogEvidence(raw)
     if (parsed === undefined) return false
+    // Provider-catalog lens (same as post-auth promotion and catalog
+    // publication): live rows from any workspace prove auth here, not
+    // just rows stamped to this exact cwd.
     const expectedScope = catalogMembershipExpectation({
-      kind: "workspace-observation",
+      kind: "provider-catalog",
       harness: input.harnessId,
       acpBinary: {
         path: expectedPath,
         version: input.acpBinary?.version ?? null,
         ...(input.acpBinary?.identity === undefined ? {} : { identity: input.acpBinary.identity }),
+        ...(input.acpBinary?.package === undefined ? {} : { package: input.acpBinary.package }),
       },
       authEpoch: input.authEpoch,
-      cwd: input.cwd,
     })
     const normalizeCwd = (dir: string): string => normalizeWorkspaceIdentity(dir, osEnv.platform)
     for (let i = parsed.updates.length - 1; i >= 0; i -= 1) {
@@ -438,7 +444,6 @@ export const registerStewardProviderRpc = async (
           harnessId: profile.id,
           acpBinary: deps.acpBinary[profile.id],
           authEpoch: deps.resolveAuthEpoch?.(profile.id) ?? 0,
-          cwd: deps.cwd,
         })
       : false
     const authStatus: ProviderSummaryView["authStatus"] =

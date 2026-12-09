@@ -52,6 +52,7 @@ export const REQUIRED_SERVER_CONTRACTS = [
   { contract: "session.prompt", present: (ctx: unknown) => hasFunction(ctx, "session.prompt") },
   { contract: "permission.assert", present: (ctx: unknown) => hasFunction(ctx, "permission.assert") },
   { contract: "permission.reply", present: (ctx: unknown) => hasFunction(ctx, "permission.reply") },
+  { contract: "permission.hook", present: (ctx: unknown) => hasFunction(ctx, "permission.hook") },
   { contract: "storage.get", present: (ctx: unknown) => hasFunction(ctx, "storage.get") },
   { contract: "storage.set", present: (ctx: unknown) => hasFunction(ctx, "storage.set") },
   { contract: "event.subscribe", present: (ctx: unknown) => hasFunction(ctx, "event.subscribe") },

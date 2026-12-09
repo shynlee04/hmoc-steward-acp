@@ -61,6 +61,7 @@ const CORE = new Set([
   "src/core/model-ref.ts",
   "src/core/harness-contract.ts",
   "src/core/harness-permission-config.ts",
+  "src/core/permission-anchors.ts",
   "src/core/harness-session.ts",
   "src/core/mode-policy.ts",
   "src/core/permission-action.ts",

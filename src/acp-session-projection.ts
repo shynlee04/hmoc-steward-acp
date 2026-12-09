@@ -123,6 +123,7 @@ export const providerCatalogPublicationInput = (
             path: binaryPath,
             version: scope.acpBinary.version,
             ...(scope.acpBinary.identity === undefined ? {} : { identity: scope.acpBinary.identity }),
+            ...(scope.acpBinary.package === undefined ? {} : { package: scope.acpBinary.package }),
           },
           authEpoch: scope.authEpoch,
           cwd: scope.cwd,

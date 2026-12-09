@@ -1,9 +1,9 @@
 # Hướng dẫn vận hành (Operations)
 
 > [!NOTE]
-> English is canonical ([operations.md](./operations.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.7.3`.
+> English is canonical ([operations.md](./operations.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.7.4`.
 
-Tài liệu này mô tả hành vi vận hành hằng ngày của `hmoc-steward-acp`: những thành phần đăng ký lúc nạp plugin, cách khám phá danh mục chi phối việc chọn model, cách phiên con chạy và hủy, cơ chế OpenCode kiểm soát quyền và lưu **Allow always** theo dự án, và cách phiên duy trì liên tục qua compaction và khởi động lại. Tài liệu cho `0.7.3`.
+Tài liệu này mô tả hành vi vận hành hằng ngày của `hmoc-steward-acp`: những thành phần đăng ký lúc nạp plugin, cách khám phá danh mục chi phối việc chọn model, cách phiên con chạy và hủy, cơ chế OpenCode kiểm soát quyền và lưu **Allow always** theo dự án, và cách phiên duy trì liên tục qua compaction và khởi động lại. Tài liệu cho `0.7.4`.
 
 ## 1. Thành phần đăng ký khi nạp plugin
 
@@ -34,7 +34,7 @@ Tham chiếu model có dạng `provider/model` hoặc `provider/model#variant`. 
 - **Tạo phiên con.** Gọi công cụ `subagent` tích hợp với `agent: "devin-delegate"`, `"antigravity-delegate"`, `"claude-acp-delegate"`, `"cursor-delegate"`, hoặc `"github-copilot-delegate"` sẽ tạo một phiên con OpenCode thật. Truyền `model` để ghim model đã công bố, hoặc bỏ trống để giữ mặc định của phiên ngoại lai.
 - **Chạy song song trên OpenCode `2.4.6`.** Các phiên con `subagent` chạy bất đồng bộ, trả `sessionID` ngay và thông báo cho phiên cha khi hoàn tất để nhiều tác vụ độc lập chạy đồng thời.
 - **Quyền sở hữu lượt và hàng đợi prompt.** Lượt đang chạy tách biệt với binding lưu bền vững; lệnh bổ sung giữa lượt được xếp hàng mượt đến khi lượt hiện tại tất toán, và chuyển Harness hoặc provider gốc sẽ dọn cache driver cũ.
-- **Tiếp tục phiên con.** Truyền `sessionID` của phiên con để nối lại hội thoại. Driver gắn lại phiên ngoại lai bằng `session/load` khi Harness hỗ trợ; nếu không hỗ trợ hoặc lệch tài khoản/kho lưu trữ, binding dừng kèm lỗi rõ ràng thay vì tự mở phiên thay thế.
+- **Tiếp tục phiên con.** Truyền `sessionID` của phiên con để nối lại hội thoại. Cùng tài khoản: driver gắn lại quỹ đạo ngoại lai hiện có qua `session/load` khi được hỗ trợ, hoặc `session/resume` khi Harness ưu tiên resume; nếu không hỗ trợ cả hai, binding dừng kèm lỗi rõ ràng thay vì tự mở phiên thay thế. Khi **tài khoản đang hoạt động thay đổi**: việc tiếp tục luân chuyển có chủ đích — một quỹ đạo ngoại lai mới được gieo từ lịch sử OpenCode dưới tài khoản mới, còn binding cũ được lưu vào hồ sơ switched-out (kể cả khi binding cũ bị gián đoạn do crash). Binding bị gián đoạn dưới **cùng** tài khoản sẽ tạm dừng rõ ràng kèm lý do có tên. Lượt chạy vẫn đang diễn ra dưới tài khoản cũ không bao giờ bị chuyển tài khoản làm gián đoạn — admission mới trong lúc lượt đó chạy sẽ bị từ chối kèm thông báo chờ tất toán.
 - **Hủy lượt.** Hủy lượt ở phiên cha hoặc phiên con gửi `session/cancel` tới phiên ngoại lai và chờ tất toán trước khi giải phóng khóa lượt.
 - **Subagent nội bộ của Harness.** Khi Harness tự tạo agent con nội bộ có quan hệ cha con xác thực, Steward chiếu các phiên con đó vào cây phiên của OpenCode để tiến độ hiển thị trực tiếp trên giao diện và định tuyến thẻ hỏi quyền của agent con lên đúng phiên con (hiển thị nổi lên phiên gốc ngay cả khi lượt cha đã tất toán trước).
 
@@ -43,15 +43,17 @@ Tham chiếu model có dạng `provider/model` hoặc `provider/model#variant`. 
 - **Quy tắc OpenCode quyết định.** Mọi yêu cầu `session/request_permission` từ phiên ngoại lai đi qua pipeline quyền của OpenCode. Quy tắc đã cấu hình, phán quyết đã lưu theo dự án, các mốc bảo vệ bí mật (`.env`, `.ssh`, `.aws`, kho token) và `deny` tường minh luôn có hiệu lực, trong đó `deny` luôn thắng.
 - **Hỏi quyền tương tác và lưu `Allow always` theo dự án.** Các quy tắc `ask` được trung gian tương tác trên cả năm Harness (bao gồm tùy chọn `allow_all: "off"` của GitHub Copilot). Chọn **Allow always** lưu trực tiếp vào kho quyền theo dự án của OpenCode cho lệnh shell đơn sạch (lưu nguyên văn không tự mở rộng wildcard) và origin web (`https://host/*`) khi chính sách save/auto của OpenCode cho phép; lệnh shell ghép và yêu cầu đang stream dở chỉ hỏi từng lần.
 - **Không có công tắc vượt quyền ở mức plugin.** Không có tùy chọn bỏ qua quyền theo Harness; các khóa đã ngừng hỗ trợ (như khóa bỏ qua quyền hoặc khóa chọn model/thinking) làm từ chối nạp plugin kèm tên.
+- **Deny đã lưu khác cổng bị từ chối.** Deny chi tiết đã lưu là quy tắc chính xác theo dự án và tài khoản từ lần từ chối trước; xóa **một** mục chỉ gỡ quy tắc đó, còn **Clear all denies** gỡ mọi deny đã lưu của Harness trên mọi dự án và tài khoản. Cổng thư mục ngoài bị từ chối một lần là khác: đó là từ chối một lần từ host, không phải deny đã lưu và không có mục để xóa.
 - **Harness giữ chính sách công cụ gốc.** Các phiên không bị giới hạn (kể cả bộ quy tắc `.env` mặc định của OpenCode) tiếp tục dùng chính sách toàn cục cộng dự án của tệp thực thi đã chọn tại thư mục làm việc, trong khi lớp bảo vệ mốc bí mật vẫn kiểm soát tệp nhạy cảm lúc chạy.
 - **Thực thi hoặc từ chối giới hạn host.** Mọi giới hạn năng lực do host đặt ra được kiểm soát trước tác vụ ngoại lai hoặc từ chối trước khi gửi prompt.
+- **Host thiếu trung gian hỏi quyền bị từ chối khi nạp.** Các yêu cầu hỏi bắt buộc (ví dụ mốc bảo vệ và câu hỏi theo phạm vi phiên con) được thực thi nhờ hook đánh giá quyền của host viết lại quyết định của host. Vì hook này bắt buộc cho các bảo đảm trên, host không cung cấp hook sẽ bị từ chối ngay lúc đăng ký kèm chẩn đoán có tên, thay vì nạp lên với câu hỏi bị suy yếu âm thầm. Thẻ quyền hay phán quyết `allow` của host đơn thuần không bao giờ được trình bày như cơ chế chứa thư mục làm việc.
 - **Tất toán công cụ trung thực.** Lời gọi công cụ ngoại lai còn treo khi lượt kết thúc tất toán bằng lỗi thiếu kết quả kết thúc rõ ràng, không tạo kết quả giả.
 
 ## 5. Lịch sử, compaction và khởi động lại
 
 - **OpenCode sở hữu bản ghi hội thoại.** Tin nhắn, phần công cụ, diff và checkpoint nằm ở OpenCode. Các hook ngữ cảnh chiếu tin nhắn host, prompt hệ thống và nội dung skill đã chọn vào phiên ngoại lai.
 - **Liên tục qua compaction.** Khi OpenCode nén phiên (`/compact`), các peer ACP tương thích đồng bộ tại chỗ và giữ nguyên role agent đang hoạt động. Khi OpenCode tự nén hoặc peer đang lạnh, Steward phát hiện ranh giới compaction và xoay vòng sạch sang phiên ngoại lai mới được gieo mầm bằng bản tóm tắt cùng các lượt sau compaction, đồng thời đánh giá lại quy tắc quyền mới nhất cho phiên gốc.
-- **Binding bền vững qua khởi động lại.** Bản ghi lưu trữ phân tách phiên cha/con sở hữu trực tiếp với phiên con ngoại lai quan sát được. Lệch tài khoản hoặc kho lưu trữ sẽ bị từ chối kèm lỗi có tên thay vì âm thầm tạo phiên thay thế.
+- **Binding bền vững qua khởi động lại.** Bản ghi lưu trữ phân tách phiên cha/con sở hữu trực tiếp với phiên con ngoại lai quan sát được. Ba trường hợp luôn phân biệt: gắn lại cùng tài khoản nối tiếp quỹ đạo hiện có; đổi tài khoản đang hoạt động luân chuyển sang quỹ đạo mới được gieo (không phải thay thế âm thầm — đây là hành vi đổi tài khoản đã công bố, binding cũ được lưu hồ sơ); binding cùng tài khoản bị gián đoạn tạm dừng kèm lý do có tên. Việc tiếp tục thông thường không bao giờ âm thầm thay bằng phiên ngoại lai không liên quan.
 
 ## 6. Tùy chọn tệp thực thi và cầu nối MCP
 

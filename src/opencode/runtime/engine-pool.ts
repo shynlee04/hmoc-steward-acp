@@ -50,7 +50,7 @@ export interface WorkspaceEnginePool {
   setStarting(
     slot: EnginePoolSlot,
     promise: Promise<CanonicalHarnessSession> | undefined,
-    launchIdentity?: ArtifactIdentity,
+    launch?: { readonly identity?: ArtifactIdentity; readonly package?: string },
   ): void
   startingMatches(slot: EnginePoolSlot, launch: NativeCreationLaunch | undefined, sameIdentity: (a: ArtifactIdentity | undefined, b: ArtifactIdentity | undefined) => boolean): boolean
   markAllStaleForAuthEpoch(knownAuthEpoch: number): void
@@ -88,7 +88,7 @@ export const createWorkspaceEnginePool = (
   const slots = new Map<string, EnginePoolSlot>()
   const sessionToSlot = new WeakMap<object, EnginePoolSlot>()
   const foreignToSlot = new Map<string, EnginePoolSlot>()
-  const startingIdentities = new WeakMap<Promise<CanonicalHarnessSession>, ArtifactIdentity | undefined>()
+  const startingIdentities = new WeakMap<Promise<CanonicalHarnessSession>, { readonly identity?: ArtifactIdentity; readonly package?: string } | undefined>()
   let focused: EnginePoolSlot | undefined
   let attachedRef = sharedAttached
   let lastClearedAuthEpoch = 0
@@ -164,6 +164,11 @@ export const createWorkspaceEnginePool = (
   }
 
   const attachForeign = (slot: EnginePoolSlot, foreignSessionID: string): void => {
+    // One owner per foreign id: detach any prior slot claiming the same id
+    // (identical vendor session ids across isolated accounts must not
+    // leave two slots believing they own the attachment).
+    const prior = foreignToSlot.get(foreignSessionID)
+    if (prior !== undefined && prior !== slot) prior.attached.delete(foreignSessionID)
     slot.attached.add(foreignSessionID)
     attachedRef.add(foreignSessionID)
     foreignToSlot.set(foreignSessionID, slot)
@@ -206,23 +211,26 @@ export const createWorkspaceEnginePool = (
     focused = slot
   }
 
-  const setStarting: WorkspaceEnginePool["setStarting"] = (slot, promise, launchIdentity) => {
+  const setStarting: WorkspaceEnginePool["setStarting"] = (slot, promise, launch) => {
     if (closed && promise !== undefined) {
       void promise.then((session) => session.close().catch(() => {}), () => {})
       return
     }
     slot.sessionStarting = promise
     if (promise !== undefined) {
-      startingIdentities.set(promise, launchIdentity)
+      startingIdentities.set(promise, launch)
       focused = slot
     }
   }
 
   const startingMatches: WorkspaceEnginePool["startingMatches"] = (slot, launch, sameIdentity) => {
     if (slot.sessionStarting === undefined) return false
-    const startingId = startingIdentities.get(slot.sessionStarting)
-    if (launch?.identity !== undefined) return sameIdentity(startingId, launch.identity)
-    return startingId === undefined
+    const starting = startingIdentities.get(slot.sessionStarting)
+    // Two variants behind one runner share the runner digest; only the
+    // package separates their starting engines.
+    if ((starting?.package ?? null) !== (launch?.package ?? null)) return false
+    if (launch?.identity !== undefined) return sameIdentity(starting?.identity, launch.identity)
+    return starting?.identity === undefined
   }
 
   const markAllStaleForAuthEpoch = (knownAuthEpoch: number): void => {

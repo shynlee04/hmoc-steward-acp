@@ -16,6 +16,7 @@ import {
   type HarnessProfile,
 } from "../src/harness-profile"
 import { planDelivery, planSeed } from "../src/opencode/inputs/delivery"
+import { applySeedBudget } from "../src/opencode/inputs/seed-budget"
 import { projectHistory } from "../src/opencode/inputs/history"
 import type { ConsumedStamp } from "../src/opencode/inputs/wire-text"
 import { createNativeObservations } from "../src/opencode/native-observations"
@@ -764,6 +765,26 @@ describe("ACP-V2-28 C-1: Protected-tail bounded cold seeding (seed-budget.ts & s
     expect(plan.text.length).toBeLessThanOrEqual(120_000)
     expect(plan.text).toContain(latestDirective)
     expect(plan.text).toContain("[... earlier transcript/tool output omitted to preserve latest prompt ...]")
+  })
+
+  test("applySeedBudget drops the optional omission marker when it alone overflows the cap, preserving the protected latest verbatim", () => {
+    const latestText = "L".repeat(300)
+    const result = applySeedBudget({
+      head: ["SYS"],
+      transcript: [
+        { id: "msg_old", kind: "user", text: "O".repeat(400) },
+        { id: "msg_latest", kind: "user", text: latestText },
+      ],
+      pending: [],
+      latest: "msg_latest",
+      maxChars: 600,
+      allowMarkerOmit: true,
+    })
+    expect(result.text.length).toBeLessThanOrEqual(600)
+    expect(result.text).toContain(latestText)
+    expect(result.seedTrimmed?.omittedRows).toBe(1)
+    expect(result.seedTrimmed?.finalChars).toBeLessThanOrEqual(600)
+    expect(result.seedTrimmed?.markerOmitted).toBe(true)
   })
 
   test("driver admission budgets transcript against explicit verified seedBound so oversized history succeeds with protected tail, while irreducible oversized latest pauses under NBR-06", async () => {

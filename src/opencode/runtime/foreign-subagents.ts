@@ -7,6 +7,10 @@ import { dropSessionCatalog } from "./catalog-state"
 import { journal } from "./journal"
 import type { ProviderRuntime } from "./state"
 
+// Coupling note: wiring a detached-child watcher implicitly enables
+// empty-spawn-ack holding (the detached child's announcement can land
+// after the parent's tool ack). Set `holdEmptySubagentSpawnAck` explicitly
+// to override that default in either direction.
 const shouldHoldEmptySubagentSpawnAck = (
   runtime: ProviderRuntime,
   tracker: ForeignSubagentTracker | undefined,

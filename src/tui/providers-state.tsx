@@ -752,7 +752,7 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
               value: { kind: "clear-one" as const, id: d.id },
               description: `${d.accountId} · ${d.projectRoot}`,
             })),
-            { title: `Clear all denies for ${p.displayName}`, value: { kind: "clear-all" as const }, description: `Remove all ${entries.length} saved deny rule(s)` },
+            { title: `Clear all denies for ${p.displayName}`, value: { kind: "clear-all" as const }, description: `Remove all ${entries.length} saved deny rule(s) across every project and account for this Harness` },
           ],
         })
         if (disposed || choice === undefined) return

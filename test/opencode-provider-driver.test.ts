@@ -118,8 +118,15 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
       kind: "refused",
       missingContract: "permission.assert",
     })
-    const admitted = admitOpenCodeHost({
+    expect(admitOpenCodeHost({
       permission: { async assert() {} },
+      location: { directory: cwd },
+    })).toEqual({
+      kind: "refused",
+      missingContract: "permission.hook",
+    })
+    const admitted = admitOpenCodeHost({
+      permission: { async assert() {}, async hook() { return { dispose: async () => {} } } },
       location: { directory: cwd },
     })
     expect(admitted.kind).toBe("admitted")

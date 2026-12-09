@@ -403,7 +403,8 @@ const matchingEvidenceFor = (
     harness: "devin",
     acpBinary: {
       path: canonical,
-      version: "1.2.3",
+      // Direct binaries report a null version (detection, not declaration).
+      version: null,
       identity,
     },
     readTextFile: true,
@@ -437,7 +438,7 @@ describe("NBR-08 prepared engine launch and evidenced fs capability takeover (RE
       fs: { readTextFile: true, writeTextFile: true },
     })
     expect(prepared.acpBinaryProvenance.path).toBe(realPathOf(FAKE_BIN))
-    expect(prepared.acpBinaryProvenance.version).toBe("1.2.3")
+    expect(prepared.acpBinaryProvenance.version).toBeNull()
     expect(prepared.foreignCoverage.channels).toEqual([
       {
         id: "client-fs",

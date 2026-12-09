@@ -194,6 +194,9 @@ export const createV1CanonicalClient = (
       void result.catch(() => {})
       return { kind: "dispatched" }
     },
+    // Pull seam is dormant on the live v1 client: production updates arrive
+    // by push through `events`. Only the canonical bridge's test doubles
+    // pull; a live caller here is a wiring bug, so fail loudly by name.
     nextUpdate: async () => {
       throw new V2TransportError({ kind: "unsupported-method" })
     },

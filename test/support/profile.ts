@@ -303,13 +303,6 @@ export const claudeFixtureProfile: HarnessProfile = {
   thinkingFacet: true,
   effortOptionIds: ["effort"],
   engineBoundary: cwdScopedSessionListBoundary("claude fixture engine boundary refuses session/list without cwd"),
-  tupleIdentity: [
-    { identity: "node", detected: "fixture node", configured: "fixture node", verified: "verified" },
-    { identity: "claude-agent-acp", detected: "fixture adapter", configured: "fixture adapter", verified: "verified" },
-    { identity: "sdk-bundled-claude", detected: "fixture sdk", configured: "fixture sdk", verified: "unproven" },
-    { identity: "installed-claude", detected: "fixture cli", configured: "none", verified: "unproven" },
-  ],
-  subscriptionGuard: { flag: "--hide-claude-auth" },
   observation: { tool: "claude-observation", metaKey: "claude", permissionPrefix: "claude-" },
   pluginSignIn: false,
   copy: {
@@ -343,10 +336,6 @@ export const cursorFixtureProfile: HarnessProfile = {
   modelFacet: true,
   thinkingFacet: false,
   engineBoundary: cwdScopedSessionListBoundary("cursor fixture engine boundary refuses session/list without cwd"),
-  tupleIdentity: [
-    { identity: "cursor-agent", detected: "fixture cursor", configured: "fixture cursor", verified: "verified" },
-    { identity: "acp-registry-cursor", detected: "fixture registry", configured: "none", verified: "unproven" },
-  ],
   observation: { tool: "cursor-observation", metaKey: "cursor", permissionPrefix: "cursor-" },
   pluginSignIn: false,
   copy: {

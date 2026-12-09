@@ -11,7 +11,7 @@ import {
   claudeAcpProfile,
   cursorProfile,
   defaultRuntimeVariantFor,
-  deriveDelegatedMode,
+  deriveAskingPosture,
   githubCopilotProfile,
   isProprietaryClosedCli,
   supportsOpenSourceUpdate,
@@ -213,7 +213,7 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     const profile = RUNTIME_PROFILES.find((p) => p.id === "cursor")!
     expect(profile).toBe(cursorProfile)
     expect(cursorAdapter.id).toBe("cursor")
-    expect(cursorAdapter.displayName).toBe("Cursor")
+    expect(cursorAdapter.displayName).toBe("Cursor / Grok Build")
     expect(profile.launch.acpVersion).toBe("2026.12.04")
 
     // Unpinned update artifacts refuse fail-closed with CS-SEC-03.
@@ -235,11 +235,13 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
 
     expect(profile.dialect).toBe(cursorDialect)
     expect(profile.delegatedMode).toBe("agent")
-    expect(profile.askingMode).toBe("agent")
+    expect(profile.askingMode).toBeUndefined()
     expect(profile.thinkingFacet).toBeUndefined()
-    expect(deriveDelegatedMode("allow", profile)).toEqual({ kind: "mode", mode: "agent", regime: "delegated" })
-    expect(deriveDelegatedMode("deny", profile)).toEqual({ kind: "mode", mode: "agent", regime: "delegated" })
-    expect(deriveDelegatedMode("ask", profile)).toEqual({ kind: "mode", mode: "agent", regime: "asking" })
+    const postureFor = (edit: "allow" | "ask" | "deny") =>
+      deriveAskingPosture({ edit, askClasses: edit === "ask" ? ["edit"] : [], permissionMediationAvailable: true, profile })
+    expect(postureFor("allow")).toMatchObject({ kind: "mode", mode: "agent", regime: "delegated" })
+    expect(postureFor("deny")).toMatchObject({ kind: "mode", mode: "agent", regime: "delegated" })
+    expect(postureFor("ask")).toMatchObject({ kind: "mode", mode: "agent", regime: "asking" })
 
     // Verified local binary resolves with sha256 artifact identity stamp.
     const dir = makeTempDir("cursor-bin-")

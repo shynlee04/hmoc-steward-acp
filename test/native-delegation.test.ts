@@ -29,7 +29,7 @@ import { pauseNonceOf, resumeMarker } from "./support/resume"
 import { NATIVE_CONSUMED_KEY, projectHistory, type HistoryRow } from "../src/opencode/native-inputs"
 import { createForeignSubagentReplayRegistry } from "../src/opencode/foreign-subagent-replay"
 import { createForeignSubagentTracker, foreignChildDigest, foreignChildPromptID, foreignChildSessionID } from "../src/opencode/native-subagent-children"
-import { deriveDelegatedMode, devinProfile, REGISTERED_PROFILES, type HarnessProfile } from "../src/harness-profile"
+import { deriveAskingPosture, devinProfile, REGISTERED_PROFILES, type HarnessProfile } from "../src/harness-profile"
 import { freebuffFixtureProfile } from "./support/profile"
 import { createForeignPermissionMediator } from "../src/opencode/foreign-permission"
 import type { ForeignAskStage, ForeignPermissionEvaluation, ForeignPermissionMediator } from "../src/opencode/foreign-permission"
@@ -8035,7 +8035,7 @@ describe("derived delegated mode (ND-57, REQ-NDEL-06 2026-11-12)", () => {
     const derived = REGISTERED_PROFILES.map((profile) => [
       profile.id,
       ...(["allow", "ask", "deny"] as const).map((edit) => {
-        const result = deriveDelegatedMode(edit, profile)
+        const result = deriveAskingPosture({ edit, askClasses: edit === "ask" ? ["edit"] : [], permissionMediationAvailable: true, profile })
         return result.kind === "mode" ? `${result.regime}:${result.mode}` : `refuse:${result.reason}`
       }),
     ])

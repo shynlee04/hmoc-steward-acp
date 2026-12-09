@@ -406,6 +406,33 @@ describe("E3 matrix — expired-session", () => {
     expect(errorText(parts)).toContain("Freebuff sign-in")
   })
 
+  test("-32000 with a dialect-refined refusal/invalid keeps that class — never forced to auth", () => {
+    const refusal = new AcpError(
+      -32000,
+      "server refused",
+      { [DEVIN_WIRE.meta.errorKind]: "ServerRefusal" },
+      "session/new",
+      devinDialect,
+    )
+    expect(refusal.failureClass).toBe("refusal")
+    expect(refusal.permanentFailure).toBeUndefined()
+
+    const invalid = new AcpError(
+      -32000,
+      "permission denied",
+      { [DEVIN_WIRE.meta.errorKind]: "PermissionDenied" },
+      "session/new",
+      devinDialect,
+    )
+    expect(invalid.failureClass).toBe("invalid")
+    expect(invalid.permanentFailure).toBe("invalid request")
+
+    // Genuine signed-out wire still classifies auth with its permanent label.
+    const auth = new AcpError(-32000, DEVIN_ERROR.message, undefined, "session/new", devinDialect)
+    expect(auth.failureClass).toBe("auth")
+    expect(auth.permanentFailure).toBe("authentication required")
+  })
+
   test("freebuff: an unvalidated worker class never becomes one — the dialect's own class outranks the -32000 code map", () => {
     const quota = new AcpError(-32000, "admission gate", { failureClass: "quota" }, "session/prompt", freebuffFixtureDialect)
     expect(quota.failureClass).toBe("quota")

@@ -12,7 +12,7 @@ type PermissionReply = Plugin.Context["permission"]["reply"]
 type PermissionList = Plugin.Context["permission"]["list"]
 
 type HostCapabilityContext = {
-  readonly permission?: Partial<Pick<Plugin.Context["permission"], "assert" | "reply" | "list">>
+  readonly permission?: Partial<Pick<Plugin.Context["permission"], "assert" | "reply" | "list" | "hook">>
   readonly session?: { readonly form?: SessionFormDomain }
 }
 
@@ -32,7 +32,7 @@ type EndpointCapability<Endpoint> =
   | { readonly kind: "unavailable"; readonly reason: "endpoint-unresolved" | "endpoint-resolution-failed" }
 
 type HostCapabilities<Bridge, Endpoint> =
-  | { readonly kind: "refused"; readonly missingContract: "permission.assert" }
+  | { readonly kind: "refused"; readonly missingContract: "permission.assert" | "permission.hook" }
   | {
       readonly kind: "admitted"
       readonly permissionBridge: Bridge
@@ -49,6 +49,9 @@ export function createHostCapabilities<Bridge extends object, Endpoint extends o
   const permission = ctx.permission
   const assert = permission?.assert
   if (typeof assert !== "function") return { kind: "refused", missingContract: "permission.assert" }
+  // Forced asks are enforced only by the evaluate hook rewrite; a host
+  // without it cannot honor ask-first guarantees, so refuse admission.
+  if (typeof permission?.hook !== "function") return { kind: "refused", missingContract: "permission.hook" }
   const reply = typeof permission?.reply === "function" ? permission.reply.bind(permission) : undefined
   const list = typeof permission?.list === "function" ? permission.list.bind(permission) : undefined
   const formBridge = createHostFormBridge(ctx.session)

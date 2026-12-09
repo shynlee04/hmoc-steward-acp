@@ -94,6 +94,7 @@ export interface HarnessOwnedPolicyEvidence {
   readonly harness: string
   readonly acpBinary: ArtifactIdentity
   readonly evidence: string
+  readonly package?: string
 }
 
 // The pin identifies the artifact first bound to the trajectory and is never
@@ -102,6 +103,9 @@ export type HarnessPolicyPin = {
   readonly harness: string
   readonly acpBinary: ArtifactIdentity
   readonly version?: string
+  // Runner-selected package the pinned artifact served (e.g. Copilot LS vs
+  // CLI through one npx runner); absent for direct-binary pins.
+  readonly package?: string
   readonly upgradedFrom?: { readonly sha256: string; readonly version?: string; readonly upgradedAt: string }
 }
 
@@ -114,9 +118,13 @@ export type HarnessPolicyAdmission =
     readonly message: string
   }
 
-const sameMeasuredArtifact = (measured: ArtifactIdentity, engineStamp: CatalogBinaryStamp | undefined): boolean =>
+const sameMeasuredArtifact = (
+  measured: ArtifactIdentity,
+  engineStamp: CatalogBinaryStamp | undefined,
+  pkg?: string,
+): boolean =>
   engineStamp?.identity !== undefined && catalogBinaryStampEqual(
-    { path: engineStamp.path, version: engineStamp.version, identity: measured },
+    { path: engineStamp.path, version: engineStamp.version, identity: measured, ...(pkg === undefined ? {} : { package: pkg }) },
     engineStamp,
   )
 
@@ -125,7 +133,7 @@ export const harnessPolicyArtifactRefusal = (
   pin: HarnessPolicyPin | undefined,
   engineStamp: CatalogBinaryStamp | undefined,
 ): Extract<HarnessPolicyAdmission, { kind: "refuse" }> | undefined =>
-  pin === undefined || (pin.harness === harness && sameMeasuredArtifact(pin.acpBinary, engineStamp))
+  pin === undefined || (pin.harness === harness && sameMeasuredArtifact(pin.acpBinary, engineStamp, pin.package))
     ? undefined
     : {
       kind: "refuse",
@@ -146,7 +154,7 @@ export const harnessPolicyAdmission = (input: {
   const measured = evidence !== undefined && evidence.evidence.trim() !== "" && evidence.harness === harness
     ? evidence.acpBinary
     : undefined
-  const qualifiedArtifact = measured !== undefined && sameMeasuredArtifact(measured, engineStamp)
+  const qualifiedArtifact = measured !== undefined && sameMeasuredArtifact(measured, engineStamp, evidence?.package)
   if (target.kind === "binding") {
     if (target.pin === undefined) return { kind: "legacy" }
     const refused = harnessPolicyArtifactRefusal(harness, target.pin, engineStamp)
@@ -265,6 +273,9 @@ export interface AskingModeCoverageInput {
   readonly permissionsFacet?: { readonly id: string; readonly value: string }
   readonly permissionMediationAvailable?: boolean
   readonly denyInterception?: boolean
+  // True when availableModeIds came from profile candidates rather than a
+  // live catalog: evidence must say so instead of claiming verification.
+  readonly provisional?: boolean
 }
 
 // Only verified non-auto-approving, non-Q&A asking postures (or Copilot `allow_all: "off"`)
@@ -293,7 +304,9 @@ export const withAskingModeCoverage = (
     askMediation: "host-owned",
     ...(asking.actions === undefined ? { denyActions: ["edit"] } : {}),
     ...(asking.denyInterception === undefined ? {} : { denyInterception: asking.denyInterception }),
-    evidence: verdict.evidence,
+    evidence: asking.provisional === true
+      ? `${verdict.evidence} (provisional: profile-declared modes, live verification pending)`
+      : verdict.evidence,
   }
   return {
     channels: [...(coverage?.channels ?? []), addedChannel],

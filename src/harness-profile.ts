@@ -104,11 +104,6 @@ export interface HarnessProfile {
   // before the wire `category` fallback — callers never hardcode a
   // literal id.
   readonly effortOptionIds?: readonly string[]
-  // Profile-owned public model families (MH-24): declared vocabulary only
-  // under the corrected REQ-HARN-26 contract (MH-58) — a hint the resolver
-  // may read, never an admission gate and never a source of minted
-  // inventory rows.
-  readonly modelFamilies?: readonly HarnessModelFamily[]
   // The verified semantic effort order for this Harness, lowest to highest
   // (MH-58, REQ-HARN-26): Devin's documented `thought_level` ladder
   // `low < medium < high < xhigh < max`. It is the only rank the
@@ -158,16 +153,6 @@ export interface HarnessProfile {
   readonly copy: HarnessCopy
   readonly configAliases?: readonly string[]
   readonly supplyChain?: HarnessSupplyChainPolicy
-  // REQ-CC-02: a multi-artifact release tuple's per-OS identity lines,
-  // recorded as detected/configured/verified fields — versions never
-  // compare across lines. Declared only by profiles whose harness is a
-  // pinned tuple (Claude, Cursor); absent elsewhere.
-  readonly tupleIdentity?: readonly HarnessTupleIdentityLine[]
-  // A tuple-declaring profile's vendor subscription guard flag (Claude
-  // `--hide-claude-auth`) — reported `default-off` in the doctor/setup
-  // management posture. Undeclared means no vendor guard is evidenced and
-  // no flag is reported.
-  readonly subscriptionGuard?: { readonly flag: string }
 }
 
 export interface AccountIsolationSpec {
@@ -195,23 +180,6 @@ export interface HarnessSupplyChainPolicy {
   readonly defaultRuntimeVariant?: "cli" | "language-server"
 }
 
-// One recorded identity line of a harness's release tuple — what the
-// artifact is, what has been detected about it, which channels configure
-// it, and its verification posture. `unproven` is the only honest
-// verdict without a separately authorized runtime receipt.
-export interface HarnessTupleIdentityLine {
-  readonly identity: string
-  readonly detected: string
-  readonly configured: string
-  readonly verified: "unproven" | "verified"
-}
-
-export interface HarnessModelFamily {
-  readonly familyId: string
-  readonly wireModelId: string
-  readonly requiredEffortChoices?: readonly string[]
-}
-
 // Delegated-mode assertion (REQ-HARN-03): the profile's delegated mode must
 // appear in the foreign-advertised mode catalog before any mode write —
 // the same visible refusal the driver performs today, parameterized on the
@@ -232,22 +200,17 @@ export const assertDelegatedMode = (
   }
 }
 
+
 export type DelegatedModeDerivation =
   | { readonly kind: "mode"; readonly mode: string; readonly regime: "delegated" | "asking" }
   | { readonly kind: "refuse"; readonly reason: "edit-ask-without-asking-mode" }
 
-export type AskingPostureDerivation =
-  | {
-    readonly kind: "mode"
-    readonly mode: string
-    readonly regime: "delegated" | "asking"
-    readonly modeCandidates: readonly string[]
-    readonly permissionsFacet?: { readonly id: string; readonly value: string }
-  }
-  | { readonly kind: "refuse"; readonly reason: "edit-ask-without-asking-mode" }
-
 // `deny` keeps the delegated mode: scope admission owns the pre-prompt
 // refusal (or the evidenced interception that admits it), as before ND-57.
+// Retained for the legacy profile test entrypoints
+// (legacy/tests/{claude,cursor,freebuff}-profile.test.ts, built by
+// test/active-surface-quarantine.test.ts; allowlisted compat export);
+// production derivation is deriveAskingPosture below.
 export const deriveDelegatedMode = (
   edit: "allow" | "ask" | "deny",
   profile: Pick<HarnessProfile, "delegatedMode" | "askingMode">,
@@ -266,6 +229,16 @@ export const deriveDelegatedMode = (
     }
   }
 }
+
+export type AskingPostureDerivation =
+  | {
+    readonly kind: "mode"
+    readonly mode: string
+    readonly regime: "delegated" | "asking"
+    readonly modeCandidates: readonly string[]
+    readonly permissionsFacet?: { readonly id: string; readonly value: string }
+  }
+  | { readonly kind: "refuse"; readonly reason: "edit-ask-without-asking-mode" }
 
 export const deriveAskingPosture = (input: {
   readonly edit: "allow" | "ask" | "deny"
@@ -359,13 +332,6 @@ export const devinProfile: HarnessProfile = {
   effortOptionIds: ["thought_level", "thinking_level", "thinking"],
   effortVocabulary: Object.freeze(["low", "medium", "high", "xhigh", "max"]),
   effortSelection: "encoded-tier-ladder",
-  modelFamilies: [
-    {
-      familyId: "swe-2",
-      wireModelId: "swe-2-high",
-      requiredEffortChoices: ["medium", "high", "max"],
-    },
-  ],
   observation: { tool: "devin-observation", metaKey: "devin", permissionPrefix: "devin-" },
   pluginSignIn: true,
   accountIsolation: { canonicalEnvVar: "WINDSURF_API_KEY", envVars: ["WINDSURF_API_KEY", "DEVIN_API_KEY"] },
@@ -396,14 +362,16 @@ const COPILOT_LS_PACKAGE = "@github/copilot-language-server@1.578.0"
 
 const commandBasenameLower = (bin: string): string => (bin.split(/[\\/]/).pop() ?? "").toLowerCase()
 
+// Runner-name sets mirror packageTokenIndex (launch-resolution): bare,
+// .cmd/.exe/.ps1 shims, and canonicalized npx-cli.js all count.
 const isNpxCommand = (bin: string): boolean => {
   const base = commandBasenameLower(bin)
-  return base === "npx" || base === "npx.cmd" || base === "npx.exe"
+  return base === "npx" || base === "npx.cmd" || base === "npx.exe" || base === "npx.ps1" || base === "npx-cli.js" || base === "npx-cli"
 }
 
 const isBunxCommand = (bin: string): boolean => {
   const base = commandBasenameLower(bin)
-  return base === "bunx" || base === "bunx.exe"
+  return base === "bunx" || base === "bunx.cmd" || base === "bunx.exe" || base === "bunx.ps1"
 }
 
 const packageRunnerArgv = (
@@ -451,11 +419,9 @@ export const claudeAcpProfile: HarnessProfile = {
   },
   dialect: claudeAcpDialect,
   delegatedMode: "default",
-  delegatedModes: ["auto", "default"],
+  ...permissionModesFor("claude-acp"),
   askingMode: "default",
-  askingModes: ["default"],
   planMode: "plan",
-  planModes: ["plan"],
   harnessOwnedPolicy: true,
   modelFacet: true,
   thinkingFacet: true,
@@ -551,10 +517,10 @@ export const cursorProfile: HarnessProfile = {
   },
   dialect: cursorDialect,
   delegatedMode: "agent",
-  askingMode: "agent",
   planMode: "plan",
+  // No profile askingMode: metadata posture is default-interactive, and
+  // deriveAskingPosture falls back to the delegated mode as asking mode.
   ...permissionModesFor("cursor"),
-  askingModes: ["agent", "default"],
   harnessOwnedPolicy: true,
   modelFacet: true,
   parameterizedModelPicker: true,

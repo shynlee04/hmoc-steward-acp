@@ -162,9 +162,14 @@ export const buildScopedCoverage = (
         ...(input.availableModes === undefined ? {} : { availableModeIds: input.availableModes }),
       })
     : coverage
+  // Pre-spawn there is no live catalog to read modes from, so profile
+  // candidates stand in provisionally; verifyLiveAskingPosture re-checks
+  // against the real advertised modes after session/new. The provisional
+  // flag keeps that evidence honest instead of claiming live verification.
   const stageAvailableModes =
     input.availableModes ??
     (input.regime === "asking" ? modeCandidateList(input.mode, runtime.options.profile.askingModes) : undefined)
+  const provisionalModes = input.availableModes === undefined && input.regime === "asking"
   const stagePermissionsFacet = (() => {
     if (input.permissionsFacet === undefined) return undefined
     if (input.liveCatalog === undefined) return input.permissionsFacet
@@ -190,6 +195,10 @@ export const buildScopedCoverage = (
       ? {
           harness: runtime.options.profile.id,
           mode: input.mode,
+          // No-bridge drivers keep the intentionally narrow edit-only
+          // channel (foreign asks still settle through the driver bridge);
+          // the evaluator's mediation gate stays at its default here.
+          provisional: provisionalModes,
           actions: permissionMediationAvailable ? INTERACTIVE_ASK_CLASSES : ["edit"],
           denyInterception: false,
           ...(stageAvailableModes === undefined ? {} : { availableModeIds: stageAvailableModes }),

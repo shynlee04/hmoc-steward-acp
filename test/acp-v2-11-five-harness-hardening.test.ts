@@ -24,6 +24,7 @@ import { antigravityProfile } from "../src/harness-antigravity"
 import {
   claudeAcpProfile,
   cursorProfile,
+  deriveAskingPosture,
   devinProfile,
   githubCopilotProfile,
   type HarnessProfile,
@@ -659,7 +660,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
           expect(await settingsStore.getAccountSecret(spec.harnessId, acct1!, spec.forbiddenVar)).toBeUndefined()
           expect(envAfter1[spec.forbiddenVar]).toBeUndefined()
         }
-        expect(secrets.map.has(`account:${spec.harnessId}:${acct1!}:${spec.canonicalVar}`)).toBe(true)
+        expect(secrets.map.has(`account\0${spec.harnessId}\0${acct1!}\0${spec.canonicalVar}`)).toBe(true)
 
         const start2 = await oauth.start({ harnessId: spec.harnessId, methodId: "api-key", apiKey: `key-2-${spec.harnessId}`, label: "Personal" })
         const acct2 = start2.account?.accountId
@@ -1043,8 +1044,15 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
     })
 
     test("Cursor declares askingMode, agent command alias, dynamic thinkingFacet + parameterizedModelPicker, quota classification, and -32602 load fallback", async () => {
-      expect(typeof cursorProfile.askingMode).toBe("string")
-      expect(cursorProfile.askingMode?.length).toBeGreaterThan(0)
+      // Single-source posture: no profile askingMode shadow — the metadata
+      // default-interactive posture derives asking mode "agent".
+      expect(cursorProfile.askingMode).toBeUndefined()
+      expect(deriveAskingPosture({
+        edit: "ask",
+        askClasses: ["edit"],
+        permissionMediationAvailable: true,
+        profile: cursorProfile,
+      })).toMatchObject({ kind: "mode", mode: "agent", regime: "asking" })
       expect(Reflect.get(cursorProfile, "parameterizedModelPicker")).toBe(true)
       const launchCommands = Reflect.get(cursorProfile.launch, "commands")
       expect(Array.isArray(launchCommands) ? launchCommands : [cursorProfile.launch.defaultCommand]).toContain("agent")

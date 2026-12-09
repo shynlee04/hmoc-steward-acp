@@ -1074,6 +1074,79 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
       expect(argvs[1]?.some((arg) => arg.includes("@github/copilot-language-server@"))).toBe(true)
     })
 
+    test("legacy package-less LS pin cold-restarts as LS or refuses by name — never silently as CLI", async () => {
+      const dir = scratchDir("acp-v2-08-copilot-legacy-pin-")
+      const argvLog = join(dir, "npx-argv.ndjson")
+      const npxBin = writeArgvLoggingWrapper(dir, "npx", argvLog)
+      const store = memoryStore()
+      const sessionID = "ses_copilot_legacy_pin"
+      const stamp = simulatedNativeIds(githubCopilotProfile.provider)
+      const roleScope = async () => ({
+        kind: "resolved" as const,
+        agent: githubCopilotProfile.internalAgent,
+        rules: [{ action: "*", resource: "*", effect: "allow" as const }],
+      })
+      const makeDriver = (variant: "cli" | "language-server", wireLog: string) => {
+        const prep = prepareProfileEngine(
+          githubCopilotProfile,
+          () => ({ optionBin: npxBin, runtimeVariant: variant }),
+          { ...process.env, FAKE_ACP_DIALECT: "github-copilot", FAKE_ACP_LOG: wireLog },
+        )
+        return createNativeDelegationDriver({
+          profile: githubCopilotProfile,
+          cwd: dir,
+          storage: store,
+          prepareEngine: prep,
+          openSession: canonicalSessionOpenerFor("github-copilot", prep),
+          spawnEngine: (input) => prep(input).spawn(),
+          roleScope,
+          sessionParentage: rootParentage,
+        })
+      }
+
+      const driver1 = makeDriver("language-server", join(dir, "wire-1.ndjson"))
+      cleanups.push(() => driver1.close())
+      const p1 = [userMsg("copilot legacy turn 1")]
+      const r1 = await collect(
+        (await driver1.doStream(stamp.call({ prompt: p1, headers: primaryHeaders(sessionID) }, { role: { agent: "build", system: "" } }))).stream,
+      )
+      expect(partErrorText(r1)).toBe("")
+      await driver1.close()
+
+      // Strip package identity from the pin (pre-ACP-V2-33 legacy pin shape).
+      const bindingKey = [...store.map.keys()].find((k) => k.includes(sessionID))
+      expect(bindingKey).toBeDefined()
+      if (bindingKey === undefined) throw new Error("expected persisted binding")
+      const decoded = readSessionBindingDocument(await store.get(bindingKey))
+      expect(decoded.kind).toBe("ok")
+      if (decoded.kind !== "ok" || decoded.binding.kind !== "owned-trajectory") throw new Error("expected owned binding")
+      const pin = decoded.binding.harnessPolicy
+      expect(pin).toBeDefined()
+      if (pin === undefined) throw new Error("expected harness pin")
+      Reflect.deleteProperty(pin, "package")
+      Reflect.set(decoded.binding, "harnessPolicy", pin)
+      await store.set(bindingKey, decoded.binding)
+
+      // Cold restart under CLI config must never relaunch CLI under the LS pin:
+      // either the LS package is inferred from the pin version, or admission refuses by name.
+      const driver2 = makeDriver("cli", join(dir, "wire-2.ndjson"))
+      cleanups.push(() => driver2.close())
+      const p2 = [
+        userMsg("copilot legacy turn 1"),
+        { role: "assistant" as const, content: [{ type: "text" as const, text: partText(r1) }] },
+        userMsg("copilot legacy turn 2"),
+      ]
+      const r2 = await collect(
+        (await driver2.doStream(stamp.call({ prompt: p2, headers: primaryHeaders(sessionID) }, { role: { agent: "build", system: "" } }))).stream,
+      )
+      const argvs = readLoggedArgvs(argvLog)
+      const secondArgv = argvs[1] ?? []
+      expect(secondArgv.some((arg) => arg.includes("@github/copilot@"))).toBe(false)
+      const inferredLs = secondArgv.some((arg) => arg.includes("@github/copilot-language-server@"))
+      const refusedByName = partErrorText(r2).includes("without package identity")
+      expect(inferredLs || refusedByName).toBe(true)
+    })
+
     test("pinned reconnect via plugin.setup preserves Antigravity --gemini-dir and --app-data-dir extraArgs", async () => {
       const dir = scratchDir("acp-v2-08-agy-extraargs-")
       setEnv("HMOC_STEWARD_STARTUP_DISCOVERY", "0")

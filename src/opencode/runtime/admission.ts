@@ -212,7 +212,13 @@ const admitStream = async (
   }
   try {
     const request = { call, childSessionID, signal, retry, release, releaseRequestClaim, markReplayStream, rawStamp, requestTag, digest, claim, selectionStamp }
-    const recovered = await recoverBinding(runtime, request)
+    // Resolve the active account before binding recovery so an interrupted
+    // old-account binding can rotate (ADR-018C) instead of pausing forever
+    // before the switch planner ever sees the new account. The auth-epoch
+    // side effects stay at their original point below.
+    const recordedAuth = await interruptible(readAuthState(runtime.options.storage, runtime.options.profile.id).catch(() => undefined), signal)
+    const activeAuthAccountId = resolveActiveAuthAccountId(recordedAuth)
+    const recovered = await recoverBinding(runtime, { ...request, activeAuthAccountId })
     if (recovered.kind === "stopped") return recovered.result
     if (recovered.parentage.kind === "child") parentSessionID = recovered.parentage.parentID
     if (recovered.bound !== undefined && runtime.compactionLocks.has(recovered.bound.foreignSessionID)) {
@@ -223,12 +229,10 @@ const admitStream = async (
     }
     const consumed = await verifyConsumedInputs(runtime, { ...request, ...recovered })
     if (consumed.kind === "stopped") return consumed.result
-    const recordedAuth = await interruptible(readAuthState(runtime.options.storage, runtime.options.profile.id).catch(() => undefined), signal)
     if (recordedAuth !== undefined && recordedAuth.authEpoch > runtime.knownAuthEpoch) {
       runtime.knownAuthEpoch = recordedAuth.authEpoch
       runtime.enginePool.markAllStaleForAuthEpoch(runtime.knownAuthEpoch)
     }
-    const activeAuthAccountId = resolveActiveAuthAccountId(recordedAuth)
     resolvedAccountId = activeAuthAccountId
     runtime.admissionAccountIds.set(childSessionID, activeAuthAccountId)
     onAccountResolved?.(activeAuthAccountId)

@@ -247,6 +247,18 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
     expect(addedProvider?.["displayName"]).toBe("Verified ACP")
     expect(addedProvider?.["source"]).toBe("registry")
 
+    // Cursor config aliases are reserved: a custom "grok" provider would
+    // collide with the cursor harness's canonicalized options.
+    for (const alias of ["grok", "grok-build"]) {
+      await expect(
+        invokeRpc(host, "providers.add", {
+          scope: { kind: "global" },
+          source: "registry",
+          agentIdOrCommand: alias,
+        }),
+      ).rejects.toThrow(/collides with built-in or reserved/)
+    }
+
     const afterAddRaw = await invokeRpc(host, "providers.list", { scope: { kind: "global" } })
     const afterAddProviders =
       isRecord(afterAddRaw) && Array.isArray(afterAddRaw["providers"])
@@ -1370,11 +1382,44 @@ process.stdin.on("end", () => process.exit(0));
       port.applyUpdate!({ harnessId: "claude-acp", fromSource: true, installDir: realInstall }),
     ).rejects.toThrow(/CS-SEC-03/)
 
-    // 4. Matching pinned digest + contained realpaths succeeds.
+    // 4. Matching pinned digest + contained realpaths succeeds. A stale
+    // npx-era stamp (old identity + runner package) must not fuse onto the
+    // updated binary's path/version.
+    acpBinary["claude-acp"] = {
+      path: "/old/npx",
+      version: "0.114.0",
+      source: "path",
+      package: "@agentclientprotocol/claude-agent-acp@0.114.0",
+      packageRunnerFallback: true,
+      identity: { path: "/old/npx", realpath: "/old/npx", sha256: "0".repeat(64), dependencies: [] },
+    }
     expectedDigest = stagedSha
     const applied = await port.applyUpdate!({ harnessId: "claude-acp", fromSource: true, installDir: realInstall })
     expect(applied.version).toBe("0.115.0")
     expect(acpBinary["claude-acp"]?.version).toBe("0.115.0")
+    expect(acpBinary["claude-acp"]?.package).toBeUndefined()
+    expect(acpBinary["claude-acp"]?.packageRunnerFallback).toBeUndefined()
+    expect(acpBinary["claude-acp"]?.identity).toBeUndefined()
+    expect(acpBinary["claude-acp"]?.path).not.toBe("/old/npx")
+
+    // 5. With resolveBinaryFor injected, provenance comes from the resolver
+    // wholesale (identity/package measured from the updated binary).
+    const sentinel = {
+      path: "/resolved/claude-agent-acp",
+      version: "0.115.1",
+      source: "managed" as const,
+      package: "@agentclientprotocol/claude-agent-acp@0.115.1",
+    }
+    const resolvingPort = createProductionUpdatePort({
+      acpBinary,
+      profiles: [claudeAcpProfile],
+      settingsStore,
+      osEnv,
+      resolveExpectedSha256: async () => expectedDigest,
+      resolveBinaryFor: () => sentinel,
+    })
+    await resolvingPort.applyUpdate!({ harnessId: "claude-acp", fromSource: true, installDir: realInstall })
+    expect(acpBinary["claude-acp"]).toEqual(sentinel)
   })
 
   test("R1.8 & R2.1: hasLiveCatalogAuth requires matching scoped live rows, pluginSignIn:false defaults unknown, and setRuntimeVariant updates acpBinary", async () => {
@@ -1434,7 +1479,9 @@ process.stdin.on("end", () => process.exit(0));
           foreignSessionID: "f_2",
           harness: "devin",
           acpBinary: cliProv,
-          authEpoch: 0,
+          // Stale epoch: out of scope under the provider-catalog lens
+          // (cross-workspace rows count; epoch still partitions).
+          authEpoch: 99,
           cwd: join(dir, "other-cwd"),
           model: { choices: ["swe-2"] },
         },
@@ -1474,6 +1521,28 @@ process.stdin.on("end", () => process.exit(0));
       const beforeRows = isRecord(listBefore) && Array.isArray(listBefore["providers"]) ? listBefore["providers"].filter(isRecord) : []
       expect(beforeRows.find((p) => p["harnessId"] === "devin")?.["authStatus"]).toBe("unknown")
       expect(beforeRows.find((p) => p["harnessId"] === "ext-test")?.["authStatus"]).toBe("unknown")
+
+      // Provider-catalog lens: a same-epoch complete row from ANOTHER
+      // workspace also promotes (cwd is provenance, not membership).
+      storage.map.set("catalog-evidence/devin", {
+        v: 1,
+        harness: "devin",
+        updates: [
+          {
+            source: "session/new",
+            observedAt: "2026-12-04T00:00:00.000Z",
+            foreignSessionID: "f_other_ws",
+            harness: "devin",
+            acpBinary: cliProv,
+            authEpoch: 0,
+            cwd: join(dir, "other-cwd"),
+            model: { choices: ["swe-2"] },
+          },
+        ],
+      })
+      const crossWsRaw = await invokeRpc(host, "providers.list", { scope: { kind: "global" } })
+      const crossWsRows = isRecord(crossWsRaw) && Array.isArray(crossWsRaw["providers"]) ? crossWsRaw["providers"].filter(isRecord) : []
+      expect(crossWsRows.find((p) => p["harnessId"] === "devin")?.["authStatus"]).toBe("external")
 
       // Matching scoped live catalog row promotes authStatus to "external".
       storage.map.set("catalog-evidence/devin", {

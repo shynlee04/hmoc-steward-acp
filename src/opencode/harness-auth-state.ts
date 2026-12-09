@@ -108,6 +108,16 @@ const parseOwnership = (rawOwnership: unknown, legacyCredentialId: unknown): Acc
   return { kind: "opencode-connect", credentialId }
 }
 
+// "default" is reserved for the ambient (undefined) account everywhere
+// (engine pool slots, granular denies, switch planner) — a named account
+// with that id would alias the ambient CLI. ":" and control chars are
+// rejected because secret-store keys join fields with delimiters.
+const isValidAccountId = (accountId: string): boolean =>
+  accountId.trim() !== "" &&
+  accountId === accountId.trim() &&
+  accountId !== "default" &&
+  !/[:\u0000-\u001f\u007f]/.test(accountId)
+
 const parseAccountRecord = (raw: unknown): AuthAccountRecord | undefined => {
   if (!isPlainRecord(raw)) return undefined
   const accountId = Reflect.get(raw, "accountId")
@@ -117,7 +127,7 @@ const parseAccountRecord = (raw: unknown): AuthAccountRecord | undefined => {
   const oauthBinaryKind = Reflect.get(raw, "oauthBinaryKind")
   const authStatus = Reflect.get(raw, "authStatus")
   const ownership = parseOwnership(Reflect.get(raw, "ownership"), Reflect.get(raw, "credentialId"))
-  if (typeof accountId !== "string" || accountId.trim() === "") return undefined
+  if (typeof accountId !== "string" || !isValidAccountId(accountId)) return undefined
   if (typeof label !== "string" || label.trim() === "") return undefined
   if (typeof recordedAt !== "string" || recordedAt.trim() === "") return undefined
   if (accountDir !== undefined && (typeof accountDir !== "string" || !isSafeAccountDirSegment(accountDir))) return undefined
@@ -163,13 +173,19 @@ export const parseAuthState = (raw: unknown): AuthStateDocument | undefined => {
     if (!Array.isArray(rawAccounts)) return undefined
     accounts = []
     for (const entry of rawAccounts) {
+      // Fail closed (locked by wave3a): any malformed record — including a
+      // legacy reserved "default" id — discards the whole document rather
+      // than presenting a partial account set as authoritative.
       const parsed = parseAccountRecord(entry)
       if (parsed === undefined) return undefined
       accounts.push(parsed)
     }
   }
   const activeAccountId =
-    typeof rawActive === "string" && rawActive.trim() !== "" ? rawActive : undefined
+    typeof rawActive === "string" && isValidAccountId(rawActive) &&
+    (accounts === undefined || accounts.some((entry) => entry.accountId === rawActive))
+      ? rawActive
+      : undefined
   return {
     v: 1,
     harness,
@@ -290,8 +306,11 @@ export const addOrActivateAccount = (
   storage: AuthStateStorage,
   harnessId: string,
   account: AuthAccountRecord,
-): Promise<AuthStateDocument> =>
-  enqueueAuthWrite(storage, harnessId, (prior, nextEpoch) => {
+): Promise<AuthStateDocument> => {
+  if (!isValidAccountId(account.accountId)) {
+    throw new Error(`${harnessId}: invalid accountId "${account.accountId}" — "default" is reserved for the ambient account and ":"/control characters are not allowed`)
+  }
+  return enqueueAuthWrite(storage, harnessId, (prior, nextEpoch) => {
     const existing = (prior?.accounts ?? []).filter((entry) => entry.accountId !== account.accountId)
     return {
       v: 1,
@@ -303,6 +322,7 @@ export const addOrActivateAccount = (
       accounts: [...existing, account],
     }
   })
+}
 
 export const switchActiveAccount = (
   storage: AuthStateStorage,
@@ -341,10 +361,16 @@ export const setAccountAuthStatus = (
     const hasVerified = nextAccounts.some((entry) => accountAuthStatusOf(entry) === "verified")
     const nextState: AuthStateDocument["state"] = hasVerified ? "signed-in" : "signed-out"
     const stateChanged = prior.state !== nextState
+    // Effective-status transitions bump the epoch only for the ACTIVE
+    // account (or when overall state flips): a sibling flip must not
+    // recycle unrelated healthy slots via the harness-wide epoch, and a
+    // legacy undefined status already reads as "verified".
+    const statusChanged = accountAuthStatusOf(existing[idx]!) !== authStatus
+    const transitionBumpsEpoch = stateChanged || (statusChanged && prior.activeAccountId === accountId)
     const epoch =
       options?.bumpEpoch === false
         ? prior.authEpoch
-        : options?.bumpEpoch === true || stateChanged
+        : options?.bumpEpoch === true || transitionBumpsEpoch
           ? nextEpoch
           : prior.authEpoch
     if (existing[idx]!.authStatus === authStatus && !stateChanged && epoch === prior.authEpoch) return undefined

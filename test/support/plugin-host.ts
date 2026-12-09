@@ -1025,6 +1025,14 @@ const CONTRACT_STUBS: Record<RequiredHostContract, (ctx: object) => void> = {
       state.permissionReplies.push(requireRecord(input, "permission.reply input"))
     }
   },
+  "permission.hook": (ctx) => {
+    const state = hostDoubleState(ctx)
+    domainOf(ctx, "permission").hook = async (name: string, callback: unknown, scope?: unknown) => {
+      if (!isCallable(callback)) throw new Error("host-double permission.hook needs a callback")
+      state.hooks.push({ surface: "permission", name, callback, ...(scope === undefined ? {} : { scope }) })
+      return registration
+    }
+  },
   "storage.get": (ctx) => installStorageMember(domainOf(ctx, "storage"), "get"),
   "storage.set": (ctx) => installStorageMember(domainOf(ctx, "storage"), "set"),
   "event.subscribe": (ctx) => {

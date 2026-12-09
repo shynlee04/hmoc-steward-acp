@@ -652,7 +652,7 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
               disabled={props.busy}
               onClick={() => void props.onClearAllDenies?.(props.provider.harnessId)}
             >
-              Clear all denies
+              Clear all denies (all projects/accounts)
             </ctx.ui.Button>
           </div>
         </div>

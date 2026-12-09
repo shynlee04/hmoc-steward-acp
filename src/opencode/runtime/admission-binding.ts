@@ -21,8 +21,13 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
   readonly release: () => void
   readonly retry: RetryInvocation
   readonly rawStamp: unknown
+  // Resolved before recovery (ADR-018C): a bound row recorded under a
+  // different positively resolved active account rotates fresh instead of
+  // pausing on the old trajectory's interrupted state. Absent (missing or
+  // corrupt auth evidence) never counts as a switch — pauses hold.
+  readonly activeAuthAccountId?: string
 }) => {
-  const { childSessionID, signal, release, retry, rawStamp } = input
+  const { childSessionID, signal, release, retry, rawStamp, activeAuthAccountId } = input
   // NBR-02 (decision 114): one parentage read per admission, before any
   // binding read or foreign effect — a durable bound row proves foreign
   // ownership, never parentage. `child` admits to the child-only
@@ -136,13 +141,43 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
     // from here on.
     if (isOwnedTrajectoryBinding(bound)) {
       const owned: OwnedTrajectoryBinding = bound
+      // ADR-018C rotation outranks the old trajectory's interrupted state:
+      // when a positively resolved active account no longer matches the
+      // bound row's account, the switch planner mints a fresh trajectory
+      // under the new account and this row is preserved as switched-out —
+      // the interrupted gates below would otherwise pause forever and
+      // never reach the planner. The old trajectory is never prompted
+      // again, so the no-duplicate fence holds; same-account interrupted
+      // rows keep pausing as before. Absent/corrupt auth evidence resolves
+      // to no account and never counts as a switch (fail closed).
+      const accountSwitched = !foreignHarness &&
+        activeAuthAccountId !== undefined &&
+        (owned.accountId ?? "default") !== activeAuthAccountId
+      if (accountSwitched) {
+        const bypassReason =
+          owned.creationRefusal !== undefined || owned.creationAdmission === "pending"
+            ? "interrupted-binding"
+            : owned.turn > 0 && owned.consumedInputs === undefined
+              ? "legacy-cursor"
+              : undefined
+        if (bypassReason !== undefined) {
+          journal(runtime, {
+            event: "account-switch-rotation",
+            reason: bypassReason,
+            session: childSessionID,
+            foreignSession: owned.foreignSessionID,
+            fromAccount: owned.accountId ?? "default",
+            toAccount: activeAuthAccountId,
+          })
+        }
+      }
       // A record marked by a failed creation admission stays blocked —
       // the foreign identity is preserved for recovery and diagnosis but
       // failed initialization can never re-present as an allowed
       // continuation (no attach, no prompt, no mediating read). Continuity: a
       // harness switch is independent of the old harness's init state, so
       // those marks cannot block the new trajectory.
-      if (!foreignHarness && bound.creationRefusal !== undefined) {
+      if (!foreignHarness && !accountSwitched && bound.creationRefusal !== undefined) {
         release()
         journal(runtime, { event: "paused", reason: "creation-admission-failed", session: childSessionID, foreignSession: bound.foreignSessionID, refusal: bound.creationRefusal })
         return stoppedError(new Error(`native delegation: session binding for ${childSessionID} is bound to foreign session ${bound.foreignSessionID} whose creation admission failed — paused with no foreign effects (${bound.creationRefusal})`))
@@ -152,7 +187,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
       // It pauses with zero foreign effects on the same driver and
       // across cold restart, and is never read as an admitted
       // continuation (F1).
-      if (!foreignHarness && bound.creationAdmission === "pending") {
+      if (!foreignHarness && !accountSwitched && bound.creationAdmission === "pending") {
         release()
         journal(runtime, { event: "paused", reason: "creation-admission-pending", session: childSessionID, foreignSession: bound.foreignSessionID })
         return stoppedError(new Error(`native delegation: session binding for ${childSessionID} is bound to foreign session ${bound.foreignSessionID} whose creation admission never completed — paused with no foreign effects`))
@@ -166,6 +201,9 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
         }
         runtime.foreignToChild.set(bound.foreignSessionID, childSessionID)
       }
+      // No account-switch bypass here: an unacknowledged turn reconciles
+      // under the bound account first (its mount threads the old account);
+      // only a settled/healed turn reaches the switch planner's rotation.
       if (!foreignHarness && bound.turn > 0 && !settlementObserved(owned)) {
         // Sent-not-acknowledged: the foreign side may already hold this
         // turn. A witnessed settlement heals its lost receipt first; the
@@ -241,7 +279,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
           )
         }
       }
-      if (bound !== undefined && !foreignHarness && bound.turn > 0 && bound.consumedInputs === undefined) {
+      if (bound !== undefined && !foreignHarness && !accountSwitched && bound.turn > 0 && bound.consumedInputs === undefined) {
         // A pre-amendment delivered binding cannot reconstruct its consumed
         // set — delivered and merely-present inputs are indistinguishable
         // in the replay. Pause visibly; never bulk-replay history, never

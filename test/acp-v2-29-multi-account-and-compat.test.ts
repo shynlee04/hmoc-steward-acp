@@ -554,6 +554,163 @@ describe("ACP-V2-29 A-1: Live account-switch rotation & per-(cwd, accountId) eng
   })
 })
 
+describe("ACP-V2-34 interrupted-binding account transition", () => {
+  test("pending creation admission pauses under same account but rotates fresh after active-account switch", async () => {
+    const dir = scratchDir("acp34-pending-rotate-")
+    const storage = memoryStore()
+    await addOrActivateAccount(storage, "devin", {
+      accountId: "acct_1",
+      label: "Work",
+      recordedAt: "2026-12-09T00:00:00.000Z",
+      oauthBinaryKind: "api-key",
+      ownership: { kind: "steward-local" },
+    })
+    await addOrActivateAccount(storage, "devin", {
+      accountId: "acct_2",
+      label: "Personal",
+      recordedAt: "2026-12-09T00:01:00.000Z",
+      oauthBinaryKind: "api-key",
+      ownership: { kind: "steward-local" },
+    })
+    await switchActiveAccount(storage, "devin", "acct_1")
+
+    let nextForeign = 0
+    let spawnCount = 0
+    const promptCalls = new Map<string, number>()
+    const driver = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd: dir,
+      storage,
+      sessionParentage: rootParentage,
+      permissionBridge: {
+        ask: async (ask) => ({ kind: "decided", id: ask.id, effect: "allow", reply: "once", source: "user" }),
+      },
+      foreignCoverage: {
+        channels: [{
+          id: "pre-action-interceptor",
+          actions: ["*", "edit", "write", "bash", "shell", "subagent"],
+          askMediation: "host-owned",
+          denyInterception: true,
+          evidence: "evidenced pre-action deny and ask interception",
+        }],
+      },
+      spawnEngine: async (input) => {
+        spawnCount += 1
+        const engineAccount = input.accountId ?? "default"
+        let alive = true
+        const engine: HarnessEngine = {
+          get alive() { return alive },
+          newSession: async () => ({
+            sessionId: `for_${engineAccount}_${++nextForeign}`,
+            modes: {
+              currentModeId: "normal",
+              availableModes: [
+                { id: "normal", name: "Normal" },
+                { id: "accept-edits", name: "Accept Edits" },
+              ],
+            },
+          }),
+          loadSession: async () => ({}),
+          listSessions: async () => ({ sessions: [] }),
+          setMode: async () => {},
+          setConfigOption: async () => [],
+          prompt: async (sessionId) => {
+            promptCalls.set(sessionId, (promptCalls.get(sessionId) ?? 0) + 1)
+            input.events.onUpdate?.(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: `reply:${engineAccount}:${sessionId}` },
+            }, {})
+            return { stopReason: "end_turn", text: `reply:${engineAccount}:${sessionId}`, thoughts: "" }
+          },
+          cancel: async () => {},
+          close: async () => { alive = false },
+        }
+        return engine
+      },
+    })
+    cleanups.push(() => driver.close())
+
+    const nativeIds = simulatedNativeIds(devinProfile.provider)
+    const promptHistory: LanguageModelV3Message[] = []
+    const transcriptHistory: Array<{ readonly id: string; readonly kind: "user" | "assistant"; readonly text: string }> = []
+    let turnIdx = 0
+    const runTurn = async (prompt: string) => {
+      turnIdx += 1
+      promptHistory.push(userMsg(prompt))
+      const stampOpts = nativeIds.providerOptions(promptHistory, { evidence: "verified" })
+      const provOpts = stampOpts?.[devinProfile.provider]
+      const rawStamp = isPlainRecord(provOpts) ? provOpts[NATIVE_CONSUMED_KEY] : undefined
+      if (isPlainRecord(rawStamp)) {
+        const rows = rawStamp["rows"]
+        const latestRow = Array.isArray(rows) ? rows.at(-1) : undefined
+        const latestId = isPlainRecord(latestRow) && typeof latestRow["id"] === "string" ? latestRow["id"] : `msg_${turnIdx}`
+        transcriptHistory.push({ id: latestId, kind: "user", text: prompt })
+        Reflect.set(rawStamp, "history", transcriptHistory.map((h) => ({ ...h })))
+      }
+      const res = await driver.doStream({
+        prompt: [...promptHistory],
+        headers: {
+          "x-opencode-session-id": "ses_root_pend",
+          [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+          [NATIVE_DELEGATION_MODEL_HEADER]: devinProfile.sentinelModel,
+        },
+        providerOptions: stampOpts,
+      })
+      return collect(res.stream)
+    }
+    const bindingKey = `${ROOT_BINDING_PREFIX}ses_root_pend`
+
+    const parts1 = await runTurn("turn-1")
+    expect(parts1.filter((p) => p.type === "error")).toEqual([])
+    const after1 = readSessionBindingDocument(await storage.get(bindingKey))
+    expect(after1.kind).toBe("ok")
+    const foreign1 = after1.kind === "ok" ? after1.binding.foreignSessionID : ""
+
+    // Simulate an interrupted creation admission: marker persisted, terminal outcome never landed.
+    expect(after1.kind).toBe("ok")
+    if (after1.kind !== "ok") throw new Error("expected bound trajectory after turn 1")
+    Reflect.set(after1.binding, "creationAdmission", "pending")
+    await storage.set(bindingKey, after1.binding)
+
+    // Same account: the interrupted binding still pauses with no foreign effects.
+    const partsSame = await runTurn("turn-2-same-account")
+    const sameErrors = partsSame.filter((p) => p.type === "error")
+    expect(sameErrors.length).toBeGreaterThan(0)
+    const sameMessages = sameErrors.map((p) => (p.type === "error" ? String(p.error instanceof Error ? p.error.message : p.error) : "")).join("\n")
+    expect(sameMessages).toContain("creation admission never completed")
+
+    // Corrupt/missing auth evidence resolves to no account and must NOT count
+    // as a switch: the pause holds, with zero prompt/load on the old session
+    // and no fresh engine spawn.
+    const promptCallsBefore = promptCalls.get(foreign1) ?? 0
+    const spawnsBefore = spawnCount
+    const savedAuth = await storage.get("auth-state/devin")
+    storage.map.set("auth-state/devin", { bogus: true })
+    const partsCorrupt = await runTurn("turn-corrupt-auth")
+    const corruptMessages = partsCorrupt
+      .filter((p) => p.type === "error")
+      .map((p) => (p.type === "error" ? String(p.error instanceof Error ? p.error.message : p.error) : ""))
+      .join("\n")
+    expect(corruptMessages).toContain("creation admission never completed")
+    expect(promptCalls.get(foreign1) ?? 0).toBe(promptCallsBefore)
+    expect(spawnCount).toBe(spawnsBefore)
+    const restoredAuth = parseAuthState(savedAuth)
+    if (restoredAuth !== undefined) await storage.set("auth-state/devin", restoredAuth)
+
+    // Active-account switch: rotate to a fresh acct_2 trajectory instead of pausing forever.
+    const switched = await switchActiveAccount(storage, "devin", "acct_2")
+    await driver.observeAuthEpoch?.(switched.authEpoch)
+    const parts2 = await runTurn("turn-3-switched")
+    expect(parts2.filter((p) => p.type === "error")).toEqual([])
+
+    const after2 = readSessionBindingDocument(await storage.get(bindingKey))
+    expect(after2.kind).toBe("ok")
+    const foreign2 = after2.kind === "ok" ? after2.binding.foreignSessionID : ""
+    expect(foreign2).not.toBe(foreign1)
+    expect(after2.kind === "ok" && after2.binding.kind === "owned-trajectory" ? after2.binding.accountId : undefined).toBe("acct_2")
+  })
+})
+
 describe("ACP-V2-29 A-2 & A-3: Per-account authStatus, non-blocking external /connect, sync cache, and scoped engine-auth", () => {
   test("parseAuthState supports additive authStatus; new /connect external account starts pending-login without stamping global signed-in or blocking reconcileAll", async () => {
     const legacy = parseAuthState({

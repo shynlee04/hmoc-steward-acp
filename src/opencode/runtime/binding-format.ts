@@ -131,10 +131,16 @@ const decodeHarnessPolicyPin = (raw: unknown): HarnessPolicyPin | undefined => {
     pinVersion = bindingText(pin.version)
     if (pinVersion === undefined) return undefined
   }
+  let pinPackage: string | undefined
+  if (pin?.package !== undefined) {
+    pinPackage = bindingText(pin.package)
+    if (pinPackage === undefined) return undefined
+  }
   return {
     harness,
     acpBinary: identity,
     ...(pinVersion === undefined ? {} : { version: pinVersion }),
+    ...(pinPackage === undefined ? {} : { package: pinPackage }),
     ...(upgradedFrom === undefined ? {} : { upgradedFrom }),
   }
 }

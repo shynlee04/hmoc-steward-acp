@@ -29,6 +29,7 @@ import {
 } from "./acp-types"
 import {
   acpJsonRecord,
+  composeSpawnEnv,
   explicitSpawnEnvFor,
   parseInitializeResult,
   parseSessionModes,
@@ -192,7 +193,7 @@ export class Acp {
     const prepared = options.env !== undefined && preparedSpawnEnvs.has(options.env)
     const explicitEnv = options.env === undefined ? undefined : explicitSpawnEnvFor(options.env)
     const baseEnv = prepared ? options.env! : mergePlatformEnv(process.env, options.env)
-    const env = stripLoaderEnv(scrubSpawnEnv(explicitEnv === undefined ? baseEnv : mergePlatformEnv(baseEnv, explicitEnv), dialect))
+    const env = composeSpawnEnv(baseEnv, explicitEnv, dialect)
     const command = options.argv[0]
     if (command === undefined) throw new Error(`${dialect.displayName} ACP startup requires an executable`)
     const launchHints = { displayName: dialect.displayName, envOverride: options.spec?.envOverride }

@@ -1890,12 +1890,9 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       }
 
       for (const arch of ["x64", "arm64"] as const) {
-        const offer = antigravityInstallOffer(linuxEnv, "linux", arch)
-        expect(offer).toBeDefined()
-        expect(offer?.version).toBe("1.5.2")
-        expect(offer?.verificationLevel).toBe("archive")
-        expect(offer?.members).toEqual([])
-        expect(offer?.destination).toBe(antigravityManagedRoot(linuxEnv, "linux", dir, arch))
+        // Archive-only Linux rows are never offered as managed installs:
+        // without measured members the artifact can never be selected.
+        expect(antigravityInstallOffer(linuxEnv, "linux", arch)).toBeUndefined()
 
         const managedForLinux = antigravityProfile.launch.managedInstallFor?.(
           linuxEnv,

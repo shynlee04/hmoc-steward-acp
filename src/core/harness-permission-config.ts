@@ -1,201 +1,22 @@
-export interface StockPermissionRuleLike {
-  readonly action: string
-  readonly resource: string
-  readonly effect: "allow" | "deny" | "ask"
-  readonly provenance?: string
-}
+import {
+  INTERACTIVE_ASK_CLASSES,
+  PROTECTED_PERMISSION_ANCHORS,
+  extractShellPathTokens,
+  foreignToolKindHostAction,
+  stripStockDefaultHostEnvRules,
+} from "./permission-anchors"
 
-export type StockEnvTripletRule = readonly [string, string, "allow" | "deny" | "ask"]
-
-// Exact OpenCode v2.4.6 `Agent.Info.default` baseline `.env` triplet
-// (`packages/schema/src/agent.ts:56-60`). Stripped ONLY when computing
-// `explicitRestrictedActionClasses` / `harnessOwnedPolicy` so stock sessions
-// stay Harness-owned without removing runtime `.env` enforcement.
-export const STOCK_DEFAULT_HOST_ENV_TRIPLET: readonly [StockEnvTripletRule, StockEnvTripletRule, StockEnvTripletRule] = [
-  ["read", "*.env", "ask"],
-  ["read", "*.env.*", "ask"],
-  ["read", "*.env.example", "allow"],
-] as const
-
-const matchesStockEnvSlot = (
-  rule: StockPermissionRuleLike | undefined,
-  slotIndex: 0 | 1 | 2,
-): boolean => {
-  if (rule === undefined || rule.provenance !== "role-or-operator") return false
-  const [action, resource, effect] = STOCK_DEFAULT_HOST_ENV_TRIPLET[slotIndex]
-  return rule.action === action && rule.resource === resource && rule.effect === effect
-}
-
-export const isStockDefaultHostEnvRule = (
-  rules: readonly StockPermissionRuleLike[],
-  index: number,
-): boolean => {
-  if (index < 0 || index >= rules.length) return false
-  for (const offset of [0, 1, 2] as const) {
-    const start = index - offset
-    if (start < 0 || start + 2 >= rules.length) continue
-    if (
-      matchesStockEnvSlot(rules[start], 0) &&
-      matchesStockEnvSlot(rules[start + 1], 1) &&
-      matchesStockEnvSlot(rules[start + 2], 2)
-    ) {
-      return true
-    }
-  }
-  return false
-}
-
-export const stripStockDefaultHostEnvRules = <T extends StockPermissionRuleLike>(
-  rules: readonly T[],
-): readonly T[] => {
-  const out: T[] = []
-  for (let i = 0; i < rules.length; ) {
-    if (
-      i + 2 < rules.length &&
-      matchesStockEnvSlot(rules[i], 0) &&
-      matchesStockEnvSlot(rules[i + 1], 1) &&
-      matchesStockEnvSlot(rules[i + 2], 2)
-    ) {
-      i += 3
-      continue
-    }
-    const item = rules[i]
-    if (item !== undefined) out.push(item)
-    i += 1
-  }
-  return out
-}
-
-// These anchors limit the floor and blanket universal allows; only an explicit
-// narrow host `allow` rule may override a protected anchor.
-export const PROTECTED_PERMISSION_ANCHORS: readonly string[] = [
-  "**/.env",
-  "**/.env.*",
-  "**/.git",
-  "**/.git/**",
-  "**/.ssh",
-  "**/.ssh/**",
-  "**/.aws",
-  "**/.aws/**",
-  "**/.gnupg",
-  "**/.gnupg/**",
-  "**/.local/share/opencode/**",
-  "**/.config/opencode/**",
-  "**/.devin/**",
-  "**/.config/devin/**",
-  "**/.antigravity/**",
-  "**/.config/antigravity/**",
-  "**/.gemini",
-  "**/.gemini/**",
-  "**/.netrc",
-  "**/.git-credentials",
-  "**/.npmrc",
-  "**/.docker/config.json",
-  "**/.config/gh/hosts.yml",
-  "**/.kube/config",
-  "**/.vault-token",
-  "**/.pypirc",
-  "**/.config/gcloud/credentials.db",
-  "**/.config/gcloud/application_default_credentials.json",
-  "**/.azure/accessTokens.json",
-  "**/.azure/msal_token_cache.json",
-  "**/hivemind-steward-oc-devin/provider-secrets.json",
-  "**/hivemind-steward-oc-devin/accounts/**",
-  "**/Library/Application Support/opencode/**",
-  "**/Library/Application Support/hivemind-steward-oc-devin/**",
-  "**/.claude",
-  "**/.claude/**",
-  "**/.claude.json",
-  "**/.config/claude/**",
-  "**/.cursor",
-  "**/.cursor/**",
-  "**/.config/cursor/**",
-  "**/.copilot",
-  "**/.copilot/**",
-  "**/.config/copilot/**",
-  "**/.config/github-copilot/**",
-  "**/.codex",
-  "**/.codex/**",
-  "**/.config/codex/**",
-]
-
-export const NATIVE_NON_SPLIT_KINDS: ReadonlySet<string> = new Set([
-  "execute",
-  "read",
-  "search",
-  "edit",
-  "write",
-  "delete",
-  "move",
-])
-
-const TOOL_KIND_ACTIONS: Readonly<Record<string, string>> = {
-  execute: "shell",
-  read: "read",
-  search: "grep",
-  fetch: "webfetch",
-  edit: "edit",
-  write: "edit",
-  delete: "edit",
-  move: "edit",
-}
-
-export const foreignToolKindHostAction = (kind: unknown, permissionPrefix: string): string => {
-  const name = typeof kind === "string" && kind.length > 0 ? kind : undefined
-  if (name === undefined) return `${permissionPrefix}tool`
-  const key = name.toLowerCase()
-  return Object.hasOwn(TOOL_KIND_ACTIONS, key) ? TOOL_KIND_ACTIONS[key]! : `${permissionPrefix}${name}`
-}
-
-export const INTERACTIVE_ASK_CLASSES = [
-  "edit",
-  "shell",
-  "read",
-  "grep",
-  "webfetch",
-  "external_directory",
-  "list",
-  "glob",
-  "websearch",
-  "skill",
-  "*",
-] as const
-
-const SHELL_PATH_TOKEN_RE = /(?:^|[\\/])|\.[A-Za-z0-9_-]+$/
-const SHELL_DOT_ANCHOR_RE = /^\.(?:env(?:\.|$)|git(?:-credentials)?$|ssh$|aws$|gnupg$|gemini$|netrc$|npmrc$|vault-token$|pypirc$|claude(?:\.json)?$|cursor$|copilot$|codex$)/i
-
-const stripShellQuotes = (raw: string): string => {
-  const trimmed = raw.trim().replace(/^[<>]+|^[0-9]&?[<>]+|^&[<>]+/, "")
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.slice(1, -1)
-  }
-  return trimmed
-}
-
-const isCandidateShellPath = (token: string): boolean => {
-  if (token === "" || token === "." || token === ".." || token === "*" || token.startsWith("-")) return false
-  if (token.startsWith("~") || token.startsWith("/") || token.startsWith("./") || token.startsWith("../")) return true
-  if (/^[A-Za-z]:[\\/]/.test(token) || /^file:/i.test(token)) return true
-  if (token.includes("/") || token.includes("\\")) return SHELL_PATH_TOKEN_RE.test(token)
-  return SHELL_DOT_ANCHOR_RE.test(token)
-}
-
-export const extractShellPathTokens = (command: string): readonly string[] => {
-  const tokens: string[] = []
-  const matches = command.match(/"[^"]*"|'[^']*'|[^\s|;&()<>]+/g) ?? []
-  for (const part of matches) {
-    const cleaned = stripShellQuotes(part)
-    if (cleaned === "") continue
-    const eqIdx = cleaned.indexOf("=")
-    const candidates = eqIdx > 0 && eqIdx < cleaned.length - 1
-      ? [cleaned, stripShellQuotes(cleaned.slice(eqIdx + 1))]
-      : [cleaned]
-    for (const cand of candidates) {
-      if (isCandidateShellPath(cand)) tokens.push(cand)
-    }
-  }
-  return [...new Set(tokens)]
-}
+export {
+  INTERACTIVE_ASK_CLASSES,
+  NATIVE_NON_SPLIT_KINDS,
+  PROTECTED_PERMISSION_ANCHORS,
+  STOCK_DEFAULT_HOST_ENV_TRIPLET,
+  extractShellPathTokens,
+  foreignToolKindHostAction,
+  isStockDefaultHostEnvRule,
+  stripStockDefaultHostEnvRules,
+} from "./permission-anchors"
+export type { StockEnvTripletRule, StockPermissionRuleLike } from "./permission-anchors"
 
 export interface HarnessPermissionsFacetConfig {
   readonly id: string
@@ -263,7 +84,9 @@ export const HARNESS_PERMISSION_METADATA: Readonly<Record<string, HarnessPermiss
   }),
   "claude-acp": Object.freeze({
     harnessId: "claude-acp",
-    delegatedModes: Object.freeze(["auto", "default"]),
+    // Default first: candidates precede the primary in modeCandidateList,
+    // so "auto" here would win over the profile's declared default mode.
+    delegatedModes: Object.freeze(["default", "auto"]),
     planModes: Object.freeze(["plan"]),
     askingModes: Object.freeze(["default"]),
     readOnlyQaModes: Object.freeze([]),
@@ -306,10 +129,12 @@ export const HARNESS_PERMISSION_METADATA: Readonly<Record<string, HarnessPermiss
 export const harnessPermissionMetadataFor = (harnessId: string): HarnessPermissionMetadata | undefined =>
   Object.hasOwn(HARNESS_PERMISSION_METADATA, harnessId) ? HARNESS_PERMISSION_METADATA[harnessId] : undefined
 
+// Slug comparison is anchored to the official ACP mode-URI prefix (see
+// modesMatch in ./mode-policy): a foreign URI that merely ends in `#agent`
+// must never satisfy an official `#agent` candidate.
 const modeSlug = (mode: string): string => {
   const trimmed = mode.trim()
-  const hash = trimmed.lastIndexOf("#")
-  return (hash === -1 ? trimmed : trimmed.slice(hash + 1)).toLowerCase()
+  return (trimmed.startsWith(ACP_MODE_URI_PREFIX) ? trimmed.slice(ACP_MODE_URI_PREFIX.length) : trimmed).toLowerCase()
 }
 
 const modeIdMatchesCandidate = (actual: string, candidate: string): boolean => {
@@ -338,16 +163,26 @@ const GLOBAL_REJECTED_ASKING_SLUGS: ReadonlySet<string> = new Set([
   "dontask",
 ])
 
+// Rejection is defense-in-depth and deliberately broader than acceptance
+// matching: any URI whose last `#` segment names a rejected mode counts,
+// even from a foreign scheme. Acceptance (modeIdMatchesCandidate) stays
+// anchored to the official ACP prefix.
+const rejectionSlug = (mode: string): string => {
+  const trimmed = mode.trim()
+  const hash = trimmed.lastIndexOf("#")
+  return (hash === -1 ? trimmed : trimmed.slice(hash + 1)).toLowerCase()
+}
+
 export const isRejectedAskingMode = (mode: string, harnessId?: string): boolean => {
   const trimmed = mode.trim()
   if (trimmed === "") return true
-  const slug = modeSlug(trimmed)
+  const slug = rejectionSlug(trimmed)
   if (GLOBAL_REJECTED_ASKING_SLUGS.has(slug)) return true
   const meta = harnessId === undefined ? undefined : harnessPermissionMetadataFor(harnessId)
   if (meta === undefined) return false
   return (
-    meta.readOnlyQaModes.some((candidate) => modeIdMatchesCandidate(trimmed, candidate) || modeSlug(candidate) === slug) ||
-    meta.autoApprovingModes.some((candidate) => modeIdMatchesCandidate(trimmed, candidate) || modeSlug(candidate) === slug)
+    meta.readOnlyQaModes.some((candidate) => modeIdMatchesCandidate(trimmed, candidate) || rejectionSlug(candidate) === slug) ||
+    meta.autoApprovingModes.some((candidate) => modeIdMatchesCandidate(trimmed, candidate) || rejectionSlug(candidate) === slug)
   )
 }
 

@@ -142,7 +142,7 @@ export const extractSessionCatalog = (
 
 export const buildScopedCatalogEvidence = (input: {
   readonly harness: string
-  readonly acpBinary: { readonly path: string; readonly version: string | null; readonly identity?: ArtifactIdentity }
+  readonly acpBinary: { readonly path: string; readonly version: string | null; readonly identity?: ArtifactIdentity; readonly package?: string }
   readonly authEpoch: number
   readonly cwd: string
   readonly catalog: SessionCatalogSnapshot
@@ -153,6 +153,7 @@ export const buildScopedCatalogEvidence = (input: {
     path: acpBinary.path,
     version: acpBinary.version,
     ...(acpBinary.identity === undefined ? {} : { identity: acpBinary.identity }),
+    ...(acpBinary.package === undefined ? {} : { package: acpBinary.package }),
   }
   const row: CatalogEvidenceObservation = {
     source: "session/new",
@@ -371,6 +372,7 @@ export interface StartupDiscoveryProfile {
     readonly path: string | null
     readonly version: string | null
     readonly identity?: ArtifactIdentity
+    readonly package?: string
   }
   readonly authEpoch: number
   readonly cwd: string
@@ -391,6 +393,7 @@ const startupDiscoveryCandidate = (input: StartupDiscoveryProfile): CatalogDisco
       path: input.acpBinary.path,
       version: input.acpBinary.version,
       ...(input.acpBinary.identity === undefined ? {} : { identity: input.acpBinary.identity }),
+      ...(input.acpBinary.package === undefined ? {} : { package: input.acpBinary.package }),
     },
   authEpoch: input.authEpoch,
   cwd: input.cwd,
@@ -895,6 +898,7 @@ const artifactIdentityKey = (stamp: CatalogBinaryStamp | null): readonly unknown
     : [
       stamp.path,
       stamp.version ?? null,
+      stamp.package ?? null,
       stamp.identity === undefined
         ? null
         : {
@@ -912,7 +916,7 @@ const inFlightKey = (candidate: CatalogDiscoveryCandidate, scopeKind: CatalogSco
   JSON.stringify(
     scopeKind === "provider-catalog"
       ? [scopeKind, candidate.harness, candidate.authEpoch, candidate.skip ?? null, artifactIdentityKey(candidate.acpBinary)]
-      : [candidate.harness, candidate.authEpoch, normalizeWorkspaceIdentity(candidate.cwd), artifactIdentityKey(candidate.acpBinary)],
+      : [scopeKind, candidate.harness, candidate.authEpoch, candidate.skip ?? null, normalizeWorkspaceIdentity(candidate.cwd), artifactIdentityKey(candidate.acpBinary)],
   )
 
 const abortedDiscoveryResult = (

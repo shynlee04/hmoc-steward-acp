@@ -33,6 +33,16 @@ export const resolveUpgradedHarnessPolicy = (
   if (bound.harnessPolicy === undefined || !serving.harnessOwnedPolicy) return undefined
   const servingIdentity = serving.session.provenance?.identity
   if (servingIdentity === undefined || runtime.options.prepareEngine === undefined) return bound.harnessPolicy
+  // A different runner-selected package is a different serving artifact even
+  // when the runner bytes are identical — never upgrade the pin across it.
+  const servingPackage = serving.session.provenance?.package
+  if (
+    bound.harnessPolicy.package !== undefined &&
+    servingPackage !== undefined &&
+    bound.harnessPolicy.package !== servingPackage
+  ) {
+    return bound.harnessPolicy
+  }
   const resolvedPathRealpath = safeRealPathOf(bound.harnessPolicy.acpBinary.path)
   const servingVersion = observedServingVersion(serving.session)
   const upgradeVerdict = evaluateGovernedArtifactUpgrade({
@@ -47,6 +57,7 @@ export const resolveUpgradedHarnessPolicy = (
       harness: bound.harnessPolicy.harness,
       acpBinary: servingIdentity,
       ...(servingVersion === undefined ? {} : { version: servingVersion }),
+      ...(servingPackage === undefined ? {} : { package: servingPackage }),
       upgradedFrom: {
         sha256: bound.harnessPolicy.acpBinary.sha256,
         ...(priorVersion === undefined ? {} : { version: priorVersion }),

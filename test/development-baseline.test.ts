@@ -176,7 +176,7 @@ test("CLI rejects peer-floor and nested override drift against the approved mani
   expect(result.text).toContain("@opencode/theme/@opentui/core override")
 }, BASELINE_TIMEOUT_MS)
 
-test("approved dependency tuple is literal: OpenCode 2.4.6, OpenTUI 0.9.13, Bun 1.4.5, and unchanged peer floors", () => {
+test("approved dependency tuple is literal: OpenCode 2.5.0, OpenTUI 0.9.13, Bun 1.4.5, and unchanged peer floors", () => {
   const manifest = developmentBaselineSchema.parse(JSON.parse(readFileSync("scripts/development-baseline.json", "utf8")))
   const pkg = JSON.parse(readFileSync("package.json", "utf8")) as {
     dependencies?: Record<string, string>
@@ -184,11 +184,11 @@ test("approved dependency tuple is literal: OpenCode 2.4.6, OpenTUI 0.9.13, Bun 
     peerDependencies?: Record<string, string>
   }
   expect(manifest.runtime.bun).toBe("1.4.5")
-  expect(manifest.dependencies["@opencode/plugin"]).toBe("2.4.6")
+  expect(manifest.dependencies["@opencode/plugin"]).toBe("2.5.0")
   expect(manifest.dependencies["@opentui/core"]).toBe("0.9.13")
   expect(manifest.peerDeclarations["@opencode/plugin"]).toBe(">=2.1.4 <3")
   expect(manifest.peerDeclarations["@opentui/core"]).toBe(">=0.8.4")
-  expect(pkg.dependencies?.["@opencode/plugin"] ?? pkg.devDependencies?.["@opencode/plugin"]).toBe("2.4.6")
+  expect(pkg.dependencies?.["@opencode/plugin"] ?? pkg.devDependencies?.["@opencode/plugin"]).toBe("2.5.0")
   expect(pkg.peerDependencies?.["@opencode/plugin"]).toBe(">=2.1.4 <3")
   expect(pkg.peerDependencies?.["@opentui/core"]).toBe(">=0.8.4")
 }, BASELINE_TIMEOUT_MS)
@@ -203,7 +203,7 @@ test("CLI rejects an unapproved plugin version and peer floors against the liter
   writeFileSync(path, JSON.stringify(pkg))
   const result = f.run()
   expect(result.exit).toBe(1)
-  expect(result.text).toContain("@opencode/plugin installed: expected 2.4.6, observed 2.1.4")
+  expect(result.text).toContain("@opencode/plugin installed: expected 2.5.0, observed 2.1.4")
   expect(result.text).toContain("@opencode/plugin peer declaration: expected >=2.1.4 <3, observed >=2.1.4")
   expect(result.text).toContain("@opentui/core peer declaration: expected >=0.8.4, observed >=0.5.14")
 }, BASELINE_TIMEOUT_MS)

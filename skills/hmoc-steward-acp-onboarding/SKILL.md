@@ -1,11 +1,11 @@
 ---
 name: hmoc-steward-acp-onboarding
-description: Install, verify, configure, and troubleshoot hmoc-steward-acp@0.7.3 in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
+description: Install, verify, configure, and troubleshoot hmoc-steward-acp@0.7.4 in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
 ---
 
 # hmoc-steward-acp onboarding
 
-Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp@0.7.3` inside OpenCode V2 across macOS, Linux, WSL, and Windows.
+Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp@0.7.4` inside OpenCode V2 across macOS, Linux, WSL, and Windows.
 
 ## 1. Check prerequisites first (read-only)
 
@@ -34,7 +34,7 @@ Ask the user whether they want a global or project-local installation:
 
 - **Global OpenCode install (recommended):**
   ```bash
-  opencode plugin add hmoc-steward-acp@0.7.3
+  opencode plugin add hmoc-steward-acp@0.7.4
   ```
   Or wire `~/.config/opencode/opencode.json` with the installer:
   ```bash

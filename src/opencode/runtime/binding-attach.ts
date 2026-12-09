@@ -8,6 +8,7 @@ import { advertisesResumeSession, type V1SessionInput } from "../../harnesses/v1
 import type { CanonicalSetConfigOptionRequest, CanonicalSystemPrompt } from "../../protocol/canonical"
 import { decideContinuationReconciliation, evaluateResumeVerdict } from "../../resume-policy"
 import type { CanonicalHarnessSession, OwnedTrajectoryBinding } from "../provider-types"
+import { buildLiveCatalogSnapshot } from "../native-switch"
 import { recordCatalogObservation } from "./catalog-evidence"
 import { dropSessionCatalog, journalDriftVerdict, learnSession } from "./catalog-state"
 import { initConfigWrite } from "./creation-settings"
@@ -53,29 +54,13 @@ const liveCatalogSnapshotOf = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
   binding?: Pick<OwnedTrajectoryBinding, "supportsCompact" | "baselineModeId">,
-): LiveSessionCatalogSnapshot | undefined => {
-  const catalog = runtime.sessionCatalogs.get(foreignSessionID)
-  if (catalog === undefined) return undefined
-  const availableModeIds = catalog.mode?.availableModeIds
-  const profile = runtime.options.profile
-  const primaryVendorMode = binding?.baselineModeId ?? profile.delegatedMode
-  return {
-    supportsModelWrite: catalog.model !== undefined,
-    supportsThinkingWrite: catalog.thinking !== undefined,
-    supportsModeOption: availableModeIds !== undefined,
-    supportsPlanMode:
-      availableModeIds !== undefined &&
-      profile.planMode !== undefined &&
-      availableModeIds.includes(profile.planMode),
-    supportsExecuteMode:
-      availableModeIds !== undefined &&
-      primaryVendorMode !== "" &&
-      availableModeIds.includes(primaryVendorMode),
-    ...(catalog.model === undefined ? {} : { modelOptions: catalog.model.values }),
-    ...(catalog.thinking === undefined ? {} : { thinkingOptions: catalog.thinking.values }),
+): LiveSessionCatalogSnapshot | undefined =>
+  buildLiveCatalogSnapshot({
+    profile: runtime.options.profile,
+    observed: runtime.sessionCatalogs.get(foreignSessionID),
+    ...(binding?.baselineModeId === undefined ? {} : { baselineModeId: binding.baselineModeId }),
     ...(binding?.supportsCompact === undefined ? {} : { supportsCompact: binding.supportsCompact }),
-  }
-}
+  })
 
 const resolveAccountSlot = (
   runtime: ProviderRuntime,

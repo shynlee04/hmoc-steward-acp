@@ -3,7 +3,7 @@ import { cursorProfile } from "../../harness-profile"
 
 export const cursorAdapter: HarnessAdapter = defineHarnessAdapter({
   id: cursorProfile.id,
-  displayName: "Cursor",
+  displayName: "Cursor / Grok Build",
   wireProtocol: 1,
 })
 

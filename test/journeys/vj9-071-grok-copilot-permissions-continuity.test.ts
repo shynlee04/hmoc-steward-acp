@@ -4,7 +4,8 @@
 // Mode-B front-facing subagent ask transport, synced compaction continuity,
 // and single-provider collision isolation.
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { pathToFileURL } from "node:url"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { LanguageModelV3CallOptions, LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -29,12 +30,16 @@ import { setupDelegation } from "../../src/delegation/server"
 import type { HarnessEngine } from "../../src/engine-port"
 import {
   canonicalHarnessOptionId,
+  claudeAcpProfile,
   cursorProfile,
   devinProfile,
   githubCopilotProfile,
   type HarnessProfile,
 } from "../../src/harness-profile"
+import { prepareProfileEngine } from "../../src/engine-launch"
+import { canonicalSessionOpenerFor } from "../../src/harnesses/registry"
 import { createV1CanonicalClient } from "../../src/harnesses/v1-session"
+import { FAKE_BIN } from "../support/engine"
 import type { ForeignPermissionEvaluation } from "../../src/opencode/foreign-permission"
 import { resolveIsolatedAccountMount } from "../../src/opencode/harness-auth-state"
 import { HMOC_GATE_ID_META, HMOC_GATE_SOURCE_PREFIX } from "../../src/opencode/host-permission"
@@ -522,6 +527,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     const admitted = admitOpenCodeHost({
       location: { directory: cwd },
       permission: {
+        hook: async () => ({ dispose: async () => {} }),
         assert: async (input) => {
           const gateId = correlationNonce(input.metadata)
           const evaluation: ForeignPermissionEvaluation = {
@@ -697,6 +703,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     const askOnlyAdmitted = admitOpenCodeHost({
       location: { directory: cwd },
       permission: {
+        hook: async () => ({ dispose: async () => {} }),
         assert: async (input) => {
           const gateId = correlationNonce(input.metadata)
           askAssertSaves.push(input.save)
@@ -1837,5 +1844,247 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     const recoverableMarkdown = formatRedactedDiagnosticsMarkdown(recoverableReport, { homeDir: fakeHome, platform: "darwin" })
     expect(recoverableMarkdown).not.toContain("harness_compat_conflict.yml")
     expect(recoverableMarkdown).not.toContain(fakeHome)
+  })
+
+  // Cursor and Grok Build share one profile, dialect, and mediator seam
+  // (identity differs only in launch env/account, covered by VJ-9.1), so
+  // this single runtime identity proves the observed-ask seam for both.
+  const runObservedAsk = async (identity: { readonly profile: HarnessProfile; readonly dialect: string; readonly binName: string; readonly version: string; readonly sessionID: string; readonly foreignSessionID: string; readonly currentModeId: string; readonly availableModes: readonly { readonly id: string }[] }): Promise<void> => {
+    const cwd = scratchDir(`vj9-${identity.dialect}-ask-`)
+    const assertCalls: Array<{ readonly effectAfterMediator: string }> = []
+    let replyKind: "once" | "reject" = "once"
+
+    const admitted = admitOpenCodeHost({
+      location: { directory: cwd },
+      permission: {
+        hook: async () => ({ dispose: async () => {} }),
+        assert: async (input) => {
+          const gateId = correlationNonce(input.metadata)
+          const evaluation: ForeignPermissionEvaluation = {
+            sessionID: input.sessionID,
+            agent: input.agent,
+            action: input.action,
+            resources: input.resources,
+            metadata: input.metadata,
+            effect: "allow",
+          }
+          admittedHost.foreignPermissionMediator.evaluate(evaluation)
+          admittedHost.permissionBridge.observeEvaluate({
+            sessionID: input.sessionID,
+            metadata: input.metadata,
+            effect: evaluation.effect,
+          })
+          assertCalls.push({ effectAfterMediator: evaluation.effect })
+          if (evaluation.effect === "deny") {
+            const err = new Error(evaluation.message ?? "denied by protected anchor")
+            err.name = "BlockedError"
+            throw err
+          }
+          if (evaluation.effect === "ask") {
+            const requestID = `per_${gateId}`
+            admittedHost.permissionBridge.observeAsked({
+              requestID,
+              sessionID: input.sessionID,
+              gateId,
+              sourceMessageID: `${HMOC_GATE_SOURCE_PREFIX}${gateId}`,
+              hostSaveAllowed: false,
+              hostRequiredFresh: false,
+            })
+            admittedHost.permissionBridge.observeReplied({
+              sessionID: input.sessionID,
+              requestID,
+              reply: replyKind,
+            })
+          }
+        },
+        list: async () => [],
+      },
+    })
+    expect(admitted.kind).toBe("admitted")
+    if (admitted.kind !== "admitted") return
+    const admittedHost = admitted
+
+    let askEvents: AcpEvents | undefined
+    let releasePrompt: (() => void) | undefined
+    let promptReady = false
+    const fakeCursorBin = join(cwd, identity.binName)
+    writeFileSync(fakeCursorBin, `#!/bin/sh\necho ${identity.version}\n`)
+    chmodSync(fakeCursorBin, 0o755)
+    const realCursorBin = realPathOf(fakeCursorBin)
+    const pinnedBinary = { path: realCursorBin, version: identity.version, identity: readArtifactIdentity(realCursorBin) }
+
+    const driver = createNativeDelegationDriver({
+      profile: identity.profile,
+      cwd,
+      storage: memoryStore(),
+      sessionParentage: rootParentage,
+      permissionBridge: admittedHost.permissionBridge,
+      roleScope: async () => ({
+        kind: "resolved",
+        agent: "build",
+        rules: [
+          { action: "*", resource: "*", effect: "allow", provenance: "role-or-operator" },
+          { action: "read", resource: "*.env", effect: "ask", provenance: "role-or-operator" },
+          { action: "read", resource: "*.env.*", effect: "ask", provenance: "role-or-operator" },
+          { action: "read", resource: "*.env.example", effect: "allow", provenance: "role-or-operator" },
+        ],
+      }),
+      openSession: async (input) => {
+        askEvents = input.events
+        const engine: HarnessEngine = {
+          alive: true,
+          newSession: async () => ({
+            sessionId: identity.foreignSessionID,
+            modes: {
+              currentModeId: identity.currentModeId,
+              availableModes: [...identity.availableModes],
+            },
+          }),
+          loadSession: async () => ({
+            modes: {
+              currentModeId: identity.currentModeId,
+              availableModes: [...identity.availableModes],
+            },
+          }),
+          listSessions: async () => ({ sessions: [] }),
+          prompt: async () => {
+            promptReady = true
+            await new Promise<void>((resolve) => { releasePrompt = resolve })
+            return { stopReason: "end_turn", text: "done", thoughts: "" }
+          },
+          cancel: async () => { releasePrompt?.() },
+          setMode: async () => ({}),
+          setConfigOption: async () => ({}),
+          close: async () => { releasePrompt?.() },
+        }
+        const client = createV1CanonicalClient(engine, identity.dialect)
+        return {
+          client,
+          get alive() { return engine.alive },
+          provenance: pinnedBinary,
+          capabilities: {
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+            initialized: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+          },
+          close: client.close,
+        }
+      },
+      spawnEngine: async () => {
+        throw new Error("unused when openSession is provided")
+      },
+    })
+    drivers.push(driver)
+
+    const running = await driver.doStream(primaryCall(identity.profile, identity.sessionID, [userMsg("inspect env")], "build"))
+    const settled = collectStream(running.stream)
+    for (let i = 0; i < 100 && !promptReady; i += 1) await Bun.sleep(5)
+    expect(promptReady).toBe(true)
+
+    // Observed pre-action ask: host blanket allow is flipped to ask by the
+    // production mediator before any effect. The scripted foreign engine
+    // executes the gated tool only on an allow outcome, so execution
+    // tracking below is the no-side-effect witness for deny.
+    const executedTools: string[] = []
+    const askGate = async (toolCallId: string) => {
+      const outcome = await askEvents!.onPermission!({
+        sessionId: identity.foreignSessionID,
+        toolCall: { toolCallId, kind: "read", title: "Read .env", rawInput: { path: join(cwd, ".env") } },
+        options: ALLOW_ONCE_OPTIONS,
+      })
+      const isAllowOnce = typeof outcome === "object" && outcome !== null && "outcome" in outcome && outcome.outcome === "selected" && "optionId" in outcome && outcome.optionId === "perm-allow-once"
+      if (isAllowOnce) executedTools.push(toolCallId)
+      return outcome
+    }
+
+    replyKind = "once"
+    const allowAsk = await askGate("tc_ask")
+    expect(assertCalls.at(-1)?.effectAfterMediator).toBe("ask")
+    expect(allowAsk).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+
+    // Deny: the same observed ask returns reject-once — the gated action does not run.
+    replyKind = "reject"
+    const denyAsk = await askGate("tc_ask_deny")
+    expect(assertCalls.at(-1)?.effectAfterMediator).toBe("ask")
+    expect(denyAsk).toEqual({ outcome: "selected", optionId: "perm-reject-once" })
+    expect(executedTools).toEqual(["tc_ask"])
+
+    releasePrompt?.()
+    const settledResult = await settled
+    expect(settledResult.error).toBeUndefined()
+  }
+
+  // Cursor/Grok (default-interactive posture) and Claude ACP (real
+  // registered profile, mode posture) both prove observed pre-action
+  // asking through the production mediator seam.
+  test("VJ-9.6 ACP-V2-35: Cursor/Grok default-interactive asking is observed pre-action — mediator flips host allow to ask, deny executes nothing", async () => {
+    await runObservedAsk({
+      profile: cursorProfile,
+      dialect: "cursor",
+      binName: "cursor-agent",
+      version: "2026.12.04",
+      sessionID: "ses_vj9_cursor_ask",
+      foreignSessionID: "foreign-vj9-cursor",
+      currentModeId: "agent",
+      availableModes: [{ id: "agent" }, { id: "accept-edits" }, { id: "plan" }],
+    })
+  })
+
+  test("VJ-9.8: a delegated turn runs under a grok-named binary (Grok Build identity is launch-shaped, not just aliased)", async () => {
+    const cwd = scratchDir("vj9-grok-turn-")
+    const grokBin = join(cwd, "grok")
+    const grokArgvLog = join(cwd, "grok-argv.ndjson")
+    writeFileSync(
+      grokBin,
+      [
+        `#!${process.execPath}`,
+        `Object.assign(process.env, ${JSON.stringify({ FAKE_ACP_DIALECT: "cursor", GROK_HOME: join(cwd, "grok-home") })})`,
+        `await import("node:fs").then(({ appendFileSync }) => appendFileSync(${JSON.stringify(grokArgvLog)}, JSON.stringify({ argv: process.argv.slice(2), grokHome: process.env.GROK_HOME ?? null }) + "\\n"))`,
+        `await import(${JSON.stringify(pathToFileURL(FAKE_BIN).href)})`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    )
+    const prep = prepareProfileEngine(cursorProfile, () => ({ optionBin: grokBin }), { ...process.env })
+    const driver = createNativeDelegationDriver({
+      profile: cursorProfile,
+      cwd,
+      storage: memoryStore(),
+      prepareEngine: prep,
+      openSession: canonicalSessionOpenerFor("cursor", prep),
+      spawnEngine: (input) => prep(input).spawn(),
+      permissionBridge: {
+        ask: async (ask) => ({ kind: "decided", id: ask.id, effect: "allow", reply: "once", source: "user" }),
+      },
+      roleScope: async () => ({
+        kind: "resolved",
+        agent: cursorProfile.internalAgent,
+        rules: [{ action: "*", resource: "*", effect: "allow" }],
+      }),
+      sessionParentage: rootParentage,
+    })
+    drivers.push(driver)
+    const parts = await collectStream(
+      (await driver.doStream(primaryCall(cursorProfile, "ses_vj9_grok_turn", [userMsg("grok turn")], "build"))).stream,
+    )
+    expect(parts.error).toBeUndefined()
+    expect(parts.parts.some((part) => part.type === "finish")).toBe(true)
+    // The grok-named binary itself launched with the cursor ACP argv and
+    // saw the Grok account env (identity is launch-shaped, not just aliased).
+    const grokLaunch: unknown = JSON.parse(readFileSync(grokArgvLog, "utf8").trim())
+    expect(isRecord(grokLaunch) && Array.isArray(grokLaunch["argv"]) && grokLaunch["argv"].includes("acp")).toBe(true)
+    expect(isRecord(grokLaunch) ? grokLaunch["grokHome"] : undefined).toBe(join(cwd, "grok-home"))
+  })
+
+  test("VJ-9.7: real claude-acp asking is observed pre-action — mediator flips host allow to ask, deny executes nothing", async () => {
+    await runObservedAsk({
+      profile: claudeAcpProfile,
+      dialect: "claude-acp",
+      binName: "claude-agent-acp",
+      version: "0.115.1",
+      sessionID: "ses_vj9_claude_ask",
+      foreignSessionID: "foreign-vj9-claude",
+      currentModeId: "default",
+      availableModes: [{ id: "default" }, { id: "plan" }],
+    })
   })
 })

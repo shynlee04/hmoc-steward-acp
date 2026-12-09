@@ -17,6 +17,7 @@ import {
   foreignPermissionFloor,
 } from "../../core/permission-policy"
 import { type PreparedEngineLaunch, markPinnedArtifactLaunch, resolveLiveEngineFsCoverage } from "../../engine-launch"
+import { packageSpecFromArgv, packageVersionFromSpec, replacePackageSpecInArgv } from "../../launch-resolution"
 import type { HarnessProfile } from "../../harness-profile"
 import type { CanonicalHarnessSession, NativeCreationLaunch, OwnedTrajectoryBinding } from "../provider-types"
 import type { EnginePoolSlot } from "./engine-pool"
@@ -57,12 +58,14 @@ export const harnessPolicyEvidenceFor = (input: {
   if (input.profile.harnessOwnedPolicy !== true) return undefined
   if (input.explicitRestrictions.size > 0) return undefined
   const identity = input.servingEngine.provenance?.identity
+  const pkg = input.servingEngine.provenance?.package
   return identity === undefined
     ? undefined
     : {
       harness: input.profile.id,
       acpBinary: identity,
       evidence: `profile-declared: ${input.profile.id} owns the permission policy of its selected executable`,
+      ...(pkg === undefined ? {} : { package: pkg }),
     }
 }
 
@@ -215,14 +218,43 @@ export const resolvePinnedArtifactLaunch = (
       }
     }
   }
-  const argv = spec.variantArgv !== undefined
+  const baseArgv = spec.variantArgv !== undefined
     ? spec.variantArgv(artifact.realpath, undefined, artifact.path)
     : spec.argv(artifact.realpath, artifact.path)
+  // The pin's package is authoritative on cold restart: variant-agnostic
+  // argv reconstruction would otherwise relaunch the default variant's
+  // package through the same runner (e.g. Copilot CLI for an LS pin).
+  // A pre-package pin on a runner route may still carry its serving
+  // version: keep the reconstructed token only when its pinned package
+  // version matches, and refuse by name when identity cannot be proven —
+  // never silently relaunch the default variant under an old pin.
+  const tokenPackage = packageSpecFromArgv(baseArgv)
+  let pkg = pin.package
+  if (pkg === undefined && tokenPackage !== undefined) {
+    if (pin.version !== undefined && packageVersionFromSpec(tokenPackage) === pin.version) {
+      pkg = tokenPackage
+    } else {
+      journal(runtime, {
+        event: "refused",
+        reason: "artifact-identity-drift",
+        harness: runtime.options.profile.id,
+        path: pin.acpBinary.path,
+        detail: "pinned-package-unproven",
+      })
+      throw new TrajectoryAdmissionRefusal(
+        `native delegation: ${runtime.options.profile.id} pinned artifact "${pin.acpBinary.path}" served through a package runner without package identity — refusing to relaunch the default variant under the old pin; start a fresh session to re-resolve`,
+        "artifact-identity-drift",
+      )
+    }
+  }
+  const argv = pkg === undefined ? baseArgv : replacePackageSpecInArgv(baseArgv, pkg)
   return markPinnedArtifactLaunch<NativeCreationLaunch>({
     kind: "resolved",
     executable: artifact.realpath,
     argv,
     identity: artifact,
+    ...(pkg === undefined ? {} : { package: pkg }),
+    ...(pin.version === undefined ? {} : { acpBinaryVersion: pin.version }),
   })
 }
 
@@ -233,6 +265,7 @@ export const isPinnedEngineMismatch = (
 ): boolean => {
   const slot = runtime.enginePool.peekSlot(requestedAccountId)
   if (slot?.session === undefined) return false
+  if (launch !== undefined && (slot.session.provenance?.package ?? null) !== (launch.package ?? null)) return true
   if (launch?.identity !== undefined) {
     return !sameArtifactIdentity(slot.session.provenance?.identity, launch.identity)
   }

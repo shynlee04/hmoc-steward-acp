@@ -111,7 +111,7 @@ const HARNESS_UI_DESCRIPTORS: Readonly<Record<string, HarnessUiDescriptor>> = {
     ],
     signInMethodTitle: "Vendor CLI OAuth",
     signInGuidance: DEFAULT_SIGN_IN_GUIDANCE,
-    showFromSourceOption: true,
+    showFromSourceOption: false,
     defaultRuntimeVariant: "cli",
     runtimeVariantLabels: {
       description: "Choose CLI (@github/copilot --acp) or Language Server (copilot-language-server --acp).",
@@ -135,6 +135,11 @@ export const harnessUiDescriptor = (harnessId: string): HarnessUiDescriptor =>
     showFromSourceOption: false,
   }
 
+// Mirrors the profile supply-chain policy (supportsOpenSourceUpdate in
+// harness-profile): the RPC refuses fromSource exactly when it is false,
+// so descriptors must never offer an action the server always refuses.
+// Parity is locked by test (provider-settings-surfaces) — this module is
+// bundled into the GUI, which cannot import the Node profile graph.
 export const supportsFromSourceUi = (harnessId: string): boolean =>
   harnessUiDescriptor(harnessId).showFromSourceOption
 

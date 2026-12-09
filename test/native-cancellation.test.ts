@@ -14,9 +14,9 @@ import {
   type NativeDelegationStore,
   type NativeRoleScope,
 } from "../src/opencode/provider-adapter"
-import { devinProfile } from "../src/harness-profile"
-import { fakeEngineSpawn } from "./support/engine"
-import { nativeProviderOptionsNative } from "./support/native-inputs"
+import { claudeAcpProfile, cursorProfile, devinProfile, githubCopilotProfile, type HarnessProfile } from "../src/harness-profile"
+import { fakeEngineSpawn, type FakeDialect } from "./support/engine"
+import { nativeProviderOptionsNative, simulatedNativeIds } from "./support/native-inputs"
 import { verifiedChildParentage } from "./support/parentage"
 
 // MH-44 (REQ-HARN-14 amended): child-bound driver abort semantics — pending
@@ -112,14 +112,21 @@ const memoryStore = (): MemoryStore => {
 
 const makeDriver = (
   store: NativeDelegationStore,
-  options: { readonly env?: Record<string, string>; readonly scenario?: string },
+  options: {
+    readonly env?: Record<string, string>
+    readonly scenario?: string
+    readonly profile?: HarnessProfile
+    readonly dialect?: FakeDialect
+    readonly scope?: NativeRoleScope
+  },
 ): NativeDelegationDriver => {
   const driver = createNativeDelegationDriver({
-    profile: devinProfile,
-    roleScope: async () => unrestrictedScope,
+    profile: options.profile ?? devinProfile,
+    roleScope: async () => options.scope ?? unrestrictedScope,
     cwd: process.cwd(),
     storage: store,
     spawnEngine: fakeEngineSpawn({
+      dialect: options.dialect ?? "devin",
       ...(options.scenario === undefined ? {} : { scenario: options.scenario }),
       env: { FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits", ...(options.env ?? {}) },
     }),
@@ -266,4 +273,50 @@ describe("native delegation admission cancellation (MH-44)", () => {
       foreignAck: { turn: 1, stopReason: "cancelled" },
     })
   })
+
+  // Cancellation parity: the same wire proof for the remaining dialects,
+  // each driven as its real registered profile through fake-acp.
+  for (const row of [
+    { profile: claudeAcpProfile, dialect: "claude-acp" as const },
+    { profile: cursorProfile, dialect: "cursor" as const },
+    { profile: githubCopilotProfile, dialect: "github-copilot" as const },
+  ]) {
+    test(`abort during a live ${row.dialect} turn sends session/cancel exactly once and emits no finish`, async () => {
+      const dir = scratch()
+      const log = join(dir, "wire.ndjson")
+      const store = memoryStore()
+      const driver = makeDriver(store, {
+        scenario: "jobs",
+        profile: row.profile,
+        dialect: row.dialect,
+        scope: {
+          kind: "resolved",
+          agent: row.profile.internalAgent,
+          rules: [{ action: "*", resource: "*", effect: "allow" }],
+        },
+        env: { FAKE_ACP_LOG: log },
+      })
+      const abort = new AbortController()
+      const ids = simulatedNativeIds(row.profile.provider)
+      const prompt = [userMsg("ND-HOLD")]
+      const { stream } = await driver.doStream({
+        prompt,
+        headers: childHeaders(CHILD, "primary"),
+        providerOptions: ids.providerOptions(prompt),
+        abortSignal: abort.signal,
+      })
+      const drained = collect(stream)
+      await waitFor("prompt dispatched to the foreign side", () => sentWhilePolling(log, "session/prompt").length === 1)
+      abort.abort(new Error("host interrupted the assistant step"))
+      const parts = await drained
+      await waitFor("cancelled turn settled", () => driver.inFlightClaim(CHILD) === undefined)
+      expect(sentParams(log, "session/prompt")).toHaveLength(1)
+      expect(sentParams(log, "session/cancel")).toHaveLength(1)
+      expect(parts.find((part) => part.type === "finish")).toBeUndefined()
+      expect(parts.find((part) => part.type === "error")).toBeUndefined()
+      expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
+        foreignAck: { turn: 1, stopReason: "cancelled" },
+      })
+    })
+  }
 })

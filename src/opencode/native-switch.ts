@@ -15,6 +15,7 @@ import type {
   ForeignSessionCatalog,
 } from "../acp-session-core"
 import { resolveCatalogContextLimit } from "../core/catalog-evidence"
+import { resolveAdvertisedMode } from "../core/mode-policy"
 import { splitCompositeSelection } from "../core/model-ref"
 import type { LiveSessionCatalogSnapshot } from "../core/trajectory-transition-planner"
 import { confirmedFrozenFacet, frozenCreationSettings } from "../continuation-provenance"
@@ -29,33 +30,36 @@ export {
   type SwitchVerdict,
 } from "./native-switch-reconcile"
 
+// The one live-catalog snapshot builder: mode support resolves through
+// resolveAdvertisedMode so URI-addressed catalogs (Copilot `#agent`/`#plan`)
+// match bare-slug profile candidates and vice versa.
 export const buildLiveCatalogSnapshot = (input: {
   readonly profile: HarnessProfile
   readonly observed: ForeignSessionCatalog | undefined
   readonly baselineModeId?: string
-  readonly targetModeAgent?: string
+  readonly supportsCompact?: boolean
 }): LiveSessionCatalogSnapshot | undefined => {
   const { profile, observed, baselineModeId } = input
   if (observed === undefined) return undefined
   const availableModeIds = observed.mode?.availableModeIds
   const primaryVendorMode = baselineModeId ?? profile.delegatedMode
-  const supportsModeOption = availableModeIds !== undefined
-  const supportsPlanMode =
-    availableModeIds !== undefined &&
-    profile.planMode !== undefined &&
-    availableModeIds.includes(profile.planMode)
-  const supportsExecuteMode =
-    availableModeIds !== undefined &&
-    primaryVendorMode !== "" &&
-    availableModeIds.includes(primaryVendorMode)
+  const planCandidates = profile.planModes ?? (profile.planMode === undefined ? [] : [profile.planMode])
+  const executeCandidates = profile.delegatedModes ?? [profile.delegatedMode]
   return {
     supportsModelWrite: observed.model !== undefined,
     supportsThinkingWrite: observed.thinking !== undefined,
-    supportsModeOption,
-    supportsPlanMode,
-    supportsExecuteMode,
+    supportsModeOption: availableModeIds !== undefined,
+    supportsPlanMode:
+      availableModeIds !== undefined &&
+      resolveAdvertisedMode(availableModeIds, planCandidates) !== undefined,
+    supportsExecuteMode:
+      availableModeIds !== undefined &&
+      primaryVendorMode !== "" &&
+      (resolveAdvertisedMode(availableModeIds, primaryVendorMode) !== undefined ||
+        resolveAdvertisedMode(availableModeIds, executeCandidates) !== undefined),
     ...(observed.model?.values === undefined ? {} : { modelOptions: observed.model.values }),
     ...(observed.thinking?.values === undefined ? {} : { thinkingOptions: observed.thinking.values }),
+    ...(input.supportsCompact === undefined ? {} : { supportsCompact: input.supportsCompact }),
   }
 }
 

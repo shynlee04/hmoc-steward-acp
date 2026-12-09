@@ -1,6 +1,6 @@
 # Support and safety reference
 
-English is canonical. See also the [Vietnamese support and safety reference](./support.vi.md). Documentation for `0.7.3`.
+English is canonical. See also the [Vietnamese support and safety reference](./support.vi.md). Documentation for `0.7.4`.
 
 Use this reference to diagnose failures across the five supported Harnesses, export redacted compatibility diagnostics, understand the vendor authentication boundary, verify permission and cancellation behavior, and check platform limits.
 
@@ -18,7 +18,7 @@ Start from the OpenCode model picker, the exact error message, and `npx hmoc-ste
 | Model reported unavailable | The requested ID is absent from the published catalog, or the `#variant` is not advertised for that model. | Choose an advertised `provider/model[#variant]`, or select `nd-delegate` for the foreign default. |
 | Plugin load refused naming an option | A malformed plugin option, conflicting alias binary override, known credential-shaped key, or retired key (such as permission-bypass or model/thinking keys) inside `harnesses.<id>` (`models` and unknown future keys warn and are ignored). | Remove the named offending key from `opencode.json`. Model selection and permissions belong in OpenCode. |
 | `provider-collision` | Another plugin already registered `devin`, `antigravity`, `claude-acp`, `cursor`, or `github-copilot-acp` in this workspace. | Steward isolates only the colliding Harness so the remaining four Harnesses stay active. Disable the conflicting plugin for that workspace, or run `npx hmoc-steward-acp --diagnostics` to attach a redacted report to the [Compatibility Conflict form](https://github.com/shynlee04/hmoc-steward-acp/issues/new?template=harness_compat_conflict.yml). |
-| Child pauses on continuation | The Harness does not advertise `session/load`, or the bound foreign session belongs to another account or store. | Continue under the original account, or start a new child session. Cross-account resumes refuse by name. |
+| Child pauses on continuation | The Harness supports neither `session/load` reattach nor `session/resume`, or the binding was left interrupted under the current account (crashed creation admission or unacknowledged turn). | For reattach limits, start a new child session. For an interrupted binding, continue under the same account until it reconciles, or switch the active account to rotate onto a fresh seeded trajectory. |
 
 ## 2. Authentication and the vendor boundary
 
@@ -32,6 +32,7 @@ Start from the OpenCode model picker, the exact error message, and `npx hmoc-ste
 - **Foreign asks become host asks.** Every `session/request_permission` request—including prompts from internal Harness subagents—routes through OpenCode's permission pipeline, where explicit denies always win and protected anchors (`.env`, `.ssh`, `.aws`, and credential stores) stay guarded even under broad allow rules.
 - **Per-project `Allow always` persistence.** Choosing **Allow always** persists directly in OpenCode's native per-project permission store for clean single shell commands (saved as exact literal commands with zero wildcards) and clean web fetch origins (`https://host/*`) when OpenCode's save and auto-approval controls allow it. Compound shell commands and incomplete streaming asks stay ask-once; unsafe operands (such as tilde-user paths, credentialed URLs, or conflicting path aliases) refuse immediately.
 - **No plugin-level permission bypass.** Keys that previously configured a per-Harness authorizer or auto-approval flag refuse plugin load.
+- **Saved denies and their scope.** Clearing one saved deny removes only that exact rule; **Clear all denies** removes every saved deny for the Harness across all projects and accounts. Declining an external-directory gate once does not create a saved deny.
 - **Harness-owned native policies.** Unrestricted sessions—including OpenCode's default stock `.env` prompt rules—preserve the selected Harness's own global-plus-project policy from the session working directory.
 - **Enforce or refuse restrictions.** Host-configured capability restrictions are enforced before foreign actions or refused before prompt dispatch.
 - **CodeMode enforces both gates.** Actions inside `execute` require both the outer `execute` permission and the specific leaf tool permission; approving one foreign card never unlocks the other.
@@ -41,17 +42,18 @@ Start from the OpenCode model picker, the exact error message, and `npx hmoc-ste
 - **Cancellation.** Aborting an active turn sends `session/cancel` to the bound foreign session and awaits settlement before releasing turn ownership.
 - **Honest tool settlement.** Foreign tool calls still open at turn end settle with an explicit missing-terminal error; Steward never invents synthetic tool results or reasoning blocks.
 - **Durable bindings and echo deduplication.** Child bindings record under their OpenCode `sessionID`. Re-attaching via `session/load` inspects replayed history so an echoed prompt is never sent twice.
-- **Same-trajectory recovery.** Reconnects resume the existing foreign trajectory rather than silently starting a replacement session.
+- **Same-trajectory recovery.** Same-account reconnects resume the existing foreign trajectory. An active-account switch is the deliberate exception: it rotates to a fresh trajectory seeded from history under the new account, archives the old binding, and never prompts the old trajectory again. A still-running old turn finishes first; interrupted same-account bindings pause by name.
 
 ## 5. Platform and Harness limits
 
 - **Active Harnesses.** Devin (`devin`), Antigravity (`antigravity`), Claude Agent ACP (`claude-acp`), Cursor / Grok Build (`cursor`, config aliases `grok-build` and `grok`), and GitHub Copilot (`github-copilot`, OpenCode provider `github-copilot-acp`). Retired or unconfigured namespaces refuse by name.
 - **Cross-OS coverage (macOS, Linux, WSL, Windows).** Executable lookup, PowerShell `.ps1` shims, WSL host executables, bounded `.tar.gz` and `.zip` archive extraction, and process-tree cleanup support `darwin-{arm64,x64}`, `linux-{x64,arm64}` (including WSL), and `win32-{x64,arm64}`.
 - **Antigravity launch precedence and Linux `1.5.2` limit.** Steward resolves `AGY_ACP_BIN`, then `harnesses.antigravity.bin`, then `agy` on `PATH` or standard home paths (`~/.local/bin/agy`, Windows equivalents, launched as `agy acp`), and falls back to verified managed `1.4.3` (`agy_acp_server.par` on macOS arm64/x64; `agy_acp_server.exe` on Windows arm64/x64) only when `agy` is absent. On Linux, the `1.5.2` release provides archive-level digests without per-member verification manifests, so automatic managed fallback is omitted there; configure `agy acp`, `AGY_ACP_BIN`, or `harnesses.antigravity.bin` explicitly.
-- **Separate identities for `agy acp` and `agy_acp_server.par`.** The standalone CLI (`agy acp`) and managed `1.4.3` `agy_acp_server.par` maintain distinct identities and catalogs.
+- **Separate identities for `agy acp` and `agy_acp_server.par`.** The standalone CLI (`agy acp`) and managed `1.4.3` `agy_acp_server.par` maintain distinct identities and catalogs. Evidence for one never transfers to the other: the managed server's login flow is covered at command-construction level only (no installed-host login receipt is claimed), and standalone `agy` session proof says nothing about the managed artifact.
+- **Claude ACP vendor-child visibility.** Claude Agent/Task child sessions correlate through the shared projection, but Claude cold-restart continuity and Desktop visibility of vendor-spawned children are covered by fixtures only and are less established than the lead routes (Devin, Antigravity). A missing Claude child card after restart is a known evidence gap, not proof that no child ran.
 - **Management UI and `/connect` sync.** OpenCode owns the session viewer, model picker, and native `/connect` multi-account flows. TUI `/acp-harnesses` (`steward.acp.harnesses`, aliases `/harnesses`, `/acp`) and Desktop **Settings** > **ACP Harnesses** stay synchronized with `/connect` while exposing health, binary overrides, bridge modes, runtime variants, and harness-scoped environment variables.
 - **Builtin `subagent` carrier.** Child delegation uses OpenCode's builtin `subagent` tool with `devin-delegate`, `antigravity-delegate`, `claude-acp-delegate`, `cursor-delegate`, or `github-copilot-delegate`.
-- **Distribution and source repository.** Install the package from npm (`opencode plugin add hmoc-steward-acp@0.7.3` or `npx hmoc-steward-acp`). The public repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) ships the product source, root test suite, CI checks, and end-user documentation, and does not accept external pull requests.
+- **Distribution and source repository.** Install the package from npm (`opencode plugin add hmoc-steward-acp@0.7.4` or `npx hmoc-steward-acp`). The public repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) ships the product source, root test suite, CI checks, and end-user documentation, and does not accept external pull requests.
 
 ## 6. Related guides and security reporting
 

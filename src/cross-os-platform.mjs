@@ -605,7 +605,7 @@ export const probeOpenCodeDesktop = (ctx = resolveCrossOsEnv(), io = undefined) 
 export const probeLinuxCaBundle = (ctx = resolveCrossOsEnv(), io = undefined) =>
   probeLinuxCaBundleFor(ctx.platform, ctx.env, io)
 
-const RESERVED_HARNESS_ENV = new Set([
+export const RESERVED_HARNESS_ENV = new Set([
   "DEVIN_CLOUD", "NPM_TOKEN", "NODE_AUTH_TOKEN", "NPM_HMOC_STEWARD_KEY", "HMOC_PUBLIC_DEPLOY_KEY", "DOTENV_KEY",
   "PATH", "PATHEXT",
   "NODE_OPTIONS", "BUN_OPTIONS", "BASH_ENV", "ENV", "GLIBC_TUNABLES", "GCONV_PATH", "HOSTALIASES", "ZDOTDIR", "CDPATH", "IFS",

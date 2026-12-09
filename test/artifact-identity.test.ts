@@ -262,14 +262,10 @@ describe("MH-28 registry facts: 1.4.3, four supported targets", () => {
       expect(offer?.members[0]?.name).toBe(offer?.binary)
       expect(offer?.verificationLevel).toBe("archive-and-members")
     }
+    // Linux rows are archive-verified only (no measured members), so the
+    // managed artifact is never launch-selectable: no offer is made.
     for (const arch of ["x64", "arm64"] as const) {
-      const linuxOffer = antigravityInstallOffer({ HOME: "/h" }, "linux", arch)
-      expect(linuxOffer).toBeDefined()
-      expect(linuxOffer?.version).toBe("1.5.2")
-      expect(linuxOffer?.target).toBe(`linux-${arch}`)
-      expect(linuxOffer?.binary).toBe("agy_acp_server.par")
-      expect(linuxOffer?.members).toEqual([])
-      expect(linuxOffer?.verificationLevel).toBe("archive")
+      expect(antigravityInstallOffer({ HOME: "/h" }, "linux", arch)).toBeUndefined()
     }
     expect(antigravityInstallOffer({}, "freebsd", "x64")).toBeUndefined()
     const darwinOffer = antigravityInstallOffer({ HOME: "/h" }, "darwin", "arm64")

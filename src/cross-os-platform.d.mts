@@ -50,6 +50,7 @@ export function mergePlatformEnv(
   override?: Readonly<Record<string, string | undefined>>,
   platform?: string,
 ): Record<string, string | undefined>
+export const RESERVED_HARNESS_ENV: ReadonlySet<string>
 export function mergeExplicitHarnessEnv(
   base: Readonly<Record<string, string | undefined>>,
   override?: Readonly<Record<string, string | undefined>>,

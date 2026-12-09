@@ -1,14 +1,20 @@
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import {
   assertHostPlatformFs,
-  computeBytesSha256,
   isHostPlatformFs,
   pathFor,
   resolveCrossOsEnv,
   resolveOsDirs,
-  workspaceIdentity,
   type CrossOsEnv,
 } from "../cross-os-platform"
+import {
+  accountSecretKey,
+  isEnvKeyName,
+  legacyAccountSecretKey,
+  scopeHash,
+  secretEntryKey,
+  validateEnvKey,
+} from "./provider-secret-keys"
 import { createScopedLockPool } from "../core/scoped-lock"
 import { isPlainRecord } from "../protocol/plain-record"
 import type {
@@ -21,16 +27,11 @@ import type {
 const PROVIDER_SETTINGS_GLOBAL_KEY = "provider-settings/global"
 const PROVIDER_SETTINGS_PROJECT_PREFIX = "provider-settings/project/"
 
-const RESERVED_ENV_KEYS: ReadonlySet<string> = new Set([
-  "DEVIN_CLOUD", "NPM_TOKEN", "NODE_AUTH_TOKEN", "NPM_HMOC_STEWARD_KEY", "HMOC_PUBLIC_DEPLOY_KEY", "DOTENV_KEY",
-  "PATH", "PATHEXT", "NODE_OPTIONS", "BUN_OPTIONS", "BASH_ENV", "ENV", "GLIBC_TUNABLES", "IFS", "CDPATH", "ZDOTDIR", "GCONV_PATH", "HOSTALIASES",
-])
-
-const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 const SAFE_HARNESS_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
 const DEFAULT_RESERVED_HARNESS_IDS: ReadonlySet<string> = new Set([
   "antigravity", "antigravity-native", "devin", "devin-native",
-  "claude-acp", "claude-native", "claude", "cursor", "cursor-native", "github-copilot", "github-copilot-acp", "freebuff", "freebuff-native",
+  "claude-acp", "claude-native", "claude", "cursor", "cursor-native", "grok", "grok-build",
+  "github-copilot", "github-copilot-acp", "freebuff", "freebuff-native",
 ])
 
 export interface ProviderOverrideRecord {
@@ -76,31 +77,10 @@ export interface SecretStore {
   remove(key: string): Promise<void>
 }
 
-const scopeHash = (directory: string, platform?: string): string =>
-  computeBytesSha256(new TextEncoder().encode(workspaceIdentity(directory, platform)))
-
 const providerSettingsStorageKey = (scope: ProviderScope, platform?: string): string =>
   scope.kind === "global"
     ? PROVIDER_SETTINGS_GLOBAL_KEY
     : `${PROVIDER_SETTINGS_PROJECT_PREFIX}${scopeHash(scope.directory, platform)}`
-
-const secretEntryKey = (scope: ProviderScope, envScope: ProviderEnvScope, key: string, platform?: string): string => {
-  const scopePart = scope.kind === "global" ? "global" : `project:${scopeHash(scope.directory, platform)}`
-  const targetPart = envScope.kind === "shared-global" ? "shared-global" : `harness:${envScope.harnessId}`
-  return `${scopePart}\0${targetPart}\0${key}`
-}
-
-const validateEnvKey = (key: string): string => {
-  const trimmed = key.trim()
-  if (!ENV_KEY_RE.test(trimmed)) {
-    throw new Error(`Invalid environment variable name "${key}": must match [A-Za-z_][A-Za-z0-9_]*`)
-  }
-  const upper = trimmed.toUpperCase()
-  if (RESERVED_ENV_KEYS.has(upper) || upper.startsWith("LD_") || upper.startsWith("DYLD_") || upper.startsWith("PYTHON")) {
-    throw new Error(`Environment variable "${trimmed}" is reserved and cannot be configured for harnesses`)
-  }
-  return trimmed
-}
 
 const parseBridgeMode = (v: unknown): ProviderBridgeMode | undefined =>
   typeof v === "boolean" || v === "same-provider" || v === "same-provider-auto" ? v : undefined
@@ -139,7 +119,7 @@ const parseCustomProvider = (v: unknown): CustomProviderRecord | undefined => {
 }
 
 const parseStoredEnvMeta = (v: unknown): StoredEnvMetaRecord | undefined => {
-  if (!isPlainRecord(v) || typeof v.key !== "string" || !ENV_KEY_RE.test(v.key)) return undefined
+  if (!isPlainRecord(v) || typeof v.key !== "string" || !isEnvKeyName(v.key)) return undefined
   let key: string
   try {
     key = validateEnvKey(v.key)
@@ -475,11 +455,34 @@ export const createProviderSettingsStore = (deps: {
     },
     cachedBinaryPath: (harnessId) => cachedOverrides.get(harnessId)?.binaryPath,
     cachedHarnessEnv: (harnessId) => cachedEnvs.get(harnessId) ?? cachedSharedGlobalEnv,
-    setAccountSecret: (harnessId, accountId, key, value) =>
-      secrets.set(`account:${harnessId}:${accountId}:${validateEnvKey(key)}`, value),
-    getAccountSecret: (harnessId, accountId, key) =>
-      secrets.get(`account:${harnessId}:${accountId}:${validateEnvKey(key)}`).catch(() => undefined),
-    removeAccountSecret: (harnessId, accountId, key) =>
-      secrets.remove(`account:${harnessId}:${accountId}:${validateEnvKey(key)}`),
+    // NUL-joined keys (like secretEntryKey): account ids may not contain
+    // ":" either, but the delimiter must not be confusable with content.
+    // Reads fall back to the legacy ":"-joined key for stored secrets.
+    setAccountSecret: async (harnessId, accountId, key, value) => {
+      const validated = validateEnvKey(key)
+      await secrets.set(accountSecretKey(harnessId, accountId, validated), value)
+      // Rotating off a legacy ":"-joined secret must not orphan old material.
+      await secrets.remove(legacyAccountSecretKey(harnessId, accountId, validated)).catch(() => undefined)
+    },
+    getAccountSecret: async (harnessId, accountId, key) => {
+      const validated = validateEnvKey(key)
+      const current = await secrets.get(accountSecretKey(harnessId, accountId, validated)).catch(() => undefined)
+      if (current !== undefined) return current
+      return secrets.get(legacyAccountSecretKey(harnessId, accountId, validated)).catch(() => undefined)
+    },
+    removeAccountSecret: async (harnessId, accountId, key) => {
+      const validated = validateEnvKey(key)
+      const currentKey = accountSecretKey(harnessId, accountId, validated)
+      const legacyKey = legacyAccountSecretKey(harnessId, accountId, validated)
+      // Primary removal failure must surface even if the legacy key is absent.
+      let primaryError: unknown
+      try {
+        await secrets.remove(currentKey)
+      } catch (cause) {
+        primaryError = cause
+      }
+      await secrets.remove(legacyKey).catch(() => undefined)
+      if (primaryError !== undefined) throw primaryError
+    },
   }
 }

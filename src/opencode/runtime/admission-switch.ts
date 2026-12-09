@@ -258,7 +258,6 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
               profile: runtime.options.profile,
               observed,
               ...(bound.baselineModeId === undefined ? {} : { baselineModeId: bound.baselineModeId }),
-              targetModeAgent,
             }),
           }),
     })

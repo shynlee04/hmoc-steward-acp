@@ -22,6 +22,7 @@ export interface SeedBudgetTrimSummary {
   readonly trimmedToolOutputs: number
   readonly maxChars: number
   readonly finalChars: number
+  readonly markerOmitted?: boolean
 }
 
 export type DeliveryPlan =

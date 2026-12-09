@@ -202,6 +202,7 @@ describe("REL-24 host admission — required contracts", () => {
     "session.prompt": "session.prompt",
     "permission.assert": "permission.assert",
     "permission.reply": "permission.reply",
+    "permission.hook": "permission.hook",
     "storage.get": "storage.get",
     "storage.set": "storage.set",
     "event.subscribe": "event.subscribe",

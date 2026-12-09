@@ -264,6 +264,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
             harness: runtime.options.profile.id,
             acpBinary: session.provenance.identity,
             ...(servingVersion === undefined ? {} : { version: servingVersion }),
+            ...(session.provenance.package === undefined ? {} : { package: session.provenance.package }),
           },
         }
       : {}),

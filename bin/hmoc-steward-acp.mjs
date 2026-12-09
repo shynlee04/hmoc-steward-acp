@@ -25,7 +25,7 @@ import {
 import { formatDiagnosticsCliOutput, formatEditInvariantFailure } from "../src/core/conflict-diagnostics.mjs"
 
 const PKG = "hmoc-steward-acp"
-const VERSION = "0.7.3"
+const VERSION = "0.7.4"
 // The package's @opencode/plugin and @opencode/theme peer interval. Update
 // these bounds with package.json, not independently.
 const HOST_MIN_VERSION = { major: 2, minor: 1, patch: 4 }
@@ -555,12 +555,14 @@ for (const id of RUNTIME_HARNESS_IDS) {
   const spec = HARNESS_ACP_RESOLUTION[id]
   if (spec === undefined) continue
   try {
-    const commands =
-      Array.isArray(spec.commands) && spec.commands.length > 0
+    const commands = [
+      ...(Array.isArray(spec.commands) && spec.commands.length > 0
         ? spec.commands.filter((cmd) => typeof cmd === "string" && cmd !== "")
         : typeof spec.defaultCommand === "string" && spec.defaultCommand !== ""
           ? [spec.defaultCommand]
-          : []
+          : []),
+      ...(typeof spec.variantCommand === "string" && spec.variantCommand !== "" ? [spec.variantCommand] : []),
+    ]
     for (const cmd of commands) {
       const found = safeOnPath(cmd)
       if (found !== undefined) {

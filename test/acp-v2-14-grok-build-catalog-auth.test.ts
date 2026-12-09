@@ -254,12 +254,14 @@ describe("ACP-V2-14 Pillar 2: Universal ACP mode-URI matching, permissions facet
     expect(githubCopilotProfile.delegatedModes).toEqual([COPILOT_AGENT_URI, "agent", "default"])
     expect(githubCopilotProfile.planModes).toEqual([COPILOT_PLAN_URI, "plan"])
     expect(githubCopilotProfile.permissionsFacet).toEqual({ id: "allow_all", askingValue: "off" })
-    expect(claudeAcpProfile.delegatedModes).toEqual(["auto", "default"])
+    expect(claudeAcpProfile.delegatedModes).toEqual(["default", "auto"])
     expect(claudeAcpProfile.askingModes).toEqual(["default"])
     expect(claudeAcpProfile.planModes).toEqual(["plan"])
     expect(devinProfile.askingModes).toEqual(["normal"])
     expect(devinProfile.askingModes).not.toContain("ask")
-    expect(cursorProfile.askingModes).not.toContain("ask")
+    // Cursor asking posture is metadata-sourced (default-interactive);
+    // the profile carries no askingModes shadow.
+    expect(cursorProfile.askingModes).toBeUndefined()
   })
 
   test("decodes category:'permissions' (allow_all) in acp-session-catalog and persists it in CatalogEvidenceObservation", () => {

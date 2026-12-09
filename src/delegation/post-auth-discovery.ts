@@ -157,7 +157,10 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
         const evidence = discovered[0]?.evidence ?? (await readFreshProviderCatalog(profile.id, authEpoch))
         if (disposed || controller.signal.aborted || (deps.liveAuthEpoch[profile.id] ?? 0) !== authEpoch) return
         if (pendingAccountId !== undefined) {
-          if (evidence !== undefined) {
+          // A created session with no catalog carrier still proves the
+          // account authenticates (same rule as the manual login probe);
+          // requiring evidence would strand zero-carrier accounts pending.
+          if (evidence !== undefined || outcome === "no-catalog") {
             const updated = deps.authStorage === undefined
               ? undefined
               : await setAccountAuthStatus(deps.authStorage, profile.id, pendingAccountId, "verified", { bumpEpoch: false }).catch(() => undefined)

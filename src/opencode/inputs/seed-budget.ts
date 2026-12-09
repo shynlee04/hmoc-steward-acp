@@ -21,6 +21,11 @@ export interface SeedBudgetInput {
   readonly omitEmptyTranscript?: boolean
   readonly escapeSlashCommands?: boolean
   readonly maxChars: number
+  // True only under the fallback budget (no verified bound): the marker is
+  // optional text there. Under an explicit/learned bound the marker stays
+  // so over-budget payloads still pause upstream instead of delivering a
+  // silently trimmed catch-up.
+  readonly allowMarkerOmit?: boolean
 }
 
 export interface SeedBudgetResult {
@@ -190,9 +195,29 @@ export const applySeedBudget = (input: SeedBudgetInput): SeedBudgetResult => {
     }
   }
 
+  const omittedRows = working.length - keptHead.length - keptRecent.length
   const finalRows = [...keptHead, markerRow, ...keptRecent, ...protectedTail]
   const finalText = render(finalRows)
-  const omittedRows = working.length - keptHead.length - keptRecent.length
+  if (input.allowMarkerOmit === true && finalText.length > input.maxChars) {
+    // The marker is optional text: when it alone pushes a fitting protected
+    // tail over the cap, drop it and keep the newest request verbatim.
+    // Omission stays reported via omittedRows in the trim summary.
+    const markerlessRows = [...keptHead, ...keptRecent, ...protectedTail]
+    const markerlessText = render(markerlessRows)
+    if (markerlessText.length <= input.maxChars) {
+      return {
+        text: markerlessText,
+        transcript: markerlessRows,
+        seedTrimmed: {
+          omittedRows,
+          trimmedToolOutputs,
+          maxChars: input.maxChars,
+          finalChars: markerlessText.length,
+          markerOmitted: true,
+        },
+      }
+    }
+  }
   return {
     text: finalText,
     transcript: finalRows,

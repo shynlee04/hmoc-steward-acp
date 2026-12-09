@@ -91,6 +91,9 @@ export type CatalogBinaryStamp = {
   readonly path: string
   readonly version: string | null
   readonly identity?: ArtifactIdentity
+  // Pinned runner-selected package spec; partitions evidence between
+  // variants that share one runner binary (e.g. Copilot CLI vs LS).
+  readonly package?: string
 }
 
 export type CatalogScopeStamp = {
@@ -106,6 +109,7 @@ export type CatalogScopeMismatchField =
   | "acpBinary.path"
   | "acpBinary.version"
   | "acpBinary.identity"
+  | "acpBinary.package"
   | "authEpoch"
   | "cwd"
 
@@ -367,15 +371,20 @@ export const parseCatalogBinaryStamp = (value: unknown): CatalogBinaryStamp | un
   if (record.version !== undefined && record.version !== null && asNonEmptyString(record.version) === undefined) {
     return undefined
   }
+  if (record.package !== undefined && asNonEmptyString(record.package) === undefined) {
+    return undefined
+  }
   let identity: ArtifactIdentity | undefined
   if (record.identity !== undefined) {
     identity = parseArtifactIdentity(record.identity)
     if (identity === undefined) return undefined
   }
+  const pkg = typeof record.package === "string" ? record.package : undefined
   return {
     path,
     version: typeof record.version === "string" ? record.version : null,
     ...(identity === undefined ? {} : { identity }),
+    ...(pkg === undefined ? {} : { package: pkg }),
   }
 }
 
@@ -539,16 +548,24 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
 
 // Two identity claims agree only when both are absent or every digest and
 // dependency row matches — an absent stored claim never certifies bytes.
-const sameArtifactIdentity = (a: ArtifactIdentity | undefined, b: ArtifactIdentity | undefined): boolean => {
+// Paths compare through host path identity (win32 folds case/separators,
+// POSIX stays exact) instead of raw string equality.
+const sameArtifactIdentity = (
+  a: ArtifactIdentity | undefined,
+  b: ArtifactIdentity | undefined,
+  normalizePath: (path: string) => string = workspaceIdentity,
+): boolean => {
   if (a === undefined || b === undefined) return a === b
+  const samePath = (x: string | null, y: string | null): boolean =>
+    x === y || (x !== null && y !== null && normalizePath(x) === normalizePath(y))
   return (
-    a.realpath === b.realpath &&
+    samePath(a.realpath, b.realpath) &&
     a.sha256 === b.sha256 &&
     a.dependencies.length === b.dependencies.length &&
     a.dependencies.every(
       (dep, index) =>
-        dep.path === b.dependencies[index]!.path &&
-        dep.realpath === b.dependencies[index]!.realpath &&
+        normalizePath(dep.path) === normalizePath(b.dependencies[index]!.path) &&
+        samePath(dep.realpath, b.dependencies[index]!.realpath) &&
         dep.sha256 === b.dependencies[index]!.sha256,
     )
   )
@@ -559,8 +576,13 @@ const sameArtifactIdentity = (a: ArtifactIdentity | undefined, b: ArtifactIdenti
 export const normalizeWorkspaceIdentity = (cwd: string, platform?: string): string =>
   workspaceIdentity(cwd, platform)
 
-export const catalogBinaryStampEqual = (a: CatalogBinaryStamp, b: CatalogBinaryStamp): boolean =>
-  a.path === b.path && (a.version ?? null) === (b.version ?? null) && sameArtifactIdentity(a.identity, b.identity)
+export const catalogBinaryStampEqual = (
+  a: CatalogBinaryStamp,
+  b: CatalogBinaryStamp,
+  normalizePath: (path: string) => string = workspaceIdentity,
+): boolean =>
+  normalizePath(a.path) === normalizePath(b.path) && (a.version ?? null) === (b.version ?? null) && sameArtifactIdentity(a.identity, b.identity, normalizePath) &&
+  (a.package ?? null) === (b.package ?? null)
 
 // --- Scope membership and freshness -----------------------------------------
 
@@ -570,6 +592,7 @@ export interface CatalogRowScopeExpectation {
     readonly path: string | null
     readonly version?: string | null
     readonly identity?: ArtifactIdentity
+    readonly package?: string
   }
   readonly authEpoch?: number
   readonly cwd?: string
@@ -588,6 +611,7 @@ export interface CatalogScopeIdentity {
     readonly path: string | null
     readonly version: string | null
     readonly identity?: ArtifactIdentity
+    readonly package?: string
   }
   readonly authEpoch: number
 }
@@ -665,14 +689,21 @@ export const classifyRowScope = (
     mismatchedFields.push("harness")
   }
   if (expected.acpBinary !== undefined && stamped.acpBinary !== undefined) {
-    if (expected.acpBinary.path === null || stamped.acpBinary.path !== expected.acpBinary.path) {
+    if (expected.acpBinary.path === null || normalizeCwd(stamped.acpBinary.path) !== normalizeCwd(expected.acpBinary.path)) {
       mismatchedFields.push("acpBinary.path")
     }
     if ((stamped.acpBinary.version ?? null) !== (expected.acpBinary.version ?? null)) {
       mismatchedFields.push("acpBinary.version")
     }
-    if (!sameArtifactIdentity(stamped.acpBinary.identity, expected.acpBinary.identity)) {
+    if (!sameArtifactIdentity(stamped.acpBinary.identity, expected.acpBinary.identity, normalizeCwd)) {
       mismatchedFields.push("acpBinary.identity")
+    }
+    if (
+      stamped.acpBinary.package !== undefined &&
+      expected.acpBinary.package !== undefined &&
+      stamped.acpBinary.package !== expected.acpBinary.package
+    ) {
+      mismatchedFields.push("acpBinary.package")
     }
   }
   if (expected.authEpoch !== undefined && stamped.authEpoch !== undefined && stamped.authEpoch !== expected.authEpoch) {
@@ -690,7 +721,10 @@ export const classifyRowScope = (
   const unprovable =
     (expected.harness !== undefined && stamped.harness === undefined) ||
     (expected.acpBinary !== undefined &&
-      (expected.acpBinary.path === null || stamped.acpBinary === undefined)) ||
+      (expected.acpBinary.path === null || stamped.acpBinary === undefined ||
+        // Package present on exactly one side: the other side's evidence
+        // cannot prove it served (or avoided) the pinned package variant.
+        (expected.acpBinary.package ?? null) !== (stamped.acpBinary?.package ?? null))) ||
     (expected.authEpoch !== undefined && stamped.authEpoch === undefined) ||
     (expected.cwd !== undefined && stamped.cwd === undefined)
   return unprovable ? { kind: "unknown-scope" } : { kind: "in-scope" }
@@ -838,7 +872,7 @@ export const evaluateCatalogEvidenceScope = (
       staleReason:
         verdict.kind === "foreign-scope"
           ? `cached catalog scope mismatch on ${verdict.mismatchedFields.join(", ")}`
-          : "catalog-evidence record has no scope stamp (acpBinary, authEpoch, cwd, observedAt)",
+          : "catalog-evidence record scope is unprovable (missing scope stamp fields or asymmetric package identity)",
       ...(verdict.kind === "foreign-scope" ? { mismatchedFields: verdict.mismatchedFields } : {}),
       scope,
     }

@@ -45,6 +45,8 @@ export interface HarnessAcpResolution {
   readonly envOverrideAliases?: readonly string[]
   readonly optionBin: string | null
   readonly defaultCommand: string | null
+  readonly variantCommand?: string
+  readonly fallbackCommands?: readonly string[]
   readonly commands?: readonly string[]
   readonly configAliases?: readonly string[]
   readonly homeFallback: readonly {

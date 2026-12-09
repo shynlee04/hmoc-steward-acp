@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.4 — 2026-12-09
+
+Patch release closing the cross-Harness audit conflicts from `0.7.3` plus a
+raw code-and-test audit of all five Harnesses: hosts without the
+permission-evaluation hook are now refused at load instead of silently
+degrading forced asks; Copilot CLI vs language-server catalog evidence is
+partitioned by resolved package identity (including symlinked `npx`/`bunx`
+runners and legacy pin cold restarts); the cold-seed omission marker can no
+longer push a fitting payload over its budget; interrupted bindings rotate
+on active-account switch while corrupt auth evidence fails closed. Audit
+fixes also cover spawn env preservation for explicitly configured secrets,
+`.grok` credential anchors, anchored mode-URI matching (acceptance) with
+broad rejection, in-place plan switching for URI-addressed mode catalogs,
+wholesale binary-update stamp recomputation, detection-based version
+stamps, `-32000` dialect refinement precedence, identity-keying hardening
+(account-id validation, NUL-joined secret keys, epoch scoping, discovery
+single-flight keys, path folding), quota-failover validation, installer-fold
+parity, and wire-level cancellation/asking evidence for Claude ACP, Cursor,
+and GitHub Copilot. Remaining hardening continues in follow-up work.
+
 ## 0.7.3 — 2026-12-08
 
 Patch release delivering ask-first scoped permissions with per-project/account

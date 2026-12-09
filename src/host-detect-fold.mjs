@@ -91,8 +91,12 @@ export const CLI_VERSION_SURFACES = Object.freeze({
   devin: Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
   // agy --version
   antigravity: Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
+  // @agentclientprotocol/claude-agent-acp --version
+  "claude-acp": Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
   // cursor-agent --version
   cursor: Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
+  // @github/copilot --version
+  "github-copilot": Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
 })
 
 // Shipped development witnesses. The managed Antigravity artifact's
@@ -177,6 +181,7 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
     precedence: "env-first",
     optionBin: "claude_bin",
     defaultCommand: "claude-agent-acp",
+    fallbackCommands: Object.freeze(["npx"]),
     configAliases: Object.freeze(["claude"]),
     homeFallback: Object.freeze([
       Object.freeze({ base: "home", relPath: ".local/bin/claude-agent-acp", extensions: Object.freeze([".exe", ".cmd"]) }),
@@ -203,6 +208,8 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
     precedence: "env-first",
     optionBin: "copilot_bin",
     defaultCommand: "copilot",
+    variantCommand: "copilot-language-server",
+    fallbackCommands: Object.freeze(["npx"]),
     homeFallback: Object.freeze([
       Object.freeze({ base: "home", relPath: ".local/bin/copilot", extensions: Object.freeze([".exe", ".cmd"]) }),
     ]),

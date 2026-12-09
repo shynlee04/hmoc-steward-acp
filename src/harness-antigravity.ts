@@ -151,8 +151,10 @@ export const antigravityManagedRoot = (
 }
 
 // The managed install offer for the given target: Darwin and Windows carry
-// measured archive+member digests (1.4.3); Linux carries verified 1.5.2
-// archive-level digests; unsupported targets produce no offer.
+// measured archive+member digests (1.4.3) and are launch-selectable. Linux
+// rows carry archive-level digests only (no measured members), so the
+// managed artifact can never be selected at launch — no offer is made
+// there instead of an install that resolves to nothing.
 export const antigravityInstallOffer = (
   env: NodeJS.ProcessEnv = process.env,
   platform?: string,
@@ -161,9 +163,9 @@ export const antigravityInstallOffer = (
   const ctx = resolveCrossOsEnv({ platform, arch: architecture, env })
   const target = resolveSupportedTarget(ctx.platform, ctx.arch)
   const row = antigravityPlatform(ctx.platform, ctx.arch)
-  if (target === undefined || row === undefined || typeof row.sha256 !== "string") return undefined
+  if (target === undefined || row === undefined || typeof row.sha256 !== "string" || row.members === undefined) return undefined
   const version = row.version ?? ANTIGRAVITY_REGISTRY.version
-  const verificationLevel = row.verificationLevel ?? (Array.isArray(row.members) ? "archive-and-members" : "archive")
+  const verificationLevel = row.verificationLevel ?? "archive-and-members"
   return {
     url: row.archive,
     version,

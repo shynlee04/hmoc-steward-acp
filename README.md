@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/hmoc-steward-acp"><img src="https://img.shields.io/badge/npm-0.7.3-CB3837?style=for-the-badge&logo=npm&logoColor=white" alt="npm version 0.7.3" /></a>
+  <a href="https://www.npmjs.com/package/hmoc-steward-acp"><img src="https://img.shields.io/badge/npm-0.7.4-CB3837?style=for-the-badge&logo=npm&logoColor=white" alt="npm version 0.7.4" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=for-the-badge" alt="MIT License" /></a>
   <a href="https://opencode.ai"><img src="https://img.shields.io/badge/OpenCode_V2-%3E%3D2.1.4_%3C3-111827?style=for-the-badge" alt="OpenCode V2 compatible" /></a>
   <a href="https://www.youtube.com/@Elecosys"><img src="https://img.shields.io/badge/YouTube-%40Elecosys-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="YouTube @Elecosys" /></a>
@@ -21,14 +21,14 @@
 
 `hmoc-steward-acp` turns five ACP coding agents — **Devin**, **Antigravity**, **Claude Agent ACP**, **Cursor / Grok Build**, and **GitHub Copilot** — into native OpenCode V2 providers across macOS, Linux, WSL, and Windows. Pick any Harness model directly in OpenCode or delegate tasks to child sessions while OpenCode keeps your transcripts, diffs, tool outputs, and permission approvals in one place.
 
-> **Language:** English is canonical ([Vietnamese](./docs/README.vi.md)). Documentation for `0.7.3`.
+> **Language:** English is canonical ([Vietnamese](./docs/README.vi.md)). Documentation for `0.7.4`.
 
 ## Quick install
 
 Install globally with OpenCode:
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.7.3
+opencode plugin add hmoc-steward-acp@0.7.4
 ```
 
 Or run the bundled installer to verify OpenCode V2 and Harness executables, inspect diagnostics, and write `opencode.json`:
@@ -40,7 +40,7 @@ npx hmoc-steward-acp --check         # read-only prerequisite and version report
 npx hmoc-steward-acp --diagnostics   # redacted diagnostic report (add --json for JSON)
 ```
 
-Useful installer flags: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--diagnostics [--json]`, `--force` (wire `opencode.json` even when no Harness CLI is detected yet), and `--version`. For manual project wiring, add `"hmoc-steward-acp@0.7.3"` to the `plugins` array in `<repo>/opencode.json`.
+Useful installer flags: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--diagnostics [--json]`, `--force` (wire `opencode.json` even when no Harness CLI is detected yet), and `--version`. For manual project wiring, add `"hmoc-steward-acp@0.7.4"` to the `plugins` array in `<repo>/opencode.json`.
 
 New to OpenCode or setting up with an AI assistant? Follow the [Agent-assisted onboarding guide](./docs/agent-install.md) or load [skills/hmoc-steward-acp-onboarding/SKILL.md](./skills/hmoc-steward-acp-onboarding/SKILL.md) into your assistant.
 
@@ -140,7 +140,7 @@ To disable the plugin without uninstalling it, exclude its frozen plugin registr
 
 ## Vietnamese documentation
 
-English is canonical, and all five Vietnamese guides stay aligned with `0.7.3`:
+English is canonical, and all five Vietnamese guides stay aligned with `0.7.4`:
 
 - [Vietnamese README](./docs/README.vi.md)
 - [Vietnamese Quickstart guide](./docs/quickstart.vi.md)
@@ -150,7 +150,7 @@ English is canonical, and all five Vietnamese guides stay aligned with `0.7.3`:
 
 ## Distribution and repository scope
 
-Install `hmoc-steward-acp` from npm (`opencode plugin add hmoc-steward-acp@0.7.3` or `npx hmoc-steward-acp`). The GitHub repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) is a product distribution and end-user documentation repository. It is **not** open for external developer contributions or pull requests.
+Install `hmoc-steward-acp` from npm (`opencode plugin add hmoc-steward-acp@0.7.4` or `npx hmoc-steward-acp`). The GitHub repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) is a product distribution and end-user documentation repository. It is **not** open for external developer contributions or pull requests.
 
 ## Sponsorship, referrals, and channels
 

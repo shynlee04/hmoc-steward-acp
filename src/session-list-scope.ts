@@ -52,10 +52,10 @@ export const engineBoundaryHooks = (
   boundary: <T extends HarnessEngine>(engine: T, workspaceCwd?: string) => T,
   hooks: EngineBoundaryHookPair,
 ): EngineBoundaryHookPair => ({
-  spawnEngine: (input) => hooks.spawnEngine(input).then((engine) => boundary(engine)),
+  spawnEngine: (input) => hooks.spawnEngine(input).then((engine) => boundary(engine, input.cwd)),
   prepareEngine: (input) => {
     const prepared = hooks.prepareEngine(input)
-    return { ...prepared, spawn: () => prepared.spawn().then((engine) => boundary(engine)) }
+    return { ...prepared, spawn: () => prepared.spawn().then((engine) => boundary(engine, input.cwd)) }
   },
 })
 

@@ -22,6 +22,8 @@ import {
   planTrajectoryTransition,
   type TrajectoryTransitionInput,
 } from "../../src/core/trajectory-transition-planner"
+import { githubCopilotProfile } from "../../src/harness-profile"
+import { buildLiveCatalogSnapshot } from "../../src/opencode/native-switch"
 
 const makeInput = (overrides?: {
   readonly parentage?: TrajectoryTransitionInput["parentage"]
@@ -662,6 +664,22 @@ describe("decideScopeAdmission ADR-016C child role narrowing", () => {
       expect(childPlanToBuild.reason).toBe("role-broadened")
       expect(childPlanToBuild.denied).toEqual(["edit"])
     }
+  })
+
+  test("buildLiveCatalogSnapshot resolves URI-addressed Copilot modes for in-place plan switching", () => {
+    const uriPrefix = "https://agentclientprotocol.com/protocol/session-modes#"
+    const snapshot = buildLiveCatalogSnapshot({
+      profile: githubCopilotProfile,
+      observed: {
+        rawConfigOptions: [],
+        otherOptions: new Map(),
+        model: { optionId: "model", values: ["gpt-5"], currentValue: "gpt-5", options: [] },
+        mode: { source: "modes", availableModeIds: [`${uriPrefix}agent`, `${uriPrefix}plan`, `${uriPrefix}ask`], currentModeId: `${uriPrefix}agent` },
+      },
+      baselineModeId: `${uriPrefix}agent`,
+    })
+    expect(snapshot?.supportsPlanMode).toBe(true)
+    expect(snapshot?.supportsExecuteMode).toBe(true)
   })
 
   test("classifyScopeRoleTransition reports same, tightened, and broadened accurately", () => {
