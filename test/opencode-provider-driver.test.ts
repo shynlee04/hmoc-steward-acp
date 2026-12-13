@@ -396,7 +396,6 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
       alive: true,
       newSession: async () => ({ sessionId: "foreign-fs-guard-1", modes: { availableModes: [{ id: "accept-edits", name: "Accept" }], currentModeId: "accept-edits" } }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async () => {
         promptRunning?.()
         await promptHeld
@@ -604,7 +603,6 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
         }
       },
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async () => ({ text: "recovered ok", thoughts: "", stopReason: "end_turn" }),
       cancel: async () => {},
       setMode: async () => ({}),
@@ -777,7 +775,6 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
           ],
         }
       },
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId) => {
         promptedForeignIds.push(sessionId)
         return { text: `ok:${sessionId}`, thoughts: "", stopReason: "end_turn" }

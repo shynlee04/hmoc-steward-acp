@@ -271,7 +271,6 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           loadSession: async () => ({
             modes: { currentModeId: "agent", availableModes: [{ id: "agent" }, { id: "plan" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => {
             if (promptMode === "quota") {
               throw new AcpError(-32000, "Rate limit / quota exceeded", undefined, "session/prompt", cursorDialect)
@@ -455,7 +454,6 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
             availableModes: [{ id: AGENT_URI }, { id: PLAN_URI }, { id: AUTOPILOT_URI }],
           },
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => ({ stopReason: "end_turn", text: "copilot ok", thoughts: "" }),
         cancel: async () => {},
         setMode: async (_sid, mode) => {
@@ -619,7 +617,6 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           loadSession: async () => ({
             modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => {
             promptReady = true
             await new Promise<void>((resolve) => {
@@ -772,7 +769,6 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           loadSession: async () => ({
             modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => {
             promptReady2 = true
             await new Promise<void>((resolve) => {
@@ -952,7 +948,6 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           loadSession: async () => ({
             modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async (sid, text) => {
             prompts += 1
             if (text === "/compact") {
@@ -1184,7 +1179,6 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           loadSession: async () => ({
             modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => ({ stopReason: "end_turn", text: "interactive ok", thoughts: "" }),
           cancel: async () => {},
           setMode: async () => ({}),
@@ -1246,7 +1240,6 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           loadSession: async () => ({
             modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => ({ stopReason: "end_turn", text: "explore ok", thoughts: "" }),
           cancel: async () => {},
           setMode: async () => ({}),
@@ -1309,7 +1302,6 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
             loadSession: async () => ({
               modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
             }),
-            listSessions: async () => ({ sessions: [] }),
             prompt: async () => ({ stopReason: "end_turn", text: "mixed ok", thoughts: "" }),
             cancel: async () => {},
             setMode: async (_sid, mode) => {
@@ -1417,7 +1409,6 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           loadSession: async () => ({
             modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => ({ stopReason: "end_turn", text: "switch ok", thoughts: "" }),
           cancel: async () => {},
           setMode: async (_sid, mode) => {
@@ -1566,7 +1557,6 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           loadSession: async () => ({
             modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => ({ stopReason: "end_turn", text: "ok", thoughts: "" }),
           cancel: async () => {},
           setMode: async () => ({}),
@@ -1946,7 +1936,6 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
               availableModes: [...identity.availableModes],
             },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => {
             promptReady = true
             await new Promise<void>((resolve) => { releasePrompt = resolve })

@@ -1,6 +1,9 @@
 // Neutral engine-launch leaf: the one owner of Harness ACP engine spawning.
 // It imports no host plugin, delegation driver, or Harness profile module.
+import { existsSync, readFileSync } from "node:fs"
 import { Acp, bindExplicitSpawnEnv, markPreparedSpawnEnv, scrubSpawnEnv, stripLoaderEnv } from "./acp"
+import { asPlainRecord } from "./protocol/plain-record"
+import { stripIsolatedAccountEnv } from "./acp-frames"
 import type { CatalogBinaryStamp } from "./acp-session-core"
 import { catalogBinaryStampEqual } from "./acp-session-core"
 import type { EngineSpawnInput } from "./engine-port"
@@ -31,6 +34,7 @@ import {
   type CrossOsEnv,
   type PlatformIo,
 } from "./cross-os-platform"
+import { stripEnvKeys } from "./launch-command-match"
 import type { WireDialect } from "./wire-dialect"
 
 // The narrowed structural view the factory actually reads — a profile's
@@ -55,11 +59,97 @@ export interface EngineFsTakeoverEvidence {
 
 export interface FsTakeoverProfileView {
   readonly id: string
+  readonly launch?: {
+    readonly defaultCommand?: string
+    readonly acpVersion?: string
+    readonly acpPackage?: string
+  }
   readonly clientFsTakeover?: {
     readonly readTextFile: boolean
     readonly writeTextFile: boolean
     readonly evidence: string
   }
+}
+
+const strictStableVersion = (raw: string): readonly [number, number, number] | undefined => {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(raw.trim())
+  return match === null ? undefined : [Number(match[1]), Number(match[2]), Number(match[3])]
+}
+
+const versionAtLeastFloor = (declared: string, floor: string | undefined): boolean => {
+  if (floor === undefined) return false
+  const actual = strictStableVersion(declared)
+  const minimum = strictStableVersion(floor)
+  if (actual === undefined || minimum === undefined) return false
+  for (let index = 0; index < 3; index += 1) {
+    const left = actual[index] ?? 0
+    const right = minimum[index] ?? 0
+    if (left !== right) return left > right
+  }
+  return true
+}
+
+const normalizeManifestRelPath = (raw: string): string => raw.trim().replace(/^\.\//, "").replaceAll("\\", "/")
+
+// A direct local install qualifies only when its realpath lives inside the
+// exact pinned package and that package's manifest names the same package,
+// carries a strict stable version at or above the floor, and points its bin
+// entry at this very file. A renamed wrapper or a same-leaf different-scope
+// package has no such manifest binding and fails closed.
+const manifestBindsExecutable = (
+  executablePath: string,
+  expectedPackage: string,
+  floor: string,
+): boolean => {
+  const normalizedPath = executablePath.replaceAll("\\", "/")
+  const drive = /^[A-Za-z]:/.test(normalizedPath) ? normalizedPath.slice(0, 2) : undefined
+  const prefix = drive !== undefined ? `${drive}/` : normalizedPath.startsWith("/") ? "/" : ""
+  const segments = (drive === undefined ? normalizedPath : normalizedPath.slice(2)).split("/").filter((segment) => segment !== "")
+  for (let start = segments.length - 2; start >= 0; start -= 1) {
+    if (`${segments[start]}/${segments[start + 1]}` !== expectedPackage) continue
+    const relative = segments.slice(start + 2).join("/")
+    if (relative === "") continue
+    const rootSegments = segments.slice(0, start + 2)
+    const manifestPath = `${prefix}${rootSegments.join("/")}/package.json`
+    if (!existsSync(manifestPath)) continue
+    let manifest: Record<string, unknown>
+    try {
+      const parsed = asPlainRecord(JSON.parse(readFileSync(manifestPath, "utf8")))
+      if (parsed === undefined) continue
+      manifest = parsed
+    } catch {
+      continue
+    }
+    if (manifest["name"] !== expectedPackage) continue
+    if (typeof manifest["version"] !== "string" || !versionAtLeastFloor(manifest["version"], floor)) continue
+    const bin = manifest["bin"]
+    const binTargets = typeof bin === "string" ? [bin] : bin !== null && typeof bin === "object" && !Array.isArray(bin)
+      ? Object.values(bin).filter((value): value is string => typeof value === "string")
+      : []
+    if (binTargets.some((target) => normalizeManifestRelPath(target) === relative)) return true
+  }
+  return false
+}
+
+// Genuine-proof gate for client-fs takeover: a frozen artifact identity or
+// a canonical-looking basename certifies nothing about which binary is
+// running. Certification requires a digest-verified managed source, an
+// exact pinned package spec at a strict stable version at or above the
+// floor, or a realpath bound to that package's manifest bin + version. A
+// declared version alone never qualifies.
+const hasGenuineFsBinaryProof = (profile: FsTakeoverProfileView, provenance: AcpBinaryProvenance): boolean => {
+  const floor = profile.launch?.acpVersion
+  if (provenance.version !== null && !versionAtLeastFloor(provenance.version, floor)) return false
+  if (provenance.package !== undefined) {
+    const expectedPackage = profile.launch?.acpPackage
+    if (expectedPackage === undefined || floor === undefined) return false
+    const match = /^(@[^/@]+\/[^@/]+)@([^@/]+)$/.exec(provenance.package.trim())
+    return match !== null && match[1] === expectedPackage && versionAtLeastFloor(match[2] ?? "", floor)
+  }
+  if (provenance.source === "managed") return true
+  const expectedPackage = profile.launch?.acpPackage
+  if (expectedPackage === undefined || floor === undefined || provenance.path === null) return false
+  return manifestBindsExecutable(provenance.path, expectedPackage, floor)
 }
 
 export const buildProductionFsTakeoverEvidence = (
@@ -74,7 +164,8 @@ export const buildProductionFsTakeoverEvidence = (
     provenance === undefined ||
     provenance.path === null ||
     provenance.identity === undefined ||
-    provenance.packageRunnerFallback === true
+    provenance.packageRunnerFallback === true ||
+    !hasGenuineFsBinaryProof(profile, provenance)
   ) {
     return undefined
   }
@@ -285,6 +376,99 @@ export const markPinnedArtifactLaunch = <T extends object>(launch: T): T => {
   return launch
 }
 
+export interface PreparedProfileLaunchEnv {
+  readonly launchEnv: Record<string, string>
+  readonly launchCtx: CrossOsEnv
+}
+
+const hasLaunchEnvKey = (envMap: Readonly<Record<string, string | undefined>>, key: string, platform: string): boolean => {
+  if (envMap[key] !== undefined) return true
+  if (!isWindowsPlatform(platform)) return false
+  const upper = key.toUpperCase()
+  return Object.entries(envMap).some(([k, v]) => v !== undefined && k.toUpperCase() === upper)
+}
+
+const withLinuxCaDefaults = (
+  launchEnv: Record<string, string>,
+  launchCtx: CrossOsEnv,
+  osTarget?: ExecutableTarget,
+): { readonly launchEnv: Record<string, string>; readonly launchCtx: CrossOsEnv } => {
+  if (launchCtx.platform !== "linux") return { launchEnv, launchCtx }
+  if (launchEnv.SSL_CERT_FILE !== undefined || launchEnv.NODE_EXTRA_CA_CERTS !== undefined) {
+    return { launchEnv, launchCtx }
+  }
+  const caBundle = probeLinuxCaBundle(launchCtx, osTarget?.io)
+  if (caBundle === undefined) return { launchEnv, launchCtx }
+  const enriched = { ...launchEnv, SSL_CERT_FILE: caBundle, NODE_EXTRA_CA_CERTS: caBundle }
+  return {
+    launchEnv: enriched,
+    launchCtx: resolveCrossOsEnv({
+      platform: osTarget?.platform,
+      arch: osTarget?.arch,
+      homedir: osTarget?.homedir,
+      env: enriched,
+    }),
+  }
+}
+
+// The one launch-env preparation every spawn path shares: loader/secret
+// scrub, dialect defaults, isolated-account stripping, explicit harness env
+// binding, and Linux CA defaults. Auth flows that spawn a vendor CLI
+// directly (Antigravity OAuth) route through here so no ambient secret,
+// missing CA bundle, or missing dialect default can leak into that spawn.
+export const prepareProfileLaunchEnv = (
+  view: EngineLaunchView,
+  env: NodeJS.ProcessEnv,
+  extraEnv: Readonly<Record<string, string>> | undefined,
+  isolateAccount: boolean,
+  osTarget?: ExecutableTarget,
+): PreparedProfileLaunchEnv => {
+  const scrubbedEnv = stripLoaderEnv(scrubSpawnEnv({ ...env }, view.dialect))
+  const baseCtx = resolveCrossOsEnv({
+    platform: osTarget?.platform,
+    arch: osTarget?.arch,
+    homedir: osTarget?.homedir,
+    env: scrubbedEnv,
+  })
+  const baseScrubbedEnv = isolateAccount
+    ? stripIsolatedAccountEnv(scrubbedEnv, view.accountIsolation?.envVars ?? [], baseCtx.platform)
+    : scrubbedEnv
+  const dialectDefaults = view.dialect.defaultSpawnEnv
+  const missingDefaults =
+    dialectDefaults === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(dialectDefaults).filter(
+            ([key]) =>
+              !hasLaunchEnvKey(baseScrubbedEnv, key, baseCtx.platform) &&
+              (extraEnv === undefined || !hasLaunchEnvKey(extraEnv, key, baseCtx.platform)),
+          ),
+        )
+  const effectiveExtra =
+    missingDefaults !== undefined && Object.keys(missingDefaults).length > 0
+      ? { ...missingDefaults, ...extraEnv }
+      : extraEnv
+  const merged =
+    effectiveExtra === undefined
+      ? { ...baseScrubbedEnv }
+      : mergeExplicitHarnessEnv(baseScrubbedEnv, effectiveExtra, baseCtx.platform)
+  const cleaned = Object.fromEntries(
+    Object.entries(merged).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  )
+  const withCa = withLinuxCaDefaults(
+    cleaned,
+    resolveCrossOsEnv({
+      platform: osTarget?.platform,
+      arch: osTarget?.arch,
+      homedir: osTarget?.homedir,
+      env: cleaned,
+    }),
+    osTarget,
+  )
+  const boundEnv = effectiveExtra === undefined ? withCa.launchEnv : bindExplicitSpawnEnv(withCa.launchEnv, effectiveExtra)
+  return { launchEnv: markPreparedSpawnEnv(boundEnv), launchCtx: withCa.launchCtx }
+}
+
 export const prepareProfileEngine = (
   view: EngineLaunchView,
   configured?: string | ((accountId?: string) => ConfiguredLaunch),
@@ -292,110 +476,17 @@ export const prepareProfileEngine = (
   extraEnv?: Readonly<Record<string, string>> | ((accountId?: string) => Readonly<Record<string, string>>),
   shouldIsolateAccount?: (accountId: string) => boolean,
 ): ((input: EngineLaunchInput) => PreparedEngineLaunch) => {
-  // MH-25 (REQ-HARN-08, PROH-11): scrub the caller's environment once before
-  // candidate selection, PATH resolution and child spawn so no stripped variable
-  // can steer executable lookup or leak into the foreign ACP subprocess.
-  const hasEnvKey = (envMap: Readonly<Record<string, string | undefined>>, key: string, platform: string): boolean => {
-    if (envMap[key] !== undefined) return true
-    if (!isWindowsPlatform(platform)) return false
-    const upper = key.toUpperCase()
-    return Object.entries(envMap).some(([k, v]) => v !== undefined && k.toUpperCase() === upper)
-  }
-  const stripEnvKeys = (
-    envMap: Record<string, string>,
-    keys: readonly string[],
-    platform: string,
-  ): Record<string, string> => {
-    if (keys.length === 0) return envMap
-    const next = { ...envMap }
-    if (!isWindowsPlatform(platform)) {
-      for (const key of keys) delete next[key]
-      return next
-    }
-    const upper = new Set(keys.map((key) => key.toUpperCase()))
-    for (const key of Object.keys(next)) {
-      if (upper.has(key.toUpperCase())) delete next[key]
-    }
-    return next
-  }
-  const withLinuxCaDefaults = (
-    launchEnv: Record<string, string>,
-    launchCtx: CrossOsEnv,
-    osTarget?: ExecutableTarget,
-  ): { readonly launchEnv: Record<string, string>; readonly launchCtx: CrossOsEnv } => {
-    if (launchCtx.platform !== "linux") return { launchEnv, launchCtx }
-    if (launchEnv.SSL_CERT_FILE !== undefined || launchEnv.NODE_EXTRA_CA_CERTS !== undefined) {
-      return { launchEnv, launchCtx }
-    }
-    const caBundle = probeLinuxCaBundle(launchCtx, osTarget?.io)
-    if (caBundle === undefined) return { launchEnv, launchCtx }
-    const enriched = { ...launchEnv, SSL_CERT_FILE: caBundle, NODE_EXTRA_CA_CERTS: caBundle }
-    return {
-      launchEnv: enriched,
-      launchCtx: resolveCrossOsEnv({
-        platform: osTarget?.platform,
-        arch: osTarget?.arch,
-        homedir: osTarget?.homedir,
-        env: enriched,
-      }),
-    }
-  }
+  // MH-25 (REQ-HARN-08, PROH-11): the shared helper scrubs the caller's
+  // environment once before candidate selection, PATH resolution and child
+  // spawn so no stripped variable can steer executable lookup or leak into
+  // the foreign ACP subprocess.
   const effectiveEnv = (
     accountId?: string,
     osTarget?: ExecutableTarget,
   ): { readonly launchEnv: Record<string, string>; readonly launchCtx: CrossOsEnv } => {
-    const baseScrubbedEnv = stripLoaderEnv(scrubSpawnEnv({ ...env }, view.dialect))
-    const baseCtx = resolveCrossOsEnv({
-      platform: osTarget?.platform,
-      arch: osTarget?.arch,
-      homedir: osTarget?.homedir,
-      env: baseScrubbedEnv,
-    })
     const isolateAccount = accountId !== undefined && (shouldIsolateAccount === undefined || shouldIsolateAccount(accountId))
-    if (isolateAccount && view.accountIsolation?.envVars !== undefined && view.accountIsolation.envVars.length > 0) {
-      const stripUpper = new Set(view.accountIsolation.envVars.map((v) => v.toUpperCase()))
-      const win = isWindowsPlatform(baseCtx.platform)
-      for (const key of Object.keys(baseScrubbedEnv)) {
-        if (win ? stripUpper.has(key.toUpperCase()) : view.accountIsolation.envVars.includes(key)) {
-          delete baseScrubbedEnv[key]
-        }
-      }
-    }
     const resolvedExtra = typeof extraEnv === "function" ? extraEnv(accountId) : extraEnv
-    const dialectDefaults = view.dialect.defaultSpawnEnv
-    const missingDefaults =
-      dialectDefaults === undefined
-        ? undefined
-        : Object.fromEntries(
-            Object.entries(dialectDefaults).filter(
-              ([key]) =>
-                !hasEnvKey(baseScrubbedEnv, key, baseCtx.platform) &&
-                (resolvedExtra === undefined || !hasEnvKey(resolvedExtra, key, baseCtx.platform)),
-            ),
-          )
-    const effectiveExtra =
-      missingDefaults !== undefined && Object.keys(missingDefaults).length > 0
-        ? { ...missingDefaults, ...resolvedExtra }
-        : resolvedExtra
-    const merged =
-      effectiveExtra === undefined
-        ? { ...baseScrubbedEnv }
-        : mergeExplicitHarnessEnv(baseScrubbedEnv, effectiveExtra, baseCtx.platform)
-    const cleaned = Object.fromEntries(
-      Object.entries(merged).filter((entry): entry is [string, string] => entry[1] !== undefined),
-    )
-    const withCa = withLinuxCaDefaults(
-      cleaned,
-      resolveCrossOsEnv({
-        platform: osTarget?.platform,
-        arch: osTarget?.arch,
-        homedir: osTarget?.homedir,
-        env: cleaned,
-      }),
-      osTarget,
-    )
-    const boundEnv = effectiveExtra === undefined ? withCa.launchEnv : bindExplicitSpawnEnv(withCa.launchEnv, effectiveExtra)
-    return { launchEnv: markPreparedSpawnEnv(boundEnv), launchCtx: withCa.launchCtx }
+    return prepareProfileLaunchEnv(view, env, resolvedExtra, isolateAccount, osTarget)
   }
   const assertExecutable = (bin: string, launched: string, launchCtx: CrossOsEnv, io?: PlatformIo): void => {
     const verify = verifyExecutableFile(launched, launchCtx, io)

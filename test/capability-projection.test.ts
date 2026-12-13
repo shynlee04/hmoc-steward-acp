@@ -20,10 +20,7 @@ import { parseCatalogEvidence } from "../src/acp-session-core"
 import type { CatalogBinaryStamp, CatalogEvidence } from "../src/acp-session-core"
 import { createCatalogPublisher } from "../src/delegation/catalog-publish"
 import type { CatalogPublishScope } from "../src/delegation/catalog-publish"
-import { freebuffFixtureProfile } from "./support/profile"
 import { devinProfile } from "../src/harness-profile"
-import { modelCapabilityInScope } from "../src/model-capabilities"
-import type { ModelCapabilityRecord, PromptCapabilities } from "../src/model-capabilities"
 
 const BIN = "/fake/devin"
 const VER = "3000.0.0"
@@ -64,23 +61,9 @@ const devinEvidence = (extraUpdates: CatalogEvidence["updates"] = []): CatalogEv
   ],
 })
 
-const capRecord = (
-  promptCapabilities: PromptCapabilities,
-  stamps?: { readonly acpBinary?: CatalogBinaryStamp; readonly authEpoch?: number; readonly cwd?: string; readonly harness?: string },
-): ModelCapabilityRecord => ({
-  v: 1,
-  harness: stamps?.harness ?? "devin",
-  acpBinary: stamps?.acpBinary ?? { path: BIN, version: VER },
-  authEpoch: stamps?.authEpoch ?? EPOCH,
-  cwd: stamps?.cwd ?? DIR,
-  observedAt: TS,
-  promptCapabilities,
-})
-
 const publisher = (input: {
   readonly seed?: CatalogEvidence
   readonly scope?: () => CatalogPublishScope | undefined
-  readonly capabilities?: () => ModelCapabilityRecord | undefined
   readonly contextLimits?: () => Readonly<Record<string, number>> | undefined
 }) =>
   createCatalogPublisher({
@@ -88,21 +71,15 @@ const publisher = (input: {
     catalog: {
       ...(input.seed === undefined ? {} : { seed: input.seed }),
       scope: input.scope ?? (() => devinScope),
-      ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
       ...(input.contextLimits === undefined ? {} : { contextLimits: input.contextLimits }),
     },
     provider: () => undefined,
     journalDrift: () => undefined,
   })
 
-// Acceptance 1: `promptCapabilities {image: true}` projects `["text", "image"]`
-// on every published row — the advertisement is agent-level, so the sentinel
-// route and every observed model row carry it alike.
-test("an image-advertising harness publishes text+image input on every projected row", () => {
-  const rows = publisher({
-    seed: devinEvidence(),
-    capabilities: () => capRecord({ image: true }),
-  }).inventory()
+// ADR-014 (ADR-F): published model rows advertise strictly text-only input/output.
+test("published rows explicitly advertise text-only input and output (ADR-F)", () => {
+  const rows = publisher({ seed: devinEvidence() }).inventory()
   expect(rows.map((row) => String(row.id))).toEqual(expect.arrayContaining([devinProfile.sentinelModel, "swe-2-high"]))
   for (const row of rows) {
     expect(row.capabilities.input).toEqual(["text"])
@@ -110,57 +87,10 @@ test("an image-advertising harness publishes text+image input on every projected
   }
 })
 
-// Acceptance 2 (ADR-F): `{image: false, audio: true}` also projects `["text"]` —
-// binary modalities stay unsupported on text-only ACP drivers.
-test("an audio-only advertisement publishes text-only input (ADR-F)", () => {
-  const rows = publisher({
-    seed: devinEvidence(),
-    capabilities: () => capRecord({ image: false, audio: true }),
-  }).inventory()
-  for (const row of rows) {
-    expect(row.capabilities.input).toEqual(["text"])
-    expect(row.capabilities.output).toEqual(["text"])
-  }
-})
-
-// Acceptance 3: `embeddedContext` permits `resource` blocks — context
-// embedding, not an input modality. It is recorded on the record but never
-// projected into `capabilities.input`.
-test("an embeddedContext-only advertisement still publishes text-only input", () => {
-  const rows = publisher({
-    seed: devinEvidence(),
-    capabilities: () => capRecord({ image: false, audio: false, embeddedContext: true }),
-  }).inventory()
-  for (const row of rows) {
-    expect(row.capabilities.input).toEqual(["text"])
-    expect(row.capabilities.output).toEqual(["text"])
-  }
-})
-
-// Acceptance 4: absence projects `["text"]` only — no supplier, an absent
-// record, or a record advertising nothing all resolve the honest baseline;
-// an optimistic superset is never published.
-test("no capability record projects text-only input", () => {
-  for (const rows of [
-    publisher({ seed: devinEvidence() }).inventory(),
-    publisher({ seed: devinEvidence(), capabilities: () => undefined }).inventory(),
-    publisher({ seed: devinEvidence(), capabilities: () => capRecord({}) }).inventory(),
-  ]) {
-    for (const row of rows) {
-      expect(row.capabilities.input).toEqual(["text"])
-      expect(row.capabilities.output).toEqual(["text"])
-    }
-  }
-})
-
-// Acceptance 6: `limit` is unchanged by capability evidence — honest-unknown
-// `{context: 0, output: 0}` with no context bound, and the scoped freshest
+// Honest-unknown `{context: 0, output: 0}` with no context bound, and the scoped freshest
 // learned window with provenance once a usage observation lands.
-test("capability evidence never invents a limit; a scoped usage bound still publishes", () => {
-  const unevidenced = publisher({
-    seed: devinEvidence(),
-    capabilities: () => capRecord({ image: true }),
-  }).inventory()
+test("honest-unknown limit without usage; scoped usage bound publishes cleanly", () => {
+  const unevidenced = publisher({ seed: devinEvidence() }).inventory()
   for (const row of unevidenced) {
     expect(row.limit.context).toBe(0)
     expect(row.limit.output).toBe(0)
@@ -178,7 +108,6 @@ test("capability evidence never invents a limit; a scoped usage bound still publ
         contextLimit: { model: "swe-2-high", tokens: 196_608 },
       },
     ]),
-    capabilities: () => capRecord({ image: true }),
   }).inventory()
   const carrier = bound.find((row) => row.id === "swe-2-high")!
   expect(carrier.limit.context).toBe(196_608)
@@ -186,41 +115,8 @@ test("capability evidence never invents a limit; a scoped usage bound still publ
   expect(carrier.capabilities.input).toEqual(["text"])
 })
 
-// Acceptance 7: the record is dropped when the PROVIDER tuple changes — an
-// auth-epoch advance, a moved or re-versioned binary, or another harness
-// makes the stamped record foreign, so the projection falls back to text.
-// A different `cwd` stamp is provenance, not membership (decision 147):
-// the same agent on the same artifact+account keeps its advertised
-// modalities across workspaces.
-test("a capability record stamped under another scope is dropped", () => {
-  const expected = { kind: "provider-catalog" as const, ...devinScope }
-  expect(modelCapabilityInScope(capRecord({ image: true }), expected)).toBe(true)
-  for (const record of [
-    capRecord({ image: true }, { authEpoch: EPOCH + 1 }),
-    capRecord({ image: true }, { acpBinary: { path: "/fake/devin-moved", version: VER } }),
-    capRecord({ image: true }, { acpBinary: { path: BIN, version: "3000.1.0" } }),
-    capRecord({ image: true }, { harness: "antigravity" }),
-  ]) {
-    expect(modelCapabilityInScope(record, expected)).toBe(false)
-    const rows = publisher({ seed: devinEvidence(), capabilities: () => record }).inventory()
-    for (const row of rows) expect(row.capabilities.input).toEqual(["text"])
-  }
-})
-
-test("a capability record stamped under another workspace stays in scope — cwd is provenance", () => {
-  const otherWorkspace = capRecord({ image: true }, { cwd: "/fake/workspace/elsewhere" })
-  expect(modelCapabilityInScope(otherWorkspace, { kind: "provider-catalog", ...devinScope })).toBe(true)
-  const rows = publisher({
-    seed: devinEvidence(),
-    capabilities: () => otherWorkspace,
-  }).inventory()
-  expect(rows.map((row) => String(row.id))).toEqual(expect.arrayContaining([devinProfile.sentinelModel, "swe-2-high"]))
-  for (const row of rows) expect(row.capabilities.input).toEqual(["text"])
-})
-
-test("a scope advance drops the held record and stale observed rows at the next projection", async () => {
+test("a scope advance drops stale observed rows at the next projection", async () => {
   let scope: CatalogPublishScope = devinScope
-  const heldCap = capRecord({ image: true })
   const pub = publisher({
     seed: devinEvidence([
       {
@@ -235,7 +131,6 @@ test("a scope advance drops the held record and stale observed rows at the next 
       },
     ]),
     scope: () => scope,
-    capabilities: () => heldCap,
   })
   let pushedIds: string[] | undefined
   pub.bindEditor({
@@ -246,7 +141,6 @@ test("a scope advance drops the held record and stale observed rows at the next 
     },
   })
 
-  expect(modelCapabilityInScope(heldCap, { kind: "provider-catalog", ...scope })).toBe(true)
   const beforeRows = pub.inventory()
   expect(beforeRows.map((row) => String(row.id))).toEqual([devinProfile.sentinelModel, "swe-2-high", "swe-2"])
   expect(beforeRows.find((row) => String(row.id) === "swe-2-high")?.limit.context).toBe(196_608)
@@ -255,7 +149,6 @@ test("a scope advance drops the held record and stale observed rows at the next 
   scope = { ...devinScope, authEpoch: EPOCH + 1 }
   await pub.invalidate()
 
-  expect(modelCapabilityInScope(heldCap, { kind: "provider-catalog", ...scope })).toBe(false)
   const afterRows = pub.inventory()
   expect(afterRows.map((row) => String(row.id))).toEqual([devinProfile.sentinelModel])
   expect(afterRows[0]?.limit.context).toBe(0)
@@ -390,27 +283,17 @@ test("capability-shaped extras on catalog evidence never project into input", ()
 // `capabilities.tools` keeps reflecting the delegated deny mode, orthogonal
 // to the advertised modalities: a deny-mode harness publishing an image
 // record still reports `tools: false`.
-test("deny mode keeps tools false beside advertised modalities", () => {
-  const fbBin = "/fake/freebuff-acp"
-  const fbScope: CatalogPublishScope = {
-    harness: "freebuff",
-    acpBinary: { path: fbBin, version: "0.5.0" },
+test("deny mode keeps tools false beside text-only modalities", () => {
+  const denyProfile = { ...devinProfile, id: "deny-fixture", provider: "deny-fixture", delegatedMode: "deny" }
+  const denyScope: CatalogPublishScope = {
+    harness: "deny-fixture",
+    acpBinary: { path: "/fake/deny-acp", version: "0.5.0" },
     authEpoch: 3,
-    cwd: "/fake/workspace/fb-provider",
+    cwd: "/fake/workspace/deny-provider",
   }
   const rows = createCatalogPublisher({
-    profile: freebuffFixtureProfile,
-    catalog: {
-      scope: () => fbScope,
-      capabilities: () => ({
-        v: 1,
-        harness: "freebuff",
-        acpBinary: { path: fbBin, version: "0.5.0" },
-        authEpoch: 3,
-        cwd: "/fake/workspace/fb-provider",
-        promptCapabilities: { image: true },
-      }),
-    },
+    profile: denyProfile,
+    catalog: { scope: () => denyScope },
     provider: () => undefined,
     journalDrift: () => undefined,
   }).inventory()

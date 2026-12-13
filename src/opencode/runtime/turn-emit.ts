@@ -5,6 +5,7 @@ import type { createNativeObservations } from "../native-observations"
 import type { ForeignSubagentTracker } from "../native-subagent-children"
 import type { TurnSideEffects } from "./quota-failover"
 import { shouldHoldEmptySubagentSpawnAck } from "./foreign-subagents"
+import { journal } from "./journal"
 import type { ProviderRuntime } from "./state"
 import type { TurnStreamState } from "./turn-settlement"
 import type { Turn } from "./turn-stream"
@@ -19,6 +20,7 @@ export interface TurnUpdateEmitterInput {
   readonly observations: ReturnType<typeof createNativeObservations>
   readonly foreignSubagents: ForeignSubagentTracker | undefined
   readonly usageTracker: ReturnType<typeof createUsageBoundTracker>
+  readonly activeTurn: () => Turn
   readonly holdsFence: boolean
   readonly fenceHold: FenceHold
   readonly enqueue: (part: LanguageModelV3StreamPart) => void
@@ -156,7 +158,18 @@ export const createTurnUpdateEmitter = (input: TurnUpdateEmitterInput): TurnUpda
       return
     }
     if (update.sessionUpdate === "usage_update") {
-      usageTracker.observe(update, meta, turn.sent, turn.childSessionID)
+      usageTracker.observe(update, meta, input.activeTurn())
+      return
+    }
+    if (update.sessionUpdate === "notice") {
+      journal(runtime, {
+        event: "foreign-notice",
+        session: turn.childSessionID,
+        foreignSession: input.activeTurn().sent.foreignSessionID,
+        ...(typeof update.severity === "string" ? { severity: update.severity } : {}),
+        ...(typeof update.title === "string" ? { title: update.title } : {}),
+        ...(typeof update.description === "string" ? { description: update.description } : {}),
+      })
     }
   }
 }

@@ -28,13 +28,13 @@ describe("host-detect-fold: the fold's pure leaves are owned once", () => {
     expect(parseVersionReport("")).toBeNull()
   })
 
-  test("version surfaces: devin/claude-acp/cursor/github-copilot probe --version, antigravity has no documented surface, an unlisted id is an unverified recipe", () => {
+  test("version surfaces: devin/claude-acp/cursor/github-copilot probe --version, antigravity probes agy --version, an unlisted id is an unverified recipe", () => {
     expect(ACP_VERSION_SURFACES.devin).toEqual({ kind: "argv", argv: ["--version"] })
     expect(ACP_VERSION_SURFACES["claude-acp"]).toEqual({ kind: "argv", argv: ["--version"] })
     expect(ACP_VERSION_SURFACES.cursor).toEqual({ kind: "argv", argv: ["--version"] })
     expect(ACP_VERSION_SURFACES["github-copilot"]).toEqual({ kind: "argv", argv: ["--version"] })
-    expect(ACP_VERSION_SURFACES.antigravity).toEqual({ kind: "none", reason: "no-documented-version-surface" })
-    expect(ACP_VERSION_SURFACES.freebuff).toEqual({ kind: "none", reason: "runtime-version-not-the-artifact" })
+    expect(ACP_VERSION_SURFACES.antigravity).toEqual({ kind: "argv", argv: ["--version"] })
+    expect("freebuff" in ACP_VERSION_SURFACES).toBe(false)
     expect(ACP_VERSION_SURFACES["stranger"] ?? UNVERIFIED_SURFACE).toEqual({
       kind: "none",
       reason: "unverified-version-recipe",

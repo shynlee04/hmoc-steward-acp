@@ -700,6 +700,101 @@ describe("ACP-V2-12: Scoped loopback MCP host-tool bridge & structured systemPro
   })
 
   describe("2. Structured systemPrompt threading, Antigravity 1.5+, Copilot stdio & zero-MCP fallback", () => {
+    test("Antigravity sends role instructions once, restores them on cold load, and reports Turn-1 telemetry", async () => {
+      const dir = scratchDir("acp-v2-46-agy-")
+      const log = join(dir, "wire.ndjson")
+      const storage = memoryStore()
+      const notices: Record<string, unknown>[] = []
+      const peer = writeJsonRpcPeerScript(dir, "agy-peer.mjs", `
+        const fs = await import('node:fs');
+        const onFrame = (msg, send) => {
+          const { id, method, params } = msg;
+          const respond = (result) => send({ jsonrpc: '2.0', id, result });
+          const update = (update) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'agy-session', update } });
+          if (method === 'initialize') {
+            respond({ protocolVersion: 1, agentCapabilities: { loadSession: true, mcpCapabilities: { http: false } } });
+          } else if (method === 'session/new' || method === 'session/load') {
+            fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ method, params }) + '\\n');
+            respond({ ...(method === 'session/new' ? { sessionId: 'agy-session' } : {}), modes: { currentModeId: 'default', availableModes: [{ id: 'default', name: 'Default' }] } });
+          } else if (method === 'session/prompt') {
+            fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ method, params }) + '\\n');
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answer' } });
+            update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact', description: 'Compact' }] });
+            update({ sessionUpdate: 'notice', severity: 'warning', title: 'Peer notice', description: 'Peer detail' });
+            update({ sessionUpdate: 'usage_update', used: 9000, size: 16000, cost: { amount: 0.12, currency: 'USD' }, _meta: { antigravity: { inputTokens: 70, outputTokens: 10, cachedReadTokens: 20, cachedWriteTokens: 5, reasoningTokens: 3 } } });
+            respond({ stopReason: 'end_turn', ...(JSON.stringify(params.prompt).includes('turn two') ? {
+              usage: { totalTokens: 114, inputTokens: 100, outputTokens: 14, cachedReadTokens: 25 }
+            } : {}) });
+          }
+        };
+      `)
+      const makeDriver = () => createNativeDelegationDriver({
+        profile: antigravityProfile,
+        cwd: dir,
+        storage,
+        sessionParentage: rootParentage,
+        bridgeJournal: (entry) => notices.push(entry),
+        roleScope: async () => ({ kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }),
+        creationPolicy: { instructions: { global: "Frozen operator instructions." } },
+        spawnEngine: (input) => Acp.spawn({ ...input, argv: [process.execPath, peer], dialect: antigravityDialect, autoApprove: false }),
+      })
+      const ids = simulatedNativeIds("antigravity")
+      const role = { agent: "build", system: "Role baseline.", updates: ["Chronological role update."] }
+      const send = async (driver: ReturnType<typeof makeDriver>, users: LanguageModelV3Message[]) => {
+        const prompt: LanguageModelV3Message[] = [{ role: "system", content: role.system }, ...users]
+        const res = await driver.doStream({
+          prompt,
+          headers: { "x-opencode-session-id": "ses_agy_usage", [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
+          providerOptions: ids.providerOptions(prompt, { role }),
+        })
+        const parts = await collect(res.stream)
+        expect(partErrorText(parts)).toBe("")
+        expect(partText(parts)).toContain("answer")
+        return parts.find((part) => part.type === "finish")
+      }
+      const warm = makeDriver()
+      cleanups.push(() => warm.close())
+      const first = await send(warm, [userMsg("turn one")])
+      expect(storage.map.get("root-bindings/ses_agy_usage")).toMatchObject({
+        turn: 1, supportsCompact: true, compactKind: "slash-command", roleSystemText: "Role baseline.\n\nChronological role update.",
+      })
+      await warm.close()
+      const cold = makeDriver()
+      cleanups.push(() => cold.close())
+      const second = await send(cold, [userMsg("turn one"), userMsg("turn two")])
+      const frames = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+      expect(frames.map((frame) => frame.method)).toEqual(["session/new", "session/prompt", "session/load", "session/prompt"])
+      const append = frames[0]?.params._meta.antigravity.systemPrompt.append
+      expect(append).toContain("Role baseline.\n\nChronological role update.")
+      expect(append).toContain("Frozen operator instructions.")
+      expect(frames[2]?.params._meta.antigravity.systemPrompt.append).toBe(append)
+      for (const i of [1, 3]) {
+        const text = JSON.stringify(frames[i]?.params.prompt)
+        expect(text).not.toContain("Role baseline.")
+        expect(text).not.toContain("Chronological role update.")
+      }
+      expect(storage.map.get("root-bindings/ses_agy_usage")).toMatchObject({
+        supportsCompact: true, compactKind: "slash-command", roleSystemText: "Role baseline.\n\nChronological role update.",
+      })
+      expect(first).toMatchObject({
+        usage: {
+          inputTokens: { total: 70, noCache: 45, cacheRead: 20, cacheWrite: 5 },
+          outputTokens: { total: 10, text: 7, reasoning: 3 },
+          raw: { cost: { amount: 0.12, currency: "USD" } },
+        },
+      })
+      expect(second).toMatchObject({
+        usage: {
+          inputTokens: { total: 100, noCache: 75, cacheRead: 25, cacheWrite: undefined },
+          outputTokens: { total: 14, text: 14, reasoning: undefined },
+          raw: { cost: { amount: 0.12, currency: "USD" } },
+        },
+      })
+      expect(notices).toContainEqual(
+        expect.objectContaining({ event: "foreign-notice", title: "Peer notice", description: "Peer detail" }),
+      )
+    })
+
     test("CanonicalNewSessionRequest & CanonicalResumeSessionRequest thread systemPrompt + mcpServers through v1-translator and v1-session", async () => {
       const mcpServers = [{ type: "http" as const, name: "steward-host", url: "http://127.0.0.1:41234/mcp", headers: { authorization: "Bearer tok123" } }]
       const newReq: CanonicalNewSessionRequest = { cwd: "/tmp/proj" }
@@ -730,7 +825,6 @@ describe("ACP-V2-12: Scoped loopback MCP host-tool bridge & structured systemPro
             return { sessionId: "f-ses-1" }
           },
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => ({ stopReason: "end_turn", text: "", thoughts: "" }),
           cancel: async () => {},
           setMode: async () => ({}),
@@ -847,7 +941,6 @@ describe("ACP-V2-12: Scoped loopback MCP host-tool bridge & structured systemPro
             configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "swe-2-high", options: [{ value: "swe-2-high", name: "SWE-2" }] }],
           }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async (sessionId, content) => {
             const txt = typeof content === "string" ? content : content.flatMap((p) => (p.type === "text" ? [p.text] : [])).join("")
             promptTexts.push(txt)

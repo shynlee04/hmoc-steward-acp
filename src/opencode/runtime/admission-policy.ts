@@ -1,7 +1,6 @@
 import { isOwnedTrajectoryBinding } from "../../core/native-binding"
 import { readAuthState, resolveActiveAuthAccountId, type AuthStateDocument } from "../harness-auth-state"
 import type { readConsumedStamp } from "../native-inputs"
-import { resolveCrossOsEnv } from "../../cross-os-platform"
 import {
   classifyPrimaryAgentTransition,
   evaluateVendorPlanModeStage,
@@ -354,7 +353,7 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
           ...servingEngine.provenance.identity,
           ...(servingVersion === undefined ? {} : { version: servingVersion }),
         },
-        platform: resolveCrossOsEnv().platform,
+        platform: runtime.crossOsEnv.platform,
       })
       if (upgradeVerdict.kind !== "unchanged" && upgradeVerdict.kind !== "same-path-upgrade") {
         journal(runtime, {

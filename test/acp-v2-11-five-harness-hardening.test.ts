@@ -287,7 +287,6 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
           configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "gpt-5", options: [{ value: "gpt-5", name: "GPT-5" }] }],
         }),
         loadSession: async () => ({}),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async (sessionId) => {
           permOutcome = await input.events.onPermission?.({
             sessionId,
@@ -391,7 +390,6 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
           configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "gpt-5", options: [{ value: "gpt-5", name: "GPT-5" }] }],
         }),
         loadSession: async () => ({}),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async (sessionId) => {
           input.events.onObservation?.({
             type: "copilotEvent",
@@ -491,7 +489,6 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
           modes: { currentModeId: "default", availableModes: [{ id: "default" }] },
           configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "gpt-5", options: [{ value: "gpt-5", name: "GPT-5" }] }],
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async (sessionId, content) => {
           const text = typeof content === "string" ? content : ""
           if (text.trim() === "/compact") {
@@ -635,6 +632,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
         settingsStore,
         cwd: dir,
         resolveBinary: () => null,
+        probeManualAuth: async () => {},
         onAuthChanged: async () => {},
         osEnv,
         accountsRoot: join(dir, "accounts"),
@@ -756,7 +754,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
 
       resolvedBins["github-copilot"] = null
       const copilotNpxCmd = await oauth.start({ harnessId: "github-copilot", methodId: "command" })
-      expect(copilotNpxCmd.command).toEqual(["npx", "-y", "@github/copilot@1.0.122", "login"])
+      expect(copilotNpxCmd.command).toEqual(["npx", "-y", "@github/copilot@1.0.125", "login"])
       await oauth.cancel({ harnessId: "github-copilot", attemptId: copilotNpxCmd.attemptId })
 
       const devinCmd = await oauth.start({ harnessId: "devin", methodId: "command" })
@@ -976,7 +974,6 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
           configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "swe-2-high", options: [{ value: "swe-2-high", name: "SWE-2" }] }],
         }),
         loadSession: async () => ({}),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async (sessionId) => {
           outcomes.push(
             await input.events.onPermission?.({
@@ -1119,7 +1116,6 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
             configOptions: facetConfigOptions(),
           }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async (sessionId) => {
             input.events.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "facet-ok" } }, {})
             return { stopReason: "end_turn", text: "facet-ok", thoughts: "" }
@@ -1188,7 +1184,6 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
         loadSession: async () => {
           throw new AcpError(-32602, "Session not found or never initialized", undefined, "session/load", cursorDialect)
         },
-        listSessions: async () => ({ sessions: [] }),
         prompt: async (sessionId) => {
           input.events.onUpdate?.(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered-turn" } }, {})
           return { stopReason: "end_turn", text: "recovered-turn", thoughts: "" }
@@ -1315,7 +1310,6 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
         loadSession: async () => {
           throw new AcpError(-32602, "Session not found", undefined, "session/load", cursorDialect)
         },
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => {
           throw new Error("simulated crash mid-prompt")
         },
@@ -1395,7 +1389,6 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
             loadSession: async () => {
               throw new AcpError(-32602, "Session not found", undefined, "session/load", devinDialect)
             },
-            listSessions: async () => ({ sessions: [] }),
             prompt: async () => ({ stopReason: "end_turn", text: "ok", thoughts: "" }),
             cancel: async () => {},
             setMode: async () => ({}),
@@ -2158,7 +2151,6 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
             configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "gpt-5", options: [{ value: "gpt-5", name: "GPT-5" }] }],
           }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async (sessionId) => {
             input.events.onObservation?.({
               type: "copilotEvent",
@@ -2246,14 +2238,6 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
             acpBinary: { path: identity.path, version: null, identity },
             authEpoch: 0,
             cwd: "/tmp/proj",
-          }),
-          capabilities: () => ({
-            v: 1,
-            harness: devinProfile.id,
-            acpBinary: { path: identity.path, version: null, identity },
-            authEpoch: 0,
-            cwd: "/tmp/proj",
-            promptCapabilities: { image: true, audio: true, embeddedContext: true },
           }),
         },
         provider: () => undefined,

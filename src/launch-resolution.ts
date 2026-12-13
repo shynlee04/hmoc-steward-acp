@@ -170,7 +170,6 @@ export const declaredFallbackTargets = (
 ): readonly string[] => {
   const ctx = ctxFor(env, target)
   const isVariantCommand =
-    command !== spec.defaultCommand &&
     spec.variantCommand !== undefined &&
     (command === spec.variantCommand("cli") || command === spec.variantCommand("language-server"))
   if ((command !== spec.defaultCommand && !isVariantCommand) || resolveEnvOverride(spec, env, ctx.platform) !== undefined) {
@@ -254,6 +253,10 @@ export interface LaunchSpec {
   ) => string | undefined
   readonly acpVersion?: string
   readonly acpVersionForTarget?: (platform: string, arch?: string) => string | undefined
+  // Exact pinned package name (`@scope/name`) whose manifest bin entry and
+  // declared version can certify a direct local install for client-fs
+  // takeover; absent means no package proof is available for this Harness.
+  readonly acpPackage?: string
   readonly defaultCommand?: string
   readonly commands?: readonly string[]
   readonly variantCommand?: (runtimeVariant: "cli" | "language-server" | undefined) => string | undefined
@@ -676,9 +679,10 @@ export const resolveDetectedBinaryPath = (
   cwd: string,
   env: NodeJS.ProcessEnv,
   target?: ExecutableTarget,
+  runtimeVariant?: "cli" | "language-server",
 ): string | null => {
-  const resolution = resolveLaunch(spec, {}, cwd, env, target)
-  if (resolution.outcome.kind !== "resolved" || resolution.outcome.resolvedViaFallbackCommand === true) {
+  const resolution = resolveLaunch(spec, runtimeVariant === undefined ? {} : { runtimeVariant }, cwd, env, target)
+  if (resolution.outcome.kind !== "resolved" || resolution.outcome.resolvedViaPackageRunner === true) {
     return null
   }
   return resolution.outcome.executable

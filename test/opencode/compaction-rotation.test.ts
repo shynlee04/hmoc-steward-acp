@@ -57,7 +57,6 @@ const makeSlashEngine = (options: {
     alive: true,
     newSession: async () => ({ sessionId: "foreign-slash-1" }),
     loadSession: async () => ({}),
-    listSessions: async () => ({ sessions: [] }),
     prompt: async (sid, content) => {
       const text = typeof content === "string" ? content : ""
       sentPrompts.push(text)
@@ -584,7 +583,6 @@ describe("R2 compaction codec & rotation ledger", () => {
       alive: true,
       newSession: async () => ({ sessionId: foreignSessionID }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (_sid, content) => {
         sentPrompts.push(typeof content === "string" ? content : "")
         return { text: "unexpected", thoughts: "", stopReason: "end_turn" }

@@ -1,12 +1,12 @@
 // NBR-11 routing matrix, driven at the shared seam.
 //
-// Twelve cells = three main Harnesses (Devin, Antigravity, Freebuff) ×
-// {Devin, Antigravity, Freebuff, named OpenCode targets including self and a
+// Twelve cells = three main Harnesses (Devin, Antigravity, Claude ACP) ×
+// {Devin, Antigravity, Claude ACP, named OpenCode targets including self and a
 // native provider-model selection}. Each cell is driven through the SAME shared
 // adapter, so a per-harness parser or a per-vendor copy would fail here.
 //
 // HONEST COVERAGE: this drives the seam's target validation and translation.
-// Live vendor adherence (whether Devin/Antigravity/Freebuff actually honour the
+// Live vendor adherence (whether Devin/Antigravity/Claude ACP actually honour the
 // directive on the wire) stays NOTRUN — no vendor process or prompt is used.
 //
 // ADR-013 / ACP-V2-01B: the custom delegation facade is quarantined. Every
@@ -25,14 +25,14 @@ import {
 
 const fence = (body: unknown): string => `\`\`\`${BRIDGE_FENCE}\n${JSON.stringify(body)}\n\`\`\``
 
-const HARNESSES = ["devin", "antigravity", "freebuff"] as const
+const HARNESSES = ["devin", "antigravity", "claude-acp"] as const
 
 // The bound selection fact per owning Harness — the literal canonical
 // `provider/model[#effort]` each confirmed catalog would mint.
 const SELF_SELECTIONS = {
   devin: "devin-native/swe-2#max",
   antigravity: "antigravity-native/gemini-4-argon#high",
-  freebuff: "freebuff-native/alpha#high",
+  "claude-acp": "claude-acp/claude-sonnet-4#high",
 } as const
 
 const catalog = (): BridgeCatalog => ({
@@ -48,13 +48,13 @@ const index = (): BridgeNonceIndex => ({
   consume: () => {},
 })
 
-// Four target classes: Devin, Antigravity, Freebuff, and named OpenCode targets.
+// Four target classes: Devin, Antigravity, Claude ACP, and named OpenCode targets.
 // The named class is driven with three sub-cases (self, named agent, native
 // provider-model selection) but is one column, so the matrix is 3 x 4 = 12.
 const columns = [
   { label: "devin", bodies: [{ target: { harness: "devin" } }] },
   { label: "antigravity", bodies: [{ target: { harness: "antigravity" } }] },
-  { label: "freebuff", bodies: [{ target: { harness: "freebuff" } }] },
+  { label: "claude-acp", bodies: [{ target: { harness: "claude-acp" } }] },
   {
     label: "named-opencode",
     bodies: [
@@ -80,7 +80,7 @@ describe("NBR-11 S2 routing matrix", () => {
             record: {
               enabled: true,
               nonce: "N1",
-              allowedTargets: ["self", "devin", "antigravity", "freebuff", "agent:researcher", "anthropic/claude-sonnet-4"],
+              allowedTargets: ["self", "devin", "antigravity", "claude-acp", "agent:researcher", "anthropic/claude-sonnet-4"],
               selection: SELF_SELECTIONS[owner],
             },
             index: index(),
@@ -141,17 +141,17 @@ describe("NBR-11 S2 routing matrix", () => {
     expect(status).toEqual({ kind: "unparsed", reason: "retired-capability" })
   })
 
-  test("bridge-freebuff-continuity-in-place", () => {
-    // Freebuff is a first-class cell, not N/A and not a separate parser: the
+  test("bridge-claude-acp-continuity-in-place", () => {
+    // Claude ACP is a first-class cell, not N/A and not a separate parser: the
     // Harness identity rides its own delegate agent on the one carrier.
     for (const owner of HARNESSES) {
       const admission = admit({
-        text: fence({ capability: "delegate", nonce: "N1", target: { harness: "freebuff" }, prompt: "go" }),
+        text: fence({ capability: "delegate", nonce: "N1", target: { harness: "claude-acp" }, prompt: "go" }),
         surface: "assistant-current",
         id: "ses_parent",
         foreignSessionID: "ses_foreign",
         harness: owner,
-        record: { enabled: true, nonce: "N1", allowedTargets: ["freebuff"] },
+        record: { enabled: true, nonce: "N1", allowedTargets: ["claude-acp"] },
         index: index(),
         catalog: catalog(),
         now: 1_000,
@@ -162,7 +162,7 @@ describe("NBR-11 S2 routing matrix", () => {
       // The declared schema is the whole transport contract: the carrier's
       // keys only, never a selector key outside the builtin.
       expect(Object.keys(admission.call.input).sort()).toEqual(["agent", "description", "prompt"])
-      expect(admission.call.input.agent).toBe("freebuff-delegate")
+      expect(admission.call.input.agent).toBe("claude-acp-delegate")
     }
   })
 })

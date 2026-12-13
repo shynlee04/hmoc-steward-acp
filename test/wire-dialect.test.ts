@@ -773,7 +773,7 @@ describe("tool-facts", () => {
       ["edit_file", "edit"],
       ["replace_file_content", "edit"],
       ["run_command", "shell"],
-      ["search_web", "webfetch"],
+      ["search_web", "websearch"],
       ["invoke_subagent", "subagent"],
       ["run_workflow", "subagent"],
       ["swarm", "subagent"],
@@ -830,21 +830,21 @@ describe("tool-facts", () => {
       name: "search_web",
       rawInput: { Query: "ACP v2 plan schema" },
     })).toEqual({
-      toolRole: "webfetch",
+      toolRole: "websearch",
       query: "ACP v2 plan schema",
     })
     expect(antigravityDialect.toolFacts?.({
       name: "search_web",
       rawInput: { Url: "https://opencode.ai/v2" },
     })).toEqual({
-      toolRole: "webfetch",
+      toolRole: "websearch",
       url: "https://opencode.ai/v2",
     })
     expect(antigravityDialect.toolFacts?.({
       name: "search_web",
       rawInput: { URL: "https://opencode.ai/v2/docs" },
     })).toEqual({
-      toolRole: "webfetch",
+      toolRole: "websearch",
       url: "https://opencode.ai/v2/docs",
     })
     expect(antigravityDialect.toolFacts?.({
@@ -1221,7 +1221,7 @@ describe("M2 dialect quota stop-reason seam, token tightening, and RPC codeClass
     expect(withQuotaPhrase.terminal).toBe(true)
   })
 
-  test("RPC codeClass (-32000 auth, -32600/-32601/-32602 invalid) takes precedence over refineError quota wording", () => {
+  test("RPC codeClass (-32000 auth, -32600/-32601/-32602 invalid): refined quota wins on -32000 only", () => {
     const authWithQuota = new AcpError(
       -32000,
       "You have exhausted your quota",
@@ -1229,7 +1229,7 @@ describe("M2 dialect quota stop-reason seam, token tightening, and RPC codeClass
       "session/prompt",
       antigravityDialect,
     )
-    expect(authWithQuota.failureClass).toBe("auth")
+    expect(authWithQuota.failureClass).toBe("quota")
     expect(authWithQuota.terminal).toBe(true)
     expect(authWithQuota.errorKind).toBe("MODEL_QUOTA_EXHAUSTED")
 

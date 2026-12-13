@@ -1,11 +1,69 @@
 # Changelog
 
+## 0.8.0 — 2026-12-13
+
+Minor release hardening security boundaries, cross-Harness parity, TUI/GUI
+provider management, OpenCode `2.5.1` / `agy 1.5.30` alignment, and release
+verification lockstep across all five active providers. Published to npm
+without Sigstore provenance attestation.
+
+### Breaking Changes
+
+- **Primary plugin factory export renamed to `createStewardAcpPlugin`:**
+  Replaced the legacy `createDevinPlugin` factory export with
+  `createStewardAcpPlugin` as the primary server export while keeping the
+  plugin registration ID (`hivemind-steward-oc-devin`) and all provider IDs
+  frozen for seamless upgrades and existing `opencode.json` configurations.
+
+### Changed
+
+- **OpenCode `2.5.1` and `agy 1.5.30` baseline alignment:** Aligned plugin
+  runtime and UI builds to `@opencode/plugin@2.5.1`, `@opencode/client@2.5.1`,
+  `@opencode/theme@2.5.1`, `@opentui/*@0.9.13`, `@agentclientprotocol/sdk@2.13.2`,
+  and standalone `agy 1.5.30`, and migrated server-to-TUI RPC wiring onto the
+  official `@opencode/plugin/rpc` seam.
+- **Cross-Harness credential isolation and ACP trust boundaries:** Stripped
+  ambient vendor credential variables from isolated account launches, blocked
+  publishing secrets and loader-injection environment variables from ACP
+  subprocesses, enforced strict canonical `realpath` workspace containment
+  without lexical fallback on client filesystem reads and writes, tightened
+  protected reference anchors (with macOS/Windows case-folding and `file:/`
+  normalization), and verified credentials directly against each Harness's
+  intended launch pipeline.
+- **Consistent permissions, multi-account isolation, and MCP bridge hardening:**
+  Unified permission evaluation and error classification across Devin,
+  Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot;
+  hardened multi-account slot isolation, usage telemetry, prompt handling, and
+  setup option validation; and upgraded the loopback `opencode_subagent` MCP
+  bridge with SSE support, `same-provider-auto` routing, strict JSON-RPC `2.0`
+  validation, body-size bounds, and idle/read timeouts.
+- **Explicit text-only multimodal boundary:** Declared text-only prompt
+  handling clearly across providers, pruned inert multimodal capability flags,
+  and returned explicit diagnostics when unsupported non-text attachments are
+  supplied.
+- **TUI and Desktop GUI provider management parity:** Gated unwired provider UI
+  actions across TUI and Desktop GUI surfaces, aligned TUI/GUI parity in the
+  `/acp-harnesses` management panel, and removed the no-op enterprise OAuth
+  option.
+- **Public repository, CI, and mechanical release lockstep:** Expanded public
+  mirror and sharded cross-OS CI verification to full root test suite coverage,
+  SHA-pinned all GitHub Actions workflow dependencies, and added fail-closed
+  release gates enforcing monotonic version bumps, public mirror tag parity,
+  automated GitHub Release creation and readback, and clean npm dist-tag
+  hygiene.
+
+### Removed
+
+- **Retired dead code and legacy carrier shims:** Removed unused internal
+  compatibility wrappers, dead Freebuff carrier branches from active runtime
+  seams, and the deprecated `createDevinPlugin` server factory export.
+
 ## 0.7.5 — 2026-12-09
 
 Patch release aligning **OpenCode `2.5.0`**, **Agy `1.5.26`**, and
 **`@agentclientprotocol/sdk@2.13.2`** while completing cross-Harness hardening
-and regression coverage across all five active providers. Non-attested npm
-release; interactive owner acceptance remains pending.
+and regression coverage across all five active providers. Published to npm
+without Sigstore provenance attestation.
 
 ### Changed
 
@@ -53,9 +111,10 @@ release; interactive owner acceptance remains pending.
   invalidation, legacy secret key rotation and removal error propagation, and
   Windows case-insensitive spawn environment variable folding.
 
-## 0.7.4 — 2026-12-09
+## 0.7.4 — 2026-12-09 (superseded by 0.7.5 prior to npm publish)
 
-Patch release closing the cross-Harness audit conflicts from `0.7.3` plus a
+Internal release tag `v0.7.4` (retained as an immutable git tag; superseded by
+`0.7.5` prior to npm publication). Closed the cross-Harness audit conflicts from `0.7.3` plus a
 raw code-and-test audit of all five Harnesses: hosts without the
 permission-evaluation hook are now refused at load instead of silently
 degrading forced asks; Copilot CLI vs language-server catalog evidence is
@@ -80,8 +139,7 @@ granular deny persistence, native OpenCode MCP permission routing across all
 five providers, Desktop GUI diff and tool-output fidelity, protected-tail cold
 session seeding, live multi-account switching and login isolation across all
 five providers, OpenCode `2.4.6+` connect compatibility, and clean static
-security hygiene. Non-attested npm release; interactive owner acceptance remains
-pending.
+security hygiene. Published to npm without Sigstore provenance attestation.
 
 ### Changed
 
@@ -146,7 +204,7 @@ pending.
 Patch release hardening subagent permission scoping, mid-turn permission checks,
 fail-closed credential option rejection, scoped model context limits, cross-OS
 and installer alignment, and npm and public-repository packaging hygiene.
-Non-attested npm release; interactive owner acceptance remains pending.
+Published to npm without Sigstore provenance attestation.
 
 ### Changed
 
@@ -197,8 +255,8 @@ WSL hardening, graceful startup fault isolation, secret-redacted
 (`@agentclientprotocol/sdk@2.12.1`, `@agentclientprotocol/claude-agent-acp@0.115.0`,
 `cursor@2026.12.04` / Grok Build `2.x`, `@github/copilot@1.0.121`, and
 `@github/copilot-language-server@1.577.0`) while keeping OpenCode `2.4.5` and
-OpenTUI `0.9.13` alignment intact.
-Non-attested npm release; interactive owner acceptance remains pending.
+OpenTUI `0.9.13` alignment intact. Published to npm without Sigstore provenance
+attestation.
 
 ### Added
 
@@ -284,8 +342,8 @@ alignment (`@opencode/plugin@2.4.5`, `@opencode/client@2.4.5`,
 `@opentui/solid@0.9.13`), **Agy `1.5.25`**, **Devin `3000.16.16`**,
 **`@agentclientprotocol/sdk@2.12.0`** alignment, and aligned English/Vietnamese
 end-user documentation plus an agent-assisted onboarding skill on
-`https://github.com/shynlee04/hmoc-steward-acp`.
-Non-attested npm release; interactive owner acceptance remains pending.
+`https://github.com/shynlee04/hmoc-steward-acp`. Published to npm without
+Sigstore provenance attestation.
 
 ### Removed
 
@@ -330,7 +388,7 @@ Non-attested npm release; interactive owner acceptance remains pending.
 
 - **Supported baseline:** Aligned to OpenCode `2.4.5`, OpenTUI `0.9.13`, Bun
   `1.4.5`, Agy CLI `1.5.25` (default `agy acp` with verified managed `1.4.3`
-  fallback on macOS/Windows and `1.5.2` archive-only offer on Linux), Devin CLI
+  fallback on macOS/Windows; no automatic managed fallback on Linux), Devin CLI
   `3000.16.16`, `claude-acp` (`@agentclientprotocol/claude-agent-acp@0.114.0`),
   `cursor` (`cursor-agent` `2026.12.02`), and `github-copilot-acp`
   (`@github/copilot@1.0.119` / `@github/copilot-language-server@1.576.0`).

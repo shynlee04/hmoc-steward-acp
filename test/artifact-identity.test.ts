@@ -24,7 +24,6 @@ import {
 } from "../src/cross-os-platform"
 import {
   ANTIGRAVITY_REGISTRY,
-  antigravityInstallOffer,
   antigravityManagedRoot,
   antigravityPlatform,
   antigravityProfile,
@@ -244,36 +243,6 @@ describe("MH-28 registry facts: 1.4.3, four supported targets", () => {
       sha256: "e729e05ef54ef0763e48900032466b47fa7c9939cde257f93ba49410ab577acb",
       verificationLevel: "archive",
     })
-  })
-
-  test("antigravityInstallOffer exists for supported targets with measured or archive-verified digests", () => {
-    for (const [platform, arch] of [
-      ["darwin", "arm64"],
-      ["darwin", "x64"],
-      ["win32", "x64"],
-      ["win32", "arm64"],
-    ] as const) {
-      const offer = antigravityInstallOffer({ HOME: "/h", USERPROFILE: "C:\\h" }, platform, arch)
-      expect(offer).toBeDefined()
-      expect(offer?.version).toBe("1.4.3")
-      expect(offer?.target).toBe(resolveSupportedTarget(platform, arch))
-      expect(offer?.binary).toBe(resolveAntigravityBinaryName(platform))
-      expect(offer?.members.length).toBe(2)
-      expect(offer?.members[0]?.name).toBe(offer?.binary)
-      expect(offer?.verificationLevel).toBe("archive-and-members")
-    }
-    // Linux rows are archive-verified only (no measured members), so the
-    // managed artifact is never launch-selectable: no offer is made.
-    for (const arch of ["x64", "arm64"] as const) {
-      expect(antigravityInstallOffer({ HOME: "/h" }, "linux", arch)).toBeUndefined()
-    }
-    expect(antigravityInstallOffer({}, "freebsd", "x64")).toBeUndefined()
-    const darwinOffer = antigravityInstallOffer({ HOME: "/h" }, "darwin", "arm64")
-    expect(darwinOffer?.sha256).toBe(OFFICIAL_DARWIN_ARM64.archiveSha256)
-    expect(darwinOffer?.destination).toBe(antigravityManagedRoot({ HOME: "/h" }))
-    const winOffer = antigravityInstallOffer({ USERPROFILE: "C:\\h" }, "win32", "arm64")
-    expect(winOffer?.destination.replaceAll("/", "\\")).toContain("antigravity-acp")
-    expect(winOffer?.destination).toContain("1.4.3")
   })
 
   test("managed install destination stays XDG-shaped and binary name follows the target", () => {

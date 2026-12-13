@@ -26,7 +26,6 @@ import {
   reservedHarnessIdsFromProfiles,
 } from "../src/harness-profile"
 import { wrapV1HarnessEngine } from "../src/harnesses/v1-session"
-import { modelCapabilityInScope, type ModelCapabilityRecord } from "../src/model-capabilities"
 import { createAccountDirOps } from "../src/opencode/account-dir-ops"
 import { createMemorySecretStore } from "./support/memory-secret-store"
 import { createNativeDelegationDriver, type NativeDelegationEvents, type NativeDelegationStore } from "../src/opencode/provider-adapter"
@@ -94,7 +93,6 @@ const makeMultiAccountSession = (input: {
     },
     newSession: async () => ({ sessionId: input.sessionId, modes, configOptions }),
     loadSession: async (sessionId) => ({ sessionId, modes, configOptions }),
-    listSessions: async () => ({ sessions: [] }),
     setConfigOption: async () => ({ configOptions }),
     setMode: async () => ({}),
     prompt: async (sessionId) => {
@@ -395,18 +393,6 @@ describe("ACP-V2-38 composite pool, runtime isolation, catalog accountId partiti
     })
     expect(pubB).toBeDefined()
     expect(pubB!.evidence?.updates.filter((r) => catalogEvidenceRowInScope(r, catalogMembershipExpectation(pubB!.expected)))).toEqual([])
-
-    const capA: ModelCapabilityRecord = {
-      v: 1,
-      harness: "devin",
-      acpBinary: BINARY,
-      authEpoch: 1,
-      accountId: "acct_a",
-      cwd: "/workspace",
-      promptCapabilities: { image: true },
-    }
-    expect(modelCapabilityInScope(capA, acctAScope)).toBe(true)
-    expect(modelCapabilityInScope(capA, acctBScope)).toBe(false)
 
     // Discovery stamps accountId on receipt + evidence and isolates single-flight keys
     const map = new Map<string, unknown>()

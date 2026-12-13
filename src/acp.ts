@@ -1,11 +1,12 @@
 import { spawn, type Subprocess } from "bun"
-import { isWindowsPlatform, mergePlatformEnv, normalizeSpawnArgv, resolveCrossOsEnv, sameWorkspaceCwd } from "./cross-os-platform"
+import { isWindowsPlatform, mergePlatformEnv, normalizeSpawnArgv, resolveCrossOsEnv } from "./cross-os-platform"
+import { PACKAGE_NAME, PACKAGE_VERSION } from "./package-version"
 import { PLUGIN_ID, sharedProcessOwnership, type OwnedProcessRecord, type ProcessOwnership } from "./process-ownership"
 import { declaredFallbackTargets, resolveExecutable, rethrowLaunchError } from "./launch-resolution"
 import { decodeConfigOptionsResponse } from "./acp-session-catalog"
 import { resolveSanitizedMcpServers, type McpServerEntry, type SanitizedMcpServer } from "./acp-model-selection"
 import type { CatalogBinaryStamp } from "./core/catalog-evidence"
-import type { WireDialect } from "./wire-dialect"
+import { decodeTokenUsage, type WireDialect } from "./wire-dialect"
 import {
   asBoolean,
   asRecord,
@@ -23,8 +24,6 @@ import {
   type PendingRequest,
   type PromptContent,
   type PromptOutcome,
-  type SessionDescriptor,
-  type SessionListResult,
   type ToolCallFact,
 } from "./acp-types"
 import {
@@ -37,7 +36,6 @@ import {
   scrubSpawnEnv,
   scrubStderrTail,
   stripLoaderEnv,
-  toSessionDescriptor,
 } from "./acp-frames"
 import {
   decodeSessionUpdate,
@@ -51,7 +49,6 @@ export type {
   OutputLine,
   SecurityWarning,
   SessionVendorCatalog,
-  SessionWireMeta,
   SubagentCompleted,
   SubagentStarted,
   TerminalExit,
@@ -88,8 +85,6 @@ export type {
   PromptOutcome,
   ReadTextFileParams,
   ReadTextFileResult,
-  SessionDescriptor,
-  SessionListResult,
   SessionMode,
   SessionUpdate,
   ToolBlock,
@@ -269,7 +264,7 @@ export class Acp {
           ...(dialectCaps?.subagents === undefined ? {} : { subagents: dialectCaps.subagents }),
           ...(dialectCaps?.meta === undefined ? {} : { _meta: dialectCaps.meta }),
         },
-        clientInfo: { name: "hivemind-steward-oc-devin", version: "0.1.0" },
+        clientInfo: { name: PACKAGE_NAME, version: PACKAGE_VERSION },
       })
       const initialized = parseInitializeResult(initializeResult)
       const selected = initialized?.protocolVersion
@@ -481,8 +476,12 @@ export class Acp {
 
   async closeSessionIfAdvertised(sessionId: string): Promise<boolean> {
     try {
-      const capabilities = acpJsonRecord(this.initializedResult?.agentCapabilities?.sessionCapabilities)
-      if (acpJsonRecord(capabilities?.close) === undefined) return false
+      const caps = this.initializedResult?.agentCapabilities
+      const advertised = [caps?.session, caps?.sessionCapabilities].some((container) => {
+        const close = acpJsonRecord(container)?.close
+        return close === true || acpJsonRecord(close) !== undefined
+      })
+      if (!advertised) return false
       const result = await this.request("session/close", { sessionId }).catch((error: unknown) => {
         if (error instanceof AcpError && error.code === -32002) return {}
         throw error
@@ -500,40 +499,6 @@ export class Acp {
     this.toolCallFacts.delete(sessionId)
   }
 
-  // session/list paginates on the wire, filters every row client-side via
-  // sameWorkspaceCwd, rejects repeated cursors, and shares requestTimeoutMs.
-  async listSessions(cwd?: string): Promise<SessionListResult> {
-    const sessions: SessionDescriptor[] = []
-    const seenIds = new Set<string>()
-    const followed = new Set<string>()
-    const deadline = Date.now() + this.requestTimeoutMs
-    let cursor: string | undefined
-    for (; ;) {
-      const remaining = deadline - Date.now()
-      if (remaining <= 0) throw new Error(`${this.dialect.id} acp timed out on session/list`)
-      const params: Record<string, unknown> = {
-        ...(cwd === undefined ? {} : { cwd }),
-        ...(cursor === undefined ? {} : { cursor }),
-      }
-      const result = requireAcpJsonRecord(await this.request("session/list", params, remaining), `${this.dialect.id} acp session/list`)
-      const rows = Array.isArray(result.sessions) ? result.sessions : []
-      for (const row of rows) {
-        const descriptor = toSessionDescriptor(row, this.dialect)
-        if (descriptor === undefined || seenIds.has(descriptor.sessionId)) continue
-        if (cwd !== undefined && !sameWorkspaceCwd(descriptor.cwd, cwd)) continue
-        seenIds.add(descriptor.sessionId)
-        sessions.push(descriptor)
-      }
-      const next = typeof result.nextCursor === "string" ? result.nextCursor : undefined
-      if (next === undefined) return { sessions }
-      if (followed.has(next)) {
-        throw new Error(`${this.dialect.id} acp session/list offered a repeated cursor ${JSON.stringify(next)} — refusing a cyclic page walk`)
-      }
-      followed.add(next)
-      cursor = next
-    }
-  }
-
   async prompt(sessionId: string, content: string | PromptContent[], signal?: AbortSignal): Promise<PromptOutcome> {
     signal?.throwIfAborted()
     if (this.prompts.has(sessionId)) throw new Error(`${this.dialect.id} session ${sessionId} already has a prompt in flight`)
@@ -547,7 +512,7 @@ export class Acp {
         prompt: typeof content === "string" ? [{ type: "text", text: content }] : content,
       }), `${this.dialect.id} acp session/prompt`)
       const meta = result._meta === null ? null : acpJsonRecord(result._meta)
-      const promptMeta = this.dialect.promptMeta?.(meta)
+      const usage = decodeTokenUsage(result.usage)
       // ACP v1 declares `stopReason` REQUIRED and a string. A present
       // non-string is neither one of the five members nor an omission, so it
       // is surfaced as the unrecognised raw value it is: the reason is quoted
@@ -556,10 +521,10 @@ export class Acp {
       const stopReason =
         rawStopReason === undefined ? undefined : typeof rawStopReason === "string" ? rawStopReason : (JSON.stringify(rawStopReason) ?? String(rawStopReason))
       return {
-        ...promptMeta,
         ...(stopReason === undefined ? {} : { stopReason }),
         text: pending.chunks.join(""),
         thoughts: pending.thoughts.join(""),
+        ...(Object.keys(usage).length === 0 ? {} : { usage }),
         ...(meta === undefined ? {} : { _meta: meta }),
       }
     } finally {

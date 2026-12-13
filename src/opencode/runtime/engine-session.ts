@@ -128,6 +128,7 @@ export const ensureSession = async (
   const evictStaleSlot = async (): Promise<void> => {
     await runtime.enginePool.evictSlot(slot, {
       knownAuthEpoch: runtime.knownAuthEpoch,
+      environmentEpoch: runtime.environmentEpoch,
       onBeforeClose: async (_evicted, foreignIds, noLiveSlotsRemaining) => {
         for (const fid of foreignIds) {
           runtime.toolBridges.deleteFor(slot.accountKey, fid)
@@ -170,7 +171,10 @@ export const ensureSession = async (
       }
       if (
         slot.session !== undefined &&
-        (slot.pendingAuthRecycle || slot.boundAuthEpoch < runtime.knownAuthEpoch || pinnedArtifactMismatch) &&
+        (slot.pendingAuthRecycle ||
+          slot.boundAuthEpoch < runtime.knownAuthEpoch ||
+          slot.boundEnvironmentEpoch < runtime.environmentEpoch ||
+          pinnedArtifactMismatch) &&
         canRecycle
       ) {
         await evictStaleSlot()
@@ -199,6 +203,7 @@ export const ensureSession = async (
         throw new Error("native delegation owner is closing")
       }
       const spawnEpoch = runtime.knownAuthEpoch
+      const spawnEnvEpoch = runtime.environmentEpoch
       const usePrepared = pendingPreparedLaunch
       pendingPreparedLaunch = undefined
       const fsTakeoverEvidence = resolveFsTakeoverEvidence(runtime)
@@ -241,7 +246,8 @@ export const ensureSession = async (
         bridge: buildRuntimeSessionBridge(runtime, spawned, slot),
         pinnedArtifact: launch?.identity,
         boundAuthEpoch: spawnEpoch,
-        pendingAuthRecycle: runtime.knownAuthEpoch > spawnEpoch,
+        boundEnvironmentEpoch: spawnEnvEpoch,
+        pendingAuthRecycle: runtime.knownAuthEpoch > spawnEpoch || runtime.environmentEpoch > spawnEnvEpoch,
       })
       for (const fid of prevForeignIds) {
         runtime.toolBridges.deleteFor(slot.accountKey, fid)

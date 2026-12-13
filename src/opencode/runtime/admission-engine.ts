@@ -126,7 +126,6 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
           hostSessionId,
           allowNeverPromptedFallback: false,
           driftJournalTag: "load",
-          ...(priorOwned.operator?.text === undefined ? {} : { systemPrompt: priorOwned.operator.text }),
         })
         if (restored.kind === "error") {
           throw restored.error

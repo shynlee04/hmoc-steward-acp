@@ -12,6 +12,7 @@ import { persistSettlement, reconcileAmbiguous } from "./binding-recovery"
 import { persistBinding } from "./binding-storage"
 import { isBridgeEnabled } from "./bridge-grants"
 import { retireBridgeLedger, promoteBridgeLedger, bridgeFinishEmit } from "./bridge-turn"
+import { detectForeignCompactionCapability } from "./compaction-sync"
 import { presentForeignError } from "./engine-auth"
 import { TrajectoryAdmissionRefusal } from "./engine-policy"
 import { terminalForeignFailure } from "./engine-session"
@@ -25,6 +26,7 @@ import { hasTurnSideEffects, type TurnSideEffects } from "./quota-failover"
 import { accountKeyOf, mapDelete, mapGet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 import type { Turn } from "./turn-stream"
+import { projectTurnUsage } from "./turn-stream-usage"
 import type { LanguageModelV3FinishReason, LanguageModelV3Usage, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 
 export interface TurnStreamState {
@@ -264,6 +266,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
     emitTurnOutcomeNotes(turnOutcomeNotes, turn.sent.turn, () => streamState.blockSeq++, enqueue)
   }
   if (settledStopReason !== undefined) {
+    if (outcomeValue?.usage !== undefined) streamState.usage = projectTurnUsage(outcomeValue.usage, streamState.usage)
     const disposition: InputDisposition =
       settledStopReason === "cancelled" || streamState.preemptedForSteer || streamState.clientCancelled || turn.retry.signal.aborted
         ? "cancelled"
@@ -281,12 +284,16 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
       }
     }
     const { inputDispositions: _priorDispositions, ...sentBase } = turn.sent
+    const capability = detectForeignCompactionCapability(
+      runtime, turn.sent.foreignSessionID, turn.sent.supportsCompact, turn.sent.compactKind, turn.sent.accountId, true,
+    )
     const acked: OwnedTrajectoryBinding = {
       ...sentBase,
       kind: "owned-trajectory",
       ...(Object.keys(nextDispositions).length === 0 ? {} : { inputDispositions: nextDispositions }),
       phase: "acknowledged",
       foreignAck: { turn: turn.sent.turn, stopReason: settledStopReason },
+      ...(capability.kind === "none" ? {} : { supportsCompact: true, compactKind: capability.kind }),
     }
     await persistSettlement(runtime, turn.key, acked)
     const activeTurn = runtime.ownershipRegistry.activeStateOf(turn.childSessionID)?.activeTurn
@@ -443,7 +450,8 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
     settleHeldFence("released", "errored")
     closeBlocks()
     flushOutcomeNotes()
-    await runtime.switchSupport.recordContextOverflow(settledError, { ...turn, sent: currentSettingsView(turn.sent) })
+    const overflowSlot = runtime.enginePool.slotForForeign(turn.sent.foreignSessionID, accountKeyOf(turn.sent.accountId)) ?? runtime.enginePool.peekSlot(turn.sent.accountId)
+    await runtime.switchSupport.recordContextOverflow(settledError, { ...turn, sent: currentSettingsView(turn.sent) }, { accountId: turn.sent.accountId, boundAuthEpoch: overflowSlot?.boundAuthEpoch ?? runtime.knownAuthEpoch, provenance: turn.session.provenance })
     const presented = await presentForeignError(runtime, settledError, turn.sent.accountId)
     enqueue({ type: "error", error: presented })
     // The host may supersede an errored assistant message on retry —

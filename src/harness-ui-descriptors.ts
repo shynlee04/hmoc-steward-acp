@@ -1,6 +1,6 @@
 import type { ProviderAuthKind, ProviderSummaryView } from "./protocol/provider-rpc"
 
-export type HarnessAuthMethodValue = "oauth-personal" | "oauth-enterprise" | "oauth" | "api-key" | "command" | "external"
+export type HarnessAuthMethodValue = "oauth-personal" | "oauth" | "api-key" | "command" | "external"
 
 export interface HarnessAuthMethodOption {
   readonly value: HarnessAuthMethodValue
@@ -43,14 +43,13 @@ const HARNESS_UI_DESCRIPTORS: Readonly<Record<string, HarnessUiDescriptor>> = {
     defaultAuthKind: "oauth-personal",
     defaultAuthMethod: "oauth-personal",
     authMethodOptions: [
-      { value: "oauth-personal", label: "Google account" },
-      { value: "oauth-enterprise", label: "Gemini Enterprise" },
-      { value: "api-key", label: "Gemini API key" },
-      { value: "command", label: "CLI login command" },
+      { value: "oauth-personal", label: "Google account (Personal or Enterprise)" },
+      { value: "api-key", label: "API key" },
+      { value: "external", label: "Manual / External CLI" },
     ],
-    signInMethodTitle: "Google account / Gemini Enterprise",
+    signInMethodTitle: "Google account (Personal or Enterprise)",
     signInGuidance:
-      "Sign in through OpenCode /connect or Steward-local isolated agy OAuth for Google account and Gemini Enterprise plans. Gemini API key charges per use to your key or Google Cloud project.",
+      "Sign in through OpenCode /connect or Steward-local isolated agy OAuth with a Google account (Personal or Enterprise). Gemini API key charges per use to your key or Google Cloud project.",
     showFromSourceOption: false,
     fallbackAccountLabel: {
       compact: "Google",

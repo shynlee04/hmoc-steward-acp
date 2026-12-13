@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { LanguageModelV3CallOptions, LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { AcpError, type AcpEvents, type PermissionRequestParams, type SessionUpdate, type UpdateMeta } from "../src/acp"
 import type { HarnessEngine, SpawnEngine } from "../src/engine-port"
+import { readArtifactIdentity, resolveCrossOsEnv } from "../src/cross-os-platform"
 import {
   mergeEffectivePermissionRules,
   narrowChildSessionPermissions,
@@ -44,6 +45,7 @@ import { startSessionMcpBridge } from "../src/opencode/mcp-bridge/server"
 import { runSyncedCompaction } from "../src/opencode/runtime/compaction-sync"
 import { buildScopedCoverage } from "../src/opencode/runtime/mode-settings"
 import { runtimeForDriver } from "../src/opencode/runtime/state"
+import { createV1CanonicalClient } from "../src/harnesses/v1-session"
 import { admitOpenCodeHost } from "../src/opencode/plugin"
 import { createOpenCodeSubagentPort } from "../src/delegation/subagent-port"
 import { setupDelegation } from "../src/delegation/server"
@@ -678,7 +680,6 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
             loadSession: async () => ({
               modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
             }),
-            listSessions: async () => ({ sessions: [] }),
             prompt: async () => {
               promptStarted = true
               await new Promise<void>((resolve) => { releaseTurn = resolve })
@@ -813,7 +814,6 @@ describe("ACP-V2-16 Slice 2: asking posture, Copilot allow_all=off, URI mode mat
           modes: { currentModeId: currentMode, availableModes: [{ id: AGENT_URI }, { id: PLAN_URI }] },
           configOptions: makeConfigOptions(),
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async (sid) => {
           calls.push(`session/prompt:${sid}`)
           return { stopReason: "end_turn", text: "ok", thoughts: "" }
@@ -879,7 +879,6 @@ describe("ACP-V2-16 Slice 2: asking posture, Copilot allow_all=off, URI mode mat
         }
       },
       loadSession: async () => ({ modes: { currentModeId: AGENT_URI, availableModes: [{ id: AGENT_URI }] } }),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sid) => { calls.push(`session/prompt:${sid}`); return { stopReason: "end_turn", text: "", thoughts: "" } },
       cancel: async () => {},
       setMode: async () => ({}),
@@ -930,7 +929,6 @@ describe("ACP-V2-16 Slice 2: asking posture, Copilot allow_all=off, URI mode mat
         loadSession: async () => ({
           modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => {
           prompts += 1
           if (prompts === 1) return { stopReason: "end_turn", text: "", thoughts: "" }
@@ -1044,6 +1042,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
 
   const createModeBHarness = (opts: {
     readonly cwd: string
+    readonly crossOsEnv?: ReturnType<typeof resolveCrossOsEnv>
     readonly createChild?: (input: Parameters<NativeForeignChildrenPort["create"]>[0]) => ReturnType<NativeForeignChildrenPort["create"]>
     readonly roleScope?: ((input: { readonly sessionID: string; readonly agentID: string }) => Promise<NativeRoleScope>) | null
     readonly bridge: NativePermissionBridge
@@ -1081,7 +1080,6 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
         loadSession: async () => ({
           modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => {
           prompts += 1
           if (prompts === 1) return { stopReason: "end_turn", text: "", thoughts: "" }
@@ -1098,6 +1096,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
     const driver = createNativeDelegationDriver({
       profile: devinProfile,
       cwd: opts.cwd,
+      crossOsEnv: opts.crossOsEnv,
       storage: memoryStore(),
       sessionParentage: rootParentage,
       spawnEngine,
@@ -1500,7 +1499,6 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
           loadSession: async () => ({
             modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => {
             prompts += 1
             if (prompts === 1) return { stopReason: "end_turn", text: "", thoughts: "" }
@@ -2252,7 +2250,6 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
         loadSession: async () => ({
           modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async (sid, text) => {
           if (text === "/compact") {
             events?.onUpdate?.(sid, { sessionUpdate: "compaction_update", status: "completed", summary: "Compacted summary" }, {})
@@ -2329,7 +2326,6 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
         loadSession: async () => ({
           modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => ({ stopReason: "end_turn", text: "ok", thoughts: "" }),
         cancel: async () => {},
         setMode: async () => ({}),
@@ -2607,6 +2603,44 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     expect(asserts[1]?.["save"]).toBeUndefined()
   })
 
+  test("MCP continuation compares Windows role path rules case-insensitively", async () => {
+    const launches: string[] = []
+    for (const platform of ["linux", "win32"]) {
+      const agent = (id: string, resource: string) => ({
+        id, mode: "subagent" as const, providerID: "devin",
+        permissions: [{ action: "edit", resource, effect: "deny" as const }],
+      })
+      const bridge = await startSessionMcpBridge({
+        parentSessionID: "ses_cross_os",
+        cwd: "C:\\Repo",
+        platform,
+        harnessProviderID: "devin",
+        internalAgent: devinProfile.internalAgent,
+        resolveBridge: () => true,
+        readContinuation: async () => ({ kind: "identified", identity: { parentID: "ses_cross_os", agent: "old-role", model: { providerID: "devin", id: "swe-2" } } }),
+        subagentPort: {
+          listAgents: async () => [agent("old-role", "C:/Repo/LOCKED/*"), agent("new-role", "c:/repo/locked/*")],
+          executeSubagent: async () => {
+            launches.push(platform)
+            return { sessionID: "ses_cross_os_child", status: "completed", output: "ok" }
+          },
+        },
+      })
+      disposers.push(() => bridge.close())
+      const response = await fetch(bridge.url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${bridge.token}`, "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0", id: 1, method: "tools/call",
+          params: { name: "opencode_subagent", arguments: { agent: "new-role", prompt: "continue", sessionID: "ses_cross_os_child" } },
+        }),
+      })
+      const body = await response.text()
+      expect(body).toContain(platform === "win32" ? "ok" : "role-broadened")
+    }
+    expect(launches).toEqual(["win32"])
+  })
+
   test("MCP HTTP tools/call keeps application/json responses 100% pure JSON and emits SSE : keepalive only when Accept: text/event-stream is negotiated", async () => {
     const bridge = await startSessionMcpBridge(
       {
@@ -2673,6 +2707,67 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     expect(dataLine).toBeDefined()
     const ssePayload: unknown = JSON.parse((dataLine ?? "").slice("data: ".length))
     expect(typeof ssePayload === "object" && ssePayload !== null && Reflect.get(ssePayload, "id") === 2).toBe(true)
+
+    for (const version of ["2025-03-26", "2025-06-18"]) {
+      const combined = await fetch(bridge.url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${bridge.token}`,
+          "content-type": "application/json",
+          "mcp-protocol-version": version,
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "opencode_subagent", arguments: { agent: "reviewer", prompt: "hi", background: false } },
+        }),
+      })
+      expect(combined.headers.get("content-type")).toContain("text/event-stream")
+      const body = await combined.text()
+      expect(body).toContain(": keepalive\n\n")
+      expect(body).toContain('event: message\ndata: {"jsonrpc":"2.0","id":3,"result":')
+      expect(body).toContain("mcp-done")
+    }
+  })
+
+  test("an open MCP bridge enforces a live same-provider-auto change on direct calls", async () => {
+    let mode: true | "same-provider-auto" = true
+    const launches: string[] = []
+    let customProvider: string | undefined
+    const bridge = await startSessionMcpBridge({
+      parentSessionID: "ses_mcp_auto",
+      harnessProviderID: "devin",
+      internalAgent: "devin-delegate",
+      resolveBridge: () => mode,
+      subagentPort: {
+        listAgents: async () => [{ id: "reviewer", mode: "subagent", providerID: customProvider }],
+        executeSubagent: async (input) => {
+          launches.push(input.agent)
+          return { sessionID: "ses_child_mcp", status: "completed", output: "mcp-done" }
+        },
+      },
+    })
+    disposers.push(() => bridge.close())
+    const request = async (method: string, params?: object) => {
+      const response = await fetch(bridge.url, {
+        method: "POST",
+        headers: { authorization: `Bearer ${bridge.token}`, accept: "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      })
+      expect(response.status).toBe(200)
+      return response.json()
+    }
+    const params = { name: "opencode_subagent", arguments: { agent: "reviewer", prompt: "review" } }
+    expect(await request("tools/call", params)).toMatchObject({ result: { content: [{ text: expect.stringContaining("mcp-done") }] } })
+    mode = "same-provider-auto"
+    expect(await request("tools/call", params)).toMatchObject({ result: { isError: true } })
+    expect(await request("tools/list")).toMatchObject({ result: { tools: [] } })
+    expect(launches).toEqual(["reviewer"])
+    customProvider = "devin"
+    expect(await request("tools/call", params)).toMatchObject({ result: { content: [{ text: expect.stringContaining("mcp-done") }] } })
+    expect(launches).toEqual(["reviewer", "reviewer"])
   })
 })
 
@@ -2722,7 +2817,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
             availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "normal" }, { id: "plan" }],
           },
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => ({ stopReason: "end_turn", text: "ok", thoughts: "" }),
         cancel: async () => {},
         setMode: async (_sid, modeId) => {
@@ -2839,7 +2933,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
           modes: { currentModeId: copMode, availableModes: [{ id: AGENT_URI }, { id: PLAN_URI }] },
           configOptions: copConfig(),
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => {
           copCalls.push("session/prompt")
           return { stopReason: "end_turn", text: "ok", thoughts: "" }
@@ -2941,7 +3034,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
             loadSession: async () => ({
               modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }, { id: "plan" }] },
             }),
-            listSessions: async () => ({ sessions: [] }),
             prompt: async () => {
               prompts += 1
               if (prompts === 1) return { stopReason: "end_turn", text: "", thoughts: "" }
@@ -3198,7 +3290,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
               modes: { currentModeId: AGENT_URI, availableModes: [{ id: AGENT_URI }] },
               configOptions: initialOptions,
             }),
-            listSessions: async () => ({ sessions: [] }),
             prompt: async () => {
               calls.push("session/prompt")
               return { stopReason: "end_turn", text: "ok", thoughts: "" }
@@ -3292,7 +3383,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
           loadSession: async () => ({
             modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => ({ stopReason: "end_turn", text: "bound", thoughts: "" }),
           cancel: async () => {},
           setMode: async () => ({}),
@@ -3392,7 +3482,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
           loadSession: async () => ({
             modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => ({ stopReason: "end_turn", text: "bound", thoughts: "" }),
           cancel: async () => {},
           setMode: async () => ({}),
@@ -3492,7 +3581,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
           loadSession: async () => ({
             modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async () => {
             prompts += 1
             if (prompts === 1) return { stopReason: "end_turn", text: "", thoughts: "" }
@@ -3620,7 +3708,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         loadSession: async () => ({
           modes: { currentModeId: AGENT_URI, availableModes: [{ id: AGENT_URI }, { id: PLAN_URI }] },
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => ({ stopReason: "end_turn", text: "turn 1 done", thoughts: "" }),
         cancel: async () => {},
         setMode: async () => ({}),
@@ -3667,7 +3754,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
             configOptions: [],
           }
         },
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => {
           calls.push("session/prompt")
           return { stopReason: "end_turn", text: "should not run", thoughts: "" }
@@ -3729,7 +3815,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         loadSession: async () => ({
           modes: { currentModeId: PLAN_URI, availableModes: [{ id: AGENT_URI }, { id: PLAN_URI }] },
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => ({ stopReason: "end_turn", text: "plan 1", thoughts: "" }),
         cancel: async () => {},
         setMode: async () => ({}),
@@ -3760,7 +3845,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
           planCalls.push("session/load")
           return { modes: { currentModeId: PLAN_URI, availableModes: [{ id: AGENT_URI }, { id: PLAN_URI }] } }
         },
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => {
           planCalls.push("session/prompt")
           return { stopReason: "end_turn", text: "plan 2", thoughts: "" }
@@ -3847,7 +3931,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
                 modes: { currentModeId: advertisedMode, availableModes: [{ id: advertisedMode }, { id: PLAN_URI }] },
                 configOptions: [allowAllOption("on")],
               }),
-              listSessions: async () => ({ sessions: [] }),
               prompt: async () => {
                 alive1 = false
                 throw new AcpError(
@@ -3880,7 +3963,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
                 configOptions: mode === "omitted-facet" ? [] : [allowAllOption("on")],
               }
             },
-            listSessions: async () => ({ sessions: [] }),
             prompt: async () => {
               engine2Calls.push("session/prompt")
               engine2AllowAllAtPrompt = engine2AllowAll
@@ -4042,7 +4124,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
                 modes: { currentModeId: AGENT_URI, availableModes: [{ id: AGENT_URI }, { id: PLAN_URI }] },
                 configOptions: makeOptions("gpt-5", "on"),
               }),
-              listSessions: async () => ({ sessions: [] }),
               prompt: async () => {
                 alive1 = false
                 throw AcpError.fromQuotaStopReason("quota_exceeded", copilotWithFailover.dialect)
@@ -4069,7 +4150,6 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
                 configOptions: makeOptions(engine2Model, mode === "omitted-facet" ? undefined : "on"),
               }
             },
-            listSessions: async () => ({ sessions: [] }),
             prompt: async () => {
               engine2Calls.push("session/prompt")
               engine2AllowAllAtPrompt = engine2AllowAll
@@ -4193,5 +4273,216 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
     await Bun.sleep(40)
     releaseHandler?.()
     await bridge.close()
+  })
+
+  test("[CS-TEST-01] injected non-host crossOsEnv governs state permissionFloor, permission-gates, and governed artifact upgrade platform checks", async () => {
+    const storage = memoryStore()
+    let events: AcpEvents | undefined
+    let releasePrompt: (() => void) | undefined
+    let promptStarted = false
+    const winEnv = { platform: "win32" as const, arch: "x64", homeDir: "C:\\Users\\tester", env: {} }
+    const winCwd = "C:\\Work\\Repo"
+    const binDir = tempWorkspace("acp-v2-16-win32-bin-")
+    const binPath = join(binDir, "devin-bin")
+    writeFileSync(binPath, "#!/bin/sh\n")
+    const upperRealpath = realpathSync(binPath).toUpperCase()
+    const pinnedIdentity = {
+      path: binPath,
+      realpath: upperRealpath,
+      sha256: readArtifactIdentity(binPath, []).sha256,
+      dependencies: [] as const,
+    }
+    const servingProvenance = { path: binPath, version: "1.0.0", identity: pinnedIdentity }
+    const askedActions: string[] = []
+    const bridge: NativePermissionBridge = {
+      stage: () => "tok_win32",
+      unstage: () => {},
+      ask: async (input) => {
+        askedActions.push(input.action)
+        return { kind: "decided", id: input.id, effect: "allow", reply: "once", source: "user" }
+      },
+    }
+    let turnCount = 0
+    let newSessionSeq = 0
+    const driver = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd: winCwd,
+      crossOsEnv: winEnv,
+      storage,
+      sessionParentage: rootParentage,
+      permissionBridge: bridge,
+      harnessPolicyEvidence: {
+        harness: "devin",
+        acpBinary: pinnedIdentity,
+        evidence: "test win32 governed identity",
+      },
+      prepareEngine: () => ({
+        acpBinaryProvenance: servingProvenance,
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        foreignCoverage: { channels: [], notes: [] },
+        spawn: async () => { throw new Error("openSession used") },
+      }),
+      openSession: async (input) => {
+        events = input.events
+        const engine: HarnessEngine = {
+          alive: true,
+          newSession: async () => ({
+            sessionId: `foreign-win32-${++newSessionSeq}`,
+            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] },
+          }),
+          loadSession: async () => ({
+            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] },
+          }),
+          prompt: async () => {
+            turnCount += 1
+            if (turnCount === 1) return { stopReason: "end_turn", text: "upgraded", thoughts: "" }
+            promptStarted = true
+            await new Promise<void>((resolve) => { releasePrompt = resolve })
+            return { stopReason: "end_turn", text: "checked", thoughts: "" }
+          },
+          cancel: async () => { releasePrompt?.() },
+          setMode: async () => ({}),
+          setConfigOption: async () => ({}),
+          close: async () => { releasePrompt?.() },
+        }
+        const client = createV1CanonicalClient(engine, "devin")
+        return {
+          client,
+          alive: true,
+          provenance: servingProvenance,
+          capabilities: {
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+            initialized: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+          },
+          close: () => client.close(),
+        }
+      },
+      spawnEngine: async () => { throw new Error("openSession should be used") },
+      roleScope: async () => ({
+        kind: "resolved",
+        agent: "build",
+        rules: [{ action: "*", resource: "*", effect: "allow" }],
+      }),
+    })
+    drivers.push(driver)
+
+    const runtime = runtimeForDriver(driver)!
+    expect(runtime.permissionFloor.platform).toBe("win32")
+
+    // Pre-seed a binding pinned with uppercase realpath; on POSIX host, resolveCrossOsEnv().platform
+    // would refuse as path-swap against realpathSync(binPath); injected win32 folds case -> unchanged.
+    await storage.set("root-bindings/ses_win32_upgrade", {
+      kind: "owned-trajectory",
+      version: 1,
+      harness: "devin",
+      childSessionID: "ses_win32_upgrade",
+      foreignSessionID: "foreign-win32-pinned",
+      turn: 1,
+      phase: "acknowledged",
+      digest: "d0",
+      consumedInputs: [],
+      foreignAck: { turn: 1, stopReason: "end_turn" },
+      harnessPolicy: { harness: "devin", acpBinary: pinnedIdentity, version: "1.0.0" },
+    })
+
+    const upgraded = await collectStream(
+      (await driver.doStream(primaryCall(devinProfile, "ses_win32_upgrade", [userMsg("hello")], "build"))).stream,
+    )
+    expect(upgraded.error).toBeUndefined()
+
+    // Second driver exercises permission-gates.ts under injected win32 crossOsEnv
+    let includeUppercaseEnvDeny = false
+    const gatesDriver = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd: winCwd,
+      crossOsEnv: winEnv,
+      storage: memoryStore(),
+      sessionParentage: rootParentage,
+      permissionBridge: bridge,
+      spawnEngine: async (input) => {
+        events = input.events
+        return {
+          alive: true,
+          newSession: async () => ({
+            sessionId: "foreign-win32-gates",
+            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] },
+          }),
+          loadSession: async () => ({
+            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] },
+          }),
+          prompt: async () => {
+            promptStarted = true
+            await new Promise<void>((resolve) => { releasePrompt = resolve })
+            return { stopReason: "end_turn", text: "checked", thoughts: "" }
+          },
+          cancel: async () => { releasePrompt?.() },
+          setMode: async () => ({}),
+          setConfigOption: async () => ({}),
+          close: async () => { releasePrompt?.() },
+        }
+      },
+      roleScope: async () => ({
+        kind: "resolved",
+        agent: "build",
+        rules: includeUppercaseEnvDeny
+          ? [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "read", resource: "*.ENV", effect: "deny" },
+            ]
+          : [{ action: "*", resource: "*", effect: "allow" }],
+      }),
+    })
+    drivers.push(gatesDriver)
+    const gatesRuntime = runtimeForDriver(gatesDriver)!
+    expect(gatesRuntime.permissionFloor.platform).toBe("win32")
+    await gatesRuntime.granularDenies.record({
+      harnessId: "devin",
+      projectRoot: winCwd,
+      action: "read",
+      resource: "secret.env",
+    })
+
+    const active = await gatesDriver.doStream(
+      primaryCall(devinProfile, "ses_win32_gates", [userMsg("check permissions")], "build"),
+    )
+    const activeDone = collectStream(active.stream)
+    for (let i = 0; i < 100 && !promptStarted; i += 1) await Bun.sleep(5)
+    expect(promptStarted).toBe(true)
+
+    // Win32 case-insensitive workspace path inside C:\Work\Repo emits only `read` (no `external_directory` gate)
+    askedActions.length = 0
+    const insideWinPath: PermissionRequestParams = {
+      sessionId: "foreign-win32-gates",
+      toolCall: { toolCallId: "tc_win_ok", kind: "read", title: "Read", rawInput: { path: "c:\\work\\repo\\src\\app.ts" } },
+      options: ALLOW_OPTIONS,
+    }
+    expect(await events!.onPermission!(insideWinPath)).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    expect(askedActions).toEqual(["read"])
+
+    // Without matching host deny rule, exact granular deny cancels immediately without asking
+    askedActions.length = 0
+    const deniedWinPath: PermissionRequestParams = {
+      sessionId: "foreign-win32-gates",
+      toolCall: { toolCallId: "tc_win_deny", kind: "read", title: "Read", rawInput: { path: "c:\\work\\repo\\secret.env" } },
+      options: ALLOW_OPTIONS,
+    }
+    expect(await events!.onPermission!(deniedWinPath)).toEqual({ outcome: "selected", optionId: "perm-reject" })
+    expect(askedActions).toEqual([])
+
+    // With uppercase `*.ENV` host deny rule, injected win32 platform folds case in evaluateGranularDenyPrecedence
+    // so host-deny takes precedence over granular-deny (on POSIX host it would miss `*.ENV` and stay cancelled).
+    includeUppercaseEnvDeny = true
+    askedActions.length = 0
+    const hostPrecedenceWinPath: PermissionRequestParams = {
+      sessionId: "foreign-win32-gates",
+      toolCall: { toolCallId: "tc_win_host_prec", kind: "read", title: "Read", rawInput: { path: "c:\\work\\repo\\secret.env" } },
+      options: ALLOW_OPTIONS,
+    }
+    expect(await events!.onPermission!(hostPrecedenceWinPath)).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
+    expect(askedActions).toEqual(["read"])
+
+    releasePrompt?.()
+    const finished = await activeDone
+    expect(finished.error).toBeUndefined()
   })
 })

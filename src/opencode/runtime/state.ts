@@ -1,8 +1,8 @@
 import type { AvailableCommand, LoadSessionResult, PromptOutcome, SessionUpdate, UpdateMeta } from "../../acp"
-import { type ForeignSessionCatalog, catalogEvidenceKey, extractOptionCatalogMetadata, findCatalogFacet } from "../../acp-session-core"
+import { type ForeignSessionCatalog, catalogEvidenceKey } from "../../acp-session-core"
 import { currentSettingsView, isOwnedTrajectoryBinding } from "../../core/native-binding"
 import type { ForeignCurrentClaim, ContinuationDriftVerdict } from "../../continuation-provenance"
-import { resolveCrossOsEnv, type ArtifactIdentity } from "../../cross-os-platform"
+import { resolveCrossOsEnv, type ArtifactIdentity, type CrossOsEnv } from "../../cross-os-platform"
 import type { ConfigWriteContext } from "../../core/harness-session"
 import type { EngineFsTakeoverEvidence } from "../../engine-launch"
 import type { SessionBridge } from "../../core/session-bridge"
@@ -64,6 +64,7 @@ export class ProviderRuntime {
   private _attached = new Set<string>()
   readonly enginePool: WorkspaceEnginePool
   knownAuthEpoch = 0
+  environmentEpoch = 0
   readonly admissionAccountIds = new Map<string, string | undefined>()
   readonly authEpochListeners = new Set<(harnessId: string, authEpoch: number) => void | Promise<void>>()
   readonly sinks = new AccountPartitionedMap<(update: SessionUpdate, meta: UpdateMeta, projection?: ToolProjection) => void>()
@@ -121,13 +122,13 @@ export class ProviderRuntime {
   readonly settledAsks = new AccountPartitionedMap<{ readonly foreignSessionID: string; readonly turnId: string; readonly toolCall: string; readonly reply: "once" | "always" | "reject"; readonly detail?: NativeOutcomeDetail; readonly identity: string }>()
   readonly hostDecidedToolCalls = new Map<string, Set<string>>()
   readonly journaledReachability = new Map<string, Set<string>>()
-  readonly crossOsEnv = resolveCrossOsEnv()
+  readonly crossOsEnv: CrossOsEnv
   readonly noteCollectors = new AccountPartitionedMap<(detail: NativeOutcomeDetail) => void>()
   readonly notedAsks = new Set<string>()
   readonly activeStreams = new Set<() => Promise<void>>()
   readonly admissionPreempters = new Map<string, () => Promise<void>>()
   readonly deletedSessions = new Set<string>()
-  readonly publishedContextLimits = new Map<string, number>()
+  readonly publishedContextLimits = new AccountPartitionedMap<number>()
   readonly foreignCommands = new AccountPartitionedMap<readonly AvailableCommand[]>()
   readonly compactionWaiters = new AccountPartitionedMap<CompactionWaiter>()
   readonly compactionLocks = new AccountPartitionedMap<Promise<void>>()
@@ -163,6 +164,7 @@ export class ProviderRuntime {
     overrides?: { readonly ownershipRegistry?: SessionOwnershipRegistry },
   ) {
     this.options = options
+    this.crossOsEnv = options.crossOsEnv ?? resolveCrossOsEnv()
     this.enginePool = createWorkspaceEnginePool(options.cwd, this._attached)
     this.ownershipRegistry = overrides?.ownershipRegistry ?? createSessionOwnershipRegistry()
     this.foreignReplayChannels = createForeignSubagentReplayRegistry({
@@ -209,7 +211,7 @@ export class ProviderRuntime {
         }
       },
     }
-    this.permissionFloor = foreignPermissionFloor(this.options.cwd)
+    this.permissionFloor = foreignPermissionFloor(this.options.cwd, this.crossOsEnv.platform)
     this.granularDenies =
       this.options.granularDenyStore ??
       createGranularDenyKvStore(this.options.storage, { platform: this.crossOsEnv.platform })
@@ -220,13 +222,25 @@ export class ProviderRuntime {
       evidenceKey: this.evidenceKey,
       storage: options.storage,
       journal: (entry) => journal(this, entry),
-      live: () => ({
-        running: this.session !== undefined,
-        acpBinaryProvenance: this.session?.provenance,
-        boundAuthEpoch: this.boundAuthEpoch,
-        knownAuthEpoch: this.knownAuthEpoch,
-        boundAccountId: this.boundAccountId,
-      }),
+      live: (accountId) => {
+        if (accountId === undefined) {
+          return {
+            running: this.session !== undefined,
+            acpBinaryProvenance: this.session?.provenance,
+            boundAuthEpoch: this.boundAuthEpoch,
+            knownAuthEpoch: this.knownAuthEpoch,
+            boundAccountId: this.boundAccountId,
+          }
+        }
+        const slot = this.enginePool.peekSlot(accountId)
+        return {
+          running: slot?.session !== undefined,
+          acpBinaryProvenance: slot?.session?.provenance,
+          boundAuthEpoch: slot?.boundAuthEpoch ?? this.knownAuthEpoch,
+          knownAuthEpoch: this.knownAuthEpoch,
+          boundAccountId: slot?.accountId ?? accountId,
+        }
+      },
       sessionCatalogs: this.sessionCatalogs,
       sessionCatalogFor: (foreignSessionID, accountId) => this.sessionCatalogs.getFor(accountId, foreignSessionID),
       writeEvidenceRow: (row) => writeEvidenceRow(this, row),
@@ -351,10 +365,6 @@ export const resolveCatalogDefaultEffort = (
   const scoped = owned !== undefined
   const accountId = owned?.accountId
   const catalog = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)
-  const modelOption = findCatalogFacet(catalog?.rawConfigOptions, "model")
-  const modelCatalog = modelOption === undefined ? undefined : extractOptionCatalogMetadata(modelOption)
-  const rowDefault = modelCatalog?.rows.find((row) => row.key === effectiveModel)?.defaultEffort
-  if (rowDefault !== undefined) return rowDefault
 
   const recordedDefault = mapGet(runtime.modelDefaultEfforts, foreignSessionID, accountId, scoped)?.get(effectiveModel)
   if (recordedDefault !== undefined) return recordedDefault

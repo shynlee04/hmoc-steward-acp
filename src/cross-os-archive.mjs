@@ -570,35 +570,6 @@ export const extractFixedTarGzMembers = (archiveBytes, names, limits = {}) => {
   return out
 }
 
-// ---- Lexical workspace cwd semantics (DSH-19, REQ-DS-10/11) ----
-// Windows drive and UNC spellings fold case and slash direction; POSIX paths
-// keep their exact case and a lone `/` stays the absolute root.
-const WINDOWS_ABSOLUTE_CWD = /^(?:[a-zA-Z]:[\\/]|\\\\[^\\]|\/\/[^/])/
-const WINDOWS_DRIVE_ROOT = /^[a-z]:\/+$/
-
-export const isLocalWorkspaceCwd = (value) => {
-  if (typeof value !== "string") return false
-  const trimmed = value.trim()
-  if (trimmed === "") return false
-  return trimmed.startsWith("/") || trimmed.startsWith("~") || /^\\\\[^\\]/.test(trimmed) || /^[a-zA-Z]:[\\/]/.test(trimmed)
-}
-
-export const normalizeWorkspaceCwd = (value) => {
-  const trimmed = value.trim()
-  if (WINDOWS_ABSOLUTE_CWD.test(trimmed)) {
-    const slashed = trimmed.replace(/\\/g, "/").toLowerCase()
-    if (WINDOWS_DRIVE_ROOT.test(slashed)) return `${slashed.slice(0, 2)}/`
-    return slashed.replace(/\/+$/, "")
-  }
-  const stripped = trimmed.replace(/\/+$/, "")
-  return stripped === "" && trimmed.startsWith("/") ? "/" : stripped
-}
-
-export const sameWorkspaceCwd = (candidate, activeCwd) => {
-  if (!isLocalWorkspaceCwd(candidate) || !isLocalWorkspaceCwd(activeCwd)) return false
-  return normalizeWorkspaceCwd(candidate) === normalizeWorkspaceCwd(activeCwd)
-}
-
 const plistString = (text, key) => {
   const match = new RegExp(`<key>\\s*${key}\\s*</key>\\s*<string>\\s*([^<]*)\\s*</string>`).exec(text)
   return match === null ? null : match[1].trim() || null

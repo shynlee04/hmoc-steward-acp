@@ -4,6 +4,7 @@ import { dirname, join, normalize, relative } from "node:path"
 import ts from "typescript"
 
 const ROOT = join(import.meta.dirname, "..")
+const IS_PRIVATE_CHECKOUT = existsSync(join(ROOT, ".publicignore"))
 const REQUIRED = [
   "src/core/permission-narrowing.ts",
   "src/core/permission-policy.ts",
@@ -17,8 +18,11 @@ const REQUIRED = [
   "src/opencode/workspace-guard.ts",
   "src/opencode/provider-adapter.ts",
   "src/protocol/permission.ts",
+] as const
+const PREVIEW_PROTOCOL_REQUIRED = [
   "src/protocol/v1-permission.ts",
   "src/protocol/v2-permission.ts",
+  "src/protocol/v2-transport.ts",
 ] as const
 
 const sourceFiles = (dir: string): string[] => {
@@ -434,6 +438,11 @@ const testEscapeHatches = (source: string, rel = "candidate.ts"): TestEscapeHatc
 describe("Phase 3 module boundaries", () => {
   test("every required canonical cutover owner exists", () => {
     for (const rel of REQUIRED) expect({ rel, exists: existsSync(join(ROOT, rel)) }).toEqual({ rel, exists: true })
+    if (IS_PRIVATE_CHECKOUT) {
+      for (const rel of PREVIEW_PROTOCOL_REQUIRED) {
+        expect({ rel, exists: existsSync(join(ROOT, rel)) }).toEqual({ rel, exists: true })
+      }
+    }
   })
 
   test("legacy native-delegation monolith is deleted and no active src file exceeds 1000 LOC", () => {
@@ -549,13 +558,21 @@ describe("Phase 3 module boundaries", () => {
 
   test("index.ts runtime import graph never reaches v2-transport or dev-only @agentclientprotocol/sdk", () => {
     expect(findRuntimeV2SdkReaches(ROOT, "index.ts")).toEqual([])
-    const planted = findRuntimeV2SdkReaches(ROOT, "index.ts", (rel) =>
+    const plantedSdk = findRuntimeV2SdkReaches(ROOT, "index.ts", (rel) =>
       rel === "src/harnesses/v1-session.ts"
-        ? `${readFileSync(join(ROOT, rel), "utf8")}\nimport { V2TransportError as _E } from "../protocol/v2-transport"\nvoid _E\n`
+        ? `${readFileSync(join(ROOT, rel), "utf8")}\nimport { ClientSideConnection as _C } from "@agentclientprotocol/sdk/experimental/v2"\nvoid _C\n`
         : readFileSync(join(ROOT, rel), "utf8"),
     )
-    expect(planted).toContain("src/harnesses/v1-session.ts->src/protocol/v2-transport.ts")
-    expect(planted).toContain("src/protocol/v2-transport.ts->@agentclientprotocol/sdk/experimental/v2")
+    expect(plantedSdk).toContain("src/harnesses/v1-session.ts->@agentclientprotocol/sdk/experimental/v2")
+    if (IS_PRIVATE_CHECKOUT) {
+      const planted = findRuntimeV2SdkReaches(ROOT, "index.ts", (rel) =>
+        rel === "src/harnesses/v1-session.ts"
+          ? `${readFileSync(join(ROOT, rel), "utf8")}\nimport { V2TransportError as _E } from "../protocol/v2-transport"\nvoid _E\n`
+          : readFileSync(join(ROOT, rel), "utf8"),
+      )
+      expect(planted).toContain("src/harnesses/v1-session.ts->src/protocol/v2-transport.ts")
+      expect(planted).toContain("src/protocol/v2-transport.ts->@agentclientprotocol/sdk/experimental/v2")
+    }
   })
 
   test("src/opencode never uses synchronous node:fs primitives on dispatch paths", () => {

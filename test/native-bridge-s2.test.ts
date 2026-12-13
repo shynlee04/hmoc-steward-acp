@@ -34,7 +34,7 @@ const catalog = (): BridgeCatalog => ({
   profiles: [
     { id: "devin", provider: "devin-native", internalAgent: "devin-delegate", modelFamilies: [] },
     { id: "antigravity", provider: "antigravity-native", internalAgent: "antigravity-delegate", modelFamilies: [] },
-    { id: "freebuff", provider: "freebuff-native", internalAgent: "freebuff-delegate", modelFamilies: [] },
+    { id: "claude-acp", provider: "claude-acp", internalAgent: "claude-acp-delegate", modelFamilies: [] },
   ] as unknown as BridgeCatalog["profiles"],
   agents: [{ id: "researcher", mode: "subagent" }],
   models: [{ providerID: "anthropic", id: "claude-sonnet-4", enabled: true }],
@@ -52,7 +52,7 @@ const index = (owners: Record<string, string> = { N1: "ses_parent", N2: "ses_par
 const grantRecord = (overrides: Record<string, unknown> = {}) => ({
   enabled: true,
   nonce: "N1",
-  allowedTargets: ["self", "devin", "antigravity", "freebuff", "agent:researcher"],
+  allowedTargets: ["self", "devin", "antigravity", "claude-acp", "agent:researcher"],
   selection: "devin-native/swe-2#max",
   ...overrides,
 })

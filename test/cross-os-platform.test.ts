@@ -1005,35 +1005,6 @@ describe("cross-os-platform: declaration/implementation parity (S-11)", () => {
   })
 })
 
-describe("cross-os-platform: lexical workspace cwd primitive (DSH-19)", () => {
-  test("trim and trailing-slash runs fold on non-roots, '/' preserves verbatim, '~' stays literal, distinct roots refuse, non-local spellings never alias", async () => {
-    const { isLocalWorkspaceCwd, normalizeWorkspaceCwd, sameWorkspaceCwd } = await import("../src/cross-os-platform")
-    for (const [candidate, active, expected] of [
-      ["/repo", "/repo", true],
-      ["/repo/", "/repo", true],
-      ["/repo//", " /repo/ ", true],
-      ["/", "/", true],
-      ["/", "", false],
-      ["", "/", false],
-      ["/repo", "/other", false],
-      ["/repo", "/repo/sub", false],
-      ["~/repo", "~/repo/", true],
-      ["~/repo", "/repo", false],
-      ["repo", "/repo", false],
-      ["vendor-project-id", "/repo", false],
-      ["C:/work/repo", "C:/work/repo/", true],
-    ] as const) {
-      expect(sameWorkspaceCwd(candidate, active)).toBe(expected)
-    }
-    expect(normalizeWorkspaceCwd("/")).toBe("/")
-    expect(normalizeWorkspaceCwd("  /repo//  ")).toBe("/repo")
-    expect(normalizeWorkspaceCwd("~/repo/")).toBe("~/repo")
-    expect(isLocalWorkspaceCwd(undefined)).toBe(false)
-    expect(isLocalWorkspaceCwd("  ")).toBe(false)
-    expect(isLocalWorkspaceCwd("relative/dir")).toBe(false)
-  })
-})
-
 // SET-24/F11 repair (set-24-r1 MAJOR-1): the default runner itself, driven
 // through real fake executables — no injected `spawn` double. The timeout
 // SIGKILL, the 64 KiB stdout cap and the exit/failure mapping are proved by

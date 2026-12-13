@@ -3,7 +3,6 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Acp, devinDialect, type PermissionRequestParams, type SessionUpdate } from "../src/acp"
-import { platformOfTarget, SUPPORTED_TARGETS } from "../src/cross-os-platform"
 import { prepareProfileEngine } from "../src/engine-launch"
 import type { HarnessEngine } from "../src/engine-port"
 import { claudeAcpProfile, cursorProfile, devinProfile, githubCopilotProfile } from "../src/harness-profile"
@@ -62,113 +61,12 @@ async function spawnFake(path: string, options: { scenario?: string; env?: Recor
   return acp
 }
 
-// A generated replay transcript drives session/list rounds the scripted fake
-// cannot (it is hardcoded to two pages): each "send" line opens a method-keyed
-// round consumed in file order, and the paired "recv" line is its verbatim
-// response (fake-acp.ts loadReplay/replayRound).
-const writeListTranscript = (path: string, pages: ReadonlyArray<{ rows: Record<string, unknown>[]; nextCursor?: string }>): void => {
-  const lines: string[] = []
-  pages.forEach((page, i) => {
-    const cursor = i === 0 ? {} : { cursor: `pg-${i + 1}` }
-    lines.push(JSON.stringify({ direction: "send", msg: { jsonrpc: "2.0", id: i + 1, method: "session/list", params: cursor } }))
-    const result: Record<string, unknown> = { sessions: page.rows }
-    if (page.nextCursor !== undefined) result.nextCursor = page.nextCursor
-    lines.push(JSON.stringify({ direction: "recv", msg: { jsonrpc: "2.0", id: i + 1, result } }))
-  })
-  writeFileSync(path, `${lines.join("\n")}\n`)
-}
-
-const pageRow = (id: string): Record<string, unknown> => ({
-  sessionId: id,
-  title: id,
-  cwd: "/w",
-  updatedAt: "2026-10-01T00:00:00+00:00",
-})
-
 afterEach(async () => {
   for (const acp of clients.splice(0)) await acp.close().catch(() => {})
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
 describe("Acp session wire scaffold (REQ-PICK-01 wire half)", () => {
-  test("session/list follows nextCursor to the terminal page — unioned descriptors, no _meta survives", async () => {
-    const log = join(tempDir(), "wire.ndjson")
-    const acp = await spawnFake(log, { scenario: "sessions" })
-    const result = await acp.listSessions()
-
-    // The fake serves two finite pages: a bare-{} first request, then one
-    // cursor follow — the walk terminates when page two carries no cursor.
-    const listFrames = sentFrames(log).filter((f) => f.msg!.method === "session/list")
-    expect(listFrames).toHaveLength(2)
-    expect(listFrames[0]!.msg!.params).toEqual({})
-    expect(listFrames[1]!.msg!.params).toEqual({ cursor: "cursor-page-2" })
-
-    expect(result.sessions.length).toBe(6)
-    for (const descriptor of result.sessions) {
-      expect("_meta" in descriptor).toBe(false)
-      expect(typeof descriptor.sessionId).toBe("string")
-      expect(descriptor.sessionId.length).toBeGreaterThan(0)
-    }
-    // Page two carried no cursor — nothing unfollowed remains.
-    expect(result.nextCursor).toBeUndefined()
-    // Rows from both halves of the scripted list made the union.
-    const ids = result.sessions.map((d) => d.sessionId)
-    expect(ids).toContain("repeated-plane")
-    expect(ids).toContain("warped-sundial")
-  })
-
-  test("a server echoing an already-offered cursor rejects the walk — no third request", async () => {
-    const log = join(tempDir(), "wire.ndjson")
-    const acp = await spawnFake(log, { scenario: "sessions", env: { FAKE_ACP_LIST_LOOP: "1" } })
-    // A cyclic cursor is a protocol violation, not a partial success: the
-    // walk fails visibly instead of returning six rows as if complete.
-    await expect(acp.listSessions()).rejects.toThrow(/cursor/)
-    const listFrames = sentFrames(log).filter((f) => f.msg!.method === "session/list")
-    expect(listFrames).toHaveLength(2)
-  })
-
-  test("descriptor translation: empty title stays empty, missing cwd undefined, unparsable updatedAt raw, lock fields typed (E21/E22)", async () => {
-    const log = join(tempDir(), "wire.ndjson")
-    const acp = await spawnFake(log, { scenario: "sessions" })
-    const result = await acp.listSessions()
-    const byId = new Map(result.sessions.map((d) => [d.sessionId, d]))
-
-    const emptyTitle = byId.get("quiet-badger")
-    expect(emptyTitle?.title).toBe("")
-
-    const noCwd = byId.get("homeless-fern")
-    expect(noCwd?.cwd).toBeUndefined()
-    expect(noCwd?.requestingTabId).toBe("new-1790806213192-t6i9eofix")
-
-    const mangledClock = byId.get("warped-sundial")
-    expect(mangledClock?.updatedAt).toBe("not-a-timestamp")
-
-    const locked = byId.get("repeated-plane")
-    expect(locked?.isLocked).toBe(true)
-    expect(locked?.lockHolderPid).toBe(95393)
-    expect(locked?.createdAt).toBe("2026-09-30T16:19:10.000Z")
-
-    const unlocked = byId.get("cherry-random")
-    expect(unlocked?.isLocked).toBe(false)
-    expect(unlocked?.lockHolderPid).toBeUndefined()
-  })
-
-  test("FAKE_ACP_SESSIONS file overrides the scripted page", async () => {
-    const dir = tempDir()
-    const log = join(dir, "wire.ndjson")
-    const page = join(dir, "sessions.json")
-    writeFileSync(
-      page,
-      JSON.stringify([
-        { sessionId: "env-driven", cwd: "/tmp/env", title: "From the env file", updatedAt: "2026-10-02T00:00:00+00:00" },
-      ]),
-    )
-    const acp = await spawnFake(log, { scenario: "sessions", env: { FAKE_ACP_SESSIONS: page } })
-    const result = await acp.listSessions()
-    expect(result.sessions.map((d) => d.sessionId)).toEqual(["env-driven"])
-    expect(result.sessions[0]!.isLocked).toBe(false)
-  })
-
   test("session/load sends {sessionId, cwd, mcpServers:[]} and the replay arrives tagged to the request id before the response", async () => {
     const log = join(tempDir(), "wire.ndjson")
     const acp = await spawnFake(log, { scenario: "sessions" })
@@ -218,59 +116,6 @@ describe("Acp session wire scaffold (REQ-PICK-01 wire half)", () => {
 })
 
 describe("session-management wire repairs", () => {
-  test("session/list follows every genuine page — 12 pages unioned in wire order, no cap", async () => {
-    const dir = tempDir()
-    const log = join(dir, "wire.ndjson")
-    const transcript = join(dir, "replay.ndjson")
-    writeListTranscript(
-      transcript,
-      Array.from({ length: 12 }, (_, i) => ({
-        rows: [pageRow(`sess-p${i + 1}`)],
-        nextCursor: i < 11 ? `pg-${i + 2}` : undefined,
-      })),
-    )
-    const acp = await spawnFake(log, { scenario: `replay:${transcript}` })
-    const result = await acp.listSessions()
-
-    // Independently expected: all twelve real ids in wire order.
-    expect(result.sessions.map((d) => d.sessionId)).toEqual(
-      Array.from({ length: 12 }, (_, i) => `sess-p${i + 1}`),
-    )
-    expect(result.nextCursor).toBeUndefined()
-    const listFrames = sentFrames(log).filter((f) => f.msg!.method === "session/list")
-    expect(listFrames).toHaveLength(12)
-    expect(listFrames.map((f) => f.msg!.params)).toEqual(
-      [{}, ...Array.from({ length: 11 }, (_, i) => ({ cursor: `pg-${i + 2}` }))],
-    )
-  })
-
-  test("an empty intermediate page carrying a cursor still follows it", async () => {
-    const dir = tempDir()
-    const log = join(dir, "wire.ndjson")
-    const transcript = join(dir, "replay.ndjson")
-    writeListTranscript(transcript, [
-      { rows: [pageRow("early-a"), pageRow("early-b")], nextCursor: "pg-2" },
-      { rows: [], nextCursor: "pg-3" },
-      { rows: [pageRow("late-c")] },
-    ])
-    const acp = await spawnFake(log, { scenario: `replay:${transcript}` })
-    const result = await acp.listSessions()
-    expect(result.sessions.map((d) => d.sessionId)).toEqual(["early-a", "early-b", "late-c"])
-  })
-
-  test("the whole page walk shares one requestTimeoutMs budget — slow pages exhaust it", async () => {
-    const log = join(tempDir(), "wire.ndjson")
-    const acp = await spawnFake(log, {
-      scenario: "sessions",
-      requestTimeoutMs: 400,
-      env: { FAKE_ACP_LIST_DELAY_MS: "300" },
-    })
-    // Page one lands at ~300 ms of the 400 ms budget; page two's remaining
-    // ~100 ms slice cannot cover another 300 ms delay — the walk rejects with
-    // the same deadline error rather than granting each page a fresh budget.
-    await expect(acp.listSessions()).rejects.toThrow("devin acp timed out on session/list")
-  })
-
   test("session/cancel fires only for an owned in-flight prompt — never idle, wrong-session, pre-dispatch, or twice", async () => {
     const log = join(tempDir(), "wire.ndjson")
     const acp = await spawnFake(log, { scenario: "basic", env: { FAKE_ACP_DELAY_MS: "120" } })
@@ -311,101 +156,6 @@ describe("session-management wire repairs", () => {
     const cancels = sentFrames(log).filter((f) => f.msg!.method === "session/cancel")
     expect(cancels).toHaveLength(1)
   })
-})
-
-describe("MH-52 cwd-scoped session/list (decision 134)", () => {
-  // CS-TEST-02: the scoped public seam runs on every supported target
-  // tuple's cwd spellings — the shared lexical primitive is
-  // target-invariant, so these are honest fixture spellings of ONE
-  // semantics (POSIX rooted vs win32 drive-letter), NOT per-OS runtime
-  // evidence for each target.
-  for (const target of SUPPORTED_TARGETS) {
-    const win = platformOfTarget(target) === "win32"
-    const workspace = win ? "C:/work/lane-workspace" : "/work/lane-workspace"
-    const foreign = win ? "D:/srv/other" : "/srv/other"
-    const row = (id: string, cwd?: string): Record<string, unknown> => ({
-      sessionId: id,
-      title: id,
-      ...(cwd === undefined ? {} : { cwd }),
-      updatedAt: "2026-10-01T00:00:00+00:00",
-    })
-
-    test(`${target}: a scoped call sends its cwd on every wire page and keeps only rows that prove the workspace`, async () => {
-      const dir = tempDir()
-      const log = join(dir, "wire.ndjson")
-      const transcript = join(dir, "replay.ndjson")
-      // The fake ignores params on the served page — a vendor that honors
-      // no wire scope still has every out-of-scope row dropped client-side.
-      writeListTranscript(transcript, [
-        { rows: [row("in-scope-a", workspace), row("foreign", foreign), row("cwd-less")], nextCursor: "pg-2" },
-        { rows: [row("vendor-token", "proj-8823"), row("sibling", `${workspace}-sibling`), row("in-scope-b", `${workspace}/`)], nextCursor: "pg-3" },
-        // win32 leg: the backslash spelling names the same directory after
-        // lexical separator/case folding, while the `..` row stays
-        // under-inclusive.
-        { rows: [row("dotdot", `${workspace}/x/..`), ...(win ? [row("backslash", "C:\\work\\lane-workspace")] : [])] },
-      ])
-      const acp = await spawnFake(log, { scenario: `replay:${transcript}` })
-
-      const scoped = await acp.listSessions(workspace)
-      // Fail-closed per page through the shared lexical primitive: exact and
-      // trailing-slash spellings prove the workspace; foreign, cwd-less,
-      // vendor-token, sibling, `..` and foreign-drive spellings never do.
-      // Survivors keep their recorded cwd verbatim.
-      expect(scoped.sessions.map((d) => [d.sessionId, d.cwd])).toEqual([
-        ["in-scope-a", workspace],
-        ["in-scope-b", `${workspace}/`],
-        ...(win ? [["backslash", "C:\\work\\lane-workspace"]] : []),
-      ])
-      const scopedCalls = sentFrames(log).filter((f) => f.msg!.method === "session/list")
-      expect(scopedCalls.map((f) => f.msg!.params)).toEqual([
-        { cwd: workspace },
-        { cwd: workspace, cursor: "pg-2" },
-        { cwd: workspace, cursor: "pg-3" },
-      ])
-
-      // Control leg — the same store under a cwd-less call stays the
-      // unscoped verbatim walk the Devin picker's Other-workspaces section
-      // needs: no cwd param, every row preserved (also the
-      // served-but-dropped proof — the rejected rows really were on the
-      // wire). A fresh client replays the same transcript (method-keyed
-      // rounds are consumed once per spawn).
-      const unscopedClient = await spawnFake(log, { scenario: `replay:${transcript}` })
-      const unscoped = await unscopedClient.listSessions()
-      expect(unscoped.sessions.map((d) => d.sessionId)).toEqual([
-        "in-scope-a",
-        "foreign",
-        "cwd-less",
-        "vendor-token",
-        "sibling",
-        "in-scope-b",
-        "dotdot",
-        ...(win ? ["backslash"] : []),
-      ])
-      const allCalls = sentFrames(log).filter((f) => f.msg!.method === "session/list")
-      expect(allCalls.slice(3).map((f) => f.msg!.params)).toEqual([{}, { cursor: "pg-2" }, { cursor: "pg-3" }])
-    })
-
-    test(`${target}: a filtered foreign row never reserves its sessionId — the in-scope same-id descriptor still lands`, async () => {
-      const dir = tempDir()
-      const log = join(dir, "wire.ndjson")
-      const transcript = join(dir, "replay.ndjson")
-      writeListTranscript(transcript, [
-        { rows: [{ sessionId: "dup", title: "foreign dup", cwd: foreign, updatedAt: "2026-10-01T00:00:00+00:00" }], nextCursor: "pg-2" },
-        { rows: [{ sessionId: "dup", title: "workspace dup", cwd: workspace, updatedAt: "2026-10-02T00:00:00+00:00" }] },
-      ])
-      const acp = await spawnFake(log, { scenario: `replay:${transcript}` })
-
-      const scoped = await acp.listSessions(workspace)
-      expect(scoped.sessions.map((d) => [d.sessionId, d.cwd])).toEqual([["dup", workspace]])
-
-      // Control: unscoped, the same store dedupes first-in-wire-order —
-      // the foreign descriptor would have owned the id had the scope
-      // filter run after dedupe instead of before it.
-      const unscopedClient = await spawnFake(log, { scenario: `replay:${transcript}` })
-      const unscoped = await unscopedClient.listSessions()
-      expect(unscoped.sessions.map((d) => [d.sessionId, d.cwd])).toEqual([["dup", foreign]])
-    })
-  }
 })
 
 const isRec = (value: unknown): value is Readonly<Record<string, unknown>> =>
@@ -530,7 +280,6 @@ describe("R1.1 / R1.4 / R1.6: subagents capability, compactSession, and Mode B t
       alive: true,
       newSession: async () => ({ sessionId: "s-1" }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async () => ({ text: "", thoughts: "" }),
       cancel: async () => {},
       setMode: async () => ({}),

@@ -30,7 +30,6 @@ import { NATIVE_CONSUMED_KEY, projectHistory, type HistoryRow } from "../src/ope
 import { createForeignSubagentReplayRegistry } from "../src/opencode/foreign-subagent-replay"
 import { createForeignSubagentTracker, foreignChildDigest, foreignChildPromptID, foreignChildSessionID } from "../src/opencode/native-subagent-children"
 import { deriveAskingPosture, devinProfile, REGISTERED_PROFILES, type HarnessProfile } from "../src/harness-profile"
-import { freebuffFixtureProfile } from "./support/profile"
 import { createForeignPermissionMediator } from "../src/opencode/foreign-permission"
 import type { ForeignAskStage, ForeignPermissionEvaluation, ForeignPermissionMediator } from "../src/opencode/foreign-permission"
 import { scopeRuleEffect } from "../src/core/permission-policy"
@@ -1624,7 +1623,6 @@ const stubSpawn = (captured: { events?: AcpEvents }, foreignSessionID: string): 
     alive: true,
     newSession: async () => ({ sessionId: foreignSessionID, modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
     loadSession: async () => ({ modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
-    listSessions: async () => ({ sessions: [] }),
     prompt: async () => ({ stopReason: "end_turn", text: "", thoughts: "" }),
     cancel: async () => { },
     setMode: async () => ({}),
@@ -1653,7 +1651,6 @@ describe("permission bridge (REQ-NDEL-06)", () => {
       alive: true,
       newSession: async () => ({ sessionId: foreignSessionID, modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
       loadSession: async () => ({ modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async () => {
         prompts += 1
         if (prompts === 1) return { stopReason: "end_turn", text: "", thoughts: "" }
@@ -2127,131 +2124,6 @@ describe("permission bridge (REQ-NDEL-06)", () => {
       expect(record).not.toContain("SECRET_NAME_MARKER")
       expect(record).not.toContain("sekret")
     }
-  })
-})
-
-// FB-SAFETY (2026-10-25 incident): the Freebuff admission consent ask must
-// never settle through the generic tool gate — a host wildcard `*:* allow`
-// auto-decides that gate, which is exactly how three purchases ran with no
-// human decision. The worker stamps a typed `freebuff/admission` quote marker
-// on toolCall.rawInput; mediation routes it as its own `freebuff-admission`
-// action that ONLY a routed human reply can settle: any decided host answer —
-// allow or deny — refuses the purchase. The marker literals below are wire
-// contract, not imports, so the pre-implementation run fails on behavior.
-describe("freebuff admission consent mediation (FB-SAFETY)", () => {
-  const FOREIGN = "foreign-stub-fb"
-  const FB_SCOPE: NativeRoleScope = { kind: "resolved", agent: "freebuff-delegate", rules: [{ action: "*", resource: "*", effect: "allow" }] }
-
-  const fbSpawn = (captured: { events?: AcpEvents; promptStarted?: boolean }, foreignSessionID: string): SpawnEngine => {
-    const modes = { currentModeId: "deny", availableModes: [{ id: "deny" }] }
-    let release: (() => void) | undefined
-    const done = () => {
-      const r = release
-      release = undefined
-      r?.()
-    }
-    const engine: HarnessEngine = {
-      alive: true,
-      newSession: async () => ({ sessionId: foreignSessionID, modes }),
-      loadSession: async () => ({ modes }),
-      listSessions: async () => ({ sessions: [] }),
-      prompt: async () => {
-        captured.promptStarted = true
-        await new Promise<void>((resolve) => { release = resolve })
-        return { stopReason: "end_turn", text: "", thoughts: "" }
-      },
-      cancel: async () => { done() },
-      setMode: async () => ({}),
-      setConfigOption: async () => ({}),
-      close: async () => { done() },
-    }
-    return async (input) => {
-      captured.events = input.events
-      return engine
-    }
-  }
-
-  const heldFb = new WeakMap<NativeDelegationDriver, { readonly captured: { events?: AcpEvents; promptStarted?: boolean } }>()
-
-  const makeDriver = (opts: { store: NativeDelegationStore; bridge?: NativePermissionBridge; roleScope?: (input: { readonly sessionID: string; readonly agentID: string }) => Promise<NativeRoleScope>; journal?: (e: Record<string, unknown>) => void }) => {
-    const captured: { events?: AcpEvents; promptStarted?: boolean } = {}
-    const driver = createNativeDelegationDriver({
-      sessionParentage: verifiedChildParentage(PARENT),
-      profile: freebuffFixtureProfile,
-      ...(opts.roleScope === undefined ? {} : { roleScope: opts.roleScope }),
-      cwd: process.cwd(),
-      storage: opts.store,
-      spawnEngine: fbSpawn(captured, FOREIGN),
-      permissionBridge: opts.bridge,
-      bridgeJournal: (entry) => { if (entry.event !== "session-policy") opts.journal?.(entry) },
-    })
-    heldFb.set(driver, { captured })
-    drivers.push(driver)
-    return { driver, captured }
-  }
-
-  const fbIds = simulatedNativeIds("freebuff")
-  const bindChild = async (driver: NativeDelegationDriver) => {
-    const prompt = [userMsg("bind me")]
-    const options: LanguageModelV3CallOptions = {
-      prompt,
-      headers: childHeaders(CHILD, "primary"),
-      providerOptions: fbIds.providerOptions(prompt),
-    }
-    const result = await driver.doStream(options)
-    void collect(result.stream).catch(() => { })
-    const entry = heldFb.get(driver)
-    if (entry === undefined) return
-    for (let attempt = 0; attempt < 200; attempt++) {
-      if (entry.captured.promptStarted) return
-      await Bun.sleep(5)
-    }
-    throw new Error("timed out waiting for held freebuff prompt")
-  }
-
-  const ask = (events: AcpEvents | undefined, params: PermissionRequestParams): Promise<unknown> => {
-    expect(events?.onPermission).toBeDefined()
-    return events!.onPermission!(params)
-  }
-
-  const QUOTE = { key: "alpha", handle: "fbm1.alpha-h1", price: 5, balance: 10, instanceId: "cli:11111111-2222-3333-4444-555555555555", cwd: process.cwd() }
-  const admissionAsk = (sessionId: string, quote: Record<string, unknown> = QUOTE): PermissionRequestParams => ({
-    sessionId,
-    toolCall: {
-      toolCallId: `fb-consent-${sessionId}-inst-1`,
-      title: "Start a new Freebuff conversation? (model: Alpha (alpha); session price: 5 freebucks)",
-      rawInput: { "freebuff/admission": quote },
-    },
-    options: [
-      { optionId: "admit", name: "Start conversation", kind: "allow_once" },
-      { optionId: "deny", name: "Cancel — do not open a new conversation", kind: "reject_once" },
-    ],
-  })
-
-  test("a decided host deny on the admission gate cancels the same way", async () => {
-    const { bridge, journal } = stubBridge(() => ({ kind: "decided", id: "per_unused", effect: "deny" }))
-    const { driver, captured } = makeDriver({ store: memoryStore(), bridge, journal: (e) => journal.push(e) })
-    await bindChild(driver)
-
-    const outcome = await ask(captured.events, admissionAsk(FOREIGN))
-
-    expect(outcome).toEqual({ outcome: "selected", optionId: "deny" })
-    expect(journal.filter((e) => e.event === "outcome")[0]).toMatchObject({ outcome: "selected", optionId: "deny" })
-  })
-
-  test("an ordinary freebuff tool ask without the marker stays a generic gate — decided allow still selects", async () => {
-    const { bridge, journal } = stubBridge(() => ({ kind: "decided", id: "per_unused", effect: "allow" }))
-    const { driver, captured } = makeDriver({ store: memoryStore(), bridge, journal: (e) => journal.push(e) })
-    await bindChild(driver)
-
-    const outcome = await ask(captured.events, {
-      sessionId: FOREIGN,
-      toolCall: { toolCallId: "fb-tool-1", title: "scratch", rawInput: { command: "noop" } },
-      options: ALLOW_OPTIONS,
-    })
-
-    expect(outcome).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
-    expect(bridge.calls[0]?.action).toBe("freebuff-tool")
   })
 })
 
@@ -4424,7 +4296,6 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
           }]
           : catalogOptions("swe-2-high"),
       }),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sid: string) => {
         const outcome = await captured.events?.onPermission?.({
           sessionId: sid,
@@ -4662,7 +4533,6 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
             modes: { currentModeId: "accept-edits", availableModes: [{ id: "ask" }, { id: "accept-edits" }] },
             configOptions: [{ id: "mode", name: "Mode", currentValue: "accept-edits", options: [{ value: "ask", name: "Ask" }, { value: "accept-edits", name: "Accept Edits" }] }],
           }),
-          listSessions: async () => ({ sessions: [] }),
           setMode: async () => ({}),
           setConfigOption: async () => ({}),
           prompt: async () => ({ stopReason: "end_turn", text: `ok-from-engine-${idx}`, thoughts: "" }),
@@ -4741,7 +4611,6 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
             attached.add(sid)
             return catalog()
           },
-          listSessions: async () => ({ sessions: [] }),
           setMode: async (sid) => {
             selfOps.push(`${idx}:mode:${attached.has(sid) ? "attached" : "UNATTACHED"}`)
             if (!attached.has(sid)) throw new AcpError(-32602, "session not attached", undefined, "session/set_mode", devinDialect)
@@ -4817,7 +4686,6 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
               attached.add(sid)
               return catalog("accept-edits")
             },
-            listSessions: async () => ({ sessions: [] }),
             setMode: async (sid) => { check("mode", sid); return {} },
             setConfigOption: async (sid) => { check("model", sid); return { configOptions: catalog("accept-edits", "target").configOptions } },
             prompt: async (sid) => { check("prompt", sid); return { stopReason: "end_turn", text: "ok", thoughts: "" } },
@@ -4865,7 +4733,6 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
             ops.push(`${idx}:load`)
             throw new AcpError(-32002, "Session not found in the current GEMINI_HOME", undefined, "session/load", devinDialect)
           },
-          listSessions: async () => ({ sessions: [] }),
           setMode: async () => ({}),
           setConfigOption: async () => ({}),
           prompt: async () => {
@@ -4911,7 +4778,6 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
             modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] },
           }),
           loadSession: async () => ({ modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
-          listSessions: async () => ({ sessions: [] }),
           setMode: async () => ({}),
           setConfigOption: async () => ({}),
           prompt: async () => {
@@ -7653,146 +7519,12 @@ describe("NBR-07 foreign-subagent native children", () => {
   })
 })
 
-describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => {
-  const FB_OBS = {
-    instanceId: "fb-inst-01",
-    status: "active",
-    model: "alpha",
-    admittedAt: "2026-10-24T00:00:00.000Z",
-    expiresAt: "2026-10-24T01:00:00.000Z",
-    remainingMs: 3_600_000,
-    observedAt: "2026-10-24T00:00:05.000Z",
-  }
-  const freebuffEnv = (obs: unknown): Record<string, string> => ({
-    FAKE_ACP_INITIAL_MODE: "deny",
-    FAKE_ACP_NATIVE_POLICY: "1",
-    ...(obs === undefined ? {} : { FAKE_ACP_FREEBUFF_SESSION: JSON.stringify(obs) }),
-  })
-  // The consumed-input stamp is providerOptions-keyed — the freebuff
-  // provider needs its own key, same seam.
-  const fbIds = simulatedNativeIds("freebuff")
-  const fbCallOptions = (headers: Record<string, string>, prompt: LanguageModelV3Message[]): LanguageModelV3CallOptions => ({
-    prompt,
-    headers,
-    providerOptions: fbIds.providerOptions(prompt),
-  })
-  const runTurn = async (driver: NativeDelegationDriver, child: string, text = "task"): Promise<LanguageModelV3StreamPart[]> =>
-    collect((await driver.doStream(fbCallOptions(childHeaders(child, "primary"), [userMsg(text)]))).stream)
-  const finishPart = (parts: LanguageModelV3StreamPart[]) =>
-    parts.find((p): p is Extract<LanguageModelV3StreamPart, { type: "finish" }> => p.type === "finish")
-
-  // FB-04 CS-DBG-01: the stop-fact persist on a refusal path is evidence, not
-  // the verdict — a rejecting binding write must neither mask the terminal
-  // foreign refusal nor lose the reconcile journal. The store rejects only the
-  // binding row; the journal rides bridgeJournal and stays observable.
-  const rejectingBindingStore = (base: MemoryStore, child: string): MemoryStore => ({
-    ...base,
-    set: async (key, value) => {
-      if (key === `bindings/${child}`) throw new Error("test-injected binding write rejection")
-      await base.set(key, value)
-    },
-  })
-
-  test("a rejecting binding write on a refused re-attach still surfaces the terminal refusal", async () => {
-    const log = logPath()
-    const base = memoryStore()
-    const store = rejectingBindingStore(base, CHILD)
-    const stopObs = { ...FB_OBS, status: "ended", observedAt: "2026-10-24T00:59:59.000Z", remainingMs: 0 }
-    base.data.set(`bindings/${CHILD}`, {
-      version: 1,
-      childSessionID: CHILD,
-      foreignSessionID: "deleted-ghost",
-      harness: "freebuff",
-      turn: 2,
-      phase: "acknowledged",
-      digest: "prior-digest",
-      sentText: "prior task",
-      consumedInputs: [],
-      foreignAck: { turn: 2, stopReason: "end_turn" },
-      freebuffSession: FB_OBS,
-    })
-    const driver = makeDriver(store, {
-      log,
-      dialect: "freebuff",
-      profile: freebuffFixtureProfile,
-      scenario: "load-refuse-stop",
-      env: { ...freebuffEnv(stopObs), FAKE_ACP_LOAD_REFUSE_STOP: JSON.stringify(stopObs) },
-    })
-
-    const parts = await runTurn(driver, CHILD)
-    expect(partTypes(parts)).toEqual(["stream-start", "error"])
-    const surfaced = String((parts.at(-1) as { error: unknown }).error)
-    expect(surfaced).toContain("freebuff-conversation-context-unavailable")
-    expect(surfaced).not.toContain("test-injected binding write rejection")
-    expect(sentMethods(log)).toContain("session/load")
-    expect(sentMethods(log)).not.toContain("session/new")
-    expect(sentMethods(log)).not.toContain("session/prompt")
-    // The binding write really was attempted and rejected — the durable row is
-    // the untouched seed, so the surfaced error is the unmasked refusal.
-    expect(bindingAt(base, CHILD)?.freebuffSession).toMatchObject({ status: "active" })
-  })
-
-  test("a rejecting binding write on a refused reconcile load keeps the refusal and the paused journal", async () => {
-    const log = logPath()
-    const base = memoryStore()
-    const store = rejectingBindingStore(base, CHILD)
-    const stopObs = { ...FB_OBS, status: "ended", observedAt: "2026-10-24T00:59:58.000Z", remainingMs: 0 }
-    base.data.set(`bindings/${CHILD}`, {
-      version: 1,
-      childSessionID: CHILD,
-      foreignSessionID: "deleted-ghost",
-      harness: "freebuff",
-      turn: 2,
-      phase: "sent",
-      digest: "prior-digest",
-      sentText: "prior task",
-      consumedInputs: [],
-      foreignAck: null,
-    })
-    const journal: Record<string, unknown>[] = []
-    const driver = makeDriver(store, {
-      log,
-      dialect: "freebuff",
-      profile: freebuffFixtureProfile,
-      scenario: "load-refuse-stop",
-      env: { ...freebuffEnv(stopObs), FAKE_ACP_LOAD_REFUSE_STOP: JSON.stringify(stopObs) },
-      journal: (entry) => journal.push(entry),
-    })
-
-    const parts = await runTurn(driver, CHILD)
-    expect(partTypes(parts)).toEqual(["stream-start", "error"])
-    const surfaced = String((parts.at(-1) as { error: unknown }).error)
-    expect(surfaced).toContain("freebuff-conversation-context-unavailable")
-    expect(surfaced).not.toContain("test-injected binding write rejection")
-    expect(journal.filter((entry) => entry.event === "reconcile" && entry.outcome === "paused" && entry.reason === "load-failed")).toHaveLength(1)
-    expect(sentMethods(log)).toContain("session/load")
-    expect(sentMethods(log)).not.toContain("session/new")
-    expect(sentMethods(log)).not.toContain("session/prompt")
-  })
-
-  test("a malformed observation is dropped at the boundary — no inspect field, no finish metadata", async () => {
-    const log = logPath()
-    const store = memoryStore()
-    const driver = makeDriver(store, {
-      log, dialect: "freebuff", profile: freebuffFixtureProfile,
-      env: freebuffEnv({ ...FB_OBS, status: "entitled-platinum" }),
-    })
-
-    const parts = await runTurn(driver, CHILD)
-    expect(parts.at(-1)?.type).toBe("finish")
-    expect(finishPart(parts)?.providerMetadata?.["freebuff"]).toBeUndefined()
-    const inspection = await driver.childInspection(CHILD)
-    expect(inspection.kind).toBe("bound")
-    if (inspection.kind !== "bound") return
-    expect(inspection.freebuffSession).toBeUndefined()
-    expect(bindingAt(store, CHILD)?.freebuffSession).toBeUndefined()
-  })
-
-  test("readSessionBindingDocument decodes valid freebuffSession while stripping wallet keys and fails corrupt on malformed fields", () => {
+describe("historical binding tolerance, child-scoped evidence & generation retirement", () => {
+  test("readSessionBindingDocument tolerates historical freebuffSession object rows without hydrating runtime carriers and rejects non-object corruption", () => {
     const baseRow = {
       version: 1,
       childSessionID: CHILD,
-      foreignSessionID: "fb-decode-1",
+      foreignSessionID: "hist-decode-1",
       harness: "freebuff",
       turn: 1,
       phase: "acknowledged",
@@ -7803,23 +7535,18 @@ describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => 
     }
     const valid = readSessionBindingDocument({
       ...baseRow,
-      freebuffSession: { ...FB_OBS, freebucks: { balance: 7 }, walletAddress: "0xdead" },
+      freebuffSession: {
+        instanceId: "fb-inst-01",
+        status: "active",
+        observedAt: "2026-10-24T00:00:05.000Z",
+        freebucks: { balance: 7 },
+      },
     })
     expect(valid.kind).toBe("ok")
     if (valid.kind !== "ok" || valid.binding.kind !== "owned-trajectory") return
-    expect(valid.binding.freebuffSession).toEqual(FB_OBS)
+    expect("freebuffSession" in valid.binding).toBe(false)
 
-    for (const malformed of [
-      { ...FB_OBS, instanceId: "" },
-      { ...FB_OBS, status: "entitled-platinum" },
-      { ...FB_OBS, observedAt: "not-a-date" },
-      { ...FB_OBS, admittedAt: 123 },
-      { ...FB_OBS, expiresAt: "not-a-date" },
-      { ...FB_OBS, remainingMs: "soon" },
-      { ...FB_OBS, model: 42 },
-      "freebuff/session",
-      null,
-    ]) {
+    for (const malformed of ["freebuff/session", null, 42, []]) {
       expect(readSessionBindingDocument({ ...baseRow, freebuffSession: malformed })).toEqual({ kind: "corrupt" })
     }
   })
@@ -7827,14 +7554,14 @@ describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => 
   test("M-F1b: cold-restart catalog evidence stays child-scoped — C's rows never drive A's inspection or switch verdict", async () => {
     const dir = mkdtempSync(join(tmpdir(), "nd-evidence-"))
     dirs.push(dir)
-    const configA = join(dir, "fb-evidence-a.json")
+    const configA = join(dir, "evidence-a.json")
     writeFileSync(configA, JSON.stringify([
-      { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "deny", options: [{ value: "deny", name: "Deny" }] },
+      { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "accept-edits", options: [{ value: "accept-edits", name: "Accept Edits" }] },
       { id: "model", name: "Model", category: "model", type: "select", currentValue: "alpha" },
     ]))
-    const configC = join(dir, "fb-evidence-c.json")
+    const configC = join(dir, "evidence-c.json")
     writeFileSync(configC, JSON.stringify([
-      { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "deny", options: [{ value: "deny", name: "Deny" }] },
+      { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "accept-edits", options: [{ value: "accept-edits", name: "Accept Edits" }] },
       {
         id: "model", name: "Model", category: "model", type: "select", currentValue: "beta",
         options: [{ value: "alpha", name: "Alpha" }, { value: "beta", name: "Beta" }],
@@ -7843,45 +7570,40 @@ describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => 
     const collisionEnv = (config: string): Record<string, string> => ({
       FAKE_ACP_SESSION_PREFIX: "collide",
       FAKE_ACP_CONFIG: config,
-      ...freebuffEnv(FB_OBS),
+      FAKE_ACP_INITIAL_MODE: "accept-edits",
+      FAKE_ACP_NATIVE_POLICY: "1",
     })
     const store = memoryStore()
+    const runTurn = async (driver: NativeDelegationDriver, child: string, text = "task"): Promise<LanguageModelV3StreamPart[]> =>
+      collect((await driver.doStream(callOptions(childHeaders(child, "primary"), [userMsg(text)]))).stream)
 
-    // Lifetime 1: A binds `fake-session-collide-1` under an `alpha` catalog —
-    // its evidence rows stamp childSessionID=A.
-    const driverA = makeDriver(store, { log: logPath(), dialect: "freebuff", profile: freebuffFixtureProfile, env: collisionEnv(configA) })
+    const driverA = makeDriver(store, { log: logPath(), dialect: "devin", profile: devinProfile, env: collisionEnv(configA) })
     const first = await runTurn(driverA, CHILD)
     expect(first.at(-1)?.type).toBe("finish")
     await driverA.close()
 
-    // Lifetime 2: C re-mints the same foreign id under a `beta` catalog —
-    // its evidence rows stamp childSessionID=C on the same foreignSessionID.
-    const driverB = makeDriver(store, { log: logPath(), dialect: "freebuff", profile: freebuffFixtureProfile, env: collisionEnv(configC) })
+    const driverB = makeDriver(store, { log: logPath(), dialect: "devin", profile: devinProfile, env: collisionEnv(configC) })
     const created = await runTurn(driverB, CHILD_B)
     expect(created.at(-1)?.type).toBe("finish")
     await driverB.close()
 
-    // Lifetime 3 (cold): no in-memory claims — A's evidence reads must see
-    // only rows its own child stamped, never C's beta rows on the shared id.
     const logC = logPath()
-    const driverC = makeDriver(store, { log: logC, dialect: "freebuff", profile: freebuffFixtureProfile, env: collisionEnv(configA) })
+    const driverC = makeDriver(store, { log: logC, dialect: "devin", profile: devinProfile, env: collisionEnv(configA) })
     const stale = await driverC.childInspection(CHILD)
     if (stale.kind !== "bound") throw new Error("expected bound")
     expect(stale.creationApplied?.current?.model).toBe("alpha")
 
-    // A's continuation asking for `beta` rotates fresh under BUG-4 with A's own
-    // `alpha`-only catalog (`configA`) and refuses `"beta"` as unadvertised — never
-    // loading C's foreign trajectory or letting C's `beta` rows authorize it.
-    const fbPrompt = [userMsg("task"), assistantMsg("pong: task"), userMsg("more")]
-    const fbStamp = fbIds.stamp(fbPrompt, { evidence: "verified" })
+    const devinPrompt = [userMsg("task"), assistantMsg("pong: task"), userMsg("more")]
+    const devinIds = simulatedNativeIds("devin")
+    const devinStamp = devinIds.stamp(devinPrompt, { evidence: "verified" })
     const parts = await collect((await driverC.doStream({
-      prompt: fbPrompt,
+      prompt: devinPrompt,
       headers: { ...childHeaders(CHILD, "primary"), "x-steward-model-id": "beta" },
       providerOptions: {
-        freebuff: {
+        devin: {
           [NATIVE_CONSUMED_KEY]: {
-            ...fbStamp,
-            history: fbStamp.rows.slice(0, -1).map((row) => ({
+            ...devinStamp,
+            history: devinStamp.rows.slice(0, -1).map((row) => ({
               id: row.id,
               kind: row.kind === "user" ? "user" as const : "assistant" as const,
               text: row.text,
@@ -7898,9 +7620,6 @@ describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => 
     expect(sentParams(logC, "session/prompt")).toHaveLength(0)
   })
 
-  // MH-23 generation reload at the real composition seam: drivers wired the
-  // way delegate-tool wires them — quiescence and close report back to the
-  // cell, which owns generation retirement.
   const cellDeps: DispatchCellDeps = {
     resolveEndpoint: () => new Promise(() => { }),
   }
@@ -7908,19 +7627,19 @@ describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => 
     cell: ReturnType<typeof createDispatchCell>,
     token: object,
     store: MemoryStore,
-    input: { log: string; env: Record<string, string>; devin?: boolean },
+    input: { log: string; env: Record<string, string> },
   ): NativeDelegationDriver => {
     const driver = createNativeDelegationDriver({
-      profile: input.devin === true ? devinProfile : freebuffFixtureProfile,
+      profile: devinProfile,
       roleScope: async () => unrestrictedScope,
       cwd: process.cwd(),
       storage: store,
       spawnEngine: fakeEngineSpawn({
-        dialect: input.devin === true ? "devin" : "freebuff",
+        dialect: "devin",
         env: {
           FAKE_ACP_LOG: input.log,
           FAKE_ACP_NATIVE_POLICY: "1",
-          FAKE_ACP_INITIAL_MODE: input.devin === true ? "accept-edits" : "deny",
+          FAKE_ACP_INITIAL_MODE: "accept-edits",
           ...input.env,
         },
       }),
@@ -7944,7 +7663,7 @@ describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => 
     throw new Error(`expected ${what}`)
   }
 
-  test("MH-23 control: a Devin generation still closes on retirement — the pin is Freebuff-only", async () => {
+  test("MH-23 control: a Devin generation closes on retirement", async () => {
     const cell = createDispatchCell("devin", "devin-delegate")
     const store = memoryStore()
     const callFor = (child: string, text: string) =>
@@ -7954,22 +7673,20 @@ describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => 
 
     const tokenA = { tag: "gen-A" }
     const logA = logPath()
-    const driverA = cellDriver(cell, tokenA, store, { log: logA, env: {}, devin: true })
+    const driverA = cellDriver(cell, tokenA, store, { log: logA, env: {} })
     cell.adopt(generation(driverA), tokenA, cellDeps)
 
     const first = await turn(CHILD, "one")
     expect(first.at(-1)?.type).toBe("finish")
     const foreignId = bindingAt(store, CHILD)?.foreignSessionID
 
-    // Devin sessions are resumable through session/load, so an idle retired
-    // generation closes immediately — the pre-pin contract, unchanged.
     await cell.retire(tokenA)
     await eventually(() => !cell.owners().includes(driverA), "the retired Devin generation to be forgotten")
     await eventually(() => engineExit(logA), "the retired Devin engine to exit")
 
     const tokenB = { tag: "gen-B" }
     const logB = logPath()
-    const driverB = cellDriver(cell, tokenB, store, { log: logB, env: {}, devin: true })
+    const driverB = cellDriver(cell, tokenB, store, { log: logB, env: {} })
     cell.adopt(generation(driverB), tokenB, cellDeps)
 
     const continued = await turn(CHILD, "two")
@@ -7978,13 +7695,6 @@ describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => 
     expect(sentParams(logA, "session/prompt")).toHaveLength(1)
   })
 
-  // MH-46 lifecycle gap, H1 side: the reload edge retires the generation that
-  // owns an ADMITTED, still-draining turn. `retire()` must not close the
-  // engine — `inFlight` is claimed before the first await and released only on
-  // settlement, so the driver is not idle. This is the executable falsifier
-  // for "our own reload teardown kills the admitted turn": if the engine
-  // closes here, the accepted turn can never settle and the binding freezes at
-  // the settlement-unproven pause.
   test("MH-46 lifecycle: a reload retire on a generation holding an admitted turn drains it — engine stays, no resend, no new foreign session", async () => {
     const cell = createDispatchCell("devin", "devin-delegate")
     const store = memoryStore()
@@ -7992,11 +7702,9 @@ describe("FB-03/F freebuff lease observations (standard _meta carriers)", () => 
       callOptions(childHeaders(child, "primary"), [userMsg(text)])
     const tokenA = { tag: "gen-A" }
     const logA = logPath()
-    const driverA = cellDriver(cell, tokenA, store, { log: logA, env: {}, devin: true })
+    const driverA = cellDriver(cell, tokenA, store, { log: logA, env: {} })
     cell.adopt(generation(driverA), tokenA, cellDeps)
 
-    // Admit the turn (inFlight is claimed before the first await), then take
-    // the reload edge while it is still draining.
     const stream = (await cell.language.doStream(callFor(CHILD, "one"))).stream
     await cell.retire(tokenA)
 

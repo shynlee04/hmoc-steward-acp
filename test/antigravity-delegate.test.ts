@@ -36,7 +36,6 @@ import {
 import { prepareProfileEngine, spawnProfileEngine, type EngineFsTakeoverEvidence } from "../src/engine-launch"
 import * as harnessAntigravity from "../src/harness-antigravity"
 import {
-  antigravityInstallOffer,
   antigravityManagedRoot,
   antigravityPlatform,
   antigravityProfile,
@@ -583,7 +582,6 @@ describe("MH-02 antigravity harness", () => {
             return inner.newSession(cwd, mcpServers, meta)
           },
           loadSession: (sessionId, cwd, mcpServers, meta) => inner.loadSession(sessionId, cwd, mcpServers, meta),
-          listSessions: () => inner.listSessions(),
           prompt: (sessionId, blocks, meta) => inner.prompt(sessionId, blocks, meta),
           cancel: (sessionId) => inner.cancel(sessionId),
           setMode: (sessionId, modeId) => inner.setMode(sessionId, modeId),
@@ -660,7 +658,6 @@ describe("MH-02 antigravity harness", () => {
           get alive() { return inner.alive },
           newSession: (cwd, mcpServers, meta) => inner.newSession(cwd, mcpServers, meta),
           loadSession: (sessionId, cwd, mcpServers, meta) => inner.loadSession(sessionId, cwd, mcpServers, meta),
-          listSessions: () => inner.listSessions(),
           prompt: async (sessionId, blocks, meta) => {
             if (holdDevinPrompt) {
               holdDevinPrompt = false
@@ -1390,7 +1387,6 @@ describe("MH-02 antigravity harness", () => {
             }
             return inner.loadSession(sessionId, cwd)
           },
-          listSessions: () => inner.listSessions(),
           prompt: async (sessionId, blocks, meta) => {
             if (holdNextPrompt) {
               holdNextPrompt = false
@@ -2605,7 +2601,6 @@ describe("MH-02 antigravity harness", () => {
             }
             return engine.loadSession(sessionId, cwd, mcpServers, meta)
           },
-          listSessions: (cwd) => engine.listSessions(cwd),
           prompt: (sessionId, content, signal) => engine.prompt(sessionId, content, signal),
           cancel: (sessionId) => engine.cancel(sessionId),
           setMode: (sessionId, modeId) => engine.setMode(sessionId, modeId),
@@ -2658,11 +2653,11 @@ describe("Antigravity cold attach and pre-action coverage", () => {
   const PINNED_PAR_SHA256 = "1251927db3e21f3d693fd042d6890d82f65eb00587e97f1f3d8f0d798e7f0954"
 
   test("prepared fake launch advertises no fs/terminal coverage, even with a claim stamped for the managed PAR", () => {
-    const offer = antigravityInstallOffer(process.env, "darwin", "arm64")
-    if (offer === undefined) throw new Error("expected the darwin-arm64 managed PAR offer")
-    const parMember = offer.members.find((member) => member.name === "agy_acp_server.par")
+    const row = antigravityPlatform("darwin", "arm64")
+    if (row?.members === undefined) throw new Error("expected the darwin-arm64 managed PAR row")
+    const parMember = row.members.find((member) => member.name === "agy_acp_server.par")
     expect(parMember?.sha256).toBe(PINNED_PAR_SHA256)
-    const parPath = join(offer.destination, "agy_acp_server.par")
+    const parPath = join(antigravityManagedRoot(process.env, "darwin", undefined, "arm64"), "agy_acp_server.par")
     const events = {
       onPermission: async () => ({ outcome: "cancelled" }),
       onReadTextFile: async () => { throw new Error("unexpected read during launch preparation") },

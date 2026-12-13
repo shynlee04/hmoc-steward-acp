@@ -47,9 +47,9 @@ afterEach(async () => {
 const EXPECTED_DIALECT_AGENT_INFO = {
   devin: { name: "fake-devin", title: "Fake Devin", version: "0.0.0-fake" },
   antigravity: { name: "antigravity-acp", title: "Antigravity", version: "0.0.0-agy" },
-  "claude-acp": { name: "claude-agent-acp", title: "Claude Agent ACP", version: "0.115.1" },
-  cursor: { name: "cursor-agent-acp", title: "Cursor", version: "2026.12.04" },
-  "github-copilot": { name: "github-copilot-acp", title: "GitHub Copilot", version: "1.0.122" },
+  "claude-acp": { name: "claude-agent-acp", title: "Claude Agent ACP", version: "0.117.1" },
+  cursor: { name: "cursor-agent-acp", title: "Cursor", version: "2026.12.10" },
+  "github-copilot": { name: "github-copilot-acp", title: "GitHub Copilot", version: "1.0.125" },
 } as const
 
 describe("VJ-8 ACP registry multi-harness vertical slice (devin, antigravity, claude-acp, cursor, github-copilot)", () => {
@@ -304,7 +304,6 @@ describe("VJ-8 ACP registry multi-harness vertical slice (devin, antigravity, cl
             currentModeId: profile.delegatedMode,
           },
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async (sid, content) => {
           const text = typeof content === "string"
             ? content

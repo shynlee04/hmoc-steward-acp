@@ -25,7 +25,7 @@ import {
 import { formatDiagnosticsCliOutput, formatEditInvariantFailure } from "../src/core/conflict-diagnostics.mjs"
 
 const PKG = "hmoc-steward-acp"
-const VERSION = "0.7.5"
+const VERSION = "0.8.0"
 // The package's @opencode/plugin and @opencode/theme peer interval. Update
 // these bounds with package.json, not independently.
 const HOST_MIN_VERSION = { major: 2, minor: 1, patch: 4 }
@@ -44,7 +44,6 @@ const CONFIG_NAMES = ["opencode.json", "opencode.jsonc"]
 const OLD_BASES = new Set([
   "hivemind-steward-oc-devin",
   "github:shynlee04/hivemind-steward-oc-devin",
-  "github:shynlee04/hivemind-steward-oc-devin-dev",
 ])
 const NEW_BASES = new Set(["hmoc-steward-acp", "github:shynlee04/hmoc-steward-acp"])
 
@@ -103,14 +102,8 @@ const parseArgs = (argv) => {
 
 const cli = parseArgs(process.argv.slice(2))
 
-if (cli.version) {
-  console.log(VERSION)
-  process.exit(0)
-}
-if (cli.help) {
-  for (const line of HELP_LINES) console.log(line)
-  process.exit(0)
-}
+if (cli.version) { console.log(VERSION); process.exit(0) }
+if (cli.help) { for (const line of HELP_LINES) console.log(line); process.exit(0) }
 
 // One executable-resolution rule for every declared claim — env overrides,
 // plugin-option bins and PATH detection alike: the seam's candidate space
@@ -419,28 +412,13 @@ const thisPluginEntry = (spec) => {
     const token = decoded.startsWith("file:") ? decoded.slice(5) : decoded
     const expanded = expandHomePath(token, hostCtx)
     const pathSpelled =
-      decoded !== spec ||
-      decoded.startsWith("file:") ||
-      expanded === "." ||
-      expanded === ".." ||
-      expanded.startsWith("./") ||
-      expanded.startsWith("../") ||
-      expanded.startsWith(".\\") ||
-      expanded.startsWith("..\\") ||
-      (expanded.startsWith(".") && hasPathSeparator(expanded, hostCtx.platform)) ||
-      isAbsolutePathToken(expanded, hostCtx.platform)
+      decoded !== spec || decoded.startsWith("file:") || expanded === "." || expanded === ".." ||
+      expanded.startsWith("./") || expanded.startsWith("../") || expanded.startsWith(".\\") || expanded.startsWith("..\\") ||
+      (expanded.startsWith(".") && hasPathSeparator(expanded, hostCtx.platform)) || isAbsolutePathToken(expanded, hostCtx.platform)
     if (!pathSpelled) return false
-    const dir = isAbsolutePathToken(expanded, hostCtx.platform)
-      ? expanded
-      : path.resolve(path.dirname(configPath), expanded)
+    const dir = isAbsolutePathToken(expanded, hostCtx.platform) ? expanded : path.resolve(path.dirname(configPath), expanded)
     const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"))
-    return (
-      pkg !== null &&
-      typeof pkg === "object" &&
-      !Array.isArray(pkg) &&
-      typeof pkg.name === "string" &&
-      family(pkg.name) !== undefined
-    )
+    return pkg !== null && typeof pkg === "object" && !Array.isArray(pkg) && typeof pkg.name === "string" && family(pkg.name) !== undefined
   } catch {
     return false
   }
@@ -458,6 +436,8 @@ for (const id of RUNTIME_HARNESS_IDS) {
     }
   }
 }
+const runtimeVariantByHarness = {}
+const runtimeVariantConflicts = []
 for (const e of entries) {
   if (e === null || typeof e !== "object" || Array.isArray(e) || typeof e.package !== "string") continue
   if (!thisPluginEntry(e.package)) continue
@@ -482,6 +462,13 @@ for (const e of entries) {
             addClaim(optionClaims, id, `option harnesses.${key}`, row)
           } else {
             addClaim(optionClaims, id, `option harnesses.${key}.bin`, row.bin)
+            if (row.runtimeVariant === "cli" || row.runtimeVariant === "language-server") {
+              if (runtimeVariantByHarness[id] !== undefined && runtimeVariantByHarness[id] !== row.runtimeVariant) {
+                if (!runtimeVariantConflicts.includes(id)) runtimeVariantConflicts.push(id)
+              } else {
+                runtimeVariantByHarness[id] = row.runtimeVariant
+              }
+            }
           }
         }
       }
@@ -514,6 +501,11 @@ for (const id of RUNTIME_HARNESS_IDS) {
     if (resolved === undefined) invalidClaims.push(c)
     else resolvedClaim[c.harness] ??= resolved
   }
+}
+if (runtimeVariantConflicts.length > 0 && !cli.diagnostics) {
+  fail(2, [
+    ...runtimeVariantConflicts.map((id) => `[${PKG}] conflicting runtimeVariant for ${id}: multiple plugin entries disagree; set exactly one of "cli" / "language-server".`),
+  ])
 }
 if (invalidClaims.length && !cli.diagnostics) {
   fail(2, [
@@ -551,35 +543,36 @@ const managedAgy = (() => {
 // contract — explicit claim (per-harness precedence) → declared PATH commands →
 // declared home fallbacks → managed install fallback. A single harness probe
 // error warns without blocking healthy harnesses.
+const variantCommandFor = (spec, id) => {
+  if (typeof spec?.variantCommand !== "string" || spec.variantCommand === "") return undefined
+  const active = runtimeVariantByHarness[id] ?? spec.defaultRuntimeVariant ?? "cli"
+  if (active === "language-server") return spec.variantCommand
+  return typeof spec.defaultCommand === "string" && spec.defaultCommand !== "" ? spec.defaultCommand : spec.variantCommand
+}
 const resolvedHarness = {}
 const managedHarness = {}
 for (const id of RUNTIME_HARNESS_IDS) {
-  if (resolvedClaim[id] !== undefined) {
-    resolvedHarness[id] = resolvedClaim[id]
-    continue
-  }
+  if (resolvedClaim[id] !== undefined) { resolvedHarness[id] = resolvedClaim[id]; continue }
   const spec = HARNESS_ACP_RESOLUTION[id]
   if (spec === undefined) continue
   try {
-    const commands = [
-      ...(Array.isArray(spec.commands) && spec.commands.length > 0
-        ? spec.commands.filter((cmd) => typeof cmd === "string" && cmd !== "")
-        : typeof spec.defaultCommand === "string" && spec.defaultCommand !== ""
-          ? [spec.defaultCommand]
-          : []),
-      ...(typeof spec.variantCommand === "string" && spec.variantCommand !== "" ? [spec.variantCommand] : []),
-    ]
+    const variantCommand = variantCommandFor(spec, id)
+    const commands =
+      variantCommand !== undefined ? [variantCommand]
+        : Array.isArray(spec.commands) && spec.commands.length > 0 ? spec.commands.filter((cmd) => typeof cmd === "string" && cmd !== "")
+          : typeof spec.defaultCommand === "string" && spec.defaultCommand !== "" ? [spec.defaultCommand] : []
     for (const cmd of commands) {
       const found = safeOnPath(cmd)
-      if (found !== undefined) {
-        resolvedHarness[id] = found
-        break
-      }
+      if (found !== undefined) { resolvedHarness[id] = found; break }
     }
     if (resolvedHarness[id] === undefined) {
-      resolvedHarness[id] = expandFallbackCandidates(spec.homeFallback ?? [], hostCtx).find((candidate) =>
-        safeIsExeFile(candidate),
-      )
+      const fallbackSpecs = (spec.homeFallback ?? []).filter((entry) => {
+        if (variantCommand === undefined) return true
+        const leaf = (entry.relPath.split(/[\\/]/).pop() ?? "").toLowerCase()
+        const cmdLower = variantCommand.toLowerCase()
+        return leaf === cmdLower || leaf.startsWith(`${cmdLower}.`)
+      })
+      resolvedHarness[id] = expandFallbackCandidates(fallbackSpecs, hostCtx).find((candidate) => safeIsExeFile(candidate))
     }
     if (resolvedHarness[id] === undefined && spec.managedInstall === true) {
       resolvedHarness[id] = managedAgy
@@ -593,11 +586,8 @@ const missing = RUNTIME_HARNESS_IDS.flatMap((id) => {
   if (resolvedHarness[id] !== undefined) return []
   const spec = HARNESS_ACP_RESOLUTION[id]
   const envLabel = spec?.envOverride ?? `${id.toUpperCase()}_BIN`
-  const cmdLabel =
-    spec?.defaultCommand ?? (Array.isArray(spec?.commands) ? spec.commands[0] : undefined) ?? id
-  return [
-    `${id} (no ${envLabel}, no \`${cmdLabel}\` on PATH, no ~/.local/bin/${cmdLabel}${spec?.managedInstall === true ? ", no managed install" : ""})`,
-  ]
+  const cmdLabel = variantCommandFor(spec, id) ?? spec?.defaultCommand ?? (Array.isArray(spec?.commands) ? spec.commands[0] : undefined) ?? id
+  return [`${id} (no ${envLabel}, no \`${cmdLabel}\` on PATH, no ~/.local/bin/${cmdLabel}${spec?.managedInstall === true ? ", no managed install" : ""})`]
 })
 if (cli.diagnostics) {
   const harnesses = await Promise.all(
@@ -981,5 +971,5 @@ if (cur === text) {
 
 console.log(`[${PKG}] next: activate with the "Reload configuration" action (location.reload) or \`opencode reload\` — the same host operation, no service restart for config writes (unwatched local dependencies may still need one).`)
 console.log(
-  `[${PKG}] auth if prompted: devin (\`devin auth login\`), antigravity (\`agy\` / OpenCode /connect), claude-acp (\`claude auth login\`), cursor (\`grok login\` / \`cursor-agent login\`), github-copilot-acp (\`copilot auth login\`).`,
+  `[${PKG}] auth if prompted: devin (\`devin auth login\`), antigravity (\`agy\` / OpenCode /connect), claude-acp (\`claude auth login\`), cursor (\`grok login\` / \`cursor-agent login\`), github-copilot-acp (\`copilot login\`).`,
 )

@@ -79,7 +79,6 @@ const controlledEngine = (options: {
       await loads.get(sessionId)?.promise
       return { modes }
     },
-    listSessions: async () => ({ sessions: [] }),
     prompt: async (sessionId, content) => {
       const text = promptText(content)
       wire.push({ method: "session/prompt", sessionId, text })

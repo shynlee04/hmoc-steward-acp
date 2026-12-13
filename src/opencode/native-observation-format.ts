@@ -446,8 +446,9 @@ export const nativeToolInput = (
     }
     return { name: effective, input: adapted }
   }
-  if (resolvedRole === "websearch" && facts.query !== undefined) {
-    return { name: "websearch", input: { query: sanitizeUrlsInText(facts.query) } }
+  if (resolvedRole === "websearch") {
+    if (facts.url !== undefined) return { name: "webfetch", input: { url: sanitizeUrl(facts.url), format: "markdown" } }
+    if (facts.query !== undefined) return { name: "websearch", input: { query: sanitizeUrlsInText(facts.query) } }
   }
   if (resolvedRole === "webfetch") {
     if (facts.url !== undefined) return { name: "webfetch", input: { url: sanitizeUrl(facts.url), format: "markdown" } }

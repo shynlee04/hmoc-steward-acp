@@ -533,7 +533,6 @@ describe("ACP-V2-42 audit-fix regression locks", () => {
           modes: { currentModeId: currentMode, availableModes: [{ id: AGENT_URI }, { id: PLAN_URI }] },
           configOptions: copConfig(),
         }),
-        listSessions: async () => ({ sessions: [] }),
         setMode: async (_sid, modeId) => {
           modeWrites.push(modeId)
           sessionOps.push(`set_mode:${modeId}`)

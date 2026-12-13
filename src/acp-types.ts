@@ -5,10 +5,10 @@ import { TERMINAL_FAILURE_CLASSES } from "./wire-dialect"
 import type {
   ErrorRefinement,
   FailureClass,
-  PromptWireMeta,
   SecurityWarning,
   SessionVendorCatalog,
   UpdateMeta,
+  TokenUsage,
   WireDialect,
   WireObservation,
 } from "./wire-dialect"
@@ -78,22 +78,6 @@ export interface NewSessionResult {
 
 export type LoadSessionResult = Omit<NewSessionResult, "sessionId">
 
-export interface SessionDescriptor {
-  readonly sessionId: string
-  readonly title: string
-  readonly cwd?: string
-  readonly updatedAt?: string
-  readonly createdAt?: string
-  readonly isLocked: boolean
-  readonly lockHolderPid?: number
-  readonly requestingTabId?: string
-}
-
-export interface SessionListResult {
-  readonly sessions: ReadonlyArray<SessionDescriptor>
-  readonly nextCursor?: string
-}
-
 export type PromptContent =
   | { readonly type: "text"; readonly text: string }
   | { readonly type: "resource_link"; readonly uri: string; readonly name: string; readonly mimeType?: string }
@@ -118,13 +102,14 @@ export interface PermissionRequestParams {
   readonly requestId?: string | number
 }
 
-export interface PromptOutcome extends PromptWireMeta {
+export interface PromptOutcome {
   // ACP v1 declares `PromptResponse.stopReason` REQUIRED, so absence is a
   // peer protocol violation — representable here, never invented. A default
   // value would fabricate a completion the wire never carried.
   readonly stopReason?: string
   readonly text: string
   readonly thoughts: string
+  readonly usage?: TokenUsage
   // Standard ACP `_meta` carrier on the prompt response.
   readonly _meta?: AcpJsonObject | null
 }
@@ -299,12 +284,20 @@ export class AcpError extends Error {
     // An explicit dialect refinement (quota/refusal/invalid) outranks the
     // `-32000` code default; heuristics never override -32600..2.
     const refinedWinsOn32000 = code === -32000 &&
-      (refine.failureClass === "quota" || refine.failureClass === "refusal" || refine.failureClass === "invalid")
+      (refine.failureClass === "quota" || refine.failureClass === "refusal" || refine.failureClass === "invalid" || refine.failureClass === "unknown")
+    // A refinement that merely delegates the dialect's structured
+    // `errorData` read keeps that structured kind's precedence over generic
+    // RPC codes; pure `refineError` heuristics still never override
+    // -32600..2 (antigravity/claude/cursor/copilot carry no `errorData`).
+    const structuredClass =
+      refinementOverride === undefined && data !== undefined ? dialect.errorData?.(data)?.failureClass : undefined
     const refinedClass = refinedWinsOn32000
       ? refine.failureClass
-      : refinementOverride === undefined && codeClass !== undefined && dialect.refineError !== undefined
-        ? codeClass
-        : refine.failureClass ?? codeClass
+      : structuredClass !== undefined && refine.failureClass === structuredClass
+        ? structuredClass
+        : refinementOverride === undefined && codeClass !== undefined && dialect.refineError !== undefined
+          ? codeClass
+          : refine.failureClass ?? codeClass
     this.failureClass = refinedClass ?? (this.retryable ? "retryable" : "unknown")
     this.permanentFailure = this.failureClass === "quota"
       ? undefined

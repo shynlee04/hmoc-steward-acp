@@ -79,7 +79,6 @@ const makeSimpleCanonicalSession = (harness: string, foreignSessionID: string) =
         ],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sid) => {
         eventsRef.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${harness} ok` } }, {})
         return { text: `${harness} ok`, thoughts: "", stopReason: "end_turn" }
@@ -713,7 +712,6 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
                 configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "swe-2-high", options: [{ value: "swe-2-high", name: "SWE 2 High" }] }],
               }),
               loadSession: async () => ({}),
-              listSessions: async () => ({ sessions: [] }),
               prompt: async () => {
                 promptEntered?.()
                 await new Promise<void>((resolve) => { releasePrompt = resolve })
@@ -846,7 +844,6 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
                 modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode, name: "Accept Edits" }] },
               }),
               loadSession: async () => ({}),
-              listSessions: async () => ({ sessions: [] }),
               prompt: async () => {
                 promptEntered?.()
                 await new Promise<void>((resolve) => { releasePrompt = resolve })
@@ -946,7 +943,6 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
                   modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode, name: "Accept Edits" }] },
                 }),
                 loadSession: async () => ({}),
-                listSessions: async () => ({ sessions: [] }),
                 prompt: async () => {
                   promptEntered?.()
                   await new Promise<void>((resolve) => { releaseHungPrompt = resolve })
@@ -1189,7 +1185,6 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
               loadSession: async () => {
                 throw new AcpError(-32602, "Session not found", undefined, "session/load", cursorProfile.dialect)
               },
-              listSessions: async () => ({ sessions: [] }),
               prompt: async () => ({ text: "fb ok", thoughts: "", stopReason: "end_turn" }),
               cancel: async () => {},
               setMode: async () => ({}),
@@ -1297,7 +1292,6 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
                   ],
                 }
               },
-              listSessions: async () => ({ sessions: [] }),
               prompt: async () => ({ text: "sw ok", thoughts: "", stopReason: "end_turn" }),
               cancel: async () => {},
               setMode: async () => ({}),
@@ -1394,7 +1388,6 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
                 modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode, name: "Accept Edits" }] },
               }),
               loadSession: async () => ({}),
-              listSessions: async () => ({ sessions: [] }),
               prompt: async () => {
                 promptEntered?.()
                 await new Promise<void>((resolve) => { releasePrompt = resolve })

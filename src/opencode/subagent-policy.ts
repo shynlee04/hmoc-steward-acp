@@ -175,6 +175,7 @@ const evaluateContinuationRoleTransition = (input: {
   readonly targetProvider: string | undefined
   readonly profiles: readonly HarnessIdentitySlice[]
   readonly foreignCoverage?: NativeForeignCoverage
+  readonly cwd: string
   readonly platform?: string
 }): BridgeContinuationVerdict => {
   const fromAgentPerms = input.fromAgent?.permissions
@@ -198,7 +199,7 @@ const evaluateContinuationRoleTransition = (input: {
     }
   }
   if (!hasFrom || !hasTo || input.toAgent === undefined) return { allowed: true }
-  const floor = foreignPermissionFloor("/", input.platform)
+  const floor = foreignPermissionFloor(input.cwd, input.platform)
   const frozenRules = mergeEffectivePermissionRules(fromAgentPerms ?? [], childSessionPerms ?? [], {
     tagTrailingHostBrowserAvailabilityDeny: true,
   })
@@ -262,6 +263,7 @@ const evaluateContinuationRoleTransition = (input: {
 // refusing broadening and uncovered narrowing).
 export const authorizeBridgeContinuation = (input: {
   readonly parentSessionID?: string
+  readonly cwd?: string
   readonly targetAgentID: string
   readonly targetAgent?: BridgeContinuationAgentRow
   readonly targetKind?: "harness-or-self" | "agent"
@@ -380,6 +382,7 @@ export const authorizeBridgeContinuation = (input: {
       ...(input.requireRolePermissions === undefined ? {} : { requireRolePermissions: input.requireRolePermissions }),
       targetProvider: input.targetProvider ?? input.exactProvider,
       profiles,
+      cwd: input.cwd ?? ".",
       ...(input.foreignCoverage === undefined ? {} : { foreignCoverage: input.foreignCoverage }),
       ...(input.platform === undefined ? {} : { platform: input.platform }),
     })
@@ -397,6 +400,7 @@ export const authorizeBridgeContinuation = (input: {
     ...(input.requireRolePermissions === undefined ? {} : { requireRolePermissions: input.requireRolePermissions }),
     targetProvider: input.targetProvider ?? input.exactProvider,
     profiles,
+    cwd: input.cwd ?? ".",
     ...(input.foreignCoverage === undefined ? {} : { foreignCoverage: input.foreignCoverage }),
     ...(input.platform === undefined ? {} : { platform: input.platform }),
   })

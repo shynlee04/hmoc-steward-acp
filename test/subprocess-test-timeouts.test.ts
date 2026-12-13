@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test"
-import { readdirSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
 import ts from "typescript"
+
+const ROOT = join(import.meta.dirname, "..")
+const IS_PRIVATE_CHECKOUT = existsSync(join(ROOT, ".publicignore"))
 
 export const TEST_SCAN_ROOTS: ReadonlyArray<{ dir: string; ext: RegExp }> = [
   { dir: "test", ext: /\.test\.(?:ts|tsx|mjs|mts|cjs)$/ },
@@ -180,16 +183,24 @@ describe("subprocess-driving test timeout detector (REL-10)", () => {
   test("declares test/** scan coverage and requires explicit per-test timeouts on every subprocess-driving test file", () => {
     const files = scanTestFiles()
     const rels = files.map((f) => f.rel)
-    for (const expected of [
-      "test/release-pipeline.test.ts",
-      "test/public-export-boundary.test.ts",
+    const publicExpected = [
       "test/installer-independence.test.ts",
       "test/secret-scanner.test.ts",
       "test/installer-envelope.test.ts",
+      "test/packed-payload-smoke.test.ts",
+    ]
+    const privateExpected = [
+      "test/release-pipeline.test.ts",
+      "test/public-export-boundary.test.ts",
       "test/development-baseline.test.ts",
       "test/local-build.test.ts",
       "test/release-packed-payload.test.ts",
-    ]) {
+      "test/private-workflows.test.ts",
+    ]
+    const expectedList = IS_PRIVATE_CHECKOUT
+      ? [...publicExpected, ...privateExpected]
+      : publicExpected
+    for (const expected of expectedList) {
       expect(rels).toContain(expected)
     }
     expect(scanSubprocessTestTimeouts(files)).toEqual([])

@@ -83,42 +83,38 @@ export const cancelSessionMcpBridgeInFlight = (
 
 const resolveBridgeForeignCoverage = (
   runtime: ProviderRuntime,
-  session: Pick<CanonicalHarnessSession, "capabilities">,
+  session: Pick<CanonicalHarnessSession, "capabilities" | "provenance">,
+  accountId?: string,
 ): NativeForeignCoverage => {
   const fsTakeoverEvidence = resolveFsTakeoverEvidence(runtime)
-  if (
-    (runtime.options.prepareEngine !== undefined || fsTakeoverEvidence !== undefined) &&
-    runtime.session?.provenance !== undefined &&
-    session.capabilities.clientCapabilities !== undefined
-  ) {
-    return resolveLiveEngineFsCoverage(
-      runtime.options.profile,
-      {
-        acpBinaryProvenance: runtime.session.provenance,
-        clientCapabilities: session.capabilities.clientCapabilities,
-      },
-      {
-        events: runtime.events,
-        hostPermissionAssertAvailable: runtime.fsCapable,
-        ...(fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence }),
-      },
-    )
-  }
-  if (runtime.options.prepareEngine !== undefined) {
-    try {
-      const resolved = resolveAdmissionCoverage(runtime).effectiveCoverage
-      if (resolved !== undefined) return resolved
-    } catch {}
+  if (runtime.options.prepareEngine !== undefined || fsTakeoverEvidence !== undefined) {
+    if (session.provenance !== undefined && session.capabilities.clientCapabilities !== undefined) {
+      return resolveLiveEngineFsCoverage(
+        runtime.options.profile,
+        {
+          acpBinaryProvenance: session.provenance,
+          clientCapabilities: session.capabilities.clientCapabilities,
+        },
+        {
+          events: runtime.events,
+          hostPermissionAssertAvailable: runtime.fsCapable,
+          ...(fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence }),
+        },
+      )
+    }
+    const resolvedAccountId = accountId ?? runtime.enginePool.slotForSession(session)?.accountId
+    return resolveAdmissionCoverage(runtime, undefined, resolvedAccountId).effectiveCoverage ?? runtime.options.foreignCoverage ?? { channels: [] }
   }
   return runtime.options.foreignCoverage ?? { channels: [] }
 }
 
 export const openRuntimeSessionMcpBridge = async (
   runtime: ProviderRuntime,
-  session: Pick<CanonicalHarnessSession, "capabilities">,
+  session: Pick<CanonicalHarnessSession, "capabilities" | "provenance">,
   input: {
     readonly bridgeKey: string
     readonly parentSessionID: string
+    readonly accountId?: string
   },
 ): Promise<{ readonly bridge?: SessionMcpBridge; readonly mcpServers?: readonly McpServerEntry[] }> => {
   const port = runtime.options.subagentPort
@@ -166,13 +162,15 @@ export const openRuntimeSessionMcpBridge = async (
   }
   const bridge = await startSessionMcpBridge({
     parentSessionID: input.parentSessionID,
+    cwd: runtime.options.cwd,
+    platform: runtime.crossOsEnv.platform,
     harnessProviderID: runtime.options.profile.provider,
     internalAgent: runtime.options.profile.internalAgent,
     subagentPort: port,
     resolveBridge: () => runtime.options.bridge,
     readContinuation: (sessionID) => bridgeContinuationNow(runtime, sessionID),
     checkDepthAllowed: (sessionID) => bridgeDepthAllowed(runtime, sessionID),
-    foreignCoverage: resolveBridgeForeignCoverage(runtime, session),
+    foreignCoverage: resolveBridgeForeignCoverage(runtime, session, input.accountId),
   })
   if (isClosedOrDeleted(runtime, input.parentSessionID, input.bridgeKey)) {
     await bridge.close().catch(() => {})

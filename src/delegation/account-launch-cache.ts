@@ -1,4 +1,4 @@
-import { isWindowsPlatform } from "../cross-os-platform"
+import { stripIsolatedAccountEnv } from "../acp-frames"
 import type { CrossOsEnv } from "../cross-os-platform"
 import type { HarnessProfile } from "../harness-profile"
 import type { ConfiguredLaunch } from "../launch-resolution"
@@ -30,7 +30,7 @@ export interface AccountLaunchCacheDeps {
   }
   readonly accountsRootFor: (harnessId: string) => string
   readonly baseLaunchFor: (profile: HarnessProfile, explicitBin?: string | null) => ConfiguredLaunch
-  readonly effectiveAgyBin: () => string
+  readonly effectiveBinaryFor: (harnessId: string) => string | undefined
   // In-memory `/connect` secrets only: zero disk I/O on the account path.
   readonly resolvedConnectEnv: (harnessId: string, accountId: string) => Readonly<Record<string, string>> | undefined
 }
@@ -70,21 +70,22 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
 
   const resolveAccountMount = (harnessId: string, explicitBin?: string | null, accountId?: string) => {
     const { cached, accountDir } = resolveAccountCacheEntry(harnessId, accountId)
-    const agyBin = harnessId === "antigravity"
-      ? (typeof explicitBin === "string" && explicitBin !== "" ? explicitBin : deps.effectiveAgyBin())
+    const profile = profileFor(harnessId)
+    const isDualMount = profile?.accountIsolation?.mountLayout?.mode === "agy-dual"
+    const dualMountBin = isDualMount
+      ? (typeof explicitBin === "string" && explicitBin !== "" ? explicitBin : deps.effectiveBinaryFor(harnessId))
       : undefined
     const runningAgyBinaryKind: "agy-cli" | "agy-par" | undefined =
-      harnessId === "antigravity" && agyBin !== undefined
-        ? (isLegacyAgyServer(agyBin, deps.osEnv.platform) ? "agy-par" : "agy-cli")
+      isDualMount && dualMountBin !== undefined
+        ? (isLegacyAgyServer(dualMountBin, deps.osEnv.platform) ? "agy-par" : "agy-cli")
         : undefined
-    const profile = profileFor(harnessId)
     const mount = resolveIsolatedAccountMount({
       harnessId,
       accountDir,
       mountLayout: profile?.accountIsolation?.mountLayout,
       oauthBinaryKind: cached?.oauthBinaryKind,
       runningAgyBinaryKind,
-      runningBinaryLabel: agyBin,
+      runningBinaryLabel: dualMountBin,
       accountLabel: cached?.label,
       platform: deps.osEnv.platform,
     })
@@ -104,39 +105,24 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
     return cached.secretEnv
   }
 
-  const stripProfileEnvVars = (envMap: Record<string, string>, envVars: readonly string[]): void => {
-    if (envVars.length === 0) return
-    if (!isWindowsPlatform(deps.osEnv.platform)) {
-      for (const v of envVars) delete envMap[v]
-      return
-    }
-    const stripUpper = new Set(envVars.map((v) => v.toUpperCase()))
-    for (const key of Object.keys(envMap)) {
-      if (stripUpper.has(key.toUpperCase())) delete envMap[key]
-    }
-  }
-
-  const accountIsolatesEnv = (harnessId: string, accountId?: string): boolean => {
-    if (accountId === undefined) return false
+  const resolveAccountEnv = (harnessId: string, accountId?: string) => {
+    if (accountId === undefined) return { isolated: false }
     const { cached, accountDir } = resolveAccountCacheEntry(harnessId, accountId)
-    if (cached === undefined || accountDir !== undefined) return true
-    const secretEnv = effectiveSecretEnvFor(harnessId, accountId, cached)
-    return cached.oauthBinaryKind === "api-key" || (secretEnv !== undefined && Object.keys(secretEnv).length > 0)
+    const secretEnv = cached === undefined ? undefined : effectiveSecretEnvFor(harnessId, accountId, cached)
+    const isolated = cached === undefined || accountDir !== undefined || cached.oauthBinaryKind === "api-key" ||
+      (secretEnv !== undefined && Object.keys(secretEnv).length > 0)
+    return { isolated, secretEnv }
   }
 
   const extraEnvFor = (harnessId: string, accountId?: string): Record<string, string> => {
-    const envMap = { ...deps.settingsStore.cachedHarnessEnv(harnessId) }
     const profile = profileFor(harnessId)
-    const { cached } = resolveAccountCacheEntry(harnessId, accountId)
-    const secretEnv = accountId !== undefined && cached !== undefined
-      ? effectiveSecretEnvFor(harnessId, accountId, cached)
-      : undefined
-    if (profile !== undefined && (accountIsolatesEnv(harnessId, accountId) || secretEnv !== undefined)) {
-      stripProfileEnvVars(envMap, profile.accountIsolation?.envVars ?? [])
-      if (secretEnv !== undefined) Object.assign(envMap, secretEnv)
-    }
+    const { isolated, secretEnv } = resolveAccountEnv(harnessId, accountId)
+    const settingsEnv = deps.settingsStore.cachedHarnessEnv(harnessId)
+    const inheritedEnv = isolated
+      ? stripIsolatedAccountEnv(settingsEnv, profile?.accountIsolation?.envVars ?? [], deps.osEnv.platform)
+      : settingsEnv
     const mount = resolveAccountMount(harnessId, undefined, accountId)
-    return Object.keys(mount.env).length > 0 ? { ...envMap, ...mount.env } : envMap
+    return { ...inheritedEnv, ...(profile === undefined ? undefined : secretEnv), ...mount.env }
   }
 
   const localSecretEnvFor = async (
@@ -207,7 +193,7 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
         ...(mount.extraArgs === undefined ? {} : { extraArgs: mount.extraArgs }),
       }
     },
-    accountIsolatesEnv,
+    accountIsolatesEnv: (harnessId, accountId) => resolveAccountEnv(harnessId, accountId).isolated,
     extraEnvFor,
   }
 }

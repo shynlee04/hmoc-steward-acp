@@ -109,6 +109,8 @@ export interface UpdatePort {
     readonly fromSource: boolean
     readonly installDir: string
   }): Promise<{ readonly version: string | null; readonly state: ProviderUpdateState }>
+  readonly canApplyUpdate?: boolean
+  readonly canUpdateFromSource?: boolean
 }
 
 export interface RegistryVerifyPort {
@@ -131,7 +133,7 @@ export interface StewardProviderRpcDeps {
   readonly resolveDetectedFor: (profile: HarnessProfile) => string | null
   readonly resolveBridgeFor: (profile: HarnessProfile, override?: ProviderBridgeMode) => ProviderBridgeMode
   readonly resolveRuntimeVariantFor?: (profile: HarnessProfile, override?: HarnessRuntimeVariant) => HarnessRuntimeVariant | undefined
-  readonly onCatalogInvalidate: (harnessId: string) => Promise<void>
+  readonly onCatalogInvalidate: (harnessId: string, reason?: "environment") => Promise<void>
   readonly onProviderReload: () => Promise<void>
   readonly resolveAuthEpoch?: (harnessId: string) => number
   readonly registryPort?: RegistryVerifyPort
@@ -217,7 +219,11 @@ export const createProductionUpdatePort = (deps: {
     }
   }
 
+  const hasVerifiedManifest = deps.resolveExpectedSha256 !== undefined
+
   return {
+    canApplyUpdate: hasVerifiedManifest,
+    canUpdateFromSource: hasVerifiedManifest,
     checkUpdates: async ({ profiles }) => {
       const lastCheckedAt = new Date().toISOString()
       let realDataRoot: string | undefined
@@ -354,6 +360,29 @@ export const registerStewardProviderRpc = async (
   const probedVersionCache = new Map<string, string | null>()
   let lastCheckedAt: string | null = null
   let registration: StewardRpcRegistration | undefined
+  const canAddHarness = deps.registryPort !== undefined
+  const canApplyUpdate = deps.updatePort?.applyUpdate !== undefined && deps.updatePort.canApplyUpdate !== false
+  const canUpdateFromSourceBase = canApplyUpdate && deps.updatePort?.canUpdateFromSource !== false
+
+  const resolveDenyFilter = (input: {
+    readonly scope?: ProviderScope
+    readonly projectRoot?: string
+    readonly accountId?: string
+    readonly harnessId?: string
+  }) => {
+    const trimmedRoot = input.projectRoot?.trim()
+    const projectRoot =
+      trimmedRoot !== undefined && trimmedRoot !== ""
+        ? trimmedRoot
+        : input.scope?.kind === "project"
+          ? input.scope.directory
+          : undefined
+    return {
+      ...(projectRoot === undefined ? {} : { projectRoot }),
+      ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
+      ...(input.harnessId === undefined ? {} : { harnessId: input.harnessId }),
+    }
+  }
 
   const resolveEffectiveVersion = async (
     profile: HarnessProfile,
@@ -427,6 +456,14 @@ export const registerStewardProviderRpc = async (
     }
   }
 
+  const refreshEnvironment = async (scope: ProviderScope, harnessId: string | undefined): Promise<void> => {
+    if (scope.kind === "project" && normalizeWorkspaceIdentity(scope.directory, osEnv.platform) !== normalizeWorkspaceIdentity(deps.cwd, osEnv.platform)) return
+    const affected = deps.profiles.filter((profile) => harnessId === undefined || profile.id === harnessId)
+    if (affected.length === 0) return
+    await Promise.all(affected.map((profile) => deps.onCatalogInvalidate(profile.id, "environment")))
+    await deps.onProviderReload()
+  }
+
   const buildBuiltinSummary = async (scope: ProviderScope, profile: HarnessProfile): Promise<ProviderSummaryView> => {
     const override = await deps.settingsStore.getEffectiveOverride(scope, profile.id)
     const authDoc = await readAuthState(deps.storage, profile.id).catch(() => undefined)
@@ -496,6 +533,8 @@ export const registerStewardProviderRpc = async (
       ...(discovery === undefined ? {} : { discovery }),
       source: "builtin",
       ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
+      canApplyUpdate,
+      canUpdateFromSource: canUpdateFromSourceBase && supportsOpenSourceUpdate(profile.id),
     }
   }
 
@@ -520,6 +559,8 @@ export const registerStewardProviderRpc = async (
       env,
       updateState: updateStates.get(custom.harnessId) ?? { status: "idle" },
       source: custom.source,
+      canApplyUpdate,
+      canUpdateFromSource: false,
     }
   }
 
@@ -582,7 +623,16 @@ export const registerStewardProviderRpc = async (
           if (deps.profiles.some((entry) => entry.id === custom.harnessId)) continue
           providers.push(await buildCustomSummary(input.scope, custom))
         }
-        return { hostLabel: deps.hostLabel, lastCheckedAt, providers }
+        return {
+          hostLabel: deps.hostLabel,
+          lastCheckedAt,
+          providers,
+          capabilities: {
+            canAddHarness,
+            canApplyUpdate,
+            canUpdateFromSource: canUpdateFromSourceBase,
+          },
+        }
       } catch (cause) {
         return ctx.error("rejected", formatRpcErrorText(cause), { code: "list-failed" })
       }
@@ -637,13 +687,13 @@ export const registerStewardProviderRpc = async (
 
     "providers.setRuntimeVariant": async (input, ctx) => {
       try {
-        await resolveSummary(input.scope, input.harnessId)
-        await deps.settingsStore.setRuntimeVariant(input.scope, input.harnessId, input.runtimeVariant)
         const profile = deps.profiles.find((entry) => entry.id === input.harnessId)
-        if (profile !== undefined) {
-          const activeBin = deps.settingsStore.cachedBinaryPath(profile.id)
-          deps.acpBinary[profile.id] = deps.resolveBinaryFor(profile, activeBin)
+        if (profile === undefined || defaultRuntimeVariantFor(profile.id) === undefined) {
+          throw new Error(`runtimeVariant is not supported for Harness "${input.harnessId}"`)
         }
+        await deps.settingsStore.setRuntimeVariant(input.scope, input.harnessId, input.runtimeVariant)
+        const activeBin = deps.settingsStore.cachedBinaryPath(profile.id)
+        deps.acpBinary[profile.id] = deps.resolveBinaryFor(profile, activeBin)
         await deps.onCatalogInvalidate(input.harnessId)
         await deps.onProviderReload()
         const provider = await resolveSummary(input.scope, input.harnessId)
@@ -734,11 +784,18 @@ export const registerStewardProviderRpc = async (
           )
         }
       }
-      if (deps.updatePort?.applyUpdate === undefined) {
+      if (!canApplyUpdate || deps.updatePort?.applyUpdate === undefined) {
         return ctx.error(
           "rejected",
           `No verified update artifact or pinned digest is configured for "${input.harnessId}".`,
           { code: "update-unverified", harnessId: input.harnessId },
+        )
+      }
+      if (fromSource && !canUpdateFromSourceBase) {
+        return ctx.error(
+          "rejected",
+          `fromSource updates are disabled by the active update runtime for "${input.harnessId}".`,
+          { code: "from-source-refused", harnessId: input.harnessId },
         )
       }
       try {
@@ -777,6 +834,7 @@ export const registerStewardProviderRpc = async (
           input.isSecret,
         )
         const harnessId = input.envScope.kind === "harness" ? input.envScope.harnessId : undefined
+        await refreshEnvironment(input.scope, harnessId)
         await emitChanged(input.scope, "env", harnessId)
         return { entry }
       } catch (cause) {
@@ -788,6 +846,7 @@ export const registerStewardProviderRpc = async (
       try {
         const removed = await deps.settingsStore.removeEnv(input.scope, input.envScope, input.key)
         const harnessId = input.envScope.kind === "harness" ? input.envScope.harnessId : undefined
+        if (removed) await refreshEnvironment(input.scope, harnessId)
         await emitChanged(input.scope, "env", harnessId)
         return { removed }
       } catch (cause) {
@@ -863,7 +922,7 @@ export const registerStewardProviderRpc = async (
 
     "providers.permissions.listDenies": async (input, ctx) => {
       try {
-        const denies = deps.granularDenyStore === undefined ? [] : await deps.granularDenyStore.list(input)
+        const denies = deps.granularDenyStore === undefined ? [] : await deps.granularDenyStore.list(resolveDenyFilter(input))
         return { denies }
       } catch (cause) {
         return ctx.error("rejected", formatRpcErrorText(cause), { code: "list-denies-failed" })
@@ -882,8 +941,8 @@ export const registerStewardProviderRpc = async (
 
     "providers.permissions.clearAllDenies": async (input, ctx) => {
       try {
-        const removedCount = deps.granularDenyStore === undefined ? 0 : await deps.granularDenyStore.clearAll(input)
-        if (removedCount > 0) await emitChanged({ kind: "global" }, "permissions", input.harnessId)
+        const removedCount = deps.granularDenyStore === undefined ? 0 : await deps.granularDenyStore.clearAll(resolveDenyFilter(input))
+        if (removedCount > 0) await emitChanged(input.scope ?? { kind: "global" }, "permissions", input.harnessId)
         return { removedCount }
       } catch (cause) {
         return ctx.error("rejected", formatRpcErrorText(cause), { code: "clear-all-denies-failed" })

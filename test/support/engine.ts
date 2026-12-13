@@ -10,14 +10,11 @@ import {
   devinDialect,
   type WireDialect,
 } from "../../src/wire-dialect"
-import { freebuffFixtureDialect } from "./profile"
 
 export const FAKE_BIN = fileURLToPath(new URL("../fake-acp.ts", import.meta.url))
 
-export type FakeDialect = "devin" | "antigravity" | "claude-acp" | "cursor" | "github-copilot" | "freebuff"
-// Legacy loop set: long-standing suites assert devin/antigravity/freebuff
-// wire shapes specifically. New dialects are opted into explicitly.
-export const FAKE_DIALECTS: readonly FakeDialect[] = ["devin", "antigravity", "freebuff"]
+export type FakeDialect = "devin" | "antigravity" | "claude-acp" | "cursor" | "github-copilot"
+export const FAKE_DIALECTS: readonly FakeDialect[] = ["devin", "antigravity"]
 
 export const wireDialectFor = (dialect: FakeDialect): WireDialect =>
   dialect === "antigravity"
@@ -28,9 +25,7 @@ export const wireDialectFor = (dialect: FakeDialect): WireDialect =>
         ? cursorDialect
         : dialect === "github-copilot"
           ? copilotDialect
-          : dialect === "freebuff"
-            ? freebuffFixtureDialect
-            : devinDialect
+          : devinDialect
 
 // The meta the real client would deliver for `update` under `dialect` —
 // in-process stub engines emit updates through the same typed seam rather

@@ -1,12 +1,13 @@
 import type { Plugin } from "@opencode/plugin/tui"
-import { createMemo, createRoot, createSignal } from "solid-js"
-import { harnessUiDescriptor } from "../harness-ui-descriptors"
+import { batch, createMemo, createRoot, createSignal } from "solid-js"
+import { harnessUiDescriptor, supportsFromSourceUi } from "../harness-ui-descriptors"
 import {
   STEWARD_PROVIDER_RPC,
   type ProviderAccountView,
   type ProviderBridgeMode,
   type ProviderEnvScope,
   type ProviderPermissionDenyView,
+  type ProviderRuntimeCapabilities,
   type ProviderScope,
   type ProviderSummaryView,
 } from "../protocol/provider-rpc"
@@ -20,6 +21,20 @@ import {
 export { formatRelativeChecked }
 
 const EMPTY_DENIES: readonly ProviderPermissionDenyView[] = []
+const DEFAULT_CAPABILITIES: ProviderRuntimeCapabilities = {
+  canAddHarness: false,
+  canApplyUpdate: false,
+  canUpdateFromSource: false,
+}
+
+const denyFilterForScope = (
+  scope: ProviderScope,
+  harnessId?: string,
+): { readonly scope: ProviderScope; readonly projectRoot?: string; readonly harnessId?: string } => ({
+  scope,
+  ...(scope.kind === "project" ? { projectRoot: scope.directory } : {}),
+  ...(harnessId === undefined ? {} : { harnessId }),
+})
 
 const bindRpc = (client: Plugin.Context["client"]) => client.rpc(STEWARD_PROVIDER_RPC)
 export type StewardProviderRpcClient = ReturnType<typeof bindRpc>
@@ -35,7 +50,6 @@ export type PendingTuiAuth = {
   readonly mode: "auto" | "code" | "command" | "key" | "external"
   readonly url?: string
   readonly instructions?: string
-  readonly command?: readonly string[]
   readonly copyCommand?: string
 }
 
@@ -70,7 +84,7 @@ const nextBridgeMode = (mode: ProviderBridgeMode): ProviderBridgeMode =>
         ? false
         : true
 
-type AuthAction = "start-oauth" | "start-key" | "complete" | "cancel" | "switch" | "rename" | "logout"
+type AuthAction = "start-oauth" | "start-key" | "start-external" | "complete" | "cancel" | "switch" | "rename" | "logout"
 
 const accountSelectOptions = (accounts: readonly ProviderAccountView[]) =>
   accounts.map((a) => ({
@@ -87,18 +101,33 @@ const buildAuthMenuOptions = (
   const options: Array<{ title: string; value: AuthAction; description?: string }> = []
   if (pending !== undefined && pending.harnessId === p.harnessId) {
     options.push(
-      { title: "Complete pending sign-in", value: "complete", description: pending.url ?? pending.instructions },
+      { title: "Complete pending sign-in", value: "complete", description: pending.url ?? pending.copyCommand ?? pending.instructions },
       { title: "Cancel pending sign-in", value: "cancel" },
     )
   }
+  const descriptor = harnessUiDescriptor(p.harnessId)
+  const primaryOption = descriptor.authMethodOptions.find(
+    (opt) => opt.value === "oauth-personal" || opt.value === "oauth" || opt.value === "command",
+  )
+  const externalOption = descriptor.authMethodOptions.find((opt) => opt.value === "external")
   options.push(
     {
-      title: p.authKind === "oauth-personal" ? "Sign in with OAuth (Google / browser)" : "Start vendor CLI sign-in",
+      title:
+        p.authKind === "oauth-personal"
+          ? `Sign in with OAuth — ${primaryOption?.label ?? "Google account (Personal or Enterprise)"}`
+          : `Start vendor CLI sign-in${primaryOption ? ` — ${primaryOption.label}` : ""}`,
       value: "start-oauth",
       description: "Steward-local per-account sign-in (works alongside OpenCode /connect)",
     },
     { title: "Set harness API key", value: "start-key", description: "Stored write-only in isolated secret store" },
   )
+  if (externalOption !== undefined) {
+    options.push({
+      title: externalOption.label,
+      value: "start-external",
+      description: "Run vendor CLI login manually or attach an existing CLI session",
+    })
+  }
   if (p.accounts.length > 1) {
     options.push({ title: "Switch active account", value: "switch" })
   }
@@ -136,6 +165,7 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
     const [hostLabel, setHostLabel] = createSignal<string>("local")
     const [lastCheckedAt, setLastCheckedAt] = createSignal<string | null>(null)
     const [providers, setProviders] = createSignal<readonly ProviderSummaryView[]>([])
+    const [capabilities, setCapabilities] = createSignal<ProviderRuntimeCapabilities>(DEFAULT_CAPABILITIES)
     const [selectedHarnessId, setSelectedHarnessId] = createSignal<string | undefined>(undefined)
     const [loading, setLoading] = createSignal<boolean>(true)
     const [busy, setBusy] = createSignal<boolean>(false)
@@ -152,6 +182,12 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       const currentId = selectedHarnessId()
       return (currentId !== undefined ? list.find((p) => p.harnessId === currentId) : undefined) ?? list[0]
     })
+
+    const canAddHarness = (): boolean => capabilities().canAddHarness
+    const canApplyUpdateFor = (p: ProviderSummaryView | undefined): boolean =>
+      p !== undefined && (p.canApplyUpdate ?? capabilities().canApplyUpdate)
+    const canUpdateFromSourceFor = (p: ProviderSummaryView | undefined): boolean =>
+      p !== undefined && (p.canUpdateFromSource ?? (capabilities().canUpdateFromSource && supportsFromSourceUi(p.harnessId)))
 
     const inPromptFlow = (): boolean => promptFlowDepth > 0
 
@@ -173,19 +209,24 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       const seq = ++refreshSeq
       setLoading(providers().length === 0)
       try {
-        const res = await rpc["providers.list"]({ scope: scope() })
+        const activeScope = scope()
+        const res = await rpc["providers.list"]({ scope: activeScope })
         if (disposed || seq !== refreshSeq) return
-        setUnavailable(undefined)
-        setHostLabel(res.hostLabel)
-        setLastCheckedAt(res.lastCheckedAt)
-        setProviders(res.providers)
-        if (typeof rpc["providers.permissions.listDenies"] === "function") {
-          const denyRes = await rpc["providers.permissions.listDenies"]({}).catch(() => ({ denies: EMPTY_DENIES }))
-          if (!disposed && seq === refreshSeq) setPermissionDenies(denyRes.denies)
-        }
-        if (res.providers.length > 0 && !res.providers.some((p) => p.harnessId === selectedHarnessId())) {
-          setSelectedHarnessId(res.providers[0]!.harnessId)
-        }
+        const denyRes = typeof rpc["providers.permissions.listDenies"] === "function"
+          ? await rpc["providers.permissions.listDenies"](denyFilterForScope(activeScope)).catch(() => ({ denies: EMPTY_DENIES }))
+          : { denies: EMPTY_DENIES }
+        if (disposed || seq !== refreshSeq) return
+        batch(() => {
+          setUnavailable(undefined)
+          setHostLabel(res.hostLabel)
+          setLastCheckedAt(res.lastCheckedAt)
+          setProviders(res.providers)
+          setCapabilities(res.capabilities ?? DEFAULT_CAPABILITIES)
+          setPermissionDenies(denyRes.denies)
+          if (res.providers.length > 0 && !res.providers.some((p) => p.harnessId === selectedHarnessId())) {
+            setSelectedHarnessId(res.providers[0]!.harnessId)
+          }
+        })
       } catch (cause) {
         if (disposed || seq !== refreshSeq) return
         setUnavailable(formatRpcErrorText(cause))
@@ -345,7 +386,7 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
     }
 
     const addProvider = async (): Promise<void> => {
-      if (disposed) return
+      if (disposed || !canAddHarness()) return
       await withPromptFlow(async () => {
         const agentIdOrCommand = await ctx.ui.dialog.prompt({
           title: "ACP Registry agent ID",
@@ -390,6 +431,7 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
     const applyUpdate = async (fromSource = false): Promise<void> => {
       const p = selectedProvider()
       if (disposed || p === undefined) return
+      if (fromSource ? !canUpdateFromSourceFor(p) : !canApplyUpdateFor(p)) return
       await runAction(async (client) => {
         const res = await client["providers.update"]({
           harnessId: p.harnessId,
@@ -426,32 +468,29 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       })
     }
 
-    const startOAuthSignIn = async (p: ProviderSummaryView): Promise<void> => {
+    const startSignIn = async (p: ProviderSummaryView, methodIdOverride?: "oauth-personal" | "external"): Promise<void> => {
       let label: string | undefined
-      let isolatedProfile: boolean | undefined
-      if (p.authKind !== "oauth-personal") {
-        const rawLabel = await ctx.ui.dialog.prompt({
-          title: `${p.displayName} — Account label (optional)`,
-          placeholder: "e.g. Work or Personal",
-        })
-        if (disposed) return
-        if (rawLabel !== undefined && rawLabel.trim() !== "") label = rawLabel.trim()
-        const isoChoice = await ctx.ui.dialog.select<boolean>({
-          title: `${p.displayName} — CLI credential directory mode`,
-          options: [
-            { title: "Isolated per-account directory", value: true, description: "Dedicated config dir per account (recommended)" },
-            { title: "Shared global CLI profile", value: false, description: "Reuse default system CLI profile" },
-          ],
-        })
-        if (disposed || isoChoice === undefined) return
-        isolatedProfile = isoChoice
-      }
+      const rawLabel = await ctx.ui.dialog.prompt({
+        title: `${p.displayName} — Account label (optional)`,
+        placeholder: "e.g. Work or Personal",
+      })
+      if (disposed) return
+      if (rawLabel !== undefined && rawLabel.trim() !== "") label = rawLabel.trim()
+      const isolatedProfile = await ctx.ui.dialog.select<boolean>({
+        title: `${p.displayName} — CLI credential directory mode`,
+        options: [
+          { title: "Isolated per-account directory", value: true, description: "Dedicated config dir per account (recommended)" },
+          { title: "Shared global CLI profile", value: false, description: "Reuse default system CLI profile" },
+        ],
+      })
+      if (disposed || isolatedProfile === undefined) return
+      const methodId = methodIdOverride ?? (p.authKind === "oauth-personal" ? "oauth-personal" : undefined)
       await runAction(async (client) => {
         const started = await client["providers.auth.start"]({
           harnessId: p.harnessId,
-          ...(p.authKind === "oauth-personal" ? { methodId: "oauth-personal" } : {}),
+          ...(methodId === undefined ? {} : { methodId }),
           ...(label === undefined ? {} : { label }),
-          ...(isolatedProfile === undefined ? {} : { isolatedProfile }),
+          isolatedProfile,
         })
         if (disposed) return
         if (started.status === "signed-in") {
@@ -460,20 +499,27 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
           await refresh()
           return
         }
+        const copyCommand =
+          started.copyCommand !== undefined && started.copyCommand.trim() !== ""
+            ? started.copyCommand
+            : started.command !== undefined && started.command.length > 0
+              ? started.command.join(" ")
+              : undefined
         setPendingAuth({
           attemptId: started.attemptId,
           harnessId: started.harnessId,
           mode: started.mode,
           ...(started.url === undefined ? {} : { url: started.url }),
           ...(started.instructions === undefined ? {} : { instructions: started.instructions }),
-          ...(started.command === undefined ? {} : { command: started.command }),
-          ...(started.copyCommand === undefined ? {} : { copyCommand: started.copyCommand }),
+          ...(copyCommand === undefined ? {} : { copyCommand }),
         })
         setNotice({
           kind: "info",
           text: started.url
             ? `Open URL & press 'a' -> Complete: ${started.url}`
-            : started.instructions ?? "Pending sign-in started; select Complete when ready.",
+            : copyCommand !== undefined && !(started.instructions ?? "").includes(copyCommand)
+              ? `${started.instructions ? `${started.instructions} ` : ""}Command: ${copyCommand}`
+              : started.instructions ?? "Pending sign-in started; select Complete when ready.",
         })
       })
     }
@@ -637,7 +683,8 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
           options: buildAuthMenuOptions(p, pending, localAccounts),
         })
         if (disposed || action === undefined) return
-        if (action === "start-oauth") return startOAuthSignIn(p)
+        if (action === "start-oauth") return startSignIn(p)
+        if (action === "start-external") return startSignIn(p, "external")
         if (action === "start-key") return saveApiKey(p)
         if (action === "complete" && pending !== undefined && pending.harnessId === p.harnessId) {
           return completePendingSignIn(p, pending)
@@ -734,8 +781,10 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       const p = selectedProvider()
       if (disposed || p === undefined || rpc === undefined) return
       await withPromptFlow(async () => {
+        const activeScope = scope()
+        const filter = denyFilterForScope(activeScope, p.harnessId)
         const listed = typeof rpc["providers.permissions.listDenies"] === "function"
-          ? await rpc["providers.permissions.listDenies"]({ harnessId: p.harnessId }).catch(() => ({ denies: EMPTY_DENIES }))
+          ? await rpc["providers.permissions.listDenies"](filter).catch(() => ({ denies: EMPTY_DENIES }))
           : { denies: EMPTY_DENIES }
         if (disposed) return
         const entries = listed.denies
@@ -744,6 +793,10 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
           return
         }
         type DenyAction = { readonly kind: "clear-one"; readonly id: string } | { readonly kind: "clear-all" }
+        const scopeDesc =
+          activeScope.kind === "project"
+            ? `Remove all ${entries.length} saved deny rule(s) in ${activeScope.directory} for this Harness`
+            : `Remove all ${entries.length} saved deny rule(s) across every project and account for this Harness`
         const choice = await ctx.ui.dialog.select<DenyAction>({
           title: `${p.displayName} — Saved permission denies (${entries.length})`,
           options: [
@@ -752,13 +805,13 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
               value: { kind: "clear-one" as const, id: d.id },
               description: `${d.accountId} · ${d.projectRoot}`,
             })),
-            { title: `Clear all denies for ${p.displayName}`, value: { kind: "clear-all" as const }, description: `Remove all ${entries.length} saved deny rule(s) across every project and account for this Harness` },
+            { title: `Clear all denies for ${p.displayName}`, value: { kind: "clear-all" as const }, description: scopeDesc },
           ],
         })
         if (disposed || choice === undefined) return
         if (choice.kind === "clear-all") {
           await runAction(async (client) => {
-            const res = await client["providers.permissions.clearAllDenies"]({ harnessId: p.harnessId })
+            const res = await client["providers.permissions.clearAllDenies"](filter)
             if (disposed) return
             setNotice({ kind: "success", text: `Cleared ${res.removedCount} saved deny rule(s) for ${p.displayName}.` })
             await refresh()
@@ -780,6 +833,10 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       hostLabel,
       lastCheckedAt,
       providers,
+      capabilities,
+      canAddHarness,
+      canApplyUpdateFor,
+      canUpdateFromSourceFor,
       selectedProvider,
       setSelectedHarnessId,
       loading,

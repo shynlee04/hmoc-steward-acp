@@ -5,6 +5,7 @@ import {
   isDarwinPlatform, isWindowsPlatform, normalizeSpawnArgv, pathFor,
   resolveCrossOsEnv, terminateSubprocess, type CrossOsEnv,
 } from "../cross-os-platform"
+import { prepareProfileLaunchEnv, resolveLaunchCommandProcessor } from "../engine-launch"
 import type { HarnessProfile } from "../harness-profile"
 import type { ProviderAccountView } from "../protocol/provider-rpc"
 import { createAccountDirOps, type AccountDirFs } from "./account-dir-ops"
@@ -81,17 +82,10 @@ export interface OAuthIntegrationController {
 export type LogoutAuthority = { readonly kind: "user-surface" } | { readonly kind: "integration-revoke" }
 
 interface PendingAttempt {
-  readonly attemptId: string
-  readonly harnessId: string
-  readonly accountId: string
-  readonly label: string
-  readonly accountDir?: string
-  readonly oauthBinaryKind: OAuthBinaryKind
-  readonly ownership: AccountOwnership
-  readonly mode: AuthStartResult["mode"]
-  readonly submitCode?: (code: string) => Promise<void>
-  readonly markCommitted?: () => void
-  readonly abortCleanup: () => Promise<void>
+  readonly attemptId: string; readonly harnessId: string; readonly accountId: string; readonly label: string
+  readonly accountDir?: string; readonly oauthBinaryKind: OAuthBinaryKind; readonly ownership: AccountOwnership
+  readonly mode: AuthStartResult["mode"]; readonly submitCode?: (code: string) => Promise<void>
+  readonly markCommitted?: () => void; readonly abortCleanup: () => Promise<void>
 }
 
 const URL_LINE_RE = /https:\/\/[^\s"'<>]+/
@@ -202,8 +196,7 @@ export const createOAuthIntegrationController = (deps: {
     if (profile === undefined) throw new Error(`Unknown harness "${harnessId}"`)
     return profile
   }
-  const scrubbedEnv = (profile: HarnessProfile): Record<string, string> =>
-    stripLoaderEnv(scrubSpawnEnv({ ...(deps.baseEnv ?? process.env) }, profile.dialect))
+  const scrubbedEnv = (profile: HarnessProfile): Record<string, string> => stripLoaderEnv(scrubSpawnEnv({ ...(deps.baseEnv ?? process.env) }, profile.dialect))
   const stopProc = (proc: AuthSpawnResult): Promise<unknown> =>
     terminateSubprocess(proc, { graceMs: 500, ctx: osEnv }).catch(() => undefined)
   const commitAccount = async (harnessId: string, record: AuthAccountRecord): Promise<ProviderAccountView> => {
@@ -234,24 +227,27 @@ export const createOAuthIntegrationController = (deps: {
   }
 
   const startAntigravityOAuth = async (
-    profile: HarnessProfile, accountId: string, label: string, attemptId: string, ownership: AccountOwnership,
+    profile: HarnessProfile, accountId: string, label: string, attemptId: string, ownership: AccountOwnership, isolated: boolean,
   ): Promise<{ readonly result: AuthStartResult; readonly attempt: PendingAttempt }> => {
-    const bin = deps.resolveBinary(profile.id) ?? profile.launch.defaultCommand ?? "agy"
-    const accountDir = await accountDirs.ensureIsolatedAccountDir(profile.id, accountId)
+    const bin = deps.resolveBinary(profile.id) ?? profile.launch.defaultCommand
+    if (bin === undefined) throw new Error(`${profile.dialect.displayName} login binary is not configured or installed`)
+    const accountDir = isolated ? await accountDirs.ensureIsolatedAccountDir(profile.id, accountId) : undefined
     let proc: AuthSpawnResult | undefined
     let committed = false
     const cleanupDir = async (): Promise<void> => {
-      if (!committed) await accountDirs.removeIsolatedAccountDirSafe(profile.id, accountDir, { accountId })
+      if (!committed && accountDir !== undefined) await accountDirs.removeIsolatedAccountDirSafe(profile.id, accountDir, { accountId })
     }
     try {
       const legacy = isLegacyAgyServer(bin, osEnv.platform)
       const oauthBinaryKind: OAuthBinaryKind = legacy ? "agy-par" : "agy-cli"
-      const scrubbed = scrubbedEnv(profile)
-      const env = legacy ? { ...scrubbed, GEMINI_HOME: accountDir, AGY_ACP_FORCE_FILE_STORAGE: "1" } : scrubbed
-      const rawArgv = legacy ? [bin, "--login"] : [bin, "acp", "--gemini-dir", accountDir, "--app-data-dir", "antigravity-acp", "--login"]
-      proc = spawner({ argv: normalizeSpawnArgv(rawArgv, osEnv), cwd: deps.cwd, env })
+      const appDataDir = profile.accountIsolation?.mountLayout?.xdgDataSuffix ?? "antigravity-acp"
+      const mountEnv: Readonly<Record<string, string>> = legacy && accountDir !== undefined ? { GEMINI_HOME: accountDir, AGY_ACP_FORCE_FILE_STORAGE: "1" } : {}
+      const { launchEnv: env } = prepareProfileLaunchEnv(profile, deps.baseEnv ?? process.env, mountEnv, true, { platform: osEnv.platform, arch: osEnv.arch, homedir: osEnv.homedir })
+      const rawArgv = legacy ? [bin, "--login"] : accountDir === undefined ? [bin, "acp", "--login"] : [bin, "acp", "--gemini-dir", accountDir, "--app-data-dir", appDataDir, "--login"]
+      const commandProcessor = resolveLaunchCommandProcessor(bin, rawArgv[0] ?? bin, osEnv)
+      proc = spawner({ argv: normalizeSpawnArgv(rawArgv, osEnv, undefined, commandProcessor), cwd: deps.cwd, env })
       const url = await readStreamUntilUrl([proc.stdout, proc.stderr], startTimeoutMs)
-      if (url === undefined) throw new Error("Antigravity login did not emit an OAuth authorization URL within timeout")
+      if (url === undefined) throw new Error(`${profile.dialect.displayName} login did not emit an OAuth authorization URL within timeout`)
       const activeProc = proc
       const abortCleanup = async (): Promise<void> => {
         await stopProc(activeProc)
@@ -266,9 +262,9 @@ export const createOAuthIntegrationController = (deps: {
           activeProc.stdin?.end()
           const exitCode = await Promise.race([
             activeProc.exited,
-            new Promise<never>((_, reject) => { completeTimer = setTimeout(() => reject(new Error("Antigravity login timed out waiting for completion")), completeTimeoutMs) }),
+            new Promise<never>((_, reject) => { completeTimer = setTimeout(() => reject(new Error(`${profile.dialect.displayName} login timed out waiting for completion`)), completeTimeoutMs) }),
           ])
-          if (exitCode !== 0) throw new Error(`Antigravity login failed with exit code ${String(exitCode)}`)
+          if (exitCode !== 0) throw new Error(`${profile.dialect.displayName} login failed with exit code ${String(exitCode)}`)
           codeSubmitted = true
         } finally {
           if (completeTimer !== undefined) clearTimeout(completeTimer)
@@ -280,7 +276,7 @@ export const createOAuthIntegrationController = (deps: {
         : ""
       return {
         result: { attemptId, harnessId: profile.id, mode: "code", status: "pending", url, instructions: `Open the URL in your browser, approve sign-in, and paste the authorization code.${sharedKeychainWarning}` },
-        attempt: { attemptId, harnessId: profile.id, accountId, label, accountDir, oauthBinaryKind, mode: "code", ownership, submitCode, markCommitted: () => { committed = true }, abortCleanup },
+        attempt: { attemptId, harnessId: profile.id, accountId, label, ...(accountDir === undefined ? {} : { accountDir }), oauthBinaryKind, mode: "code", ownership, submitCode, markCommitted: () => { committed = true }, abortCleanup },
       }
     } catch (error) {
       if (proc !== undefined) await stopProc(proc)
@@ -297,16 +293,31 @@ export const createOAuthIntegrationController = (deps: {
     const attemptId = `auth_${randomUUID().slice(0, 12)}`
     if (input.methodId === "api-key" || (input.apiKey !== undefined && input.apiKey !== "")) {
       if (input.apiKey === undefined || input.apiKey.trim() === "") throw new Error(`${profile.id}: API key must not be empty`)
+      const apiKeyValue = input.apiKey
       const ownership = ownershipOfCredential(input.credentialId)
       let secretWritten = false
       let accountDir: string | undefined
+      let disposableVerifyDir: string | undefined
       try {
+        const requiresApiKeyBootstrap = profile.accountIsolation?.apiKeyBootstrapSettings !== undefined
+        if (input.isolatedProfile === true || requiresApiKeyBootstrap) {
+          accountDir = await accountDirs.ensureIsolatedAccountDir(profile.id, accountId)
+          if (requiresApiKeyBootstrap) await accountDirs.writeApiKeyBootstrapSettings(profile.id, accountDir)
+        } else {
+          disposableVerifyDir = await accountDirs.ensureIsolatedAccountDir(profile.id, `${accountId}-verify`)
+        }
+        const settingsEnv = await deps.settingsStore.resolveHarnessEnv(profile.id, deps.cwd).catch((): Record<string, string> => ({}))
+        const override = await deps.settingsStore.getEffectiveOverride({ kind: "project", directory: deps.cwd }, profile.id).catch(() => undefined)
+        const secretEnv = Object.fromEntries((profile.accountIsolation?.populateEnvVars ?? [canonicalApiKeyVar(profile)]).map((varName) => [varName, apiKeyValue]))
+        await verifyManualAuth({ profile, resolvedBin: deps.resolveBinary(profile.id), cwd: deps.cwd, osEnv, baseEnv: deps.baseEnv ?? process.env, settingsEnv, oauthBinaryKind: "api-key", timeoutMs: startTimeoutMs, secretEnv, accountDir: accountDir ?? disposableVerifyDir, ...(override?.runtimeVariant === undefined ? {} : { runtimeVariant: override.runtimeVariant }) })
+        if (disposableVerifyDir !== undefined) {
+          await accountDirs.removeIsolatedAccountDirSafe(profile.id, disposableVerifyDir, { accountId, step: "remove-verify-dir" })
+          disposableVerifyDir = undefined
+        }
         if (ownership.kind === "steward-local") {
-          await deps.settingsStore.setAccountSecret(profile.id, accountId, canonicalApiKeyVar(profile), input.apiKey)
+          await deps.settingsStore.setAccountSecret(profile.id, accountId, canonicalApiKeyVar(profile), apiKeyValue)
           secretWritten = true
         }
-        if (input.isolatedProfile === true || profile.id === "antigravity") accountDir = await accountDirs.ensureIsolatedAccountDir(profile.id, accountId)
-        if (profile.id === "antigravity" && accountDir !== undefined) await accountDirs.writeAntigravityGeminiApiSettings(accountDir)
         const account = await commitAccount(profile.id, {
           accountId, label, recordedAt: new Date().toISOString(), oauthBinaryKind: "api-key", authStatus: "verified", ownership,
           ...(accountDir === undefined ? {} : { accountDir: p.basename(accountDir) }),
@@ -315,11 +326,12 @@ export const createOAuthIntegrationController = (deps: {
       } catch (error) {
         if (secretWritten) await deps.settingsStore.removeAccountSecret(profile.id, accountId, canonicalApiKeyVar(profile)).catch(accountDirs.onCleanupError(profile.id, "rollback-account-secret", accountId))
         if (accountDir !== undefined) await accountDirs.removeIsolatedAccountDirSafe(profile.id, accountDir, { accountId })
+        if (disposableVerifyDir !== undefined) await accountDirs.removeIsolatedAccountDirSafe(profile.id, disposableVerifyDir, { accountId, step: "remove-verify-dir" })
         throw error
       }
     }
-    if (profile.id === "antigravity" && profile.pluginSignIn && input.methodId !== "command" && input.methodId !== "external") {
-      const { result, attempt } = await startAntigravityOAuth(profile, accountId, label, attemptId, ownershipOfCredential(input.credentialId))
+    if (profile.accountIsolation?.interactiveOAuth !== undefined && profile.pluginSignIn && input.methodId !== "command" && input.methodId !== "external") {
+      const { result, attempt } = await startAntigravityOAuth(profile, accountId, label, attemptId, ownershipOfCredential(input.credentialId), input.isolatedProfile !== false)
       pendingAttempts.set(profile.id, attempt)
       return result
     }
@@ -465,7 +477,7 @@ export const createOAuthIntegrationController = (deps: {
         const existing = await readAuthState(deps.storage, profile.id)
         const target = (existing?.accounts ?? []).find((entry) => entry.accountId === input.accountId)
         if (target !== undefined && connectCredentialIdOf(target) !== undefined) {
-          throw new Error(`${profile.id}: account "${target.label}" is connected via OpenCode /connect; rename it in OpenCode /connect or Settings AccountMenu (OpenCode 2.4.6 plugins only receive ctx.credential.activate, not credential.update).`)
+          throw new Error(`${profile.id}: account "${target.label}" is connected via OpenCode /connect; rename it in OpenCode /connect or Settings AccountMenu (Steward only receives a credential activation signal from the host, not a credential update).`)
         }
         const updated = await renameStoredAccount(deps.storage, profile.id, input.accountId, input.label)
         const doc = await readAuthState(deps.storage, profile.id)

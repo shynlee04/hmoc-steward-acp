@@ -300,7 +300,6 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
   const attachedLoad = await attachForeignSession({
     runtime, binding: bound, sessionID: childSessionID, session, hostSessionId: childSessionID,
     allowNeverPromptedFallback: bound.foreignAck === null, driftJournalTag: "load",
-    ...(bound.operator?.text === undefined ? {} : { systemPrompt: bound.operator.text }),
   })
   if (attachedLoad.kind === "error") throw attachedLoad.error
   if (attachedLoad.kind === "replay-rejected") {

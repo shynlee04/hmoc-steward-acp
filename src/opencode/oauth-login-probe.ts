@@ -4,6 +4,7 @@
 // `prepareProfileEngine` before `oauth-integration.ts` commits `"signed-in"`.
 import { realpath } from "node:fs/promises"
 import { scrubSpawnEnv, stripLoaderEnv, type Acp } from "../acp"
+import { stripIsolatedAccountEnv } from "../acp-frames"
 import {
   isWindowsPlatform,
   mergeExplicitHarnessEnv,
@@ -13,6 +14,7 @@ import {
 } from "../cross-os-platform"
 import { prepareProfileEngine } from "../engine-launch"
 import type { HarnessCliCommandSpec, HarnessProfile } from "../harness-profile"
+import { isPackageRunnerBinary, isUnifiedGrokBuildPath, matchesCommandBasename } from "../launch-command-match"
 import type { ConfiguredLaunch, ExecutableTarget } from "../launch-resolution"
 import {
   boundedJournalMessage,
@@ -21,8 +23,6 @@ import {
 } from "./harness-auth-state"
 
 const DEFAULT_LOGIN_PROBE_TIMEOUT_MS = 15_000
-const GROK_BINARY_BASENAME_RE = /^(?:grok|agent-host)(?:\.(?:exe|cmd|ps1))?$/i
-const GROK_BIN_SEGMENT_RE = /[/\\]\.grok[/\\]bin[/\\]/i
 
 export const isLegacyAgyServerBinary = (binaryPath: string, platform: string): boolean =>
   /^agy_acp_server/i.test(pathFor(platform).basename(binaryPath))
@@ -44,32 +44,6 @@ export const formatShellCmd = (
   }
   const q = (s: string): string => (/^[A-Za-z0-9_./:@%+=,-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`)
   return `${entries.length > 0 ? `${entries.map(([k, v]) => `${k}=${q(v)}`).join(" ")} ` : ""}${cmd.map(q).join(" ")}`
-}
-
-const isUnifiedGrokBuildPath = (binaryPath: string, platform: string): boolean => {
-  const base = pathFor(platform).basename(binaryPath)
-  return GROK_BINARY_BASENAME_RE.test(base) || GROK_BIN_SEGMENT_RE.test(binaryPath)
-}
-
-const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-
-const matchesCommandBasename = (basename: string, command: string): boolean =>
-  new RegExp(`^${escapeRegExp(command)}(?:\\.(?:exe|cmd|ps1))?$`, "i").test(basename)
-
-const isPackageRunnerBinary = (binaryPath: string, platform: string): boolean => {
-  const base = pathFor(platform).basename(binaryPath).toLowerCase()
-  return (
-    base === "npx" ||
-    base === "npx.cmd" ||
-    base === "npx.exe" ||
-    base === "npx.ps1" ||
-    base === "npx-cli.js" ||
-    base === "npx-cli" ||
-    base === "bunx" ||
-    base === "bunx.cmd" ||
-    base === "bunx.exe" ||
-    base === "bunx.ps1"
-  )
 }
 
 export const resolveManualSignInCommand = async (
@@ -132,22 +106,6 @@ export const resolveManualSignInCommand = async (
   }
 }
 
-const stripEnvKeys = (
-  envMap: Record<string, string | undefined>,
-  keys: readonly string[],
-  platform: string,
-): void => {
-  if (keys.length === 0) return
-  if (!isWindowsPlatform(platform)) {
-    for (const key of keys) delete envMap[key]
-    return
-  }
-  const upper = new Set(keys.map((key) => key.toUpperCase()))
-  for (const key of Object.keys(envMap)) {
-    if (upper.has(key.toUpperCase())) delete envMap[key]
-  }
-}
-
 export interface ManualAccountAuthProbeInput {
   readonly profile: HarnessProfile
   readonly resolvedBin: string | null
@@ -158,18 +116,63 @@ export interface ManualAccountAuthProbeInput {
   readonly accountDir?: string
   readonly oauthBinaryKind: OAuthBinaryKind
   readonly runtimeVariant?: "cli" | "language-server"
+  readonly secretEnv?: Readonly<Record<string, string>>
   readonly timeoutMs?: number
   readonly osTarget?: ExecutableTarget
 }
 
 export type ManualAccountAuthProber = (input: ManualAccountAuthProbeInput) => Promise<void>
 
+const buildExternalIsolatedLoginCommand = async (
+  profile: HarnessProfile,
+  resolvedBin: string | null,
+  accountDir: string,
+  platform: string,
+  oauthBinaryKind: OAuthBinaryKind = "external",
+): Promise<string> => {
+  const mount = resolveIsolatedAccountMount({
+    harnessId: profile.id, mountLayout: profile.accountIsolation?.mountLayout, accountDir, oauthBinaryKind, platform,
+  })
+  if (!mount.ok) throw new Error(mount.reason)
+  const mountEnv = mount.env
+  const effectiveCommand = await resolveManualSignInCommand(profile, resolvedBin, platform)
+  const loginCommand: readonly string[] =
+    mount.ok && mount.extraArgs !== undefined && mount.extraArgs.length > 0 && profile.signInAction?.acpSubcommand !== undefined
+      ? (effectiveCommand.at(-1) === "--login"
+          ? [...effectiveCommand.slice(0, -1), ...mount.extraArgs, "--login"]
+          : [...effectiveCommand, ...mount.extraArgs])
+      : effectiveCommand
+  return formatShellCmd(mountEnv, loginCommand, platform)
+}
+
+export const surfaceExternalIsolatedLoginGuidance = async (input: {
+  readonly profile: HarnessProfile
+  readonly resolvedBin: string | null
+  readonly accountDir: string
+  readonly platform: string
+  readonly oauthBinaryKind?: OAuthBinaryKind
+  readonly reportStatus: (message: string) => Promise<void>
+  readonly journal?: (row: Record<string, unknown>) => void
+}): Promise<void> => {
+  const copyCommand = await buildExternalIsolatedLoginCommand(input.profile, input.resolvedBin, input.accountDir, input.platform, input.oauthBinaryKind)
+  const message = `Run "${copyCommand}" in your terminal to sign in to the isolated directory.`
+  await input.reportStatus(message)
+  input.journal?.({
+    event: "external-isolated-login-guidance",
+    harness: input.profile.id,
+    accountDir: pathFor(input.platform).basename(input.accountDir),
+    copyCommand,
+    message,
+  })
+}
+
 export const probeManualAccountAuth: ManualAccountAuthProber = async (input) => {
-  const { profile, resolvedBin, cwd, osEnv, baseEnv, settingsEnv, accountDir, oauthBinaryKind, runtimeVariant } = input
+  const { profile, resolvedBin, cwd, osEnv, baseEnv, settingsEnv, accountDir, oauthBinaryKind, runtimeVariant, secretEnv } = input
   const isolated = accountDir !== undefined
   const isoVars = profile.accountIsolation?.envVars ?? []
-  const strippedSettings: Record<string, string> = { ...settingsEnv }
-  if (isolated) stripEnvKeys(strippedSettings, isoVars, osEnv.platform)
+  const strippedSettings: Record<string, string> = isolated
+    ? stripIsolatedAccountEnv(settingsEnv, isoVars, osEnv.platform)
+    : { ...settingsEnv }
 
   const scrubbedBase = stripLoaderEnv(scrubSpawnEnv({ ...baseEnv }, profile.dialect))
   const lookupBase: Record<string, string> = {}
@@ -235,8 +238,9 @@ export const probeManualAccountAuth: ManualAccountAuthProber = async (input) => 
   if (!mount.ok) throw new Error(mount.reason)
 
   const extra = mergeExplicitHarnessEnv(strippedSettings, mount.env, osEnv.platform)
+  const withSecret = secretEnv === undefined ? extra : mergeExplicitHarnessEnv(extra, secretEnv, osEnv.platform)
   const cleanExtra = Object.fromEntries(
-    Object.entries(extra).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    Object.entries(withSecret).filter((entry): entry is [string, string] => entry[1] !== undefined),
   )
 
   let client: Acp | undefined

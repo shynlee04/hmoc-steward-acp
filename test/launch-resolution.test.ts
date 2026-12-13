@@ -24,7 +24,7 @@ import { prepareProfileEngine, resolveLaunchCommandProcessor } from "../src/engi
 import { claudeAcpProfile, devinProfile, githubCopilotProfile } from "../src/harness-profile"
 import type { HarnessProfile } from "../src/harness-profile"
 import { antigravityProfile } from "../src/harness-antigravity"
-import { claudeFixtureProfile, cursorFixtureProfile, freebuffFixtureProfile } from "./support/profile"
+import { claudeFixtureProfile, cursorFixtureProfile } from "./support/profile"
 import { classifyRowScope } from "../src/core/catalog-evidence"
 
 const SCRATCH = realpathSync(tmpdir())
@@ -302,7 +302,6 @@ describe("E2 configured-bin version at admission", () => {
     { profile: devinProfile, configured: { optionBin: "" }, version: null, source: "options" },
     { profile: claudeFixtureProfile, configured: { optionBin: "" }, version: null, source: "options" },
     { profile: cursorFixtureProfile, configured: { optionBin: "" }, version: null, source: "options" },
-    { profile: freebuffFixtureProfile, configured: { optionBin: "" }, version: null, source: "options" },
     { profile: antigravityProfile, configured: { optionBin: "" }, version: null, source: "options" },
     { profile: antigravityProfile, configured: {}, envKey: "AGY_ACP_BIN", version: null, source: "env" },
   ]
@@ -404,10 +403,10 @@ describe("ACP-V2-33 Copilot package-runner route identity", () => {
       }
       const cli = stampFor("cli")
       const ls = stampFor("language-server")
-      expect(cli.package).toBe("@github/copilot@1.0.122")
-      expect(ls.package).toBe("@github/copilot-language-server@1.578.0")
-      expect(cli.version).toBe("1.0.122")
-      expect(ls.version).toBe("1.578.0")
+      expect(cli.package).toBe("@github/copilot@1.0.125")
+      expect(ls.package).toBe("@github/copilot-language-server@1.580.1")
+      expect(cli.version).toBe("1.0.125")
+      expect(ls.version).toBe("1.580.1")
       const toStamp = (p: typeof cli) => {
         if (p.path === null) throw new Error("expected resolved binary path")
         return { path: p.path, version: p.version, ...(p.identity === undefined ? {} : { identity: p.identity }), ...(p.package === undefined ? {} : { package: p.package }) }
@@ -450,10 +449,10 @@ describe("ACP-V2-33 symlinked package runners keep package identity", () => {
       }
       const cli = stampFor("cli")
       const ls = stampFor("language-server")
-      expect(cli.package).toBe("@github/copilot@1.0.122")
-      expect(ls.package).toBe("@github/copilot-language-server@1.578.0")
-      expect(cli.version).toBe("1.0.122")
-      expect(ls.version).toBe("1.578.0")
+      expect(cli.package).toBe("@github/copilot@1.0.125")
+      expect(ls.package).toBe("@github/copilot-language-server@1.580.1")
+      expect(cli.version).toBe("1.0.125")
+      expect(ls.version).toBe("1.580.1")
     } finally {
       f.close()
     }
@@ -470,8 +469,8 @@ describe("ACP-V2-33 symlinked package runners keep package identity", () => {
       const resolution = resolveLaunch(githubCopilotProfile.launch, { optionBin: bunxLink, runtimeVariant: "language-server" }, f.cwd, env)
       if (resolution.outcome.kind !== "resolved") throw new Error("expected resolved bunx language-server")
       const provenance = resolveAcpBinary(githubCopilotProfile.launch, { optionBin: bunxLink, runtimeVariant: "language-server" }, f.cwd, env, resolution)
-      expect(provenance.package).toBe("@github/copilot-language-server@1.578.0")
-      expect(provenance.version).toBe("1.578.0")
+      expect(provenance.package).toBe("@github/copilot-language-server@1.580.1")
+      expect(provenance.version).toBe("1.580.1")
     } finally {
       f.close()
     }
@@ -1003,37 +1002,37 @@ describe("Phase 3D 1.2: Antigravity agy-primary + managed fallback across 4-OS m
           launch: claudeAcpProfile.launch,
           options: {},
           executable: realpathSync(npxCli),
-          argv: [realpathSync(npxCli), "-y", "@agentclientprotocol/claude-agent-acp@0.115.1"],
+          argv: [realpathSync(npxCli), "-y", "@agentclientprotocol/claude-agent-acp@0.117.1"],
         },
         {
           launch: claudeAcpProfile.launch,
           options: { optionBin: bunxLink },
           executable: realpathSync(bunBin),
-          argv: [realpathSync(bunBin), "x", "@agentclientprotocol/claude-agent-acp@0.115.1"],
+          argv: [realpathSync(bunBin), "x", "@agentclientprotocol/claude-agent-acp@0.117.1"],
         },
         {
           launch: claudeAcpProfile.launch,
           options: { optionBin: directBunx },
           executable: realpathSync(directBunx),
-          argv: [realpathSync(directBunx), "@agentclientprotocol/claude-agent-acp@0.115.1"],
+          argv: [realpathSync(directBunx), "@agentclientprotocol/claude-agent-acp@0.117.1"],
         },
         {
           launch: githubCopilotProfile.launch,
           options: { optionBin: npxLink, runtimeVariant: "language-server" as const },
           executable: realpathSync(npxCli),
-          argv: [realpathSync(npxCli), "-y", "@github/copilot-language-server@1.578.0", "--acp"],
+          argv: [realpathSync(npxCli), "-y", "@github/copilot-language-server@1.580.1", "--acp"],
         },
         {
           launch: githubCopilotProfile.launch,
           options: { optionBin: bunxLink, runtimeVariant: "cli" as const },
           executable: realpathSync(bunBin),
-          argv: [realpathSync(bunBin), "x", "@github/copilot@1.0.122", "--acp"],
+          argv: [realpathSync(bunBin), "x", "@github/copilot@1.0.125", "--acp"],
         },
         {
           launch: githubCopilotProfile.launch,
           options: { optionBin: directBunx, runtimeVariant: "language-server" as const },
           executable: realpathSync(directBunx),
-          argv: [realpathSync(directBunx), "@github/copilot-language-server@1.578.0", "--acp"],
+          argv: [realpathSync(directBunx), "@github/copilot-language-server@1.580.1", "--acp"],
         },
       ] as const
       for (const entry of matrix) {

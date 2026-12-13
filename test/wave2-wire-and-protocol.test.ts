@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Acp } from "../src/acp"
-import { isLocalWorkspaceCwd, normalizeWorkspaceCwd, sameWorkspaceCwd } from "../src/cross-os-platform"
 import type { HarnessEngine } from "../src/engine-port"
 import { createV1CanonicalClient } from "../src/harnesses/v1-session"
 import { devinDialect } from "../src/wire-dialect"
@@ -49,7 +48,6 @@ const baseEngine = (overrides: Partial<HarnessEngine>): HarnessEngine => ({
   alive: true,
   newSession: async () => ({ sessionId: "s-v1" }),
   loadSession: async () => ({}),
-  listSessions: async () => ({ sessions: [] }),
   prompt: async () => ({ text: "", thoughts: "" }),
   cancel: async () => {},
   setMode: async () => ({}),
@@ -68,23 +66,22 @@ afterEach(async () => {
 })
 
 describe("wave2: unverified JSON-RPC results are named boundary failures", () => {
-  test("session/list and session/prompt reject null, array, and scalar results without a TypeError leak (CS-TYPE-01, CS-TYPE-02)", async () => {
+  test("session/new and session/prompt reject null, array, and scalar results without a TypeError leak (CS-TYPE-01, CS-TYPE-02)", async () => {
     const dir = tempDir()
     const script = scriptAgent(
       dir,
       `import { createInterface } from "node:readline"
 const rl = createInterface({ input: process.stdin })
 const send = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n")
-let listCalls = 0
+let newCalls = 0
 let promptCalls = 0
 rl.on("line", (line) => {
   const msg = JSON.parse(line)
   if (msg.method === "initialize") return send(msg.id, { protocolVersion: 1 })
-  if (msg.method === "session/new") return send(msg.id, { sessionId: "s-wave2" })
-  if (msg.method === "session/list") {
-    listCalls += 1
-    const results = [null, [], "not-a-record", { sessions: [] }]
-    return send(msg.id, listCalls <= results.length ? results[listCalls - 1] : { sessions: [] })
+  if (msg.method === "session/new") {
+    newCalls += 1
+    const results = [null, [], "not-a-record", { sessionId: "s-wave2" }]
+    return send(msg.id, newCalls <= results.length ? results[newCalls - 1] : { sessionId: "s-wave2" })
   }
   if (msg.method === "session/prompt") {
     promptCalls += 1
@@ -95,11 +92,11 @@ rl.on("line", (line) => {
 `,
     )
     const acp = await spawn(script)
+    await expect(acp.newSession(dir)).rejects.toThrow("devin acp session/new returned no valid sessionId")
+    await expect(acp.newSession(dir)).rejects.toThrow("devin acp session/new returned no valid sessionId")
+    await expect(acp.newSession(dir)).rejects.toThrow("devin acp session/new returned no valid sessionId")
     const session = await acp.newSession(dir)
-    await expect(acp.listSessions(dir)).rejects.toThrow("devin acp session/list returned invalid non-object result")
-    await expect(acp.listSessions(dir)).rejects.toThrow("devin acp session/list returned invalid non-object result")
-    await expect(acp.listSessions(dir)).rejects.toThrow("devin acp session/list returned invalid non-object result")
-    await expect(acp.listSessions(dir)).resolves.toEqual({ sessions: [] })
+    expect(session.sessionId).toBe("s-wave2")
     await expect(acp.prompt(session.sessionId, "one")).rejects.toThrow("devin acp session/prompt returned invalid non-object result")
     await expect(acp.prompt(session.sessionId, "two")).rejects.toThrow("devin acp session/prompt returned invalid non-object result")
     await expect(acp.prompt(session.sessionId, "three")).rejects.toThrow("devin acp session/prompt returned invalid non-object result")
@@ -158,8 +155,7 @@ rl.on("line", (line) => {
   const msg = JSON.parse(line)
   const send = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n")
   if (msg.method === "initialize") send({ protocolVersion: 1 })
-  else if (msg.method === "session/new") send({ sessionId: "s-wave2" })
-  else if (msg.method === "session/list") {
+  else if (msg.method === "session/new") {
     const chunk = "x".repeat(1024 * 1024)
     for (let index = 0; index < 16; index += 1) process.stdout.write(chunk)
     process.stdout.write("x")
@@ -168,40 +164,12 @@ rl.on("line", (line) => {
 `,
     )
     const acp = await spawn(script, 30_000)
-    await expect(acp.listSessions(dir)).rejects.toThrow("devin acp stdout frame exceeded maximum buffer size")
+    await expect(acp.newSession(dir)).rejects.toThrow("devin acp stdout frame exceeded maximum buffer size")
     expect(acp.alive).toBe(false)
   }, 20_000)
 })
 
-describe("wave2: workspace cwd comparison folds Windows spellings only", () => {
-  test("drive and UNC paths normalize slashes and case; POSIX paths stay case-sensitive (CS-SEAM-01)", () => {
-    expect(normalizeWorkspaceCwd("C:\\Repo\\App\\")).toBe("c:/repo/app")
-    expect(normalizeWorkspaceCwd("c:/repo/app")).toBe("c:/repo/app")
-    expect(normalizeWorkspaceCwd("C:\\")).toBe("c:/")
-    expect(normalizeWorkspaceCwd("C:\\\\")).toBe("c:/")
-    expect(normalizeWorkspaceCwd("C://")).toBe("c:/")
-    expect(normalizeWorkspaceCwd("c:/")).toBe("c:/")
-    expect(normalizeWorkspaceCwd("\\\\Server\\Share\\Dir\\")).toBe("//server/share/dir")
-    expect(normalizeWorkspaceCwd("/Repo/App/")).toBe("/Repo/App")
-    expect(normalizeWorkspaceCwd("/")).toBe("/")
-    expect(normalizeWorkspaceCwd("//")).toBe("/")
-    expect(normalizeWorkspaceCwd("///")).toBe("/")
-    expect(sameWorkspaceCwd("C://", "C:/")).toBe(true)
-    expect(sameWorkspaceCwd("C:\\\\", "C:\\")).toBe(true)
-    expect(sameWorkspaceCwd("//", "/")).toBe(true)
-    expect(sameWorkspaceCwd("///", "/")).toBe(true)
-    expect(sameWorkspaceCwd("C:\\Repo\\App\\", "c:/repo/app")).toBe(true)
-    expect(sameWorkspaceCwd("\\\\Server\\Share\\Dir\\", "//server/share/dir")).toBe(true)
-    expect(sameWorkspaceCwd("C:\\Repo\\App", "/repo/app")).toBe(false)
-    expect(sameWorkspaceCwd("/Repo/App", "/repo/app")).toBe(false)
-    expect(sameWorkspaceCwd("/repo/app/", "/repo/app")).toBe(true)
-    expect(isLocalWorkspaceCwd("\\\\server\\share")).toBe(true)
-    expect(isLocalWorkspaceCwd("C:\\repo")).toBe(true)
-    expect(isLocalWorkspaceCwd("relative\\dir")).toBe(false)
-    expect(isLocalWorkspaceCwd("")).toBe(false)
-    expect(isLocalWorkspaceCwd(undefined)).toBe(false)
-  })
-
+describe("wave2: wire record boundary guard", () => {
   test("asRecord rejects arrays so array tool params never masquerade as records (CS-TYPE-02)", () => {
     expect(asRecord([])).toBeUndefined()
     expect(asRecord([{ kind: "read" }])).toBeUndefined()

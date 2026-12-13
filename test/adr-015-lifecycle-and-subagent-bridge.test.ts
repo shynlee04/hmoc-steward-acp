@@ -2452,7 +2452,6 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
           },
           configOptions: makeDevinModelConfig().wire,
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async (sessionId) => {
           input.events.onUpdate?.(
             sessionId,

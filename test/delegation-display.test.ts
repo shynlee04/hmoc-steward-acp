@@ -545,8 +545,8 @@ test("antigravity-observation-output: the vendor result record decodes to readab
 // registers a presentation for recorded plugin tool names (Tool.Options /
 // Promise ToolDomain carry none; R4 upstream family). MH-08 step 0 (i).
 // The throwing body keeps this reported `todo` until the seam exists.
-test.todo("delegate-card-fields-only — BLOCKED @ 843a6c5: compact parent delegate card needs an upstream host tool-part presentation seam; no in-repo path without spoofing the name, truncating recorded input or fabricating metadata", () => {
-  throw new Error("BLOCKED @ 843a6c5 — upstream host contract required, see MH-08 step 0 (i)")
+test.todo("delegate-card-fields-only — BLOCKED: compact parent delegate card needs an upstream host tool-part presentation seam; no in-repo path without spoofing the name, truncating recorded input or fabricating metadata", () => {
+  throw new Error("BLOCKED — upstream host contract required for compact parent delegate card presentation")
 })
 
 test("Item #6 OpenTUI mounted frame: late multi-hunk edit_file promotes to GenericTool rendering collapsed summary + expanded diff hunks, while Edit without metadata.files renders no hunks", async () => {

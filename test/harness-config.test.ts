@@ -54,6 +54,24 @@ describe("native harness options", () => {
     expect(resolveOptionsBridgeMode(sameAuto, "devin")).toBe("same-provider-auto")
   })
 
+  test("diagnoses unknown harness configuration and accepts the Copilot provider ID", () => {
+    const setup = parseSetupOptions({
+      harnesses: {
+        "github-copilot-acp": { runtimeVariant: "language-server" },
+        devin: { bridg: false },
+        "misspelled-harness": { bin: "/unused" },
+      },
+    })
+    expect(setup.harnesses?.["github-copilot"]?.runtimeVariant).toBe("language-server")
+    expect(setup.harnesses?.["misspelled-harness"]).toBeUndefined()
+    expect(setup.warnings).toEqual(expect.arrayContaining([
+      expect.stringContaining("harnesses.devin.bridg"),
+      expect.stringContaining("harnesses.misspelled-harness"),
+    ]))
+    expect(() => parseSetupOptions({ harnesses: { devin: { runtimeVariant: "cli" } } }))
+      .toThrow(/harnesses\.devin\.runtimeVariant.*not supported/)
+  })
+
   test("rejects conflicting executable aliases and malformed overlays", () => {
     expect(() => parseSetupOptions({ devin_bin: "/a", harnesses: { devin: { bin: "/b" } } }))
       .toThrow("conflicts with harnesses.devin.bin")
@@ -268,5 +286,22 @@ describe("plugin.setup deprecated option warnings and best-effort bridgeJournal"
         warning: expect.stringContaining("harnesses.devin.models"),
       }),
     )
+  })
+
+  test("CS-SEC-01 rejects credential-shaped keys inside unknown harness blocks", () => {
+    expect(() =>
+      parseSetupOptions({
+        harnesses: {
+          "unknown-harness": { api_key: "sk-leaked-secret" },
+        },
+      }),
+    ).toThrow(/harnesses\.unknown-harness\.api_key/)
+    expect(() =>
+      parseSetupOptions({
+        harnesses: {
+          "custom-vendor": { authToken: "tok-leaked" },
+        },
+      }),
+    ).toThrow(/harnesses\.custom-vendor\.authToken/)
   })
 })

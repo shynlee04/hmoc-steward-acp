@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { AcpError } from "../../src/acp"
 import type { AcpEvents } from "../../src/acp"
+import { catalogEvidenceKey, parseCatalogEvidence } from "../../src/acp-session-core"
 import type { HarnessEngine } from "../../src/engine-port"
 import { antigravityProfile } from "../../src/harness-antigravity"
 import { claudeAcpProfile, cursorProfile, devinProfile } from "../../src/harness-profile"
@@ -106,7 +107,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               ],
             }),
             loadSession: async () => ({}),
-            listSessions: async () => ({ sessions: [] }),
             setConfigOption: async (_sid, configId, value) => {
               setConfigs.push({ optionId: configId, value })
               if (configId === "thinking_level") currentThinking = value
@@ -304,7 +304,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               loadCalls += 1
               return {}
             },
-            listSessions: async () => ({ sessions: [] }),
             prompt: async (sid) => {
               capturedEvents?.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "fresh ok" } }, {})
               return { text: "fresh ok", thoughts: "", stopReason: "end_turn" }
@@ -439,7 +438,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
             loadSession: async () => {
               throw new AcpError(-32602, "Session not found", undefined, "session/load", devinProfile.dialect)
             },
-            listSessions: async () => ({ sessions: [] }),
             setConfigOption: async (_sid, _configId, value) => {
               if (value === "claude-opus-5-5-medium" && sessionSeq === 1) {
                 throw new Error("transient config write failure")
@@ -606,7 +604,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               }
             },
             loadSession: async () => ({}),
-            listSessions: async () => ({ sessions: [] }),
             setConfigOption: async (_sid, _configId, value) => {
               if (value === "claude-opus-5-5-medium" && bridgeSeq === 1) {
                 throw new Error("transient config write failure")
@@ -781,7 +778,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
             loadSession: async () => {
               throw new AcpError(-32602, "Session not found", undefined, "session/load", cursorProfile.dialect)
             },
-            listSessions: async () => ({ sessions: [] }),
             prompt: async (sid, content) => {
               cursorPromptsSent.push(typeof content === "string" ? content : "")
               cursorEvents?.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "np ok" } }, {})
@@ -908,7 +904,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
                 ],
               }
             },
-            listSessions: async () => ({ sessions: [] }),
             setConfigOption: async (_sid, configId, value) => {
               configWrites.push(`${configId}=${value}`)
               return {
@@ -989,6 +984,7 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
 
     // Now drive reconcileAmbiguous (phase: "sent") end-to-end through driver.doStream() on a fresh cold session.
     const reconcileSessionID = "ses_bug6_reconcile"
+    const roleSystemText = "Frozen recovery role."
     const operatorText = "[operator saved instructions — project scope]\nOperator Freeze: obey ADR-14A"
     const operatorDigest = operatorInstructionsDigest({ project: "Operator Freeze: obey ADR-14A" })
     await storage.set(`root-bindings/${reconcileSessionID}`, {
@@ -1005,6 +1001,7 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
       consumedInputs: ["msg_1"],
       operator: { text: operatorText, digest: operatorDigest },
       operatorDelivery: { digest: operatorDigest },
+      roleSystemText,
       creationCatalog: { source: "session/new", model: "gemini-4-carbon", choices: { model: ["gemini-3.8-flash", "gemini-4-carbon"] } },
       creationApplied: { model: "gemini-4-carbon" },
       creationTransportRef: "gemini-4-carbon",
@@ -1046,7 +1043,7 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
     const ambigLoad = loadInputs.find((entry) => entry.sid === "agy-ambig-1")
     expect(ambigLoad).toBeDefined()
     expect(ambigLoad?.mcpCount).toBe(1)
-    expect(ambigLoad?.meta).toEqual({ antigravity: { systemPrompt: { append: operatorText } } })
+    expect(ambigLoad?.meta).toEqual({ antigravity: { systemPrompt: { append: `${roleSystemText}\n\n${operatorText}` } } })
     expect(configWrites.filter((write) => write === "model=gemini-4-carbon").length).toBeGreaterThanOrEqual(2)
     expect(promptsSent.some((text) => text.includes("follow-up turn 2"))).toBe(true)
     const healed = readSessionBindingDocument(await storage.get(`root-bindings/${reconcileSessionID}`))
@@ -1119,7 +1116,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               }
             },
             loadSession: async () => ({}),
-            listSessions: async () => ({ sessions: [] }),
             setMode: async (sid, modeId) => {
               setModes.push(modeId)
               capturedEvents?.onUpdate?.(sid, { sessionUpdate: "current_mode_update", currentModeId: modeId }, {})
@@ -1292,7 +1288,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               }
             },
             loadSession: async () => ({}),
-            listSessions: async () => ({ sessions: [] }),
             setConfigOption: async (sid, configId, value) => {
               if (sid === "agy-dual-1" && configId === "thinking_level" && value === "medium") {
                 throw new Error("post-model effort write failed operationally")
@@ -1460,7 +1455,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
                 }
               },
               loadSession: async () => ({}),
-              listSessions: async () => ({ sessions: [] }),
               prompt: async (sid) => {
                 capturedEvents?.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } }, {})
                 return { text: "ok", thoughts: "", stopReason: "end_turn" }
@@ -1652,7 +1646,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               loadCalls += 1
               return {}
             },
-            listSessions: async () => ({ sessions: [] }),
             setConfigOption: async (_sid, _configId, value) => ({
               configOptions: [
                 {
@@ -1793,7 +1786,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               configOptions: catalogFor(currentModel, currentThinking),
             }),
             loadSession: async () => ({}),
-            listSessions: async () => ({ sessions: [] }),
             setConfigOption: async (_sid, configId, value) => {
               writes.push({ configId, value })
               if (configId === "model") currentModel = value
@@ -1935,7 +1927,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               ],
             }
           },
-          listSessions: async () => ({ sessions: [] }),
           setConfigOption: async (_sid, configId, value) => {
             calls.push(`setConfig:${configId}=${value}`)
             return {
@@ -2063,6 +2054,7 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
 
   test("restoreOnReplacedBase routes through attachForeignSession, fails closed on missing priorOwned, and enforces verdict (BUG-6)", async () => {
     const storage = hostStorage()
+    const loadMeta: unknown[] = []
     const driver = createNativeDelegationDriver({
       profile: antigravityProfile,
       cwd: "/tmp/repo",
@@ -2074,7 +2066,9 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
           {
             alive: true,
             newSession: async () => ({ sessionId: "agy-base-1" }),
-            loadSession: async () => ({
+            loadSession: async (_id, _cwd, _mcp, meta) => {
+              loadMeta.push(meta)
+              return {
               modes: { currentModeId: antigravityProfile.delegatedMode, availableModes: [{ id: antigravityProfile.delegatedMode, name: "Default" }] },
               configOptions: [
                 {
@@ -2086,8 +2080,8 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
                   options: [{ value: "gemini-3.8-flash", name: "Flash" }],
                 },
               ],
-            }),
-            listSessions: async () => ({ sessions: [] }),
+              }
+            },
             prompt: async () => ({ text: "ok", thoughts: "", stopReason: "end_turn" }),
             cancel: async () => {},
             setMode: async () => ({}),
@@ -2095,6 +2089,7 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
             close: async () => {},
           } satisfies HarnessEngine,
           "antigravity",
+          antigravityProfile.dialect.sessionSystemPromptMeta,
         )
         return {
           client,
@@ -2146,6 +2141,8 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
       foreignAck: { turn: 1, stopReason: "end_turn" },
       creationCatalog: { source: "session/new" as const, model: "gemini-4-carbon" },
       creationApplied: { model: "gemini-4-carbon" },
+      roleSystemText: "Frozen replacement role.",
+      operator: { text: "Frozen replacement operator.", digest: operatorInstructionsDigest({ project: "Frozen replacement operator." }) },
     }
     const engineDrifted = await connectAdmissionEngine(runtime, {
       retry: retryInvocation(runtime, "ses_restore_drifted", abort.signal),
@@ -2164,6 +2161,7 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
     await expect(
       engineDrifted.session.prompt("ses_restore_drifted", "agy-drifted-1", "hello"),
     ).rejects.toThrow(/agy-drifted-1/)
+    expect(loadMeta).toEqual([{ antigravity: { systemPrompt: { append: "Frozen replacement role.\n\nFrozen replacement operator." } } }])
   })
 
   test("currentTransportRef updates on quota failover, resumePauseGate resolution, and sentinel-started effort-only writes (BUG-3)", async () => {
@@ -2204,7 +2202,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               configOptions: catalog(currentModel),
             }),
             loadSession: async () => ({}),
-            listSessions: async () => ({ sessions: [] }),
             setConfigOption: async (_sid, _id, value) => {
               currentModel = value
               return { configOptions: catalog(currentModel) }
@@ -2213,6 +2210,10 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               foTurn += 1
               if (foTurn === 2 && currentModel === "swe-2-high") {
                 throw new AcpError(-32000, "quota exhausted", devinQuotaErrorData(), "session/prompt", devinProfile.dialect)
+              }
+              if (foTurn === 3) {
+                foEvents?.onUpdate?.(sid, { sessionUpdate: "config_option_update", configOptions: [] }, {})
+                foEvents?.onUpdate?.(sid, { sessionUpdate: "usage_update", size: 32_000, used: 800 }, { inputTokens: 30, outputTokens: 9 })
               }
               foEvents?.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } }, {})
               return { text: "ok", thoughts: "", stopReason: "end_turn" }
@@ -2269,6 +2270,9 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
       ).stream,
     )
     const afterFo = readSessionBindingDocument(await failoverStorage.get(`bindings/${foSessionID}`))
+    await runtimeForDriver(foDriver)?.evidenceQueue
+    const failoverEvidence = parseCatalogEvidence(await failoverStorage.get(catalogEvidenceKey("devin")))
+    expect(failoverEvidence?.updates.find((row) => row.source === "usage_update")?.contextLimit).toEqual({ model: "swe-2-flash", tokens: 32_000 })
     expect(afterFo.kind).toBe("ok")
     if (afterFo.kind === "ok" && afterFo.binding.kind === "owned-trajectory") {
       expect(afterFo.binding.currentTransportRef).toBe("swe-2-flash")
@@ -2315,7 +2319,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               modes: { currentModeId: antigravityProfile.delegatedMode, availableModes: [{ id: antigravityProfile.delegatedMode, name: "Default" }] },
               configOptions: opts(model, thinking),
             }),
-            listSessions: async () => ({ sessions: [] }),
             setConfigOption: async (_sid, id, value) => {
               if (id === "model" && value === "gemini-4-carbon") {
                 throw new Error("cannot restore carbon")
@@ -2425,7 +2428,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               configOptions: opts(thinking),
             }),
             loadSession: async () => ({}),
-            listSessions: async () => ({ sessions: [] }),
             setConfigOption: async (_sid, id, value) => {
               if (id === "thinking_level") thinking = value
               return { configOptions: opts(thinking) }
@@ -2557,7 +2559,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               ],
             }),
             loadSession: async () => ({}),
-            listSessions: async () => ({ sessions: [] }),
             prompt: async () => ({ text: "ok", thoughts: "", stopReason: "end_turn" }),
             cancel: async () => {},
             setMode: async () => ({}),
@@ -2640,7 +2641,6 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               modes: { currentModeId: antigravityProfile.delegatedMode, availableModes: [{ id: antigravityProfile.delegatedMode, name: "Default" }] },
               configOptions: opts(model),
             }),
-            listSessions: async () => ({ sessions: [] }),
             setConfigOption: async (_sid, id, value) => {
               writes.push({ id, value })
               if (id === "model") model = value

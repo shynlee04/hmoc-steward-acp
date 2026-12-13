@@ -760,7 +760,6 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
           modes: engineModes,
           configOptions: [...engineConfig],
         }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: async () => ({ text: "ok", thoughts: "", stopReason: "end_turn" }),
         compact: async (sid) => {
           capturedEvents?.onUpdate?.(sid, { sessionUpdate: "compaction_update", status: "completed", summary: "compacted root" }, {})
@@ -893,7 +892,6 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
             loadSession: async () => ({
               modes: { currentModeId: antigravityProfile.delegatedMode, availableModes: [{ id: antigravityProfile.delegatedMode }] },
             }),
-            listSessions: async () => ({ sessions: [] }),
             prompt: () => {
               promptCalls += 1
               return new Promise((resolve) => { releasePrompt = resolve })

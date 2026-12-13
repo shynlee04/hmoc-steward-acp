@@ -69,7 +69,7 @@ export interface SwitchSupportDeps {
   readonly evidenceKey: string
   readonly storage: { readonly get: (key: string) => Promise<unknown> }
   readonly journal: (entry: Record<string, unknown>) => void
-  readonly live: () => {
+  readonly live: (accountId?: string) => {
     readonly running: boolean
     readonly acpBinaryProvenance?: CatalogBinaryStamp
     readonly boundAuthEpoch: number
@@ -96,7 +96,7 @@ export const createSwitchSupport = (deps: SwitchSupportDeps) => {
   } | undefined> => {
     const doc = parseCatalogEvidence(await deps.storage.get(deps.evidenceKey).catch(() => undefined))
     if (doc === undefined) return undefined
-    const live = deps.live()
+    const live = deps.live(accountId)
     const acpBinary = live.acpBinaryProvenance ?? doc.acpBinary
     const authEpoch = live.running ? live.boundAuthEpoch : (doc.authEpoch ?? live.knownAuthEpoch)
     const effectiveAccountId = accountId !== undefined ? accountId : live.boundAccountId
@@ -324,7 +324,7 @@ export const createSwitchSupport = (deps: SwitchSupportDeps) => {
     const effectiveModel = selectedModel ?? doc?.currentModel
     const scopedRows = (() => {
       if (doc === undefined) return []
-      const live = deps.live()
+      const live = deps.live(accountId)
       const resolvedAccountId = accountId !== undefined ? accountId : live.boundAccountId
       const admissionScope = {
         harness: deps.profile.id,
@@ -364,16 +364,28 @@ export const createSwitchSupport = (deps: SwitchSupportDeps) => {
     return { tokens: resolved.tokens, source }
   }
 
-  const recordContextOverflow = (error: unknown, turn: { readonly sent: SwitchBinding; readonly childSessionID: string }): Promise<void> | undefined => {
+  const recordContextOverflow = (
+    error: unknown,
+    turn: { readonly sent: SwitchBinding; readonly childSessionID: string },
+    owner?: {
+      readonly accountId: string | undefined
+      readonly boundAuthEpoch: number
+      readonly provenance: CatalogBinaryStamp | undefined
+    },
+  ): Promise<void> | undefined => {
     if (!(error instanceof AcpError)) return undefined
     const tokens =
       error.data === undefined ? undefined : deps.profile.dialect.errorData?.(error.data)?.contextOverflowTokens
     if (tokens === undefined) return undefined
-    const live = deps.live()
-    const accountId = turn.sent.accountId ?? live.boundAccountId ?? "default"
-    const model =
-      (deps.sessionCatalogFor?.(turn.sent.foreignSessionID, turn.sent.accountId) ?? deps.sessionCatalogs.get(turn.sent.foreignSessionID))?.model?.currentValue ??
-      turn.sent.creationApplied?.model
+    const live = owner === undefined ? deps.live(turn.sent.accountId) : undefined
+    const resolvedAccountId = owner !== undefined ? owner.accountId : (turn.sent.accountId ?? live?.boundAccountId)
+    const accountId = resolvedAccountId ?? "default"
+    const acpBinary = owner !== undefined ? owner.provenance : live?.acpBinaryProvenance
+    const authEpoch = owner !== undefined ? owner.boundAuthEpoch : (live?.boundAuthEpoch ?? 0)
+    const catalog = deps.sessionCatalogFor === undefined
+      ? deps.sessionCatalogs.get(turn.sent.foreignSessionID)
+      : deps.sessionCatalogFor(turn.sent.foreignSessionID, resolvedAccountId)
+    const model = catalog?.model?.currentValue ?? turn.sent.creationApplied?.model
     if (model === undefined) return undefined
     deps.writeEvidenceRow({
       source: "context-overflow",
@@ -381,8 +393,8 @@ export const createSwitchSupport = (deps: SwitchSupportDeps) => {
       foreignSessionID: turn.sent.foreignSessionID,
       childSessionID: turn.childSessionID,
       harness: deps.profile.id,
-      ...(live.acpBinaryProvenance === undefined ? {} : { acpBinary: live.acpBinaryProvenance }),
-      authEpoch: live.boundAuthEpoch,
+      ...(acpBinary === undefined ? {} : { acpBinary }),
+      authEpoch,
       accountId,
       cwd: deps.cwd,
       contextLimit: { model, tokens },
@@ -402,14 +414,19 @@ export const createSwitchSupport = (deps: SwitchSupportDeps) => {
   const recordUsageBound = (
     update: SessionUpdate,
     turn: { readonly sent: SwitchBinding; readonly childSessionID: string },
+    owner: {
+      readonly accountId: string | undefined
+      readonly boundAuthEpoch: number
+      readonly provenance: CatalogBinaryStamp | undefined
+    },
   ): Promise<void> | undefined => {
     const tokens = update.size
     if (typeof tokens !== "number" || !Number.isSafeInteger(tokens) || tokens <= 0) return undefined
-    const live = deps.live()
-    const accountId = turn.sent.accountId ?? live.boundAccountId ?? "default"
-    const model =
-      (deps.sessionCatalogFor?.(turn.sent.foreignSessionID, turn.sent.accountId) ?? deps.sessionCatalogs.get(turn.sent.foreignSessionID))?.model?.currentValue ??
-      turn.sent.creationApplied?.model
+    const accountId = owner.accountId ?? "default"
+    const catalog = deps.sessionCatalogFor === undefined
+      ? deps.sessionCatalogs.get(turn.sent.foreignSessionID)
+      : deps.sessionCatalogFor(turn.sent.foreignSessionID, owner.accountId)
+    const model = catalog?.model?.currentValue ?? turn.sent.creationApplied?.model
     if (model === undefined) return undefined
     deps.writeEvidenceRow({
       source: "usage_update",
@@ -417,8 +434,8 @@ export const createSwitchSupport = (deps: SwitchSupportDeps) => {
       foreignSessionID: turn.sent.foreignSessionID,
       childSessionID: turn.childSessionID,
       harness: deps.profile.id,
-      ...(live.acpBinaryProvenance === undefined ? {} : { acpBinary: live.acpBinaryProvenance }),
-      authEpoch: live.boundAuthEpoch,
+      ...(owner.provenance === undefined ? {} : { acpBinary: owner.provenance }),
+      authEpoch: owner.boundAuthEpoch,
       accountId,
       cwd: deps.cwd,
       contextLimit: { model, tokens },

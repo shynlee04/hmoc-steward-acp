@@ -1,9 +1,9 @@
 # Tham chiếu hỗ trợ và an toàn (Support & Safety)
 
 > [!NOTE]
-> English is canonical ([support.md](./support.md)). Bản tiếng Anh là bản chuẩn; tham chiếu tiếng Việt này được đồng bộ cho phiên bản `0.7.5`.
+> English is canonical ([support.md](./support.md)). Bản tiếng Anh là bản chuẩn; tham chiếu tiếng Việt này được đồng bộ cho phiên bản `0.8.0`.
 
-Dùng tài liệu này để chẩn đoán lỗi trên năm Harness được hỗ trợ, xuất báo cáo chẩn đoán tương thích đã ẩn bí mật, nắm rõ ranh giới xác thực của nhà cung cấp, kiểm chứng hành vi quyền và hủy lượt, cũng như xem các giới hạn nền tảng hiện hành. Tài liệu cho `0.7.5`.
+Dùng tài liệu này để chẩn đoán lỗi trên năm Harness được hỗ trợ, xuất báo cáo chẩn đoán tương thích đã ẩn bí mật, nắm rõ ranh giới xác thực của nhà cung cấp, kiểm chứng hành vi quyền và hủy lượt, cũng như xem các giới hạn nền tảng hiện hành. Tài liệu cho `0.8.0`.
 
 ## 1. Chẩn đoán lỗi và báo cáo chẩn đoán đã ẩn bí mật
 
@@ -48,13 +48,14 @@ Bắt đầu từ model picker trong OpenCode, nguyên văn thông báo lỗi v�
 ## 5. Giới hạn nền tảng và Harness
 
 - **Harness đang hoạt động.** Devin (`devin`), Antigravity (`antigravity`), Claude Agent ACP (`claude-acp`), Cursor / Grok Build (`cursor`, alias cấu hình `grok-build` và `grok`), và GitHub Copilot (`github-copilot`, provider ID `github-copilot-acp`). Các namespace cũ hoặc chưa cấu hình bị từ chối kèm tên.
+- **Đầu vào prompt chỉ hỗ trợ văn bản.** Steward hiện chỉ truyền khối prompt dạng văn bản xuyên suốt tới phiên ACP ngoại lai; các khối đính kèm hình ảnh và âm thanh chưa được truyền tải trong bản phát hành này.
 - **Hỗ trợ đa hệ điều hành (macOS, Linux, WSL, Windows).** Cơ chế tìm tệp thực thi, shim PowerShell `.ps1`, tệp thực thi host trong WSL, giải nén giới hạn `.tar.gz` và `.zip`, cùng dọn dẹp cây tiến trình hỗ trợ `darwin-{arm64,x64}`, `linux-{x64,arm64}` (gồm WSL) và `win32-{x64,arm64}`.
 - **Thứ tự khởi chạy Antigravity và giới hạn Linux `1.5.2`.** Steward phân giải `AGY_ACP_BIN`, rồi `harnesses.antigravity.bin`, rồi `agy` trên `PATH` hoặc vị trí chuẩn (`~/.local/bin/agy`, Windows tương đương, chạy `agy acp`), và chỉ dự phòng về bản quản lý `1.4.3` (`agy_acp_server.par` trên macOS arm64/x64; `agy_acp_server.exe` trên Windows arm64/x64) khi thiếu `agy`. Trên Linux, gói `1.5.2` chỉ có SHA-256 ở mức archive mà chưa có bảng kiểm chứng từng thành phần, nên không tự dự phòng; hãy cấu hình tường minh `agy acp`, `AGY_ACP_BIN`, hoặc `harnesses.antigravity.bin`.
 - **Danh tính tách biệt giữa `agy acp` và `agy_acp_server.par`.** CLI `agy acp` và bản quản lý `1.4.3` `agy_acp_server.par` giữ danh tính và danh mục riêng. Bằng chứng của bản này không bao giờ suy sang bản kia: luồng đăng nhập của máy chủ quản lý chỉ được bao phủ ở mức tạo lệnh (chưa có biên nhận đăng nhập trên host đã cài), và bằng chứng phiên của `agy` độc lập không nói gì về artifact quản lý.
 - **Mức hiển thị phiên con nội bộ của Claude ACP.** Phiên con Agent/Task của Claude tương quan qua chiếu chung, nhưng tính liên tục sau khởi động lại và mức hiển thị trên Desktop của phiên con do vendor tạo chỉ được bao phủ bởi fixture và chưa vững bằng các tuyến dẫn đầu (Devin, Antigravity). Thiếu thẻ phiên con Claude sau khởi động lại là khoảng trống bằng chứng đã biết, không phải bằng chứng không có phiên con nào chạy.
 - **Giao diện quản lý và đồng bộ `/connect`.** OpenCode sở hữu giao diện phiên, model picker và luồng đa tài khoản `/connect`. TUI `/acp-harnesses` (`steward.acp.harnesses`, alias `/harnesses`, `/acp`) và Desktop **Settings** > **ACP Harnesses** đồng bộ với `/connect` trong khi hiển thị trạng thái sức khỏe, đường dẫn ghi đè, chế độ bridge, `runtimeVariant` và biến môi trường theo Harness.
 - **Công cụ `subagent` tích hợp.** Ủy quyền phiên con dùng công cụ `subagent` của OpenCode với `devin-delegate`, `antigravity-delegate`, `claude-acp-delegate`, `cursor-delegate`, hoặc `github-copilot-delegate`.
-- **Phân phối npm và kho mã nguồn.** Cài đặt gói từ npm (`opencode plugin add hmoc-steward-acp@0.7.5` hoặc `npx hmoc-steward-acp`). Kho công khai tại [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) phân phối mã nguồn sạch, bộ kiểm thử gốc, CI và tài liệu người dùng cuối, và không tiếp nhận pull request từ bên ngoài.
+- **Phân phối npm và kho mã nguồn.** Cài đặt gói từ npm (`opencode plugin add hmoc-steward-acp@0.8.0` hoặc `npx hmoc-steward-acp`). Kho công khai tại [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) phân phối mã nguồn sạch, bộ kiểm thử gốc, CI và tài liệu người dùng cuối, và không tiếp nhận pull request từ bên ngoài.
 
 ## 6. Tài liệu liên quan và báo cáo bảo mật
 

@@ -55,6 +55,8 @@ export interface McpToolCallResult {
 
 export interface SubagentToolContext {
   readonly parentSessionID: string
+  readonly cwd?: string
+  readonly platform?: string
   readonly harnessProviderID: string
   readonly internalAgent: string
   readonly subagentPort: OpenCodeSubagentPort
@@ -106,6 +108,21 @@ const formatAgentModel = (agent: OpenCodeSubagentAgentInfo): string | undefined 
     : base
 }
 
+const hasCustomSameProvider = (
+  agents: readonly OpenCodeSubagentAgentInfo[],
+  ctx: Pick<SubagentToolContext, "harnessProviderID" | "internalAgent">,
+): boolean => agents.some((agent) =>
+  agent.id !== ctx.internalAgent &&
+  agent.providerID !== undefined &&
+  authorizeBridgeAgent({
+    agentId: agent.id,
+    target: agent,
+    activeHarnessProviderID: ctx.harnessProviderID,
+    activeInternalAgent: ctx.internalAgent,
+    bridgeMode: "same-provider-auto",
+  }).allowed,
+)
+
 export const buildOpenCodeSubagentToolDefinition = (
   agents: readonly OpenCodeSubagentAgentInfo[],
   ctx: Pick<SubagentToolContext, "harnessProviderID" | "internalAgent" | "resolveBridge" | "isEnabled">,
@@ -115,21 +132,7 @@ export const buildOpenCodeSubagentToolDefinition = (
   if (bridgeMode !== true && bridgeMode !== "same-provider" && bridgeMode !== "same-provider-auto") {
     return undefined
   }
-  if (bridgeMode === "same-provider-auto") {
-    const hasCustomSameProvider = agents.some(
-      (agent) =>
-        agent.id !== ctx.internalAgent &&
-        agent.providerID !== undefined &&
-        authorizeBridgeAgent({
-          agentId: agent.id,
-          target: agent,
-          activeHarnessProviderID: ctx.harnessProviderID,
-          activeInternalAgent: ctx.internalAgent,
-          bridgeMode,
-        }).allowed,
-    )
-    if (!hasCustomSameProvider) return undefined
-  }
+  if (bridgeMode === "same-provider-auto" && !hasCustomSameProvider(agents, ctx)) return undefined
   const available = agents
     .filter((agent) =>
       authorizeBridgeAgent({
@@ -242,6 +245,9 @@ export const createOpenCodeSubagentHandler = (
       const detail = error instanceof Error ? error.message : String(error)
       return refused(`Delegation failed: unable to list OpenCode agents (${detail})`)
     }
+    if (bridgeMode === "same-provider-auto" && !hasCustomSameProvider(agents, ctx)) {
+      return refused("Delegation refused: bridge=\"same-provider-auto\" requires a custom eligible OpenCode subagent.")
+    }
     const target = agents.find((row) => row.id === agent)
     const agentAuth = authorizeBridgeAgent({
       agentId: agent,
@@ -275,6 +281,8 @@ export const createOpenCodeSubagentHandler = (
         effectiveTargetProvider === ctx.harnessProviderID ? ctx.foreignCoverage : undefined
       const contVerdict = authorizeBridgeContinuation({
         parentSessionID: ctx.parentSessionID,
+        cwd: ctx.cwd,
+        platform: ctx.platform,
         targetAgentID: agent,
         ...(targetContinuationAgent === undefined ? {} : { targetAgent: targetContinuationAgent }),
         ...(effectiveTargetProvider === undefined ? {} : { targetProvider: effectiveTargetProvider }),
@@ -309,6 +317,9 @@ export const createOpenCodeSubagentHandler = (
 
     if (signal.aborted) {
       return refused("Delegation aborted before execution.")
+    }
+    if (ctx.isEnabled?.() === false || ctx.resolveBridge() !== bridgeMode) {
+      return refused("Delegation refused: OpenCode bridge settings changed before execution.")
     }
 
     try {

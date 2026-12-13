@@ -3,7 +3,6 @@ import { For, Show } from "solid-js"
 import {
   harnessUiDescriptor,
   signInMethodTitleFor,
-  supportsFromSourceUi,
 } from "../harness-ui-descriptors"
 import type { ProviderPermissionDenyView, ProviderSummaryView } from "../protocol/provider-rpc"
 import {
@@ -24,6 +23,8 @@ export interface ProvidersDetailProps {
   readonly provider: ProviderSummaryView
   readonly pendingAuth: PendingTuiAuth | undefined
   readonly denies?: readonly ProviderPermissionDenyView[]
+  readonly canApplyUpdate?: boolean
+  readonly canUpdateFromSource?: boolean
 }
 
 export function ProvidersDetailPane(props: ProvidersDetailProps) {
@@ -41,7 +42,8 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
     props.pendingAuth !== undefined && props.pendingAuth.harnessId === p().harnessId
       ? props.pendingAuth
       : undefined
-  const canFromSource = () => supportsFromSourceUi(p().harnessId)
+  const canApplyUpdate = () => props.canApplyUpdate ?? (p().canApplyUpdate ?? false)
+  const canFromSource = () => props.canUpdateFromSource ?? (p().canUpdateFromSource ?? false)
 
   const statusColor = () => {
     const tone = authStatusTone(p())
@@ -91,10 +93,18 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
         </Show>
         <Show when={pending()}>
           {(pend) => (
-            <text fg={warnColor()}>
-              {"Pending sign-in: "}
-              {pend().url ?? pend().instructions ?? "press [a] to complete"}
-            </text>
+            <box flexDirection="column">
+              <text fg={warnColor()}>
+                {"Pending sign-in: "}
+                {pend().url ?? pend().instructions ?? "press [a] to complete"}
+              </text>
+              <Show when={pend().copyCommand !== undefined && pend().copyCommand !== ""}>
+                <text fg={baseColor()}>
+                  {"Command: "}
+                  {pend().copyCommand}
+                </text>
+              </Show>
+            </box>
           )}
         </Show>
       </box>
@@ -128,7 +138,8 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
           )}
         </Show>
         <text fg={mutedColor()}>
-          {"Updates [u/U"}
+          {"Updates [u"}
+          {canApplyUpdate() ? "/U" : ""}
           {canFromSource() ? "/f" : ""}
           {"]: "}
           <span style={{ fg: p().updateState.status === "available" ? accentColor() : baseColor() }}>

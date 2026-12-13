@@ -13,10 +13,10 @@ import {
   isCompactionSettlementObserved,
 } from "./compaction-codec"
 import { journal } from "./journal"
-import { asNumber } from "./language-stream"
 import { accountKeyOf, mapGet, mapHas } from "./runtime-account-maps"
 import { normalizeSteerSelection } from "./session-ownership"
 import { type CompactionWaiter, type ProviderRuntime, runtimeForDriver } from "./state"
+import { decodeUsageCost, projectTurnUsage, type TurnUsageCost } from "./turn-stream-usage"
 
 export const COMPACTION_SYNC_TIMEOUT_MS = 30_000
 const POST_COMPACT_USAGE_GRACE_MS = 150
@@ -293,8 +293,9 @@ export const runSyncedCompaction = async (
   const bound: OwnedTrajectoryBinding = read.binding
   const foreignSessionID = bound.foreignSessionID
   const accountId = bound.accountId
-  const session = slotForAccount(runtime, foreignSessionID, accountId, true)?.session
-  if (session === undefined || !session.alive) return { kind: "fallback", reason: "unattached" }
+  const slot = slotForAccount(runtime, foreignSessionID, accountId, true)
+  const session = slot?.session
+  if (slot === undefined || session === undefined || !session.alive) return { kind: "fallback", reason: "unattached" }
   if (!runtime.isForeignAttached(accountId, foreignSessionID, true) || runtime.foreignToChild.getFor(accountId, foreignSessionID) !== input.sessionID) {
     return { kind: "fallback", reason: "foreign-session-unattached" }
   }
@@ -439,21 +440,26 @@ export const runSyncedCompaction = async (
 
       let contextLimit: number | undefined
       let tokens: SessionCompactionResult["tokens"]
+      let cost: TurnUsageCost | undefined
       if (dispatched.usage !== undefined) {
         const { update, meta } = dispatched.usage
         const view = currentSettingsView(persisted)
-        const write = runtime.switchSupport.recordUsageBound(update, { sent: view, childSessionID: input.sessionID })
+        const write = runtime.switchSupport.recordUsageBound(update, { sent: view, childSessionID: input.sessionID }, {
+          accountId: slot.accountId,
+          boundAuthEpoch: slot.boundAuthEpoch,
+          provenance: session.provenance,
+        })
         if (write !== undefined) await write.catch(() => { })
         if (typeof update.size === "number" && Number.isSafeInteger(update.size) && update.size > 0) {
           contextLimit = update.size
-          const model = runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.model?.currentValue ?? view.creationApplied?.model
-          if (model !== undefined) runtime.publishedContextLimits.set(model, update.size)
         }
+        const usage = projectTurnUsage(meta, undefined, update)
+        cost = decodeUsageCost(usage.raw?.cost)
         tokens = {
-          input: meta.inputTokens ?? asNumber(update.used) ?? 0,
-          output: meta.outputTokens ?? 0,
-          reasoning: 0,
-          cache: { read: meta.cachedReadTokens ?? 0, write: 0 },
+          input: usage.inputTokens.noCache ?? usage.inputTokens.total ?? 0,
+          output: usage.outputTokens.text ?? 0,
+          reasoning: usage.outputTokens.reasoning ?? 0,
+          cache: { read: usage.inputTokens.cacheRead ?? 0, write: usage.inputTokens.cacheWrite ?? 0 },
         }
       }
       journal(runtime, { event: "compaction-synced", session: input.sessionID, foreignSession: foreignSessionID, capability: capability.kind })
@@ -465,6 +471,7 @@ export const runSyncedCompaction = async (
           foreignSessionID,
           pendingInputs: input.pendingInputs,
           ...(contextLimit === undefined ? {} : { contextLimit }),
+          ...(cost === undefined ? {} : { cost }),
           ...(tokens === undefined ? {} : { tokens }),
         }),
       }

@@ -3,7 +3,8 @@ import { createHash } from "node:crypto"
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { readArtifactIdentity, realPathOf } from "../src/cross-os-platform"
+import { readArtifactIdentity, realPathOf, resolveCrossOsEnv } from "../src/cross-os-platform"
+import { createAccountLaunchCache } from "../src/delegation/account-launch-cache"
 import {
   prepareProfileEngine,
   spawnProfileEngine,
@@ -14,6 +15,7 @@ import type { HarnessEngine } from "../src/engine-port"
 import { antigravityDialect, devinDialect, type WireDialect } from "../src/wire-dialect"
 import { FAKE_BIN } from "./support/engine"
 import { antigravityProfile } from "../src/harness-antigravity"
+import { REGISTERED_PROFILES } from "../src/harness-profile"
 import { resolveLaunch } from "../src/launch-resolution"
 import { readCapturedEnv, restoreSavedEnv, setEnv, SPAWN_ENV_FIXTURE } from "./support/spawn-env"
 import { testToken } from "./support/test-tokens"
@@ -220,6 +222,86 @@ const spawnEnvView = (capture: string, dialect: WireDialect = devinDialect): Eng
 })
 
 describe("MH-25 spawn env boundary", () => {
+  const secondaryAuth = {
+    CLAUDE_CODE_OAUTH_TOKEN: testToken("fake-", "claude"),
+    ANTHROPIC_AUTH_TOKEN: testToken("fake-", "auth"),
+    ANTHROPIC_FOUNDRY_API_KEY: testToken("fake-", "az"),
+    GOOGLE_API_KEY: testToken("fake-", "google"),
+    GOOGLE_APPLICATION_CREDENTIALS: "google-fixture.json",
+    AGY_API_KEY: testToken("agy-", "fixture"),
+    ANTIGRAVITY_API_KEY: testToken("fake-", "ag"),
+    COPILOT_TOKEN: testToken("fake-", "cp"),
+    COPILOT_API_KEY: testToken("fake-cp-", "api"),
+    DEVIN_TOKEN: testToken("fake-", "devin"),
+    DEVIN_AUTH_TOKEN: testToken("fake-", "da"),
+    WINDSURF_TOKEN: testToken("fake-", "ws"),
+    CURSOR_AUTH_TOKEN: testToken("fake-", "cursor"),
+    GROK_API_KEY: testToken("fake-", "grok"),
+    XAI_TOKEN: testToken("fake-", "xai"),
+  }
+
+  for (const profile of REGISTERED_PROFILES) {
+    for (const source of ["ambient", "settings"]) {
+      test(`isolated account uses only its own credentials (${profile.id}, ${source})`, async () => {
+        const dir = mkdtempSync(join(tmpdir(), "engine-isolated-env-"))
+        dirs.push(dir)
+        const capture = join(dir, "env.ndjson")
+        const accountId = "fixture-account"
+        const canonicalKey = profile.accountIsolation?.canonicalEnvVar
+        if (canonicalKey === undefined) throw new Error(`${profile.id} needs a canonical account key`)
+        const settings = { HTTP_PROXY: "http://fixture.invalid", ...(source === "settings" ? secondaryAuth : {}) }
+        const cache = createAccountLaunchCache({
+          profiles: [profile],
+          osEnv: resolveCrossOsEnv(),
+          settingsStore: {
+            cachedHarnessEnv: () => settings,
+            getAccountSecret: async () => "isolated-fixture-key",
+          },
+          accountsRootFor: () => join(dir, "accounts"),
+          baseLaunchFor: () => ({}),
+          effectiveBinaryFor: () => "agy",
+          resolvedConnectEnv: () => undefined,
+        })
+        await cache.syncFromAuthState(profile.id, {
+          v: 1,
+          harness: profile.id,
+          state: "signed-in",
+          recordedAt: "2026-12-07T10:00:00.000Z",
+          authEpoch: 1,
+          activeAccountId: accountId,
+          accounts: [{
+            accountId,
+            label: "Fixture",
+            recordedAt: "2026-12-07T10:00:00.000Z",
+            oauthBinaryKind: "api-key",
+            ownership: { kind: "steward-local" },
+          }],
+        })
+        const launchEnv = {
+          PATH: process.env.PATH,
+          AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+          SSL_CERT_FILE: join(dir, "fixture-ca.pem"),
+          ...(source === "ambient" ? secondaryAuth : {}),
+        }
+        const prepare = prepareProfileEngine(
+          { ...profile, launch: spawnEnvView(capture, profile.dialect).launch },
+          SPAWN_ENV_FIXTURE,
+          launchEnv,
+          (id) => cache.extraEnvFor(profile.id, id),
+          (id) => cache.accountIsolatesEnv(profile.id, id),
+        )
+        const engine = await prepare({ cwd: dir, events: {}, accountId }).spawn()
+        engines.push(engine)
+        const env = readCapturedEnv(capture)
+        expect(env[canonicalKey]).toBe("isolated-fixture-key")
+        expect(env.HTTP_PROXY).toBe(settings.HTTP_PROXY)
+        expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true")
+        expect(env.SSL_CERT_FILE).toBe(launchEnv.SSL_CERT_FILE)
+        expect(Object.keys(secondaryAuth).filter((key) => env[key] !== undefined)).toEqual([])
+      })
+    }
+  }
+
   test("excludes known secret surfaces once while preserving vendor, OS and unknown workspace vars", async () => {
     const dir = mkdtempSync(join(tmpdir(), "engine-launch-mh25-env-"))
     dirs.push(dir)
@@ -230,8 +312,8 @@ describe("MH-25 spawn env boundary", () => {
     // the review's widened classes (`*_SECRET_KEY`, `*_PWD`, `*_AUTH`,
     // `*_PAT`, `*_API_KEY`, `*_WEBHOOK_URL`, `*_JAAS_CONFIG`, DSN `_URI`s).
     setEnv("DEVIN_CLOUD", "mh25-cloud-sentinel")
-    setEnv("NPM_HMOC_STEWARD_KEY", "mh25-npm-sentinel")
-    setEnv("HMOC_PUBLIC_DEPLOY_KEY", "mh25-deploy-sentinel")
+    setEnv("NPM_FIXTURE_PUBLISH_KEY", "mh25-npm-sentinel")
+    setEnv("DEVIN_DEPLOY_KEY", "mh25-deploy-sentinel")
     setEnv("NODE_AUTH_TOKEN", "mh25-node-auth-sentinel")
     setEnv("OPENAI_API_KEY", "mh25-openai-sentinel")
     setEnv("ANTHROPIC_API_KEY", "mh25-anthropic-sentinel")
@@ -268,8 +350,8 @@ describe("MH-25 spawn env boundary", () => {
     const env = readCapturedEnv(capture)
     for (const key of [
       "DEVIN_CLOUD",
-      "NPM_HMOC_STEWARD_KEY",
-      "HMOC_PUBLIC_DEPLOY_KEY",
+      "NPM_FIXTURE_PUBLISH_KEY",
+      "DEVIN_DEPLOY_KEY",
       "NODE_AUTH_TOKEN",
       "NPM_TOKEN",
       "OPENAI_API_KEY",
@@ -311,7 +393,7 @@ describe("MH-25 spawn env boundary", () => {
     setEnv("GEMINI_HOME", join(dir, "gemini-home"))
     setEnv("GOOGLE_APPLICATION_CREDENTIALS", "mh25-gac-preserved")
     setEnv("AGY_ADC_AUTH", "mh25-adc-preserved")
-    setEnv("WINDSURF_API_KEY", "mh25-windsurf-preserved")
+    setEnv("WINDSURF_API_KEY", "mh25-windsurf-foreign")
     setEnv("ND_HOST_API", "mh25-nd-preserved")
     setEnv("DEVIN_TOKEN", "mh25-devin-foreign")
     setEnv("DEVIN_API_KEY", "mh25-devin-key-foreign")
@@ -320,14 +402,13 @@ describe("MH-25 spawn env boundary", () => {
     const engine = await spawnProfileEngine(spawnEnvView(capture, antigravityDialect), SPAWN_ENV_FIXTURE)({ cwd: dir, events: {} })
     engines.push(engine)
     const env = readCapturedEnv(capture)
-    for (const key of ["DEVIN_TOKEN", "DEVIN_API_KEY", "OPENAI_API_KEY", "GCP_SERVICE_KEY"]) {
+    for (const key of ["DEVIN_TOKEN", "DEVIN_API_KEY", "WINDSURF_API_KEY", "OPENAI_API_KEY", "GCP_SERVICE_KEY"]) {
       expect(env[key]).toBeUndefined()
     }
     expect(env.GEMINI_API_KEY).toBe("mh25-gemini-preserved")
     expect(env.GEMINI_HOME).toBe(join(dir, "gemini-home"))
     expect(env.GOOGLE_APPLICATION_CREDENTIALS).toBe("mh25-gac-preserved")
     expect(env.AGY_ADC_AUTH).toBe("mh25-adc-preserved")
-    expect(env.WINDSURF_API_KEY).toBe("mh25-windsurf-preserved")
     expect(env.ND_HOST_API).toBe("mh25-nd-preserved")
     expect(env.PATH).toBe(process.env.PATH)
   })

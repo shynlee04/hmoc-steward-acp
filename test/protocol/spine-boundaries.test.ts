@@ -6,13 +6,16 @@ import ts from "typescript"
 const ROOT = join(import.meta.dirname, "..", "..")
 const PROTOCOL = join(ROOT, "src", "protocol")
 
-const MODULES = [
+const REQUIRED_MODULES = [
   "src/protocol/canonical.ts",
-  "src/protocol/negotiate.ts",
-  "src/protocol/v2-transport.ts",
   "src/protocol/v1-translator.ts",
   "src/core/harness-contract.ts",
 ] as const
+const PREVIEW_MODULES = [
+  "src/protocol/negotiate.ts",
+  "src/protocol/v2-transport.ts",
+] as const
+const IS_PRIVATE_CHECKOUT = existsSync(join(ROOT, ".publicignore"))
 
 const V1_WIRE_MODULES = [
   "../acp",
@@ -30,7 +33,7 @@ const V2_SDK = "@agentclientprotocol/sdk/experimental/v2"
 const PLAIN_RECORD_FILE = "src/protocol/plain-record.ts"
 const PROVIDER_RPC_FILE = "src/protocol/provider-rpc.ts"
 const PROVIDER_UI_FORMAT_FILE = "src/protocol/provider-ui-format.ts"
-const PROVIDER_RPC_EXTERNAL_SPECS: readonly string[] = ["@opencode/schema/rpc", "@standard-schema/spec"]
+const PROVIDER_RPC_EXTERNAL_SPECS: readonly string[] = ["@opencode/plugin/rpc", "@standard-schema/spec"]
 
 const allowedExternalSpecsFor = (rel: string): readonly string[] => {
   if (rel === PLAIN_RECORD_FILE) return []
@@ -94,14 +97,17 @@ const protocolFiles = (): string[] =>
 
 describe("Phase 2 spine — module size and transport entrypoint", () => {
   test("every Phase 2 module stays under the 500-LOC cap", () => {
-    for (const rel of MODULES) {
+    const activeModules = IS_PRIVATE_CHECKOUT
+      ? [...REQUIRED_MODULES, ...PREVIEW_MODULES]
+      : [...REQUIRED_MODULES]
+    for (const rel of activeModules) {
       expect(existsSync(join(ROOT, rel))).toBe(true)
       const lineCount = (readFileSync(join(ROOT, rel), "utf8").match(/\n/g) ?? []).length
       expect(lineCount).toBeLessThan(500)
     }
   })
 
-  test("the v2 transport imports only the experimental v2 SDK entrypoint", () => {
+  test.skipIf(!IS_PRIVATE_CHECKOUT)("the v2 transport imports only the experimental v2 SDK entrypoint", () => {
     const specs = specsIn("src/protocol/v2-transport.ts")
     expect(specs).toContain(V2_SDK)
     expect([...new Set(specs.filter((spec) => spec.startsWith("@agentclientprotocol/sdk")))]).toEqual([V2_SDK])
@@ -110,7 +116,7 @@ describe("Phase 2 spine — module size and transport entrypoint", () => {
 
   test("no Phase 2 file names the retired client class", () => {
     const phase2Files = [
-      ...MODULES,
+      ...REQUIRED_MODULES,
       ...protocolFiles(),
       ...readdirSync(join(ROOT, "test/protocol"))
         .filter((entry) => entry.endsWith(".ts"))
@@ -168,7 +174,7 @@ describe("Phase 2 spine — inward layering and grandfather pins", () => {
     ].join("\n")))).toEqual([])
 
     expect(protocolEdgeViolations("src/protocol/canonical.ts", specifiersOf([
-      'import { Rpc } from "@opencode/schema/rpc"',
+      'import { Rpc } from "@opencode/plugin/rpc"',
       'import type { StandardSchemaV1 } from "@standard-schema/spec"',
       'import { x } from "../core/catalog-evidence"',
       'import { readFileSync } from "node:fs"',
@@ -178,7 +184,7 @@ describe("Phase 2 spine — inward layering and grandfather pins", () => {
       'import { negotiate } from "./negotiate"',
       'import { client } from "@agentclientprotocol/sdk/experimental/v2"',
     ].join("\n")))).toEqual([
-      "@opencode/schema/rpc",
+      "@opencode/plugin/rpc",
       "@standard-schema/spec",
       "../core/catalog-evidence",
       "node:fs",
@@ -188,12 +194,14 @@ describe("Phase 2 spine — inward layering and grandfather pins", () => {
     ])
 
     expect(protocolEdgeViolations(PROVIDER_RPC_FILE, specifiersOf([
-      'import { Rpc } from "@opencode/schema/rpc"',
+      'import { Rpc } from "@opencode/plugin/rpc"',
+      'import { Rpc as PhantomRpc } from "@opencode/schema/rpc"',
       'import type { StandardSchemaV1 } from "@standard-schema/spec"',
       'import { v2 } from "@agentclientprotocol/sdk/experimental/v2"',
       'import { out } from "../delegation/server"',
       'import { readFileSync } from "node:fs"',
     ].join("\n")))).toEqual([
+      "@opencode/schema/rpc",
       "@agentclientprotocol/sdk/experimental/v2",
       "../delegation/server",
       "node:fs",
@@ -202,12 +210,12 @@ describe("Phase 2 spine — inward layering and grandfather pins", () => {
     expect(protocolEdgeViolations(PROVIDER_UI_FORMAT_FILE, specifiersOf([
       'import type { ProviderSummaryView } from "./provider-rpc"',
       'import { canonical } from "./canonical"',
-      'import { Rpc } from "@opencode/schema/rpc"',
+      'import { Rpc } from "@opencode/plugin/rpc"',
       'import { solid } from "solid-js"',
       'import { host } from "../opencode/plugin"',
     ].join("\n")))).toEqual([
       "./canonical",
-      "@opencode/schema/rpc",
+      "@opencode/plugin/rpc",
       "solid-js",
       "../opencode/plugin",
     ])

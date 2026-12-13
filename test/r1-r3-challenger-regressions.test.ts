@@ -221,7 +221,6 @@ describe("R1–R3 Gate 2 Challenger regressions", () => {
             ],
           }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async (sid, content) => {
             const raw = typeof content === "string" ? content : ""
             const nonceMatch = /([0-9a-f-]{36})/.exec(raw)
@@ -318,7 +317,6 @@ describe("R1–R3 Gate 2 Challenger regressions", () => {
         configOptions: [{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] }],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sid, content) => {
         const text = typeof content === "string" ? content : ""
         if (text === "/compact") {
@@ -430,7 +428,6 @@ describe("R1–R3 Gate 2 Challenger regressions", () => {
       alive: true,
       newSession: async () => ({ sessionId: "devin-adm-1", modes: { availableModes: [{ id: "accept-edits", name: "Accept Edits" }], currentModeId: "accept-edits" } }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async () => {
         promptCalls += 1
         return { text: `ok-${promptCalls}`, thoughts: "", stopReason: "end_turn" }

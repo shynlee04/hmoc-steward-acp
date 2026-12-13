@@ -141,7 +141,6 @@ import type {
   CanonicalTurnSettlement,
 } from "../../src/protocol/canonical"
 import type { HarnessWireProtocol } from "../../src/core/harness-contract"
-import { openV2Transport, V2TransportError } from "../../src/protocol/v2-transport"
 import {
   bindV1HostCallbacks,
   translateV1SessionUpdate,
@@ -266,13 +265,6 @@ const v1Failure = (error: unknown): CanonicalPeerFailure =>
       ? { kind: "session-not-found" }
       : { kind: "json-rpc", code: error.code }
     : { kind: "other" }
-
-const v2Failure = (error: unknown): CanonicalPeerFailure => {
-  if (!(error instanceof V2TransportError)) return { kind: "other" }
-  if (error.failure.kind === "session-not-found") return { kind: "session-not-found" }
-  if (error.failure.kind === "json-rpc") return { kind: "json-rpc", code: error.failure.code }
-  return { kind: "other" }
-}
 
 const recordOf = (value: unknown): Readonly<Record<string, unknown>> | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value)
@@ -426,56 +418,6 @@ export const openScriptedV1Peer = async (options: ScriptedV1PeerOptions = {}): P
       connection.close()
       await peer.close()
       rmSync(configDir, { recursive: true, force: true })
-    },
-  }
-}
-
-export interface SdkV2PeerOptions {
-  readonly onPermission?: import("../../src/protocol/permission").CanonicalPermissionHandler
-}
-
-export const openSdkV2Peer = async (options: SdkV2PeerOptions = {}): Promise<CanonicalPeer> => {
-  const peer = spawnSdkPeer("v2")
-  const opened = await openV2Transport({
-    input: peer.input,
-    output: peer.output,
-    client: { name: "canonical-contract", version: "0.1.0" },
-    ...(options.onPermission === undefined ? {} : { onPermission: options.onPermission }),
-  })
-  if (opened.kind !== "ready") {
-    await peer.close()
-    throw new Error(`canonical v2 peer did not initialize: ${opened.kind}`)
-  }
-  const transport = opened.transport
-  return {
-    wire: 2,
-    info: transport.initialize.info,
-    authMethods: transport.initialize.authMethods,
-    newSession: (cwd) => transport.newSession({ cwd }),
-    resumeSession: (request) => transport.resumeSession(request),
-    prompt: async (request) => ({ kind: "inserted", messageId: (await transport.prompt(request)).messageId }),
-    cancelSession: (sessionId) => transport.cancelSession(sessionId),
-    setConfigOption: (sessionId, configId, value) => transport.setConfigOption(
-      typeof value === "boolean"
-        ? { sessionId, configId, type: "boolean", value }
-        : { sessionId, configId, type: "id", value },
-    ),
-    nextUpdate: (sessionId) => transport.nextUpdate(sessionId),
-    settleTurn: (sessionId) => transport.settleTurn(sessionId),
-    methods: () => peer.methods(),
-    translationIssues: () => [],
-    droppedTranslationIssues: () => 0,
-    refusalOfResume: async (sessionId) => {
-      try {
-        await transport.resumeSession({ sessionId, cwd: process.cwd() })
-        return { kind: "other" }
-      } catch (error) {
-        return v2Failure(error)
-      }
-    },
-    close: async () => {
-      await transport.close()
-      await peer.close()
     },
   }
 }

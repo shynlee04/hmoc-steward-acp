@@ -388,7 +388,6 @@ export const reconcileAmbiguous = async (
     runtime,
     binding,
     sessionID: binding.childSessionID,
-    ...(binding.operator?.text === undefined ? {} : { systemPrompt: binding.operator.text }),
     session: {
       provenance: session.provenance,
       capabilities: session.capabilities,

@@ -9,6 +9,7 @@ import { antigravityProfile } from "../src/harness-antigravity"
 import { claudeAcpProfile, devinProfile, githubCopilotProfile } from "../src/harness-profile"
 import type { HarnessProfile } from "../src/harness-profile"
 import { createOAuthIntegrationController } from "../src/opencode/oauth-integration"
+import { validateEnvKey } from "../src/opencode/provider-secret-keys"
 import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
 import { createMemorySecretStore } from "./support/memory-secret-store"
 import { PLUGIN_ID } from "../src/process-ownership"
@@ -89,6 +90,27 @@ afterEach(() => {
 })
 
 describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () => {
+  test("publishing-key env names are rejected at settings time via the shared reserved-env predicate", async () => {
+    for (const key of ["NPM_FIXTURE_PUBLISH_KEY", "npm_fixture_publish_key", "DEVIN_DEPLOY_KEY", "some_deploy_key"]) {
+      expect(() => validateEnvKey(key)).toThrow(/reserved/)
+    }
+    expect(validateEnvKey("FIXTURE_VISIBLE_SETTING")).toBe("FIXTURE_VISIBLE_SETTING")
+
+    const dir = makeTempDir("steward-publishing-env-")
+    const storage = hostStorage()
+    const store = createProviderSettingsStore({
+      storage,
+      secretStore: createMemorySecretStore(),
+      osEnv: { platform: process.platform, arch: process.arch, env: process.env, homedir: dir },
+    })
+    await expect(
+      store.setEnv({ kind: "global" }, { kind: "shared-global" }, "NPM_FIXTURE_PUBLISH_KEY", "fixture-publish", true),
+    ).rejects.toThrow(/reserved/)
+    await expect(
+      store.setEnv({ kind: "global" }, { kind: "harness", harnessId: "devin" }, "devin_deploy_key", "fixture-deploy", false),
+    ).rejects.toThrow(/reserved/)
+  })
+
   test("list, overrides, custom providers, checkUpdates, closed/open update policy, and redacted per-harness env isolation", async () => {
     const dir = makeTempDir("steward-rpc-")
     const storage = hostStorage()
@@ -287,6 +309,16 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
     expect(isRecord(openUpdateRaw) ? openUpdateRaw["version"] : undefined).toBe("0.115.0")
     expect(updatedCalls).toEqual([{ harnessId: "claude-acp", fromSource: true }])
 
+    const beforeRejectedVariant = invalidated.length
+    await expect(invokeRpc(host, "providers.setRuntimeVariant", {
+      scope: { kind: "global" },
+      harnessId: "devin",
+      runtimeVariant: "cli",
+    })).rejects.toThrow(/runtimeVariant.*not supported/)
+    expect(invalidated).toHaveLength(beforeRejectedVariant)
+
+    const beforeEnv = invalidated.length
+    const beforeEnvReloads = reloads
     // env.set / env.remove: secret redaction (value: null) + strict per-harness non-leakage
     const sharedPlainRaw = await invokeRpc(host, "providers.env.set", {
       scope: { kind: "global" },
@@ -357,6 +389,8 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
     expect(await settingsStore.resolveHarnessEnv("devin", dir)).toEqual({
       HTTP_PROXY: "http://127.0.0.1:8888",
     })
+    expect(invalidated.slice(beforeEnv)).toEqual(["antigravity", "devin", "claude-acp", "devin", "antigravity", "devin"])
+    expect(reloads - beforeEnvReloads).toBe(4)
 
     await reg.dispose()
   })

@@ -11,7 +11,6 @@ import type {
   NewSessionResult,
   PromptContent,
   PromptOutcome,
-  SessionListResult,
 } from "./acp"
 
 export interface HarnessEngine {
@@ -23,7 +22,6 @@ export interface HarnessEngine {
     mcpServers?: ReadonlyArray<McpServerEntry>,
     meta?: AcpJsonObject,
   ): Promise<LoadSessionResult>
-  listSessions(cwd?: string): Promise<SessionListResult>
   prompt(sessionId: string, content: string | PromptContent[], signal?: AbortSignal): Promise<PromptOutcome>
   cancel(sessionId: string): Promise<void>
   setMode(sessionId: string, modeId: string): Promise<unknown>

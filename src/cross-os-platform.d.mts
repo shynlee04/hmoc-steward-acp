@@ -50,7 +50,7 @@ export function mergePlatformEnv(
   override?: Readonly<Record<string, string | undefined>>,
   platform?: string,
 ): Record<string, string | undefined>
-export const RESERVED_HARNESS_ENV: ReadonlySet<string>
+export function isReservedHarnessEnvKey(key: string): boolean
 export function mergeExplicitHarnessEnv(
   base: Readonly<Record<string, string | undefined>>,
   override?: Readonly<Record<string, string | undefined>>,
@@ -366,11 +366,6 @@ export interface ManagedInstallOffer {
   readonly members: readonly ArtifactMember[]
   readonly verificationLevel?: "archive" | "archive-and-members"
 }
-
-// ---- Lexical workspace cwd semantics (DSH-19) ----
-export function isLocalWorkspaceCwd(value: string | undefined): value is string
-export function normalizeWorkspaceCwd(value: string): string
-export function sameWorkspaceCwd(candidate: string | undefined, activeCwd: string): boolean
 
 // ---- F11: bounded version probe + macOS desktop plist evidence (SET-24) ----
 // What the spawn runner observed: exitCode null on spawn failure, signal

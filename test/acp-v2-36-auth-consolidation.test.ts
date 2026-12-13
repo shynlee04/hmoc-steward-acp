@@ -42,6 +42,7 @@ import { probeManualAccountAuth, resolveManualSignInCommand } from "../src/openc
 import { executeProfileSignOut } from "../src/opencode/oauth-signout"
 import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
 import { createMemorySecretStore } from "./support/memory-secret-store"
+import { testToken } from "./support/test-tokens"
 
 const REPO_ROOT = join(import.meta.dirname, "..")
 const tempDirs: string[] = []
@@ -185,12 +186,12 @@ appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.s
     const baseEnv: Record<string, string> = {
       PATH: binDir,
       HOME: dir,
-      WINDSURF_API_KEY: "ambient-windsurf",
-      DEVIN_API_KEY: "ambient-devin",
-      ANTHROPIC_API_KEY: "ambient-anthropic",
-      XAI_API_KEY: "ambient-xai",
-      CURSOR_API_KEY: "ambient-cursor",
-      COPILOT_GITHUB_TOKEN: "ambient-copilot",
+      WINDSURF_API_KEY: testToken("ambient-", "windsurf"),
+      DEVIN_API_KEY: testToken("ambient-", "devin"),
+      ANTHROPIC_API_KEY: testToken("ambient-", "anthropic"),
+      XAI_API_KEY: testToken("ambient-", "xai"),
+      CURSOR_API_KEY: testToken("ambient-", "cursor"),
+      COPILOT_GITHUB_TOKEN: testToken("ambient-", "copilot"),
     }
     const osEnv = resolveCrossOsEnv({ platform: "linux", arch: "x64", homedir: dir, env: baseEnv })
     const settingsStore = createProviderSettingsStore({ storage, secretStore: createMemorySecretStore(), osEnv })
@@ -474,6 +475,69 @@ rl.on("line", (line) => {
     ).rejects.toThrow(/antigravity: sign-in verification failed \(.*managed artifact integrity verification failed.*\); complete login in your terminal and try again/)
   })
 
+  test("probeManualAccountAuth strips settings secret tokens from the isolated probe spawn env", async () => {
+    const dir = scratchDir("acp36-probe-settings-env-")
+    const envOut = join(dir, "probe-env.json")
+    const peerBin = join(dir, "devin")
+    writeFileSync(
+      peerBin,
+      `#!${process.execPath}
+import { writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+writeFileSync(${JSON.stringify(envOut)}, JSON.stringify({
+  CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN ?? null,
+  GOOGLE_API_KEY: process.env.GOOGLE_API_KEY ?? null,
+  ANTHROPIC_AUTH_TOKEN: process.env.ANTHROPIC_AUTH_TOKEN ?? null,
+  NPM_FIXTURE_PUBLISH_KEY: process.env.NPM_FIXTURE_PUBLISH_KEY ?? null,
+  WINDSURF_API_KEY: process.env.WINDSURF_API_KEY ?? null,
+  FIXTURE_VISIBLE_SETTING: process.env.FIXTURE_VISIBLE_SETTING ?? null,
+  XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME ?? null,
+}));
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "probe-settings-ok" } }) + "\\n");
+  }
+});
+`,
+      { mode: 0o755 },
+    )
+    chmodSync(peerBin, 0o755)
+
+    const accountDir = join(dir, "acct")
+    const linuxOsEnv = resolveCrossOsEnv({ platform: "linux", arch: "x64", homedir: dir, env: { PATH: dir } })
+    await probeManualAccountAuth({
+      profile: devinProfile,
+      resolvedBin: peerBin,
+      cwd: dir,
+      osEnv: linuxOsEnv,
+      baseEnv: { PATH: dir },
+      settingsEnv: {
+        CLAUDE_CODE_OAUTH_TOKEN: testToken("fake-", "claude"),
+        GOOGLE_API_KEY: testToken("fake-", "google"),
+        ANTHROPIC_AUTH_TOKEN: testToken("fake-", "auth"),
+        NPM_FIXTURE_PUBLISH_KEY: testToken("probe-settings-", "publish-key"),
+        WINDSURF_API_KEY: testToken("fake-", "ws"),
+        FIXTURE_VISIBLE_SETTING: "probe-visible",
+      },
+      accountDir,
+      oauthBinaryKind: "vendor-cli",
+    })
+    const capturedEnv: unknown = JSON.parse(readFileSync(envOut, "utf8"))
+    expect(capturedEnv).toEqual({
+      CLAUDE_CODE_OAUTH_TOKEN: null,
+      GOOGLE_API_KEY: null,
+      ANTHROPIC_AUTH_TOKEN: null,
+      NPM_FIXTURE_PUBLISH_KEY: null,
+      WINDSURF_API_KEY: null,
+      FIXTURE_VISIBLE_SETTING: "probe-visible",
+      XDG_CONFIG_HOME: join(accountDir, "config"),
+    })
+  })
+
   test("preserves byte-identical isolated mount layouts and account dir subdirs across all 5 harnesses (POSIX + win32)", async () => {
     const posixAcct = "/tmp/steward-accts/acct_1"
     const winAcct = "C:\\Accounts\\acct_1"
@@ -620,7 +684,7 @@ rl.on("line", (line) => {
       resolvedBin: "/opt/bin/agy",
       cwd: dir,
       osEnv: linuxOsEnv,
-      baseEnv: { PATH: pathDir, HOME: homeDir, GEMINI_API_KEY: "ambient-gemini-secret" },
+      baseEnv: { PATH: pathDir, HOME: homeDir, GEMINI_API_KEY: testToken("ambient-gemini-", "fixture") },
       runAcpLogout: async ({ env }) => {
         linuxAcpEnvs.push(env)
       },
@@ -652,7 +716,7 @@ rl.on("line", (line) => {
       resolvedBin: "C:\\bin\\agy.exe",
       cwd: "C:\\repo",
       osEnv: winOsEnv,
-      baseEnv: { PATH: "C:\\bin", GEMINI_API_KEY: "ambient-win-gemini" },
+      baseEnv: { PATH: "C:\\bin", GEMINI_API_KEY: testToken("ambient-win-", "gemini") },
       runAcpLogout: async ({ argv, env }) => {
         winAcpCalls.push({ argv, env })
       },

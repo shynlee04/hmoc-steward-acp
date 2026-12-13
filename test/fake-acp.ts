@@ -46,7 +46,7 @@
 // HSF-01). Process death is observable in FAKE_ACP_LOG as an `exit`
 // event line (and `sigterm` on SIGTERM), in the cli-version/cli-oneshot
 // marker tradition below.
-// FAKE_ACP_DIALECT (devin|antigravity|claude-acp|cursor|github-copilot|freebuff —
+// FAKE_ACP_DIALECT (devin|antigravity|claude-acp|cursor|github-copilot —
 // wire dialect of emitted frames: antigravity strips every vendor key/notification
 // and answers with its own initialize identity; claude-acp, cursor, and
 // github-copilot emit representative initialize agentInfo and dialect-specific
@@ -169,12 +169,6 @@ if (IS_AGY_PAR && hasCliArgFlag("--gemini-dir")) {
 const AGY_CLI_GEMINI_DIR = IS_AGY_CLI ? extractCliArgValue("--gemini-dir") : undefined
 const AGY_PAR_GEMINI_HOME = IS_AGY_PAR ? process.env.GEMINI_HOME : undefined
 
-// FAKE_ACP_DIALECT "freebuff": the worker's standard-ACP `_meta` carriers.
-// FAKE_ACP_FREEBUFF_SESSION (JSON lease observation, or a JSON array
-// indexed per prompt) rides a `session_info_update` before each finish and
-// the prompt result's `_meta["freebuff/run"].session`;
-// FAKE_ACP_FREEBUFF_RUN_USAGE (JSON) adds `freebuff/run.usage`.
-const IS_FREEBUFF = DIALECT === "freebuff"
 const envJson = (name: string): unknown => {
   const raw = process.env[name]
   if (raw === undefined) return undefined
@@ -184,12 +178,7 @@ const envJson = (name: string): unknown => {
     return undefined
   }
 }
-const FREEBUFF_SESSION = envJson("FAKE_ACP_FREEBUFF_SESSION")
-const FREEBUFF_RUN_USAGE = envJson("FAKE_ACP_FREEBUFF_RUN_USAGE")
 const VENDOR_MODELS = envJson("FAKE_ACP_VENDOR_MODELS")
-let freebuffPromptSeq = 0
-const freebuffSessionFor = (): unknown =>
-  Array.isArray(FREEBUFF_SESSION) ? FREEBUFF_SESSION[freebuffPromptSeq] : FREEBUFF_SESSION
 
 // ND-37: every delivered prompt text is the canonical <native-delivery>
 // envelope — head sections, a JSON body of transcript/pending rows, tail
@@ -1018,27 +1007,6 @@ const emitDialectSubagents = (tag = sessionId) => {
 
 const finishPrompt = (stopReason: string) => {
   if (pendingPromptId === undefined) return
-  if (IS_FREEBUFF) {
-    const obs = freebuffSessionFor()
-    if (obs !== undefined) update({ sessionUpdate: "session_info_update", _meta: { "freebuff/session": obs } })
-    respond(pendingPromptId, {
-      stopReason,
-      usage: { used: 1000, size: 262000 },
-      ...(obs === undefined && FREEBUFF_RUN_USAGE === undefined
-        ? {}
-        : {
-          _meta: {
-            "freebuff/run": {
-              ...(FREEBUFF_RUN_USAGE === undefined ? {} : { usage: FREEBUFF_RUN_USAGE }),
-              ...(obs === undefined ? {} : { session: obs }),
-            },
-          },
-        }),
-    })
-    freebuffPromptSeq += 1
-    pendingPromptId = undefined
-    return
-  }
   respond(pendingPromptId, { stopReason, usage: { used: 1000, size: 262000 } })
   pendingPromptId = undefined
 }
@@ -2351,30 +2319,6 @@ const setConfigValue = (id: number | string, configId: string, value: string | b
   respond(id, ackOnly ? {} : { configOptions: target })
 }
 
-// Freebuff request-_meta selection (the worker's own keys): bound at
-// session/new|load onto the session's config copy — unadvertised rows and
-// effort choices refuse the same way the worker's gates do. Returns the
-// refusal wire message, or undefined when the selection applied.
-const applyFreebuffSelection = (sid: string, params: unknown): string | undefined => {
-  const selMeta = (params as { _meta?: unknown } | undefined)?._meta as Record<string, unknown> | undefined
-  const rawModel = typeof selMeta?.["freebuff/model"] === "string" ? selMeta["freebuff/model"] : undefined
-  const selEffort = typeof selMeta?.["freebuff/effort"] === "string" ? selMeta["freebuff/effort"] : undefined
-  if (rawModel === undefined && selEffort === undefined) return undefined
-  if (!sessionConfigs.has(sid)) sessionConfigs.set(sid, configOptions.map((o) => ({ ...o })))
-  const key = rawModel?.startsWith("freebuff-native/") ? rawModel.slice("freebuff-native/".length) : rawModel
-  const cfg = sessionConfigs.get(sid)!
-  const modelOpt = cfg.find((o) => o.id === "model")
-  const advertised = key === undefined || ((modelOpt?.options ?? []) as Array<{ value?: unknown }>).some((choice) => choice.value === key)
-  if (!advertised) return `freebuff-model-ineligible: ${JSON.stringify(key)} is not an open selectable catalog row`
-  if (key !== undefined && modelOpt !== undefined) modelOpt.currentValue = key
-  if (selEffort === undefined) return undefined
-  const effortOpt = cfg.find((o) => o.id === "effort")
-  const offered = ((effortOpt?.options ?? []) as Array<{ value?: unknown }>).some((choice) => choice.value === selEffort)
-  if (!offered) return `freebuff-effort-ineligible: ${JSON.stringify(selEffort)} is not an effort choice of the selected model`
-  if (effortOpt !== undefined) effortOpt.currentValue = selEffort
-  return undefined
-}
-
 const agentCapabilitiesForInit = (): Record<string, unknown> => {
   if (process.env.FAKE_ACP_INIT_CAPS !== undefined) {
     return JSON.parse(process.env.FAKE_ACP_INIT_CAPS) as Record<string, unknown>
@@ -2390,10 +2334,10 @@ const agentInfoForDialect = (): Record<string, unknown> => {
   if (IS_AGY_CLI) return { name: "agy-acp", title: "Antigravity CLI", version: "1.5.26" }
   if (IS_AGY_PAR) return { name: "agy-acp-server", title: "Antigravity Managed Server", version: "1.4.3" }
   if (IS_ANTIGRAVITY) return { name: "antigravity-acp", title: "Antigravity", version: "0.0.0-agy" }
-  if (IS_CLAUDE_ACP) return { name: "claude-agent-acp", title: "Claude Agent ACP", version: "0.115.1" }
-  if (IS_CURSOR) return { name: "cursor-agent-acp", title: "Cursor", version: "2026.12.04" }
-  if (IS_COPILOT_LS) return { name: "copilot-language-server", title: "GitHub Copilot Language Server", version: "1.578.0" }
-  if (IS_COPILOT) return { name: "github-copilot-acp", title: "GitHub Copilot", version: "1.0.122" }
+  if (IS_CLAUDE_ACP) return { name: "claude-agent-acp", title: "Claude Agent ACP", version: "0.117.1" }
+  if (IS_CURSOR) return { name: "cursor-agent-acp", title: "Cursor", version: "2026.12.10" }
+  if (IS_COPILOT_LS) return { name: "copilot-language-server", title: "GitHub Copilot Language Server", version: "1.580.1" }
+  if (IS_COPILOT) return { name: "github-copilot-acp", title: "GitHub Copilot", version: "1.0.125" }
   return { name: "fake-devin", title: "Fake Devin", version: "0.0.0-fake" }
 }
 
@@ -2518,13 +2462,6 @@ const onRequest = async (msg: Rpc) => {
         configOptions = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>[]
       }
       sessionConfigs.set(sessionId, configOptions.map((o) => ({ ...o })))
-      if (IS_FREEBUFF) {
-        const refusal = applyFreebuffSelection(sessionId, params)
-        if (refusal !== undefined) {
-          respondError(id, refusal)
-          return
-        }
-      }
       if (SCENARIO === "recovery") {
         // The trajectory record is born at session/new: a respawned fake
         // answers loads only for sessions a previous process durably
@@ -2568,25 +2505,6 @@ const onRequest = async (msg: Rpc) => {
         }
       }
       if (replayRounds && replayRound(method, id, params)) return
-      // FB-04 S1/S2: the real refused-continuation wire order. A
-      // session_info_update carrying the server-reported stop facts on
-      // `_meta["freebuff/session"]` (src/freebuff-worker.ts emitStopObservation,
-      // sessionObservation field order), then a terminal load error with the
-      // worker's own code (-32000) and refinement ({ failureClass: "refusal" }).
-      if (SCENARIO === "load-refuse-stop") {
-        const target = String(params?.sessionId ?? "")
-        const stop = envJson("FAKE_ACP_LOAD_REFUSE_STOP")
-        if (stop !== undefined) {
-          update({ sessionUpdate: "session_info_update", _meta: { "freebuff/session": stop } }, target)
-        }
-        respondError(
-          id,
-          "freebuff-conversation-context-unavailable: the re-bound instance is no longer live",
-          { failureClass: "refusal" },
-          -32000,
-        )
-        return
-      }
       if (SCENARIO === "wire-errors") {
         respondError(id, "session is locked by a live client (pid 4242)")
         return
@@ -2675,13 +2593,6 @@ const onRequest = async (msg: Rpc) => {
         })
         log("out", { event: "fs-on-load", sessionId, result: preResp.result, error: preResp.error })
       }
-      if (IS_FREEBUFF) {
-        const refusal = applyFreebuffSelection(sessionId, params)
-        if (refusal !== undefined) {
-          respondError(id, refusal)
-          return
-        }
-      }
       respond(id, { ...modesFor(configFor(sessionId)), configOptions: configFor(sessionId), ...(VENDOR_MODELS === undefined ? {} : { models: VENDOR_MODELS }) })
       reportConfig(sessionId, configFor(sessionId))
       // The swap bleed: after the load resolves, Devin can still emit traffic
@@ -2760,14 +2671,6 @@ const onRequest = async (msg: Rpc) => {
         return scriptSubagentsOpen(sid)
       }
       if (SCENARIO === "recovery") return scriptRecovery(id, params ?? {})
-      // FAKE_ACP_FREEBUFF_OBS_MIDTURN=1: the observation rides a mid-turn
-      // session_info_update at prompt receipt — the real worker's
-      // post-admission notify — so a prompt that then errors has already
-      // left lease evidence on the wire.
-      if (IS_FREEBUFF && process.env.FAKE_ACP_FREEBUFF_OBS_MIDTURN === "1") {
-        const obs = freebuffSessionFor()
-        if (obs !== undefined) update({ sessionUpdate: "session_info_update", _meta: { "freebuff/session": obs } })
-      }
       const text = rowsText.slice(0, 400)
       const overflow = rowsText.match(/ND-CONTEXT-OVERFLOW-(\d+)/)
       if (overflow) {

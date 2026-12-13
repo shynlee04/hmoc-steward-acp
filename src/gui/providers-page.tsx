@@ -6,10 +6,11 @@ import {
   type ProviderBridgeMode,
   type ProviderEnvScope,
   type ProviderPermissionDenyView,
+  type ProviderRuntimeCapabilities,
   type ProviderScope,
   type ProviderSummaryView,
 } from "../protocol/provider-rpc"
-import { harnessUiDescriptor } from "../harness-ui-descriptors"
+import { harnessUiDescriptor, supportsFromSourceUi } from "../harness-ui-descriptors"
 import {
   authStatusLabel,
   authStatusTone,
@@ -28,6 +29,29 @@ export interface ProvidersSettingsPageProps {
 
 const GLOBAL_SCOPE_VALUE = "__global__"
 const EMPTY_DENIES: readonly ProviderPermissionDenyView[] = []
+const DEFAULT_CAPABILITIES: ProviderRuntimeCapabilities = {
+  canAddHarness: false,
+  canApplyUpdate: false,
+  canUpdateFromSource: false,
+}
+
+const denyFilterForScope = (
+  scope: ProviderScope,
+  harnessId?: string,
+): { readonly scope: ProviderScope; readonly projectRoot?: string; readonly harnessId?: string } => ({
+  scope,
+  ...(scope.kind === "project" ? { projectRoot: scope.directory } : {}),
+  ...(harnessId === undefined ? {} : { harnessId }),
+})
+
+const matchTargetHarness = (
+  list: readonly ProviderSummaryView[],
+  rawTarget: string | undefined,
+): string | undefined => {
+  const trimmed = rawTarget?.trim()
+  if (trimmed === undefined || trimmed === "") return undefined
+  return list.find((p) => p.harnessId === trimmed || p.providerId === trimmed)?.harnessId
+}
 
 const scopeKeyFor = (serverId: string | undefined, scope: ProviderScope): string =>
   `${serverId ?? ""}:${scope.kind === "global" ? GLOBAL_SCOPE_VALUE : scope.directory}`
@@ -56,11 +80,14 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
   })
 
   const [scopeValue, setScopeValue] = createSignal<string>(GLOBAL_SCOPE_VALUE)
+  const [loadedScope, setLoadedScope] = createSignal<ProviderScope>({ kind: "global" })
   const [loadedScopeKey, setLoadedScopeKey] = createSignal<string>("")
   const [hostLabel, setHostLabel] = createSignal<string>("local")
   const [lastCheckedAt, setLastCheckedAt] = createSignal<string | null>(null)
   const [providers, setProviders] = createSignal<readonly ProviderSummaryView[]>([])
+  const [capabilities, setCapabilities] = createSignal<ProviderRuntimeCapabilities>(DEFAULT_CAPABILITIES)
   const [selectedHarnessId, setSelectedHarnessId] = createSignal<string | undefined>(undefined)
+  let lastAppliedTarget: string | undefined
   const [loading, setLoading] = createSignal<boolean>(false)
   const [busy, setBusy] = createSignal<boolean>(false)
   const [rpcError, setRpcError] = createSignal<string | undefined>(undefined)
@@ -88,6 +115,14 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
     return val === GLOBAL_SCOPE_VALUE ? { kind: "global" } : { kind: "project", directory: val }
   })
 
+  const scopePending = () => scopeKeyFor(activeServer()?.id, currentScope()) !== loadedScopeKey()
+
+  const canAddHarness = () => capabilities().canAddHarness
+  const canApplyUpdateFor = (p: ProviderSummaryView): boolean =>
+    p.canApplyUpdate ?? capabilities().canApplyUpdate
+  const canUpdateFromSourceFor = (p: ProviderSummaryView): boolean =>
+    p.canUpdateFromSource ?? (capabilities().canUpdateFromSource && supportsFromSourceUi(p.harnessId))
+
   const selectedProvider = createMemo<ProviderSummaryView | undefined>(() => {
     const list = providers()
     if (list.length === 0) return undefined
@@ -110,41 +145,71 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
     const rpc = rpcClient()
     const scope = currentScope()
     const nextScopeKey = scopeKeyFor(activeServer()?.id, scope)
+    const seq = ++refreshSeq
     if (rpc === undefined) {
       batch(() => {
         setProviders([])
+        setCapabilities(DEFAULT_CAPABILITIES)
+        setPermissionDenies(EMPTY_DENIES)
+        setAddingProvider(false)
+        setLoadedScope(scope)
         setLoadedScopeKey(nextScopeKey)
         setLoading(false)
       })
       return
     }
-    const seq = ++refreshSeq
     setLoading(providers().length === 0)
     try {
       const res = await rpc["providers.list"]({ scope })
       if (seq !== refreshSeq) return
       const denyRes = typeof rpc["providers.permissions.listDenies"] === "function"
-        ? await rpc["providers.permissions.listDenies"]({}).catch(() => ({ denies: EMPTY_DENIES }))
+        ? await rpc["providers.permissions.listDenies"](denyFilterForScope(scope)).catch(() => ({ denies: EMPTY_DENIES }))
         : { denies: EMPTY_DENIES }
       if (seq !== refreshSeq) return
+      const nextCaps = res.capabilities ?? DEFAULT_CAPABILITIES
       batch(() => {
         setRpcError(undefined)
         setHostLabel(res.hostLabel)
         setLastCheckedAt(res.lastCheckedAt)
         setProviders(res.providers)
+        setCapabilities(nextCaps)
+        if (!nextCaps.canAddHarness) setAddingProvider(false)
         setPermissionDenies(denyRes.denies)
+        setLoadedScope(scope)
         setLoadedScopeKey(nextScopeKey)
-        if (res.providers.length > 0 && !res.providers.some((p) => p.harnessId === selectedHarnessId())) {
-          setSelectedHarnessId(res.providers[0]!.harnessId)
+        const targetMatch = matchTargetHarness(res.providers, props.target)
+        if (targetMatch !== undefined && lastAppliedTarget !== props.target) {
+          lastAppliedTarget = props.target
+          setSelectedHarnessId(targetMatch)
+        } else if (res.providers.length > 0 && !res.providers.some((p) => p.harnessId === selectedHarnessId())) {
+          setSelectedHarnessId(targetMatch ?? res.providers[0]!.harnessId)
         }
       })
     } catch (cause) {
       if (seq !== refreshSeq) return
-      setRpcError(formatRpcErrorText(cause))
+      const msg = formatRpcErrorText(cause)
+      setRpcError(msg)
+      if (providers().length > 0) {
+        ctx.toast.show({ title: "Failed to refresh ACP harnesses", description: msg, variant: "error" })
+      }
     } finally {
       if (seq === refreshSeq) setLoading(false)
     }
   }
+
+  createEffect(() => {
+    const target = props.target
+    if (target === undefined || target.trim() === "") {
+      lastAppliedTarget = undefined
+      return
+    }
+    if (target === lastAppliedTarget) return
+    const targetMatch = matchTargetHarness(providers(), target)
+    if (targetMatch !== undefined) {
+      lastAppliedTarget = target
+      setSelectedHarnessId(targetMatch)
+    }
+  })
 
   createEffect(() => {
     const rpc = rpcClient()
@@ -164,7 +229,7 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
 
   const runRpc = async (work: (rpc: NonNullable<ReturnType<typeof rpcClient>>) => Promise<void>): Promise<void> => {
     const rpc = rpcClient()
-    if (rpc === undefined || busy()) return
+    if (rpc === undefined || busy() || scopePending()) return
     setBusy(true)
     try {
       await work(rpc)
@@ -211,6 +276,9 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
 
   const handleApplyUpdate = (harnessId: string, fromSource?: boolean) =>
     runRpc(async (rpc) => {
+      const targetProvider = providers().find((p) => p.harnessId === harnessId)
+      if (targetProvider === undefined) return
+      if (fromSource === true ? !canUpdateFromSourceFor(targetProvider) : !canApplyUpdateFor(targetProvider)) return
       const res = await rpc["providers.update"]({
         harnessId,
         ...(fromSource === undefined ? {} : { fromSource }),
@@ -332,12 +400,13 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
 
   const handleClearAllDenies = (harnessId: string) =>
     runRpc(async (rpc) => {
-      const res = await rpc["providers.permissions.clearAllDenies"]({ harnessId })
+      const res = await rpc["providers.permissions.clearAllDenies"](denyFilterForScope(currentScope(), harnessId))
       ctx.toast.show({ title: `Cleared ${res.removedCount} permission deny rule(s)`, variant: "success" })
       await refresh()
     })
 
-  const handleAddProvider = () =>
+  const handleAddProvider = () => {
+    if (!canAddHarness()) return
     void runRpc(async (rpc) => {
       const target = addTarget().trim()
       if (target === "") return
@@ -355,6 +424,7 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
       ctx.toast.show({ title: `Added ${res.provider.displayName}`, variant: "success" })
       await refresh()
     })
+  }
 
   const hostSelectOptions = createMemo(() => {
     const list = availableServers()
@@ -440,19 +510,21 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
             <div class="sacp-toolbar">
               <div class="sacp-toolbar-left">
                 <span class="sacp-toolbar-title">ACP Harnesses</span>
-                <ctx.ui.IconButton
-                  icon="plus"
-                  label="Add harness"
-                  size="small"
-                  disabled={busy()}
-                  onClick={() => setAddingProvider((open) => !open)}
-                />
+                <Show when={canAddHarness()}>
+                  <ctx.ui.IconButton
+                    icon="plus"
+                    label="Add harness"
+                    size="small"
+                    disabled={busy() || scopePending()}
+                    onClick={() => setAddingProvider((open) => !open)}
+                  />
+                </Show>
               </div>
               <div class="sacp-toolbar-right">
                 <ctx.ui.Button
                   variant="ghost-muted"
                   size="small"
-                  disabled={busy() || rpcClient() === undefined}
+                  disabled={busy() || scopePending() || rpcClient() === undefined}
                   onClick={() => void handleCheckUpdates()}
                 >
                   Check updates
@@ -516,7 +588,7 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
                             label={`Enable ${p.displayName}`}
                             hideLabel
                             checked={p.enabled}
-                            disabled={busy()}
+                            disabled={busy() || scopePending()}
                             onChange={(checked) => handleToggleEnabled(p, checked)}
                           />
                         </div>
@@ -525,52 +597,54 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
                   }}
                 </For>
 
-                <ctx.ui.Button
-                  variant="ghost-muted"
-                  size="small"
-                  icon="plus-small"
-                  disabled={busy()}
-                  onClick={() => setAddingProvider((open) => !open)}
-                >
-                  Add harness
-                </ctx.ui.Button>
+                <Show when={canAddHarness()}>
+                  <ctx.ui.Button
+                    variant="ghost-muted"
+                    size="small"
+                    icon="plus-small"
+                    disabled={busy() || scopePending()}
+                    onClick={() => setAddingProvider((open) => !open)}
+                  >
+                    Add harness
+                  </ctx.ui.Button>
 
-                <Show when={addingProvider()}>
-                  <div class="sacp-add-drawer">
-                    <div class="sacp-add-source" style={{ "font-size": "12px", opacity: 0.85 }}>
-                      Source: ACP Registry (verified)
+                  <Show when={addingProvider()}>
+                    <div class="sacp-add-drawer">
+                      <div class="sacp-add-source" style={{ "font-size": "12px", opacity: 0.85 }}>
+                        Source: ACP Registry (verified)
+                      </div>
+                      <ctx.ui.TextInput
+                        label="ACP Registry agent ID"
+                        placeholder="claude-acp"
+                        value={addTarget()}
+                        onInput={setAddTarget}
+                      />
+                      <ctx.ui.TextInput
+                        label="Display name (optional)"
+                        placeholder="Display name"
+                        value={addDisplayName()}
+                        onInput={setAddDisplayName}
+                        onSubmit={handleAddProvider}
+                      />
+                      <div style={{ display: "flex", gap: "6px" }}>
+                        <ctx.ui.Button
+                          variant="contrast"
+                          size="small"
+                          disabled={busy() || scopePending() || addTarget().trim() === ""}
+                          onClick={handleAddProvider}
+                        >
+                          Add
+                        </ctx.ui.Button>
+                        <ctx.ui.Button
+                          variant="ghost-muted"
+                          size="small"
+                          onClick={() => setAddingProvider(false)}
+                        >
+                          Cancel
+                        </ctx.ui.Button>
+                      </div>
                     </div>
-                    <ctx.ui.TextInput
-                      label="ACP Registry agent ID"
-                      placeholder="claude-acp"
-                      value={addTarget()}
-                      onInput={setAddTarget}
-                    />
-                    <ctx.ui.TextInput
-                      label="Display name (optional)"
-                      placeholder="Display name"
-                      value={addDisplayName()}
-                      onInput={setAddDisplayName}
-                      onSubmit={handleAddProvider}
-                    />
-                    <div style={{ display: "flex", gap: "6px" }}>
-                      <ctx.ui.Button
-                        variant="contrast"
-                        size="small"
-                        disabled={busy() || addTarget().trim() === ""}
-                        onClick={handleAddProvider}
-                      >
-                        Add
-                      </ctx.ui.Button>
-                      <ctx.ui.Button
-                        variant="ghost-muted"
-                        size="small"
-                        onClick={() => setAddingProvider(false)}
-                      >
-                        Cancel
-                      </ctx.ui.Button>
-                    </div>
-                  </div>
+                  </Show>
                 </Show>
               </div>
 
@@ -581,9 +655,12 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
                       ctx={ctx}
                       provider={provider()}
                       scopeKey={loadedScopeKey()}
-                      busy={busy()}
+                      scopeKind={loadedScope().kind}
+                      busy={busy() || scopePending()}
                       pendingAuth={pendingAuth()}
                       denies={permissionDenies().filter((d) => d.harnessId === provider().harnessId)}
+                      canApplyUpdate={canApplyUpdateFor(provider())}
+                      canUpdateFromSource={canUpdateFromSourceFor(provider())}
                       onSetBinaryPath={handleSetBinaryPath}
                       onSetBridgeMode={handleSetBridgeMode}
                       onSetRuntimeVariant={handleSetRuntimeVariant}
@@ -601,7 +678,8 @@ export function ProvidersSettingsPage(props: ProvidersSettingsPageProps) {
                     <ProvidersEnvSection
                       ctx={ctx}
                       provider={provider()}
-                      busy={busy()}
+                      scopeKey={loadedScopeKey()}
+                      busy={busy() || scopePending()}
                       onSetEnv={handleSetEnv}
                       onRemoveEnv={handleRemoveEnv}
                     />

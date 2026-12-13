@@ -6,6 +6,7 @@
 import {
   HARNESS_PERMISSION_METADATA,
   harnessPermissionMetadataFor,
+  permissionModesFor,
   type HarnessPermissionsFacetConfig,
 } from "./core/harness-permission-config"
 import { modeCandidateList, resolveAdvertisedMode } from "./core/mode-policy"
@@ -36,7 +37,6 @@ export interface HarnessCopy {
   readonly providerName: string
   readonly modelName: string
   readonly agentDescription: string
-  readonly toolDescription: string
 }
 
 export interface HarnessProfile {
@@ -127,7 +127,7 @@ export interface HarnessProfile {
   readonly crossAccountLoadPatterns?: readonly RegExp[]
   // `false` declares a registered-but-opt-in Harness: it resolves a view
   // and answers explicit selectors, but the unconfigured rank order never
-  // carries it (FB-01 Freebuff — no auto-enable, no fallback seat).
+  // carries it (e.g., quarantined or opt-in harnesses — no auto-enable).
   // Undeclared means every registered id keeps its default-rank seat.
   readonly defaultRank?: boolean
   readonly observation: {
@@ -200,6 +200,16 @@ export interface IsolatedMountLayout {
   readonly xdgDataSuffix?: string
 }
 
+export interface ApiKeyBootstrapSettings {
+  readonly relativePath: string
+  readonly payload: Readonly<Record<string, unknown>>
+}
+
+export interface InteractiveOAuthSpec {
+  readonly label: string
+  readonly missingUrlError?: string
+}
+
 export interface AccountIsolationSpec {
   readonly canonicalEnvVar: string
   readonly envVars: readonly string[]
@@ -208,6 +218,8 @@ export interface AccountIsolationSpec {
   readonly mountLayout?: IsolatedMountLayout
   readonly storeLabel?: string
   readonly sharedKeychainPlatforms?: readonly string[]
+  readonly apiKeyBootstrapSettings?: ApiKeyBootstrapSettings
+  readonly interactiveOAuth?: InteractiveOAuthSpec
 }
 
 export interface PinnedArchiveArtifact {
@@ -296,18 +308,6 @@ export const deriveAskingPosture = (input: {
   return { kind: "mode", mode: profile.delegatedMode, regime: "delegated", modeCandidates: delegatedCandidates }
 }
 
-const permissionModesFor = (id: string) => {
-  const meta = HARNESS_PERMISSION_METADATA[id]
-  return meta === undefined
-    ? {}
-    : {
-      delegatedModes: meta.delegatedModes,
-      planModes: meta.planModes,
-      ...(meta.askingModes.length > 0 ? { askingModes: meta.askingModes } : {}),
-      ...(meta.permissionsFacet === undefined ? {} : { permissionsFacet: meta.permissionsFacet }),
-    }
-}
-
 export const devinProfile: HarnessProfile = {
   id: "devin",
   provider: "devin",
@@ -386,17 +386,15 @@ export const devinProfile: HarnessProfile = {
     modelName: "Devin delegate (foreign session default)",
     agentDescription:
       "Delegate a task to Devin: runs it in a native Devin ACP session (the foreign session's own default model) and streams the result back as this child session.",
-    toolDescription:
-      "Delegate a task to Devin in a genuine native child session. Foreground (default) waits for its result; background returns promptly and the host notifies the parent when it finishes. Continue using the returned OpenCode child sessionID, never a Devin ID. Independent tasks may overlap in either mode.",
   },
 }
 
-const CLAUDE_ACP_VERSION = "0.115.1"
+const CLAUDE_ACP_VERSION = "0.117.1"
 const CLAUDE_ACP_PACKAGE = `@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSION}`
-const CURSOR_ACP_VERSION = "2026.12.04"
-const COPILOT_CLI_VERSION = "1.0.122"
+const CURSOR_ACP_VERSION = "2026.12.10"
+const COPILOT_CLI_VERSION = "1.0.125"
 const COPILOT_CLI_PACKAGE = `@github/copilot@${COPILOT_CLI_VERSION}`
-const COPILOT_LS_PACKAGE = "@github/copilot-language-server@1.578.0"
+const COPILOT_LS_PACKAGE = "@github/copilot-language-server@1.580.1"
 
 const commandBasenameLower = (bin: string): string => (bin.split(/[\\/]/).pop() ?? "").toLowerCase()
 
@@ -448,6 +446,7 @@ export const claudeAcpProfile: HarnessProfile = {
     envOverrideAliases: ["CLAUDE_CODE_ACP"],
     precedence: "env-first",
     acpVersion: CLAUDE_ACP_VERSION,
+    acpPackage: "@agentclientprotocol/claude-agent-acp",
     defaultCommand: "claude-agent-acp",
     fallbackCommands: ["npx"],
     homeFallback: [
@@ -504,33 +503,33 @@ export const claudeAcpProfile: HarnessProfile = {
     pinnedArchives: {
       "darwin-aarch64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-darwin-arm64.zip",
-        sha256: "7f2e4e0ab0a6aebccf1a1cf361b32ebc57a98c9f5098e2966beedebca55451b1",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-darwin-arm64.zip",
+        sha256: "58480d5aa55e941d2c75f8a7109e86c03fa25538b4cbc9e5639894b48c6f2ce0",
       },
       "darwin-x86_64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-darwin-x64.zip",
-        sha256: "284fd393a93d295890e07daa4264e8a1efb285cad73ba158674fe314f14f8c5e",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-darwin-x64.zip",
+        sha256: "2ce9512cf6ebf5868acf0b71d12438fba4290359bd1a122f966e7a52d8680c4d",
       },
       "linux-aarch64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-linux-arm64.tar.gz",
-        sha256: "d3592c8a45222e90e6e9f906761cbaf8a803b7eab3cc6840017af912c8cfcf77",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-linux-arm64.tar.gz",
+        sha256: "fb1c62e51db545e05e2c4b18b748edd9d5e2acddbe166ed59f93b3bb04c944f4",
       },
       "linux-x86_64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-linux-x64.tar.gz",
-        sha256: "a0b1b4e23c3472643cd0bd82097ec19ff3e83296e46cd09fa46cd8be0a9c2436",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-linux-x64.tar.gz",
+        sha256: "b5629b4dadc8b4f6129e34adee9a2b19cd79674cfbe84dab853d4e8737d674e5",
       },
       "linux-aarch64-musl": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-linux-arm64-musl.tar.gz",
-        sha256: "1fb4a11a1a57772550a8aed8653c5cd5eb1e80a863f3ba17cab363516d736f01",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-linux-arm64-musl.tar.gz",
+        sha256: "f89fd5f6459e6c4a93f64eec4d2dd8f9205c4279b4c9230f0b7f081c81bedb78",
       },
       "linux-x86_64-musl": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.115.1/claude-agent-acp-linux-x64-musl.tar.gz",
-        sha256: "24ff2f81e808fffb34700abaf6cc685026bb48e35fdb0bcc705ea5da21e2a698",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-linux-x64-musl.tar.gz",
+        sha256: "bc939358469b8ee14c3e478ec86a287619b3f499bd8569df5b1532eeac397eaf",
       },
     },
   },
@@ -542,8 +541,6 @@ export const claudeAcpProfile: HarnessProfile = {
     modelName: "Claude Agent ACP delegate (foreign session default)",
     agentDescription:
       "Delegate a task to Claude Agent ACP: runs it in a native Claude ACP session (the foreign session's own default model) and streams the result back as this child session.",
-    toolDescription:
-      "Delegate a task to Claude Agent ACP in a genuine native child session. Foreground (default) waits for its result; background returns promptly and the host notifies the parent when it finishes. Continue using the returned OpenCode child sessionID, never a Claude session ID. Independent tasks may overlap in either mode.",
   },
 }
 
@@ -622,8 +619,6 @@ export const cursorProfile: HarnessProfile = {
     modelName: "Cursor / Grok Build delegate (foreign session default)",
     agentDescription:
       "Delegate a task to Cursor / Grok Build: runs it in a native Cursor / Grok Build ACP session (the foreign session's own default model) and streams the result back as this child session.",
-    toolDescription:
-      "Delegate a task to Cursor / Grok Build in a genuine native child session. Foreground (default) waits for its result; background returns promptly and the host notifies the parent when it finishes. Continue using the returned OpenCode child sessionID, never a Cursor session ID. Independent tasks may overlap in either mode.",
   },
 }
 
@@ -701,8 +696,6 @@ export const githubCopilotProfile: HarnessProfile = {
     modelName: "GitHub Copilot delegate (foreign session default)",
     agentDescription:
       "Delegate a task to GitHub Copilot: runs it in a native Copilot ACP session (the foreign session's own default model) and streams the result back as this child session.",
-    toolDescription:
-      "Delegate a task to GitHub Copilot in a genuine native child session. Foreground (default) waits for its result; background returns promptly and the host notifies the parent when it finishes. Continue using the returned OpenCode child sessionID, never a Copilot session ID. Independent tasks may overlap in either mode.",
   },
 }
 
@@ -775,8 +768,15 @@ const CONFIG_ALIAS_TO_CANONICAL: ReadonlyMap<string, string> = new Map(
 export const canonicalHarnessOptionId = (id: string): string =>
   CONFIG_ALIAS_TO_CANONICAL.get(id) ?? id
 
+const PROFILE_BY_COMMAND: ReadonlyMap<string, HarnessProfile> = new Map(
+  REGISTERED_PROFILES.flatMap((profile) =>
+    profile.launch.defaultCommand !== undefined ? [[profile.launch.defaultCommand, profile] as const] : [],
+  ),
+)
+
 export const isProprietaryClosedCli = (harnessId: string): boolean =>
-  PROFILE_BY_ID.get(harnessId)?.supplyChain?.proprietaryClosedCli ?? harnessId === "agy"
+  (PROFILE_BY_ID.get(canonicalHarnessOptionId(harnessId)) ?? PROFILE_BY_COMMAND.get(harnessId))
+    ?.supplyChain?.proprietaryClosedCli ?? false
 
 export const supportsOpenSourceUpdate = (harnessId: string): boolean =>
   harnessId === "steward" || (PROFILE_BY_ID.get(harnessId)?.supplyChain?.supportsOpenSourceUpdate ?? false)

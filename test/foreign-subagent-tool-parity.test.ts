@@ -162,7 +162,6 @@ describe("Wave A: P0 foreign-subagent replay bootstrap vs session.hook('prompt')
         ],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId) => {
         events?.onUpdate?.(
           sessionId,
@@ -333,7 +332,6 @@ describe("Wave A: P0 foreign-subagent replay bootstrap vs session.hook('prompt')
         modes: { availableModes: [{ id: "accept-edits", name: "Accept Edits" }], currentModeId: "accept-edits" },
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId) => {
         events?.onUpdate?.(
           sessionId,
@@ -967,7 +965,6 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
         configOptions: [{ id: "model", name: "Model", category: "model", currentValue: "claude-opus-4-6", options: [{ value: "claude-opus-4-6", name: "Claude Opus 4.6" }] }],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId) => {
         const emit = (update: SessionUpdate) => events?.onUpdate?.(sessionId, update, claudeAcpDialect.updateMeta?.(update) ?? {})
         emit({
@@ -1100,7 +1097,6 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
         configOptions: [{ id: "model", name: "Model", category: "model", currentValue: "composer-2", options: [{ value: "composer-2", name: "Composer 2" }] }],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId) => {
         const emit = (targetSession: string, update: SessionUpdate) =>
           events?.onUpdate?.(targetSession, update, cursorDialect.updateMeta?.(update) ?? {})
@@ -1251,7 +1247,6 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
         configOptions: [{ id: "model", name: "Model", category: "model", currentValue: "gpt-5.4", options: [{ value: "gpt-5.4", name: "GPT-5.4" }] }],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId) => {
         const emitUpdate = (update: SessionUpdate, overrideMeta?: Record<string, unknown>) =>
           events?.onUpdate?.(
@@ -1402,7 +1397,6 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
         modes: { availableModes: [{ id: "accept-edits", name: "Accept Edits" }], currentModeId: "accept-edits" },
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId) => {
         turn += 1
         const emit = (update: SessionUpdate) => events?.onUpdate?.(sessionId, update, devinDialect.updateMeta?.(update) ?? {})
@@ -1558,7 +1552,6 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
         configOptions: [{ id: "model", name: "Model", category: "model", currentValue: "composer-2", options: [{ value: "composer-2", name: "Composer 2" }] }],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId) => {
         const emit = (targetSession: string, update: SessionUpdate) =>
           events?.onUpdate?.(targetSession, update, cursorDialect.updateMeta?.(update) ?? {})
@@ -1680,7 +1673,6 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
         configOptions: [{ id: "model", name: "Model", category: "model", currentValue: "gpt-5.4", options: [{ value: "gpt-5.4", name: "GPT-5.4" }] }],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId) => {
         turn += 1
         const emitUpdate = (update: SessionUpdate, overrideMeta?: Record<string, unknown>) =>
@@ -1881,7 +1873,6 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
         configOptions: [{ id: "model", name: "Model", category: "model", currentValue: "gpt-5.4", options: [{ value: "gpt-5.4", name: "GPT-5.4" }] }],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId) => {
         const emitUpdate = (update: SessionUpdate, overrideMeta?: Record<string, unknown>) =>
           events?.onUpdate?.(

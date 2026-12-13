@@ -3,7 +3,6 @@ import { journal } from "./journal"
 import type { ProviderRuntime } from "./state"
 import type { LanguageModelV3Usage, LanguageModelV3FinishReason, SharedV3ProviderMetadata, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 
-export const asNumber = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined)
 
 // MH-63 (REQ-HARN-26, GLOSSARY selection states): the one-line model
 // selection receipt a root turn emits. The three truths stay distinct —

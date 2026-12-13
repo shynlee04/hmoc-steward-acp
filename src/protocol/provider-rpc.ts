@@ -1,4 +1,4 @@
-import { Rpc } from "@opencode/schema/rpc"
+import { Rpc } from "@opencode/plugin/rpc"
 import type { StandardSchemaV1 } from "@standard-schema/spec"
 
 const STEWARD_PROVIDER_RPC_ID = "hmoc-steward.providers"
@@ -48,6 +48,12 @@ export type ProviderDiscoveryView = {
   readonly detail?: string
 }
 
+export type ProviderRuntimeCapabilities = {
+  readonly canAddHarness: boolean
+  readonly canApplyUpdate: boolean
+  readonly canUpdateFromSource: boolean
+}
+
 export type ProviderSummaryView = {
   readonly harnessId: string
   readonly providerId: string
@@ -65,6 +71,8 @@ export type ProviderSummaryView = {
   readonly discovery?: ProviderDiscoveryView
   readonly source?: "builtin" | "registry" | "local"
   readonly runtimeVariant?: "cli" | "language-server"
+  readonly canApplyUpdate?: boolean
+  readonly canUpdateFromSource?: boolean
 }
 
 export type ProviderPermissionDenyView = {
@@ -163,10 +171,8 @@ const parseUpdateState = (v: unknown): Res<ProviderUpdateState> => {
   if (s !== "idle" && s !== "checking" && s !== "available" && s !== "updating" && s !== "error") return fail("invalid update status")
   const availableVersion = optStr(v, "availableVersion"), lastCheckedAt = optStr(v, "lastCheckedAt"), message = optStr(v, "message")
   return ok({
-    status: s,
-    ...(availableVersion === undefined ? {} : { availableVersion }),
-    ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }),
-    ...(message === undefined ? {} : { message }),
+    status: s, ...(availableVersion === undefined ? {} : { availableVersion }),
+    ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }), ...(message === undefined ? {} : { message }),
   })
 }
 
@@ -174,18 +180,11 @@ const parseDiscoveryView = (v: unknown): Res<ProviderDiscoveryView> => {
   if (!isRec(v)) return fail("invalid discovery")
   const o = v.outcome
   const outcome: ProviderDiscoveryOutcome | undefined =
-    o === "observed" || o === "no-catalog" || o === "auth-required" || o === "launch-unresolved" || o === "timeout" || o === "failed"
-      ? o
-      : undefined
+    o === "observed" || o === "no-catalog" || o === "auth-required" || o === "launch-unresolved" || o === "timeout" || o === "failed" ? o : undefined
   const attemptedAt = reqStr(v.attemptedAt)
   if (!outcome || !attemptedAt) return fail("invalid discovery")
   const observedAt = optStr(v, "observedAt"), detail = optStr(v, "detail")
-  return ok({
-    outcome,
-    attemptedAt,
-    ...(observedAt === undefined ? {} : { observedAt }),
-    ...(detail === undefined ? {} : { detail }),
-  })
+  return ok({ outcome, attemptedAt, ...(observedAt === undefined ? {} : { observedAt }), ...(detail === undefined ? {} : { detail }) })
 }
 
 const parsePermissionDeny = (v: unknown): Res<ProviderPermissionDenyView> => {
@@ -198,14 +197,22 @@ const parsePermissionDeny = (v: unknown): Res<ProviderPermissionDenyView> => {
     : fail("invalid permission deny")
 }
 
-const denyFilterSchema = recSchema<{ readonly projectRoot?: string; readonly accountId?: string; readonly harnessId?: string }>((r) => {
+const denyFilterSchema = recSchema<{ readonly scope?: ProviderScope; readonly projectRoot?: string; readonly accountId?: string; readonly harnessId?: string }>((r) => {
+  const scope = r.scope === undefined ? undefined : parseScope(r.scope)
+  if (scope !== undefined && !scope.ok) return scope
   const projectRoot = optStr(r, "projectRoot"), accountId = optStr(r, "accountId"), harnessId = optStr(r, "harnessId")
   return ok({
+    ...(scope === undefined ? {} : { scope: scope.value }),
     ...(projectRoot === undefined ? {} : { projectRoot }),
     ...(accountId === undefined ? {} : { accountId }),
     ...(harnessId === undefined ? {} : { harnessId }),
   })
 })
+
+const parseCapabilities = (v: unknown): Res<ProviderRuntimeCapabilities> =>
+  isRec(v) && typeof v.canAddHarness === "boolean" && typeof v.canApplyUpdate === "boolean" && typeof v.canUpdateFromSource === "boolean"
+    ? ok({ canAddHarness: v.canAddHarness, canApplyUpdate: v.canApplyUpdate, canUpdateFromSource: v.canUpdateFromSource })
+    : fail("invalid capabilities")
 
 const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
   if (!isRec(v) || typeof v.enabled !== "boolean") return fail("invalid provider summary")
@@ -226,12 +233,16 @@ const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
   }
   const source = v.source === "builtin" || v.source === "registry" || v.source === "local" ? v.source : undefined
   const runtimeVariant = v.runtimeVariant === "cli" || v.runtimeVariant === "language-server" ? v.runtimeVariant : undefined
+  if ((v.canApplyUpdate !== undefined && typeof v.canApplyUpdate !== "boolean") || (v.canUpdateFromSource !== undefined && typeof v.canUpdateFromSource !== "boolean")) {
+    return fail("invalid provider summary")
+  }
   return ok({
     harnessId, providerId, displayName, version, enabled: v.enabled, binaryPath, detectedBinaryPath,
     bridgeMode: bridge.value, authKind, authStatus, accounts: accounts.value, env: env.value, updateState: updateState.value,
     ...(discovery === undefined ? {} : { discovery: discovery.value }),
-    ...(source === undefined ? {} : { source }),
-    ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
+    ...(source === undefined ? {} : { source }), ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
+    ...(typeof v.canApplyUpdate === "boolean" ? { canApplyUpdate: v.canApplyUpdate } : {}),
+    ...(typeof v.canUpdateFromSource === "boolean" ? { canUpdateFromSource: v.canUpdateFromSource } : {}),
   })
 }
 
@@ -262,10 +273,13 @@ export const STEWARD_PROVIDER_RPC = Rpc.define({
         const s = parseScope(r.scope)
         return s.ok ? ok({ scope: s.value }) : s
       }),
-      output: recSchema<{ readonly hostLabel: string; readonly lastCheckedAt: string | null; readonly providers: readonly ProviderSummaryView[] }>((r) => {
+      output: recSchema<{ readonly hostLabel: string; readonly lastCheckedAt: string | null; readonly providers: readonly ProviderSummaryView[]; readonly capabilities?: ProviderRuntimeCapabilities }>((r) => {
         const lastCheckedAt = nullOrStr(r.lastCheckedAt), providers = parseArray(r.providers, parseSummary, "providers")
+        const capabilities = r.capabilities === undefined ? undefined : parseCapabilities(r.capabilities)
+        if (capabilities !== undefined && !capabilities.ok) return capabilities
         return typeof r.hostLabel === "string" && lastCheckedAt !== undefined && providers.ok
-          ? ok({ hostLabel: r.hostLabel, lastCheckedAt, providers: providers.value }) : fail("invalid list output")
+          ? ok({ hostLabel: r.hostLabel, lastCheckedAt, providers: providers.value, ...(capabilities === undefined ? {} : { capabilities: capabilities.value }) })
+          : fail("invalid list output")
       }),
       errors,
     },

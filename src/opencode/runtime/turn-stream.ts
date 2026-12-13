@@ -121,6 +121,7 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
   // note is a driver annotation, never foreign answer text.
   const turnOutcomeNotes: NativeOutcomeDetail[] = []
   const usageTracker = createUsageBoundTracker(runtime, streamState, sideEffects)
+  let activeTurn: Turn = turn
   const collectOutcomeNote = (detail: NativeOutcomeDetail): void => {
     if (attemptSettled || turnAbort.signal.aborted) return
     turnOutcomeNotes.push(detail)
@@ -176,6 +177,7 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     observations,
     foreignSubagents,
     usageTracker,
+    activeTurn: () => activeTurn,
     holdsFence,
     fenceHold,
     enqueue,
@@ -210,7 +212,6 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
   // recovery reconciles (ADR-008). A rejected prompt is not an ack: the
   // record stays sent-not-acknowledged, the ambiguous state REQ-NDEL-10
   // pauses on instead of resending.
-  let activeTurn: Turn = turn
   const settle = (outcome: PromptOutcome | undefined, error: unknown): Promise<void> => {
     usageTracker.flush()
     return settleTurn(runtime, {
@@ -294,6 +295,7 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
             }
             if (fo.kind === "applied") {
               failoverAttempted = true
+              usageTracker.dispose()
               streamState.usage = emptyUsage()
               activeTurn = {
                 ...activeTurn,
@@ -319,6 +321,7 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
       const finalError = await recoverFailedTurn(runtime, activeTurn, sideEffects, error)
       await settle(undefined, finalError)
     } finally {
+      usageTracker.dispose()
       disarmForeignTurn()
       foreignSubagents?.bindHeldSink?.(undefined)
       turn.retry.signal.removeEventListener("abort", onAbort)
@@ -369,6 +372,7 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
       // before awaiting the foreign `session/cancel`.
       cancelSessionMcpBridgeInFlight(runtime, turn.hostSessionId, turn.childSessionID)
       runtime.permissionRouter.abortParentSubagents(activeTurn.sent.foreignSessionID, activeTurn.sent.accountId, true)
+      usageTracker.dispose()
       disarmForeignTurn()
       cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID, turnId)
       if (!wasAttemptSettled) {

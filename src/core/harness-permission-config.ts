@@ -129,6 +129,21 @@ export const HARNESS_PERMISSION_METADATA: Readonly<Record<string, HarnessPermiss
 export const harnessPermissionMetadataFor = (harnessId: string): HarnessPermissionMetadata | undefined =>
   Object.hasOwn(HARNESS_PERMISSION_METADATA, harnessId) ? HARNESS_PERMISSION_METADATA[harnessId] : undefined
 
+// The profile mode-list spread, owned beside the metadata it derives from
+// so every profile (including Antigravity's, which cannot import the
+// profile module without a cycle) declares identical lists.
+export const permissionModesFor = (id: string) => {
+  const meta = HARNESS_PERMISSION_METADATA[id]
+  return meta === undefined
+    ? {}
+    : {
+      delegatedModes: meta.delegatedModes,
+      planModes: meta.planModes,
+      ...(meta.askingModes.length > 0 ? { askingModes: meta.askingModes } : {}),
+      ...(meta.permissionsFacet === undefined ? {} : { permissionsFacet: meta.permissionsFacet }),
+    }
+}
+
 // Slug comparison is anchored to the official ACP mode-URI prefix (see
 // modesMatch in ./mode-policy): a foreign URI that merely ends in `#agent`
 // must never satisfy an official `#agent` candidate.

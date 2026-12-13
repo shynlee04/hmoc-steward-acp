@@ -39,7 +39,7 @@ import {
 import { platformOfTarget, SUPPORTED_TARGETS } from "../src/cross-os-platform"
 import { devinProfile, REGISTERED_PROFILES } from "../src/harness-profile"
 import { antigravityProfile } from "../src/harness-antigravity"
-import { freebuffFixtureProfile } from "./support/profile"
+import { claudeFixtureProfile } from "./support/profile"
 import { DEVIN_WIRE } from "./support/dialect-fixtures"
 
 const option = (partial: {
@@ -246,47 +246,6 @@ describe("learnSessionCatalog / mergeConfigOptionsIntoCatalog", () => {
     ])
     expect(freshest.model?.current).toBe("m2")
     expect(freshest.thinking).toBeUndefined()
-  })
-
-  test("a top-level _meta freebuff/catalog carrier synthesizes the model facet when options omit it", () => {
-    const carrier = {
-      fetchId: "f-1",
-      issuedAt: Date.parse("2026-10-22T11:30:00.000Z"),
-      rows: [
-        { key: "alpha", label: "Alpha", access: "open" },
-        { key: "locked", label: "Locked", access: "locked" },
-        { key: "future", label: "Future", access: "open", opensAt: Date.parse("2030-01-01T00:00:00.000Z") },
-      ],
-    }
-    const catalog = learnSessionCatalog(
-      { configOptions: [], _meta: { "freebuff/catalog": carrier } },
-      freebuffFixtureProfile,
-    )
-    expect(catalog.model?.optionId).toBe("model")
-    expect(catalog.model?.currentValue).toBeUndefined()
-    // Eligibility gates on the server-issued issuedAt — never the clock.
-    expect(catalog.model?.values).toEqual(["alpha"])
-    expect(catalog.model?._meta?.["freebuff/catalog"]).toEqual(carrier)
-  })
-
-  test("carrier _meta refreshes catalog evidence on the present model facet too", () => {
-    const carrier = { fetchId: "f-2", rows: [{ key: "alpha", access: "open" }] }
-    const catalog = learnSessionCatalog(
-      {
-        configOptions: [option({ id: "model", type: "select", currentValue: "alpha", values: ["alpha"] })],
-        _meta: { "freebuff/catalog": carrier },
-      },
-      freebuffFixtureProfile,
-    )
-    expect(catalog.model?.currentValue).toBe("alpha")
-    expect(catalog.model?._meta?.["freebuff/catalog"]).toEqual(carrier)
-    const merged = mergeConfigOptionsIntoCatalog(
-      catalog,
-      [option({ id: "model", type: "select", currentValue: "alpha", values: ["alpha"] })],
-      freebuffFixtureProfile,
-      { "freebuff/catalog": { fetchId: "f-3", rows: [{ key: "alpha", access: "open" }] } },
-    )
-    expect((merged.model?._meta?.["freebuff/catalog"] as { fetchId?: string } | undefined)?.fetchId).toBe("f-3")
   })
 })
 
@@ -798,75 +757,6 @@ describe("executeConfirmedConfigWrite", () => {
     expect(result.kind).toBe("unconfirmed")
     if (result.kind === "unconfirmed") expect(result.stage).toBe("mode-write")
   })
-
-  test("a write response carrying top-level _meta freebuff/catalog preserves the catalog rows", async () => {
-    const carrier = {
-      fetchId: "f-w1",
-      issuedAt: Date.parse("2026-10-24T00:00:00.000Z"),
-      rows: [{ key: "alpha", label: "Alpha", access: "open", efforts: ["low", "high"], defaultEffort: "high" }],
-    }
-    const { engine } = stubEngine([
-      {
-        configOptions: [option({ id: "model", category: "model", type: "select", currentValue: "beta", values: ["alpha", "beta"] })],
-        _meta: { "freebuff/catalog": carrier },
-      },
-    ])
-    const catalog = learnSessionCatalog(
-      { configOptions: [option({ id: "model", category: "model", type: "select", currentValue: "alpha", values: ["alpha", "beta"] })] },
-      freebuffFixtureProfile,
-    )
-    const result = await executeConfirmedConfigWrite({
-      engine,
-      sessionId: "s1",
-      profile: freebuffFixtureProfile,
-      catalog,
-      desired: { model: "beta" },
-    })
-    expect(result.kind).toBe("confirmed")
-    if (result.kind !== "confirmed") return
-    expect((result.catalog.model?._meta?.["freebuff/catalog"] as { rows?: unknown[] } | undefined)?.rows).toEqual(carrier.rows)
-  })
-
-  test("an effort write whose response omits the model facet still surfaces top-level carrier on catalog.model._meta", async () => {
-    const carrier = {
-      fetchId: "f-w2",
-      issuedAt: Date.parse("2026-10-24T00:00:00.000Z"),
-      rows: [
-        { key: "alpha", label: "Alpha", access: "open", efforts: ["low", "high"], defaultEffort: "low" },
-        { key: "beta", label: "Beta", access: "open", efforts: ["low", "high"], defaultEffort: "low" },
-      ],
-    }
-    // The write answered the effort facet only — the catalog lives solely
-    // on the top-level `_meta` carrier (m-P1's dropped-evidence path).
-    const { engine } = stubEngine([
-      {
-        configOptions: [option({ id: "effort", type: "select", currentValue: "high", values: ["low", "high"] })],
-        _meta: { "freebuff/catalog": carrier },
-      },
-    ])
-    const catalog = learnSessionCatalog(
-      {
-        configOptions: [
-          option({ id: "model", category: "model", type: "select", currentValue: "alpha", values: ["alpha", "beta"] }),
-          option({ id: "effort", type: "select", currentValue: "low", values: ["low", "high"] }),
-        ],
-      },
-      freebuffFixtureProfile,
-    )
-    const result = await executeConfirmedConfigWrite({
-      engine,
-      sessionId: "s1",
-      profile: freebuffFixtureProfile,
-      catalog,
-      desired: { thinking: "high" },
-    })
-    expect(result.kind).toBe("confirmed")
-    if (result.kind !== "confirmed") return
-    // `adoptWriteResponse` reads `result.catalog.model?._meta` — with the
-    // carrier dropped, the model facet vanishes and the evidence is lost.
-    expect(result.catalog.model?.values).toEqual(["alpha", "beta"])
-    expect((result.catalog.model?._meta?.["freebuff/catalog"] as { fetchId?: string } | undefined)?.fetchId).toBe("f-w2")
-  })
 })
 
 describe("executeConfigOptionWrite (shared single-write primitive)", () => {
@@ -1130,86 +1020,86 @@ describe("projectCatalogToProviderModels (WF-18 / V2)", () => {
 
   test("a scope-fresh catalog row label becomes the picker name; the model id stays the opaque key", () => {
     const result = projectCatalogToProviderModels(
-      freebuffFixtureProfile,
+      claudeFixtureProfile,
       "workspace-observation",
       evidence({
-        harness: "freebuff",
-        models: ["fbm1-a1b2c3"],
+        harness: "claude",
+        models: ["mdl-a1b2c3"],
         catalog: {
           fetchId: "fetch-1",
           rows: [
-            { key: "fbm1-a1b2c3", label: "Claude Sonnet 4.5" },
-            { key: "fbm1-zz999", label: "Unadvertised Row" },
+            { key: "mdl-a1b2c3", label: "Claude Sonnet 4.5" },
+            { key: "mdl-zz999", label: "Unadvertised Row" },
           ],
         },
       }),
     )
     expect(result.catalogSustainable).toBe(true)
-    expect(result.models["fbm1-a1b2c3"]).toMatchObject({
-      id: "fbm1-a1b2c3",
-      baseModelId: "fbm1-a1b2c3",
+    expect(result.models["mdl-a1b2c3"]).toMatchObject({
+      id: "mdl-a1b2c3",
+      baseModelId: "mdl-a1b2c3",
       name: "Claude Sonnet 4.5",
-      providerID: "freebuff",
+      providerID: "claude",
     })
     // A catalog metadata row never resurrects an unadvertised model.
-    expect(result.models["fbm1-zz999"]).toBeUndefined()
+    expect(result.models["mdl-zz999"]).toBeUndefined()
   })
 
   test("a fresh hint summary's catalog labels advertised models", () => {
-    const result = projectCatalogToProviderModels(freebuffFixtureProfile, "workspace-observation", {
+    const result = projectCatalogToProviderModels(claudeFixtureProfile, "workspace-observation", {
       status: "fresh",
       catalogSource: "live-session",
-      models: ["fbm1-a1b2c3"],
-      catalog: { fetchId: "fetch-1", rows: [{ key: "fbm1-a1b2c3", label: "Claude Sonnet 4.5" }] },
+      models: ["mdl-a1b2c3"],
+      catalog: { fetchId: "fetch-1", rows: [{ key: "mdl-a1b2c3", label: "Claude Sonnet 4.5" }] },
     })
-    expect(result.models["fbm1-a1b2c3"]?.name).toBe("Claude Sonnet 4.5")
+    expect(result.models["mdl-a1b2c3"]?.name).toBe("Claude Sonnet 4.5")
   })
 
   test("an advertised model with no catalog label keeps the opaque id as its name", () => {
     const result = projectCatalogToProviderModels(
-      freebuffFixtureProfile,
+      claudeFixtureProfile,
       "workspace-observation",
       evidence({
-        harness: "freebuff",
-        models: ["fbm1-bare"],
-        catalog: { fetchId: "fetch-1", rows: [{ key: "fbm1-bare", access: "open" }] },
+        harness: "claude",
+        models: ["mdl-bare"],
+        catalog: { fetchId: "fetch-1", rows: [{ key: "mdl-bare", access: "open" }] },
       }),
     )
-    expect(result.models["fbm1-bare"]?.name).toBe("fbm1-bare")
+    expect(result.models["mdl-bare"]?.name).toBe("mdl-bare")
   })
 
   test("the freshest in-scope model observation's catalog labels win over the document's pinned copy", () => {
     const result = projectCatalogToProviderModels(
-      freebuffFixtureProfile,
+      claudeFixtureProfile,
       "workspace-observation",
       evidence({
-        harness: "freebuff",
-        models: ["fbm1-a1b2c3"],
-        catalog: { fetchId: "fetch-old", rows: [{ key: "fbm1-a1b2c3", label: "Old Name" }] },
+        harness: "claude",
+        models: ["mdl-a1b2c3"],
+        catalog: { fetchId: "fetch-old", rows: [{ key: "mdl-a1b2c3", label: "Old Name" }] },
         updates: [
           {
             source: "session/new",
             observedAt: "2026-10-24T00:00:00.000Z",
             foreignSessionID: "fs-9",
-            harness: "freebuff",
+            harness: "claude",
             model: {
-              choices: ["fbm1-a1b2c3"],
-              catalog: { fetchId: "fetch-new", rows: [{ key: "fbm1-a1b2c3", label: "Claude Sonnet 4.5" }] },
+              choices: ["mdl-a1b2c3"],
+              catalog: { fetchId: "fetch-new", rows: [{ key: "mdl-a1b2c3", label: "Claude Sonnet 4.5" }] },
             },
           },
         ],
       }),
     )
-    expect(result.models["fbm1-a1b2c3"]?.name).toBe("Claude Sonnet 4.5")
+    expect(result.models["mdl-a1b2c3"]?.name).toBe("Claude Sonnet 4.5")
   })
 
   test("a foreign-scope observation's catalog never labels an in-scope advertised model", () => {
     const result = projectCatalogToProviderModels(
-      freebuffFixtureProfile,
+      claudeFixtureProfile,
       "workspace-observation",
       evidence({
-        harness: "freebuff",
-        models: ["fbm1-a1b2c3"],
+        harness: "claude",
+        models: ["mdl-a1b2c3"],
         updates: [
           {
             source: "session/new",
@@ -1217,8 +1107,8 @@ describe("projectCatalogToProviderModels (WF-18 / V2)", () => {
             foreignSessionID: "fs-x",
             harness: "antigravity",
             model: {
-              choices: ["fbm1-a1b2c3"],
-              catalog: { fetchId: "fetch-foreign", rows: [{ key: "fbm1-a1b2c3", label: "Foreign Name" }] },
+              choices: ["mdl-a1b2c3"],
+              catalog: { fetchId: "fetch-foreign", rows: [{ key: "mdl-a1b2c3", label: "Foreign Name" }] },
             },
           },
         ],
@@ -1226,21 +1116,21 @@ describe("projectCatalogToProviderModels (WF-18 / V2)", () => {
     )
     // Membership comes from the document's own arrays; the foreign row's
     // catalog metadata contributes nothing, so the name stays the opaque id.
-    expect(result.models["fbm1-a1b2c3"]?.name).toBe("fbm1-a1b2c3")
+    expect(result.models["mdl-a1b2c3"]?.name).toBe("mdl-a1b2c3")
   })
 
   test("an unselected session/new observation's catalog rows seed per-model variants (M-P2)", () => {
     const result = projectCatalogToProviderModels(
-      freebuffFixtureProfile,
+      claudeFixtureProfile,
       "workspace-observation",
       evidence({
-        harness: "freebuff",
+        harness: "claude",
         updates: [
           {
             source: "session/new",
             observedAt: "2026-10-24T00:00:00.000Z",
             foreignSessionID: "fs-e0",
-            harness: "freebuff",
+            harness: "claude",
             model: {
               choices: ["alpha", "beta"],
               catalog: {
@@ -1263,16 +1153,16 @@ describe("projectCatalogToProviderModels (WF-18 / V2)", () => {
 
   test("a co-observed effort set replaces — and a complete no-effort row clears — seeded row efforts", () => {
     const replaced = projectCatalogToProviderModels(
-      freebuffFixtureProfile,
+      claudeFixtureProfile,
       "workspace-observation",
       evidence({
-        harness: "freebuff",
+        harness: "claude",
         updates: [
           {
             source: "session/new",
             observedAt: "2026-10-24T00:00:00.000Z",
             foreignSessionID: "fs-e1",
-            harness: "freebuff",
+            harness: "claude",
             model: {
               choices: ["alpha", "beta"],
               current: "alpha",
@@ -1286,16 +1176,16 @@ describe("projectCatalogToProviderModels (WF-18 / V2)", () => {
     expect(replaced.models["alpha"]?.availableEffortVariants).toEqual(["low"])
 
     const cleared = projectCatalogToProviderModels(
-      freebuffFixtureProfile,
+      claudeFixtureProfile,
       "workspace-observation",
       evidence({
-        harness: "freebuff",
+        harness: "claude",
         updates: [
           {
             source: "session/load",
             observedAt: "2026-10-24T00:05:00.000Z",
             foreignSessionID: "fs-e2",
-            harness: "freebuff",
+            harness: "claude",
             model: {
               choices: ["alpha", "beta"],
               current: "alpha",
@@ -1412,15 +1302,16 @@ describe("classifySessionLoadError", () => {
     expect(classifySessionLoadError(bareGeminiHome, antigravityProfile.crossAccountLoadPatterns).isCrossAccountOrStoreError).toBe(true)
   })
 
-  // FB-04: the Freebuff worker holds live in-memory conversations only, so its
-  // own `-32002` means "this conversation is not here", not "another account
-  // owns it". The dialect that can positively say so disables the generic
-  // `-32002` store-mismatch shortcut; the message table still applies to the
-  // engines that carry no such refinement.
   test("a dialect-declared missing conversation outranks the bare -32002 store-mismatch shortcut", async () => {
-    const { freebuffFixtureDialect, FREEBUFF_FIXTURE_CONVERSATION_NOT_FOUND } = await import("./support/profile")
+    const notFoundDialect = {
+      id: "not-found-fixture",
+      displayName: "NotFoundFixture",
+      errorData: (data: Readonly<Record<string, unknown>>) => ({
+        ...(data["errorCode"] === "conversation-not-found" ? { loadFailure: "not-found" as const } : {}),
+      }),
+    }
     const verdict = classifySessionLoadError(
-      new AcpError(-32002, `freebuff-conversation-not-found: fbws-1 — this worker holds live in-memory sessions only`, { failureClass: "invalid", errorCode: FREEBUFF_FIXTURE_CONVERSATION_NOT_FOUND }, "session/load", freebuffFixtureDialect),
+      new AcpError(-32002, "conversation-not-found: ws-1", { failureClass: "invalid", errorCode: "conversation-not-found" }, "session/load", notFoundDialect),
     )
     expect(verdict.kind).toBe("not-found")
     expect(verdict.isCrossAccountOrStoreError).toBe(false)
@@ -1432,12 +1323,10 @@ describe("classifySessionLoadError", () => {
     expect(devin.isCrossAccountOrStoreError).toBe(true)
     const standard = classifySessionLoadError(new AcpError(-32002, "load refused", undefined, "session/load", (await import("../src/wire-dialect")).standardDialect))
     expect(standard.isCrossAccountOrStoreError).toBe(true)
-    // And the store-mismatch message still wins for a dialect that declared
-    // nothing, even when the freebuff code is absent.
-    const freebuffShaped = classifySessionLoadError(
-      new AcpError(-32002, "Session not found in the current GEMINI_HOME", undefined, "session/load", freebuffFixtureDialect),
+    const storeShaped = classifySessionLoadError(
+      new AcpError(-32002, "Session not found in the current GEMINI_HOME", undefined, "session/load", notFoundDialect),
     )
-    expect(freebuffShaped.isCrossAccountOrStoreError).toBe(true)
+    expect(storeShaped.isCrossAccountOrStoreError).toBe(true)
   })
 
   // The cross-account/store verdict is load-scope evidence: a retained
@@ -1496,15 +1385,20 @@ describe("classifySessionLoadError", () => {
     expect(verdict.isTerminalLoadFailure).toBe(true)
   })
 
-  test("generic and retryable errors are transient", () => {
+  test("generic and retryable errors are transient while quota RateLimited is terminal", () => {
     const verdict = classifySessionLoadError(new Error("socket reset"))
     expect(verdict.kind).toBe("transient-or-transport")
     expect(verdict.isTerminalLoadFailure).toBe(false)
     const retryable = classifySessionLoadError(
-      new AcpError(-32099, "rate limited", { retryable: true, [DEVIN_WIRE.meta.errorKind]: "RateLimited" }, "session/load", devinDialect),
+      new AcpError(-32099, "temporarily unavailable", { retryable: true }, "session/load", devinDialect),
     )
     expect(retryable.kind).toBe("transient-or-transport")
     expect(retryable.isTerminalLoadFailure).toBe(false)
+    const rateLimited = classifySessionLoadError(
+      new AcpError(-32099, "rate limited", { retryable: true, [DEVIN_WIRE.meta.errorKind]: "RateLimited" }, "session/load", devinDialect),
+    )
+    expect(rateLimited.kind).toBe("transient-or-transport")
+    expect(rateLimited.isTerminalLoadFailure).toBe(true)
   })
 })
 
@@ -2862,7 +2756,7 @@ describe("resolveModelSelection (MH-58)", () => {
 
   test("a profile with no verified effort vocabulary applies #variant through the facet path only — no tier grammar", () => {
     expect(
-      resolveModelSelection(freebuffFixtureProfile, "z-ai/glm-5.1", "high", ["z-ai/glm-5.1"], ["low", "high"]),
+      resolveModelSelection(claudeFixtureProfile, "z-ai/glm-5.1", "high", ["z-ai/glm-5.1"], ["low", "high"]),
     ).toEqual({
       kind: "exact",
       wireModelId: "z-ai/glm-5.1",
@@ -2870,7 +2764,7 @@ describe("resolveModelSelection (MH-58)", () => {
       effortViaFacet: "high",
       effortClaim: { value: "high", kind: "facet" },
     })
-    expect(resolveModelSelection(freebuffFixtureProfile, "z-ai/glm-5.1-high", undefined, ["z-ai/glm-5.1"], ["low", "high"])).toEqual(
+    expect(resolveModelSelection(claudeFixtureProfile, "z-ai/glm-5.1-high", undefined, ["z-ai/glm-5.1"], ["low", "high"])).toEqual(
       { kind: "unsupported", reason: "unadvertised-model" },
     )
   })
@@ -3464,25 +3358,6 @@ describe("classifyRowScope (MH-32)", () => {
     // Catalog times are epoch-ms numbers — string/garbage values fail closed.
     expect(parseCatalogMetadata({ ...validMeta, issuedAt: "2026-10-22T10:00:00.000Z" })).toBeUndefined()
     expect(parseCatalogMetadata({ ...validMeta, rows: [{ ...validMeta.rows[0], opensAt: "soon" }] })).toBeUndefined()
-
-    const decoded = decodeConfigOptionsResponse({
-      configOptions: [
-        {
-          id: "model",
-          name: "Model",
-          category: "model",
-          type: "select",
-          currentValue: "m-open",
-          options: [{ value: "m-open", name: "Model Open" }],
-          _meta: { "freebuff/catalog": validMeta },
-        },
-      ],
-    })
-    expect(decoded.kind).toBe("options")
-    if (decoded.kind === "options") {
-      const facet = extractCatalogFacetEvidence(decoded.configOptions[0])
-      expect(facet?.catalog).toEqual(validMeta)
-    }
   })
 
   test("Finding #11: later vendorCatalog rows never erase direct per-model observations, effort-less switches preserve siblings, and picker agrees with resolveSessionEffortChoices", () => {

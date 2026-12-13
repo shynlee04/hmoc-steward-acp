@@ -39,7 +39,7 @@ import type { ForeignPermissionEvaluation, ForeignPermissionMediator } from "../
 import type { HarnessProfile } from "../src/harness-profile"
 import { devinProfile } from "../src/harness-profile"
 import { antigravityProfile } from "../src/harness-antigravity"
-import { claudeFixtureProfile, cursorFixtureProfile, freebuffFixtureProfile } from "./support/profile"
+import { claudeFixtureProfile, cursorFixtureProfile } from "./support/profile"
 import { FAKE_BIN } from "./support/engine"
 import { DEVIN_WIRE } from "./support/dialect-fixtures"
 import { simulatedNativeIds } from "./support/native-inputs"
@@ -221,7 +221,6 @@ const stubSpawn = (
     ...(stamp === undefined ? {} : { acpBinaryProvenance: stamp }),
     newSession: async () => { calls?.push("session/new"); return { sessionId: foreignSessionID, modes: { currentModeId: currentMode, availableModes } } },
     loadSession: async () => { calls?.push("session/load"); return { modes: { currentModeId: currentMode, availableModes } } },
-    listSessions: async () => ({ sessions: [] }),
     prompt: async (sessionId, content) => { calls?.push(`session/prompt:${sessionId}`); return { stopReason: "end_turn", text: "", thoughts: "" } },
     cancel: async (sessionId) => { calls?.push(`session/cancel:${sessionId}`) },
     setMode: async (sessionId, modeId) => { calls?.push(`session/set_mode:${modeId}`); return {} },
@@ -316,7 +315,6 @@ const makeBridgeDriver = (opts: {
           loadSession: async () => ({
             modes: { currentModeId: profile.delegatedMode, availableModes: [{ id: profile.delegatedMode }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => {
             promptStarted = true
             return new Promise((resolve) => { releaseHeldPrompt = resolve })
@@ -750,7 +748,6 @@ describe("permission-gates: sequential boundary then action (REQ-NDEL-06)", () =
           alive: true,
           newSession: async () => ({ sessionId: FOREIGN, modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
           loadSession: async () => ({ modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => { promptCalls++; return new Promise((resolve) => { releasePrompt = resolve }) },
           cancel: async () => { cancelCalls++; releasePrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
           setMode: async () => ({}),
@@ -803,7 +800,6 @@ describe("permission-gates: sequential boundary then action (REQ-NDEL-06)", () =
           alive: true,
           newSession: async () => ({ sessionId: FOREIGN, modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
           loadSession: async () => ({ modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => { promptCalls++; return new Promise((resolve) => { releasePrompt = resolve }) },
           cancel: async () => { cancelCalls++; releasePrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
           setMode: async () => ({}),
@@ -855,7 +851,6 @@ describe("permission-gates: sequential boundary then action (REQ-NDEL-06)", () =
       alive: true,
       newSession: async () => ({ sessionId: FOREIGN, modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
       loadSession: async () => ({ modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
-      listSessions: async () => ({ sessions: [] }),
       prompt: () => { promptCallsA++; return new Promise((resolve) => { releasePromptA = resolve }) },
       cancel: async () => { releasePromptA?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
       setMode: async () => ({}),
@@ -866,7 +861,6 @@ describe("permission-gates: sequential boundary then action (REQ-NDEL-06)", () =
       alive: true,
       newSession: async () => ({ sessionId: FOREIGN_B, modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
       loadSession: async () => ({ modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
-      listSessions: async () => ({ sessions: [] }),
       prompt: () => { promptCallsB++; return new Promise((resolve) => { releasePromptB = resolve }) },
       cancel: async () => { releasePromptB?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
       setMode: async () => ({}),
@@ -890,7 +884,6 @@ describe("permission-gates: sequential boundary then action (REQ-NDEL-06)", () =
             return { sessionId: sid, modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }
           },
           loadSession: async (sid, cwd) => (sid === FOREIGN_B ? engineB.loadSession(sid, cwd) : engineA.loadSession(sid, cwd)),
-          listSessions: async () => ({ sessions: [] }),
           prompt: (sid, text) => (sid === FOREIGN_B ? engineB.prompt(sid, text) : engineA.prompt(sid, text)),
           cancel: (sid) => (sid === FOREIGN_B ? engineB.cancel(sid) : engineA.cancel(sid)),
           setMode: async () => ({}),
@@ -3490,7 +3483,6 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
           loadSession: async () => ({
             modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }, { id: "normal" }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => new Promise((resolve) => { releasePrompt = resolve }),
           cancel: async () => { releasePrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
           setMode: async () => ({}),
@@ -3580,7 +3572,6 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
           alive: true,
           newSession: async () => ({ sessionId: FOREIGN, modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
           loadSession: async () => ({ modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => { state.promptCalls++; return new Promise((resolve) => { releasePrompt = resolve }) },
           cancel: async () => { releasePrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
           setMode: async () => ({}),
@@ -3670,7 +3661,6 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
         alive: true,
         newSession: async () => ({ sessionId: FOREIGN, modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
         loadSession: async () => ({ modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: () => { state.promptCalls++; return new Promise((resolve) => { releasePrompt = resolve }) },
         cancel: async () => { releasePrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
         setMode: async () => ({}),
@@ -4137,8 +4127,8 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
       // opencode.json — never silently enabled, never in the matrix.
       expect(cursorFixtureProfile.id).toBe("cursor")
       expect(cursorFixtureProfile.defaultRank).toBe(false)
-      const configured = [devinProfile, antigravityProfile, claudeFixtureProfile, freebuffFixtureProfile].map((profile) => profile.id)
-      expect(configured).toEqual(["devin", "antigravity", "claude", "freebuff"])
+      const configured = [devinProfile, antigravityProfile, claudeFixtureProfile].map((profile) => profile.id)
+      expect(configured).toEqual(["devin", "antigravity", "claude"])
       expect(configured).not.toContain("cursor")
     })
   })
@@ -4163,7 +4153,6 @@ describe("MH-45 broker: staged token, abort kill, and client-fs pairing", () => 
         alive: true,
         newSession: async () => ({ sessionId: FOREIGN, modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
         loadSession: async () => ({ modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: () => { state.promptCalls++; return new Promise((resolve) => { releasePrompt = resolve }) },
         cancel: async () => { releasePrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
         setMode: async () => ({}),
@@ -4677,7 +4666,6 @@ describe("ND-43: the wire-error sentinel for mediation outages (REQ-NDEL-06)", (
         alive: true,
         newSession: async () => ({ sessionId: FOREIGN, modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
         loadSession: async () => ({ modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: () => { state.promptCalls++; return new Promise((resolve) => { releasePrompt = resolve }) },
         cancel: async () => { releasePrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
         setMode: async () => ({}),
@@ -4835,7 +4823,6 @@ describe("permission-gates: channel-leg cause restoration (ND-53)", () => {
         alive: true,
         newSession: async () => ({ sessionId: FOREIGN, modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
         loadSession: async () => ({ modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }] } }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: () => { state.promptCalls++; return new Promise((resolve) => { releasePrompt = resolve }) },
         cancel: async () => { releasePrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
         setMode: async () => ({}),
@@ -5706,7 +5693,6 @@ describe("Phase 3D Unit 1.5d: preemptTurn, stream abort, driver close, early-can
           loadSession: async () => ({
             modes: { currentModeId: antigravityProfile.delegatedMode, availableModes: [{ id: antigravityProfile.delegatedMode }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => new Promise((resolve) => { resolvePrompt = resolve }),
           cancel: async () => {
             resolvePrompt?.({ stopReason: "cancelled", text: "", thoughts: "" })
@@ -5879,7 +5865,6 @@ describe("Phase 3D Unit 1.5d: preemptTurn, stream abort, driver close, early-can
           loadSession: async () => ({
             modes: { currentModeId: antigravityProfile.delegatedMode, availableModes: [{ id: antigravityProfile.delegatedMode }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => new Promise((resolve) => { resolvePrompt = resolve }),
           cancel: async () => {
             resolvePrompt?.({ stopReason: "cancelled", text: "", thoughts: "" })
@@ -6067,7 +6052,6 @@ describe("Phase 3D Unit 1.5d: preemptTurn, stream abort, driver close, early-can
           loadSession: async () => ({
             modes: { currentModeId: antigravityProfile.delegatedMode, availableModes: [{ id: antigravityProfile.delegatedMode }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => new Promise((resolve) => { resolveFsPrompt = resolve }),
           cancel: async () => {
             cancelCount += 1
@@ -6292,7 +6276,6 @@ describe("Phase 3D Remediation Unit 1.5: operand refusal, wildcard-safe save, pr
           loadSession: async () => ({
             modes: { currentModeId: antigravityProfile.delegatedMode, availableModes: [{ id: antigravityProfile.delegatedMode }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => new Promise((resolve) => { resolvePrompt = resolve }),
           cancel: async () => {
             // Delay prompt unwinding so a late ask arrives AFTER disarmForeignTurn while prompt() is still unresolved.
@@ -6361,7 +6344,6 @@ describe("Phase 3D Remediation Unit 1.5: operand refusal, wildcard-safe save, pr
           loadSession: async () => ({
             modes: { currentModeId: antigravityProfile.delegatedMode, availableModes: [{ id: antigravityProfile.delegatedMode }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => new Promise((resolve) => { resolvePrompt = resolve }),
           cancel: async () => {
             cancelCount += 1
@@ -6421,7 +6403,6 @@ describe("Phase 3D Remediation Unit 1.5: operand refusal, wildcard-safe save, pr
           loadSession: async () => ({
             modes: { currentModeId: antigravityProfile.delegatedMode, availableModes: [{ id: antigravityProfile.delegatedMode }] },
           }),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => {
             promptCalls += 1
             return new Promise((resolve) => { releasePrompt = resolve })

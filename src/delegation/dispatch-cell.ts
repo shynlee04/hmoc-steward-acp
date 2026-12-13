@@ -284,9 +284,8 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     }
     for (const token of retired) {
       const generation = owners.get(token)
-      // A driver's retirement hold (FB-03/F: live in-memory Freebuff
-      // sessions) defers its close — the owner stays routed until the hold
-      // itself clears.
+      // A driver's retirement hold defers its close — the owner stays routed
+      // until the hold itself clears.
       if (generation !== undefined && generation.driver.hasRetirementHold?.() !== true) {
         const close = dispatchRetireClose(token, generation)
         if (close !== undefined) {

@@ -105,6 +105,14 @@ export const PROTECTED_PERMISSION_ANCHORS: readonly string[] = [
   "**/hivemind-steward-oc-devin/accounts/**",
   "**/Library/Application Support/opencode/**",
   "**/Library/Application Support/hivemind-steward-oc-devin/**",
+  "**/AppData/Roaming/opencode",
+  "**/AppData/Roaming/opencode/**",
+  "**/AppData/Roaming/hivemind-steward-oc-devin",
+  "**/AppData/Roaming/hivemind-steward-oc-devin/**",
+  "**/AppData/Local/opencode",
+  "**/AppData/Local/opencode/**",
+  "**/AppData/Local/hivemind-steward-oc-devin",
+  "**/AppData/Local/hivemind-steward-oc-devin/**",
   "**/.claude",
   "**/.claude/**",
   "**/.claude.json",
@@ -166,39 +174,33 @@ export const INTERACTIVE_ASK_CLASSES = [
   "*",
 ] as const
 
-const SHELL_PATH_TOKEN_RE = /(?:^|[\\/])|\.[A-Za-z0-9_-]+$/
+const SHELL_OPERANDS = /'([^']*)'|"((?:\\.|[^"\\])*)"|`([^`]*)`|[^\s"'`|;&()<>]+/g
+const SHELL_OPERAND_BOUNDARY = /[\s"'`|;&()<>]/
 const SHELL_DOT_ANCHOR_RE = /^\.(?:env(?:\.|$)|git(?:-credentials)?$|ssh$|aws$|gnupg$|gemini$|netrc$|npmrc$|vault-token$|pypirc$|claude(?:\.json)?$|cursor$|grok$|devin$|antigravity$|copilot$|codex$)/i
-
-const stripShellQuotes = (raw: string): string => {
-  const trimmed = raw.trim().replace(/^[<>]+|^[0-9]&?[<>]+|^&[<>]+/, "")
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    return trimmed.slice(1, -1)
-  }
-  return trimmed
-}
 
 const isCandidateShellPath = (token: string): boolean => {
   if (token === "" || token === "." || token === ".." || token === "*" || token.startsWith("-")) return false
-  if (token.startsWith("~") || token.startsWith("/") || token.startsWith("./") || token.startsWith("../")) return true
-  if (/^[A-Za-z]:[\\/]/.test(token) || /^file:/i.test(token)) return true
-  if (token.includes("/") || token.includes("\\")) return SHELL_PATH_TOKEN_RE.test(token)
-  return SHELL_DOT_ANCHOR_RE.test(token)
+  return token.startsWith("~") || token.includes("/") || token.includes("\\") ||
+    /^file:/i.test(token) || SHELL_DOT_ANCHOR_RE.test(token)
 }
 
 export const extractShellPathTokens = (command: string): readonly string[] => {
-  const tokens: string[] = []
-  const matches = command.match(/"[^"]*"|'[^']*'|[^\s|;&()<>]+/g) ?? []
-  for (const part of matches) {
-    const cleaned = stripShellQuotes(part)
-    if (cleaned === "") continue
-    const eqIdx = cleaned.indexOf("=")
-    const candidates = eqIdx > 0 && eqIdx < cleaned.length - 1
-      ? [cleaned, stripShellQuotes(cleaned.slice(eqIdx + 1))]
-      : [cleaned]
-    for (const cand of candidates) {
-      if (isCandidateShellPath(cand)) tokens.push(cand)
+  const tokens = new Set<string>()
+  const pending = [command]
+  for (const text of pending) {
+    for (const match of text.matchAll(SHELL_OPERANDS)) {
+      const quoted = match[1] ?? match[2]?.replaceAll('\\"', '"') ?? match[3]
+      const operand = (quoted ?? match[0]).trim()
+      if (isCandidateShellPath(operand)) tokens.add(operand)
+      const eq = operand.indexOf("=")
+      if (eq > 0) {
+        const value = operand.slice(eq + 1).trim()
+        if (isCandidateShellPath(value)) tokens.add(value)
+      }
+      // A quote can delimit either a path with spaces or a nested command.
+      if (quoted !== undefined && SHELL_OPERAND_BOUNDARY.test(quoted)) pending.push(quoted)
     }
   }
-  return [...new Set(tokens)]
+  return [...tokens]
 }
 

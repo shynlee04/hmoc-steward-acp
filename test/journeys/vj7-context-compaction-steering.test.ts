@@ -118,7 +118,6 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
           },
         ],
       }),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId) => {
         if (throwOverflow) {
           throwOverflow = false
@@ -347,7 +346,6 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
           ],
         }
       },
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId, content) => {
         const text = typeof content === "string"
           ? content
@@ -378,8 +376,8 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
           )
           capturedEvents?.onUpdate?.(
             sessionId,
-            { sessionUpdate: "usage_update", used: 500, size: 200_000 },
-            { inputTokens: 400, outputTokens: 100, cachedReadTokens: 50 },
+            { sessionUpdate: "usage_update", used: 500, size: 200_000, cost: { amount: 0.05, currency: "USD" } },
+            { inputTokens: 400, outputTokens: 100, cachedReadTokens: 50, cachedWriteTokens: 20, reasoningTokens: 10 },
           )
           return { text: "", thoughts: "", stopReason: "end_turn" }
         }
@@ -487,6 +485,7 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
         fold: "foreign-synced",
         foreignSessionID: "agy-compact-1",
         contextLimit: 200_000,
+        cost: { amount: 0.05, currency: "USD" },
         stewardCompaction: {
           mode: "in-place",
           harness: "antigravity",
@@ -494,10 +493,10 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
         },
       },
       tokens: {
-        input: 400,
-        output: 100,
-        reasoning: 0,
-        cache: { read: 50, write: 0 },
+        input: 330,
+        output: 90,
+        reasoning: 10,
+        cache: { read: 50, write: 20 },
       },
     })
     const afterSyncBinding = readSessionBindingDocument(await storage.get(`root-bindings/${sessionID}`))
@@ -672,7 +671,6 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
           currentModeId: "accept-edits",
         },
       }),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId, content) => {
         promptCount += 1
         const seq = promptCount
@@ -964,7 +962,6 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
         ],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sid, content) => {
         const text = typeof content === "string"
           ? content
@@ -1174,7 +1171,6 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
         ],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (_sid, content) => {
         const text = typeof content === "string"
           ? content
@@ -1297,7 +1293,6 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
         ],
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId, content) => {
         const text = typeof content === "string"
           ? content

@@ -30,9 +30,12 @@ const FOUNDATION = new Set([
   "cross-os-process",
   "host-detect-fold",
   "host-wildcard-match",
+  "launch-command-match",
   "launch-resolution",
+  "mcp-tool-name",
   "model-capabilities",
   "operator-instructions",
+  "package-version",
   "project-options",
   "engine-launch",
   "engine-port",
@@ -76,12 +79,12 @@ const CORE = new Set([
   "src/core/trajectory-transition-planner.ts",
 ])
 
-// Owner-approved Phase 2 exception set: these three core leaves predate the
+// Owner-approved Phase 2 exception set: these two core leaves predate the
 // protocol tier and still bind v1 wire shapes. No new file may join this set.
+// (`src/core/native-binding.ts` graduated out in ACP-V2-48.)
 const GRANDFATHER_LEAVES = new Set([
   "src/core/catalog-evidence.ts",
   "src/core/discovery.ts",
-  "src/core/native-binding.ts",
 ])
 
 const PHASE2_V1_WIRE_TARGETS = new Set([
@@ -268,6 +271,7 @@ const scanTree = (root: string): BoundaryViolation[] => {
       }
       const { spec } = edge
       if (!spec.startsWith("./") && !spec.startsWith("../")) continue
+      if (rel === "src/package-version.ts" && spec === "../package.json" && existsSync(join(root, "package.json"))) continue
       const target = resolveSpecifier(root, rel, spec)
       const legacyReach = legacyReachOf(root, rel, spec)
       if (legacyReach !== undefined) {
@@ -374,6 +378,7 @@ const copiedTree = (): string => {
   dirs.push(dir)
   for (const sub of ["bin", "src"]) cpSync(join(ROOT, sub), join(dir, sub), { recursive: true })
   for (const file of ROOT_ENTRIES) cpSync(join(ROOT, file), join(dir, file))
+  cpSync(join(ROOT, "package.json"), join(dir, "package.json"))
   return dir
 }
 
@@ -443,7 +448,7 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
     })
   })
 
-  test("feature-boundary-core-grandfather: the actual src/core v1-wire reach set is exactly the three named leaves", () => {
+  test("feature-boundary-core-grandfather: the actual src/core v1-wire reach set is exactly the two named leaves", () => {
     expect(coreV1WireReaches(ROOT)).toEqual([...GRANDFATHER_LEAVES].sort())
     for (const rel of GRANDFATHER_LEAVES) expect(existsSync(join(ROOT, rel))).toBe(true)
 
@@ -455,7 +460,6 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
       "src/core/catalog-evidence.ts",
       "src/core/discovery.ts",
       "src/core/model-ref.ts",
-      "src/core/native-binding.ts",
       "src/core/planted-core.ts",
       "src/core/session-bridge.ts",
     ].sort())

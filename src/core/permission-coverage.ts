@@ -68,8 +68,9 @@ const normalizeScopePattern = (pattern: string): string => pattern.replaceAll("\
 
 // A match on the pattern as text cannot prove inclusion of its wildcard language.
 const scopePatternCovers = (targetPattern: string, coverPattern: string, platform?: string): boolean => {
-  const target = normalizeScopePattern(targetPattern)
-  const cover = normalizeScopePattern(coverPattern)
+  const fold = (value: string): string => isWindowsPlatform(platform) ? value.toLowerCase() : value
+  const target = fold(normalizeScopePattern(targetPattern))
+  const cover = fold(normalizeScopePattern(coverPattern))
   if (cover === "*" || target === cover) return true
   if (!hasWildcardToken(target)) return scopeWildcardMatch(target, cover, platform)
   if (cover.endsWith(" *")) {

@@ -18,6 +18,8 @@ import {
   type WireDialect,
   type WriteTextFileParams,
 } from "../src/acp"
+import { composeSpawnEnv, parseInitializeResult } from "../src/acp-frames"
+import { decodeSessionUpdate } from "../src/acp-requests"
 import type { EngineSpawnInput } from "../src/engine-port"
 import { listProcessGroupMembers, probeProcess, probeProcessGroup, signalProcessGroup } from "../src/cross-os-platform"
 import {
@@ -116,10 +118,19 @@ describe("Acp over scripted fake", () => {
   })
 
   test("closes the probe session only when the peer advertises session/close", async () => {
-    for (const [capability, advertised] of [[{}, true], [undefined, false], [null, false], [true, false], [[], false]] as const) {
+    for (const [container, capability, advertised] of [
+      ["sessionCapabilities", {}, true],
+      ["sessionCapabilities", undefined, false],
+      ["sessionCapabilities", null, false],
+      ["sessionCapabilities", true, true],
+      ["sessionCapabilities", [], false],
+      ["session", {}, true],
+      ["session", true, true],
+      ["session", false, false],
+    ] as const) {
       const log = logPath()
       const acp = await spawnFake(log, {
-        env: { FAKE_ACP_INIT_CAPS: JSON.stringify({ sessionCapabilities: { close: capability } }) },
+        env: { FAKE_ACP_INIT_CAPS: JSON.stringify({ [container]: { close: capability } }) },
       })
       const session = await acp.newSession(process.cwd())
       expect(await acp.closeSessionIfAdvertised(session.sessionId)).toBe(advertised)
@@ -158,20 +169,6 @@ describe("Acp over scripted fake", () => {
     await expect(acp.closeSessionIfAdvertised(session.sessionId)).rejects.toThrow("no valid result")
     expect(sentMethods(log)).toEqual(["initialize", "session/new", "session/close"])
   }, 15_000)
-
-  test("prompt-response _meta is decoded only by the bound dialect — a foreign carrier never invents a prompt field", async () => {
-    const acp = await spawnFake(logPath(), {
-      dialect: devinDialect,
-      env: {
-        FAKE_ACP_DIALECT: "freebuff",
-        FAKE_ACP_FREEBUFF_RUN_USAGE: JSON.stringify({ credits: 0.5 }),
-      },
-    })
-    const session = await acp.newSession(process.cwd())
-    const outcome = await acp.prompt(session.sessionId, "say hi")
-    expect(outcome.freebuffRun).toBeUndefined()
-    expect(outcome._meta).toEqual({ "freebuff/run": { usage: { credits: 0.5 } } })
-  })
 
   test("a second session/prompt while one is in flight never reaches the wire (PROH-05)", async () => {
     const log = logPath()
@@ -264,10 +261,10 @@ describe("Acp over scripted fake", () => {
 
   test("management requests retain a finite timeout without killing the transport", async () => {
     const log = logPath()
-    const acp = await spawnFake(log, { requestTimeoutMs: 200, env: { FAKE_ACP_LIST_DELAY_MS: "800" } })
-    await expect(acp.listSessions()).rejects.toThrow("devin acp timed out on session/list")
+    const acp = await spawnFake(log, { requestTimeoutMs: 200, env: { FAKE_ACP_LOAD_DELAY_MS: "800" } })
+    await expect(acp.loadSession("s-timeout", process.cwd())).rejects.toThrow("devin acp timed out on session/load")
     expect(acp.alive).toBe(true)
-    expect(sentMethods(log)).toEqual(["initialize", "session/list"])
+    expect(sentMethods(log)).toEqual(["initialize", "session/load"])
   })
 
   test("transport labels name the spawned dialect, not a hardcoded vendor (MH-33)", async () => {
@@ -275,11 +272,11 @@ describe("Acp over scripted fake", () => {
     const acp = await spawnFake(log, {
       dialect: antigravityDialect,
       requestTimeoutMs: 200,
-      env: { FAKE_ACP_LIST_DELAY_MS: "800" },
+      env: { FAKE_ACP_LOAD_DELAY_MS: "800" },
     })
-    await expect(acp.listSessions()).rejects.toThrow("antigravity acp timed out on session/list")
+    await expect(acp.loadSession("s-timeout", process.cwd())).rejects.toThrow("antigravity acp timed out on session/load")
     await acp.close()
-    await expect(acp.listSessions()).rejects.toThrow("antigravity acp exited")
+    await expect(acp.loadSession("s-timeout", process.cwd())).rejects.toThrow("antigravity acp exited")
     // The error class interpolates its dialect's label directly — no
     // downstream text rewrite.
     const wireError = new AcpError(-32002, "gone", undefined, "session/load", antigravityDialect)
@@ -289,7 +286,7 @@ describe("Acp over scripted fake", () => {
     const devinLog = logPath()
     const devin = await spawnFake(devinLog)
     await devin.close()
-    await expect(devin.listSessions()).rejects.toThrow("devin acp exited")
+    await expect(devin.loadSession("s-timeout", process.cwd())).rejects.toThrow("devin acp exited")
   })
 
   test("a silent initialize retains its finite deadline and closes the subprocess", async () => {
@@ -308,6 +305,48 @@ describe("Acp over scripted fake", () => {
       authMethods: [],
     })
     expect(sentMethods(log)).toEqual(["initialize"])
+  })
+
+  test("initialize ignores reserved property names in capabilities and preserves capability data", () => {
+    const raw: unknown = JSON.parse(`{
+      "protocolVersion": 1,
+      "agentCapabilities": {
+        "__proto__": { "polluted": true },
+        "constructor": "ignored",
+        "loadSession": true,
+        "promptCapabilities": { "prototype": "ignored", "embeddedContext": true }
+      }
+    }`)
+    const initialized = parseInitializeResult(raw)
+    expect(initialized?.agentCapabilities).toEqual({
+      loadSession: true,
+      promptCapabilities: { embeddedContext: true },
+    })
+    expect(Object.getPrototypeOf(initialized?.agentCapabilities)).toBe(Object.prototype)
+    expect((initialized?.agentCapabilities as Record<string, unknown> | undefined)?.["polluted"]).toBeUndefined()
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined()
+    expect((Object.prototype as Record<string, unknown>)["polluted"]).toBeUndefined()
+  })
+
+  test("session update ignores reserved property names and preserves extension data", () => {
+    const raw: unknown = JSON.parse(`{
+      "sessionUpdate": "agent_message_chunk",
+      "content": { "type": "text", "text": "hello" },
+      "__proto__": { "polluted": true },
+      "constructor": "ignored",
+      "prototype": "ignored",
+      "_meta": { "fixture": true }
+    }`)
+    const update = decodeSessionUpdate(raw)
+    expect(update).toEqual({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "hello" },
+      _meta: { fixture: true },
+    })
+    expect(Object.getPrototypeOf(update)).toBe(Object.prototype)
+    expect((update as Record<string, unknown> | undefined)?.["polluted"]).toBeUndefined()
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined()
+    expect((Object.prototype as Record<string, unknown>)["polluted"]).toBeUndefined()
   })
 
   test("a malformed initialize payload yields honest sparse facts — never a crash or invented fields (SET-02)", async () => {
@@ -347,7 +386,7 @@ describe("Acp over scripted fake", () => {
       await Bun.sleep(300)
       const pendingBeyondDeadline = settlements === 0
       expect(acp.alive).toBe(true)
-      expect((await acp.listSessions()).sessions).toEqual([])
+      await acp.setMode(session.sessionId, "accept-edits")
       await until(() => updates.some(({ update }) => update.content?.text === "ND-SECOND turn 1."))
       const promptFrame = readLog(log).find((frame) => frame.direction === "in" && frame.msg?.method === "session/prompt")
       await until(() => readLog(log).some((frame) => frame.direction === "out" && frame.msg?.id === promptFrame?.msg?.id && frame.msg?.result !== undefined))
@@ -357,7 +396,7 @@ describe("Acp over scripted fake", () => {
       expect(updates.every(({ sessionId }) => sessionId === session.sessionId)).toBe(true)
       expect(updates.filter(({ update }) => update.sessionUpdate === "tool_call")).toHaveLength(1)
       expect(readLog(log).filter((frame) => frame.direction === "out" && frame.msg?.id === promptFrame?.msg?.id && frame.msg?.result !== undefined)).toHaveLength(1)
-      expect(sentMethods(log)).toEqual(["initialize", "session/new", "session/prompt", "session/list"])
+      expect(sentMethods(log)).toEqual(["initialize", "session/new", "session/prompt", "session/set_mode"])
       if (scenario === "native") expect(readFileSync(effect, "utf8")).toBe(`effect turn 1: ${promptText}\n`)
       expect(pendingBeyondDeadline).toBe(true)
       expect(settlements).toBe(1)
@@ -948,7 +987,6 @@ rl.on("line", (line) => {
       },
     })
     clients.push(acp)
-    expect(await acp.listSessions()).toEqual({ sessions: [] })
     const session = await acp.newSession(process.cwd())
     expect(session.sessionId).toBe("s-mh21")
     const outcome = await acp.prompt(session.sessionId, "test mh21")
@@ -1122,6 +1160,8 @@ describe("MH-25 spawn env + auth boundary", () => {
     for (const key of [
       "DEVIN_TOKEN",
       "DEVIN_API_KEY",
+      "WINDSURF_API_KEY",
+      "CODEIUM_API_KEY",
       "DEVIN_CLOUD",
       "GCP_SERVICE_KEY",
       "GOOGLE_SA_KEY",
@@ -1138,8 +1178,6 @@ describe("MH-25 spawn env + auth boundary", () => {
       "GCP_TOKEN",
       "GCLOUD_TOKEN",
       "AGY_ADC_AUTH",
-      "WINDSURF_API_KEY",
-      "CODEIUM_API_KEY",
       "ANTIGRAVITY_TOKEN",
       "ND_HOST_API",
       "PATH",
@@ -1191,8 +1229,8 @@ describe("MH-25 spawn env + auth boundary", () => {
     dirs.push(dir)
     const capture = join(dir, "env.ndjson")
     setEnv("DEVIN_CLOUD", "mh25-cloud-sentinel")
-    setEnv("NPM_HMOC_STEWARD_KEY", "mh25-npm-sentinel")
-    setEnv("HMOC_PUBLIC_DEPLOY_KEY", "mh25-deploy-sentinel")
+    setEnv("NPM_FIXTURE_PUBLISH_KEY", "mh25-npm-sentinel")
+    setEnv("DEVIN_DEPLOY_KEY", "mh25-deploy-sentinel")
     setEnv("NODE_AUTH_TOKEN", "mh25-node-auth-sentinel")
     setEnv("OPENAI_API_KEY", "mh25-openai-sentinel")
     setEnv("ANTHROPIC_API_KEY", "mh25-anthropic-sentinel")
@@ -1233,8 +1271,8 @@ describe("MH-25 spawn env + auth boundary", () => {
     const env = readCapturedEnv(capture)
     for (const key of [
       "DEVIN_CLOUD",
-      "NPM_HMOC_STEWARD_KEY",
-      "HMOC_PUBLIC_DEPLOY_KEY",
+      "NPM_FIXTURE_PUBLISH_KEY",
+      "DEVIN_DEPLOY_KEY",
       "NODE_AUTH_TOKEN",
       "NPM_TOKEN",
       "OPENAI_API_KEY",
@@ -1267,6 +1305,21 @@ describe("MH-25 spawn env + auth boundary", () => {
     expect(env.DEVIN_MODEL).toBe("swe-2")
   })
 
+  test("spawn env rejects publishing-key overrides and keeps inherited executable lookup", () => {
+    expect(composeSpawnEnv(
+      { PATH: "C:\\host", PATHEXT: ".EXE" },
+      {
+        Path: "C:\\override",
+        PathExt: ".CMD",
+        npm_fixture_publish_key: "fixture-publish",
+        devin_deploy_key: "fixture-deploy",
+        WINDSURF_API_KEY: "fake-own",
+      },
+      devinDialect,
+      "win32",
+    )).toEqual({ PATH: "C:\\host", PATHEXT: ".EXE", WINDSURF_API_KEY: "fake-own" })
+  })
+
   test("an antigravity spawn keeps its own vendor contract env and drops Devin credential env", async () => {
     const dir = mkdtempSync(join(tmpdir(), "acp-mh25-env-agy-"))
     dirs.push(dir)
@@ -1275,7 +1328,7 @@ describe("MH-25 spawn env + auth boundary", () => {
     setEnv("GEMINI_HOME", join(dir, "gemini-home"))
     setEnv("GOOGLE_APPLICATION_CREDENTIALS", "mh25-gac-preserved")
     setEnv("AGY_ADC_AUTH", "mh25-adc-preserved")
-    setEnv("WINDSURF_API_KEY", "mh25-windsurf-preserved")
+    setEnv("WINDSURF_API_KEY", "mh25-windsurf-foreign")
     setEnv("ND_HOST_API", "mh25-nd-preserved")
     setEnv("DEVIN_TOKEN", "mh25-devin-foreign")
     setEnv("DEVIN_API_KEY", "mh25-devin-key-foreign")
@@ -1290,14 +1343,13 @@ describe("MH-25 spawn env + auth boundary", () => {
     })
     clients.push(acp)
     const env = readCapturedEnv(capture)
-    for (const key of ["DEVIN_TOKEN", "DEVIN_API_KEY", "OPENAI_API_KEY", "GCP_SERVICE_KEY"]) {
+    for (const key of ["DEVIN_TOKEN", "DEVIN_API_KEY", "WINDSURF_API_KEY", "OPENAI_API_KEY", "GCP_SERVICE_KEY"]) {
       expect(env[key]).toBeUndefined()
     }
     expect(env.GEMINI_API_KEY).toBe("mh25-gemini-preserved")
     expect(env.GEMINI_HOME).toBe(join(dir, "gemini-home"))
     expect(env.GOOGLE_APPLICATION_CREDENTIALS).toBe("mh25-gac-preserved")
     expect(env.AGY_ADC_AUTH).toBe("mh25-adc-preserved")
-    expect(env.WINDSURF_API_KEY).toBe("mh25-windsurf-preserved")
     expect(env.ND_HOST_API).toBe("mh25-nd-preserved")
     expect(env.PATH).toBe(process.env.PATH)
   })

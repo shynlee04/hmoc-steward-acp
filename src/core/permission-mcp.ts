@@ -1,4 +1,5 @@
 import { wildcardMatch as scopeWildcardMatch } from "../host-wildcard-match.mjs"
+import { parseClaudeMcpName, parseCursorUseToolMcp, type McpToolNameIdentity } from "../mcp-tool-name"
 import { asPlainRecord } from "../protocol/plain-record"
 import type { NativePermissionRule } from "./permission-coverage"
 
@@ -56,39 +57,25 @@ const validateMcpToken = (raw: string | undefined): ValidatedMcpToken => {
   return { kind: "valid", value: trimmed }
 }
 
-export interface ParsedMcpIdentity {
-  readonly server: string
-  readonly tool?: string
-}
-
-const parseClaudeMcpName = (name: string | undefined): ParsedMcpIdentity | undefined => {
-  if (name === undefined || !name.startsWith("mcp__")) return undefined
-  const rest = name.slice("mcp__".length)
-  const sep = rest.indexOf("__")
-  if (sep <= 0 || sep + 2 >= rest.length) return undefined
-  return { server: rest.slice(0, sep), tool: rest.slice(sep + 2) }
-}
-
-const parseCursorUseToolMcp = (
-  name: string | undefined,
-  record: Readonly<Record<string, unknown>>,
-): ParsedMcpIdentity | undefined => {
-  if (name !== "use_tool" && record._toolName !== "use_tool") return undefined
-  for (const key of ["tool", "toolName", "tool_name", "name"] as const) {
-    const val = record[key]
-    if (typeof val !== "string") continue
-    const trimmed = val.trim()
-    const sep = trimmed.indexOf("__")
-    if (sep > 0 && sep + 2 < trimmed.length) {
-      return { server: trimmed.slice(0, sep), tool: trimmed.slice(sep + 2) }
-    }
-  }
-  return undefined
-}
+export type ParsedMcpIdentity = McpToolNameIdentity
 
 export const isMcpResourceUri = (raw: string): boolean => /^mcp:\/\//i.test(raw.trim())
 
-const MCP_WRAPPER_NAMES: ReadonlySet<string> = new Set(["call_mcp_tool", "read_resource", "list_resources"])
+const MCP_WRAPPER_NAMES: ReadonlySet<string> = new Set([
+  "call_mcp_tool",
+  "read_resource",
+  "list_resources",
+  "readmcpresource",
+  "listmcpresources",
+  "mcp_read_resource",
+])
+const MCP_RESOURCE_WRAPPER_NAMES: ReadonlySet<string> = new Set([
+  "read_resource",
+  "list_resources",
+  "readmcpresource",
+  "listmcpresources",
+  "mcp_read_resource",
+])
 
 export type McpCallResolution =
   | { readonly kind: "none" }
@@ -141,13 +128,20 @@ export const resolveMcpCall = (input: {
 }): McpCallResolution => {
   const claudeMcp = parseClaudeMcpName(input.toolNameRaw)
   const cursorMcp = parseCursorUseToolMcp(input.toolNameRaw, input.record)
-  const rawServer = claudeMcp?.server ?? cursorMcp?.server ?? input.srvValue ?? input.mcpServerHint
+  const isWrapper = input.toolNameLower !== undefined && MCP_WRAPPER_NAMES.has(input.toolNameLower)
+  const wrapperServer =
+    isWrapper && typeof input.record["server"] === "string" && input.record["server"].trim() !== ""
+      ? input.record["server"]
+      : isWrapper && typeof input.record["Server"] === "string" && input.record["Server"].trim() !== ""
+        ? input.record["Server"]
+        : undefined
+  const rawServer = claudeMcp?.server ?? cursorMcp?.server ?? input.srvValue ?? wrapperServer ?? input.mcpServerHint
   const rawTool =
     claudeMcp?.tool ??
     cursorMcp?.tool ??
     input.toolValue ??
     input.mcpToolHint ??
-    (input.toolNameLower === "read_resource" || input.toolNameLower === "list_resources" ? input.toolNameLower : undefined)
+    (input.toolNameLower !== undefined && MCP_RESOURCE_WRAPPER_NAMES.has(input.toolNameLower) ? input.toolNameLower : undefined)
   if (rawServer === undefined && rawTool === undefined && !input.srvNonStandard && !input.toolNonStandard) {
     return { kind: "none" }
   }

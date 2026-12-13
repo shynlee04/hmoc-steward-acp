@@ -2,6 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import type { Socket } from "node:net"
 import { asPlainRecord, isPlainRecord } from "../../protocol/plain-record"
+import { PACKAGE_VERSION } from "../../package-version"
 import type { SessionMcpBridge } from "../provider-types"
 import {
   buildOpenCodeSubagentToolDefinition,
@@ -20,13 +21,13 @@ const MCP_PATH = "/mcp"
 const MCP_PROTOCOL_VERSION = "2024-11-05"
 const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"])
 
-const negotiateEventStream = (acceptHeader: string | string[] | undefined): boolean => {
+const negotiateEventStream = (acceptHeader: string | string[] | undefined, foreground: boolean): boolean => {
   const raw = Array.isArray(acceptHeader) ? acceptHeader.join(",") : (acceptHeader ?? "")
   const mediaTypes = raw
     .split(",")
     .map((entry) => entry.split(/;/)[0]?.trim().toLowerCase() ?? "")
     .filter((entry) => entry !== "")
-  return mediaTypes.includes("text/event-stream") && !mediaTypes.includes("application/json")
+  return mediaTypes.includes("text/event-stream") && (foreground || !mediaTypes.includes("application/json"))
 }
 
 interface JsonRpcRequest {
@@ -208,7 +209,7 @@ export const startSessionMcpBridge = async (
           result: {
             protocolVersion,
             capabilities: { tools: {} },
-            serverInfo: { name: "hivemind-steward-opencode-bridge", version: "1.0.0" },
+            serverInfo: { name: "hivemind-steward-opencode-bridge", version: PACKAGE_VERSION },
           },
         })
         return
@@ -264,7 +265,7 @@ export const startSessionMcpBridge = async (
           return
         }
         const isForeground = isPlainRecord(params?.arguments) && params.arguments.background === false
-        const useSse = negotiateEventStream(req.headers.accept)
+        const useSse = negotiateEventStream(req.headers.accept, isForeground)
         req.setTimeout(0)
         res.setTimeout(0)
         req.socket?.setKeepAlive(true, TCP_KEEPALIVE_MS)

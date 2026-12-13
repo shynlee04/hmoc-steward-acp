@@ -125,7 +125,6 @@ const stubEngine = (
     alive: true,
     newSession: async () => ({ sessionId: FOREIGN, modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
     loadSession: async () => ({ modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
-    listSessions: async () => ({ sessions: [] }),
     prompt: async (sid) => {
       script.calls?.push(`prompt:${sid}`)
       return script.prompt(sid)

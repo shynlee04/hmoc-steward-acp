@@ -5,6 +5,7 @@ import type {
   ForeignPermissionReason,
   NativePermissionRule,
 } from "../core/permission-policy"
+import { isWindowsPlatform, realPathOf, workspaceIdentity } from "../cross-os-platform"
 
 // MH-45 (REQ-HARN-29): the foreign-ask verification token. Every brokered
 // gate POST carries one minted id on the create metadata; the evaluate hook
@@ -146,10 +147,18 @@ const sharedRegistriesByCwd = new Map<string, Map<string, ForeignAskStage>>()
 
 // Process-scoped per-cwd registry so staged tokens survive plugin reloads.
 export const foreignAskRegistryFor = (cwd: string): Map<string, ForeignAskStage> => {
-  let registry = sharedRegistriesByCwd.get(cwd)
+  let canonical = cwd
+  try {
+    canonical = realPathOf(cwd)
+  } catch {
+    // A workspace that is not on disk yet still has a lexical identity.
+  }
+  const identity = workspaceIdentity(canonical)
+  const key = isWindowsPlatform() ? identity.toLowerCase() : identity
+  let registry = sharedRegistriesByCwd.get(key)
   if (registry === undefined) {
     registry = new Map<string, ForeignAskStage>()
-    sharedRegistriesByCwd.set(cwd, registry)
+    sharedRegistriesByCwd.set(key, registry)
   }
   return registry
 }

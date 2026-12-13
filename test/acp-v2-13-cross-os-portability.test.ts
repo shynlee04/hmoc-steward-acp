@@ -12,7 +12,6 @@ import {
 } from "../src/cross-os-platform"
 import {
   ANTIGRAVITY_REGISTRY,
-  antigravityInstallOffer,
   antigravityProfile,
 } from "../src/harness-antigravity"
 import { devinProfile } from "../src/harness-profile"
@@ -170,9 +169,9 @@ describe("ACP-V2-13: Cross-OS hardening, Node.js portability, Linux Antigravity 
       expect(linuxArm64Target).toBe("linux-arm64")
 
       // No measured members on Linux: the managed artifact can never be
-      // launch-selected, so no offer is made (env-pointed binaries still work).
-      expect(antigravityInstallOffer(process.env, "linux", "x64")).toBeUndefined()
-      expect(antigravityInstallOffer(process.env, "linux", "arm64")).toBeUndefined()
+      // launch-selected (env-pointed binaries still work).
+      expect(antigravityProfile.launch.managedInstallFor?.(process.env, undefined, { platform: "linux", arch: "x64", homedir: "/h" })).toBeUndefined()
+      expect(antigravityProfile.launch.managedInstallFor?.(process.env, undefined, { platform: "linux", arch: "arm64", homedir: "/h" })).toBeUndefined()
     }, 10_000)
 
     test("Linux 1.5.2 archive-only managed par is refused by installer without --force and never mislabeled consistent 1.4.3 by --check", () => {

@@ -154,11 +154,11 @@ export async function attachForeignSession(
   const mcp = await openRuntimeSessionMcpBridge(runtime, session, {
     bridgeKey: hostSessionId,
     parentSessionID: sessionID,
+    ...(binding.accountId === undefined ? {} : { accountId: binding.accountId }),
   })
   const effectiveMcpServers = input.mcpServers ?? mcp.mcpServers
-  const effectiveSystemPrompt = input.systemPrompt ?? binding.operator?.text
+  const effectiveSystemPrompt = input.systemPrompt ?? [binding.roleSystemText, binding.operator?.text].filter(Boolean).join("\n\n")
   const promptForMeta =
-    effectiveSystemPrompt !== undefined &&
     effectiveSystemPrompt.length > 0 &&
     runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined
       ? effectiveSystemPrompt

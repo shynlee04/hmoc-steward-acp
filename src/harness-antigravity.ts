@@ -12,12 +12,11 @@ import {
   resolveManagedArtifactDir,
   resolveOsDirs,
   resolveCrossOsEnv,
-  resolveSupportedTarget,
   type ArtifactMember,
   type CrossOsEnv,
-  type ManagedInstallOffer,
 } from "./cross-os-platform"
 import { DEFAULT_EFFORT_OPTION_IDS } from "./acp-session-core"
+import { permissionModesFor } from "./core/harness-permission-config"
 import type { HarnessProfile } from "./harness-profile"
 import { antigravityDialect } from "./wire-dialect"
 
@@ -150,34 +149,6 @@ export const antigravityManagedRoot = (
   )
 }
 
-// The managed install offer for the given target: Darwin and Windows carry
-// measured archive+member digests (1.4.3) and are launch-selectable. Linux
-// rows carry archive-level digests only (no measured members), so the
-// managed artifact can never be selected at launch — no offer is made
-// there instead of an install that resolves to nothing.
-export const antigravityInstallOffer = (
-  env: NodeJS.ProcessEnv = process.env,
-  platform?: string,
-  architecture?: string,
-): ManagedInstallOffer | undefined => {
-  const ctx = resolveCrossOsEnv({ platform, arch: architecture, env })
-  const target = resolveSupportedTarget(ctx.platform, ctx.arch)
-  const row = antigravityPlatform(ctx.platform, ctx.arch)
-  if (target === undefined || row === undefined || typeof row.sha256 !== "string" || row.members === undefined) return undefined
-  const version = row.version ?? ANTIGRAVITY_REGISTRY.version
-  const verificationLevel = row.verificationLevel ?? "archive-and-members"
-  return {
-    url: row.archive,
-    version,
-    sha256: row.sha256,
-    destination: antigravityManagedRoot(env, ctx.platform, ctx.homedir, ctx.arch),
-    target,
-    binary: resolveAntigravityBinaryName(ctx.platform),
-    members: row.members ?? [],
-    verificationLevel,
-  }
-}
-
 // Antigravity's managed-artifact naming lives on the vendor profile, not
 // the platform seam: the per-OS `agy_acp_server` binary, the bundled
 // `localharness_external` companion whose bytes co-define the managed
@@ -285,6 +256,7 @@ export const antigravityProfile: HarnessProfile = {
   // `edit: allow` and `edit: ask` both resolve to it.
   askingMode: "default",
   planMode: "plan",
+  ...permissionModesFor("antigravity"),
   // REQ-HM-08 (MH-87): a new unrestricted conversation keeps the selected
   // executable's own permission posture — the owner's `toolPermission`,
   // `allowNonWorkspaceAccess` and permission rules load from the CLI's own
@@ -317,6 +289,14 @@ export const antigravityProfile: HarnessProfile = {
       xdgDataSuffix: "antigravity-acp",
     },
     sharedKeychainPlatforms: ["darwin"],
+    apiKeyBootstrapSettings: {
+      relativePath: "antigravity-acp/settings.json",
+      payload: { modelProvider: "gemini" },
+    },
+    interactiveOAuth: {
+      label: "Google account (Antigravity OAuth)",
+      missingUrlError: "Antigravity OAuth did not return an authorization URL",
+    },
   },
   signInAction: {
     target: { kind: "acp-or-default" },
@@ -326,7 +306,7 @@ export const antigravityProfile: HarnessProfile = {
   },
   signOutAction: {
     kind: "acp-rpc",
-    acpArgs: ["acp", "--gemini-dir"],
+    acpArgs: ["acp"],
     skipPlatforms: ["darwin"],
     requiresIsolatedDir: true,
   },
@@ -338,7 +318,5 @@ export const antigravityProfile: HarnessProfile = {
     modelName: "Antigravity delegate (foreign session default)",
     agentDescription:
       "Delegate a task to Antigravity: runs it in a native Antigravity ACP session (the foreign session's own default model) and streams the result back as this child session.",
-    toolDescription:
-      "Delegate a task to Antigravity in a genuine native child session. Foreground (default) waits for its result; background returns promptly and the host notifies the parent when it finishes. Continue using the returned OpenCode child sessionID, never an Antigravity ID. Independent tasks may overlap in either mode.",
   },
 }

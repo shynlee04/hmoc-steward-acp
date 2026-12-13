@@ -1,11 +1,12 @@
 /** @jsxImportSource solid-js */
 import type { Context } from "@opencode/plugin/gui"
-import { For, Show, createEffect, createSignal } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, on } from "solid-js"
 import type { ProviderEnvScope, ProviderSummaryView } from "../protocol/provider-rpc"
 
 export interface ProvidersEnvProps {
   readonly ctx: Context
   readonly provider: ProviderSummaryView
+  readonly scopeKey?: string
   readonly busy: boolean
   readonly onSetEnv: (input: {
     readonly envScope: ProviderEnvScope
@@ -29,14 +30,20 @@ export function ProvidersEnvSection(props: ProvidersEnvProps) {
   const [newScope, setNewScope] = createSignal<EnvScopeChoice>("harness")
   const [newSecret, setNewSecret] = createSignal(false)
 
-  createEffect(() => {
-    void props.provider.harnessId
-    setAdding(false)
-    setNewKey("")
-    setNewValue("")
-    setNewScope("harness")
-    setNewSecret(false)
-  })
+  const resetKey = createMemo(() => `${props.scopeKey ?? ""}\0${props.provider.harnessId}`)
+  createEffect(
+    on(
+      resetKey,
+      () => {
+        setAdding(false)
+        setNewKey("")
+        setNewValue("")
+        setNewScope("harness")
+        setNewSecret(false)
+      },
+      { defer: true },
+    ),
+  )
 
   const saveVariable = async () => {
     const key = newKey().trim()

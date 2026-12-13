@@ -1,5 +1,5 @@
 import { catalogBinaryStampEqual } from "../../acp-session-core"
-import { readArtifactIdentity, realPathOf, resolveCrossOsEnv, type ArtifactIdentity } from "../../cross-os-platform"
+import { readArtifactIdentity, realPathOf, type ArtifactIdentity } from "../../cross-os-platform"
 import {
   artifactPathIdentity,
   evaluateGovernedArtifactUpgrade,
@@ -172,7 +172,7 @@ export const resolvePinnedArtifactLaunch = (
   if (pin === undefined || pin.harness !== runtime.options.profile.id) return undefined
   let artifact = pin.acpBinary
   const spec = runtime.options.profile.launch
-  const platform = resolveCrossOsEnv().platform
+  const platform = runtime.crossOsEnv.platform
   if (runtime.options.prepareEngine !== undefined) {
     const resolvedLinkRealpath = safeRealPathOf(pin.acpBinary.path)
     if (
@@ -338,7 +338,10 @@ export const resolveAdmissionCoverage = (
   }
   const willRecycleEngine =
     slot?.session !== undefined &&
-    (slot.pendingAuthRecycle || slot.boundAuthEpoch < runtime.knownAuthEpoch || pinnedArtifactMismatch) &&
+    (slot.pendingAuthRecycle ||
+      slot.boundAuthEpoch < runtime.knownAuthEpoch ||
+      slot.boundEnvironmentEpoch < runtime.environmentEpoch ||
+      pinnedArtifactMismatch) &&
     canRecycle
   const reusableEngine = slot?.session !== undefined && slot.session.alive && !willRecycleEngine ? slot.session : undefined
   const fsTakeoverEvidence = resolveFsTakeoverEvidence(runtime)

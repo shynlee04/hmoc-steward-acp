@@ -364,7 +364,7 @@ test("ND-22 returns a cancellable stream before initialization finishes and neve
     cwd: process.cwd(), storage: { get: async () => undefined, set: async () => {}, remove: async () => {} },
     spawnEngine: async () => {
       entered(); await held
-      return { alive: true, newSession: async () => { newSessions++; return { sessionId: "late-session" } }, loadSession: async () => ({}), prompt: async () => ({ stopReason: "end_turn", text: "", thoughts: "" }), setMode: async () => ({}), setConfigOption: async () => ({}), cancel: async () => {}, close: async () => {}, listSessions: async () => ({ sessions: [] }) }
+      return { alive: true, newSession: async () => { newSessions++; return { sessionId: "late-session" } }, loadSession: async () => ({}), prompt: async () => ({ stopReason: "end_turn", text: "", thoughts: "" }), setMode: async () => ({}), setConfigOption: async () => ({}), cancel: async () => {}, close: async () => {} }
     },
   })
   drivers.push(driver)
@@ -465,7 +465,7 @@ test("ND-22 cancellation interrupts initialization during reconciliation without
   let loads = 0
   const f = fixture({ spawnEngine: async () => {
     entered(); await held
-    return { alive: true, newSession: async () => ({ sessionId: "unused" }), loadSession: async () => { loads++; return {} }, prompt: async () => ({ stopReason: "end_turn", text: "", thoughts: "" }), setMode: async () => ({}), setConfigOption: async () => ({}), cancel: async () => {}, close: async () => {}, listSessions: async () => ({ sessions: [] }) }
+    return { alive: true, newSession: async () => ({ sessionId: "unused" }), loadSession: async () => { loads++; return {} }, prompt: async () => ({ stopReason: "end_turn", text: "", thoughts: "" }), setMode: async () => ({}), setConfigOption: async () => ({}), cancel: async () => {}, close: async () => {} }
   } })
   const binding = { version: 1, childSessionID: "ses_retry-child", foreignSessionID: "prior-foreign", turn: 1, phase: "sent", digest: "prior", sentText: "already sent", foreignAck: null }
   f.data.set("bindings/ses_retry-child", binding)
@@ -509,7 +509,7 @@ for (const mutation of ["new", "mode", "config-mode", "config-model"] as const) 
             return sid === ownedSID && ((mutation === "config-mode" && id === "mode") || (mutation === "config-model" && id === "model")) ? hold(result) : result
           },
           prompt: (sid, content, signal) => base.prompt(sid, content, signal),
-          cancel: (sid) => base.cancel(sid), close: () => base.close(), listSessions: () => base.listSessions(),
+          cancel: (sid) => base.cancel(sid), close: () => base.close(),
         }
       } })
       log = f.log

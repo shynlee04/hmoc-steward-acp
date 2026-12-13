@@ -101,7 +101,6 @@ describe("Gate 2 Shard 1 regressions (runtime ownership, steer normalization, TR
                 modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode, name: "Default" }] },
               }),
               loadSession: async () => ({}),
-              listSessions: async () => ({ sessions: [] }),
               prompt: async (sid) => {
                 blockNextAck = true
                 events.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "devin ok" } }, {})
@@ -144,7 +143,6 @@ describe("Gate 2 Shard 1 regressions (runtime ownership, steer normalization, TR
                 modes: { currentModeId: antigravityProfile.delegatedMode, availableModes: [{ id: antigravityProfile.delegatedMode, name: "Default" }] },
               }),
               loadSession: async () => ({}),
-              listSessions: async () => ({ sessions: [] }),
               prompt: async (sid) => {
                 enteredAgy()
                 await new Promise<void>((resolve) => { releaseAgy = resolve })
@@ -281,7 +279,6 @@ describe("Gate 2 Shard 1 regressions (runtime ownership, steer normalization, TR
                   ],
                 }),
                 loadSession: async () => ({}),
-                listSessions: async () => ({ sessions: [] }),
                 setConfigOption: async (_sid, id, val) => ({
                   configOptions: [
                     {

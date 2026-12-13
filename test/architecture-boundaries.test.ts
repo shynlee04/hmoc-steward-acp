@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { dirname, join, normalize, relative } from "node:path"
 import ts from "typescript"
+import { PUBLIC_EXCLUDED_SUBTREE_PATHS } from "./support/public-manifest-contract"
 
 // MH-28/P-7+S-2: the boundary detector is a tested unit, not just a scan.
 // Planted violations must fail, clean controls must pass, and the common
@@ -151,6 +152,8 @@ describe("architecture-boundaries real tree", () => {
 })
 
 const REPO_ROOT = join(import.meta.dirname, "..")
+const IS_PRIVATE_CHECKOUT = existsSync(join(REPO_ROOT, ".publicignore"))
+const PUBLIC_EXCLUDED_SUBTREE_SET = new Set<string>(PUBLIC_EXCLUDED_SUBTREE_PATHS)
 const PRODUCTION_ROOT_ENTRIES = ["index.ts", "tui.tsx", "src/gui.tsx", "native-delegate-provider.mjs"] as const
 const PRODUCTION_ROOT_ENTRY_SET = new Set<string>(PRODUCTION_ROOT_ENTRIES)
 
@@ -179,6 +182,7 @@ const PUBLIC_CONTRACT_ALLOWLIST = new Set<string>([
   "src/acp-session-projection.ts#verifyHarnessCatalogSustainability",
   "src/acp-session-writes.ts#evaluateCatalogIntent",
   "src/core/catalog-evidence.ts#CATALOG_EVIDENCE_PREFIX",
+  "src/core/catalog-evidence.ts#classifyRowScope",
   "src/core/catalog-evidence.ts#parseCatalogMetadata",
   "src/core/conflict-diagnostics.mjs#COMPAT_CONFLICT_ISSUE_URL",
   "src/core/conflict-diagnostics.mjs#RECOVERABLE_FAULT_KINDS",
@@ -204,10 +208,8 @@ const PUBLIC_CONTRACT_ALLOWLIST = new Set<string>([
   "src/cross-os-platform.mjs#computeFileSha256",
   "src/cross-os-platform.mjs#explicitExecutableCandidates",
   "src/cross-os-platform.mjs#extractFixedTarGzMembers",
-  "src/cross-os-platform.mjs#isLocalWorkspaceCwd",
   "src/cross-os-platform.mjs#isRootOnlyToken",
   "src/cross-os-platform.mjs#isTrustedSearchRoot",
-  "src/cross-os-platform.mjs#normalizeWorkspaceCwd",
   "src/cross-os-platform.mjs#pathExtensions",
   "src/cross-os-platform.mjs#pathSearchCandidates",
   "src/cross-os-platform.mjs#probeExecutableCandidates",
@@ -215,9 +217,7 @@ const PUBLIC_CONTRACT_ALLOWLIST = new Set<string>([
   "src/cross-os-platform.mjs#verifyArchiveSha256",
   "src/delegation/context-replay.ts#sanitizeContextReplay",
   "src/delegation/native-registration.ts#bridgeContinuationIdentity",
-  "src/engine-launch.ts#resolveLaunchCommandProcessor",
   "src/harness-antigravity.ts#ANTIGRAVITY_REGISTRY",
-  "src/harness-antigravity.ts#antigravityInstallOffer",
   "src/harness-antigravity.ts#antigravityManagedRoot",
   "src/harness-antigravity.ts#antigravityPlatform",
   "src/harness-antigravity.ts#resolveAntigravityBinaryName",
@@ -303,6 +303,18 @@ const ALL_SRC_DEAD_EXPORT_ALLOWLIST = new Set<string>([
   ...PUBLIC_CONTRACT_ALLOWLIST,
   ...LEGACY_BUILD_COMPAT_ALLOWLIST,
   ...PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST,
+])
+
+// Protocol exports whose sole production consumers are the 5 excluded Phase 4
+// preview modules (negotiate.ts, v2-transport.ts, v2-request-bridge.ts,
+// v1-permission.ts, v2-permission.ts). Active only in public exports where
+// those preview files are absent.
+const PROTOCOL_PREVIEW_ONLY_CONSUMER_EXPORTS = new Set<string>([
+  "src/protocol/canonical.ts#CANONICAL_PROTOCOL_VERSION",
+  "src/protocol/canonical.ts#classifySessionUpdateTag",
+  "src/protocol/canonical.ts#preserveCustomSessionUpdate",
+  "src/protocol/canonical.ts#preserveUnknownSessionUpdate",
+  "src/protocol/permission.ts#validatePermissionOutcome",
 ])
 
 const staleAllowlistEntries = (
@@ -560,9 +572,18 @@ describe("CS-REF-02 / CS-ARCH-02 dead and test-only value export guard", () => {
         LEGACY_BUILD_COMPAT_ALLOWLIST.size +
         PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST.size,
     )
+    const activeAllowlist = IS_PRIVATE_CHECKOUT
+      ? ALL_SRC_DEAD_EXPORT_ALLOWLIST
+      : new Set([
+          ...[...ALL_SRC_DEAD_EXPORT_ALLOWLIST].filter((entry) => {
+            const mod = entry.split("#")[0]
+            return mod === undefined || !PUBLIC_EXCLUDED_SUBTREE_SET.has(mod)
+          }),
+          ...PROTOCOL_PREVIEW_ONLY_CONSUMER_EXPORTS,
+        ])
     const unallowlistedDead = findDeadValueExports(prodFiles, allTargets)
-    expect(staleAllowlistEntries(unallowlistedDead, ALL_SRC_DEAD_EXPORT_ALLOWLIST)).toEqual([])
-    expect(findDeadValueExports(prodFiles, allTargets, ALL_SRC_DEAD_EXPORT_ALLOWLIST)).toEqual([])
+    expect(staleAllowlistEntries(unallowlistedDead, activeAllowlist)).toEqual([])
+    expect(findDeadValueExports(prodFiles, allTargets, activeAllowlist)).toEqual([])
   })
 
   test("planted stale allowlist entries fail the self-pruning control while live allowlisted entries pass", () => {

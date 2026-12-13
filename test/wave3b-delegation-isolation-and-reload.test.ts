@@ -137,7 +137,7 @@ const createCache = (input?: {
     },
     accountsRootFor: (harnessId) => `/tmp/accounts/${harnessId}`,
     baseLaunchFor: (profile) => ({ optionBin: `/opt/${profile.id}` }),
-    effectiveAgyBin: () => "/opt/agy",
+    effectiveBinaryFor: () => "/opt/agy",
     resolvedConnectEnv: (harnessId, accountId) =>
       harnessId === "devin" && accountId === "acct_connect" ? input?.connectEnv : undefined,
   })
@@ -251,7 +251,7 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
       },
       accountsRootFor: (harnessId) => `/tmp/accounts/${harnessId}`,
       baseLaunchFor: (profile) => ({ optionBin: `/opt/${profile.id}` }),
-      effectiveAgyBin: () => "/opt/agy",
+      effectiveBinaryFor: () => "/opt/agy",
       resolvedConnectEnv: () => undefined,
     })
 
@@ -308,7 +308,7 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
       },
       accountsRootFor: (harnessId) => `/tmp/accounts/${harnessId}`,
       baseLaunchFor: (profile) => ({ optionBin: `/opt/${profile.id}` }),
-      effectiveAgyBin: () => "/opt/agy",
+      effectiveBinaryFor: () => "/opt/agy",
       resolvedConnectEnv: (harnessId, accountId) => liveConnectSecrets.get(`${harnessId}:${accountId}`),
     })
 
@@ -342,16 +342,23 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
     expect(cache.accountIsolatesEnv("devin", "acct_ext_connect")).toBe(false)
   })
 
-  test("win32 strips profile accountIsolation envVars case-insensitively while POSIX keeps case-exact stripping", async () => {
+  test("isolated settings strip secret families case-insensitively and honor platform case for other profile keys", async () => {
+    const isolation = devinProfile.accountIsolation
+    if (isolation === undefined) throw new Error("Devin needs an account isolation spec")
+    const profile = {
+      ...devinProfile,
+      accountIsolation: { ...isolation, envVars: [...isolation.envVars, "FIXTURE_ACCOUNT_HOME"] },
+    }
     const makePlatformCache = (targetPlatform: "win32" | "linux") =>
       createAccountLaunchCache({
-        profiles: [devinProfile],
+        profiles: [profile],
         osEnv: resolveCrossOsEnv({ platform: targetPlatform, arch: "x64", env: {} }),
         settingsStore: {
           cachedHarnessEnv: () => ({
             devin_api_key: AMBIENT_LOWER,
             Devin_Api_Key: AMBIENT_MIXED,
             DEVIN_API_KEY: AMBIENT_UPPER,
+            fixture_account_home: "custom-home",
             KEEP: "keep",
           }),
           getAccountSecret: async () => undefined,
@@ -359,7 +366,7 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
         accountsRootFor: (harnessId) =>
           targetPlatform === "win32" ? `C:\\accounts\\${harnessId}` : `/tmp/accounts/${harnessId}`,
         baseLaunchFor: (profile) => ({ optionBin: `/opt/${profile.id}` }),
-        effectiveAgyBin: () => "/opt/agy",
+        effectiveBinaryFor: () => "/opt/agy",
         resolvedConnectEnv: (harnessId, accountId) =>
           harnessId === "devin" && accountId === "acct_connect" ? { DEVIN_API_KEY: CONNECT_FIXTURE } : undefined,
       })
@@ -369,6 +376,7 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
     const winIsolated = winCache.extraEnvFor("devin", "acct_connect")
     expect("devin_api_key" in winIsolated).toBe(false)
     expect("Devin_Api_Key" in winIsolated).toBe(false)
+    expect("fixture_account_home" in winIsolated).toBe(false)
     expect(winIsolated.DEVIN_API_KEY).toBe(CONNECT_FIXTURE)
     expect(winIsolated.KEEP).toBe("keep")
     // Default CLI (`accountId: undefined`) keeps ambient env intact even on win32.
@@ -376,6 +384,7 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
       devin_api_key: AMBIENT_LOWER,
       Devin_Api_Key: AMBIENT_MIXED,
       DEVIN_API_KEY: AMBIENT_UPPER,
+      fixture_account_home: "custom-home",
       KEEP: "keep",
     })
 
@@ -383,7 +392,9 @@ describe("account launch cache: default CLI isolation (ADR-15D)", () => {
     await posixCache.syncFromAuthState("devin", devinDocument)
     const posixIsolated = posixCache.extraEnvFor("devin", "acct_connect")
     expect(posixIsolated.DEVIN_API_KEY).toBe(CONNECT_FIXTURE)
-    expect(posixIsolated.devin_api_key).toBe("ambient-lower")
+    expect("devin_api_key" in posixIsolated).toBe(false)
+    expect("Devin_Api_Key" in posixIsolated).toBe(false)
+    expect(posixIsolated.fixture_account_home).toBe("custom-home")
     expect(posixIsolated.KEEP).toBe("keep")
   })
 })

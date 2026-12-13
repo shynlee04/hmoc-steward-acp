@@ -2,7 +2,6 @@ import type { PermissionRequestParams } from "../../acp"
 import { evaluateGranularDenyPrecedence, isEligibleForGranularDenyPersistence } from "../../core/granular-deny-store"
 import { bindingText } from "../../core/native-binding"
 import { classifyAmbientMcp } from "../../core/permission-mcp"
-import { resolveCrossOsEnv } from "../../cross-os-platform"
 import { type ForeignPermissionOp, decideStagedScope, FOREIGN_ASK_TOKEN_META } from "../foreign-permission"
 import { type NativeAskResult, HostPermissionDeniedError } from "../host-permission"
 import {
@@ -94,7 +93,7 @@ const planGates = async (
   accountId?: string,
   scoped = accountId !== undefined,
 ): Promise<GatePlanResult> => {
-  const env = resolveCrossOsEnv()
+  const env = runtime.crossOsEnv
   const dialect = runtime.options.profile.dialect
   const routedSessionId =
     mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)?.parentForeignSessionId ??

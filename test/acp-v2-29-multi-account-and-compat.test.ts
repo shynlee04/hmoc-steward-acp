@@ -7,6 +7,7 @@ import type { LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/
 import type { Plugin } from "@opencode/plugin"
 import { testRender, useRenderer } from "@opentui/solid"
 import { AcpError, devinDialect, scrubSpawnEnv } from "../src/acp"
+import { catalogEvidenceKey, parseCatalogEvidence } from "../src/acp-session-core"
 import { planTrajectoryTransition } from "../src/core/trajectory-transition-planner"
 import { resolveCrossOsEnv } from "../src/cross-os-platform"
 import { createAccountLaunchCache } from "../src/delegation/account-launch-cache"
@@ -41,7 +42,10 @@ import {
 } from "../src/opencode/provider-adapter"
 import { attachForeignSession } from "../src/opencode/runtime/binding-attach"
 import { detectForeignCompactionCapability } from "../src/opencode/runtime/compaction-sync"
+import { markAccountAuthVerified } from "../src/opencode/runtime/engine-auth"
+import { openRuntimeSessionMcpBridge } from "../src/opencode/runtime/mcp-bridge-session"
 import { runtimeForDriver } from "../src/opencode/runtime/state"
+import { createCatalogPublisher } from "../src/delegation/catalog-publish"
 import { createSessionBridge } from "../src/core/session-bridge"
 import { createV1CanonicalClient } from "../src/harnesses/v1-session"
 import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
@@ -341,7 +345,6 @@ describe("ACP-V2-29 A-1: Live account-switch rotation & per-(cwd, accountId) eng
             },
           }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           setMode: async () => {},
           setConfigOption: async () => [],
           prompt: async (sessionId) => {
@@ -462,6 +465,7 @@ describe("ACP-V2-29 A-1: Live account-switch rotation & per-(cwd, accountId) eng
     const turnAGate = makeDeferred<void>()
     const turnAStarted = makeDeferred<void>()
     const spawnedKeys: string[] = []
+    const publications = new Set<string>()
     let closedCount = 0
     let seq = 0
 
@@ -470,6 +474,11 @@ describe("ACP-V2-29 A-1: Live account-switch rotation & per-(cwd, accountId) eng
       cwd: dir,
       storage,
       sessionParentage: rootParentage,
+      onCatalogObservation: (doc) => {
+        for (const row of doc.updates) {
+          if (row.source === "usage_update" && row.accountId !== undefined) publications.add(row.accountId)
+        }
+      },
       roleScope: async () => ({
         kind: "resolved",
         agent: "build",
@@ -485,9 +494,9 @@ describe("ACP-V2-29 A-1: Live account-switch rotation & per-(cwd, accountId) eng
           newSession: async () => ({
             sessionId: `for_${tag}_${++seq}`,
             modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits", name: "Accept Edits" }] },
+            configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "swe-2", options: [{ value: "swe-2", name: "SWE-2" }] }],
           }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           setMode: async () => {},
           setConfigOption: async () => [],
           prompt: async (sessionId) => {
@@ -499,6 +508,7 @@ describe("ACP-V2-29 A-1: Live account-switch rotation & per-(cwd, accountId) eng
               sessionUpdate: "agent_message_chunk",
               content: { type: "text", text: `ok:${tag}` },
             }, {})
+            input.events.onUpdate?.(sessionId, { sessionUpdate: "usage_update", used: 500, size: 30_000 }, {})
             return { stopReason: "end_turn", text: `ok:${tag}`, thoughts: "" }
           },
           cancel: async () => {},
@@ -547,6 +557,15 @@ describe("ACP-V2-29 A-1: Live account-switch rotation & per-(cwd, accountId) eng
     expect(partsB.some((p) => p.type === "text-delta" && p.delta.includes("ok:acct_b"))).toBe(true)
     expect(partsA.some((p) => p.type === "error")).toBe(false)
     expect(partsA.some((p) => p.type === "text-delta" && p.delta.includes("ok:acct_a"))).toBe(true)
+
+    await runtimeForDriver(driver)?.evidenceQueue
+    const evidence = parseCatalogEvidence(await storage.get(catalogEvidenceKey("devin")))
+    expect(evidence?.updates.filter((row) => row.source === "usage_update")).toEqual([
+      expect.objectContaining({ childSessionID: "ses_pool_b", accountId: "acct_b", authEpoch: switched.authEpoch, contextLimit: { model: "swe-2", tokens: 30_000 } }),
+      expect.objectContaining({ childSessionID: "ses_pool_a", accountId: "acct_a", authEpoch: switched.authEpoch - 1, contextLimit: { model: "swe-2", tokens: 30_000 } }),
+    ])
+    expect(publications).toEqual(new Set(["acct_b", "acct_a"]))
+    expect(partsA.find((part) => part.type === "finish")?.usage.inputTokens.total).toBeUndefined()
 
     expect(spawnedKeys).toEqual(["acct_a", "acct_b"])
     await driver.close()
@@ -611,7 +630,6 @@ describe("ACP-V2-34 interrupted-binding account transition", () => {
             },
           }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           setMode: async () => {},
           setConfigOption: async () => [],
           prompt: async (sessionId) => {
@@ -853,7 +871,7 @@ describe("ACP-V2-29 A-2 & A-3: Per-account authStatus, non-blocking external /co
       settingsStore,
       accountsRootFor: (h) => oauth.accountsRootFor(h),
       baseLaunchFor: () => ({ optionBin: "/opt/bin/devin" }),
-      effectiveAgyBin: () => "agy",
+      effectiveBinaryFor: () => "agy",
       resolvedConnectEnv: (h, id) => bridgeRef?.resolvedAccountEnv(h, id),
     })
 
@@ -950,7 +968,6 @@ describe("ACP-V2-29 A-2 & A-3: Per-account authStatus, non-blocking external /co
             }
           },
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           setMode: async () => {},
           setConfigOption: async () => [],
           prompt: async (sessionId) => {
@@ -1112,13 +1129,14 @@ describe("ACP-V2-29 A-4, A-5, A-6 & A-7: Copy-Command env+args, per-harness auth
       settingsStore,
       cwd: dir,
       resolveBinary: () => "/usr/local/bin/agy",
+      probeManualAuth: async () => {},
       onAuthChanged: async () => {},
       accountsRoot,
       osEnv,
     })
     cleanups.push(() => oauth.dispose())
 
-    // Antigravity API-key ALWAYS isolates --gemini-dir and writes <accountDir>/antigravity-cli/settings.json without touching ~/.gemini
+    // Antigravity API-key ALWAYS isolates --gemini-dir and writes <accountDir>/antigravity-acp/settings.json without touching ~/.gemini
     const agyKeyStart = await oauth.start({
       harnessId: "antigravity",
       methodId: "api-key",
@@ -1129,7 +1147,7 @@ describe("ACP-V2-29 A-4, A-5, A-6 & A-7: Copy-Command env+args, per-harness auth
     const agyDoc = await readAuthState(storage, "antigravity")
     const agyAcctDir = agyDoc?.accounts?.[0]?.accountDir
     expect(agyAcctDir).toBeDefined()
-    const settingsJsonPath = join(accountsRoot, "antigravity", agyAcctDir!, "antigravity-cli", "settings.json")
+    const settingsJsonPath = join(accountsRoot, "antigravity", agyAcctDir!, "antigravity-acp", "settings.json")
     expect(existsSync(settingsJsonPath)).toBe(true)
     expect(JSON.parse(readFileSync(settingsJsonPath, "utf8"))).toEqual({ modelProvider: "gemini" })
     expect(existsSync(join(fakeHome, ".gemini"))).toBe(false)
@@ -1155,7 +1173,7 @@ describe("ACP-V2-29 A-4, A-5, A-6 & A-7: Copy-Command env+args, per-harness auth
       settingsStore,
       accountsRootFor: (h) => oauth.accountsRootFor(h),
       baseLaunchFor: () => ({ optionBin: "/usr/local/bin/cursor-agent" }),
-      effectiveAgyBin: () => "agy",
+      effectiveBinaryFor: () => "agy",
       resolvedConnectEnv: () => undefined,
     })
     await cache.syncFromAuthState("cursor", await readAuthState(storage, "cursor"))
@@ -1450,7 +1468,6 @@ describe("Review remediation [B-5, B-6]: Engine startup close leak & settled-tur
       get alive() { return alive },
       newSession: async () => ({ sessionId: "leaked-1", modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       setMode: async () => {},
       setConfigOption: async () => [],
       prompt: async () => ({ stopReason: "end_turn", text: "", thoughts: "" }),
@@ -1506,7 +1523,6 @@ describe("Review remediation [B-5, B-6]: Engine startup close leak & settled-tur
           modes: { currentModeId: "default", availableModes: [{ id: "default" }] },
         }),
         loadSession: async () => ({}),
-        listSessions: async () => ({ sessions: [] }),
         setMode: async () => {},
         setConfigOption: async () => [],
         prompt: async () => {
@@ -1597,7 +1613,6 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
             ],
           }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           setMode: async () => {},
           setConfigOption: async () => [],
           prompt: async (sessionId) => {
@@ -1708,6 +1723,7 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
       settingsStore,
       cwd: dir,
       resolveBinary: (id) => (id === "antigravity" ? "/opt/managed/agy_acp_server.par" : "/usr/local/bin/devin"),
+      probeManualAuth: async () => {},
       onAuthChanged: async () => {},
       accountsRoot,
       osEnv,
@@ -1802,7 +1818,6 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
       alive: true,
       newSession: async () => ({ sessionId: "for_b_1" }),
       loadSession: async () => { bLoadCalls += 1; return {} },
-      listSessions: async () => ({ sessions: [] }),
       prompt: async () => { bCompactCalls += 1; return { stopReason: "end_turn", text: "", thoughts: "" } },
       cancel: async () => {},
       setMode: async () => ({}),
@@ -1896,5 +1911,352 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
     const switched = await switchActiveAccount(storage, "devin", "acct_p2")
     expect(switched.activeAccountId).toBe("acct_p2")
     expect(switched.state).toBe("signed-out")
+  })
+
+  test("[ACP-V2-46] refreshEnvironment recycles idle slots, preserves busy recycle across markAccountAuthVerified, clears context limits, tolerates storage.remove failure, and invalidate('environment') drops cached catalog", async () => {
+    const dir = scratchDir("acp46-env-refresh-")
+    const baseStorage = memoryStore()
+    let failRemove = false
+    const storage: NativeDelegationStore = {
+      get: (key) => baseStorage.get(key),
+      set: (key, value) => baseStorage.set(key, value),
+      remove: async (key) => {
+        if (failRemove) throw new Error("disk remove EIO")
+        return baseStorage.remove(key)
+      },
+    }
+    const journalRows: Record<string, unknown>[] = []
+    let idleClosed = 0
+    let busyClosed = 0
+
+    const driver = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd: dir,
+      storage,
+      sessionParentage: rootParentage,
+      bridgeJournal: (entry) => { journalRows.push(entry) },
+      spawnEngine: async () => { throw new Error("unused") },
+    })
+    cleanups.push(() => driver.close())
+    const runtime = runtimeForDriver(driver)!
+
+    const makeStubSession = (onClose: () => void) => {
+      const engine: HarnessEngine = {
+        alive: true,
+        newSession: async () => ({ sessionId: "f-env" }),
+        loadSession: async () => ({}),
+        prompt: async () => ({ stopReason: "end_turn", text: "", thoughts: "" }),
+        cancel: async () => {},
+        setMode: async () => ({}),
+        setConfigOption: async () => ({}),
+        close: async () => { onClose() },
+      }
+      const client = createV1CanonicalClient(engine, "devin")
+      return {
+        client,
+        session: {
+          client,
+          alive: true,
+          provenance: { path: "/fake/devin", version: "1.0.0" },
+          capabilities: { clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } } },
+          close: () => client.close(),
+        },
+      }
+    }
+
+    // Slot 1: idle account
+    const idleStub = makeStubSession(() => { idleClosed += 1 })
+    const idleSlot = runtime.enginePool.slotFor("acct_idle")
+    runtime.enginePool.registerSession({
+      slot: idleSlot,
+      session: idleStub.session,
+      bridge: createSessionBridge({ client: idleStub.client, authorize: async () => ({ kind: "allowed" }) }),
+      pinnedArtifact: undefined,
+      boundAuthEpoch: 0,
+      boundEnvironmentEpoch: 0,
+      pendingAuthRecycle: false,
+    })
+
+    // Slot 2: busy account (with active turn)
+    const busyStub = makeStubSession(() => { busyClosed += 1 })
+    const busySlot = runtime.enginePool.slotFor("acct_busy")
+    runtime.enginePool.registerSession({
+      slot: busySlot,
+      session: busyStub.session,
+      bridge: createSessionBridge({ client: busyStub.client, authorize: async () => ({ kind: "allowed" }) }),
+      pinnedArtifact: undefined,
+      boundAuthEpoch: 0,
+      boundEnvironmentEpoch: 0,
+      pendingAuthRecycle: false,
+    })
+    runtime.enginePool.attachForeign(busySlot, "for_busy_1")
+    const busyAbort = new AbortController()
+    runtime.inFlight.set("ses_busy_1", { phase: "executing", digest: "d_busy", signal: busyAbort.signal })
+    runtime.admissionAccountIds.set("ses_busy_1", "acct_busy")
+    runtime.activeForeignTurns.setFor("acct_busy", "for_busy_1", {
+      nativeSessionID: "ses_busy_1",
+      agent: "build",
+      cwd: dir,
+      turnId: "t_busy_1",
+      signal: busyAbort.signal,
+      source: { type: "tool", messageID: "m1", id: "t_busy_1" },
+      settled: Promise.resolve(),
+      cancelTurn: async () => {},
+    })
+
+    // Seed stored evidence, publishedContextLimits, and pending-login auth record for acct_busy
+    await storage.set(runtime.evidenceKey, { v: 1, harness: "devin", models: ["swe-2"], updates: [] })
+    runtime.publishedContextLimits.setFor("acct_idle", "swe-2", 128_000)
+    await storage.set("auth-state/devin", {
+      v: 1,
+      harness: "devin",
+      state: "signed-out",
+      recordedAt: "2026-12-08T00:00:00.000Z",
+      authEpoch: 0,
+      activeAccountId: "acct_busy",
+      accounts: [
+        {
+          accountId: "acct_busy",
+          label: "Busy",
+          recordedAt: "2026-12-08T00:00:00.000Z",
+          oauthBinaryKind: "external",
+          authStatus: "pending-login",
+          ownership: { kind: "steward-local" },
+        },
+      ],
+    })
+
+    await driver.refreshEnvironment!()
+
+    // Idle slot recycled; busy slot still alive and marked for recycle; evidence + published limits cleared
+    expect(idleClosed).toBe(1)
+    expect(idleSlot.session).toBeUndefined()
+    expect(busyClosed).toBe(0)
+    expect(busySlot.session).toBeDefined()
+    expect(busySlot.pendingAuthRecycle).toBe(true)
+    expect(busySlot.boundEnvironmentEpoch).toBeLessThan(runtime.environmentEpoch)
+    expect(runtime.publishedContextLimits.getFor("acct_idle", "swe-2")).toBeUndefined()
+    expect(await baseStorage.get(runtime.evidenceKey)).toBeUndefined()
+
+    // Mid-turn markAccountAuthVerified MUST NOT clear busySlot.pendingAuthRecycle while boundEnvironmentEpoch < environmentEpoch
+    await markAccountAuthVerified(runtime, "acct_busy")
+    expect(busySlot.pendingAuthRecycle).toBe(true)
+    expect(busySlot.boundEnvironmentEpoch).toBeLessThan(runtime.environmentEpoch)
+
+    // Tolerates storage.remove failure without rejecting and journals remove-failed
+    failRemove = true
+    await expect(driver.refreshEnvironment!()).resolves.toBeUndefined()
+    expect(journalRows).toContainEqual(
+      expect.objectContaining({ event: "catalog-evidence", outcome: "remove-failed", key: runtime.evidenceKey }),
+    )
+
+    // Catalog publisher invalidate("environment") drops cached observed evidence and reloads provider
+    let reloads = 0
+    const publisher = createCatalogPublisher({
+      profile: devinProfile,
+      provider: () => ({ reload: async () => { reloads += 1 } }),
+      journalDrift: () => {},
+    })
+    await publisher.observe({
+      v: 1,
+      harness: "devin",
+      models: ["swe-2-env-test"],
+      currentModel: "swe-2-env-test",
+      updates: [{
+        source: "session/new",
+        observedAt: "2026-12-08T00:00:00.000Z",
+        foreignSessionID: "f1",
+        harness: "devin",
+        acpBinary: { path: "/fake/devin", version: "1.0.0" },
+        authEpoch: 1,
+        cwd: dir,
+        model: { choices: ["swe-2-env-test"], current: "swe-2-env-test" },
+      }],
+    })
+    expect(publisher.inventory().some((m) => m.id === "swe-2-env-test")).toBe(true)
+    await publisher.invalidate("environment")
+    expect(reloads).toBe(2)
+    expect(publisher.inventory().some((m) => m.id === "swe-2-env-test")).toBe(false)
+  })
+
+  test("[ACP-V2-46] openRuntimeSessionMcpBridge uses owning sibling-account provenance instead of focused slot", async () => {
+    const dir = scratchDir("acp46-mcp-sibling-")
+    const storage = memoryStore()
+    const idA = { path: "/fake/devin-a", realpath: "/fake/devin-a", sha256: "a".repeat(64), dependencies: [] as const }
+    const idB = { path: "/fake/devin-b", realpath: "/fake/devin-b", sha256: "b".repeat(64), dependencies: [] as const }
+    const stampA = { path: idA.path, version: "1.0.0", identity: idA }
+    const stampB = { path: idB.path, version: "1.0.0", identity: idB }
+    let executedSubagents = 0
+
+    const driver = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd: dir,
+      storage,
+      sessionParentage: rootParentage,
+      bridge: true,
+      assertPermission: async () => {},
+      fsTakeoverEvidence: {
+        harness: "devin",
+        acpBinary: stampA,
+        readTextFile: true,
+        writeTextFile: true,
+        evidence: "only account A binary has verified fs takeover",
+      },
+      prepareEngine: (input) => ({
+        acpBinaryProvenance: input.accountId === "acct_a" ? stampA : stampB,
+        clientCapabilities: { fs: { readTextFile: input.accountId === "acct_a", writeTextFile: input.accountId === "acct_a" } },
+        foreignCoverage: input.accountId === "acct_a"
+          ? { channels: [{ id: "client-fs", actions: ["read", "edit", "write"], evidence: "account A fs coverage" }], notes: [] }
+          : { channels: [], notes: [] },
+        spawn: async () => { throw new Error("unused") },
+      }),
+      bridgeContinuation: async () => ({
+        kind: "identified",
+        identity: {
+          parentID: "ses_parent_a",
+          agent: "restricted-reader",
+          model: { providerID: "devin", id: "swe-2" },
+          permissions: [
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "read", resource: "*", effect: "deny" },
+          ],
+        },
+      }),
+      subagentPort: {
+        listAgents: async () => [
+          {
+            id: "restricted-reader",
+            mode: "subagent",
+            hidden: false,
+            providerID: "devin",
+            modelID: "swe-2",
+            permissions: [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "read", resource: "*", effect: "deny" },
+            ],
+          },
+        ],
+        executeSubagent: async () => {
+          executedSubagents += 1
+          return { sessionID: "ses_child_cont", status: "completed", output: "continued" }
+        },
+      },
+      spawnEngine: async () => { throw new Error("unused") },
+    })
+    cleanups.push(() => driver.close())
+    const runtime = runtimeForDriver(driver)!
+
+    const makeSession = (stamp: typeof stampA) => {
+      const engine: HarnessEngine = {
+        alive: true,
+        newSession: async () => ({ sessionId: "f" }),
+        loadSession: async () => ({}),
+        prompt: async () => ({ stopReason: "end_turn", text: "", thoughts: "" }),
+        cancel: async () => {},
+        setMode: async () => ({}),
+        setConfigOption: async () => ({}),
+        close: async () => {},
+      }
+      const client = createV1CanonicalClient(engine, "devin")
+      return {
+        client,
+        session: {
+          client,
+          alive: true,
+          provenance: stamp,
+          capabilities: {
+            clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
+            initialized: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } },
+          },
+          close: client.close,
+        },
+      }
+    }
+
+    // Register Account A first, then Account B so Account B is the focused slot (`runtime.session === sessionB`)
+    const stubA = makeSession(stampA)
+    const slotA = runtime.enginePool.slotFor("acct_a")
+    runtime.enginePool.registerSession({
+      slot: slotA,
+      session: stubA.session,
+      bridge: createSessionBridge({ client: stubA.client, authorize: async () => ({ kind: "allowed" }) }),
+      pinnedArtifact: undefined,
+      boundAuthEpoch: 1,
+      boundEnvironmentEpoch: 0,
+      pendingAuthRecycle: false,
+    })
+    const stubB = makeSession(stampB)
+    const slotB = runtime.enginePool.slotFor("acct_b")
+    runtime.enginePool.registerSession({
+      slot: slotB,
+      session: stubB.session,
+      bridge: createSessionBridge({ client: stubB.client, authorize: async () => ({ kind: "allowed" }) }),
+      pinnedArtifact: undefined,
+      boundAuthEpoch: 1,
+      boundEnvironmentEpoch: 0,
+      pendingAuthRecycle: false,
+    })
+    expect(runtime.session).toBe(stubB.session)
+
+    // Open MCP bridge for non-focused Account A using Account A's owning session provenance
+    const openedA = await openRuntimeSessionMcpBridge(runtime, stubA.session, {
+      bridgeKey: "ses_parent_a",
+      parentSessionID: "ses_parent_a",
+      accountId: "acct_a",
+    })
+    expect(openedA.bridge).toBeDefined()
+    const callA = await fetch(openedA.bridge!.url, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${openedA.bridge!.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "opencode_subagent",
+          arguments: { agent: "restricted-reader", prompt: "continue", session_id: "ses_child_cont" },
+        },
+      }),
+    })
+    const bodyA = await callA.json()
+    expect(bodyA.result?.isError).not.toBe(true)
+    expect(executedSubagents).toBe(1)
+
+    // Fallback path: session omitting provenance falls back to account-scoped resolveAdmissionCoverage(runtime, undefined, "acct_a")
+    const openedFallback = await openRuntimeSessionMcpBridge(
+      runtime,
+      {
+        provenance: undefined,
+        capabilities: { initialized: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } },
+      },
+      {
+        bridgeKey: "ses_parent_a_fallback",
+        parentSessionID: "ses_parent_a",
+        accountId: "acct_a",
+      },
+    )
+    expect(openedFallback.bridge).toBeDefined()
+    const callFallback = await fetch(openedFallback.bridge!.url, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${openedFallback.bridge!.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "opencode_subagent",
+          arguments: { agent: "restricted-reader", prompt: "continue again", session_id: "ses_child_cont" },
+        },
+      }),
+    })
+    const bodyFallback = await callFallback.json()
+    expect(bodyFallback.result?.isError).not.toBe(true)
+    expect(executedSubagents).toBe(2)
   })
 })

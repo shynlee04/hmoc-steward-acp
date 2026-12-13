@@ -374,10 +374,14 @@ describe("REL-24 fixture stubs — recorded calls, provider replay and disposal"
 
 describe("REL-24 declared install interval — installer and package peers", () => {
   test("package peers and installer bounds agree on their declared install interval", () => {
-    const packageSchema = z.object({ peerDependencies: z.record(z.string(), z.string()) })
+    const packageSchema = z.object({
+      dependencies: z.record(z.string(), z.string()),
+      peerDependencies: z.record(z.string(), z.string()),
+    })
     const pkg = packageSchema.parse(JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8")))
     expect(pkg.peerDependencies["@opencode/plugin"]).toBe(HOST_VERSION_RANGE)
-    expect(pkg.peerDependencies["@opencode/theme"]).toBe(HOST_VERSION_RANGE)
+    expect(pkg.peerDependencies["@opencode/theme"]).toBeUndefined()
+    expect(pkg.dependencies["@opencode/client"]).toBe(HOST_VERSION_RANGE)
 
     const installer = readFileSync(fileURLToPath(new URL("../bin/hmoc-steward-acp.mjs", import.meta.url)), "utf8")
     const min = installer.match(/HOST_MIN_VERSION = \{ major: (\d+), minor: (\d+), patch: (\d+) \}/)

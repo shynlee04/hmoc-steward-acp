@@ -103,6 +103,7 @@ const providerPrefix = (model: string): string | undefined => {
 }
 
 export const translateDelegate = (input: {
+  readonly cwd?: string
   readonly grant: BridgeGrant
   readonly catalog: BridgeCatalog
   readonly fields: BridgeDelegateFields
@@ -205,6 +206,7 @@ export const translateDelegate = (input: {
     if (fields.sessionID !== undefined) {
       const cont = authorizeBridgeContinuation({
         parentSessionID: input.parentSessionID,
+        cwd: input.cwd,
         targetAgentID: profile.internalAgent,
         targetKind: "harness-or-self",
         exactProvider: profile.provider,
@@ -314,6 +316,7 @@ export const translateDelegate = (input: {
     if (fields.sessionID !== undefined) {
       const cont = authorizeBridgeContinuation({
         parentSessionID: input.parentSessionID,
+        cwd: input.cwd,
         targetAgentID: agent.id,
         targetAgent: agent,
         targetKind: "agent",
@@ -431,6 +434,7 @@ export const translateDelegate = (input: {
 }
 
 export const admit = (input: {
+  readonly cwd?: string
   readonly text: string
   readonly surface: BridgeSurface
   readonly id: string
@@ -465,6 +469,7 @@ export const admit = (input: {
     catalog: input.catalog,
     fields: directive.fields,
     parentSessionID: input.id,
+    cwd: input.cwd,
     ...(input.continuation === undefined ? {} : { continuation: input.continuation }),
     ...(input.foreignCoverage === undefined ? {} : { foreignCoverage: input.foreignCoverage }),
   })

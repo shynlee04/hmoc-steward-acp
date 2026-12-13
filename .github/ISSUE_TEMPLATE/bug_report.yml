@@ -31,7 +31,7 @@ body:
     attributes:
       label: OpenCode CLI / Desktop version
       description: Output of `opencode --version` or Desktop About version.
-      placeholder: "e.g. 2.4.5"
+      placeholder: "e.g. 2.5.1"
     validations:
       required: true
 
@@ -55,7 +55,7 @@ body:
     attributes:
       label: Harness CLI / ACP binary version
       description: Reported CLI or ACP server version (if applicable).
-      placeholder: "e.g. devin 3000.16.16, agy 1.5.25, copilot 1.0.121"
+      placeholder: "e.g. devin 3000.16.16, agy 1.5.30, copilot 1.0.125"
     validations:
       required: false
 

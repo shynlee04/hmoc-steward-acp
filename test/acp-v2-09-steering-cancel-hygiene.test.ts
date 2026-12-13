@@ -536,7 +536,6 @@ describe("ACP-V2-09: Post-admit steering, cancellation fencing, lifecycle GC, an
         },
       }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async () => {
         promptCount += 1
         if (promptCount === 1) {
@@ -621,7 +620,6 @@ describe("ACP-V2-09: Post-admit steering, cancellation fencing, lifecycle GC, an
       },
       newSession: async () => ({ sessionId: "v1-s1" }),
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (_sid, _content, signal) =>
         new Promise((resolve, reject) => {
           releaseHungPrompt = () => resolve({ text: "late", thoughts: "", stopReason: "end_turn" })
@@ -683,7 +681,6 @@ describe("ACP-V2-09: Post-admit steering, cancellation fencing, lifecycle GC, an
         return { sessionId: "admit-fresh-2", modes: { availableModes: [{ id: "accept-edits" }], currentModeId: "accept-edits" } }
       },
       loadSession: async () => ({}),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async () => ({ text: "recovered after admission abort", thoughts: "", stopReason: "end_turn" }),
       cancel: async () => {},
       setMode: async () => ({}),

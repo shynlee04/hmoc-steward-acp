@@ -1,4 +1,5 @@
 import { AcpError } from "../../acp"
+import { catalogEvidenceLocks } from "../../core/scoped-lock"
 import { accountAuthStatusOf, readAuthState, recordAuthState, setAccountAuthStatus } from "../harness-auth-state"
 import { PENDING_SWITCH_PREFIX } from "./binding-format"
 import { clearSessionCatalogs, dropSessionCatalog } from "./catalog-state"
@@ -12,10 +13,11 @@ export const recycleIdleDriverEngine = async (runtime: ProviderRuntime): Promise
   const driverIdle = isDriverIdleForAuthRecycle(runtime)
   for (const slot of runtime.enginePool.liveSlots()) {
     if (slot.session === undefined) continue
-    if (!slot.pendingAuthRecycle && slot.boundAuthEpoch >= runtime.knownAuthEpoch) continue
+    if (!slot.pendingAuthRecycle && slot.boundAuthEpoch >= runtime.knownAuthEpoch && slot.boundEnvironmentEpoch >= runtime.environmentEpoch) continue
     if (!driverIdle && isSlotBusy(runtime, slot)) continue
     await runtime.enginePool.evictSlot(slot, {
       knownAuthEpoch: runtime.knownAuthEpoch,
+      environmentEpoch: runtime.environmentEpoch,
       onBeforeClose: async (_evicted, foreignIds, noLiveSlotsRemaining) => {
         for (const fid of foreignIds) {
           runtime.toolBridges.deleteFor(slot.accountKey, fid)
@@ -45,6 +47,27 @@ export const observeAuthEpoch = async (runtime: ProviderRuntime, nextEpoch: numb
   runtime.knownAuthEpoch = nextEpoch
   runtime.enginePool.markAllStaleForAuthEpoch(nextEpoch)
   await recycleIdleDriverEngine(runtime)
+}
+
+export const refreshEngineEnvironment = async (runtime: ProviderRuntime): Promise<void> => {
+  runtime.environmentEpoch += 1
+  runtime.enginePool.markAllStaleForEnvironmentEpoch(runtime.environmentEpoch)
+  runtime.publishedContextLimits.clear()
+  const evidenceReset = runtime.evidenceQueue.catch(() => {}).then(() =>
+    catalogEvidenceLocks.run(runtime.options.storage, runtime.evidenceHarness, async () => {
+      try {
+        await runtime.options.storage.remove(runtime.evidenceKey)
+      } catch (error) {
+        journal(runtime, {
+          event: "catalog-evidence",
+          outcome: "remove-failed",
+          key: runtime.evidenceKey,
+          message: error instanceof Error ? error.message : String(error),
+        })
+      }
+    }))
+  runtime.evidenceQueue = evidenceReset
+  await Promise.all([evidenceReset, recycleIdleDriverEngine(runtime)])
 }
 
 export const notifyAuthEpochAdvance = async (runtime: ProviderRuntime, authEpoch: number): Promise<void> => {
@@ -87,7 +110,9 @@ export const markAccountAuthVerified = async (
           const slot = runtime.enginePool.peekSlot(accountId)
           if (slot !== undefined) {
             slot.boundAuthEpoch = Math.max(slot.boundAuthEpoch, updated.authEpoch)
-            if (slot.boundAuthEpoch >= runtime.knownAuthEpoch) slot.pendingAuthRecycle = false
+            if (slot.boundAuthEpoch >= runtime.knownAuthEpoch && slot.boundEnvironmentEpoch >= runtime.environmentEpoch) {
+              slot.pendingAuthRecycle = false
+            }
           }
           return updated.authEpoch
         }
@@ -105,7 +130,9 @@ export const markAccountAuthVerified = async (
       const slot = runtime.enginePool.peekSlot(undefined)
       if (slot !== undefined) {
         slot.boundAuthEpoch = Math.max(slot.boundAuthEpoch, recovered.authEpoch)
-        if (slot.boundAuthEpoch >= runtime.knownAuthEpoch) slot.pendingAuthRecycle = false
+        if (slot.boundAuthEpoch >= runtime.knownAuthEpoch && slot.boundEnvironmentEpoch >= runtime.environmentEpoch) {
+          slot.pendingAuthRecycle = false
+        }
       }
       return recovered.authEpoch
     } catch (storageError) {

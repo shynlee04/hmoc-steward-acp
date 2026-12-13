@@ -28,12 +28,9 @@ import {
   extractFixedTarGzMembers,
   extractFixedZipMembers,
   ioOps,
-  isLocalWorkspaceCwd,
-  normalizeWorkspaceCwd,
   probeLinuxCaBundleFor,
   probeOpenCodeDesktopFor,
   readArtifactIdentity,
-  sameWorkspaceCwd,
   statFailure,
   verifyArchiveSha256,
   verifyArtifactIdentity,
@@ -56,13 +53,10 @@ export {
   computeFileSha256,
   extractFixedTarGzMembers,
   extractFixedZipMembers,
-  isLocalWorkspaceCwd,
   listProcessGroupMembers,
-  normalizeWorkspaceCwd,
   probeProcess,
   probeProcessGroup,
   readArtifactIdentity,
-  sameWorkspaceCwd,
   signalProcess,
   signalProcessGroup,
   verifyArchiveSha256,
@@ -605,17 +599,18 @@ export const probeOpenCodeDesktop = (ctx = resolveCrossOsEnv(), io = undefined) 
 export const probeLinuxCaBundle = (ctx = resolveCrossOsEnv(), io = undefined) =>
   probeLinuxCaBundleFor(ctx.platform, ctx.env, io)
 
-export const RESERVED_HARNESS_ENV = new Set([
-  "DEVIN_CLOUD", "NPM_TOKEN", "NODE_AUTH_TOKEN", "NPM_HMOC_STEWARD_KEY", "HMOC_PUBLIC_DEPLOY_KEY", "DOTENV_KEY",
+const RESERVED_HARNESS_ENV = new Set([
+  "DEVIN_CLOUD", "NPM_TOKEN", "NODE_AUTH_TOKEN", "DOTENV_KEY",
   "PATH", "PATHEXT",
   "NODE_OPTIONS", "BUN_OPTIONS", "BASH_ENV", "ENV", "GLIBC_TUNABLES", "GCONV_PATH", "HOSTALIASES", "ZDOTDIR", "CDPATH", "IFS",
 ])
-const isBlockedHarnessEnvKey = (key) => {
+export const isReservedHarnessEnvKey = (key) => {
   const upper = key.toUpperCase()
-  return RESERVED_HARNESS_ENV.has(upper) || upper.startsWith("LD_") || upper.startsWith("DYLD_") || upper.startsWith("PYTHON")
+  return RESERVED_HARNESS_ENV.has(upper) || /_DEPLOY_KEY$/i.test(key) || /^NPM_.*_KEY$/i.test(key) ||
+    upper.startsWith("LD_") || upper.startsWith("DYLD_") || upper.startsWith("PYTHON")
 }
 export const mergeExplicitHarnessEnv = (base, override = undefined, platform = process.platform) => {
   if (override === undefined) return { ...base }
-  const safe = Object.fromEntries(Object.entries(override).filter(([k, v]) => typeof k === "string" && k !== "" && k !== "__proto__" && k !== "constructor" && k !== "prototype" && !k.includes("=") && !/[\0\p{Cc}]/u.test(k) && !isBlockedHarnessEnvKey(k) && typeof v === "string"))
+  const safe = Object.fromEntries(Object.entries(override).filter(([k, v]) => typeof k === "string" && k !== "" && k !== "__proto__" && k !== "constructor" && k !== "prototype" && !k.includes("=") && !/[\0\p{Cc}]/u.test(k) && !isReservedHarnessEnvKey(k) && typeof v === "string"))
   return mergePlatformEnv(base, safe, platform)
 }

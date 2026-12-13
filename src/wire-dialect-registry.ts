@@ -1,11 +1,12 @@
 // Registry & quarantined ACP wire dialects (`claude-acp`, `cursor`,
-// `github-copilot`, `freebuff`) plus shared pure dialect helper utilities.
+// `github-copilot`) plus shared pure dialect helper utilities.
 // Re-exported through `src/wire-dialect.ts` so callers keep a single import seam.
 import {
   asBoolean,
   asNumber,
   asRecord,
   asString,
+  decodeTokenUsage,
   parseToolCallFor,
   STANDARD_SPELLINGS,
   toolFactsFor,
@@ -19,6 +20,7 @@ import {
   type WireDialect,
 } from "./wire-dialect-core"
 
+import { parseClaudeMcpName, parseCursorUseToolMcp } from "./mcp-tool-name"
 import { asPlainRecord } from "./protocol/plain-record"
 export { asPlainRecord }
 
@@ -224,14 +226,6 @@ const CLAUDE_ACP_SPELLINGS: FactSpellings = {
 const claudeBaseToolFacts = toolFactsFor(CLAUDE_ACP_SPELLINGS, false)
 const claudeBaseParseToolCall = parseToolCallFor(CLAUDE_ACP_SPELLINGS, false)
 
-const parseClaudeMcpToolName = (name: string | undefined): { readonly server: string; readonly tool: string } | undefined => {
-  if (name === undefined || !name.startsWith("mcp__")) return undefined
-  const rest = name.slice("mcp__".length)
-  const sep = rest.indexOf("__")
-  if (sep <= 0 || sep + 2 >= rest.length) return undefined
-  return { server: rest.slice(0, sep), tool: rest.slice(sep + 2) }
-}
-
 const enrichClaudeFacts = (call: ForeignToolCall, base: ForeignToolFacts): ForeignToolFacts => {
   const input = asInputRecord(call.rawInput)
   let options = base.options
@@ -241,7 +235,7 @@ const enrichClaudeFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
   let recipient = base.recipient
   let mcpServer = base.mcpServer
   let mcpTool = base.mcpTool
-  const parsedMcp = parseClaudeMcpToolName(call.name)
+  const parsedMcp = parseClaudeMcpName(call.name)
   if (parsedMcp !== undefined) {
     mcpServer ??= parsedMcp.server
     mcpTool ??= parsedMcp.tool
@@ -415,8 +409,8 @@ export const claudeAcpDialect: WireDialect = {
   refineError: (input) => {
     const { combined, rawKind, userMessage } = collectDialectErrorText(input.message, input.data)
     const base: ErrorRefinement = { ...opt("rawKind", rawKind), ...opt("userMessage", userMessage) }
-    if (CLAUDE_ACP_AUTH_RE.test(combined)) return { ...base, retryable: false, failureClass: "auth" }
     if (CLAUDE_ACP_QUOTA_RE.test(combined)) return { ...base, retryable: false, failureClass: "quota" }
+    if (CLAUDE_ACP_AUTH_RE.test(combined)) return { ...base, retryable: false, failureClass: "auth" }
     return base
   },
 }
@@ -478,13 +472,10 @@ const enrichCursorFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
   const output = base.output
 
   if (toolNameTag === "use_tool" && (mcpServer === undefined || mcpTool === undefined)) {
-    const rawTool = firstNonBlank(input, ["tool", "toolName", "tool_name", "name"])
-    if (rawTool !== undefined) {
-      const sep = rawTool.indexOf("__")
-      if (sep > 0 && sep + 2 < rawTool.length) {
-        mcpServer ??= rawTool.slice(0, sep)
-        mcpTool ??= rawTool.slice(sep + 2)
-      }
+    const parsed = parseCursorUseToolMcp(call.name, input)
+    if (parsed !== undefined) {
+      mcpServer ??= parsed.server
+      mcpTool ??= parsed.tool
     }
   }
 
@@ -576,7 +567,7 @@ const enrichCursorFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
   }
 }
 
-const CURSOR_AUTH_RE = /(?:grok\.com|xai\.api_key|\b(?:cursor_login|cached_token|no auth method|not authenticated|authentication required|authRequired|unauthorized|login required)\b)/i
+const CURSOR_AUTH_RE = /(?:xai\.api_key|\b(?:cursor_login|cached_token|no auth method|not authenticated|authentication required|auth required|authRequired|unauthorized|login required)\b)/i
 
 export const cursorDialect: WireDialect = {
   id: "cursor",
@@ -584,6 +575,7 @@ export const cursorDialect: WireDialect = {
   envPreserve: /^(?:CURSOR_|AGENT_CLI_|GROK_|XAI_)/i,
   defaultSpawnEnv: { GROK_DISABLE_AUTOUPDATER: "1" },
   clientCapabilities: () => ({ subagents: {} }),
+  neverPromptedLoad32602Fallback: true,
   deferNamelessEditObservation: true,
   toolRole: (name) => (Object.hasOwn(CURSOR_TOOL_ROLES, name) ? CURSOR_TOOL_ROLES[name] : undefined),
   subagentCardOperands: (name) => (name === "task" || name === "subagent" ? "full" : undefined),
@@ -653,18 +645,20 @@ export const cursorDialect: WireDialect = {
           nonBlankString(xaiMeta?.cwd) ??
           nonBlankString(meta?.cwd),
       ),
-      ...opt("inputTokens", asNumber(xaiUsage?.inputTokens)),
-      ...opt("outputTokens", asNumber(xaiUsage?.outputTokens)),
-      ...opt("cachedReadTokens", asNumber(xaiUsage?.cachedReadTokens)),
+      ...decodeTokenUsage(meta),
+      ...decodeTokenUsage(meta?.usage),
+      ...decodeTokenUsage(cursorMeta),
+      ...decodeTokenUsage(cursorMeta?.usage),
+      ...decodeTokenUsage(xaiUsage),
     }
   },
   refineError: (input) => {
     const { combined, rawKind, userMessage } = collectDialectErrorText(input.message, input.data)
     const base: ErrorRefinement = { ...opt("rawKind", rawKind), ...opt("userMessage", userMessage) }
-    if (CURSOR_AUTH_RE.test(combined)) return { ...base, retryable: false, failureClass: "auth" }
     if (/\b(?:rate limit|quota(?: exceeded)?|usage quota|usage limit|limit reached|too many requests)\b/i.test(combined)) {
       return { ...base, retryable: false, failureClass: "quota" }
     }
+    if (CURSOR_AUTH_RE.test(combined)) return { ...base, retryable: false, failureClass: "auth" }
     return base
   },
 }
@@ -842,7 +836,7 @@ const enrichCopilotFacts = (call: ForeignToolCall, base: ForeignToolFacts): Fore
 
 const COPILOT_LOST_SESSION_MARKERS = ["session not found", "session lock unavailable", "unknown session", "session does not exist"] as const
 const COPILOT_AUTH_RE = /\b(?:unauthorized|authentication failed|not authenticated|token expired|copilot subscription)\b/i
-const COPILOT_QUOTA_RE = /\b(?:rate limit|quota exceeded|too many requests|premium request limit)\b/i
+const COPILOT_QUOTA_RE = /\b(?:rate limit|quota exceeded|too many requests|premium request limit|subscription limit)\b/i
 
 export const copilotDialect: WireDialect = {
   id: "github-copilot",
@@ -949,8 +943,8 @@ export const copilotDialect: WireDialect = {
     if (COPILOT_LOST_SESSION_MARKERS.some((marker) => combined.toLowerCase().includes(marker))) {
       return { ...base, retryable: false, failureClass: "invalid", loadFailure: "not-found" }
     }
-    if (COPILOT_AUTH_RE.test(combined)) return { ...base, retryable: false, failureClass: "auth" }
     if (COPILOT_QUOTA_RE.test(combined)) return { ...base, retryable: false, failureClass: "quota" }
+    if (COPILOT_AUTH_RE.test(combined)) return { ...base, retryable: false, failureClass: "auth" }
     return base
   },
 }

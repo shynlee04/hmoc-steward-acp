@@ -1,4 +1,4 @@
-import { computeBytesSha256, RESERVED_HARNESS_ENV, workspaceIdentity } from "../cross-os-platform"
+import { computeBytesSha256, isReservedHarnessEnvKey, workspaceIdentity } from "../cross-os-platform"
 import type { ProviderEnvScope, ProviderScope } from "../protocol/provider-rpc"
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -10,8 +10,7 @@ export const validateEnvKey = (key: string): string => {
   if (!ENV_KEY_RE.test(trimmed)) {
     throw new Error(`Invalid environment variable name "${key}": must match [A-Za-z_][A-Za-z0-9_]*`)
   }
-  const upper = trimmed.toUpperCase()
-  if (RESERVED_HARNESS_ENV.has(upper) || upper.startsWith("LD_") || upper.startsWith("DYLD_") || upper.startsWith("PYTHON")) {
+  if (isReservedHarnessEnvKey(trimmed)) {
     throw new Error(`Environment variable "${trimmed}" is reserved and cannot be configured for harnesses`)
   }
   return trimmed

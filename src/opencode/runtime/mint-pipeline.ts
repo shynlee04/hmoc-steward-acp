@@ -118,6 +118,7 @@ export const mintFreshTrajectoryPipeline = async (
       priorCursor: input.bound?.consumedInputs ?? [],
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
       requireHistory: input.bound !== undefined,
+      roleDeliveredViaSessionMeta: runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined,
       escapeSlashCommands: runtime.options.profile.dialect.escapeSlashCommands === true,
     })
     if (rawSeed.kind === "pause") {

@@ -273,6 +273,7 @@ export const planSeed = (input: {
   readonly dispositions?: Readonly<Record<string, InputDisposition>>
   readonly requireHistory?: boolean
   readonly operator?: { readonly text: string; readonly digest: string }
+  readonly roleDeliveredViaSessionMeta?: boolean
   readonly escapeSlashCommands?: boolean
   readonly seedBound?: SeedContextBound
   readonly reservedTailChars?: number
@@ -322,7 +323,9 @@ export const planSeed = (input: {
     fresh.push({ row, text: input.prompt[position]!.text })
   }
   const digest = roleMarkerDigest(role)
-  const block = role.system !== "" || role.updates.length > 0 ? roleInstructionBlock(role) : undefined
+  const block = !input.roleDeliveredViaSessionMeta && (role.system !== "" || role.updates.length > 0)
+    ? roleInstructionBlock(role)
+    : undefined
   const transcript: NativeDeliveryRow[] = history.flatMap((row) =>
     dropped.has(row.id) ? [] : [{ id: row.id, kind: row.kind, text: wireById.get(row.id) ?? row.text }],
   )

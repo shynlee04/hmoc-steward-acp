@@ -11,6 +11,7 @@ import {
 import {
   makeCredentialAccountId, planHarnessReconciliation, type HarnessReconcilePlan, type ReconcileConnectionSnapshot,
 } from "./native-integration-reconcile"
+import { surfaceExternalIsolatedLoginGuidance } from "./oauth-login-probe"
 import { canonicalApiKeyVar, isLegacyAgyServer, type OAuthIntegrationController } from "./oauth-integration"
 import type { ProviderSettingsStore } from "./provider-settings-store"
 
@@ -150,10 +151,11 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
       entry.name = cleanName
     })
 
-    if (profile.id === "antigravity") {
+    const oauthMethod = profile.accountIsolation?.interactiveOAuth
+    if (oauthMethod !== undefined) {
       editor.method.update({
         integrationID: profile.provider,
-        method: { id: OAUTH_METHOD_ID, type: "oauth", label: "Google account (Antigravity OAuth)" },
+        method: { id: OAUTH_METHOD_ID, type: "oauth", label: oauthMethod.label },
         authorize: async () => {
           const prevAttempt = pendingBridgeAttempts.get(profile.id)
           if (prevAttempt !== undefined) {
@@ -163,7 +165,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
           const started = await deps.oauth.start({ harnessId: profile.id, methodId: OAUTH_METHOD_ID })
           if (started.url === undefined) {
             await cancelPendingAttempt(profile.id, started.attemptId)
-            throw new Error("Antigravity OAuth did not return an authorization URL")
+            throw new Error(oauthMethod.missingUrlError ?? `${cleanName} OAuth did not return an authorization URL`)
           }
           pendingBridgeAttempts.set(profile.id, started.attemptId)
           return {
@@ -248,7 +250,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     const metaKind = stringProp(metadata, "oauthBinaryKind")
     if (isOAuthBinaryKind(metaKind)) return metaKind
     if (existing?.oauthBinaryKind !== undefined) return existing.oauthBinaryKind
-    if (profile.id === "antigravity") {
+    if (profile.accountIsolation?.mountLayout?.mode === "agy-dual") {
       const bin = deps.resolveBinary(profile.id)
       return bin !== null && isLegacyAgyServer(bin, osEnv.platform) ? "agy-par" : "agy-cli"
     }
@@ -304,8 +306,9 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
           preAccounts.find((entry) => connectCredentialIdOf(entry) === conn.id) ??
           preAccounts.find((entry) => stewardAccountId !== undefined && entry.accountId === stewardAccountId)
         const oauthBinaryKind = inferOAuthBinaryKind(profile, conn, resolved, metadata, preMatched)
-        const isolated =
-          isolatedProp(metadata) || isolatedProp(configuration) || (profile.id === "antigravity" && oauthBinaryKind === "api-key")
+        const requiresApiKeyBootstrap =
+          profile.accountIsolation?.apiKeyBootstrapSettings !== undefined && oauthBinaryKind === "api-key"
+        const isolated = isolatedProp(metadata) || isolatedProp(configuration) || requiresApiKeyBootstrap
         const metaDir = stringProp(metadata, "accountDir")
         const metaAccountDir = metaDir !== undefined && isSafeAccountDirSegment(metaDir) ? metaDir : undefined
         let allocatedDir: string | undefined
@@ -314,10 +317,10 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
           allocatedDir = p.basename(allocatedPath)
           allocatedDirs.push(allocatedPath)
         }
-        if (profile.id === "antigravity" && oauthBinaryKind === "api-key") {
+        if (requiresApiKeyBootstrap) {
           const targetSegment = preMatched?.accountDir ?? metaAccountDir ?? allocatedDir
           if (targetSegment !== undefined) {
-            await accountDirs.writeAntigravityGeminiApiSettings(p.join(accountDirs.accountsRootFor(profile.id), targetSegment))
+            await accountDirs.writeApiKeyBootstrapSettings(profile.id, p.join(accountDirs.accountsRootFor(profile.id), targetSegment))
           }
         }
         connections.push({
@@ -372,6 +375,10 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     // Synchronize launch cache inside the serialized Tier 1 lock immediately after
     // KV commit and connectSecrets update so Stage 2 vs Stage 4 can never race.
     await deps.syncLaunchCache?.(profile.id, updatedDoc)
+    for (const account of updatedDoc?.accounts ?? []) {
+      if (account.oauthBinaryKind !== "external" || account.accountDir === undefined) continue
+      await surfaceExternalIsolatedLoginGuidance({ profile, resolvedBin: deps.resolveBinary(profile.id), accountDir: p.join(accountDirs.accountsRootFor(profile.id), account.accountDir), platform: osEnv.platform, reportStatus: (message) => reportAccountAuthStatus(profile.id, account.accountId, { status: "needs_auth", message }), journal: deps.bridgeJournal }).catch((error) => journalFailure({ event: "external-isolated-login-guidance-failed", harness: profile.id, accountId: account.accountId }, error))
+    }
     for (const accountId of plan.scrubAccountIds) {
       await deps.settingsStore.removeAccountSecret(profile.id, accountId, keyVar)
         .catch(accountDirs.onCleanupError(profile.id, "scrub-legacy-secret", accountId))

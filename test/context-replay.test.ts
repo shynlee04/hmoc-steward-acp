@@ -185,7 +185,7 @@ describe("sanitizeContextReplay", () => {
     const carriers: ReadonlyArray<readonly [provider: string, metaKey: string]> = [
       ["devin-native", "devin"],
       ["antigravity-native", "antigravity"],
-      ["freebuff-native", "freebuff"],
+      ["claude-acp", "claude-acp"],
     ]
     for (const [provider, metaKey] of carriers) {
       const callMeta = observationMeta(provider, metaKey)
@@ -208,14 +208,14 @@ describe("sanitizeContextReplay", () => {
   test("compact-shape marked pairs strip at mismatched carrier and foreign destinations", () => {
     const cases: ReadonlyArray<readonly [provider: string, metaKey: string, destination: string]> = [
       ["devin-native", "devin", "antigravity-native"],
-      ["devin-native", "devin", "freebuff-native"],
+      ["devin-native", "devin", "claude-acp"],
       ["devin-native", "devin", "opencode-go"],
       ["antigravity-native", "antigravity", "devin-native"],
-      ["antigravity-native", "antigravity", "freebuff-native"],
+      ["antigravity-native", "antigravity", "claude-acp"],
       ["antigravity-native", "antigravity", "opencode-go"],
-      ["freebuff-native", "freebuff", "devin-native"],
-      ["freebuff-native", "freebuff", "antigravity-native"],
-      ["freebuff-native", "freebuff", "opencode-go"],
+      ["claude-acp", "claude-acp", "devin-native"],
+      ["claude-acp", "claude-acp", "antigravity-native"],
+      ["claude-acp", "claude-acp", "opencode-go"],
     ]
     for (const [provider, metaKey, destination] of cases) {
       const event = eventFor(destination, [

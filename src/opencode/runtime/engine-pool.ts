@@ -14,11 +14,13 @@ export interface EnginePoolSlot {
   sessionPinnedArtifact: ArtifactIdentity | undefined
   readonly attached: Set<string>
   boundAuthEpoch: number
+  boundEnvironmentEpoch: number
   pendingAuthRecycle: boolean
 }
 
 export interface EvictSlotHooks {
   readonly knownAuthEpoch: number
+  readonly environmentEpoch?: number
   readonly onBeforeClose: (slot: EnginePoolSlot, foreignIds: readonly string[], noLiveSlotsRemaining: boolean) => Promise<void>
   readonly onCloseError: (error: unknown) => void
 }
@@ -46,6 +48,7 @@ export interface WorkspaceEnginePool {
     readonly bridge: RuntimeSessionBridge
     readonly pinnedArtifact: ArtifactIdentity | undefined
     readonly boundAuthEpoch: number
+    readonly boundEnvironmentEpoch?: number
     readonly pendingAuthRecycle: boolean
   }): void
   setStarting(
@@ -55,6 +58,7 @@ export interface WorkspaceEnginePool {
   ): void
   startingMatches(slot: EnginePoolSlot, launch: NativeCreationLaunch | undefined, sameIdentity: (a: ArtifactIdentity | undefined, b: ArtifactIdentity | undefined) => boolean): boolean
   markAllStaleForAuthEpoch(knownAuthEpoch: number): void
+  markAllStaleForEnvironmentEpoch(environmentEpoch: number): void
   markAccountPendingRecycle(accountId: string | undefined): void
   unbindHost(hostSessionId: string, foreignSessionID?: string, accountId?: string): void
   rebindHost(fromHostSessionId: string, toHostSessionId: string): void
@@ -106,6 +110,7 @@ export const createWorkspaceEnginePool = (
       sessionPinnedArtifact: undefined,
       attached: new Set<string>(),
       boundAuthEpoch: 0,
+      boundEnvironmentEpoch: 0,
       pendingAuthRecycle: false,
     }
     slots.set(key, slot)
@@ -237,7 +242,7 @@ export const createWorkspaceEnginePool = (
   }
 
   const registerSession: WorkspaceEnginePool["registerSession"] = ({
-    slot, session, bridge, pinnedArtifact, boundAuthEpoch, pendingAuthRecycle,
+    slot, session, bridge, pinnedArtifact, boundAuthEpoch, boundEnvironmentEpoch, pendingAuthRecycle,
   }) => {
     if (closed) {
       void session.close().catch(() => {})
@@ -247,6 +252,7 @@ export const createWorkspaceEnginePool = (
     slot.sessionBridge = bridge
     slot.sessionPinnedArtifact = pinnedArtifact
     slot.boundAuthEpoch = boundAuthEpoch
+    if (boundEnvironmentEpoch !== undefined) slot.boundEnvironmentEpoch = boundEnvironmentEpoch
     slot.pendingAuthRecycle = pendingAuthRecycle
     for (const fid of [...slot.attached]) detachForeign(fid, slot.accountKey)
     sessionToSlot.set(session, slot)
@@ -278,6 +284,14 @@ export const createWorkspaceEnginePool = (
   const markAllStaleForAuthEpoch = (knownAuthEpoch: number): void => {
     for (const slot of slots.values()) {
       if (slot.session !== undefined && slot.boundAuthEpoch < knownAuthEpoch) {
+        slot.pendingAuthRecycle = true
+      }
+    }
+  }
+
+  const markAllStaleForEnvironmentEpoch = (environmentEpoch: number): void => {
+    for (const slot of slots.values()) {
+      if (slot.session !== undefined && slot.boundEnvironmentEpoch < environmentEpoch) {
         slot.pendingAuthRecycle = true
       }
     }
@@ -319,6 +333,7 @@ export const createWorkspaceEnginePool = (
     slot.sessionPinnedArtifact = undefined
     for (const fid of foreignIds) detachForeign(fid, slot.accountKey)
     slot.boundAuthEpoch = hooks.knownAuthEpoch
+    if (hooks.environmentEpoch !== undefined) slot.boundEnvironmentEpoch = hooks.environmentEpoch
     const remainingLive = liveSlots().length
     const noLiveSlotsRemaining = remainingLive === 0
     if (noLiveSlotsRemaining) {
@@ -376,6 +391,7 @@ export const createWorkspaceEnginePool = (
     setStarting,
     startingMatches,
     markAllStaleForAuthEpoch,
+    markAllStaleForEnvironmentEpoch,
     markAccountPendingRecycle,
     unbindHost,
     rebindHost,
@@ -432,6 +448,7 @@ export const createWorkspaceEnginePool = (
         target.sessionBridge = cur.sessionBridge
         target.sessionPinnedArtifact = cur.sessionPinnedArtifact
         target.boundAuthEpoch = cur.boundAuthEpoch
+        target.boundEnvironmentEpoch = cur.boundEnvironmentEpoch
         target.pendingAuthRecycle = cur.pendingAuthRecycle
         for (const fid of [...cur.attached]) {
           cur.attached.delete(fid)

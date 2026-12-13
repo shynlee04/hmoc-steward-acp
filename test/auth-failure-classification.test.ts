@@ -18,7 +18,8 @@ import {
 import { devinProfile, type HarnessProfile } from "../src/harness-profile"
 import { claudeFixtureProfile } from "./support/profile"
 import { antigravityProfile } from "../src/harness-antigravity"
-import { cursorFixtureProfile, freebuffFixtureDialect, freebuffFixtureProfile } from "./support/profile"
+import { cursorFixtureProfile } from "./support/profile"
+import { asString, type FailureClass, type WireDialect } from "../src/wire-dialect"
 import { prepareProfileEngine, spawnProfileEngine } from "../src/engine-launch"
 import { AcpError } from "../src/acp"
 import { devinDialect, standardDialect } from "../src/wire-dialect"
@@ -377,8 +378,27 @@ describe("E3 matrix — expired-session", () => {
     expect([...store.data.keys()].filter((key) => key.startsWith("auth-state/"))).toEqual([])
   })
 
-  test("freebuff driver: the worker's validated failureClass is honored verbatim at an unmapped code", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "e3-fb-"))
+  test("custom dialect: validated failureClass is honored verbatim at an unmapped code", async () => {
+    const allowedClasses = new Map<string, FailureClass>([
+      ["auth", "auth"], ["quota", "quota"], ["refusal", "refusal"],
+      ["invalid", "invalid"], ["retryable", "retryable"], ["unknown", "unknown"],
+    ])
+    const customDialect: WireDialect = {
+      id: "custom-fixture",
+      displayName: "Custom Fixture",
+      errorData: (data) => {
+        const raw = asString(data["failureClass"])
+        return { failureClass: raw === undefined ? undefined : allowedClasses.get(raw) }
+      },
+    }
+    const customProfile: HarnessProfile = {
+      ...cursorFixtureProfile,
+      id: "custom-fixture",
+      provider: "custom-fixture",
+      dialect: customDialect,
+      copy: { ...cursorFixtureProfile.copy, signIn: "Custom Fixture sign-in" },
+    }
+    const dir = mkdtempSync(join(tmpdir(), "e3-custom-"))
     dirs.push(dir)
     const log = join(dir, "wire.ndjson")
     const replay = replayResultFile(dir, [
@@ -386,8 +406,8 @@ describe("E3 matrix — expired-session", () => {
         method: "session/new",
         id: 2,
         response: {
-          sessionId: "fb-foreign-e3",
-          modes: { currentModeId: "deny", availableModes: [{ id: "deny", name: "Deny" }] },
+          sessionId: "custom-foreign-e3",
+          modes: { currentModeId: "agent", availableModes: [{ id: "agent", name: "Agent" }] },
           configOptions: [],
         },
       },
@@ -398,10 +418,15 @@ describe("E3 matrix — expired-session", () => {
     setEnv("FAKE_ACP_SCENARIO", `replay:${replay}`)
     setEnv("FAKE_ACP_NATIVE_POLICY", "1")
     const store = memoryStore()
-    const driver = driverFor(freebuffFixtureProfile, store, log)
-    const parts = await collect((await driver.doStream(driverCall(freebuffFixtureProfile, [userMsg("expired work")]))).stream)
+    const driver = driverFor(customProfile, store, log)
+    const parts = await collect((await driver.doStream(driverCall(customProfile, [userMsg("expired work")]))).stream)
     expect(errorFailureClass(parts)).toBe("auth")
-    expect(errorText(parts)).toContain("Freebuff sign-in")
+    expect(errorText(parts)).toContain("Custom Fixture sign-in")
+
+    const quota = new AcpError(-32000, "admission gate", { failureClass: "quota" }, "session/prompt", customDialect)
+    expect(quota.failureClass).toBe("quota")
+    const bogus = new AcpError(-32001, "x", { failureClass: "not-a-class" }, "session/prompt", customDialect)
+    expect(bogus.failureClass).toBe("unknown")
   })
 
   test("-32000 with a dialect-refined refusal/invalid keeps that class — never forced to auth", () => {
@@ -429,12 +454,5 @@ describe("E3 matrix — expired-session", () => {
     const auth = new AcpError(-32000, DEVIN_ERROR.message, undefined, "session/new", devinDialect)
     expect(auth.failureClass).toBe("auth")
     expect(auth.permanentFailure).toBe("authentication required")
-  })
-
-  test("freebuff: an unvalidated worker class never becomes one — the dialect's own class outranks the -32000 code map", () => {
-    const quota = new AcpError(-32000, "admission gate", { failureClass: "quota" }, "session/prompt", freebuffFixtureDialect)
-    expect(quota.failureClass).toBe("quota")
-    const bogus = new AcpError(-32001, "x", { failureClass: "not-a-class" }, "session/prompt", freebuffFixtureDialect)
-    expect(bogus.failureClass).toBe("unknown")
   })
 })

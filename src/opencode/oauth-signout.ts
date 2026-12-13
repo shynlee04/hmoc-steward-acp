@@ -11,7 +11,9 @@ import {
   type FallbackSpec,
 } from "../cross-os-platform"
 import type { HarnessProfile, HarnessSignOutSpec } from "../harness-profile"
+import { isPackageRunnerBinary, isUnifiedGrokBuildPath, matchingHomeFallback, matchesCommandBasename, stripEnvKeys } from "../launch-command-match"
 import { resolveExecutable } from "../launch-resolution"
+import { PACKAGE_NAME, PACKAGE_VERSION } from "../package-version"
 import { resolveIsolatedAccountMount, type AuthAccountRecord } from "./harness-auth-state"
 import { isLegacyAgyServerBinary } from "./oauth-login-probe"
 
@@ -30,64 +32,6 @@ export type CliLogoutRunner = (input: {
 }) => Promise<void>
 
 const DEFAULT_LOGOUT_TIMEOUT_MS = 5_000
-const GROK_BINARY_BASENAME_RE = /^(?:grok|agent-host)(?:\.(?:exe|cmd|ps1))?$/i
-const GROK_BIN_SEGMENT_RE = /[/\\]\.grok[/\\]bin[/\\]/i
-
-const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-
-const matchesCommandBasename = (basename: string, command: string): boolean =>
-  new RegExp(`^${escapeRegExp(command)}(?:\\.(?:exe|cmd|ps1))?$`, "i").test(basename)
-
-const matchingHomeFallback = (
-  homeFallback: readonly FallbackSpec[] | undefined,
-  command: string,
-): readonly FallbackSpec[] | undefined => {
-  if (homeFallback === undefined || homeFallback.length === 0) return undefined
-  const filtered = homeFallback.filter((entry) => {
-    const leaf = entry.relPath.split(/[\\/]/).pop() ?? ""
-    return matchesCommandBasename(leaf, command)
-  })
-  return filtered.length > 0 ? filtered : undefined
-}
-
-const isPackageRunnerBinary = (binaryPath: string, platform: string): boolean => {
-  const base = pathFor(platform).basename(binaryPath).toLowerCase()
-  return (
-    base === "npx" ||
-    base === "npx.cmd" ||
-    base === "npx.exe" ||
-    base === "npx.ps1" ||
-    base === "npx-cli.js" ||
-    base === "npx-cli" ||
-    base === "bunx" ||
-    base === "bunx.cmd" ||
-    base === "bunx.exe" ||
-    base === "bunx.ps1"
-  )
-}
-
-const isUnifiedGrokBuildPath = (binaryPath: string, platform: string): boolean => {
-  const base = pathFor(platform).basename(binaryPath)
-  return GROK_BINARY_BASENAME_RE.test(base) || GROK_BIN_SEGMENT_RE.test(binaryPath)
-}
-
-const stripEnvKeys = (
-  envMap: Record<string, string>,
-  keys: readonly string[],
-  platform: string,
-): Record<string, string> => {
-  if (keys.length === 0) return envMap
-  const next = { ...envMap }
-  if (!isWindowsPlatform(platform)) {
-    for (const key of keys) delete next[key]
-    return next
-  }
-  const upper = new Set(keys.map((key) => key.toUpperCase()))
-  for (const key of Object.keys(next)) {
-    if (upper.has(key.toUpperCase())) delete next[key]
-  }
-  return next
-}
 
 const buildIsolatedLogoutEnv = (
   baseEnv: Record<string, string>,
@@ -102,16 +46,60 @@ const buildIsolatedLogoutEnv = (
   )
 }
 
+const waitForInitializeResult = async (
+  stream: ReadableStream<Uint8Array>,
+  timeoutMs: number,
+): Promise<boolean> => {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ""
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = Date.now() + timeoutMs
+  try {
+    while (Date.now() < deadline) {
+      const remaining = deadline - Date.now()
+      const next = await Promise.race([
+        reader.read(),
+        new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), remaining) }),
+      ])
+      if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+      if (next === undefined || next.done) return false
+      buffer += decoder.decode(next.value, { stream: true })
+      let idx: number
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, idx)
+        buffer = buffer.slice(idx + 1)
+        if (line.trim() === "") continue
+        let frame: unknown
+        try { frame = JSON.parse(line) } catch { continue }
+        if (typeof frame !== "object" || frame === null || Array.isArray(frame)) continue
+        if (Reflect.get(frame, "id") !== 1 || Reflect.get(frame, "method") !== undefined) continue
+        if (Reflect.get(frame, "error") !== undefined) return false
+        const result = Reflect.get(frame, "result")
+        if (result !== undefined && result !== null) return true
+      }
+    }
+    return false
+  } catch {
+    return false
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    reader.releaseLock()
+  }
+}
+
 export const defaultAcpLogout: AcpLogoutRunner = async ({ argv, cwd, env, timeoutMs }) => {
   const proc = bunSpawn([...argv], { cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
   const timer = setTimeout(() => { void terminateSubprocess(proc, { graceMs: 500 }) }, timeoutMs)
   try {
-    proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "hmoc-steward-oc-devin", version: "0.1.0" } } })}\n`)
+    proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: PACKAGE_NAME, version: PACKAGE_VERSION } } })}\n`)
+    const initialized = await waitForInitializeResult(proc.stdout, timeoutMs)
+    if (!initialized) throw new Error("ACP logout: initialize did not return a successful result")
     proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "logout", params: {} })}\n`)
     proc.stdin.end()
-    await Promise.race([proc.exited, new Promise((resolve) => setTimeout(resolve, timeoutMs))])
-  } catch {
-    // Best-effort logout before local profile directory removal.
+    let exitTimer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([proc.exited, new Promise((resolve) => { exitTimer = setTimeout(() => resolve(undefined), timeoutMs) })])
+    if (exitTimer !== undefined) clearTimeout(exitTimer)
   } finally {
     clearTimeout(timer)
     await terminateSubprocess(proc, { graceMs: 500 }).catch(() => undefined)
@@ -171,7 +159,7 @@ const resolveCliLogoutCommand = async (input: {
     case "acp-or-default": {
       if (resolvedBin !== undefined) return [resolvedBin, ...spec.args]
       if (profile.launch.defaultCommand === undefined) return undefined
-      const bin = probeCmd(profile.launch.defaultCommand, profile.launch.homeFallback)
+      const bin = probeCmd(profile.launch.defaultCommand, matchingHomeFallback(profile.launch.homeFallback, profile.launch.defaultCommand))
       return bin === undefined ? undefined : [bin, ...spec.args]
     }
     case "grok-or-cursor": {
@@ -180,7 +168,7 @@ const resolveCliLogoutCommand = async (input: {
         const targetReal = await realpath(resolvedBin).catch(() => resolvedBin)
         if (isUnifiedGrokBuildPath(resolvedBin, osEnv.platform) || isUnifiedGrokBuildPath(targetReal, osEnv.platform)) {
           if (/^grok(?:\.(?:exe|cmd|ps1))?$/i.test(base)) return [resolvedBin, ...spec.args]
-          const grokBin = probeCmd("grok", profile.launch.homeFallback)
+          const grokBin = probeCmd("grok", matchingHomeFallback(profile.launch.homeFallback, "grok"))
           if (grokBin !== undefined) return [grokBin, ...spec.args]
           return hasInjectedRunner ? ["grok", ...spec.args] : undefined
         }
@@ -190,7 +178,7 @@ const resolveCliLogoutCommand = async (input: {
         (cmd): cmd is string => cmd !== undefined,
       )
       for (const cmd of candidates) {
-        const bin = probeCmd(cmd, cmd === profile.launch.defaultCommand ? profile.launch.homeFallback : undefined)
+        const bin = probeCmd(cmd, matchingHomeFallback(profile.launch.homeFallback, cmd))
         if (bin !== undefined) return [bin, ...spec.args]
       }
       return undefined
@@ -247,6 +235,7 @@ export const executeProfileSignOut = async (input: ExecuteProfileSignOutInput): 
 
   if (spec.kind === "acp-rpc") {
     if (spec.skipPlatforms?.includes(osEnv.platform)) return false
+    if (spec.requiresIsolatedDir === true && accountDir === undefined) return false
     const bin = resolvedBin ?? profile.launch.defaultCommand
     if (bin === undefined || isLegacyAgyServerBinary(bin, osEnv.platform)) return false
     const mount = resolveIsolatedAccountMount({
@@ -258,7 +247,8 @@ export const executeProfileSignOut = async (input: ExecuteProfileSignOutInput): 
       platform: osEnv.platform,
     })
     if (!mount.ok) return false
-    const argv = normalizeSpawnArgv([bin, "acp", ...(mount.extraArgs ?? [])], osEnv)
+    const acpPrefix = spec.acpArgs !== undefined && spec.acpArgs.length > 0 ? spec.acpArgs : ["acp"]
+    const argv = normalizeSpawnArgv([bin, ...acpPrefix, ...(mount.extraArgs ?? [])], osEnv)
     const isolatedEnv = buildIsolatedLogoutEnv(baseEnv, profile, mount.env, osEnv.platform)
     await runAcpLogout({
       argv,

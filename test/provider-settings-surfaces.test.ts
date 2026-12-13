@@ -145,6 +145,11 @@ const createMockStewardRpcClient = (
   rpcCalls: Array<{ readonly method: string; readonly input: unknown }>,
   changedListeners?: Set<(event: ProvidersChangedEvent) => void>,
   providersForScope?: (scope: ProviderScope | undefined) => ProviderSummaryView[],
+  capabilities: { readonly canAddHarness: boolean; readonly canApplyUpdate: boolean; readonly canUpdateFromSource: boolean } = {
+    canAddHarness: true,
+    canApplyUpdate: true,
+    canUpdateFromSource: true,
+  },
 ) => {
   let lastCheckedAt: string | null = null
   const envScopeMatches = (a: ProviderEnvScope, b: ProviderEnvScope): boolean => {
@@ -168,6 +173,7 @@ const createMockStewardRpcClient = (
         hostLabel: "local-tui",
         lastCheckedAt,
         providers: list.map(cloneProvider),
+        capabilities,
       }
     },
     "providers.setEnabled": async (input: { readonly scope: ProviderScope; readonly harnessId: string; readonly enabled: boolean }) => {
@@ -755,7 +761,7 @@ const mountGuiBundleHarness = async (options: {
         Plugin: { define: (def: Record<string, unknown>) => def },
       }
     }
-    if (id === "@opencode/schema/rpc") return { Rpc: { define: (def: Record<string, unknown>) => def } }
+    if (id === "@opencode/plugin/rpc") return { Rpc: { define: (def: Record<string, unknown>) => def } }
     throw new Error(`Unexpected external in GUI test: ${id}`)
   }
   const cjsMod = loadCjsBundleWithRequire(bundleSource, bundleRequire)
@@ -952,9 +958,11 @@ describe("Provider settings TUI/GUI surfaces & CJS bundle (R4)", () => {
         )
       }
 
+      promptQueue.push("Alice Primary")
       rendered.mockInput.pressKey("a")
       await tick(rendered, 20)
       await pickSelect("Sign in with OAuth")
+      await pickSelect("Isolated per-account directory")
       expect(rpcCalls.some((c) => c.method === "providers.auth.start")).toBe(true)
 
       promptQueue.push("oauth-code-xyz")
@@ -1007,7 +1015,7 @@ describe("Provider settings TUI/GUI surfaces & CJS bundle (R4)", () => {
       await tick(rendered, 40)
       expect(rpcCalls.some((c) => c.method === "providers.update")).toBe(true)
 
-      // 8. Navigate to GitHub Copilot -> switch runtimeVariant ('m') & trigger fromSource update ('f')
+      // 8. Navigate to GitHub Copilot -> switch runtimeVariant ('m')
       rendered.mockInput.pressArrow("down")
       await tick(rendered, 30)
       expect(frame(rendered)).toContain("Runtime variant [m]: cli")
@@ -1015,6 +1023,13 @@ describe("Provider settings TUI/GUI surfaces & CJS bundle (R4)", () => {
       await tick(rendered, 40)
       expect(rpcCalls.some((c) => c.method === "providers.setRuntimeVariant")).toBe(true)
       expect(frame(rendered)).toContain("language-server")
+
+      // 9. Add open-source provider ('n': claude-acp) -> trigger fromSource update ('f')
+      promptQueue.push("claude-acp", "Claude ACP")
+      rendered.mockInput.pressKey("n")
+      await tick(rendered, 50)
+      expect(rpcCalls.some((c) => c.method === "providers.add")).toBe(true)
+      expect(frame(rendered)).toContain("Claude ACP")
 
       rendered.mockInput.pressKey("f")
       await tick(rendered, 40)
@@ -1024,16 +1039,10 @@ describe("Provider settings TUI/GUI surfaces & CJS bundle (R4)", () => {
             c.method === "providers.update" &&
             typeof c.input === "object" &&
             c.input !== null &&
+            Reflect.get(c.input, "harnessId") === "claude-acp" &&
             Reflect.get(c.input, "fromSource") === true,
         ),
       ).toBe(true)
-
-      // 9. Add provider ('n')
-      promptQueue.push("claude-acp", "Claude ACP")
-      rendered.mockInput.pressKey("n")
-      await tick(rendered, 50)
-      expect(rpcCalls.some((c) => c.method === "providers.add")).toBe(true)
-      expect(frame(rendered)).toContain("Claude ACP")
     } finally {
       rendered.renderer.destroy()
     }
@@ -1159,6 +1168,11 @@ describe("Provider settings TUI/GUI surfaces & CJS bundle (R4)", () => {
       const signOutBtn = harness.buttons.get("Sign out")
       expect(signOutBtn).toBeDefined()
       signOutBtn!.onClick?.()
+      await harness.flush(20)
+      expect(rpcCalls.some((c) => c.method === "providers.auth.logout")).toBe(false)
+      const confirmSignOutBtn = harness.buttons.get("Confirm sign out")
+      expect(confirmSignOutBtn).toBeDefined()
+      confirmSignOutBtn!.onClick?.()
       await harness.flush(25)
       expect(rpcCalls.some((c) => c.method === "providers.auth.logout")).toBe(true)
 
@@ -1292,7 +1306,7 @@ describe("Provider settings TUI/GUI surfaces & CJS bundle (R4)", () => {
           },
         }
       }
-      if (id === "@opencode/schema/rpc") {
+      if (id === "@opencode/plugin/rpc") {
         return {
           Rpc: {
             define: (def: Record<string, unknown>) => def,
@@ -2030,6 +2044,9 @@ describe("Provider settings TUI/GUI surfaces & CJS bundle (R4)", () => {
       })
 
       harness.buttons.get("Sign out")?.onClick?.()
+      await harness.flush(20)
+      expect(rpcCalls.some((c) => c.method === "providers.auth.logout")).toBe(false)
+      harness.buttons.get("Confirm sign out")?.onClick?.()
       await harness.flush(30)
       expect(rpcCalls).toContainEqual({
         method: "providers.auth.logout",

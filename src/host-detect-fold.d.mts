@@ -54,6 +54,7 @@ export interface HarnessAcpResolution {
   readonly optionBin: string | null
   readonly defaultCommand: string | null
   readonly variantCommand?: string
+  readonly defaultRuntimeVariant?: "cli" | "language-server"
   readonly fallbackCommands?: readonly string[]
   readonly commands?: readonly string[]
   readonly configAliases?: readonly string[]

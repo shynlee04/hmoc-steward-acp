@@ -58,7 +58,34 @@ export interface UsageDimension {
 }
 
 // Every vendor `_meta` fact consumers may read, parsed once at the boundary.
-export interface UpdateMeta {
+export interface TokenUsage {
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly cachedReadTokens?: number
+  readonly cachedWriteTokens?: number
+  readonly reasoningTokens?: number
+}
+
+const tokenCount = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+
+export const decodeTokenUsage = (raw: unknown): TokenUsage => {
+  const usage = asRecord(raw)
+  const inputTokens = tokenCount(usage?.inputTokens)
+  const outputTokens = tokenCount(usage?.outputTokens)
+  const cachedReadTokens = tokenCount(usage?.cachedReadTokens)
+  const cachedWriteTokens = tokenCount(usage?.cachedWriteTokens)
+  const reasoningTokens = tokenCount(usage?.reasoningTokens ?? usage?.thoughtTokens)
+  return {
+    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }),
+    ...(cachedReadTokens === undefined ? {} : { cachedReadTokens }),
+    ...(cachedWriteTokens === undefined ? {} : { cachedWriteTokens }),
+    ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+  }
+}
+
+export interface UpdateMeta extends TokenUsage {
   readonly toolName?: string
   readonly mcpServer?: string
   readonly mcpTool?: string
@@ -72,9 +99,6 @@ export interface UpdateMeta {
   readonly subagentStarted?: SubagentStarted
   readonly subagentCompleted?: SubagentCompleted
   readonly subagentParent?: string
-  readonly inputTokens?: number
-  readonly outputTokens?: number
-  readonly cachedReadTokens?: number
   readonly creditCost?: number
   readonly acuCost?: number
   readonly dimensions?: readonly UsageDimension[]
@@ -84,17 +108,6 @@ export interface UpdateMeta {
   readonly subagentSessionId?: string
   readonly subagentToolCallId?: string
   readonly compactionCompleted?: boolean
-  // FB-03/F: the Freebuff `session_info_update` `_meta["freebuff/session"]`
-  // lease observation — decoded only on that variant, absent elsewhere.
-  readonly freebuffSession?: FreebuffSessionObservation
-}
-
-// Vendor facts a session-list descriptor row may carry in its `_meta`.
-export interface SessionWireMeta {
-  readonly isLocked?: boolean
-  readonly lockHolderPid?: number
-  readonly createdAt?: string
-  readonly requestingTabId?: string
 }
 
 export interface TurnStats {
@@ -173,7 +186,7 @@ export interface ErrorRefinement {
   readonly lockHolderPid?: number
   readonly retryable?: boolean
   readonly failureClass?: FailureClass
-  // FB-04: a dialect that can positively identify a load failure as a missing
+  // A dialect that can positively identify a load failure as a missing
   // conversation — rather than an account/store mismatch — declares it here.
   // Only the dialect owning the code sets it; absent everywhere else, so the
   // generic `-32002` store-mismatch shortcut keeps its other-harness meaning.
@@ -189,49 +202,6 @@ export interface SecurityWarning {
 
 export interface PermissionOptionWireMeta {
   readonly securityWarning?: SecurityWarning
-}
-
-// FB-03/F: the Freebuff worker's own `_meta` carriers. `freebuff/session`
-// rides a standard `session_info_update` — the last lease/session-facts
-// observation for that foreign session; `freebuff/run` rides the prompt
-// response `_meta` — usage plus the final session snapshot. Statuses are
-// the upstream `SessionFactsStatus` union — a fixture port's facts are
-// what the worker observed, never relabeled at this boundary.
-// The observation is a closed lease record: account wallet facts never
-// cross this boundary because the driver persists what it decodes into the
-// child binding.
-export type FreebuffSessionObservation = {
-  readonly instanceId: string
-  readonly status: string
-  readonly model?: string
-  readonly admittedAt?: string
-  readonly expiresAt?: string
-  readonly remainingMs?: number
-  readonly observedAt: string
-}
-
-export type FreebuffRunObservation = {
-  readonly usage?: Record<string, unknown>
-  readonly session?: FreebuffSessionObservation
-}
-
-export interface FreebuffAdmissionQuote {
-  readonly key: string
-  readonly handle: string
-  readonly price: number
-  readonly balance?: number
-  readonly resetAt?: string
-  readonly expiresAt?: string
-  readonly instanceId: string
-  readonly cwd: string
-}
-
-export type FreebuffAdmissionMarker = FreebuffAdmissionQuote | "invalid" | undefined
-
-// Closed status vocabulary kept local to the active wire dialect so active
-// `src/` carries no import into quarantined `legacy/`.
-export interface PromptWireMeta {
-  readonly freebuffRun?: FreebuffRunObservation
 }
 
 export type SessionVendorCatalog = {
@@ -271,8 +241,6 @@ export interface WireDialect {
   readonly neverPromptedLoad32602Fallback?: boolean
   readonly isClarificationInteractionRequest?: (req: DialectPermissionRequest) => boolean
   readonly updateMeta?: (update: unknown) => UpdateMeta
-  readonly promptMeta?: (meta: Readonly<Record<string, unknown>> | null | undefined) => PromptWireMeta
-  readonly sessionMeta?: (meta: Readonly<Record<string, unknown>>) => SessionWireMeta
   readonly sessionVendorCatalog?: (result: Readonly<Record<string, unknown>>) => SessionVendorCatalogDecode
   readonly notification?: (method: string, params: unknown) => WireObservation | undefined
   readonly errorData?: (data: Readonly<Record<string, unknown>>) => ErrorRefinement
@@ -291,12 +259,6 @@ export interface WireDialect {
   // OpenCode observation and subagent formatters stay free of vendor spellings.
   readonly toolRole?: (name: string) => ForeignToolRole | undefined
   readonly subagentCardOperands?: (name: string) => "full" | "background-only" | "description-only" | undefined
-  // FB-SAFETY: decode the profile-owned paid-admission quote marker from a
-  // permission ask's `toolCall.rawInput` — only a dialect that speaks the
-  // marker declares this, so an ordinary tool ask under another profile can
-  // never route itself as a purchase. `undefined` = no marker; `"invalid"` =
-  // marker present but malformed (refuse before any host card).
-  readonly admissionMarker?: (rawInput: unknown) => FreebuffAdmissionMarker
   // NBR-10 (REQ-NBR-21): the vendor's pinned outside-workspace denial
   // phrases — the only place they may be named. Returns the matched marker,
   // or undefined when the text carries no witnessed denial phrase. A
@@ -636,6 +598,7 @@ const factOptions = (
   singleDiff: ParsedDiffBlock | undefined,
   allowDiffWriteContent: boolean,
   barePatchText: string | undefined,
+  toolRole: ForeignToolRole | undefined,
 ): ForeignToolOptions | undefined => {
   const timeout = firstInt(input, spellings.timeout, 0)
   const background = firstBoolean(input, spellings.background ?? ["background"])
@@ -665,7 +628,7 @@ const factOptions = (
       : undefined)
   const patchText = firstText(input, spellings.patchText ?? PATCH_TEXT_KEYS) ?? barePatchText
   const id = firstString(input, ["id"])
-  const skill = firstString(input, ["skill"])
+  const skill = firstString(input, ["skill"]) ?? (toolRole === "skill" ? firstString(input, ["name", "id", "search", "query"]) : undefined)
   const subagentType = firstString(input, spellings.subagentType)
   const description = firstString(input, spellings.description)
   const prompt = firstString(input, spellings.prompt)
@@ -764,7 +727,7 @@ export const toolFactsFor = (spellings: FactSpellings, queryAsPattern: boolean) 
     const recipient = firstString(input, spellings.recipient)
     const line = lineWindow(input, spellings)
     const output = factOutput(call.rawOutput, spellings)
-    const options = factOptions(input, spellings, singleDiff, allowDiffWriteContent, barePatchText)
+    const options = factOptions(input, spellings, singleDiff, allowDiffWriteContent, barePatchText, toolRole)
     return {
       ...(effectiveToolRole === undefined ? {} : { toolRole: effectiveToolRole }),
       ...(command === undefined ? {} : { command }),

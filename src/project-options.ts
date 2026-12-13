@@ -1,5 +1,6 @@
 import {
   canonicalHarnessOptionId,
+  defaultRuntimeVariantFor,
   QUARANTINED_HARNESS_METADATA,
   REGISTERED_PROFILES,
   RUNTIME_PROFILES,
@@ -118,7 +119,7 @@ const parseHarnessOverlay = (id: string, raw: unknown, warnings: string[]): Harn
   if (!isPlainRecord(raw)) {
     throw new Error(`hmoc-steward-acp plugin option harnesses.${id} must be an object`)
   }
-  const canonicalId = canonicalHarnessOptionId(id)
+  const canonicalId = setupHarnessId(id)
   if (canonicalId !== id) {
     warnings.push(`hmoc-steward-acp plugin option harnesses.${id} is deprecated — use harnesses[${JSON.stringify(canonicalId)}] instead`)
   }
@@ -152,6 +153,9 @@ const parseHarnessOverlay = (id: string, raw: unknown, warnings: string[]): Harn
     )
   }
   const runtimeVariant = raw.runtimeVariant
+  if (runtimeVariant !== undefined && defaultRuntimeVariantFor(canonicalId) === undefined) {
+    throw new Error(`hmoc-steward-acp plugin option harnesses.${id}.runtimeVariant is not supported for this Harness`)
+  }
   if (runtimeVariant !== undefined && runtimeVariant !== "cli" && runtimeVariant !== "language-server") {
     throw new Error(
       `hmoc-steward-acp plugin option harnesses.${id}.runtimeVariant must be "cli" or "language-server"`,
@@ -163,6 +167,9 @@ const parseHarnessOverlay = (id: string, raw: unknown, warnings: string[]): Harn
     ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
   }
 }
+
+const setupHarnessId = (id: string): string =>
+  id === "github-copilot-acp" ? "github-copilot" : canonicalHarnessOptionId(id)
 
 export const parseSetupOptions = (
   options: Readonly<Record<string, unknown>> | undefined,
@@ -194,14 +201,25 @@ export const parseSetupOptions = (
   }
   const parsedEntries = harnessesRaw === undefined
     ? undefined
-    : Object.entries(harnessesRaw).map(([id, entry]) => [id, parseHarnessOverlay(id, entry, warnings)] as const)
+    : Object.entries(harnessesRaw).flatMap(([id, entry]) => {
+        if (!scope.registered.includes(setupHarnessId(id))) {
+          if (isPlainRecord(entry)) {
+            for (const key of Object.keys(entry)) {
+              if (isCredentialShapedOptionKey(key)) throw credentialOption(`harnesses.${id}.${key}`)
+            }
+          }
+          warnings.push(unknownOptionWarning(`harnesses.${id}`))
+          return []
+        }
+        return [[id, parseHarnessOverlay(id, entry, warnings)] as const]
+      })
   const harnesses = parsedEntries === undefined
     ? undefined
     : (() => {
       const merged: Record<string, HarnessOptionOverlay> = {}
       const legacyAliasByCanonical = new Map<string, string>()
       for (const [id, overlay] of parsedEntries) {
-        const canonicalId = canonicalHarnessOptionId(id)
+        const canonicalId = setupHarnessId(id)
         if (canonicalId === id) continue
         const existing = merged[canonicalId]
         if (existing !== undefined && existing.bin !== undefined && overlay.bin !== undefined && existing.bin !== overlay.bin) {
@@ -211,7 +229,7 @@ export const parseSetupOptions = (
         merged[canonicalId] = existing === undefined ? overlay : { ...overlay, ...existing }
       }
       for (const [id, overlay] of parsedEntries) {
-        const canonicalId = canonicalHarnessOptionId(id)
+        const canonicalId = setupHarnessId(id)
         if (canonicalId !== id) continue
         const existing = merged[canonicalId]
         if (existing === undefined) {

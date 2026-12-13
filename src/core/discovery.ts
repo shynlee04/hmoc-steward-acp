@@ -1,7 +1,7 @@
 // Pre-turn catalog discovery (REQ-HM-05/06): bounded startup observation of
 // session/new catalogs with zero prompts, sign-ins, MCP servers, or bindings.
 import type { ConfigOption, McpServerEntry, NewSessionResult } from "../acp"
-import { acpErrorFacts, catalogFacetFromMetadata, extractCarrierCatalogMetadata, extractCatalogFacetEvidence, findCatalogFacet } from "../acp-session-core"
+import { acpErrorFacts, extractCatalogFacetEvidence, findCatalogFacet } from "../acp-session-core"
 import type { EffortProfile } from "../acp-session-core"
 import type { SessionVendorCatalog } from "../wire-dialect"
 import type { ArtifactIdentity } from "../cross-os-platform"
@@ -102,10 +102,8 @@ export const extractSessionCatalog = (
   observedAt: string,
   profile?: EffortProfile,
 ): SessionCatalogSnapshot => {
-  const carrierCatalog = extractCarrierCatalogMetadata(session._meta)
   const modelOpt = findCatalogFacet(session.configOptions, "model")
   const modelFacet = extractCatalogFacetEvidence(modelOpt)
-  const synthesized = modelFacet === undefined && carrierCatalog !== undefined ? catalogFacetFromMetadata(carrierCatalog) : undefined
   const thinkingOpt = findCatalogFacet(session.configOptions, "effort", profile)
   const permissionsOpt = findCatalogFacet(session.configOptions, "permissions", profile)
   const modeOpt = findCatalogFacet(session.configOptions, "mode")
@@ -114,12 +112,12 @@ export const extractSessionCatalog = (
     .filter((id) => id.length > 0)
   const modes = modesFromState.length > 0 ? modesFromState : optionChoices(modeOpt)
   const currentMode = session.modes?.currentModeId ?? modeOpt?.currentValue ?? null
-  const catalog = modelFacet?.catalog ?? carrierCatalog
+  const catalog = modelFacet?.catalog
   return {
     foreignSessionID: session.sessionId,
     observedAt,
-    models: modelFacet?.choices ?? synthesized?.values ?? [],
-    currentModel: modelFacet?.current ?? synthesized?.currentValue ?? null,
+    models: modelFacet?.choices ?? [],
+    currentModel: modelFacet?.current ?? null,
     modes,
     currentMode,
     thinking: optionChoices(thinkingOpt),

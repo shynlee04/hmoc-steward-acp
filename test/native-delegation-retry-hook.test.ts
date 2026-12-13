@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { mkdtempSync } from "node:fs"
-import plugin, { createDevinPlugin } from "../index"
+import plugin, { createStewardAcpPlugin } from "../index"
 import type { LanguageModelV3 } from "@ai-sdk/provider"
 import { admitHostDouble } from "./support/plugin-host"
 
@@ -62,7 +62,7 @@ test("ND-22 registers a provider-scoped typed host retry veto, leaving ordinary 
 
 test("ND-22 the plugin factory needs no retry configuration and registers the native driver", async () => {
   const host = hostDouble()
-  const configured = createDevinPlugin()
+  const configured = createStewardAcpPlugin()
   const cleanup = await configured.setup(host.context)
   try {
     const language = host.language()

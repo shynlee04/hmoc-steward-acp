@@ -156,7 +156,6 @@ rl.on("line", (line) => {
         loadCalls += 1
         throw lostErr
       },
-      listSessions: async () => ({ sessions: [] }),
       prompt: async () => ({ text: "ok", thoughts: "", stopReason: "end_turn" }),
       cancel: async () => {},
       setMode: async () => ({}),

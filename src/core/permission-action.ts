@@ -13,6 +13,7 @@ const UNIFIED_MINUS_RE = /^---\s+(.*)$/
 const LIST_TOOL_NAMES: ReadonlySet<string> = new Set(["ls", "list", "list_dir", "list_directory"])
 const GLOB_TOOL_NAMES: ReadonlySet<string> = new Set(["glob", "find_file_by_name"])
 const FILE_KINDS: ReadonlySet<string> = new Set(["read", "edit", "write", "delete", "move"])
+const FILE_TOOL_ROLES: ReadonlySet<string> = new Set(["read", "edit", "write"])
 const slash = (value: string): string => value.replaceAll("\\", "/")
 const nonBlankText = (val: unknown): string | undefined => (typeof val === "string" && val.trim() !== "" ? val.trim() : undefined)
 const isAbsoluteRawPath = (raw: string): boolean => raw.startsWith("/") || raw.startsWith("\\") || /^[A-Za-z]:[\\/]/.test(raw) || /^file:/i.test(raw.trim()) || raw.startsWith("~")
@@ -308,14 +309,13 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
   const isListTool = input.toolRole === "list" || (toolNameLower !== undefined && LIST_TOOL_NAMES.has(toolNameLower))
   const isGlobTool = input.toolRole === "glob" || (toolNameLower !== undefined && GLOB_TOOL_NAMES.has(toolNameLower))
   const isWebSearchTool = input.toolRole === "websearch" || toolNameLower === "websearch" || toolNameLower === "web_search"
+  const isSkillTool = input.toolRole === "skill" || toolNameLower === "skill"
   const fallbackLabel = nonBlankText(input.title) ?? nonBlankText(input.toolCallId) ?? "foreign tool call"
-
   const rawParsed = parseRawInputContainer(input.rawInput, isPatchTool)
   if (!("ok" in rawParsed)) return rawParsed
   const { record, barePatchText, nonStandardReason } = rawParsed
   const structPaths = extractStructuralPaths(input)
   if (!("ok" in structPaths)) return structPaths
-
   const paths = createPathAccumulator(input)
   let nonStandardOperand = false
   const readAlias = (field: string, keys: readonly string[], opts?: { readonly trim?: boolean; readonly allowBlank?: boolean; readonly ctrl?: RegExp }): AliasRead => {
@@ -346,17 +346,21 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
     ...(nonStandardOperand ? { askUnsaveable: true } : {}),
     hasPatternOrQuery, isFallback: false,
   })
-
   if (nonStandardReason !== undefined && structPaths.paths.length === 0) {
-    return unsaveable(foreignToolKindHostAction(input.kind, input.permissionPrefix), nonStandardReason)
+    return unsaveable(isSkillTool ? "skill" : foreignToolKindHostAction(input.kind, input.permissionPrefix), nonStandardReason)
   }
-
   const isProtectedNative = rawKind !== undefined && NATIVE_NON_SPLIT_KINDS.has(rawKind)
   const hasConflictingRole = input.toolRole !== undefined
   const rawHasUrl = hasAnyKey(record, sp.url)
   const rawHasMcp = hasAnyKey(record, sp.mcpServer) || hasAnyKey(record, sp.mcpTool)
   if (hasConflictingRole && rawHasMcp) return refuse("native-kind-shadowing", `${input.toolRole} ask cannot carry MCP server/tool operands`)
-
+  const skillShadowsNative = isSkillTool && (rawHasMcp || rawHasUrl || hasAnyKey(record, sp.path) || hasAnyKey(record, sp.paths) || hasAnyKey(record, sp.workdir) || input.mcpServerHint !== undefined || input.mcpToolHint !== undefined || (rawKind !== undefined && rawKind !== "other"))
+  if (skillShadowsNative) return refuse("native-kind-shadowing", "skill ask cannot carry MCP, path, url, or native-kind operands")
+  if (isSkillTool) {
+    const skillRead = readAlias("skill", ["skill", "name", "id", "search", "query"], { trim: true, ctrl: CTRL_CHARS })
+    if (!("ok" in skillRead)) return skillRead
+    return skillRead.value === undefined ? unsaveable("skill", skillRead.nonStandard ? "non-standard-operand" : "missing-skill-operand") : normalized("tool", "skill", "other", [skillRead.value], [skillRead.value])
+  }
   const isTrustedMcp = isTrustedMcpRequest({
     hasConflictingRole, isPatchTool, isListTool, isGlobTool, isWebSearchTool,
     toolNameRaw, toolNameLower, record, mcpServerKeys: sp.mcpServer, urlKeys: sp.url,
@@ -484,8 +488,9 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
     return searchTokens.length === 0 ? unsaveable("grep", patRead.nonStandard || qRead.nonStandard ? "non-standard-operand" : "missing-search-operand") : normalized("tool", "grep", "other", [...paths.pathResources, ...searchTokens], [...paths.rawPathResources, ...searchTokens], true)
   }
 
-  if (isPatchTool || (rawKind !== undefined && FILE_KINDS.has(rawKind))) {
-    const action = rawKind === "read" && !isPatchTool ? "read" : "edit"
+  if (isPatchTool || (rawKind !== undefined && FILE_KINDS.has(rawKind)) || (input.toolRole !== undefined && FILE_TOOL_ROLES.has(input.toolRole))) {
+    const roleGoverns = input.toolRole !== undefined && FILE_TOOL_ROLES.has(input.toolRole) && (rawKind === undefined || rawKind === "other")
+    const action = !isPatchTool && (roleGoverns ? input.toolRole === "read" : rawKind === "read") ? "read" : "edit"
     return paths.pathResources.length === 0 ? unsaveable(action, nonStandardOperand ? "non-standard-operand" : "missing-path-operand") : normalized("tool", action, action === "read" ? "read" : "write", paths.pathResources, paths.rawPathResources)
   }
 

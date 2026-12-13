@@ -5,7 +5,7 @@ import type { NativeDelegationDriver, NativeDelegationDriverOptions, SessionBind
 import { doStream, preemptAdmission } from "./runtime/admission"
 import { cleanPersistedOwnedBinding, PENDING_SWITCH_PREFIX } from "./runtime/binding-format"
 import { persistBinding, readSessionBinding } from "./runtime/binding-storage"
-import { observeAuthEpoch } from "./runtime/engine-auth"
+import { observeAuthEpoch, refreshEngineEnvironment } from "./runtime/engine-auth"
 import { readNativeCheckpoint, inspectChild } from "./runtime/inspection"
 import { journal } from "./runtime/journal"
 import { emptyUsage } from "./runtime/language-stream"
@@ -145,6 +145,7 @@ export const createNativeDelegationDriver = (
       throw new SteerSettlementAmbiguousError(childSessionID, deadlineMs)
     },
     observeAuthEpoch: (epoch) => observeAuthEpoch(runtime, epoch),
+    refreshEnvironment: () => refreshEngineEnvironment(runtime),
     onAuthEpochAdvance: (listener) => {
       runtime.authEpochListeners.add(listener)
       return () => { runtime.authEpochListeners.delete(listener) }

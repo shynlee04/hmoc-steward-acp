@@ -81,7 +81,7 @@ afterEach(async () => {
 })
 
 describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins", () => {
-  test("cursorProfile preserves cursor/cursor/cursor-delegate while adding Grok Build aliases, binaries, env, and 2026.12.04 pin", () => {
+  test("cursorProfile preserves cursor/cursor/cursor-delegate while adding Grok Build aliases, binaries, env, and 2026.12.10 pin", () => {
     expect(cursorProfile.id).toBe("cursor")
     expect(cursorProfile.provider).toBe("cursor")
     expect(cursorProfile.internalAgent).toBe("cursor-delegate")
@@ -90,7 +90,7 @@ describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins
     expect(canonicalHarnessOptionId("grok-build")).toBe("cursor")
     expect(canonicalHarnessOptionId("grok")).toBe("cursor")
 
-    expect(cursorProfile.launch.acpVersion).toBe("2026.12.04")
+    expect(cursorProfile.launch.acpVersion).toBe("2026.12.10")
     expect(cursorProfile.launch.defaultCommand).toBe("cursor-agent")
     expect(cursorProfile.launch.commands).toEqual(["cursor-agent", "agent", "grok"])
     expect(cursorProfile.launch.envOverride).toBe("CURSOR_AGENT_BIN")
@@ -108,23 +108,23 @@ describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins
   })
 
   test("upstream ACP pins advance in lockstep across profiles and host-detect-fold", () => {
-    expect(claudeAcpProfile.launch.acpVersion).toBe("0.115.1")
-    expect(cursorProfile.launch.acpVersion).toBe("2026.12.04")
-    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.122")
+    expect(claudeAcpProfile.launch.acpVersion).toBe("0.117.1")
+    expect(cursorProfile.launch.acpVersion).toBe("2026.12.10")
+    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.125")
     expect(githubCopilotProfile.launch.variantArgv?.("npx", "language-server", "npx")).toEqual([
       "npx",
       "-y",
-      "@github/copilot-language-server@1.578.0",
+      "@github/copilot-language-server@1.580.1",
       "--acp",
     ])
-    expect(claudeAcpProfile.supplyChain?.pinnedArchives?.["darwin-aarch64"]?.archive).toContain("/v0.115.1/")
+    expect(claudeAcpProfile.supplyChain?.pinnedArchives?.["darwin-aarch64"]?.archive).toContain("/v0.117.1/")
     expect(claudeAcpProfile.supplyChain?.pinnedArchives?.["darwin-aarch64"]?.sha256).toBe(
-      "7f2e4e0ab0a6aebccf1a1cf361b32ebc57a98c9f5098e2966beedebca55451b1",
+      "58480d5aa55e941d2c75f8a7109e86c03fa25538b4cbc9e5639894b48c6f2ce0",
     )
 
-    expect(DECLARED_ACP_VERSIONS["claude-acp"]).toBe("0.115.1")
-    expect(DECLARED_ACP_VERSIONS.cursor).toBe("2026.12.04")
-    expect(DECLARED_ACP_VERSIONS["github-copilot"]).toBe("1.0.122")
+    expect(DECLARED_ACP_VERSIONS["claude-acp"]).toBe("0.117.1")
+    expect(DECLARED_ACP_VERSIONS.cursor).toBe("2026.12.10")
+    expect(DECLARED_ACP_VERSIONS["github-copilot"]).toBe("1.0.125")
     expect(HARNESS_ACP_RESOLUTION.cursor?.envOverrideAliases).toEqual(["GROK_AGENT_BIN"])
     expect(HARNESS_ACP_RESOLUTION.cursor?.commands).toEqual(["cursor-agent", "agent", "grok"])
     expect(HARNESS_ACP_RESOLUTION.cursor?.configAliases).toEqual(["grok-build", "grok"])
@@ -182,6 +182,10 @@ describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins
     expect(xaiUsage?.outputTokens).toBe(45)
     expect(xaiUsage?.cachedReadTokens).toBe(30)
     expect(xaiUsage?.cwd).toBe("/workspace/grok")
+    expect(cursorDialect.updateMeta?.({
+      sessionUpdate: "usage_update",
+      _meta: { cursor: { usage: { inputTokens: 80, outputTokens: 30, cachedReadTokens: 15, cachedWriteTokens: 8, reasoningTokens: 12 } } },
+    })).toMatchObject({ inputTokens: 80, outputTokens: 30, cachedReadTokens: 15, cachedWriteTokens: 8, reasoningTokens: 12 })
   })
 
   test("harnessUiDescriptor updates cursor labels to Cursor / Grok Build and carries Copilot runtimeVariantLabels", () => {
@@ -1238,7 +1242,7 @@ describe("ACP-V2-14 Pillar 3B: Strict account isolation, Windows APPDATA/PowerSh
       },
       accountsRootFor: () => join(dir, "accounts", "cursor"),
       baseLaunchFor: () => ({}),
-      effectiveAgyBin: () => "/usr/bin/agy",
+      effectiveBinaryFor: () => "/usr/bin/agy",
       resolvedConnectEnv: () => undefined,
     })
 
@@ -1748,7 +1752,7 @@ rl.on("line", (line) => {
       env: { PATH: binDir, HOME: dir },
     })
 
-    // 1. claude-acp with resolvedBin:null discovers fallbackCommands:["npx"] symlinked -> npx-cli.js and preserves ["-y", "@agentclientprotocol/claude-agent-acp@0.115.1"].
+    // 1. claude-acp with resolvedBin:null discovers fallbackCommands:["npx"] symlinked -> npx-cli.js and preserves ["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"].
     await probeManualAccountAuth({
       profile: claudeAcpProfile,
       resolvedBin: null,
@@ -1760,7 +1764,7 @@ rl.on("line", (line) => {
     })
     expect(JSON.parse(readFileSync(npxArgvFile, "utf8"))).toEqual([
       "-y",
-      "@agentclientprotocol/claude-agent-acp@0.115.1",
+      "@agentclientprotocol/claude-agent-acp@0.117.1",
     ])
 
     // 2. github-copilot with symlinked npxLink and runtimeVariant:"language-server" preserves variantArgv.
@@ -1776,7 +1780,7 @@ rl.on("line", (line) => {
     })
     expect(JSON.parse(readFileSync(npxArgvFile, "utf8"))).toEqual([
       "-y",
-      "@github/copilot-language-server@1.578.0",
+      "@github/copilot-language-server@1.580.1",
       "--acp",
     ])
 

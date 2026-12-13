@@ -74,16 +74,14 @@ export const UNVERIFIED_SURFACE = Object.freeze({
 export const ACP_VERSION_SURFACES = Object.freeze({
   // devin --version — documented; baseline output `devin 3000.12.43 (517d03d73926)`.
   devin: Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
-  // agy_acp_server.par carries no supported version surface.
-  antigravity: Object.freeze({ kind: "none", reason: "no-documented-version-surface" }),
+  // agy --version (the agy CLI is the default darwin-arm64 ACP entry).
+  antigravity: Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
   // @agentclientprotocol/claude-agent-acp --version
   "claude-acp": Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
   // cursor-agent --version
   cursor: Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
   // @github/copilot --version
   "github-copilot": Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
-  // Quarantined bun-runtime artifact: bun --version reports the runtime, not the worker.
-  freebuff: Object.freeze({ kind: "none", reason: "runtime-version-not-the-artifact" }),
 })
 
 export const CLI_VERSION_SURFACES = Object.freeze({
@@ -137,9 +135,9 @@ export const RUNTIME_HARNESS_IDS = Object.freeze([
 // pin (PATH resolution may select another version than the observed one).
 export const DECLARED_ACP_VERSIONS = Object.freeze({
   antigravity: "1.4.3",
-  "claude-acp": "0.115.1",
-  cursor: "2026.12.04",
-  "github-copilot": "1.0.122",
+  "claude-acp": "0.117.1",
+  cursor: "2026.12.10",
+  "github-copilot": "1.0.125",
 })
 
 export const DECLARED_ACP_VERSIONS_BY_TARGET = Object.freeze({
@@ -244,6 +242,7 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
     optionBin: "copilot_bin",
     defaultCommand: "copilot",
     variantCommand: "copilot-language-server",
+    defaultRuntimeVariant: "cli",
     fallbackCommands: Object.freeze(["npx"]),
     homeFallback: Object.freeze([
       Object.freeze({ base: "home", relPath: ".local/bin/copilot", extensions: Object.freeze([".exe", ".cmd"]) }),

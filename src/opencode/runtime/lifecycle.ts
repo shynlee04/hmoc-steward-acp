@@ -56,6 +56,7 @@ const recycleUnresponsiveTransport = async (
   if (targetSlot !== undefined && targetSlot.session !== undefined) {
     await runtime.enginePool.evictSlot(targetSlot, {
       knownAuthEpoch: runtime.knownAuthEpoch,
+      environmentEpoch: runtime.environmentEpoch,
       onBeforeClose: async (_slot, foreignIds, noLiveSlotsRemaining) => {
         for (const fid of foreignIds) {
           runtime.toolBridges.deleteFor(targetSlot.accountKey, fid)

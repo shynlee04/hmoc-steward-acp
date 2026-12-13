@@ -103,6 +103,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
   const mcp = await openRuntimeSessionMcpBridge(runtime, session, {
     bridgeKey: hostSessionId,
     parentSessionID: childSessionID,
+    ...(serving.accountId === undefined ? {} : { accountId: serving.accountId }),
   })
   const closeOpenedMcp = async (): Promise<void> => {
     if (mcp.bridge === undefined) return
@@ -270,6 +271,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
         }
       : {}),
     ...(operatorSection === undefined ? {} : { operator: operatorSection }),
+    ...(systemPromptForMeta === undefined || derivedRoleSystemText === undefined ? {} : { roleSystemText: derivedRoleSystemText }),
     ...(operatorDeliveredViaMeta ? { operatorDelivery: { digest: operatorSection.digest } } : {}),
     ...(bound === undefined || switchCause === undefined
       ? {}

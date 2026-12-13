@@ -489,7 +489,7 @@ export const executeConfirmedConfigWrite = async (
       })
     }
     if (decoded.kind === "options") {
-      catalog = mergeConfigOptionsIntoCatalog(catalog, decoded.configOptions, profile, asRecord(raw)?._meta)
+      catalog = mergeConfigOptionsIntoCatalog(catalog, decoded.configOptions, profile)
       relearned = true
       modeObservedOnWire = true
       const observedMode = catalog.mode?.currentModeId
@@ -579,7 +579,7 @@ export const executeConfirmedConfigWrite = async (
         availableValues: catalog.model?.values ?? [],
       })
     }
-    catalog = mergeConfigOptionsIntoCatalog(catalog, decoded.configOptions, profile, asRecord(raw)?._meta)
+    catalog = mergeConfigOptionsIntoCatalog(catalog, decoded.configOptions, profile)
     relearned = true
     if (decoded.configOptions.some((o) => o.id === "mode" || o.category === "mode" || o.id === catalog.mode?.optionId)) {
       modeObservedOnWire = true
@@ -669,7 +669,7 @@ export const executeConfirmedConfigWrite = async (
             availableValues: catalog.thinking.values,
           })
         }
-        catalog = mergeConfigOptionsIntoCatalog(catalog, decoded.configOptions, profile, asRecord(raw)?._meta)
+        catalog = mergeConfigOptionsIntoCatalog(catalog, decoded.configOptions, profile)
         relearned = true
         if (decoded.configOptions.some((o) => o.id === "mode" || o.category === "mode" || o.id === catalog.mode?.optionId)) {
           modeObservedOnWire = true
@@ -753,7 +753,7 @@ export const executeConfigOptionWrite = async (args: {
   const decoded = decodeConfigOptionsResponse(raw)
   if (decoded.kind === "malformed") return { kind: "malformed", catalog: args.catalog, detail: decoded.detail }
   if (decoded.kind !== "options") return { kind: "unconfirmed", catalog: args.catalog }
-  const catalog = mergeConfigOptionsIntoCatalog(args.catalog, decoded.configOptions, args.profile, asRecord(raw)?._meta)
+  const catalog = mergeConfigOptionsIntoCatalog(args.catalog, decoded.configOptions, args.profile)
   const observed = decoded.configOptions.find((option) => option.id === args.optionId)?.currentValue
   if (observed === undefined) return { kind: "unconfirmed", catalog }
   return { kind: "confirmed", catalog, observed }

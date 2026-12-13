@@ -2,12 +2,7 @@
 // Copilot). All executable vendor string literals stay in this file so the
 // wire-dialect boundary holds.
 export * from "./wire-dialect-core"
-export { claudeAcpDialect, copilotDialect } from "./wire-dialect-registry"
-import { cursorDialect as baseCursorDialect } from "./wire-dialect-registry"
-export const cursorDialect: WireDialect = {
-  ...baseCursorDialect,
-  neverPromptedLoad32602Fallback: true,
-}
+export { claudeAcpDialect, copilotDialect, cursorDialect } from "./wire-dialect-registry"
 import {
   asInputRecord,
   asJsonArray,
@@ -24,6 +19,7 @@ import {
   asNumber,
   asRecord,
   asString,
+  decodeTokenUsage,
   parseToolCallFor,
   STANDARD_SPELLINGS,
   toolFactsFor,
@@ -88,7 +84,7 @@ const ANTIGRAVITY_SPELLINGS: FactSpellings = {
     find_by_name: "glob",
     list_dir: "list",
     read_url_content: "webfetch",
-    search_web: "webfetch",
+    search_web: "websearch",
     invoke_subagent: "subagent",
     run_workflow: "subagent",
     swarm: "subagent",
@@ -189,7 +185,7 @@ const enrichDevinFacts = (call: ForeignToolCall, base: ForeignToolFacts): Foreig
     }
     const skillName = firstNonBlank(input, ["name"])
     if (skillName !== undefined) {
-      return { ...base, options: { ...(base.options ?? {}), id: skillName } }
+      return { ...base, toolRole: "skill", options: { ...(base.options ?? {}), id: skillName } }
     }
   }
   if (call.name !== "run_subagent") return base
@@ -289,6 +285,29 @@ const devinKindClass = (kind: string): FailureClass | undefined => {
   return undefined
 }
 
+const devinErrorData = (data: Readonly<Record<string, unknown>>): ErrorRefinement => {
+  const errorKind = data["cognition.ai/errorKind"]
+  const userMessage = data["user_message"]
+  const lockHolderPid = data["cognition.ai/lockHolderPid"]
+  const rawKind = typeof errorKind === "string" ? errorKind : undefined
+  const limit = data["contextLimitTokens"]
+  const contextOverflowTokens =
+    rawKind === "ContextOverflow" && typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0
+      ? limit
+      : undefined
+  return {
+    rawKind,
+    userMessage: typeof userMessage === "string" ? userMessage : undefined,
+    lockHolderPid: typeof lockHolderPid === "number" ? lockHolderPid : undefined,
+    retryable: data["cognition.ai/retryable"] === true,
+    failureClass: rawKind === undefined ? undefined : devinKindClass(rawKind),
+    ...(contextOverflowTokens === undefined ? {} : { contextOverflowTokens }),
+  }
+}
+
+const DEVIN_QUOTA_RE = /(?:quota|resource[_ ]exhausted|subscription limit|usage limit|rate limit|too many requests|out of credits?|insufficient (?:g1 )?credits?)/i
+const DEVIN_AUTH_RE = /(?:unauthenticated|not logged in|sign[- ]in required|login required|auth(?:entication)? (?:required|expired|failed)|invalid api key|api key[^.]*invalid|unauthorized|credentials? expired)/i
+
 // The Devin dialect: `cognition.ai/*` `_meta` keys on updates and session
 // rows, `_cognition.ai/*` extension notifications, `terminal_exit` as a bare
 // `_meta` key, and `error.data`'s `cognition.ai/errorKind`, `user_message`,
@@ -350,9 +369,13 @@ export const devinDialect: WireDialect = {
         }
         : undefined,
       subagentParent: parent !== undefined && parent !== "root" ? parent : undefined,
-      inputTokens: asNumber(meta["cognition.ai/inputTokens"]),
-      outputTokens: asNumber(meta["cognition.ai/outputTokens"]),
-      cachedReadTokens: asNumber(meta["cognition.ai/cachedReadTokens"]),
+      ...decodeTokenUsage({
+        inputTokens: meta["cognition.ai/inputTokens"],
+        outputTokens: meta["cognition.ai/outputTokens"],
+        cachedReadTokens: meta["cognition.ai/cachedReadTokens"],
+        cachedWriteTokens: meta["cognition.ai/cachedWriteTokens"],
+        reasoningTokens: meta["cognition.ai/reasoningTokens"],
+      }),
       creditCost: asNumber(meta["cognition.ai/totalCreditCost"]),
       acuCost: asNumber(meta["cognition.ai/totalAcuCost"]),
       dimensions: toDimensions(meta["cognition.ai/responseDimensions"]),
@@ -373,17 +396,6 @@ export const devinDialect: WireDialect = {
       if (err !== undefined) return { ok: false, reason: err, facts: {} }
     }
     return { ok: true, facts: enrichDevinFacts(call, res.facts), paths: res.paths }
-  },
-  sessionMeta: (meta) => {
-    const lockHolderPid = meta["cognition.ai/lockHolderPid"]
-    const createdAt = meta["cognition.ai/createdAt"]
-    const requestingTabId = meta["cognition.ai/requestingTabId"]
-    return {
-      isLocked: meta["cognition.ai/isLocked"] === true,
-      lockHolderPid: typeof lockHolderPid === "number" ? lockHolderPid : undefined,
-      createdAt: typeof createdAt === "string" ? createdAt : undefined,
-      requestingTabId: typeof requestingTabId === "string" ? requestingTabId : undefined,
-    }
   },
   notification: (method, params) => {
     if (method === "_cognition.ai/turn_stats") {
@@ -409,27 +421,22 @@ export const devinDialect: WireDialect = {
     }
     return undefined
   },
-  errorData: (data) => {
-    const errorKind = data["cognition.ai/errorKind"]
-    const userMessage = data["user_message"]
-    const lockHolderPid = data["cognition.ai/lockHolderPid"]
-    const rawKind = typeof errorKind === "string" ? errorKind : undefined
-    // `ContextOverflow` is the Devin wire's vendor spelling of a context
-    // ceiling rejection; `contextLimitTokens` is its reported bound. The
-    // neutral fact is typed here so no consumer reads the vendor strings.
-    const limit = data["contextLimitTokens"]
-    const contextOverflowTokens =
-      rawKind === "ContextOverflow" && typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0
-        ? limit
-        : undefined
-    return {
-      rawKind,
-      userMessage: typeof userMessage === "string" ? userMessage : undefined,
-      lockHolderPid: typeof lockHolderPid === "number" ? lockHolderPid : undefined,
-      retryable: data["cognition.ai/retryable"] === true,
-      failureClass: rawKind === undefined ? undefined : devinKindClass(rawKind),
-      ...(contextOverflowTokens === undefined ? {} : { contextOverflowTokens }),
+  errorData: devinErrorData,
+  // Structured kinds stay authoritative through the shared errorData read;
+  // quota-before-auth message heuristics only fill the message-only gap
+  // (no structured `error.data`) on the same terms as sibling dialects.
+  refineError: (input) => {
+    const structured = input.data === undefined ? undefined : devinErrorData(input.data)
+    if (structured?.failureClass !== undefined) return structured
+    const { combined, rawKind, userMessage } = collectDialectErrorText(input.message, input.data)
+    const base: ErrorRefinement = {
+      ...(structured === undefined ? {} : { ...structured, failureClass: undefined }),
+      ...(rawKind === undefined || structured?.rawKind !== undefined ? {} : { rawKind }),
+      ...(userMessage === undefined || structured?.userMessage !== undefined ? {} : { userMessage }),
     }
+    if (DEVIN_QUOTA_RE.test(combined)) return { ...base, retryable: false, failureClass: "quota" }
+    if (DEVIN_AUTH_RE.test(combined)) return { ...base, retryable: false, failureClass: "auth" }
+    return base
   },
   // NBR-10: unprobed — no consented Devin denial surface has been witnessed,
   // so the hook exists but answers undefined rather than guessing a phrase.
@@ -481,8 +488,16 @@ const validateAntigravityLineAliases = (
 const refineAntigravityError = (input: { readonly code: number; readonly message: string; readonly data?: Readonly<Record<string, unknown>> }): ErrorRefinement => {
   const { combined, rawKind, userMessage } = collectDialectErrorText(input.message, input.data)
   const base: ErrorRefinement = { ...(rawKind === undefined ? {} : { rawKind }), ...(userMessage === undefined ? {} : { userMessage }) }
-  if (input.code === -32000 || input.code === -32600 || input.code === -32601 || input.code === -32602 || hasCapacityReasonToken(combined)) return base
-  return ANTIGRAVITY_QUOTA_TOKEN_RE.test(combined) || ANTIGRAVITY_QUOTA_PHRASE_RE.test(combined) ? { ...base, retryable: false, failureClass: "quota" } : base
+  // Recognized capacity is an explicit terminal unknown, never quota (no
+  // failover/resend posture) and never the -32000 "auth" code default. The
+  // tool-result carrier keeps its own named capacity class on outputs.
+  if (hasCapacityReasonToken(combined)) {
+    return { ...base, retryable: false, failureClass: "unknown" }
+  }
+  if (ANTIGRAVITY_QUOTA_TOKEN_RE.test(combined) || ANTIGRAVITY_QUOTA_PHRASE_RE.test(combined)) {
+    return { ...base, retryable: false, failureClass: "quota" }
+  }
+  return base
 }
 
 // Carrier-bound by design: classification reads only the decoded `output`
@@ -803,7 +818,7 @@ const isAntigravityClarificationInteraction = (req: DialectPermissionRequest): b
 export const antigravityDialect: WireDialect = {
   id: "antigravity",
   displayName: "Antigravity",
-  envPreserve: /^(?:AGY_|ANTIGRAVITY_|GEMINI_|GOOGLE_|GCLOUD_|GCP_|CODEIUM_|WINDSURF_)/i,
+  envPreserve: /^(?:AGY_|ANTIGRAVITY_|GEMINI_|GOOGLE_|GCLOUD_|GCP_)/i,
   defaultSpawnEnv: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
   isClarificationInteractionRequest: isAntigravityClarificationInteraction,
   updateMeta: (update) => {
@@ -829,7 +844,12 @@ export const antigravityDialect: WireDialect = {
       completedId.kind === "conflict" ||
       resolvedIds.size > 1
     const subagentId = !hasConflict && topId.kind === "id" ? topId.value : undefined
+    const antigravity = asPlainRecord(meta.antigravity)
     return {
+      ...decodeTokenUsage(meta),
+      ...decodeTokenUsage(meta.usage),
+      ...decodeTokenUsage(antigravity),
+      ...decodeTokenUsage(antigravity?.usage),
       ...(hasConflict ? { subagentIdConflict: true } : {}),
       ...(subagentId === undefined ? {} : { subagentId }),
       ...(!hasConflict && startedValid

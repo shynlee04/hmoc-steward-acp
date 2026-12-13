@@ -359,7 +359,6 @@ describe("ACP-V2-27 P-2 & P-3: reject_once wire outcome, CorrectedError, turnOut
           modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] },
         }),
         loadSession: async () => ({ modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: () => {
           promptStarted = true
           return new Promise((_, reject) => { rejectPrompt = reject })
@@ -637,7 +636,6 @@ describe("ACP-V2-27 M-1..M-5: Native OpenCode MCP naming, Cursor use_tool, Copil
           modes: { currentModeId: "agent", availableModes: [{ id: "agent" }] },
         }),
         loadSession: async () => ({ modes: { currentModeId: "agent", availableModes: [{ id: "agent" }] } }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: () => {
           promptStarted = true
           return new Promise((resolve) => { finishPrompt = resolve })
@@ -727,7 +725,6 @@ describe("ACP-V2-27 M-1..M-5: Native OpenCode MCP naming, Cursor use_tool, Copil
           modes: { currentModeId: "agent", availableModes: [{ id: "agent" }] },
         }),
         loadSession: async () => ({ modes: { currentModeId: "agent", availableModes: [{ id: "agent" }] } }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: () => {
           promptStarted = true
           return new Promise((resolve) => { finishPrompt = resolve })
@@ -866,7 +863,6 @@ describe("ACP-V2-27 P-6, P-2 edge outcomes, P-5 onForeignEffect mediation, and c
           modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] },
         }),
         loadSession: async () => ({ modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
-        listSessions: async () => ({ sessions: [] }),
         prompt: () => {
           promptStarted = true
           return new Promise((resolve) => { finishPrompt = resolve })
@@ -1311,7 +1307,6 @@ describe("Review remediation [B-1..B-4]: MCP URL validation, alias preservation,
           alive: true,
           newSession: async () => ({ sessionId: "b3-1", modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => { promptStarted = true; return new Promise((resolve) => { finishPrompt = resolve }) },
           cancel: async () => { finishPrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
           setMode: async () => ({}),
@@ -1379,7 +1374,6 @@ describe("Review remediation [B-1..B-4]: MCP URL validation, alias preservation,
           alive: true,
           newSession: async () => ({ sessionId: "b4-1", modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => { promptStarted = true; return new Promise((resolve) => { finishPrompt = resolve }) },
           cancel: async () => { finishPrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
           setMode: async () => ({}),
@@ -1465,7 +1459,6 @@ describe("Review remediation [M-3, M-4, M-5]: Harness-scoped granular denies, on
               modes: { currentModeId: profile.delegatedMode, availableModes: [{ id: profile.delegatedMode }] },
             }),
             loadSession: async () => ({}),
-            listSessions: async () => ({ sessions: [] }),
             prompt: () => { started = true; return new Promise((resolve) => { finish = resolve }) },
             cancel: async () => { finish?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
             setMode: async () => ({}),
@@ -1562,7 +1555,6 @@ describe("Review remediation [M-3, M-4, M-5]: Harness-scoped granular denies, on
           alive: true,
           newSession: async () => ({ sessionId: "m4-1", modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => { promptStarted = true; return new Promise((resolve) => { finishPrompt = resolve }) },
           cancel: async () => { finishPrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
           setMode: async () => ({}),
@@ -1652,7 +1644,6 @@ describe("Review remediation [M-3, M-4, M-5]: Harness-scoped granular denies, on
           alive: true,
           newSession: async () => ({ sessionId: "m5-1", modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }] } }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           prompt: () => { promptStarted = true; return new Promise((resolve) => { finishPrompt = resolve }) },
           cancel: async () => { finishPrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
           setMode: async () => ({}),

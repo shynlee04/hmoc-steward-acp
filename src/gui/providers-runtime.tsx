@@ -4,7 +4,6 @@ import { For, Show, createEffect, createMemo, createSignal, on } from "solid-js"
 import {
   authMethodForSummary,
   harnessUiDescriptor,
-  supportsFromSourceUi,
   type HarnessAuthMethodValue,
 } from "../harness-ui-descriptors"
 import type { ProviderBridgeMode, ProviderPermissionDenyView, ProviderSummaryView } from "../protocol/provider-rpc"
@@ -24,9 +23,12 @@ export interface ProvidersRuntimeProps {
   readonly ctx: Context
   readonly provider: ProviderSummaryView
   readonly scopeKey?: string
+  readonly scopeKind?: "global" | "project"
   readonly busy: boolean
   readonly pendingAuth: RuntimeAuthPending | undefined
   readonly denies?: readonly ProviderPermissionDenyView[]
+  readonly canApplyUpdate?: boolean
+  readonly canUpdateFromSource?: boolean
   readonly onSetBinaryPath: (harnessId: string, binaryPath: string | null) => Promise<void>
   readonly onSetBridgeMode: (harnessId: string, bridge: ProviderBridgeMode) => Promise<void>
   readonly onSetRuntimeVariant: (harnessId: string, runtimeVariant: "cli" | "language-server") => Promise<void>
@@ -50,6 +52,18 @@ export interface ProvidersRuntimeProps {
 
 type BridgeSelectValue = "cross-provider" | "same-provider" | "same-provider-auto" | "disabled"
 
+type PendingSignOutTarget =
+  | { readonly kind: "harness" }
+  | { readonly kind: "account"; readonly accountId: string; readonly label: string }
+
+const signOutTitle = (target: PendingSignOutTarget, displayName: string): string =>
+  target.kind === "account" ? `Sign out ${target.label}?` : `Sign out of ${displayName}?`
+
+const signOutDescription = (target: PendingSignOutTarget, displayName: string): string =>
+  target.kind === "account"
+    ? `Removes Steward-local credentials for ${target.label} on ${displayName}.`
+    : "Removes saved Steward-local credentials for this harness."
+
 const bridgeToSelect = (mode: ProviderBridgeMode): BridgeSelectValue =>
   mode === true ? "cross-provider" : mode === false ? "disabled" : mode === "same-provider-auto" ? "same-provider-auto" : "same-provider"
 
@@ -63,8 +77,9 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
   const [apiKeyDraft, setApiKeyDraft] = createSignal("")
   const [codeDraft, setCodeDraft] = createSignal("")
   const [showKeyForm, setShowKeyForm] = createSignal(false)
-  const [showRenameForm, setShowRenameForm] = createSignal(false)
+  const [renameTargetId, setRenameTargetId] = createSignal<string | undefined>(undefined)
   const [renameDraft, setRenameDraft] = createSignal("")
+  const [confirmSignOut, setConfirmSignOut] = createSignal<PendingSignOutTarget | undefined>(undefined)
   const [newAccountLabel, setNewAccountLabel] = createSignal("")
   const [profileMode, setProfileMode] = createSignal<"isolated" | "global">("isolated")
 
@@ -77,8 +92,9 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
         setBinaryDraft(p.binaryPath ?? "")
         setAuthMethod(authMethodForSummary(p))
         setShowKeyForm(false)
-        setShowRenameForm(false)
+        setRenameTargetId(undefined)
         setRenameDraft("")
+        setConfirmSignOut(undefined)
         setNewAccountLabel("")
         setProfileMode("isolated")
         setApiKeyDraft("")
@@ -93,12 +109,29 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
   const activeAccountIsConnect = () => activeAccount()?.ownership === "opencode-connect"
   const nonActiveLocalAccounts = () =>
     props.provider.accounts.filter((a) => a.ownership === "steward-local" && a.accountId !== activeAccountId())
+  const renameTarget = createMemo(() => {
+    const id = renameTargetId()
+    if (id === undefined) return undefined
+    return props.provider.accounts.find((a) => a.accountId === id && a.ownership === "steward-local")
+  })
+  const pendingSignOut = createMemo<PendingSignOutTarget | undefined>(() => {
+    const target = confirmSignOut()
+    if (target === undefined) return undefined
+    if (target.kind === "harness") {
+      return props.provider.authStatus === "signed-in" && !activeAccountIsConnect() ? target : undefined
+    }
+    const live = props.provider.accounts.find(
+      (a) => a.accountId === target.accountId && a.ownership === "steward-local",
+    )
+    return live === undefined ? undefined : { kind: "account", accountId: live.accountId, label: live.label }
+  })
   const pendingForCurrent = () =>
     props.pendingAuth !== undefined && props.pendingAuth.harnessId === props.provider.harnessId
       ? props.pendingAuth
       : undefined
   const descriptor = createMemo(() => harnessUiDescriptor(props.provider.harnessId))
-  const canFromSource = () => supportsFromSourceUi(props.provider.harnessId)
+  const canApplyUpdate = () => props.canApplyUpdate ?? (props.provider.canApplyUpdate ?? false)
+  const canFromSource = () => props.canUpdateFromSource ?? (props.provider.canUpdateFromSource ?? false)
 
   const submitBinary = async () => {
     const trimmed = binaryDraft().trim()
@@ -139,11 +172,11 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
   }
 
   const submitRenameAccount = async () => {
-    const target = activeAccount()
+    const target = renameTarget()
     const trimmed = renameDraft().trim()
     if (target === undefined || target.ownership === "opencode-connect" || trimmed === "") return
     await props.onAuthRenameAccount(props.provider.harnessId, target.accountId, trimmed)
-    setShowRenameForm(false)
+    setRenameTargetId(undefined)
     setRenameDraft("")
   }
 
@@ -163,7 +196,7 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
     setCodeDraft("")
   }
 
-  const handleLogout = async () => {
+  const requestSignOutActive = () => {
     if (activeAccountIsConnect()) {
       ctx.toast.show({
         title: "Managed via OpenCode /connect",
@@ -172,7 +205,20 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
       })
       return
     }
-    await props.onAuthLogout(props.provider.harnessId, activeAccount()?.accountId)
+    const acct = activeAccount()
+    setConfirmSignOut(
+      acct === undefined
+        ? { kind: "harness" }
+        : { kind: "account", accountId: acct.accountId, label: acct.label },
+    )
+  }
+
+  const executeConfirmedSignOut = async (target: PendingSignOutTarget) => {
+    await props.onAuthLogout(
+      props.provider.harnessId,
+      target.kind === "account" ? target.accountId : undefined,
+    )
+    setConfirmSignOut(undefined)
   }
 
   return (
@@ -213,7 +259,7 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
               variant="ghost-muted"
               size="small"
               disabled={props.busy || activeAccountIsConnect()}
-              onClick={() => void handleLogout()}
+              onClick={requestSignOutActive}
             >
               Sign out
             </ctx.ui.Button>
@@ -285,7 +331,9 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
               value={activeAccountId()}
               disabled={props.busy}
               onChange={(accountId) => {
-                setShowRenameForm(false)
+                setRenameTargetId(undefined)
+                setRenameDraft("")
+                setConfirmSignOut(undefined)
                 void props.onAuthSwitchAccount(props.provider.harnessId, accountId)
               }}
             />
@@ -294,9 +342,15 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
               size="small"
               disabled={props.busy || activeAccount() === undefined || activeAccountIsConnect()}
               onClick={() => {
-                if (activeAccountIsConnect()) return
-                setRenameDraft(activeAccount()?.label ?? "")
-                setShowRenameForm((open) => !open)
+                const acct = activeAccount()
+                if (acct === undefined || activeAccountIsConnect()) return
+                if (renameTargetId() === acct.accountId) {
+                  setRenameTargetId(undefined)
+                  setRenameDraft("")
+                  return
+                }
+                setRenameDraft(acct.label)
+                setRenameTargetId(acct.accountId)
               }}
             >
               Rename
@@ -307,19 +361,37 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
           <div class="sacp-row">
             <div class="sacp-row-copy">
               <div class="sacp-row-title">Other Steward-local accounts</div>
-              <div class="sacp-row-desc">Sign out inactive local accounts without switching the active account.</div>
+              <div class="sacp-row-desc">Rename or sign out inactive local accounts without switching the active account.</div>
             </div>
             <div class="sacp-row-control">
               <For each={nonActiveLocalAccounts()}>
                 {(acct) => (
-                  <ctx.ui.Button
-                    variant="ghost-muted"
-                    size="small"
-                    disabled={props.busy}
-                    onClick={() => void props.onAuthLogout(props.provider.harnessId, acct.accountId)}
-                  >
-                    {`Sign out ${acct.label}`}
-                  </ctx.ui.Button>
+                  <>
+                    <ctx.ui.Button
+                      variant="ghost-muted"
+                      size="small"
+                      disabled={props.busy}
+                      onClick={() => {
+                        if (renameTargetId() === acct.accountId) {
+                          setRenameTargetId(undefined)
+                          setRenameDraft("")
+                          return
+                        }
+                        setRenameDraft(acct.label)
+                        setRenameTargetId(acct.accountId)
+                      }}
+                    >
+                      {`Rename ${acct.label}`}
+                    </ctx.ui.Button>
+                    <ctx.ui.Button
+                      variant="ghost-muted"
+                      size="small"
+                      disabled={props.busy}
+                      onClick={() => setConfirmSignOut({ kind: "account", accountId: acct.accountId, label: acct.label })}
+                    >
+                      {`Sign out ${acct.label}`}
+                    </ctx.ui.Button>
+                  </>
                 )}
               </For>
             </div>
@@ -327,40 +399,71 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
         </Show>
       </Show>
 
-      <Show when={showRenameForm() && activeAccount() !== undefined && !activeAccountIsConnect()}>
-        <div class="sacp-inline-box">
-          <div class="sacp-row-title">Rename active account</div>
-          <div class="sacp-row-desc">Updates the saved display label for {props.provider.displayName}.</div>
-          <div class="sacp-row-control" style={{ "justify-content": "flex-start" }}>
-            <ctx.ui.TextInput
-              label="Account label"
-              placeholder="Account label"
-              value={renameDraft()}
-              disabled={props.busy}
-              onInput={setRenameDraft}
-              onSubmit={() => void submitRenameAccount()}
-            />
-            <ctx.ui.Button
-              variant="contrast"
-              size="small"
-              disabled={props.busy || renameDraft().trim() === ""}
-              onClick={() => void submitRenameAccount()}
-            >
-              Save name
-            </ctx.ui.Button>
-            <ctx.ui.Button
-              variant="ghost-muted"
-              size="small"
-              disabled={props.busy}
-              onClick={() => {
-                setShowRenameForm(false)
-                setRenameDraft("")
-              }}
-            >
-              Cancel
-            </ctx.ui.Button>
+      <Show when={pendingSignOut()}>
+        {(target) => (
+          <div class="sacp-inline-box">
+            <div class="sacp-row-title">{signOutTitle(target(), props.provider.displayName)}</div>
+            <div class="sacp-row-desc">{signOutDescription(target(), props.provider.displayName)}</div>
+            <div class="sacp-row-control" style={{ "justify-content": "flex-start" }}>
+              <ctx.ui.Button
+                variant="contrast"
+                size="small"
+                disabled={props.busy}
+                onClick={() => void executeConfirmedSignOut(target())}
+              >
+                Confirm sign out
+              </ctx.ui.Button>
+              <ctx.ui.Button
+                variant="ghost-muted"
+                size="small"
+                disabled={props.busy}
+                onClick={() => setConfirmSignOut(undefined)}
+              >
+                Cancel sign out
+              </ctx.ui.Button>
+            </div>
           </div>
-        </div>
+        )}
+      </Show>
+
+      <Show when={renameTarget()}>
+        {(target) => (
+          <div class="sacp-inline-box">
+            <div class="sacp-row-title">
+              {target().active ? "Rename active account" : `Rename ${target().label}`}
+            </div>
+            <div class="sacp-row-desc">Updates the saved display label for {props.provider.displayName}.</div>
+            <div class="sacp-row-control" style={{ "justify-content": "flex-start" }}>
+              <ctx.ui.TextInput
+                label="Account label"
+                placeholder="Account label"
+                value={renameDraft()}
+                disabled={props.busy}
+                onInput={setRenameDraft}
+                onSubmit={() => void submitRenameAccount()}
+              />
+              <ctx.ui.Button
+                variant="contrast"
+                size="small"
+                disabled={props.busy || renameDraft().trim() === ""}
+                onClick={() => void submitRenameAccount()}
+              >
+                Save name
+              </ctx.ui.Button>
+              <ctx.ui.Button
+                variant="ghost-muted"
+                size="small"
+                disabled={props.busy}
+                onClick={() => {
+                  setRenameTargetId(undefined)
+                  setRenameDraft("")
+                }}
+              >
+                Cancel
+              </ctx.ui.Button>
+            </div>
+          </div>
+        )}
       </Show>
 
       <Show when={showKeyForm()}>
@@ -598,7 +701,7 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
           >
             Check
           </ctx.ui.Button>
-          <Show when={props.provider.updateState.status === "available"}>
+          <Show when={canApplyUpdate() && props.provider.updateState.status === "available"}>
             <ctx.ui.Button
               variant="neutral"
               size="small"
@@ -652,7 +755,7 @@ export function ProvidersRuntimeSection(props: ProvidersRuntimeProps) {
               disabled={props.busy}
               onClick={() => void props.onClearAllDenies?.(props.provider.harnessId)}
             >
-              Clear all denies (all projects/accounts)
+              {props.scopeKind === "project" ? "Clear all denies (this project)" : "Clear all denies (all projects/accounts)"}
             </ctx.ui.Button>
           </div>
         </div>

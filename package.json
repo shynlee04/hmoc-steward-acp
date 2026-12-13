@@ -1,6 +1,6 @@
 {
   "name": "hmoc-steward-acp",
-  "version": "0.7.5",
+  "version": "0.8.0",
   "description": "Run Devin, Antigravity, Claude Agent ACP, Cursor, and GitHub Copilot as first-class OpenCode providers across root and child sessions, with host-mediated permissions and session continuity.",
   "type": "module",
   "main": "index.ts",
@@ -43,12 +43,13 @@
     "skills/hmoc-steward-acp-onboarding/SKILL.md"
   ],
   "scripts": {
-    "local-build": "node scripts/local-build.mjs",
+    "local-build": "node -e \"const fs=require('node:fs'); if(!fs.existsSync('scripts/local-build.mjs')){console.log('local-build skipped: private maintainer script is excluded from this checkout'); process.exit(0);} const r=require('node:child_process').spawnSync(process.execPath,['scripts/local-build.mjs',...process.argv.slice(1)],{stdio:'inherit'}); if(r.error) throw r.error; process.exit(r.status ?? 1);\" --",
     "typecheck": "tsgo --noEmit",
-    "check:fast": "bun run typecheck && bun test test/phase3-boundaries.test.ts test/feature-boundaries.test.ts test/architecture-boundaries.test.ts test/docs-links.test.ts test/active-surface-quarantine.test.ts test/delegated-skill-reachability.test.ts && bun scripts/scan-secrets.ts src",
-    "check-baseline": "bun scripts/check-baseline.ts",
+    "check:fast": "bun run typecheck && bun test test/phase3-boundaries.test.ts test/feature-boundaries.test.ts test/architecture-boundaries.test.ts test/docs-links.test.ts && bun scripts/scan-secrets.ts src",
+    "check:fast:private": "node -e \"const fs=require('node:fs'),cp=require('node:child_process'); const tests=['test/active-surface-quarantine.test.ts','test/delegated-skill-reachability.test.ts']; if(!tests.every((p)=>fs.existsSync(p))){console.log('check:fast:private skipped: private boundary tests are excluded from this checkout'); process.exit(0);} for(const args of [['run','check:fast'],['test',...tests,...process.argv.slice(1)]]){const r=cp.spawnSync('bun',args,{stdio:'inherit'}); if(r.error) throw r.error; if((r.status ?? 1)!==0) process.exit(r.status ?? 1);} process.exit(0);\" --",
+    "check-baseline": "node -e \"const fs=require('node:fs'); if(!fs.existsSync('scripts/check-baseline.ts')){console.log('check-baseline skipped: private baseline script is excluded from this checkout'); process.exit(0);} const r=require('node:child_process').spawnSync('bun',['scripts/check-baseline.ts',...process.argv.slice(1)],{stdio:'inherit'}); if(r.error) throw r.error; process.exit(r.status ?? 1);\" --",
     "test": "bun test",
-    "test:legacy": "bun test --cwd legacy",
+    "test:legacy": "node -e \"const fs=require('node:fs'); if(!fs.existsSync('legacy')){console.log('test:legacy skipped: legacy/ is excluded from this checkout'); process.exit(0);} const r=require('node:child_process').spawnSync('bun',['test','--cwd','legacy'],{stdio:'inherit'}); if(r.error) throw r.error; process.exit(r.status ?? 1);\"",
     "prepack": "node -e \"const fs=require('node:fs'); if(fs.existsSync('scripts/build-npm.ts')) { const r=require('node:child_process').spawnSync('bun',['--no-env-file','scripts/build-npm.ts'],{stdio:'inherit'}); if(r.error) throw r.error; if(r.status!==0) process.exit(r.status ?? 1); } for (const f of ['index.ts','dist/tui.js','dist/gui-experimental.cjs','native-delegate-provider.mjs','bin/hmoc-steward-acp.mjs']) if (!fs.existsSync(f)) { console.error('prepack: missing runtime entry ' + f); process.exit(1); }\""
   },
   "keywords": [
@@ -77,14 +78,17 @@
   "publishConfig": {
     "access": "public"
   },
+  "engines": {
+    "bun": ">=1.3.0",
+    "node": ">=20.0.0"
+  },
   "dependencies": {
-    "@opencode/client": "2.5.0",
+    "@opencode/client": ">=2.1.4 <3",
     "diff": "8.0.3",
     "jsonc-parser": "^3.3.1"
   },
   "peerDependencies": {
     "@opencode/plugin": ">=2.1.4 <3",
-    "@opencode/theme": ">=2.1.4 <3",
     "@opentui/core": ">=0.8.4",
     "@opentui/solid": ">=0.8.4",
     "solid-js": ">=1.9.0"
@@ -94,10 +98,11 @@
     "@ai-sdk/provider": "3.0.19",
     "@babel/core": "7.29.7",
     "@babel/preset-typescript": "7.27.1",
-    "@opencode/plugin": "2.5.0",
-    "@opencode/theme": "2.5.0",
+    "@opencode/plugin": "2.5.1",
+    "@opencode/theme": "2.5.1",
     "@opentui/core": "0.9.13",
     "@opentui/solid": "0.9.13",
+    "@standard-schema/spec": "1.1.0",
     "@typescript/native-preview": "7.0.0-dev.20260707.2",
     "babel-preset-solid": "1.9.16",
     "bun-types": "1.4.5",

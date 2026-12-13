@@ -262,7 +262,7 @@ describe("ND-17 self-registration", () => {
       expect(scopedHooks("session", "model.request", profile.provider)).toHaveLength(1)
       expect(scopedHooks("session", "retry", profile.provider)).toHaveLength(1)
     }
-    expect(host.hooks.filter((hook) => hook.surface === "tool" && hook.name === "execute.before")).toHaveLength(RUNTIME_PROFILES.length + 1)
+    expect(host.hooks.filter((hook) => hook.surface === "tool" && hook.name === "execute.before")).toHaveLength(1)
 
     // A historical namespace is never registered as a second Provider.
     for (const alias of ["devin-native", "antigravity-native"]) expect(host.providers.has(alias)).toBe(false)

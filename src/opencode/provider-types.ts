@@ -1,5 +1,6 @@
 import type { Acp, AcpJsonObject, InitializeResult, AcpEvents, AcpError, LoadSessionResult, McpServerEntry, PromptOutcome } from "../acp"
 import type { CatalogEvidence, CatalogBinaryStamp } from "../acp-session-core"
+import type { CrossOsEnv } from "../cross-os-platform"
 import type { CreationAppliedChannel } from "../continuation-provenance"
 import type { DetachedSubagentWatcherFactory } from "../core/detached-subagent-watcher"
 import type { HarnessSession, ObservedSessionClient } from "../core/harness-session"
@@ -246,6 +247,7 @@ export interface ServedDelegateCall {
 export interface NativeDelegationDriverOptions {
   readonly profile: HarnessProfile
   readonly cwd: string
+  readonly crossOsEnv?: CrossOsEnv
   readonly storage: NativeDelegationStore
   readonly spawnEngine: NativeSpawnEngine
   // Resolve artifact identity and enforcement coverage before spawning.
@@ -326,8 +328,6 @@ export type NativeChildInspection =
     readonly paused: boolean
     readonly creationApplied?: CreationAppliedChannel
     readonly pendingSwitch?: string
-    // Retained for callers that also consume inspection from the old driver.
-    readonly freebuffSession?: NonNullable<OwnedTrajectoryBinding["freebuffSession"]> & { readonly liveAttached: boolean }
     readonly correlation: {
       readonly childSessionID: string
       readonly foreignSessionID: string
@@ -348,6 +348,7 @@ export interface NativeDelegationDriver extends LanguageModelV3 {
   inFlightClaim(childSessionID: string): "admission" | "executing" | undefined
   preemptTurn?(childSessionID: string, options?: { readonly emitCancelFinish?: boolean }): Promise<void>
   observeAuthEpoch?(authEpoch: number): Promise<void> | void
+  refreshEnvironment?(): Promise<void>
   onAuthEpochAdvance?(listener: (harnessId: string, authEpoch: number) => void | Promise<void>): () => void
   ownsChild(childSessionID: string): boolean
   hasActiveForegroundSubagents?(childSessionID: string): boolean

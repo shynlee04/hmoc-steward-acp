@@ -2,18 +2,17 @@ name: ci
 
 on:
   push:
-    branches: [main, testing]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Fast deterministic 3-OS gate. Runs typecheck, structural boundary/link/quarantine
-# suites, secret scanning over `src`, baseline dependency alignment (`--deps-only`),
-# OS-scoped behavioral suites, and `npm pack --dry-run`. Behaviour UAT happens on a
-# real machine against the packed or published artifact. Publishing itself has
-# exactly one canonical path: .github/workflows/release-public.yml — this file
+# Deterministic 3-OS verification gate + sharded public behavioral suite.
+# Runs typecheck, structural boundary/link suites, secret scanning over `src`,
+# OS-scoped behavioral suites, packed payload checks, sharded public test
+# coverage (>80% of public test files), and `npm pack --dry-run`. This workflow
 # never publishes. Every GitHub expression stays outside `run:` blocks.
 jobs:
   verify:
@@ -33,9 +32,6 @@ jobs:
       - name: fast deterministic gate
         shell: bash
         run: bun run check:fast
-      - name: baseline dependency alignment
-        shell: bash
-        run: bun run check-baseline -- --deps-only
       - name: cross-OS, installer, fake-ACP, and journey suites (POSIX)
         if: runner.os != 'Windows'
         shell: bash
@@ -58,6 +54,77 @@ jobs:
       - name: install dependencies
         shell: bash
         run: bun install --frozen-lockfile
-      - name: release pipeline, public boundary, diagnostics, launch resolution, and packed payload suites
+      - name: launch resolution, installer envelope, secret scanner, and packed payload suites
         shell: bash
-        run: bun test test/release-pipeline.test.ts test/sync-public.test.ts test/release-gate-diagnostics.test.ts test/launch-resolution.test.ts test/release-packed-payload.test.ts
+        run: bun test test/launch-resolution.test.ts test/installer-envelope.test.ts test/secret-scanner.test.ts test/packed-payload-smoke.test.ts
+
+  test-shards:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.5
+      - name: install dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
+      - name: run balanced public behavioral test shard
+        shell: bash
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: "4"
+        run: |
+          set -euo pipefail
+          bun -e '
+            import { readdirSync, statSync } from "node:fs"
+            import { join, relative } from "node:path"
+            import { spawnSync } from "node:child_process"
+            import { FORBIDDEN_PUBLIC_REPO_RE } from "./test/support/public-manifest-contract.ts"
+
+            const root = process.cwd()
+            const shardIndex = Number(process.env.SHARD_INDEX ?? "0")
+            const shardCount = Number(process.env.SHARD_COUNT ?? "4")
+            if (!Number.isInteger(shardIndex) || !Number.isInteger(shardCount) || shardIndex < 0 || shardIndex >= shardCount) {
+              console.error(`invalid shard config: ${shardIndex}/${shardCount}`)
+              process.exit(2)
+            }
+
+            const files: Array<{ rel: string; size: number }> = []
+            const walk = (dir: string): void => {
+              for (const entry of readdirSync(dir, { withFileTypes: true })) {
+                const abs = join(dir, entry.name)
+                const rel = relative(root, abs).replaceAll("\\", "/")
+                if (entry.isDirectory()) {
+                  if (rel === "test/fixtures") continue
+                  walk(abs)
+                } else if (entry.name.endsWith(".test.ts") && !FORBIDDEN_PUBLIC_REPO_RE.test(rel)) {
+                  files.push({ rel, size: statSync(abs).size })
+                }
+              }
+            }
+            walk(join(root, "test"))
+            files.sort((a, b) => b.size - a.size || (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))
+
+            const buckets: Array<{ weight: number; items: string[] }> = Array.from({ length: shardCount }, () => ({ weight: 0, items: [] }))
+            for (const f of files) {
+              let best = 0
+              for (let i = 1; i < shardCount; i += 1) {
+                if (buckets[i]!.weight < buckets[best]!.weight) best = i
+              }
+              buckets[best]!.weight += f.size
+              buckets[best]!.items.push(f.rel)
+            }
+            const selected = buckets[shardIndex]!.items.sort()
+            console.log(`ci shard ${shardIndex + 1}/${shardCount}: running ${selected.length}/${files.length} public test files`)
+            if (files.length === 0 || selected.length === 0) {
+              console.error(`ci shard ${shardIndex + 1}/${shardCount}: empty test shard (selected=${selected.length}, total=${files.length})`)
+              process.exit(2)
+            }
+            const res = spawnSync(process.execPath, ["test", ...selected], { stdio: "inherit" })
+            if (res.error) throw res.error
+            process.exit(res.status ?? 1)
+          '

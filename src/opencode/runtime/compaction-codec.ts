@@ -209,6 +209,7 @@ export const buildCompactionSyncedResult = (input: {
   readonly foreignSessionID: string
   readonly pendingInputs: readonly { readonly id: string; readonly text: string }[]
   readonly contextLimit?: number
+  readonly cost?: { readonly amount: number; readonly currency: string }
   readonly tokens?: SessionCompactionResult["tokens"]
 }): SessionCompactionResult => ({
   summary: input.summary,
@@ -223,6 +224,7 @@ export const buildCompactionSyncedResult = (input: {
     },
     ...(input.pendingInputs.length > 0 ? { pendingInputs: [...input.pendingInputs] } : {}),
     ...(input.contextLimit === undefined ? {} : { contextLimit: input.contextLimit }),
+    ...(input.cost === undefined ? {} : { cost: input.cost }),
   },
   ...(input.tokens === undefined ? {} : { tokens: input.tokens }),
 })

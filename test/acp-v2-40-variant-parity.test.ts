@@ -185,12 +185,12 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
     expect(cliResult.agentInfo).toEqual({
       name: "github-copilot-acp",
       title: "GitHub Copilot",
-      version: "1.0.122",
+      version: "1.0.125",
     })
     expect(lsResult.agentInfo).toEqual({
       name: "copilot-language-server",
       title: "GitHub Copilot Language Server",
-      version: "1.578.0",
+      version: "1.580.1",
     })
 
     const cliModelFacet = cliResult.configOptions.find((opt) => opt.configId === "model")
@@ -512,15 +512,15 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
       argv: ["/Users/o/.local/bin/copilot-language-server", "--acp"],
       acpBinarySource: "home",
     })
+    // ACP-V2-45: default `cli` mode must NOT fall back to the language-server home entry.
     const posixFallback = resolveLaunch(githubCopilotProfile.launch, {}, "/work", posixEnv, {
       platform: "darwin",
       arch: "arm64",
       io: posixIo,
     })
     expect(posixFallback.outcome).toMatchObject({
-      kind: "resolved",
-      executable: "/Users/o/.local/bin/copilot-language-server",
-      acpBinarySource: "home",
+      kind: "failed",
+      reason: "missing",
     })
 
     // 2. When only ~/.local/bin/copilot exists, language-server variant must NOT misresolve ~/.local/bin/copilot.

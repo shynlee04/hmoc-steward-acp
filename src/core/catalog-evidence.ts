@@ -41,7 +41,7 @@ export type CatalogMetadataRow = {
   readonly key: string
   readonly label?: string
   readonly access?: string
-  // Upstream Freebuff catalog times are epoch-millisecond numbers.
+  // Catalog timestamps are epoch-millisecond numbers.
   readonly opensAt?: number
   readonly efforts?: readonly string[]
   readonly defaultEffort?: string
@@ -221,49 +221,11 @@ export const parseCatalogMetadata = (value: unknown): CatalogMetadata | undefine
   }
 }
 
-export const extractOptionCatalogMetadata = (option: ConfigOption | undefined): CatalogMetadata | undefined => {
-  if (option === undefined) return undefined
-  const meta = optionMetaOf(option)
-  if (meta === undefined || meta === null) return undefined
-  const candidate = meta["freebuff/catalog"]
-  return candidate === undefined ? undefined : parseCatalogMetadata(candidate)
-}
-
-// The catalog carrier travels on the standard top-level `_meta` of session
-// results, write responses and update frames. This extracts and strictly
-// validates it — a malformed carrier is absent evidence, never a guessed
-// catalog.
-export const extractCarrierCatalogMetadata = (meta: unknown): CatalogMetadata | undefined => {
-  const record = asPlainRecord(meta)
-  if (record === undefined) return undefined
-  const candidate = record["freebuff/catalog"]
-  return candidate === undefined ? undefined : parseCatalogMetadata(candidate)
-}
-
-// Model eligibility is `access:"open"` and (`opensAt` absent or `opensAt`
-// <= the SERVER-issued `issuedAt`) — the local clock is never consulted.
-export const catalogFacetFromMetadata = (catalog: CatalogMetadata): ForeignOptionCatalog => {
-  const eligible = catalog.rows.filter((row) => {
-    if (row.access !== "open") return false
-    if (row.opensAt === undefined) return true
-    return catalog.issuedAt !== undefined && row.opensAt <= catalog.issuedAt
-  })
-  return {
-    optionId: "model",
-    category: "model",
-    values: eligible.map((row) => row.key),
-    options: eligible.map((row) => ({ value: row.key, name: row.label ?? row.key })),
-    _meta: { "freebuff/catalog": catalog },
-  }
-}
-
 export const extractCatalogFacetEvidence = (option: ConfigOption | undefined): CatalogFacetEvidence | undefined => {
   if (option === undefined) return undefined
-  const catalog = extractOptionCatalogMetadata(option)
   return {
     choices: (option.options ?? []).map((choice) => choice.value).filter((value) => value.length > 0),
     ...(option.currentValue === undefined ? {} : { current: option.currentValue }),
-    ...(catalog === undefined ? {} : { catalog }),
   }
 }
 

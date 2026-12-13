@@ -19,7 +19,7 @@ import { createOAuthIntegrationController } from "../opencode/oauth-integration"
 import { createSessionOwnershipRegistry } from "../opencode/provider-adapter"
 import { createProviderSettingsStore, type ProviderSettingsStore } from "../opencode/provider-settings-store"
 import { admitOpenCodeHost, CANONICAL_HARNESS_ADAPTERS, canonicalSessionOpenerFor } from "../opencode/plugin"
-import { createAntigravityChildWatcher } from "../harnesses/antigravity/child-work"
+import { detachedChildWatcherFor } from "../harnesses/registry"
 import { dispatchHostPermissionEvent } from "../opencode/host-permission"
 import { createAccountLaunchCache } from "./account-launch-cache"
 import { clearInboxSteerSession, createInboxSteerState, handleInboxSteerEvent } from "./inbox-steering"
@@ -252,11 +252,11 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       })
       .catch(() => undefined)
   }
-  const agyOptionKey = activeProfiles.find((profile) => profile.id === "antigravity")?.options.bin
-  const effectiveAgyBin = (): string => {
-    const cached = settingsStore.cachedBinaryPath("antigravity")
+  const effectiveBinaryFor = (harnessId: string): string | undefined => {
+    const cached = settingsStore.cachedBinaryPath(harnessId)
     if (typeof cached === "string" && cached !== "") return cached
-    return acpBinary["antigravity"]?.path ?? resolveOptionsBin(setupOptions, "antigravity", agyOptionKey) ?? "agy"
+    const profile = candidateProfiles.find((entry) => entry.id === harnessId)
+    return acpBinary[harnessId]?.path ?? resolveOptionsBin(setupOptions, harnessId, profile?.options.bin) ?? profile?.launch.defaultCommand
   }
   const baseLaunchFor = (profile: HarnessProfile, explicitBin?: string | null): ConfiguredLaunch => {
     const settingsBin = explicitBin !== undefined ? explicitBin : settingsStore.cachedBinaryPath(profile.id)
@@ -275,7 +275,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     settingsStore,
     accountsRootFor: (harnessId) => oauthController.accountsRootFor(harnessId),
     baseLaunchFor,
-    effectiveAgyBin,
+    effectiveBinaryFor,
     resolvedConnectEnv: (harnessId, accountId) =>
       collidedProfiles.has(harnessId) ? undefined : integrationBridge?.resolvedAccountEnv(harnessId, accountId),
   })
@@ -500,10 +500,15 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     const spawnEngine: Parameters<typeof registerHarnessDelegation>[0]["spawnEngine"] = async (input) =>
       prepareEngine(input).spawn()
     const openSession = canonicalSessionOpenerFor(profile.id, prepareEngine)
+    const detachedChildWatcher = detachedChildWatcherFor(profile.id, {
+      accountDirFor: (accountId) => accountLaunchCache.accountDirFor(profile.id, accountId),
+      extraArgsFor: (accountId) => configuredLaunchFor(profile, undefined, accountId).extraArgs,
+    })
     const registration = await registerHarnessDelegation({
       ctx,
       pluginId: PLUGIN_ID,
       profile,
+      crossOsEnv: osEnv,
       spawnEngine,
       prepareEngine,
       ...(openSession === undefined ? {} : { openSession }),
@@ -513,22 +518,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
           acpBinary[profile.id],
           hostCapabilities.kind === "admitted",
         ),
-      ...(profile.id === "antigravity"
-        ? {
-            detachedChildWatcher: (opts) => {
-              const pinnedGeminiHome =
-                opts.accountId !== undefined
-                  ? accountLaunchCache.accountDirFor("antigravity", opts.accountId)
-                  : undefined
-              const pinnedArgv = configuredLaunchFor(profile, undefined, opts.accountId).extraArgs
-              return createAntigravityChildWatcher({
-                ...opts,
-                geminiHome: () => pinnedGeminiHome,
-                ...(pinnedArgv === undefined ? {} : { argv: () => pinnedArgv }),
-              })
-            },
-          }
-        : {}),
+      ...(detachedChildWatcher === undefined ? {} : { detachedChildWatcher }),
       permissionBridge,
       granularDenyStore,
       listHostMcpServers,
@@ -552,6 +542,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       },
       registerPromptHook: false,
       registerForkHook: false,
+      registerSubagentHook: false,
       forkParents,
       catalog: {
         ...(startupCatalog[profile.id] === undefined ? {} : { seed: startupCatalog[profile.id] }),
@@ -652,7 +643,12 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       message: detail,
     })
   }
-  registrations.push(await ctx.tool.hook("execute.before", nativeBuiltinSelectionGuard(activeProfiles)))
+  const guardBuiltinSelection = nativeBuiltinSelectionGuard(activeProfiles)
+  registrations.push(await ctx.tool.hook("execute.before", (event) => {
+    guardBuiltinSelection(event)
+    for (const [, { registration }] of providerRegistrations.entries()) registration.assertSubagentAllowed?.(event)
+    for (const [, { registration }] of providerRegistrations.entries()) registration.observeSubagentBefore(event)
+  }))
   // permission.hook is a required admission contract (see host-compatibility):
   // without the evaluate rewrite, forced asks silently degrade to host rules.
   // Registration failure therefore refuses setup instead of disarming.
@@ -684,13 +680,23 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     acpBinary,
     resolveBinaryFor: (profile, explicitBin) =>
       resolveAcpBinary(profile.launch, baseLaunchFor(profile, explicitBin), ctx.location.directory, launchEnv),
-    resolveDetectedFor: (profile) => resolveDetectedBinaryPath(profile.launch, ctx.location.directory, launchEnv),
+    resolveDetectedFor: (profile) => resolveDetectedBinaryPath(
+      profile.launch,
+      ctx.location.directory,
+      launchEnv,
+      undefined,
+      resolveLiveRuntimeVariant(profile.id) ?? defaultRuntimeVariantFor(profile.id),
+    ),
     resolveBridgeFor: (profile, override) => override ?? resolveOptionsBridgeMode(setupOptions, profile.id),
     resolveRuntimeVariantFor: (profile, override) => override ?? resolveLiveRuntimeVariant(profile.id) ?? defaultRuntimeVariantFor(profile.id),
     resolveAuthEpoch: (harnessId) => liveAuthEpoch[harnessId] ?? 0,
-    onCatalogInvalidate: async (harnessId) => {
+    onCatalogInvalidate: async (harnessId, reason) => {
       const registered = providerRegistrations.byHarness(harnessId)
-      await registered?.registration.invalidateCatalog()
+      if (reason === "environment") {
+        delete startupCatalog[harnessId]
+        await registered?.registration.driver.refreshEnvironment?.()
+      }
+      await registered?.registration.invalidateCatalog(reason)
     },
     onProviderReload: async () => {
       if (typeof ctx.provider?.reload === "function") await ctx.provider.reload()

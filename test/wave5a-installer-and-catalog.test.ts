@@ -26,6 +26,8 @@ import type { CatalogPublishScope } from "../src/delegation/catalog-publish"
 import { devinProfile } from "../src/harness-profile"
 import { INSTALLER_TIMEOUT_MS, LOCAL_BUILD_TIMEOUT_MS } from "./support/timeouts"
 
+const ROOT = fileURLToPath(new URL("..", import.meta.url))
+const IS_PRIVATE_CHECKOUT = existsSync(join(ROOT, ".publicignore"))
 const INSTALLER = fileURLToPath(new URL("../bin/hmoc-steward-acp.mjs", import.meta.url))
 const LOCAL_BUILD = fileURLToPath(new URL("../scripts/local-build.mjs", import.meta.url))
 const SPEC = "hmoc-steward-acp"
@@ -205,7 +207,7 @@ test("installer keeps comments on surviving lines and the outer trailing comma",
   expect(readFileSync(fixture.config, "utf8")).toBe(converged)
 }, INSTALLER_TIMEOUT_MS)
 
-test("local-build check reads a commented config that has no node_modules beside it", () => {
+test.skipIf(!IS_PRIVATE_CHECKOUT)("local-build check reads a commented config that has no node_modules beside it", () => {
   const root = scratch("local-build-isolated")
   const checkout = join(root, "checkout")
   mkdirSync(checkout, { recursive: true })

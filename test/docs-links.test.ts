@@ -13,7 +13,7 @@ import {
   PUBLIC_REPO_REQUIRED_SCRIPTS,
   PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR,
   PUBLIC_REPO_REQUIRED_WORKFLOWS,
-} from "../scripts/verify-release-readback"
+} from "./support/public-manifest-contract"
 import { parseSetupOptions } from "../src/project-options"
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url))

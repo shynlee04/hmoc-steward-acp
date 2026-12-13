@@ -820,7 +820,6 @@ describe("ACP-V2-28 C-1: Protected-tail bounded cold seeding (seed-budget.ts & s
             },
           }),
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async (_sid, content) => {
             const text = typeof content === "string" ? content : content.map((c) => ("text" in c ? c.text : "")).join("")
             promptsSent.push(text)
@@ -967,7 +966,6 @@ describe("ACP-V2-28 C-1: Protected-tail bounded cold seeding (seed-budget.ts & s
             }
           },
           loadSession: async () => ({}),
-          listSessions: async () => ({ sessions: [] }),
           prompt: async (sid, content) => {
             const text = typeof content === "string" ? content : content.map((c) => ("text" in c ? c.text : "")).join("")
             promptsSent.push(text)

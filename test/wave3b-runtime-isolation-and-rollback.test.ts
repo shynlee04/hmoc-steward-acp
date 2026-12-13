@@ -92,7 +92,6 @@ const makeHarnessSession = (input: {
     get alive() { return input.isAlive?.() ?? true },
     newSession: async () => { input.onNewSession?.(); return { sessionId: nextId(), modes, configOptions: input.configOptions.map(toCanonicalOption) } },
     loadSession: async (sessionId) => { input.onLoadSession?.(sessionId); return { sessionId, modes, configOptions: input.configOptions.map(toCanonicalOption) } },
-    listSessions: async () => ({ sessions: [] }),
     prompt: async (sessionId) => { input.onPrompt?.(sessionId); return { stopReason: "end_turn" as const, text: "ok", thoughts: "" } },
     setConfigOption: async (_sid, configId, value) => (input.setConfigOption === undefined ? {} : input.setConfigOption(configId, value)),
     setMode: async () => ({}),

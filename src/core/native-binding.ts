@@ -4,7 +4,6 @@ import type { FrozenAppliedReceipts, ServingWitnessRecord } from "../continuatio
 import type { StoredSlotSource } from "../continuation-provenance"
 import type { ArtifactDependencyIdentity, ArtifactIdentity } from "../cross-os-platform"
 import { asPlainRecord as bindingRecord } from "../protocol/plain-record"
-import type { FreebuffSessionObservation } from "../wire-dialect-core"
 
 // The durable child binding document (ADR-008): one JSON value at
 // `bindings/<childSessionID>` — or `root-bindings/<sessionID>` for a
@@ -98,6 +97,7 @@ export type OwnedTrajectoryBindingDocument<Grant, ScopePolicy, HarnessPin> = {
   // sent row, so a lost marker re-delivers once and a matched marker never
   // repeats.
   readonly operator?: { readonly text: string; readonly digest: string }
+  readonly roleSystemText?: string
   readonly operatorDelivery?: { readonly digest: string }
   // NBR-11: minted once at binding creation when the driver's `bridge` opt-in
   // was on, frozen thereafter — the toggle can never add one to an existing
@@ -153,10 +153,6 @@ export type OwnedTrajectoryBindingDocument<Grant, ScopePolicy, HarnessPin> = {
   // acknowledgment or a catalog current. A harness whose dialect reports no
   // witness keeps it absent.
   readonly servingWitness?: ServingWitnessRecord
-  // FB-03/F: the last `freebuff/session` observation the worker emitted for
-  // this foreign session. Observation only — never a live-entitlement,
-  // billing or quota claim.
-  readonly freebuffSession?: FreebuffSessionObservation
   // MH-27: the role-intent policy this trajectory was admitted under. A
   // later admission read may only reconfirm it (its own denied classes must
   // stay a subset) or refuse — never reset, widen or re-scope the bound
@@ -222,40 +218,6 @@ const bindingNumber = (value: unknown): number | undefined =>
 
 const nonEmptyTextArray = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((entry) => typeof entry === "string" && entry.length > 0)
-
-const FREEBUFF_SESSION_FACTS_STATUSES: ReadonlySet<string> = new Set([
-  "none", "active", "ended", "superseded", "country_blocked", "model_locked", "model_unavailable", "banned",
-  "ip_capped", "rate_limited", "spend_limited", "purchase_claim_released", "purchase_in_use",
-  "purchase_capacity", "premium_slot_taken",
-])
-
-const isFreebuffInstant = (value: unknown): value is string =>
-  typeof value === "string" && value !== "" && !Number.isNaN(Date.parse(value))
-
-const parseFreebuffSessionObservation = (value: unknown): FreebuffSessionObservation | undefined => {
-  const record = bindingRecord(value)
-  if (record === undefined) return undefined
-  const instanceId = bindingText(record.instanceId)
-  const status = bindingText(record.status)
-  const observedAt = bindingText(record.observedAt)
-  if (instanceId === undefined || status === undefined || !FREEBUFF_SESSION_FACTS_STATUSES.has(status)) return undefined
-  if (observedAt === undefined || !isFreebuffInstant(observedAt)) return undefined
-  const model = record.model === undefined ? undefined : typeof record.model === "string" ? record.model : null
-  if (model === null) return undefined
-  if (record.admittedAt !== undefined && !isFreebuffInstant(record.admittedAt)) return undefined
-  if (record.expiresAt !== undefined && !isFreebuffInstant(record.expiresAt)) return undefined
-  const remainingMs = record.remainingMs === undefined ? undefined : bindingNumber(record.remainingMs)
-  if (record.remainingMs !== undefined && remainingMs === undefined) return undefined
-  return {
-    instanceId,
-    status,
-    ...(model === undefined ? {} : { model }),
-    ...(isFreebuffInstant(record.admittedAt) ? { admittedAt: record.admittedAt } : {}),
-    ...(isFreebuffInstant(record.expiresAt) ? { expiresAt: record.expiresAt } : {}),
-    ...(remainingMs === undefined ? {} : { remainingMs }),
-    observedAt,
-  }
-}
 
 // The durable pin's identity decode — the same measured `ArtifactIdentity`
 // shape `readArtifactIdentity` produces. A malformed present pin is corrupt,
@@ -433,6 +395,10 @@ export const createSessionBindingReader = <Grant, ScopePolicy, HarnessPin, Forei
     roleDelivery = { agent, digest: markerDigest }
   }
   let operator: OwnedTrajectoryBindingDocument<Grant, ScopePolicy, HarnessPin>["operator"]
+  const roleSystemText = record.roleSystemText
+  if (roleSystemText !== undefined && (typeof roleSystemText !== "string" || roleSystemText.trim() === "")) {
+    return { kind: "corrupt" }
+  }
   if (record.operator !== undefined) {
     const section = bindingRecord(record.operator)
     const text = section === undefined ? undefined : bindingText(section.text)
@@ -552,10 +518,11 @@ export const createSessionBindingReader = <Grant, ScopePolicy, HarnessPin, Forei
   const decodedWitness = decodeServingWitness(record.servingWitness, isCanonicalIsoTimestamp)
   if (!decodedWitness.ok) return { kind: "corrupt" }
   const servingWitness = decodedWitness.value
-  let freebuffSession: FreebuffSessionObservation | undefined
-  if (record.freebuffSession !== undefined) {
-    freebuffSession = parseFreebuffSessionObservation(record.freebuffSession)
-    if (freebuffSession === undefined) return { kind: "corrupt" }
+  // Historical pre-quarantine saved binding rows may carry an obsolete
+  // `freebuffSession` object; tolerate it on read without hydrating active
+  // runtime carriers while rejecting non-object corruption.
+  if (record.freebuffSession !== undefined && bindingRecord(record.freebuffSession) === undefined) {
+    return { kind: "corrupt" }
   }
   let scopePolicy: ScopePolicy | undefined
   if (record.scopePolicy !== undefined) {
@@ -715,6 +682,7 @@ export const createSessionBindingReader = <Grant, ScopePolicy, HarnessPin, Forei
     ...(catchUpRows === undefined ? {} : { catchUpRows }),
     ...(roleDelivery === undefined ? {} : { roleDelivery }),
     ...(operator === undefined ? {} : { operator }),
+    ...(roleSystemText === undefined ? {} : { roleSystemText }),
     ...(operatorDelivery === undefined ? {} : { operatorDelivery }),
     ...(bridge === undefined ? {} : { bridge }),
     ...(creationCatalog === undefined ? {} : { creationCatalog }),
@@ -731,7 +699,6 @@ export const createSessionBindingReader = <Grant, ScopePolicy, HarnessPin, Forei
     ...(creationRefusal === undefined ? {} : { creationRefusal }),
     ...(creationAdmission === undefined ? {} : { creationAdmission }),
     ...(servingWitness === undefined ? {} : { servingWitness }),
-    ...(freebuffSession === undefined ? {} : { freebuffSession }),
     ...(scopePolicy === undefined ? {} : { scopePolicy }),
     ...(harnessPolicy === undefined ? {} : { harnessPolicy }),
     ...(switchPredecessor === undefined ? {} : { switchPredecessor }),

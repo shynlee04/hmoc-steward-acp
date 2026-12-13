@@ -47,7 +47,23 @@ const persistEvidenceRow = async (runtime: ProviderRuntime, row: CatalogEvidence
     // ND-42: usage telemetry repeats a bound fact every turn — only a
     // genuinely new or changed bound earns a tail slot, so per-turn
     // frames can never flood the bounded tail or evict catalog rows.
-    if (row.source === "usage_update" && unchangedContextLimitObservation(row, prior)) return
+    const usageLimit = row.source === "usage_update" ? row.contextLimit : undefined
+    if (usageLimit !== undefined && prev !== undefined && unchangedContextLimitObservation(row, prior)) {
+      if (runtime.publishedContextLimits.getFor(row.accountId, usageLimit.model) !== usageLimit.tokens) {
+        try {
+          await runtime.options.onCatalogObservation?.(prev)
+          runtime.publishedContextLimits.setFor(row.accountId, usageLimit.model, usageLimit.tokens)
+        } catch (error) {
+          journal(runtime, {
+            event: "catalog-evidence",
+            outcome: "publish-failed",
+            key: runtime.evidenceKey,
+            message: error instanceof Error ? error.message : String(error),
+          })
+        }
+      }
+      return
+    }
     const updates = [...prior, row].slice(-EVIDENCE_TAIL)
     // Same-scope refresh (MH-28 S-2/P-5): the document's catalog
     // arrays always describe the freshest observation in the tail
@@ -156,6 +172,7 @@ const persistEvidenceRow = async (runtime: ProviderRuntime, row: CatalogEvidence
     // inside the same serialized order the evidence was written in.
     try {
       await runtime.options.onCatalogObservation?.(doc)
+      if (usageLimit !== undefined) runtime.publishedContextLimits.setFor(row.accountId, usageLimit.model, usageLimit.tokens)
     } catch (error) {
       journal(runtime, {
         event: "catalog-evidence",

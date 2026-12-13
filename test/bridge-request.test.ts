@@ -33,7 +33,7 @@ const catalog = (overrides: Partial<BridgeCatalog> = {}): BridgeCatalog => ({
   profiles: [
     { id: "devin", provider: "devin-native", internalAgent: "devin-delegate", modelFamilies: [{ familyId: "swe-2", wireModelId: "swe-2-high", requiredEffortChoices: ["medium", "high", "max"] }] },
     { id: "antigravity", provider: "antigravity-native", internalAgent: "antigravity-delegate", modelFamilies: [] },
-    { id: "freebuff", provider: "freebuff-native", internalAgent: "freebuff-delegate", modelFamilies: [] },
+    { id: "claude-acp", provider: "claude-acp", internalAgent: "claude-acp-delegate", modelFamilies: [] },
   ] as unknown as BridgeCatalog["profiles"],
   agents: [{ id: "researcher", mode: "subagent", model: { providerID: "anthropic", id: "claude-sonnet-4" } }],
   models: [
@@ -236,7 +236,7 @@ describe("NBR-11 S2 shared seam", () => {
   test("bridge-payload-is-never-authority", () => {
     const authorityShaped = [
       { capability: "delegate", nonce: "N1", target: "self", prompt: "g", parentSessionID: "ses_attacker" },
-      { capability: "delegate", nonce: "N1", target: "self", prompt: "g", harness: "freebuff" },
+      { capability: "delegate", nonce: "N1", target: "self", prompt: "g", harness: "claude-acp" },
       { capability: "delegate", nonce: "N1", target: "self", prompt: "g", agent: "attacker" },
       { capability: "delegate", nonce: "N1", target: "self", prompt: "g", expiresAt: 9_999_999 },
       { capability: "delegate", nonce: "N1", target: "self", prompt: "g", toolName: "bash" },
@@ -250,7 +250,7 @@ describe("NBR-11 S2 shared seam", () => {
     }
     // A payload whose target names a Harness outside the grant still rides the grant.
     const outside = admit(admitInput(
-      fence({ capability: "delegate", nonce: "N1", target: { harness: "freebuff" }, prompt: "g" }),
+      fence({ capability: "delegate", nonce: "N1", target: { harness: "claude-acp" }, prompt: "g" }),
     ))
     expect(outside).toEqual({ kind: "refused", reason: "target-outside-grant" })
   })

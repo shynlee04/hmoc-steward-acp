@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { LanguageModelV3CallOptions, LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { readArtifactIdentity, realPathOf } from "../src/cross-os-platform"
@@ -51,8 +51,17 @@ const writeClaudeFakeBin = (filePath: string, logPath: string, tag: string): str
     `process.env.FAKE_ACP_LOG = ${JSON.stringify(logPath)}`,
     `await import(${JSON.stringify(pathToFileURL(FAKE_BIN).href)})`,
   ].join("\n")
+  mkdirSync(dirname(filePath), { recursive: true })
   writeFileSync(filePath, body, { mode: 0o755 })
   chmodSync(filePath, 0o755)
+  // Realistic installed-package layout: the executable is the manifest bin
+  // entry of @agentclientprotocol/claude-agent-acp at the declared version.
+  const packageRoot = join(dirname(filePath), "..")
+  writeFileSync(join(packageRoot, "package.json"), JSON.stringify({
+    name: "@agentclientprotocol/claude-agent-acp",
+    version: "0.117.1",
+    bin: { "claude-agent-acp": "dist/index.js" },
+  }))
   return readArtifactIdentity(realPathOf(filePath)).sha256
 }
 
@@ -157,14 +166,20 @@ const invokeRpc = async (
 describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs scoping", () => {
   test("buildProductionFsTakeoverEvidence stamps qualified claude-acp provenance and fails closed on unqualified, unadmitted, missing, null, unidentified, or packageRunnerFallback provenance", () => {
     const dir = makeTempDir("acp-v2-37-evidence-")
-    const bin = join(dir, "claude-acp-bin")
+    const bin = join(dir, "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
+    mkdirSync(dirname(bin), { recursive: true })
     writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    writeFileSync(join(dir, "node_modules/@agentclientprotocol/claude-agent-acp/package.json"), JSON.stringify({
+      name: "@agentclientprotocol/claude-agent-acp",
+      version: "0.117.1",
+      bin: { "claude-agent-acp": "dist/index.js" },
+    }))
     const resolved = realPathOf(bin)
     const identity = readArtifactIdentity(resolved)
 
     const validProvenance: AcpBinaryProvenance = {
       path: resolved,
-      version: "0.115.1",
+      version: "0.117.1",
       source: "options",
       identity,
     }
@@ -184,7 +199,7 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
       harness: "claude-acp",
       acpBinary: {
         path: resolved,
-        version: "0.115.1",
+        version: "0.117.1",
         identity,
       },
       readTextFile: true,
@@ -213,8 +228,8 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
     const dir = realPathOf(makeTempDir("acp-v2-37-prod-"))
     const logA = join(dir, "wire-a.ndjson")
     const logB = join(dir, "wire-b.ndjson")
-    const binA = join(dir, "claude-agent-acp-a")
-    const binB = join(dir, "claude-agent-acp-b")
+    const binA = join(dir, "a/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
+    const binB = join(dir, "b/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
     writeClaudeFakeBin(binA, logA, "v1")
     writeClaudeFakeBin(binB, logB, "v2")
 
@@ -522,7 +537,7 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
   test("client-fs never falsely claims denyInterception for shell, grep, webfetch, or explore (* / subagent) hard denies", async () => {
     const dir = realPathOf(makeTempDir("acp-v2-37-deny-scope-"))
     const log = join(dir, "wire-deny.ndjson")
-    const bin = join(dir, "claude-acp-bin")
+    const bin = join(dir, "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
     writeClaudeFakeBin(bin, log, "deny-check")
     const provenance: AcpBinaryProvenance = {
       path: realPathOf(bin),

@@ -10,8 +10,8 @@ import {
   normalizeSteerSelection,
   shouldQueueSteer,
 } from "../opencode/provider-adapter"
-import type { NativeDelegationDriver, NativeForeignCoverage, NativePermissionBridge, NativePrepareEngine, NativeSpawnEngine, OpenCodeSubagentPort, OpenHarnessSession, SessionOwnershipRegistry } from "../opencode/provider-adapter"
-import { authorizeAndObserveSubagentToolCall, nativeBuiltinSelectionGuard, type SelectionObserver } from "./builtin-subagent-guard"
+import type { NativeDelegationDriver, NativeDelegationDriverOptions, NativeForeignCoverage, NativePermissionBridge, NativePrepareEngine, NativeSpawnEngine, OpenCodeSubagentPort, OpenHarnessSession, SessionOwnershipRegistry } from "../opencode/provider-adapter"
+import { nativeBuiltinSelectionGuard, type SelectionObserver } from "./builtin-subagent-guard"
 import { createDispatchCell } from "./dispatch-cell"
 import type { DispatchCellDeps, ProviderDispatchCell } from "./dispatch-cell"
 import { createCatalogPublisher } from "./catalog-publish"
@@ -214,6 +214,8 @@ export interface HarnessRegistration {
   readonly foreignChildren: NativeForeignChildrenPort
   readonly observeCatalog: CatalogPublisher["observe"]
   readonly invalidateCatalog: CatalogPublisher["invalidate"]
+  readonly assertSubagentAllowed?: (event: { readonly tool: string; readonly input: unknown }) => void
+  readonly observeSubagentBefore: (event: { readonly tool: string; readonly input: unknown }) => void
   readonly observeSelectionEvent: (event: unknown) => void
   /** Every provider/agent/catalog drift observed by this registration generation. */
   readonly drift: readonly RegistrationDrift[]
@@ -356,6 +358,7 @@ export interface NativeRegistrationDeps {
   readonly ctx: PluginContext
   readonly pluginId: string
   readonly profile: HarnessProfile
+  readonly crossOsEnv?: NativeDelegationDriverOptions["crossOsEnv"]
   readonly spawnEngine: NativeSpawnEngine
   readonly prepareEngine?: NativePrepareEngine
   readonly openSession?: OpenHarnessSession
@@ -371,6 +374,7 @@ export interface NativeRegistrationDeps {
   readonly bridge?: boolean | "same-provider" | "same-provider-auto"
   readonly subagentPort?: OpenCodeSubagentPort
   readonly registerSelectionObserver?: (harness: string, observer: SelectionObserver) => () => void
+  readonly registerSubagentHook?: boolean
   readonly ownershipRegistry?: SessionOwnershipRegistry
   readonly resolveBridge?: () => boolean | "same-provider" | "same-provider-auto"
   readonly resolveEnabled?: () => boolean
@@ -417,6 +421,19 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
       : undefined,
   })
   const isEnabled = (): boolean => deps.resolveEnabled?.() ?? true
+  const assertSubagentAllowed: NonNullable<HarnessRegistration["assertSubagentAllowed"]> = (event) => {
+    if (event.tool !== "subagent" || isEnabled()) return
+    const input = asPlainRecord(event.input)
+    const model = input?.model
+    if (input?.agent === profile.internalAgent || model === profile.provider || (typeof model === "string" && model.startsWith(`${profile.provider}/`))) {
+      throw new Error(`subagent: Provider "${profile.provider}" (${profile.id}) is disabled in Hivemind Steward settings.`)
+    }
+  }
+  const observeSubagentBefore: HarnessRegistration["observeSubagentBefore"] = (event) => {
+    if (event.tool !== "subagent") return
+    assertSubagentAllowed(event)
+    selectionObserver.observeSubagentBefore(event)
+  }
   const catalogPublisher = createCatalogPublisher({
     profile,
     ...(deps.catalog === undefined ? {} : { catalog: deps.catalog }),
@@ -491,6 +508,7 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
   const driverOptions: Parameters<typeof createNativeDelegationDriver>[0] = {
     profile,
     cwd: ctx.location.directory,
+    ...(deps.crossOsEnv === undefined ? {} : { crossOsEnv: deps.crossOsEnv }),
     // Host storage is shared across plugins: stamp the driver's auth-state and
     // binding writes with this plugin's lock scope so `recordAuthState` and the
     // composition root serialize on the same scope.
@@ -635,26 +653,10 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
       await track(ctx.session.hook("compaction", buildSessionCompactionHook({ ctx, pluginId, profile, cell, driver }), { providerID: profile.provider })),
       ...(deps.registerPromptHook === false ? [] : [await track(ctx.session.hook("prompt", (event) => handleChildSteerPrompt(ctx, event, [{ profile, cell, driver }], deps.ownershipRegistry)))]),
       ...(deps.registerForkHook === false ? [] : [await track(ctx.session.hook("fork", (event) => { if (typeof event?.sessionID === "string" && event.sessionID.length > 0) deps.forkParents?.delete(event.sessionID) }))]),
-      await track(ctx.tool.hook("execute.before", async (event) => {
-        if (event.tool === "subagent") {
-          const rec = asPlainRecord(event.input)
-          const agent = typeof rec?.agent === "string" ? rec.agent : ""
-          const model = typeof rec?.model === "string" ? rec.model : undefined
-          const childSessionID = typeof rec?.sessionID === "string" ? rec.sessionID : undefined
-          if (!isEnabled() && (agent === profile.internalAgent || model === profile.provider || model?.startsWith(`${profile.provider}/`))) {
-            throw new Error(`subagent: Provider "${profile.provider}" (${profile.id}) is disabled in Hivemind Steward settings.`)
-          }
-          await authorizeAndObserveSubagentToolCall({
-            guard: nativeBuiltinSelectionGuard(),
-            observers: [selectionObserver.observeSubagentBefore],
-            sessionID: typeof event.sessionID === "string" ? event.sessionID : "",
-            callID: typeof event.id === "string" ? event.id : "",
-            args: { agent, ...(model === undefined ? {} : { model }), ...(childSessionID === undefined ? {} : { sessionID: childSessionID }) },
-          })
-          return
-        }
-        selectionObserver.observeSubagentBefore(event)
-      })),
+      ...(deps.registerSubagentHook === false ? [] : [await track(ctx.tool.hook("execute.before", (event) => {
+        nativeBuiltinSelectionGuard()(event)
+        observeSubagentBefore(event)
+      }))]),
       ...(deps.registerSelectionObserver === undefined ? [] : [(() => {
         const unregister = deps.registerSelectionObserver(profile.id, selectionObserver.observeSubagentBefore)
         const disposable = { dispose: async () => unregister() }
@@ -670,6 +672,8 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
       foreignChildren,
       observeCatalog: catalogPublisher.observe,
       invalidateCatalog: catalogPublisher.invalidate,
+      assertSubagentAllowed,
+      observeSubagentBefore,
       observeSelectionEvent: selectionObserver.observeHostEvent,
       drift,
       disposables,

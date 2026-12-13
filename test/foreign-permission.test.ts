@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test"
-import { homedir } from "node:os"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   FOREIGN_ASK_TOKEN_META,
   createForeignPermissionMediator,
   decideStagedScope,
+  foreignAskRegistryFor,
   type ForeignAskStage,
   type ForeignPermissionEvaluation,
   type ForeignPermissionOp,
@@ -35,6 +37,30 @@ describe("MH-45 broker: the foreign-permission evaluate hook answers only verifi
     effect: "ask",
     ...(token === undefined ? {} : { metadata: { [FOREIGN_ASK_TOKEN_META]: token } }),
     ...overrides,
+  })
+
+  test("a reloaded workspace can evaluate a staged ask through an equivalent directory name", () => {
+    const root = mkdtempSync(join(tmpdir(), "foreign-ask-workspace-"))
+    try {
+      const workspace = join(root, "workspace")
+      const alias = join(root, "alias")
+      mkdirSync(workspace)
+      symlinkSync(workspace, alias, "junction")
+      const parent = createForeignPermissionMediator({ cwd: workspace, registry: foreignAskRegistryFor(workspace) })
+      const reloaded = createForeignPermissionMediator({ cwd: alias, registry: foreignAskRegistryFor(`${alias}/./`) })
+      const staged = stage({ resources: [join(workspace, "src", "fixture.ts")] })
+      const token = parent.stage(staged)
+      try {
+        const evaluation = evaluationFor(staged, token)
+        reloaded.evaluate(evaluation)
+        expect(reloaded.evaluateWitnessed(token)).toBe(true)
+      } finally {
+        parent.unstage(token)
+      }
+      expect(foreignAskRegistryFor(root)).not.toBe(foreignAskRegistryFor(workspace))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test("an evaluation without a token, with an unknown token, or after unstage stays ask", () => {
@@ -176,6 +202,52 @@ describe("MH-45 broker: the foreign-permission evaluate hook answers only verifi
       mediator.evaluate(evaluation)
       expect(evaluation.effect).toBe("ask")
     }
+  })
+
+  test("Windows AppData state remains protected under a blanket host allow", () => {
+    const mediator = createForeignPermissionMediator({ cwd: "C:\\work", platform: "win32" })
+    for (const area of ["Roaming", "Local"]) {
+      for (const stateDirectory of ["OpenCode", "hivemind-steward-oc-devin"]) {
+        const root = `C:\\Users\\Example User\\AppData\\${area}\\${stateDirectory}`
+        for (const resource of [root, `${root}\\state.json`]) {
+          const staged = stage({
+            action: "read",
+            resources: [resource],
+            op: "read",
+            rules: [{ action: "*", resource: "*", effect: "allow" }],
+          })
+          const evaluation = evaluationFor(staged, mediator.stage(staged), { effect: "allow" })
+          mediator.evaluate(evaluation)
+          expect(evaluation.effect).toBe("ask")
+        }
+      }
+    }
+  })
+
+  test("quoted and nested shell operands honor the protected anchor before a blanket allow", () => {
+    const mediator = createForeignPermissionMediator({ cwd, platform: "linux" })
+    const decide = (command: string) => {
+      const staged = stage({
+        action: "shell",
+        resources: [command],
+        op: "other",
+        rules: [{ action: "*", resource: "*", effect: "allow" }],
+      })
+      const evaluation = evaluationFor(staged, mediator.stage(staged), { effect: "allow" })
+      mediator.evaluate(evaluation)
+      return evaluation.effect
+    }
+    for (const command of [
+      "sh -c 'printf %s .env'",
+      "sh -c 'printf %s ~/.ssh/fixture'",
+      "printf %s `printf %s .env`",
+      "python -c \"print('.env')\"",
+      String.raw`sh -c "printf %s \".env\""`,
+      "printf %s '~/Library/Application Support/opencode/config.json'",
+    ]) {
+      expect(decide(command)).toBe("ask")
+    }
+    expect(decide("sh -c 'printf %s ./docs/example.txt'")).toBe("allow")
   })
 
   test("a staged host deny is attributed to the host rule while protected anchors default to ask (CS-DBG-01 / ADR-18A)", () => {

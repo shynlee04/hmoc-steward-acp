@@ -37,9 +37,6 @@ import { TERMINAL_FAILURE_CLASSES } from "./wire-dialect"
 import type { FailureClass, SessionVendorCatalog } from "./wire-dialect"
 import type { HarnessProfile } from "./harness-profile"
 import {
-  catalogFacetFromMetadata,
-  extractCarrierCatalogMetadata,
-  extractOptionCatalogMetadata,
   optionMetaOf,
 } from "./core/catalog-evidence"
 import type { ForeignOptionCatalog } from "./core/catalog-evidence"
@@ -146,15 +143,8 @@ const projectCatalog = (
   modes: NewSessionResult["modes"] | undefined,
   profile: EffortProfile | undefined,
   previous: ForeignSessionCatalog | undefined,
-  carrierMeta?: unknown,
   vendorCatalog?: SessionVendorCatalog,
 ): ForeignSessionCatalog => {
-  // The standard `_meta["freebuff/catalog"]` carrier on the containing
-  // response/update is catalog evidence in its own right: it synthesizes
-  // the model facet when `configOptions` omits one, and folds onto the
-  // facet's `_meta` when the option exists but the vendor left the catalog
-  // at top level (FB-03/E).
-  const carrierCatalog = extractCarrierCatalogMetadata(carrierMeta)
   const modelFacet = findCatalogFacet(configOptions, "model", profile)
   const effortFacet = findCatalogFacet(configOptions, "effort", profile)
   const modeFacet = findCatalogFacet(configOptions, "mode", profile)
@@ -188,16 +178,7 @@ const projectCatalog = (
           : (modeFacet?.options ?? []).map((choice) => choice.value).filter((value) => value.length > 0),
     }
   }
-  let model: ForeignOptionCatalog | undefined
-  if (modelFacet !== undefined) {
-    const projected = optionCatalogOf(modelFacet)
-    model =
-      carrierCatalog === undefined || extractOptionCatalogMetadata(modelFacet) !== undefined
-        ? projected
-        : { ...projected, _meta: { ...(projected._meta ?? {}), "freebuff/catalog": carrierCatalog } }
-  } else if (carrierCatalog !== undefined) {
-    model = catalogFacetFromMetadata(carrierCatalog)
-  }
+  const model: ForeignOptionCatalog | undefined = modelFacet === undefined ? undefined : optionCatalogOf(modelFacet)
   const resolvedVendorCatalog = vendorCatalog ?? previous?.vendorCatalog
   return {
     rawConfigOptions: configOptions ?? [],
@@ -221,11 +202,10 @@ export const learnSessionCatalog = (
     readonly configOptions?: ReadonlyArray<ConfigOption>
     readonly modes?: NewSessionResult["modes"]
     readonly vendorCatalog?: SessionVendorCatalog
-    readonly _meta?: unknown
   },
   profile?: EffortProfile,
 ): ForeignSessionCatalog =>
-  projectCatalog(result.configOptions, result.modes, profile, undefined, result._meta, result.vendorCatalog)
+  projectCatalog(result.configOptions, result.modes, profile, undefined, result.vendorCatalog)
 
 /**
  * Relearn a catalog from a `configOptions` carrier. Every carrier is a
@@ -241,8 +221,7 @@ export const mergeConfigOptionsIntoCatalog = (
   previous: ForeignSessionCatalog,
   updatedOptions: ReadonlyArray<ConfigOption>,
   profile?: EffortProfile,
-  carrierMeta?: unknown,
-): ForeignSessionCatalog => projectCatalog(updatedOptions, previous.rawModes, profile, previous, carrierMeta)
+): ForeignSessionCatalog => projectCatalog(updatedOptions, previous.rawModes, profile, previous)
 
 // --- Config-response decoding ------------------------------------------------
 
@@ -528,8 +507,8 @@ export const decodeConfigOptionsResponse = (
 // this module re-exports its former surface so existing callers stay stable.
 export {
   CATALOG_EVIDENCE_PREFIX, catalogBinaryStampEqual, catalogEvidenceKey, catalogEvidenceRowInScope,
-  catalogFacetFromMetadata, catalogMembershipExpectation, classifyRowScope, evaluateCatalogEvidenceScope,
-  extractCarrierCatalogMetadata, extractCatalogFacetEvidence, extractOptionCatalogMetadata, freshestCatalogFacetEvidence,
+  catalogMembershipExpectation, classifyRowScope, evaluateCatalogEvidenceScope,
+  extractCatalogFacetEvidence, freshestCatalogFacetEvidence,
   isCanonicalIsoTimestamp, isCompleteCatalogObservationRow, normalizeWorkspaceIdentity, parseCatalogEvidence,
   parseCatalogMetadata, unchangedContextLimitObservation,
 } from "./core/catalog-evidence"

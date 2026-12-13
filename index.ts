@@ -1,9 +1,9 @@
 import { Plugin } from "@opencode/plugin"
 import { PLUGIN_ID, setupDelegation } from "./src/delegation"
 
-export const createDevinPlugin = () => Plugin.define({
+export const createStewardAcpPlugin = () => Plugin.define({
   id: PLUGIN_ID,
   setup: setupDelegation,
 })
 
-export default createDevinPlugin()
+export default createStewardAcpPlugin()

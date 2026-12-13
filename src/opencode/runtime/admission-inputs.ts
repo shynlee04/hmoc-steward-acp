@@ -103,6 +103,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
       requireHistory: bound !== undefined,
       escapeSlashCommands,
+      roleDeliveredViaSessionMeta: runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined,
     })
     plan = seed.kind === "deliver" ? appendSeedBridgeResults(runtime, { key, bound, call, plan: seed }) : seed
   } else {
@@ -382,6 +383,7 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
       requireHistory: bound !== undefined,
       ...(inlineOperator === undefined ? {} : { operator: inlineOperator }),
+      roleDeliveredViaSessionMeta: runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined,
       escapeSlashCommands: runtime.options.profile.dialect.escapeSlashCommands === true,
       ...(seedBound === undefined ? {} : { seedBound }),
       ...(reservedTailChars > 0 ? { reservedTailChars } : {}),

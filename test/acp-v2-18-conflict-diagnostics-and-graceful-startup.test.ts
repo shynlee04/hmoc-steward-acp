@@ -1045,7 +1045,7 @@ describe("ACP-V2-18 defensive GUI setup guards", () => {
     const mod: { exports: unknown } = { exports: {} }
     const fakeRequire = (id: string): unknown => {
       if (id === "@opencode/plugin/gui") return guiExports
-      if (id === "@opencode/schema/rpc") return { Rpc: { define: (def: Record<string, unknown>) => def } }
+      if (id === "@opencode/plugin/rpc") return { Rpc: { define: (def: Record<string, unknown>) => def } }
       if (id === "solid-js") return {}
       if (id === "solid-js/web") return { template: () => () => null, delegateEvents: () => {} }
       throw new Error(`unexpected external in GUI test: ${id}`)

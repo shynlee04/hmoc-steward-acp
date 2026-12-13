@@ -3,7 +3,7 @@ import { isCanonicalSessionUpdate } from "../src/protocol/canonical"
 import type { CanonicalSessionUpdate } from "../src/protocol/canonical"
 import { createSessionBridge } from "../src/core/session-bridge"
 import type { CanonicalSessionClient, SessionBridgeResult } from "../src/core/session-bridge"
-import { openScriptedV1Peer, openSdkV2Peer } from "./support/canonical-peer"
+import { openScriptedV1Peer } from "./support/canonical-peer"
 import type { CanonicalPeer } from "./support/canonical-peer"
 
 const peers: CanonicalPeer[] = []
@@ -13,7 +13,6 @@ afterEach(async () => {
 })
 
 const factories = [
-  { label: "SDK v2 Preview", wire: 2, open: () => openSdkV2Peer() },
   { label: "scripted v1", wire: 1, open: () => openScriptedV1Peer() },
 ] as const
 
@@ -70,7 +69,7 @@ for (const factory of factories) {
       const cwd = process.cwd()
       const session = valueOf(await bridge.newSession({ hostSessionId: "host1", cwd, request: { cwd } }))
       const request = { sessionId: session.sessionId, prompt: [{ type: "text" as const, text: "bridge-hello" }] }
-      expect(valueOf(await bridge.prompt({ hostSessionId: "host1", cwd, request })).kind).toBe(factory.wire === 2 ? "inserted" : "dispatched")
+      expect(valueOf(await bridge.prompt({ hostSessionId: "host1", cwd, request })).kind).toBe("dispatched")
       expect(await bridge.prompt({ hostSessionId: "host1", cwd, request })).toEqual({
         kind: "refused",
         failure: { kind: "turn-busy", sessionId: session.sessionId },

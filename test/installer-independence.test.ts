@@ -734,6 +734,17 @@ describe("REL-01 installer", () => {
       writeFileSync(agyHome, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
       writeFileSync(claudeHome, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
 
+      writeFileSync(
+        join(f.project, "opencode.json"),
+        JSON.stringify({
+          plugins: [
+            {
+              package: "hmoc-steward-acp",
+              options: { harnesses: { "github-copilot": { runtimeVariant: "language-server" } } },
+            },
+          ],
+        }) + "\n",
+      )
       const checkCmds = run(["--check", "--project", f.project], envFor(f))
       expect(checkCmds.code).toBe(0)
       expect(checkCmds.out).toContain(`devin ${devinHome}`)
@@ -749,6 +760,7 @@ describe("REL-01 installer", () => {
       const grokHostHome = exe(join(f.home, ".grok", "bin"), "agent-host")
       const copilotHome = exe(join(f.home, ".local", "bin"), "copilot")
 
+      writeFileSync(join(f.project, "opencode.json"), "{}\n")
       const checkHomeFallbacks = run(["--check", "--project", f.project], envFor(f))
       expect(checkHomeFallbacks.code).toBe(0)
       expect(checkHomeFallbacks.out).toContain(`cursor ${grokHostHome}`)

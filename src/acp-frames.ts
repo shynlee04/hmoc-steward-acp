@@ -1,4 +1,4 @@
-import { mergePlatformEnv, RESERVED_HARNESS_ENV } from "./cross-os-platform.mjs"
+import { isWindowsPlatform, mergeExplicitHarnessEnv } from "./cross-os-platform.mjs"
 import type { WireDialect, UpdateMeta } from "./wire-dialect"
 import {
   asNumber,
@@ -11,7 +11,6 @@ import {
   type InitializeResult,
   type NewSessionResult,
   type ReadTextFileParams,
-  type SessionDescriptor,
   type SessionMode,
   type ToolBlock,
   type WriteTextFileParams,
@@ -49,10 +48,7 @@ const SPAWN_ENV_EXCLUDED_KEYS: ReadonlySet<string> = new Set([
   // D2: the Devin Cloud-API surface is dropped by name, never given
   // semantics.
   "DEVIN_CLOUD",
-  // npm publishing-credential class (owner-named surfaces plus the
-  // standard registry token carriers).
-  "NPM_HMOC_STEWARD_KEY",
-  "HMOC_PUBLIC_DEPLOY_KEY",
+  // Standard registry token carriers.
   "NPM_TOKEN",
   "NODE_AUTH_TOKEN",
   // Host/git provider credentials.
@@ -132,6 +128,27 @@ const SPAWN_ENV_EXCLUDED_FAMILIES: readonly RegExp[] = [
   /(?:^|_)(?:DATABASE(?:_[A-Z0-9]+)*_(?:URL|URI)|DB(?:_[A-Z0-9]+)*_(?:URL|URI)|(?:POSTGRES(?:QL)?|MYSQL|MARIADB|MONGO(?:DB)?|REDIS(?:_TLS)?|CLICKHOUSE|INFLUX(?:DB)?|NEO4J|SQLITE|AMQP|RABBITMQ|KAFKA|NATS|PULSAR|JDBC|ODBC|LDAP|MLFLOW_TRACKING)_(?:URL|URI)|CONNECTION_STRING|DSN)$/i,
 ]
 
+const isPublishingKeyName = (key: string): boolean =>
+  /_DEPLOY_KEY$/i.test(key) || /^NPM_.*_KEY$/i.test(key)
+
+const isSecretFamily = (key: string): boolean =>
+  SPAWN_ENV_EXCLUDED_FAMILIES.some((family) => family.test(key))
+
+// Isolated accounts cannot inherit secrets via vendor namespace exceptions.
+export const stripIsolatedAccountEnv = (
+  env: Readonly<Record<string, string>>,
+  accountEnvVars: readonly string[],
+  platform: string,
+): Record<string, string> => {
+  const windows = isWindowsPlatform(platform)
+  const accountKeys = new Set(windows ? accountEnvVars.map((key) => key.toUpperCase()) : accountEnvVars)
+  return Object.fromEntries(Object.entries(env).filter(([key]) => {
+    const upper = key.toUpperCase()
+    return !accountKeys.has(windows ? upper : key) &&
+      !SPAWN_ENV_EXCLUDED_KEYS.has(upper) && !isPublishingKeyName(key) && !isSecretFamily(key)
+  }))
+}
+
 const LOADER_ENV_KEYS: ReadonlySet<string> = new Set([
   "NODE_OPTIONS",
   "BUN_OPTIONS",
@@ -173,7 +190,7 @@ export const scrubSpawnEnv = (env: NodeJS.ProcessEnv, dialect: WireDialect): Rec
       (entry): entry is [string, string] => {
         if (entry[1] === undefined) return false
         const upper = entry[0].toUpperCase()
-        if (isLoaderInjectionKey(upper)) return false
+        if (isLoaderInjectionKey(upper) || isPublishingKeyName(entry[0])) return false
         const preservedByDialect = preserve?.test(entry[0]) === true
         if (SPAWN_ENV_EXCLUDED_KEYS.has(upper) && !(preservedByDialect && DIALECT_PRESERVABLE_EXCLUDED_KEYS.has(upper))) {
           return false
@@ -181,29 +198,22 @@ export const scrubSpawnEnv = (env: NodeJS.ProcessEnv, dialect: WireDialect): Rec
         return (
           SPAWN_ENV_PRESERVE_SHARED.test(entry[0]) ||
           preservedByDialect ||
-          !SPAWN_ENV_EXCLUDED_FAMILIES.some((family) => family.test(entry[0]))
+          !isSecretFamily(entry[0])
         )
       },
     ),
   )
 }
 
-// Canonical reserved set lives in cross-os-platform (shared with settings
-// validation); the explicit-bind reserve is that set minus loader keys,
-// which bindExplicitSpawnEnv rejects separately via isLoaderInjectionKey.
-const SPAWN_ENV_EXPLICIT_RESERVED: ReadonlySet<string> = new Set(
-  [...RESERVED_HARNESS_ENV].filter((key) => !LOADER_ENV_KEYS.has(key)),
-)
 const explicitSpawnEnvs = new WeakMap<object, Readonly<Record<string, string>>>()
+
+const definedEnv = (env: NodeJS.ProcessEnv): Record<string, string> =>
+  Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined))
 
 // Binds explicitly configured per-harness / shared-global env vars to a launch
 // env object so Acp.spawn preserves them while scrubbing ambient process.env.
 export const bindExplicitSpawnEnv = (env: Record<string, string>, explicitEnv: Readonly<Record<string, string>>): Record<string, string> => {
-  const allowed: Record<string, string> = {}
-  for (const [key, value] of Object.entries(explicitEnv)) {
-    const upper = key.toUpperCase()
-    if (!SPAWN_ENV_EXPLICIT_RESERVED.has(upper) && !isLoaderInjectionKey(upper)) allowed[key] = value
-  }
+  const allowed = definedEnv(mergeExplicitHarnessEnv({}, explicitEnv))
   if (Object.keys(allowed).length > 0) explicitSpawnEnvs.set(env, allowed)
   return env
 }
@@ -211,7 +221,7 @@ export const bindExplicitSpawnEnv = (env: Record<string, string>, explicitEnv: R
 export const explicitSpawnEnvFor = (env: object): Readonly<Record<string, string>> | undefined => explicitSpawnEnvs.get(env)
 
 // Spawn env composition: scrub the ambient base first, then merge
-// operator-bound explicit vars verbatim (loader keys still stripped last).
+// allowed operator-bound explicit vars.
 // Merging before scrubbing would silently delete explicitly configured
 // secret env vars whose names match secret families.
 export const composeSpawnEnv = (
@@ -221,20 +231,7 @@ export const composeSpawnEnv = (
   platform?: string,
 ): Record<string, string> => {
   const scrubbed = scrubSpawnEnv(baseEnv, dialect)
-  if (explicitEnv === undefined) return stripLoaderEnv(scrubbed)
-  // Defense for direct callers: reserved/loader keys never enter via the
-  // explicit side either (bindExplicitSpawnEnv already filters its own).
-  const filteredExplicit = Object.fromEntries(
-    Object.entries(explicitEnv).filter(([key]) => {
-      const upper = key.toUpperCase()
-      return !SPAWN_ENV_EXPLICIT_RESERVED.has(upper) && !isLoaderInjectionKey(upper)
-    }),
-  )
-  const merged = mergePlatformEnv(scrubbed, filteredExplicit, platform)
-  const definedOnly = Object.fromEntries(
-    Object.entries(merged).filter((entry): entry is [string, string] => entry[1] !== undefined),
-  )
-  return stripLoaderEnv(definedOnly)
+  return explicitEnv === undefined ? scrubbed : definedEnv(mergeExplicitHarnessEnv(scrubbed, explicitEnv, platform))
 }
 
 const STDERR_CREDENTIAL_PATTERNS: readonly RegExp[] = [
@@ -353,6 +350,9 @@ export const requireAcpJsonRecord = (value: unknown, label: string): AcpJsonObje
   return record
 }
 
+export const isReservedAcpProperty = (key: string): boolean =>
+  key === "__proto__" || key === "constructor" || key === "prototype"
+
 // `_meta` is the one standard vendor-extension point: stripping it
 // recursively inside `agentCapabilities` removes payloads at every known
 // subtree boundary (promptCapabilities._meta, loadSession-adjacent blocks,
@@ -365,6 +365,7 @@ const stripVendorMetaObject = (
 ): AcpJsonObject => {
   const out: AcpJsonObject = {}
   for (const [key, entry] of Object.entries(value)) {
+    if (isReservedAcpProperty(key)) continue
     if (key === "_meta") {
       if (entry !== null && typeof entry === "object" && !Array.isArray(entry)) {
         for (const [metaKey, metaValue] of Object.entries(entry)) {
@@ -536,22 +537,6 @@ export const foreignToolUpdate = (value: unknown, meta: UpdateMeta = {}): Foreig
   if (raw !== undefined) data.raw = raw
   const name = nonBlankString(update.name) ?? nonBlankString(meta.toolName)
   return { event: update.sessionUpdate === "tool_call" ? "call" : "update", toolCallId, name, status: asString(update.status), data }
-}
-
-export const toSessionDescriptor = (row: unknown, dialect: WireDialect): SessionDescriptor | undefined => {
-  const record = asRecord(row)
-  if (!record || typeof record.sessionId !== "string" || !record.sessionId) return undefined
-  const meta = dialect.sessionMeta?.(asRecord(record._meta) ?? {}) ?? {}
-  return {
-    sessionId: record.sessionId,
-    title: typeof record.title === "string" ? record.title : "",
-    cwd: typeof record.cwd === "string" ? record.cwd : undefined,
-    updatedAt: typeof record.updatedAt === "string" ? record.updatedAt : undefined,
-    createdAt: meta.createdAt,
-    isLocked: meta.isLocked === true,
-    lockHolderPid: meta.lockHolderPid,
-    requestingTabId: meta.requestingTabId,
-  }
 }
 
 export const parseSessionModes = (rawModes: unknown): NewSessionResult["modes"] => {

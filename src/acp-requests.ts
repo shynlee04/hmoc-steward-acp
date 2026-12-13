@@ -14,6 +14,7 @@ import {
 import {
   acpJsonRecord,
   extractCallbackError,
+  isReservedAcpProperty,
   parseReadTextFileParams,
   parseWriteTextFileParams,
 } from "./acp-frames"
@@ -151,6 +152,7 @@ export const decodeSessionUpdate = (raw: unknown): SessionUpdate | undefined => 
     ...(rec.error === null || typeof rec.error === "string" ? { error: rec.error } : {}),
   }
   for (const [key, value] of Object.entries(rec)) {
+    if (isReservedAcpProperty(key)) continue
     if (!TYPED_SESSION_UPDATE_KEYS.has(key) || (key === "content" && (Array.isArray(value) || value === null))) {
       Reflect.set(update, key, value)
     }
@@ -342,7 +344,7 @@ const handleReadTextFileRequest = async (
 ): Promise<void> => {
   const handler = ctx.events?.onReadTextFile
   if (!ctx.fsCapabilities.readTextFile || handler === undefined) {
-    ctx.respondError(id, -32601, "hivemind-steward-oc-devin does not implement fs/read_text_file")
+    ctx.respondError(id, -32601, "hmoc-steward-acp does not implement fs/read_text_file")
     return
   }
   const parsed = parseReadTextFileParams(params)
@@ -371,7 +373,7 @@ const handleWriteTextFileRequest = async (
 ): Promise<void> => {
   const handler = ctx.events?.onWriteTextFile
   if (!ctx.fsCapabilities.writeTextFile || handler === undefined) {
-    ctx.respondError(id, -32601, "hivemind-steward-oc-devin does not implement fs/write_text_file")
+    ctx.respondError(id, -32601, "hmoc-steward-acp does not implement fs/write_text_file")
     return
   }
   const parsed = parseWriteTextFileParams(params)
@@ -410,5 +412,5 @@ export const handleInboundAcpRequest = async (
     await handleElicitationRequest(ctx, id, params)
     return
   }
-  ctx.respondError(id, -32601, `hivemind-steward-oc-devin does not implement ${method}`)
+  ctx.respondError(id, -32601, `hmoc-steward-acp does not implement ${method}`)
 }

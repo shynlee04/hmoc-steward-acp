@@ -19,7 +19,7 @@ import { registerStewardProviderRpc, type StewardProviderRpcDeps } from "../src/
 import { setupDelegation } from "../src/delegation/server"
 import { prepareProfileEngine } from "../src/engine-launch"
 import type { HarnessEngine } from "../src/engine-port"
-import { antigravityInstallOffer, antigravityManagedRoot, antigravityProfile } from "../src/harness-antigravity"
+import { antigravityManagedRoot, antigravityProfile } from "../src/harness-antigravity"
 import {
   claudeAcpProfile,
   cursorProfile,
@@ -348,7 +348,6 @@ const makeStubHarnessSession = (input: {
         ],
       }
     },
-    listSessions: async () => ({ sessions: [] }),
     prompt: async (sessionId) => {
       const text = input.onPrompt === undefined ? "ok" : await input.onPrompt(sessionId)
       return { stopReason: "end_turn", text, thoughts: "" }
@@ -738,6 +737,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         accountsRoot: join(dir, "accounts"),
         osEnv,
         resolveBinary: () => "/opt/bin/devin",
+        probeManualAuth: async () => {},
         onAuthChanged: async () => {},
         onAccountSwitched: async (harnessId, accountId) => {
           await bridgeRef?.mirrorSwitchAccount(harnessId, accountId)
@@ -852,6 +852,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         accountsRoot,
         osEnv,
         resolveBinary: (id) => (id === "antigravity" ? "/opt/bin/agy" : "/opt/bin/devin"),
+        probeManualAuth: async () => {},
         onAuthChanged: async () => {},
         spawnProcess: () => ({
           stdout: new ReadableStream({
@@ -1890,10 +1891,6 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       }
 
       for (const arch of ["x64", "arm64"] as const) {
-        // Archive-only Linux rows are never offered as managed installs:
-        // without measured members the artifact can never be selected.
-        expect(antigravityInstallOffer(linuxEnv, "linux", arch)).toBeUndefined()
-
         const managedForLinux = antigravityProfile.launch.managedInstallFor?.(
           linuxEnv,
           antigravityProfile.launch.managedInstall,

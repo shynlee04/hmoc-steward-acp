@@ -4,129 +4,9 @@ import {
   asRecord,
   asString,
   devinDialect,
-  parseToolCallFor,
-  STANDARD_SPELLINGS,
   standardDialect,
-  toolFactsFor,
-  type FailureClass,
-  type FreebuffAdmissionMarker,
-  type FreebuffRunObservation,
-  type FreebuffSessionObservation,
   type WireDialect,
 } from "../../src/wire-dialect"
-
-export const FREEBUFF_FIXTURE_CONVERSATION_NOT_FOUND = "freebuff-conversation-not-found"
-
-const FREEBUFF_FIXTURE_STATUSES: ReadonlySet<string> = new Set([
-  "none", "active", "ended", "superseded", "country_blocked", "model_locked", "model_unavailable", "banned",
-  "ip_capped", "rate_limited", "spend_limited", "purchase_claim_released", "purchase_in_use",
-  "purchase_capacity", "premium_slot_taken",
-])
-
-const FREEBUFF_FIXTURE_FAILURE_CLASSES: ReadonlyMap<string, FailureClass> = new Map<string, FailureClass>([
-  ["auth", "auth"],
-  ["quota", "quota"],
-  ["refusal", "refusal"],
-  ["invalid", "invalid"],
-  ["retryable", "retryable"],
-  ["unknown", "unknown"],
-])
-
-const isFixtureInstant = (value: unknown): value is string =>
-  typeof value === "string" && value !== "" && !Number.isNaN(Date.parse(value))
-
-const parseFixtureFreebuffSession = (value: unknown): FreebuffSessionObservation | undefined => {
-  const record = asRecord(value)
-  if (record === undefined) return undefined
-  const instanceId = asString(record.instanceId)
-  const status = asString(record.status)
-  const observedAt = asString(record.observedAt)
-  if (instanceId === undefined || instanceId === "" || status === undefined || !FREEBUFF_FIXTURE_STATUSES.has(status)) return undefined
-  if (observedAt === undefined || !isFixtureInstant(observedAt)) return undefined
-  if (record.model !== undefined && asString(record.model) === undefined) return undefined
-  if (record.admittedAt !== undefined && !isFixtureInstant(record.admittedAt)) return undefined
-  if (record.expiresAt !== undefined && !isFixtureInstant(record.expiresAt)) return undefined
-  if (record.remainingMs !== undefined && asNumber(record.remainingMs) === undefined) return undefined
-  return {
-    instanceId,
-    status,
-    ...(asString(record.model) === undefined ? {} : { model: asString(record.model) }),
-    ...(isFixtureInstant(record.admittedAt) ? { admittedAt: record.admittedAt } : {}),
-    ...(isFixtureInstant(record.expiresAt) ? { expiresAt: record.expiresAt } : {}),
-    ...(asNumber(record.remainingMs) === undefined ? {} : { remainingMs: asNumber(record.remainingMs) }),
-    observedAt,
-  }
-}
-
-const parseFixtureFreebuffRun = (value: unknown): FreebuffRunObservation | undefined => {
-  const record = asRecord(value)
-  if (record === undefined) return undefined
-  let session: FreebuffSessionObservation | undefined
-  if (record.session !== undefined) {
-    session = parseFixtureFreebuffSession(record.session)
-    if (session === undefined) return undefined
-  }
-  const usage = asRecord(record.usage)
-  return { ...(usage === undefined ? {} : { usage }), ...(session === undefined ? {} : { session }) }
-}
-
-const parseFixtureFreebuffAdmission = (rawInput: unknown): FreebuffAdmissionMarker => {
-  const raw = asRecord(rawInput)
-  if (raw === undefined) return undefined
-  const value = raw["freebuff/admission"]
-  if (value === undefined) return undefined
-  const marker = asRecord(value)
-  const key = asString(marker?.key)
-  const handle = asString(marker?.handle)
-  const instanceId = asString(marker?.instanceId)
-  const cwd = asString(marker?.cwd)
-  const price = marker?.price
-  if (
-    marker === undefined ||
-    key === undefined || key === "" ||
-    handle === undefined || handle === "" ||
-    instanceId === undefined || instanceId === "" ||
-    cwd === undefined || cwd === "" ||
-    typeof price !== "number" || !Number.isFinite(price) || price < 0
-  ) {
-    return "invalid"
-  }
-  const balance = marker.balance
-  const resetAt = asString(marker.resetAt)
-  const expiresAt = asString(marker.expiresAt)
-  return {
-    key, handle, price, instanceId, cwd,
-    ...(typeof balance === "number" && Number.isFinite(balance) ? { balance } : {}),
-    ...(resetAt === undefined ? {} : { resetAt }),
-    ...(expiresAt === undefined ? {} : { expiresAt }),
-  }
-}
-
-export const freebuffFixtureDialect: WireDialect = {
-  id: "freebuff",
-  displayName: "Freebuff",
-  envPreserve: /^(?:HMOC_FREEBUFF_|CODEBUFF_|NEXT_PUBLIC_CODEBUFF_)/i,
-  toolFacts: toolFactsFor(STANDARD_SPELLINGS, false),
-  parseToolCall: parseToolCallFor(STANDARD_SPELLINGS, false),
-  admissionMarker: parseFixtureFreebuffAdmission,
-  updateMeta: (update) => {
-    const record = asRecord(update)
-    if (record?.sessionUpdate !== "session_info_update") return {}
-    const session = parseFixtureFreebuffSession(asRecord(record._meta)?.["freebuff/session"])
-    return session === undefined ? {} : { freebuffSession: session }
-  },
-  promptMeta: (meta) => {
-    const run = parseFixtureFreebuffRun(meta?.["freebuff/run"])
-    return run === undefined ? {} : { freebuffRun: run }
-  },
-  errorData: (data) => {
-    const raw = asString(data["failureClass"])
-    return {
-      failureClass: raw === undefined ? undefined : FREEBUFF_FIXTURE_FAILURE_CLASSES.get(raw),
-      ...(asString(data["errorCode"]) === FREEBUFF_FIXTURE_CONVERSATION_NOT_FOUND ? { loadFailure: "not-found" as const } : {}),
-    }
-  },
-}
 
 // A synthetic third Harness for delegation-seam tests. It carries the full
 // HarnessProfile shape (delegation identity included) so registration and
@@ -159,7 +39,6 @@ export const syntheticHostedProfile = (overrides: { id?: string; name?: string }
       providerName: `${name} (native delegation)`,
       modelName: `${name} delegate`,
       agentDescription: `${name} agent`,
-      toolDescription: `${name} tool`,
     },
   }
 }
@@ -241,45 +120,11 @@ export const syntheticThirdProfile = (): HarnessProfile => ({
     modelName: "Fixture delegate (foreign session default)",
     agentDescription:
       "Delegate a task to Fixture: runs it in a native Fixture ACP session (the foreign session's own default model) and streams the result back as this child session.",
-    toolDescription:
-      "Delegate a task to Fixture in a genuine native child session. Foreground (default) waits for its result; background returns promptly and the host notifies the parent when it finishes.",
   },
 })
 
 // Active tests exercise generic consumers with representative data. The
 // quarantined implementations stay loadable only through legacy/tests.
-export const freebuffFixtureProfile: HarnessProfile = {
-  id: "freebuff",
-  provider: "freebuff",
-  historicalProviders: ["freebuff-native"],
-  sentinelModel: "freebuff-delegate",
-  internalAgent: "freebuff-delegate",
-  badge: "Freebuff fixture · ",
-  options: { model: "freebuff_model", thinking: "freebuff_effort", bin: "freebuff_bin" },
-  launch: {
-    envOverride: "HMOC_FREEBUFF_BIN",
-    precedence: "configured-first",
-    defaultCommand: "bun",
-    argv: (bin) => [bin, "acp"],
-  },
-  dialect: freebuffFixtureDialect,
-  delegatedMode: "deny",
-  defaultRank: false,
-  modelFacet: true,
-  thinkingFacet: true,
-  effortOptionIds: ["effort"],
-  observation: { tool: "freebuff-observation", metaKey: "freebuff", permissionPrefix: "freebuff-" },
-  pluginSignIn: false,
-  copy: {
-    signIn: "Freebuff sign-in is external to this fixture",
-    install: "install the fixture Freebuff worker or set HMOC_FREEBUFF_BIN",
-    providerName: "Freebuff fixture",
-    modelName: "Freebuff fixture delegate",
-    agentDescription: "Delegate a fixture task to Freebuff.",
-    toolDescription: "Run a fixture Freebuff child session.",
-  },
-}
-
 export const claudeFixtureProfile: HarnessProfile = {
   id: "claude",
   provider: "claude",
@@ -309,7 +154,6 @@ export const claudeFixtureProfile: HarnessProfile = {
     providerName: "Claude fixture",
     modelName: "Claude fixture delegate",
     agentDescription: "Delegate a fixture task to Claude.",
-    toolDescription: "Run a fixture Claude child session.",
   },
 }
 
@@ -342,6 +186,5 @@ export const cursorFixtureProfile: HarnessProfile = {
     providerName: "Cursor fixture",
     modelName: "Cursor fixture delegate",
     agentDescription: "Delegate a fixture task to Cursor.",
-    toolDescription: "Run a fixture Cursor child session.",
   },
 }

@@ -25,7 +25,7 @@ export interface AccountCleanupContext {
 export interface AccountDirOps {
   accountsRootFor(harnessId: string): string
   ensureIsolatedAccountDir(harnessId: string, accountId: string, requiredSubdirs?: readonly string[]): Promise<string>
-  writeAntigravityGeminiApiSettings(accountDir: string): Promise<void>
+  writeApiKeyBootstrapSettings(harnessId: string, accountDir: string): Promise<void>
   removeIsolatedAccountDirSafe(
     harnessId: string,
     dir: string | undefined,
@@ -108,15 +108,20 @@ export const createAccountDirOps = (deps: {
     return accountDir
   }
 
-  const writeAntigravityGeminiApiSettings = async (accountDir: string): Promise<void> => {
-    const harnessRoot = accountsRootFor("antigravity")
+  const writeApiKeyBootstrapSettings = async (harnessId: string, accountDir: string): Promise<void> => {
+    const profile = (deps.profiles ?? REGISTERED_PROFILES).find((entry) => entry.id === harnessId)
+    const spec = profile?.accountIsolation?.apiKeyBootstrapSettings
+    if (spec === undefined) return
+    const harnessRoot = accountsRootFor(harnessId)
     if (!isStrictPathDescendant(accountDir, harnessRoot, osEnv.platform)) {
-      throw new Error(`antigravity: refusing to write Gemini API settings outside Steward-owned account directory "${accountDir}"`)
+      throw new Error(`${harnessId}: refusing to write API key bootstrap settings outside Steward-owned account directory "${accountDir}"`)
     }
-    const cliDir = p.join(accountDir, "antigravity-cli")
-    await fsPort.mkdir(cliDir)
-    const settingsPath = p.join(cliDir, "settings.json")
-    const payload = `${JSON.stringify({ modelProvider: "gemini" })}\n`
+    const settingsPath = p.join(accountDir, spec.relativePath)
+    if (!isStrictPathDescendant(settingsPath, accountDir, osEnv.platform)) {
+      throw new Error(`${harnessId}: refusing to write API key bootstrap settings outside account directory "${settingsPath}"`)
+    }
+    await fsPort.mkdir(p.dirname(settingsPath))
+    const payload = `${JSON.stringify(spec.payload)}\n`
     if (fsPort.writeFile !== undefined) {
       await fsPort.writeFile(settingsPath, payload, 0o600)
     } else if (deps.fs === undefined) {
@@ -158,7 +163,7 @@ export const createAccountDirOps = (deps: {
   return {
     accountsRootFor,
     ensureIsolatedAccountDir,
-    writeAntigravityGeminiApiSettings,
+    writeApiKeyBootstrapSettings,
     removeIsolatedAccountDirSafe,
     removeIsolatedAccountSegmentSafe,
     onCleanupError,

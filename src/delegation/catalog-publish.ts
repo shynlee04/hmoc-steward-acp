@@ -7,8 +7,7 @@
 import { Model, Plugin, Provider } from "@opencode/plugin"
 import { projectCatalogToProviderModels, providerCatalogPublicationInput } from "../acp-session-core"
 import type { CatalogBinaryStamp, CatalogEvidence, ProjectedProviderModel } from "../acp-session-core"
-import { advertisedInputModalities, modelCapabilityInScope } from "../model-capabilities"
-import type { ModelCapabilityRecord, PromptCapabilities } from "../model-capabilities"
+import { ADVERTISED_INPUT_MODALITIES } from "../model-capabilities"
 import type { HarnessProfile } from "../harness-profile"
 
 type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
@@ -46,13 +45,6 @@ export interface CatalogPublishDeps {
   readonly catalog?: {
     readonly seed?: CatalogEvidence
     readonly scope?: () => CatalogPublishScope | undefined
-    // MH-59 (REQ-HARN-30): the newest scoped capability record — the
-    // foreign agent's `initialize` `promptCapabilities` stamped to its own
-    // `(harness, acpBinary, authEpoch)` provider tuple (`cwd` stays
-    // provenance on the stamp). It is re-validated against the CURRENT
-    // expected scope on every projection; a stale-tuple record
-    // contributes nothing and input falls back to text-only.
-    readonly capabilities?: () => ModelCapabilityRecord | undefined
     readonly contextLimits?: () => Readonly<Record<string, number>> | undefined
   }
   // The provider domain, read lazily on every push — `reload` replays the
@@ -78,7 +70,7 @@ export interface CatalogPublisher {
   // The scope-invalidation port: the caller has already advanced the live
   // scope (authEpoch) — this republishes so rows the new scope no longer
   // proves withdraw instead of waiting for the next observation or reload.
-  readonly invalidate: () => Promise<void>
+  readonly invalidate: (reason?: "environment") => Promise<void>
 }
 
 // A projected observed-catalog row takes the sentinel row's declared field
@@ -116,7 +108,6 @@ const FOREIGN_DEFAULT_ROUTE_NAME = "Foreign-default route"
 const projectedModelInfo = (
   row: ProjectedProviderModel,
   profile: HarnessProfile,
-  promptCapabilities: PromptCapabilities | undefined,
   contextLimit: number,
   providerEnabled: boolean,
   preserveVerifiedRouteName: boolean,
@@ -128,7 +119,7 @@ const projectedModelInfo = (
     modelID: Model.ID.make(row.baseModelId),
     providerID: Provider.ID.make(row.providerID),
     name: isRoute && !preserveVerifiedRouteName ? FOREIGN_DEFAULT_ROUTE_NAME : row.name,
-    capabilities: { tools: !denyMode && providerEnabled, input: [...advertisedInputModalities(promptCapabilities)], output: ["text"] },
+    capabilities: { tools: !denyMode && providerEnabled, input: [...ADVERTISED_INPUT_MODALITIES], output: ["text"] },
     variants: row.variants.map((variant) => ({ id: Model.VariantID.make(variant.id) })),
     time: { released: 0 },
     cost: [],
@@ -161,15 +152,6 @@ export const createCatalogPublisher = (deps: CatalogPublishDeps): CatalogPublish
     // self-certify against it. `cwd` never joins membership; it rides
     // the restamp as workspace provenance.
     const publication = providerCatalogPublicationInput(latestEvidence, expectedScope())
-    // MH-59: the capability record rides the same provider-catalog scope
-    // discipline — a stamped record that no longer proves the expected
-    // (harness, acpBinary, authEpoch) tuple is dropped, so the published
-    // input returns to the honest text baseline.
-    const record = deps.catalog?.capabilities?.()
-    const promptCapabilities =
-      record !== undefined && publication !== undefined && modelCapabilityInScope(record, publication.expected)
-        ? record.promptCapabilities
-        : undefined
     const operatorLimits = deps.catalog?.contextLimits?.()
     const projected = projectCatalogToProviderModels(profile, "provider-catalog", publication?.evidence, {
       ...(operatorLimits === undefined ? {} : { operatorContextLimits: operatorLimits }),
@@ -181,7 +163,7 @@ export const createCatalogPublisher = (deps: CatalogPublishDeps): CatalogPublish
     return projectedModels.map((row) => {
       const contextLimit = row.contextLimit ?? 0
       publishedLimits.set(row.id, contextLimit)
-      return projectedModelInfo(row, profile, promptCapabilities, contextLimit, providerEnabled, preserveVerifiedRouteName)
+      return projectedModelInfo(row, profile, contextLimit, providerEnabled, preserveVerifiedRouteName)
     })
   }
   let providerEditor: CatalogProviderEditor | undefined
@@ -242,6 +224,12 @@ export const createCatalogPublisher = (deps: CatalogPublishDeps): CatalogPublish
       }
       return pushProviderInventory()
     },
-    invalidate: () => pushProviderInventory(),
+    invalidate: (reason) => {
+      if (reason === "environment") {
+        latestEvidence = undefined
+        latestScope = undefined
+      }
+      return pushProviderInventory()
+    },
   }
 }

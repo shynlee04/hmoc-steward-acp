@@ -278,7 +278,6 @@ const createScriptedHarness = (opts: {
           },
         ],
       }),
-      listSessions: async () => ({ sessions: [] }),
       prompt: async (sessionId, content) => {
         const text = typeof content === "string"
           ? content
