@@ -523,10 +523,15 @@ describe("Challenger adversarial regressions (Gate 2 Shard 1)", () => {
       osEnv,
     )("ses_apfs_ref")
 
-    expect(catalog.references).toEqual([safeDoc])
     if (isCaseInsensitiveVolume) {
+      expect(catalog.references).toEqual([safeDoc])
       expect(catalog.references).not.toContain(caseVariantSsh)
       expect(catalog.references).not.toContain(caseVariantDb)
+    } else {
+      // On case-sensitive POSIX volumes (Linux ext4), exact-case sensitive stores are blocked while nonexistent uppercase variants stay distinct (MH-45).
+      expect(catalog.references).toContain(safeDoc)
+      expect(catalog.references).not.toContain(sshKey)
+      expect(catalog.references).not.toContain(macAppSupportDb)
     }
   })
 

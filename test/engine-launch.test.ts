@@ -180,15 +180,19 @@ describe("REQ-HM-16 selected Antigravity engine provenance", () => {
     const prepare = prepareProfileEngine(view, undefined, isolatedEnv)
     const input = { cwd: dir, events: {} }
     const prepared = prepare(input)
+    const expectedVersion =
+      antigravityProfile.launch.acpVersionForTarget?.(process.platform, process.arch) ??
+      antigravityProfile.launch.acpVersion ??
+      null
     expect(prepared.acpBinaryProvenance).toMatchObject({
       path: bin,
-      version: "1.4.3",
+      version: expectedVersion,
       identity: { sha256: sha(primaryBytes), dependencies: [expect.objectContaining({ sha256: sha(helperBytes) })] },
     })
     expect(prepare({ ...input, launch }).acpBinaryProvenance).toEqual(prepared.acpBinaryProvenance)
-    // Finding #9: cold-restart frozen managed launch (without acpBinarySource/Version) verifies managed manifest and preserves "1.4.3".
+    // Finding #9: cold-restart frozen managed launch (without acpBinarySource/Version) verifies managed manifest and preserves target version.
     const legacyLaunch = { kind: "resolved" as const, executable: launch.executable, argv: launch.argv, identity: launch.identity }
-    expect(prepare({ ...input, launch: legacyLaunch }).acpBinaryProvenance.version).toBe("1.4.3")
+    expect(prepare({ ...input, launch: legacyLaunch }).acpBinaryProvenance.version).toBe(expectedVersion)
 
     writeFileSync(helper, "altered helper")
     expect(() => prepare(input)).toThrow(/integrity/i)

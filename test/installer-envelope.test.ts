@@ -155,8 +155,13 @@ describe("installer native-only surface", () => {
       const managedAgy = exe(managedDir, AGY_CMD)
       const managed = run(["--check", "--project", f.project], envFor(f))
       expect(managed.code, managed.err).toBe(0)
-      expect(managed.out).toContain(`resolved=${managedAgy}`)
-      expect(managed.out).toContain(`declared=${ANTIGRAVITY_REGISTRY.version} tested=${ANTIGRAVITY_REGISTRY.version} verdict=consistent`)
+      if (process.platform === "linux") {
+        // Linux 1.5.2 is archive-only (no per-member manifest), so --check refuses unmeasured managed fallback.
+        expect(managed.out).toMatch(/harness antigravity acpBinary: resolved=null detected=null \(unresolved-binary\) declared=null tested=null verdict=unverified/)
+      } else {
+        expect(managed.out).toContain(`resolved=${managedAgy}`)
+        expect(managed.out).toContain(`declared=${ANTIGRAVITY_REGISTRY.version} tested=${ANTIGRAVITY_REGISTRY.version} verdict=consistent`)
+      }
     } finally {
       f.cleanup()
     }

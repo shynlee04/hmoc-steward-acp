@@ -472,8 +472,21 @@ describe("MH-02 antigravity harness", () => {
     const platformCtx = resolveCrossOsEnv({})
     const cmdName = isWindowsPlatform(platformCtx.platform) ? "agy_acp_server.exe" : "agy_acp_server.par"
     const pathApi = pathFor(platformCtx.platform)
-    expect(antigravityProfile.launch.managedInstall).toContain(pathApi.join("opencode", "hivemind-steward-oc-devin", "antigravity-acp", "1.4.3"))
-    expect(antigravityProfile.launch.managedInstall?.endsWith(cmdName)).toBe(true)
+    const hostRow = antigravityPlatform(platformCtx.platform, platformCtx.arch)
+    if (hostRow?.members !== undefined) {
+      expect(antigravityProfile.launch.managedInstall).toContain(pathApi.join("opencode", "hivemind-steward-oc-devin", "antigravity-acp", "1.4.3"))
+      expect(antigravityProfile.launch.managedInstall?.endsWith(cmdName)).toBe(true)
+    } else {
+      // Archive-only targets (Linux 1.5.2) intentionally refuse launch-ready managed fallback.
+      expect(antigravityProfile.launch.managedInstall).toBeUndefined()
+    }
+    const darwinManaged = antigravityProfile.launch.managedInstallFor?.(
+      { HOME: "/u" },
+      antigravityProfile.launch.managedInstall,
+      resolveCrossOsEnv({ platform: "darwin", arch: "arm64", homedir: "/u", env: { HOME: "/u" } }),
+    )
+    expect(darwinManaged).toContain(pathFor("darwin").join("opencode", "hivemind-steward-oc-devin", "antigravity-acp", "1.4.3"))
+    expect(darwinManaged?.endsWith("agy_acp_server.par")).toBe(true)
     for (const target of SUPPORTED_TARGETS) {
       const targetPlatform = platformOfTarget(target)!
       const row = antigravityPlatform(targetPlatform, target.endsWith("arm64") ? "arm64" : "x64")
@@ -3505,10 +3518,25 @@ describe("Antigravity cold attach and pre-action coverage", () => {
       creationAdmission: "admitted",
       harnessPolicy: { harness: "antigravity", acpBinary: parIdentity },
     })
-    const officialPrepare = prepareProfileEngine(antigravityProfile, undefined, envWithAgy)
+    const hostHasMeasuredManaged = antigravityPlatform()?.members !== undefined
+    const officialManagedProfile = hostHasMeasuredManaged
+      ? antigravityProfile
+      : {
+          ...antigravityProfile,
+          launch: {
+            ...antigravityProfile.launch,
+            managedInstall: parBin,
+            managedInstallFor: undefined,
+            managedManifest: () => antigravityProfile.launch.managedManifest?.("darwin", "arm64"),
+          },
+        }
+    if (!hostHasMeasuredManaged) {
+      expect(antigravityProfile.launch.managedInstallFor?.(envWithAgy, antigravityProfile.launch.managedInstall)).toBeUndefined()
+    }
+    const officialPrepare = prepareProfileEngine(officialManagedProfile, undefined, envWithAgy)
     const driverTampered = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
-      profile: antigravityProfile,
+      profile: officialManagedProfile,
       cwd: DIR,
       storage: storeTampered,
       prepareEngine: officialPrepare,
@@ -3541,6 +3569,8 @@ describe("Antigravity cold attach and pre-action coverage", () => {
       ...antigravityProfile,
       launch: {
         ...antigravityProfile.launch,
+        managedInstall: parBin,
+        managedInstallFor: undefined,
         managedManifest: () => ({
           binary: "agy_acp_server.par",
           members: [

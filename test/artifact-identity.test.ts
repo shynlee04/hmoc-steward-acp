@@ -249,9 +249,20 @@ describe("MH-28 registry facts: 1.4.3, four supported targets", () => {
     const ctx = resolveCrossOsEnv({ platform: "win32", arch: "arm64", env: { USERPROFILE: "C:\\u" } })
     expect(resolveSupportedTarget(ctx.platform, ctx.arch)).toBe("win32-arm64")
     expect(antigravityManagedRoot({ USERPROFILE: "C:\\u" }, "win32")).toContain("1.4.3")
-    expect(antigravityProfile.launch.managedInstall).toContain("antigravity-acp")
-    const name = process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par"
-    expect(antigravityProfile.launch.managedInstall?.endsWith(name)).toBe(true)
+    const winManaged = antigravityProfile.launch.managedInstallFor?.({ USERPROFILE: "C:\\u" }, antigravityProfile.launch.managedInstall, ctx)
+    expect(winManaged).toContain("antigravity-acp")
+    expect(winManaged?.endsWith("agy_acp_server.exe")).toBe(true)
+    const darwinCtx = resolveCrossOsEnv({ platform: "darwin", arch: "arm64", homedir: "/u", env: { HOME: "/u" } })
+    const darwinManaged = antigravityProfile.launch.managedInstallFor?.({ HOME: "/u" }, antigravityProfile.launch.managedInstall, darwinCtx)
+    expect(darwinManaged).toContain("antigravity-acp")
+    expect(darwinManaged?.endsWith("agy_acp_server.par")).toBe(true)
+    if (antigravityPlatform()?.members !== undefined) {
+      expect(antigravityProfile.launch.managedInstall).toContain("antigravity-acp")
+      const name = process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par"
+      expect(antigravityProfile.launch.managedInstall?.endsWith(name)).toBe(true)
+    } else {
+      expect(antigravityProfile.launch.managedInstall).toBeUndefined()
+    }
   })
 })
 
