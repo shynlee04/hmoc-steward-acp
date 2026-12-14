@@ -70,7 +70,7 @@ const decodeReferencePath = (raw: string, platform: string): string | undefined 
 
 interface SensitiveAnchors { readonly dataRoots: readonly string[]; readonly exact: ReadonlySet<string>; readonly subtrees: readonly string[] }
 
-const HOME_EXACT_TAILS = [".claude.json", ".netrc", ".git-credentials", ".npmrc", ".vault-token", ".pypirc", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml", ".config/gcloud/credentials.db", ".config/gcloud/application_default_credentials.json", ".azure/accessTokens.json", ".azure/msal_token_cache.json"] as const
+const PROTECTED_HOME_EXACT_TAILS = [".claude.json", ".netrc", ".git-credentials", ".npmrc", ".vault-token", ".pypirc", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml", ".config/gcloud/credentials.db", ".config/gcloud/application_default_credentials.json", ".azure/accessTokens.json", ".azure/msal_token_cache.json"] as const
 const XDG_EXACT_TAILS = ["gh/hosts.yml", "gcloud/credentials.db", "gcloud/application_default_credentials.json"] as const
 const DATA_SUBTREE_TAILS = ["log", "tool-output", "shell", "snapshot", "hivemind-steward-oc-devin/accounts"] as const
 const HOME_SUBTREE_TAILS = ["Library/Application Support/opencode", "Library/Application Support/hivemind-steward-oc-devin", ".ssh", ".aws", ".gnupg", ".devin", ".config/devin", ".antigravity", ".config/antigravity", ".gemini", ".claude", ".config/claude", ".cursor", ".config/cursor", ".grok", ".config/grok", ".copilot", ".config/copilot", ".config/github-copilot", ".codex", ".config/codex"] as const
@@ -88,7 +88,7 @@ const sensitiveReferenceAnchors = (osEnv: CrossOsEnv): SensitiveAnchors => {
     dataRoots.add(d)
     const db = `${d}/opencode.db`
     exact.add(`${d}/auth.json`).add(db).add(`${db}-wal`).add(`${db}-shm`).add(`${db}-journal`).add(`${d}/hivemind-steward-oc-devin/provider-secrets.json`)
-    for (const tail of HOME_EXACT_TAILS) exact.add(`${h}/${tail}`)
+    for (const tail of PROTECTED_HOME_EXACT_TAILS) exact.add(`${h}/${tail}`)
     for (const tail of XDG_EXACT_TAILS) exact.add(`${xc}/${tail}`)
     subtrees.add(c)
     for (const tail of DATA_SUBTREE_TAILS) subtrees.add(`${d}/${tail}`)

@@ -1,0 +1,35 @@
+# HOL AI Plugin Scanner: scores the public repository on every push and PR.
+# - Read-only token, no secrets, checkout credentials are not persisted.
+# - Every action is pinned to a full 40-char commit SHA; the scanner wheel is
+#   verified against its committed SHA-256 and PyPI provenance before running.
+# Guide: https://github.com/hashgraph-online/awesome-ai-plugins/blob/main/SCANNER_GUIDE.md
+name: HOL Plugin Scanner
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hol-plugin-scanner-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    if: github.repository == 'shynlee04/hmoc-steward-acp'
+    name: HOL Plugin Scanner
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashgraph-online/ai-plugin-scanner-action@66a786b6ae4d10838e8e019102e2313e59909e28 # v1.2.824
+        with:
+          plugin_dir: "."
+          min_score: 75
+          fail_on_severity: none

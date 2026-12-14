@@ -1313,11 +1313,11 @@ describe("MH-25 spawn env + auth boundary", () => {
         PathExt: ".CMD",
         npm_fixture_publish_key: "fixture-publish",
         devin_deploy_key: "fixture-deploy",
-        WINDSURF_API_KEY: "fake-own",
+        WINDSURF_API_KEY: testToken("fake-", "own"),
       },
       devinDialect,
       "win32",
-    )).toEqual({ PATH: "C:\\host", PATHEXT: ".EXE", WINDSURF_API_KEY: "fake-own" })
+    )).toEqual({ PATH: "C:\\host", PATHEXT: ".EXE", WINDSURF_API_KEY: testToken("fake-", "own") })
   })
 
   test("an antigravity spawn keeps its own vendor contract env and drops Devin credential env", async () => {

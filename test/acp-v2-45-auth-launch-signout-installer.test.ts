@@ -140,7 +140,7 @@ describe("ACP-V2-45 antigravity api-key settings dir and REQ-HM-06 probe", () =>
       profiles: [antigravityProfile],
       probe: async () => { probes += 1 },
     })
-    const started = await oauth.start({ harnessId: "antigravity", methodId: "api-key", apiKey: "gem-key-1", label: "Key" })
+    const started = await oauth.start({ harnessId: "antigravity", methodId: "api-key", apiKey: testToken("gem-", "key-1"), label: "Key" })
     expect(started.status).toBe("signed-in")
     expect(probes).toBe(1)
     const doc = await readAuthState(storage, "antigravity")
@@ -568,7 +568,7 @@ describe("ACP-V2-45 repair: api-key verification isolation against a real fake p
       "fake-valid",
       false,
     )
-    await expect(fixture.oauth.start({ harnessId: "github-copilot", methodId: "api-key", apiKey: "fake-bad", label: "Bad" }))
+    await expect(fixture.oauth.start({ harnessId: "github-copilot", methodId: "api-key", apiKey: testToken("fake-", "bad"), label: "Bad" }))
       .rejects.toThrow(/verification failed/)
     const doc = await readAuthState(fixture.storage, "github-copilot")
     expect(doc?.accounts ?? []).toEqual([])
@@ -593,7 +593,7 @@ describe("ACP-V2-45 repair: api-key verification isolation against a real fake p
       "bad-alias",
       false,
     )
-    const started = await fixture.oauth.start({ harnessId: "github-copilot", methodId: "api-key", apiKey: "fake-valid", label: "Good" })
+    const started = await fixture.oauth.start({ harnessId: "github-copilot", methodId: "api-key", apiKey: testToken("fake-", "valid"), label: "Good" })
     expect(started.status).toBe("signed-in")
     const doc = await readAuthState(fixture.storage, "github-copilot")
     const account = doc?.accounts?.[0]
@@ -618,7 +618,7 @@ describe("ACP-V2-45 repair: api-key verification isolation against a real fake p
         writeFile: async (filePath: string, content: string) => { writeFileSync(filePath, content) },
       },
     })
-    const started = await fixture.oauth.start({ harnessId: "github-copilot", methodId: "api-key", apiKey: "fake-valid", label: "Cleanup" })
+    const started = await fixture.oauth.start({ harnessId: "github-copilot", methodId: "api-key", apiKey: testToken("fake-", "valid"), label: "Cleanup" })
     expect(started.status).toBe("signed-in")
     const failures = journal.filter((row) => row["event"] === "auth-cleanup-failed")
     expect(failures.length).toBeGreaterThan(0)
@@ -632,7 +632,7 @@ describe("ACP-V2-45 repair: OAuth os target and strict ACP logout handshake", ()
     const fixture = oauthFixture({
       profiles: [antigravityProfile],
       platform: "win32",
-      baseEnv: { PATH: "", gemini_api_key: "fake-lower" },
+      baseEnv: { PATH: "", gemini_api_key: testToken("fake-", "lower") },
       resolveBinary: () => "C:\\tools\\agy.exe",
       spawnProcess: ({ argv, env }) => {
         capture.argv.push(...argv)

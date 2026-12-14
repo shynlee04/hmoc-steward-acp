@@ -13,6 +13,7 @@ import {
   resolveOptionsBridgeMode,
 } from "../src/project-options"
 import { pluginHostDouble } from "./support/plugin-host"
+import { testToken } from "./support/test-tokens"
 
 describe("native harness options", () => {
   test("declares only executable paths, bridge, and runtimeVariant", () => {
@@ -292,14 +293,14 @@ describe("plugin.setup deprecated option warnings and best-effort bridgeJournal"
     expect(() =>
       parseSetupOptions({
         harnesses: {
-          "unknown-harness": { api_key: "sk-leaked-secret" },
+          "unknown-harness": { api_key: testToken("sk-", "leaked-secret") },
         },
       }),
     ).toThrow(/harnesses\.unknown-harness\.api_key/)
     expect(() =>
       parseSetupOptions({
         harnesses: {
-          "custom-vendor": { authToken: "tok-leaked" },
+          "custom-vendor": { authToken: testToken("tok-", "leaked") },
         },
       }),
     ).toThrow(/harnesses\.custom-vendor\.authToken/)

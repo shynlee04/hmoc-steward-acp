@@ -8,7 +8,7 @@
 // single-sourced contract.
 
 export const FORBIDDEN_PUBLIC_REPO_RE =
-  /^(?:\.(?:publicignore|planning|audit|agents|opencode|obsidian|claude|codex|cursor|devin|copilot|augment|bob|crush|iflow|kiro|qoder|roo|trae|windsurf|zcode|hivemind-extracted|local-builds|worktree)|copilot|legacy|prototypes|verify-journeys|vendor|release|node_modules|dist|private)(?:\/|$)|^skills(?:$|\/(?!hmoc-steward-acp-onboarding\/SKILL\.md$))|^docs\/(?:owner-notes|agents|acp|antigravity|freebuff|teach-me|vi)(?:\/|$)|^docs\/hosted-cli\.md$|(?:^|\/)(?:AGENTS|GLOSSARY)\.md$|(?:^|\/)\.DS_Store$|^(?:CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|opencode\.jsonc?|skills-lock\.json|delta-install\.sh)$|^scripts\/(?:sync-public\.sh|fetch-devin-acp-docs\.ts|antigravity-acp-1\.4\.0-receipt\.json|antigravity-acp-1\.4\.3-receipt\.json|check-upstream-versions\.ts|release-local\.ts|development-baseline\.json|check-baseline\.ts|local-build\.mjs|release-gate\.ts|verify-release-readback\.ts)$|^\.github\/(?:dependabot\.yml|workflows\/(?:release-.*\.yml|nightly-upstream-alignment\.yml))$|^src\/protocol\/(?:negotiate|v2-transport|v2-request-bridge|v1-permission|v2-permission)\.ts$|^test\/(?:acp-preview-conformance|core-session-bridge-v2|sync-public|release-local|release-pipeline|release-gate-diagnostics|release-gate-timeout|release-packed-payload|public-export-boundary|development-baseline|local-build|active-surface-quarantine|delegated-skill-reachability|private-workflows)\.test\.ts$|^test\/protocol\/(?:canonical-contract|negotiate|permission-contract|sdk-212-alignment|v2-transport)\.test\.ts$|^test\/support\/canonical-v2-peer\.ts$|^session-|^(?:Obsidian Plugins\.canvas|Pasted image .*\.png|The Hivemind Ecosystem and Hierarchy\.md|The trajectory\.md|Untitled\.base|about-custom-tools\.md|guidelines-to-custom-tools\.md|hivemind-steward-oc-devin-dev\.code-workspace)$|\.log$/
+  /^(?:\.(?:publicignore|planning|audit|agents|opencode|obsidian|claude|codex|cursor|devin|copilot|augment|bob|crush|iflow|kiro|qoder|roo|trae|windsurf|zcode|hivemind-extracted|local-builds|worktree)|copilot|legacy|prototypes|verify-journeys|vendor|release|node_modules|dist|private)(?:\/|$)|^skills(?:$|\/(?!hmoc-steward-acp-onboarding\/(?:SKILL\.md|LICENSE|SECURITY\.md)$))|^docs\/(?:owner-notes|agents|acp|antigravity|freebuff|teach-me|vi)(?:\/|$)|^docs\/hosted-cli\.md$|(?:^|\/)(?:AGENTS|GLOSSARY)\.md$|(?:^|\/)\.DS_Store$|^(?:CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|opencode\.jsonc?|skills-lock\.json|delta-install\.sh)$|^scripts\/(?:sync-public\.sh|fetch-devin-acp-docs\.ts|antigravity-acp-1\.4\.0-receipt\.json|antigravity-acp-1\.4\.3-receipt\.json|check-upstream-versions\.ts|release-local\.ts|development-baseline\.json|check-baseline\.ts|local-build\.mjs|release-gate\.ts|verify-release-readback\.ts)$|^\.github\/(?:dependabot\.yml|workflows\/(?:release-.*\.yml|nightly-upstream-alignment\.yml))$|^src\/protocol\/(?:negotiate|v2-transport|v2-request-bridge|v1-permission|v2-permission)\.ts$|^test\/(?:acp-preview-conformance|core-session-bridge-v2|sync-public|release-local|release-pipeline|release-gate-diagnostics|release-gate-timeout|release-packed-payload|public-export-boundary|development-baseline|local-build|active-surface-quarantine|delegated-skill-reachability|private-workflows)\.test\.ts$|^test\/protocol\/(?:canonical-contract|negotiate|permission-contract|sdk-212-alignment|v2-transport)\.test\.ts$|^test\/support\/canonical-v2-peer\.ts$|^session-|^(?:Obsidian Plugins\.canvas|Pasted image .*\.png|The Hivemind Ecosystem and Hierarchy\.md|The trajectory\.md|Untitled\.base|about-custom-tools\.md|guidelines-to-custom-tools\.md|hivemind-steward-oc-devin-dev\.code-workspace)$|\.log$/
 
 /**
  * Required root entries for the full-source public repository
@@ -62,6 +62,7 @@ export const PUBLIC_REPO_REQUIRED_GITHUB: ReadonlyMap<string, "file" | "dir"> = 
 
 export const PUBLIC_REPO_REQUIRED_WORKFLOWS: ReadonlySet<string> = new Set([
   "ci.yml",
+  "hol-plugin-scanner.yml",
   "triage-public-issues.yml",
 ])
 
@@ -77,6 +78,8 @@ export const PUBLIC_REPO_REQUIRED_SKILLS_SUBDIR: ReadonlyMap<string, "file" | "d
 
 export const PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL: ReadonlyMap<string, "file" | "dir"> = new Map<string, "file" | "dir">([
   ["SKILL.md", "file"],
+  ["LICENSE", "file"],
+  ["SECURITY.md", "file"],
 ])
 
 export const PUBLIC_EXCLUDED_SUBTREE_PATHS: readonly string[] = [

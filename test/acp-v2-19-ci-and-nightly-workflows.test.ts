@@ -332,6 +332,7 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     ])
     expect([...PUBLIC_REPO_REQUIRED_WORKFLOWS].sort()).toEqual([
       "ci.yml",
+      "hol-plugin-scanner.yml",
       "triage-public-issues.yml",
     ])
     expect([...PUBLIC_REPO_REQUIRED_SCRIPTS].sort()).toEqual([
@@ -344,9 +345,13 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
       ".github/ISSUE_TEMPLATE/bug_report.yml",
       ".github/ISSUE_TEMPLATE/harness_compat_conflict.yml",
       ".github/workflows/triage-public-issues.yml",
+      ".github/workflows/hol-plugin-scanner.yml",
       ".github/workflows/ci.yml",
       "scripts/build-npm.ts",
       "scripts/scan-secrets.ts",
+      "skills/hmoc-steward-acp-onboarding/SKILL.md",
+      "skills/hmoc-steward-acp-onboarding/LICENSE",
+      "skills/hmoc-steward-acp-onboarding/SECURITY.md",
     ]
     const refusedPrivatePaths = [
       ".github/workflows/nightly-upstream-alignment.yml",
@@ -477,5 +482,33 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     expect(completeBug.addedLabels).toEqual([["needs-triage", "bug"]])
     expect(completeBug.createdComments).toEqual([])
     expect(completeBug.closedCount).toBe(0)
+  })
+
+  test("hol-plugin-scanner.yml runs read-only SHA-pinned HOL scanner on the public repo only", () => {
+    const rel = ".github/workflows/hol-plugin-scanner.yml"
+    const wf = parseYamlFile(rel)
+    const raw = readFileSync(join(REPO_ROOT, rel), "utf8")
+    expect(UNPINNED_ACTION_RE.test(raw), `${rel} must SHA-pin every uses: action`).toBe(false)
+    expect(wf.permissions).toEqual({ contents: "read" })
+
+    const jobs = wf.jobs
+    expect(isRecord(jobs)).toBe(true)
+    if (!isRecord(jobs)) return
+    const scanJob = jobs.scan
+    expect(isRecord(scanJob)).toBe(true)
+    if (!isRecord(scanJob)) return
+    expect(scanJob.if).toBe("github.repository == 'shynlee04/hmoc-steward-acp'")
+    expect(Array.isArray(scanJob.steps)).toBe(true)
+    if (!Array.isArray(scanJob.steps)) return
+
+    const checkout = scanJob.steps.find((s) => isRecord(s) && typeof s.uses === "string" && s.uses.startsWith("actions/checkout@"))
+    expect(isRecord(checkout) && isRecord(checkout.with) && checkout.with["persist-credentials"]).toBe(false)
+    const scanner = scanJob.steps.find(
+      (s) => isRecord(s) && typeof s.uses === "string" && s.uses.startsWith("hashgraph-online/ai-plugin-scanner-action@"),
+    )
+    expect(scanner, "hol-plugin-scanner.yml must invoke hashgraph-online/ai-plugin-scanner-action").toBeDefined()
+    for (const runStep of collectRunSteps(wf)) {
+      expect(runStep.run).not.toContain("${{")
+    }
   })
 })
