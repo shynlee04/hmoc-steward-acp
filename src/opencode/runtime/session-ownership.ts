@@ -147,6 +147,9 @@ export interface SessionOwnershipRegistry {
   endTurn(sessionID: string, harness: string, turnId: string): void
   setForegroundSubagent(parentSessionID: string, childSessionID: string, active: boolean): void
   setForeignExecuted(sessionID: string, childSessionID: string, active: boolean): void
+  markBackgroundSubagent(childSessionID: string): void
+  isBackgroundSubagent(childSessionID: string): boolean
+  clearBackgroundSubagent(childSessionID: string): void
   activeStateOf(sessionID: string): SessionOwnershipState | undefined
   registerEvictionListener(harness: string, evict: (sessionID: string) => void): () => void
   evictOtherDrivers(sessionID: string, current: DriverIdentity): void
@@ -159,9 +162,12 @@ interface MutableOwnershipEntry {
   readonly foreignExecuted: Set<string>
 }
 
+const MAX_BACKGROUND_SUBAGENTS = 256
+
 export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
   const entries = new Map<string, MutableOwnershipEntry>()
   const listeners = new Map<string, Set<(sessionID: string) => void>>()
+  const backgroundSubagents = new Set<string>()
 
   const getOrCreate = (sessionID: string): MutableOwnershipEntry => {
     let entry = entries.get(sessionID)
@@ -244,6 +250,27 @@ export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
       entry.foreignExecuted.delete(childSessionID)
       pruneIfEmpty(sessionID, entry)
     },
+    markBackgroundSubagent(childSessionID) {
+      if (backgroundSubagents.has(childSessionID)) {
+        backgroundSubagents.delete(childSessionID)
+      } else if (backgroundSubagents.size >= MAX_BACKGROUND_SUBAGENTS) {
+        const oldest = backgroundSubagents.values().next().value
+        if (oldest !== undefined) backgroundSubagents.delete(oldest)
+      }
+      backgroundSubagents.add(childSessionID)
+      // Self-heal if session.execution.started raced ahead of launch metadata.
+      for (const [parentID, entry] of [...entries.entries()]) {
+        if (entry.foregroundSubagents.delete(childSessionID)) {
+          pruneIfEmpty(parentID, entry)
+        }
+      }
+    },
+    isBackgroundSubagent(childSessionID) {
+      return backgroundSubagents.has(childSessionID)
+    },
+    clearBackgroundSubagent(childSessionID) {
+      backgroundSubagents.delete(childSessionID)
+    },
     activeStateOf(sessionID) {
       const entry = entries.get(sessionID)
       if (entry === undefined) return undefined
@@ -270,6 +297,7 @@ export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
     evictOtherDrivers,
     forgetSession(sessionID) {
       entries.delete(sessionID)
+      backgroundSubagents.delete(sessionID)
       for (const [parentID, entry] of [...entries.entries()]) {
         entry.foregroundSubagents.delete(sessionID)
         entry.foreignExecuted.delete(sessionID)
@@ -277,4 +305,21 @@ export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
       }
     },
   }
+}
+
+declare global {
+  var __hmocStewardOwnershipRegistriesV1: Map<string, SessionOwnershipRegistry> | undefined
+}
+
+// Process-scoped ownership registry keyed by structural workspace location so
+// active turn leases, foreground/background subagents, and eviction listeners
+// survive cross-snapshot path reloads while keeping isolated unit-test maps.
+export const sessionOwnershipRegistryFor = (locationKey: string): SessionOwnershipRegistry => {
+  const registries = (globalThis.__hmocStewardOwnershipRegistriesV1 ??= new Map())
+  let registry = registries.get(locationKey)
+  if (registry === undefined) {
+    registry = createSessionOwnershipRegistry()
+    registries.set(locationKey, registry)
+  }
+  return registry
 }

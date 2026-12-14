@@ -3,18 +3,28 @@ import type { Plugin } from "@opencode/plugin"
 import { mergeEffectivePermissionRules, narrowChildSessionPermissions } from "../core/permission-policy"
 import { resolveCrossOsEnv } from "../cross-os-platform"
 import { REGISTERED_PROFILES, type HarnessProfile } from "../harness-profile"
-import { isLiteralWildcardSafe } from "../opencode/provider-adapter"
+import { isLiteralWildcardSafe, type SessionOwnershipRegistry } from "../opencode/provider-adapter"
 import type {
   OpenCodeSubagentAgentInfo,
   OpenCodeSubagentCallInput,
   OpenCodeSubagentCallResult,
   OpenCodeSubagentPermissionRule,
   OpenCodeSubagentPort,
+  OpenCodeSubagentWaitInput,
+  OpenCodeSubagentWaitOptions,
+  OpenCodeSubagentWaitResult,
 } from "../opencode/provider-types"
 import { authorizeBridgeAgent } from "../opencode/subagent-policy"
 import type { ResolvedBridgeMode } from "../project-options"
 import { isAbsentAgentRead } from "./agent-read"
-import { isAbsentSessionRead } from "./role-scope"
+import {
+  awaitForegroundChild,
+  inspectSubagentActivity,
+  raceWithControls,
+  readSessionRecordSafe,
+  snapshotToCallResult,
+  waitSubagentsOnHost,
+} from "./subagent-activity"
 import {
   authorizeAndObserveSubagentToolCall,
   nativeBuiltinSelectionGuard,
@@ -170,273 +180,14 @@ const parseModelRecord = (raw: unknown): ParsedModelRef | undefined => {
   }
 }
 
-const readSessionRecord = async (
-  ctx: PluginContext,
-  sessionID: string,
-  options?: { readonly allowError?: boolean },
-): Promise<Record<string, unknown> | undefined> => {
-  if (typeof ctx.session.get !== "function") return undefined
-  try {
-    const row: unknown = await ctx.session.get({ sessionID })
-    return isRecord(row) ? row : undefined
-  } catch (error) {
-    if (options?.allowError === true || isAbsentSessionRead(error, sessionID)) return undefined
-    throw error
-  }
-}
-
-const readSessionContext = async (ctx: PluginContext, sessionID: string): Promise<readonly unknown[] | undefined> => {
-  if (typeof ctx.session.context !== "function") return undefined
-  const rows: unknown = await ctx.session.context({ sessionID }).catch(() => undefined)
-  return Array.isArray(rows) ? rows : undefined
-}
-
-const SUBAGENT_NO_TEXT_RESPONSE = "Subagent completed without a text response."
-
-const extractErrorDetail = (error: unknown): string | undefined => {
-  if (typeof error === "string") {
-    const trimmed = error.trim()
-    return trimmed.length > 0 ? trimmed : undefined
-  }
-  if (error instanceof Error) {
-    const trimmed = error.message.trim()
-    return trimmed.length > 0 ? trimmed : undefined
-  }
-  if (!isRecord(error)) return undefined
-  const msg = typeof error.message === "string" ? error.message.trim() : ""
-  if (msg.length > 0) return msg
-  const type = typeof error.type === "string" ? error.type.trim() : ""
-  return type.length > 0 ? type : undefined
-}
-
-const NON_BREAKING_TRANSCRIPT_ROW_TYPES: ReadonlySet<string> = new Set([
-  "synthetic",
-  "system",
-  "skill",
-  "shell",
-])
-const FOREGROUND_SETTLE_MAX_RETRIES = 4
-const FOREGROUND_SETTLE_RETRY_MS = 10
-
-const extractSettledTurnOutput = (
-  childSessionID: string,
-  settledRow: Record<string, unknown> | undefined,
-  contextInfos: readonly unknown[] | undefined,
-): { readonly status: "completed" | "error"; readonly output: string } => {
-  const rows = contextInfos ?? []
-  const lastUserIdx = rows.findLastIndex((row) => isRecord(row) && row.type === "user")
-  const tail = lastUserIdx >= 0 ? rows.slice(lastUserIdx + 1) : rows
-
-  let latestIdle: Record<string, unknown> | undefined
-  let latestIdleIdx = -1
-  for (let i = tail.length - 1; i >= 0; i -= 1) {
-    const row = tail[i]
-    if (isRecord(row) && row.type === "idle") {
-      latestIdle = row
-      latestIdleIdx = i
-      break
-    }
-  }
-
-  const scanStart = latestIdleIdx >= 0 ? latestIdleIdx - 1 : tail.length - 1
-  const trailingAssistants: Record<string, unknown>[] = []
-  for (let i = scanStart; i >= 0; i -= 1) {
-    const row = tail[i]
-    if (!isRecord(row)) break
-    if (row.type === "assistant") {
-      trailingAssistants.unshift(row)
-      continue
-    }
-    if (typeof row.type === "string" && NON_BREAKING_TRANSCRIPT_ROW_TYPES.has(row.type)) {
-      continue
-    }
-    break
-  }
-
-  const lastAssistant = trailingAssistants.at(-1)
-  const failedDetail =
-    extractErrorDetail(settledRow?.error) ??
-    extractErrorDetail(latestIdle?.error) ??
-    extractErrorDetail(lastAssistant?.error)
-
-  const idleOutcome = typeof latestIdle?.outcome === "string" ? latestIdle.outcome : undefined
-  if (idleOutcome === "interrupted") {
-    return { status: "error", output: `Subagent cancelled (sessionID: ${childSessionID})` }
-  }
-  if (idleOutcome === "failed" || latestIdle?.error !== undefined || lastAssistant?.error !== undefined) {
-    return {
-      status: "error",
-      output:
-        failedDetail !== undefined
-          ? `Subagent failed (sessionID: ${childSessionID}): ${failedDetail}`
-          : `Subagent failed (sessionID: ${childSessionID})`,
-    }
-  }
-
-  const texts: string[] = []
-  for (const assistant of trailingAssistants) {
-    const content = Array.isArray(assistant.content) ? assistant.content : []
-    for (const part of content) {
-      if (isRecord(part) && part.type === "text" && typeof part.text === "string" && part.text.length > 0) {
-        texts.push(part.text)
-      }
-    }
-  }
-  return {
-    status: "completed",
-    output: texts.length > 0 ? texts.join("\n\n") : SUBAGENT_NO_TEXT_RESPONSE,
-  }
-}
-
 const directoryFromSessionRow = (row: Record<string, unknown> | undefined, fallback: string): string => {
   const loc = isRecord(row?.location) ? row.location : undefined
   return typeof loc?.directory === "string" && loc.directory.length > 0 ? loc.directory : fallback
 }
 
 const sessionDirectoryFor = async (ctx: PluginContext, sessionID: string): Promise<string> => {
-  const row = await readSessionRecord(ctx, sessionID)
+  const row = await readSessionRecordSafe(ctx, sessionID)
   return directoryFromSessionRow(row, ctx.location.directory)
-}
-
-const waitForSessionWithAbort = async (
-  waitFn: (input: { readonly sessionID: string }, requestOptions?: { readonly signal?: AbortSignal }) => Promise<void>,
-  sessionID: string,
-  signal: AbortSignal,
-): Promise<"settled" | "aborted"> => {
-  if (signal.aborted) return "aborted"
-  let onAbort: (() => void) | undefined
-  const abortPromise = new Promise<"aborted">((resolve) => {
-    onAbort = () => resolve("aborted")
-    signal.addEventListener("abort", onAbort, { once: true })
-  })
-  const waitPromise = waitFn({ sessionID }, { signal }).then(
-    () => "settled" as const,
-    (error: unknown) => {
-      if (signal.aborted) return "aborted" as const
-      throw error
-    },
-  )
-  try {
-    return await Promise.race([waitPromise, abortPromise])
-  } finally {
-    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort)
-  }
-}
-
-const waitDelayAbortable = (ms: number, signal: AbortSignal): Promise<"elapsed" | "aborted"> => {
-  if (signal.aborted) return Promise.resolve("aborted")
-  return new Promise<"elapsed" | "aborted">((resolve) => {
-    const onAbort = (): void => {
-      clearTimeout(timer)
-      resolve("aborted")
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort)
-      resolve("elapsed")
-    }, ms)
-    signal.addEventListener("abort", onAbort, { once: true })
-  })
-}
-
-const awaitForegroundChild = async (
-  ctx: PluginContext,
-  childSessionID: string,
-  signal: AbortSignal,
-): Promise<OpenCodeSubagentCallResult> => {
-  if (typeof ctx.session.wait !== "function") {
-    return {
-      sessionID: childSessionID,
-      status: "running",
-      output: `Subagent started (sessionID: ${childSessionID}); host does not expose session.wait to await foreground completion.`,
-    }
-  }
-  const waitOnce = () =>
-    waitForSessionWithAbort(
-      (waitInput, options) => ctx.session.wait(waitInput, options),
-      childSessionID,
-      signal,
-    )
-  const cancelResult = async (): Promise<OpenCodeSubagentCallResult> => {
-    if (typeof ctx.session.interrupt === "function") {
-      await ctx.session.interrupt({ sessionID: childSessionID }).catch(() => {})
-    }
-    return {
-      sessionID: childSessionID,
-      status: "error",
-      output: `Subagent cancelled (sessionID: ${childSessionID})`,
-    }
-  }
-  if ((await waitOnce()) === "aborted") {
-    return cancelResult()
-  }
-  let [settledRow, contextInfos] = await Promise.all([
-    readSessionRecord(ctx, childSessionID, { allowError: true }),
-    readSessionContext(ctx, childSessionID),
-  ])
-  let outcome = typeof settledRow?.outcome === "string" ? settledRow.outcome : undefined
-  // The host's subagent job startup is asynchronous; `session.wait` can
-  // return before the child job registers or updates `outcome`, so poll/re-wait
-  // briefly before declaring the outcome unreadable.
-  for (
-    let attempt = 0;
-    attempt < FOREGROUND_SETTLE_MAX_RETRIES &&
-    typeof ctx.session.get === "function" &&
-    outcome === undefined &&
-    !signal.aborted;
-    attempt += 1
-  ) {
-    if ((await waitDelayAbortable(FOREGROUND_SETTLE_RETRY_MS, signal)) === "aborted") {
-      return cancelResult()
-    }
-    if ((settledRow === undefined || settledRow.status === "running") && (await waitOnce()) === "aborted") {
-      return cancelResult()
-    }
-    ;[settledRow, contextInfos] = await Promise.all([
-      readSessionRecord(ctx, childSessionID, { allowError: true }),
-      readSessionContext(ctx, childSessionID),
-    ])
-    outcome = typeof settledRow?.outcome === "string" ? settledRow.outcome : undefined
-  }
-  if (outcome !== "succeeded" && signal.aborted) {
-    return cancelResult()
-  }
-  if (outcome === "failed") {
-    const settled = extractSettledTurnOutput(childSessionID, settledRow, contextInfos)
-    if (settled.status === "error") {
-      return { sessionID: childSessionID, status: "error", output: settled.output }
-    }
-    const detail = extractErrorDetail(settledRow?.error)
-    return {
-      sessionID: childSessionID,
-      status: "error",
-      output:
-        detail !== undefined
-          ? `Subagent failed (sessionID: ${childSessionID}): ${detail}`
-          : `Subagent failed (sessionID: ${childSessionID})`,
-    }
-  }
-  if (outcome === "interrupted") {
-    return {
-      sessionID: childSessionID,
-      status: "error",
-      output: `Subagent cancelled (sessionID: ${childSessionID})`,
-    }
-  }
-  // A wired `session.get` is the only proof of a settled outcome; a missing
-  // row or an unrecognized outcome after `wait` must never read as success.
-  if (outcome !== "succeeded" && typeof ctx.session.get === "function") {
-    return {
-      sessionID: childSessionID,
-      status: "error",
-      output: `Subagent outcome unreadable after wait (sessionID: ${childSessionID})`,
-    }
-  }
-  const settled = extractSettledTurnOutput(childSessionID, settledRow, contextInfos)
-  return {
-    sessionID: childSessionID,
-    status: settled.status,
-    output: settled.output,
-  }
 }
 
 const readAgentData = async (
@@ -463,7 +214,9 @@ const executeViaSessionFallback = async (
     readonly guard: SubagentSelectionGuard
     readonly observers: readonly SelectionObserver[]
     readonly emitProgress: (event: SubagentProgressEvent) => Promise<void>
+    readonly ownershipRegistry?: Pick<SessionOwnershipRegistry, "markBackgroundSubagent" | "isBackgroundSubagent" | "clearBackgroundSubagent">
   },
+  waitOptions?: OpenCodeSubagentWaitOptions,
 ): Promise<OpenCodeSubagentCallResult> => {
   if (signal.aborted) {
     throw new Error("opencode_subagent aborted")
@@ -484,7 +237,7 @@ const executeViaSessionFallback = async (
       ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
     },
   })
-  const parentRow = await readSessionRecord(ctx, input.parentSessionID)
+  const parentRow = await readSessionRecordSafe(ctx, input.parentSessionID)
   const parentAgent = typeof parentRow?.agent === "string" && parentRow.agent.length > 0 ? parentRow.agent : undefined
   const directory = directoryFromSessionRow(parentRow, ctx.location.directory)
   if (typeof ctx.permission?.assert === "function") {
@@ -547,7 +300,7 @@ const executeViaSessionFallback = async (
       data: { sessionID: input.parentSessionID, id: auth.callID, metadata: { sessionID: childSessionID } },
     })
   } else {
-    const existingRow = await readSessionRecord(ctx, childSessionID)
+    const existingRow = await readSessionRecordSafe(ctx, childSessionID)
     const currentAgent = typeof existingRow?.agent === "string" ? existingRow.agent : undefined
     const agentChanged = currentAgent !== input.agent
     if (agentChanged && typeof ctx.session.switchAgent === "function") {
@@ -558,11 +311,23 @@ const executeViaSessionFallback = async (
       await ctx.session.switchModel({ sessionID: childSessionID, model: modelToSwitch })
     }
   }
-  await Reflect.apply(promptFn, ctx.session, [{
-    sessionID: childSessionID,
-    text: input.prompt,
-    delivery: "steer",
-  }])
+  const priorWasBackground = auth.ownershipRegistry?.isBackgroundSubagent(childSessionID) ?? false
+  if (input.background === false) {
+    auth.ownershipRegistry?.clearBackgroundSubagent(childSessionID)
+  } else {
+    auth.ownershipRegistry?.markBackgroundSubagent(childSessionID)
+  }
+  try {
+    await Reflect.apply(promptFn, ctx.session, [{
+      sessionID: childSessionID,
+      text: input.prompt,
+      delivery: "steer",
+    }])
+  } catch (error) {
+    if (priorWasBackground) auth.ownershipRegistry?.markBackgroundSubagent(childSessionID)
+    else auth.ownershipRegistry?.clearBackgroundSubagent(childSessionID)
+    throw error
+  }
   if (input.background !== false) {
     return {
       sessionID: childSessionID,
@@ -570,7 +335,7 @@ const executeViaSessionFallback = async (
       output: `running:${childSessionID}`,
     }
   }
-  return awaitForegroundChild(ctx, childSessionID, signal)
+  return awaitForegroundChild(ctx, childSessionID, signal, waitOptions)
 }
 
 export interface SubagentProgressEvent {
@@ -589,6 +354,7 @@ export interface OpenCodeSubagentPortOptions {
   readonly observers?: readonly SelectionObserver[] | (() => readonly SelectionObserver[])
   readonly isEnabled?: () => boolean
   readonly onProgress?: SubagentProgressObserver
+  readonly ownershipRegistry?: Pick<SessionOwnershipRegistry, "markBackgroundSubagent" | "isBackgroundSubagent" | "clearBackgroundSubagent">
 }
 
 export interface ManagedOpenCodeSubagentPort extends OpenCodeSubagentPort {
@@ -605,7 +371,7 @@ export const createOpenCodeSubagentPort = (
   const registeredObservers = new Map<string, SelectionObserver>()
   const registeredGuards = new Map<string, SubagentSelectionGuard>()
   const registeredProgressObservers = new Map<string, SubagentProgressObserver>()
-  const pendingSubagents = new Set<string>()
+  const ownershipRegistry = options?.ownershipRegistry
   const guard: SubagentSelectionGuard = async (event) => {
     await baseGuard(event)
     for (const harnessGuard of registeredGuards.values()) {
@@ -652,7 +418,7 @@ export const createOpenCodeSubagentPort = (
         return parsed === undefined ? [] : [parsed]
       })
     },
-    executeSubagent: async (input, signal) => {
+    executeSubagent: async (input, signal, waitOptions) => {
       if (options?.isEnabled !== undefined && !options.isEnabled()) {
         throw new Error("subagent: Hivemind Steward bridge is disabled in settings.")
       }
@@ -661,15 +427,23 @@ export const createOpenCodeSubagentPort = (
       }
       const callID = `call_mcp_${randomUUID()}`
       const observers = collectObservers()
-      pendingSubagents.add(callID)
       let failed = false
+      let preLaunchMutatedID: string | undefined
+      let preLaunchPriorWasBackground = false
+      let launchStarted = false
       try {
         const tools: readonly unknown[] = typeof ctx.tool?.list === "function"
           ? await ctx.tool.list().then((rows) => (Array.isArray(rows) ? rows : []), () => [])
           : []
         const subagentTool = tools.find(isCallableSubagentTool)
         if (subagentTool === undefined) {
-          return await executeViaSessionFallback(ctx, input, signal, { callID, guard, observers, emitProgress })
+          return await executeViaSessionFallback(
+            ctx,
+            input,
+            signal,
+            { callID, guard, observers, emitProgress, ...(ownershipRegistry === undefined ? {} : { ownershipRegistry }) },
+            waitOptions,
+          )
         }
         await authorizeAndObserveSubagentToolCall({
           guard,
@@ -682,7 +456,7 @@ export const createOpenCodeSubagentPort = (
             ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
           },
         })
-        const parentRow = await readSessionRecord(ctx, input.parentSessionID, { allowError: true })
+        const parentRow = await readSessionRecordSafe(ctx, input.parentSessionID, { allowError: true })
         const parentAgent = typeof parentRow?.agent === "string" && parentRow.agent.length > 0 ? parentRow.agent : "build"
         const toolInput: Record<string, unknown> = {
           agent: input.agent,
@@ -692,8 +466,23 @@ export const createOpenCodeSubagentPort = (
           ...(input.background === undefined ? {} : { background: input.background }),
           ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
         }
-        let progressSessionID: string | undefined
-        const result = await subagentTool.execute(toolInput, {
+        let progressSessionID: string | undefined = input.sessionID
+        let markedBackgroundID: string | undefined
+        if (input.sessionID !== undefined && ownershipRegistry !== undefined) {
+          preLaunchMutatedID = input.sessionID
+          preLaunchPriorWasBackground = ownershipRegistry.isBackgroundSubagent(input.sessionID)
+          if (input.background === false) {
+            ownershipRegistry.clearBackgroundSubagent(input.sessionID)
+          } else {
+            ownershipRegistry.markBackgroundSubagent(input.sessionID)
+            markedBackgroundID = input.sessionID
+          }
+        }
+        const startedAt = Date.now()
+        // Only explicit parent cancellation (`signal`) is passed into OpenCode's
+        // builtin `subagent` tool so an HTTP client disconnect or transport slice
+        // yield NEVER triggers OpenCode's `Effect.onInterrupt -> sessions.interrupt`.
+        const toolPromise = subagentTool.execute(toolInput, {
           sessionID: input.parentSessionID,
           agent: parentAgent,
           messageID: `msg_mcp_${randomUUID()}`,
@@ -701,7 +490,12 @@ export const createOpenCodeSubagentPort = (
           signal,
           progress: async (update) => {
             if (isRecord(update) && typeof update.sessionID === "string" && update.sessionID.length > 0) {
+              launchStarted = true
               progressSessionID = update.sessionID
+              if (input.background !== false) {
+                ownershipRegistry?.markBackgroundSubagent(update.sessionID)
+                markedBackgroundID = update.sessionID
+              }
             }
             await emitProgress({
               type: "session.tool.progress",
@@ -714,24 +508,82 @@ export const createOpenCodeSubagentPort = (
             },
           },
         })
+
+        const isForeground = input.background === false
+        if (isForeground && (waitOptions?.detachSignal !== undefined || (waitOptions?.waitSliceMs !== undefined && waitOptions.waitSliceMs > 0))) {
+          const race = await raceWithControls(toolPromise, {
+            cancelSignal: signal,
+            ...(waitOptions.detachSignal === undefined ? {} : { detachSignal: waitOptions.detachSignal }),
+            ...(waitOptions.waitSliceMs === undefined ? {} : { sliceMs: waitOptions.waitSliceMs }),
+          })
+          if (race.kind === "cancelled") {
+            void toolPromise.catch(() => {})
+            return {
+              ...(progressSessionID === undefined ? {} : { sessionID: progressSessionID }),
+              status: "error",
+              output: `Subagent cancelled${progressSessionID === undefined ? "" : ` (sessionID: ${progressSessionID})`}`,
+            }
+          }
+          if (race.kind === "detached" || race.kind === "slice-elapsed") {
+            const backgroundSettled = toolPromise.then(() => {}, () => {})
+            waitOptions.onDetachedPending?.(backgroundSettled)
+            if (progressSessionID !== undefined) {
+              const snapshot = await inspectSubagentActivity(ctx, progressSessionID)
+              return snapshotToCallResult(snapshot)
+            }
+            return {
+              status: "running",
+              output: "Subagent is still starting in the background (not timed out or interrupted).",
+            }
+          }
+          const extracted = extractToolOutput(race.value, false)
+          const output =
+            extracted.sessionID === undefined && progressSessionID !== undefined
+              ? { ...extracted, sessionID: progressSessionID }
+              : extracted
+          if (output.status !== "running" || output.sessionID === undefined) {
+            return output
+          }
+          const elapsed = Date.now() - startedAt
+          const remaining =
+            waitOptions.waitSliceMs !== undefined && Number.isFinite(waitOptions.waitSliceMs) && waitOptions.waitSliceMs > 0
+              ? Math.max(1, waitOptions.waitSliceMs - elapsed)
+              : undefined
+          return await awaitForegroundChild(ctx, output.sessionID, signal, {
+            ...waitOptions,
+            ...(remaining === undefined ? {} : { waitSliceMs: remaining }),
+          })
+        }
+
+        const result = await toolPromise
         const extracted = extractToolOutput(result, input.background !== false)
         const output =
           extracted.sessionID === undefined && progressSessionID !== undefined
             ? { ...extracted, sessionID: progressSessionID }
             : extracted
-        // ADR-15C: the host's builtin `subagent` always reports
-        // `status: "running"` and ignores `background: false`. A foreground bridge
-        // call still owes its caller the child's settled outcome, so wait on the
-        // session the builtin just launched and settle from its session record.
+        if (
+          input.background !== false &&
+          output.status === "running" &&
+          output.sessionID !== undefined &&
+          output.sessionID !== markedBackgroundID
+        ) {
+          ownershipRegistry?.markBackgroundSubagent(output.sessionID)
+        }
+        // ADR-15C: some hosts report `status: "running"` from builtin `subagent`
+        // even when `background: false` is passed. A foreground bridge call still
+        // awaits the child up to its safe transport slice.
         if (input.background !== false || output.status !== "running" || output.sessionID === undefined) {
           return output
         }
-        return await awaitForegroundChild(ctx, output.sessionID, signal)
+        return await awaitForegroundChild(ctx, output.sessionID, signal, waitOptions)
       } catch (error) {
+        if (preLaunchMutatedID !== undefined && !launchStarted && ownershipRegistry !== undefined) {
+          if (preLaunchPriorWasBackground) ownershipRegistry.markBackgroundSubagent(preLaunchMutatedID)
+          else ownershipRegistry.clearBackgroundSubagent(preLaunchMutatedID)
+        }
         failed = true
         throw error
       } finally {
-        pendingSubagents.delete(callID)
         if (failed) {
           await emitProgress({
             type: "session.tool.progress.error",
@@ -739,6 +591,12 @@ export const createOpenCodeSubagentPort = (
           }).catch(() => {})
         }
       }
+    },
+    waitSubagents: async (input: OpenCodeSubagentWaitInput, waitOptions?: OpenCodeSubagentWaitOptions): Promise<OpenCodeSubagentWaitResult> => {
+      if (options?.isEnabled !== undefined && !options.isEnabled()) {
+        throw new Error("subagent: Hivemind Steward bridge is disabled in settings.")
+      }
+      return waitSubagentsOnHost(ctx, input, waitOptions)
     },
   }
 }

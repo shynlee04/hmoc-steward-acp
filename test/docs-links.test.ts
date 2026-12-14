@@ -98,6 +98,7 @@ const ENGLISH_CANONICAL_DOCS = [
   "docs/support.md",
   "docs/agent-install.md",
   "skills/hmoc-steward-acp-onboarding/SKILL.md",
+  "skills/hmoc-steward-acp-onboarding/SECURITY.md",
 ] as const
 
 interface VietnameseDocSpec {
@@ -153,6 +154,7 @@ const ALL_DOC_FILES = [
   "docs/agent-install.md",
   "docs/agent-install.vi.md",
   "skills/hmoc-steward-acp-onboarding/SKILL.md",
+  "skills/hmoc-steward-acp-onboarding/SECURITY.md",
 ] as const
 
 const ALL_SHIPPED_DOCS = [...ALL_DOC_FILES, "CHANGELOG.md"] as const
@@ -638,6 +640,10 @@ describe("REL-04 essential user documentation language policy", () => {
       "ADR-016",
       "ADR-017",
       "ADR-17",
+      "ADR-018",
+      "ADR-18",
+      "ADR-019",
+      "ADR-19",
       "REQ-REL-",
       "ACP-V2-",
       "STEWARD_PROVIDER_RPC",

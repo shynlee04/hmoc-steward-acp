@@ -736,10 +736,20 @@ describe("Phase 3 module boundaries", () => {
     ).toEqual([])
   })
 
-  test("src/protocol/provider-ui-format.ts stays vendor-free with zero vendor harness literals", () => {
-    const target = join(ROOT, "src", "protocol", "provider-ui-format.ts")
-    expect(existsSync(target)).toBe(true)
-    expect(vendorHarnessLiteralViolations(readFileSync(target, "utf8"))).toEqual([])
+  test("src/protocol/provider-ui-format.ts and src/opencode/mcp-bridge/** stay vendor-free with zero vendor harness literals", () => {
+    const targets = [
+      join(ROOT, "src", "protocol", "provider-ui-format.ts"),
+      ...sourceFiles(join(ROOT, "src", "opencode", "mcp-bridge")).sort(),
+    ]
+    expect(targets.length).toBeGreaterThanOrEqual(3)
+    for (const target of targets) {
+      expect(existsSync(target)).toBe(true)
+      const rel = relative(ROOT, target).replaceAll("\\", "/")
+      expect({ path: rel, violations: vendorHarnessLiteralViolations(readFileSync(target, "utf8")) }).toEqual({
+        path: rel,
+        violations: [],
+      })
+    }
 
     const planted = [
       'if (id === "Devin") return "x"',

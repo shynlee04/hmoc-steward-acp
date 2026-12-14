@@ -3,9 +3,13 @@ import { asRecord } from "../../acp-session-catalog"
 import type { NativeForeignCoverage } from "../../core/permission-policy"
 import { resolveLiveEngineFsCoverage } from "../../engine-launch"
 import { startSessionMcpBridge } from "../mcp-bridge/server"
+import { OPENCODE_SUBAGENT_TOOL_NAME } from "../mcp-bridge/subagent-tool"
+import { OPENCODE_SUBAGENT_WAIT_TOOL_NAME } from "../mcp-bridge/subagent-wait-tool"
 import type { CanonicalHarnessSession, SessionMcpBridge } from "../provider-types"
+import { PENDING_SWITCH_PREFIX } from "./binding-format"
 import { bridgeContinuationNow, bridgeDepthAllowed, hasSameProviderCustomAgents, isBridgeEnabled } from "./bridge-grants"
 import { resolveAdmissionCoverage } from "./engine-policy"
+import { settleIdle } from "./lifecycle"
 import { resolveFsTakeoverEvidence, type ProviderRuntime } from "./state"
 
 const sessionAcceptsHttpMcp = (
@@ -108,6 +112,34 @@ const resolveBridgeForeignCoverage = (
   return runtime.options.foreignCoverage ?? { channels: [] }
 }
 
+// ADR-19B: return Steward's active per-session loopback bridge server name(s)
+// ONLY while the bridge is live-enabled and ONLY when the raw `mcpServer` and
+// `mcpTool` match Steward's exact bridge server and exposed tools
+// (`opencode_subagent`, `opencode_subagent_wait`) — preventing punctuation
+// normalization collisions on colliding ambient MCP servers.
+export const activeSessionMcpBridgeNames = (
+  runtime: ProviderRuntime,
+  sessionKeys: readonly (string | undefined)[],
+  mcpServer: string,
+  mcpTool: string | undefined,
+): readonly string[] => {
+  if (!isBridgeEnabled(runtime.options.bridge)) return []
+  if (mcpTool !== OPENCODE_SUBAGENT_TOOL_NAME && mcpTool !== OPENCODE_SUBAGENT_WAIT_TOOL_NAME) {
+    return []
+  }
+  const names = new Set<string>()
+  for (const rawKey of sessionKeys) {
+    if (rawKey === undefined || rawKey.length === 0) continue
+    for (const key of [rawKey, `${PENDING_SWITCH_PREFIX}${rawKey}`]) {
+      const bridge = runtime.mcpBridges.get(key)
+      if (bridge === undefined) continue
+      const serverName = bridge.mcpServerEntry.name
+      if (mcpServer === serverName) names.add(serverName)
+    }
+  }
+  return [...names]
+}
+
 export const openRuntimeSessionMcpBridge = async (
   runtime: ProviderRuntime,
   session: Pick<CanonicalHarnessSession, "capabilities" | "provenance">,
@@ -160,18 +192,26 @@ export const openRuntimeSessionMcpBridge = async (
   if (isClosedOrDeleted(runtime, input.parentSessionID, input.bridgeKey)) {
     return {}
   }
-  const bridge = await startSessionMcpBridge({
-    parentSessionID: input.parentSessionID,
-    cwd: runtime.options.cwd,
-    platform: runtime.crossOsEnv.platform,
-    harnessProviderID: runtime.options.profile.provider,
-    internalAgent: runtime.options.profile.internalAgent,
-    subagentPort: port,
-    resolveBridge: () => runtime.options.bridge,
-    readContinuation: (sessionID) => bridgeContinuationNow(runtime, sessionID),
-    checkDepthAllowed: (sessionID) => bridgeDepthAllowed(runtime, sessionID),
-    foreignCoverage: resolveBridgeForeignCoverage(runtime, session, input.accountId),
-  })
+  const mcpBridgeBudget = runtime.options.profile.mcpBridge
+  const bridge = await startSessionMcpBridge(
+    {
+      parentSessionID: input.parentSessionID,
+      cwd: runtime.options.cwd,
+      platform: runtime.crossOsEnv.platform,
+      harnessProviderID: runtime.options.profile.provider,
+      internalAgent: runtime.options.profile.internalAgent,
+      subagentPort: port,
+      resolveBridge: () => runtime.options.bridge,
+      readContinuation: (sessionID) => bridgeContinuationNow(runtime, sessionID),
+      checkDepthAllowed: (sessionID) => bridgeDepthAllowed(runtime, sessionID),
+      foreignCoverage: resolveBridgeForeignCoverage(runtime, session, input.accountId),
+      ...(mcpBridgeBudget?.waitSliceMs === undefined ? {} : { waitSliceMs: mcpBridgeBudget.waitSliceMs }),
+      ...(mcpBridgeBudget?.waitCeilingMs === undefined ? {} : { waitCeilingMs: mcpBridgeBudget.waitCeilingMs }),
+    },
+    {
+      onForegroundSettled: () => settleIdle(runtime),
+    },
+  )
   if (isClosedOrDeleted(runtime, input.parentSessionID, input.bridgeKey)) {
     await bridge.close().catch(() => {})
     return {}

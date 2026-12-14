@@ -156,6 +156,12 @@ export const createNativeDelegationDriver = (
     hostPermissionEvaluate: (event) => {
       runtime.options.permissionBridge?.observeEvaluate?.(event)
     },
+    armPermissionEvaluateWitness: () => {
+      runtime.options.permissionBridge?.armEvaluateWitness?.()
+    },
+    disarmPermissionEvaluateWitness: () => {
+      runtime.options.permissionBridge?.disarmEvaluateWitness?.()
+    },
     reconcilePendingPermissions: () =>
       runtime.options.permissionBridge?.reconcile?.() ?? Promise.resolve(),
     hostPermissionReply: (reply) => handleHostPermissionReply(runtime, reply),
@@ -453,6 +459,7 @@ export const syncInPlaceCompactionBarrier = async (
 
 export {
   createSessionOwnershipRegistry,
+  sessionOwnershipRegistryFor,
   normalizeSteerSelection,
   sameSteerSelection,
   shouldQueueSteer,

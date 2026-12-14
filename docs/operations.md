@@ -1,6 +1,6 @@
 # Operations guide
 
-English is canonical. See also the [Vietnamese operations guide](./operations.vi.md). Documentation for `0.8.0`.
+English is canonical. See also the [Vietnamese operations guide](./operations.vi.md). Documentation for `0.8.1`.
 
 This reference explains how `hmoc-steward-acp` behaves during daily operation: what registers at load, how catalog discovery governs model selection, how child sessions run and cancel, how OpenCode permissions govern foreign actions, and how sessions survive compaction and restarts.
 

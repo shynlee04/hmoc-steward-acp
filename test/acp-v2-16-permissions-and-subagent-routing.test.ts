@@ -4220,8 +4220,9 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
     ])
   })
 
-  test("[m-1] MCP HTTP SSE keepalive timer clears cleanly on early client disconnect", async () => {
-    let sawAbort = false
+  test("[m-1] MCP HTTP SSE keepalive timer clears cleanly on early client disconnect without cancelling the child", async () => {
+    let sawCancel = false
+    let sawDetach = false
     let releaseHandler: (() => void) | undefined
     const bridge = await startSessionMcpBridge(
       {
@@ -4232,8 +4233,9 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         checkDepthAllowed: async () => ({ allowed: true }),
         subagentPort: {
           listAgents: async () => [{ id: "reviewer", mode: "subagent", hidden: false }],
-          executeSubagent: async (_args, signal) => {
-            signal.addEventListener("abort", () => { sawAbort = true }, { once: true })
+          executeSubagent: async (_args, signal, waitOptions) => {
+            signal.addEventListener("abort", () => { sawCancel = true }, { once: true })
+            waitOptions?.detachSignal?.addEventListener("abort", () => { sawDetach = true }, { once: true })
             await new Promise<void>((resolve) => { releaseHandler = resolve })
             return { sessionID: "ses_child_m1", status: "completed", output: "done" }
           },
@@ -4267,12 +4269,14 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
     await reader!.read()
     await reader!.cancel()
     clientAbort.abort()
-    for (let i = 0; i < 100 && !sawAbort; i += 1) await Bun.sleep(10)
-    expect(sawAbort).toBe(true)
+    for (let i = 0; i < 100 && !sawDetach; i += 1) await Bun.sleep(10)
+    expect(sawDetach).toBe(true)
+    expect(sawCancel).toBe(false)
     // Wait past several keepalive intervals while handler is still unresolved to ensure cleared timer does not throw.
     await Bun.sleep(40)
     releaseHandler?.()
     await bridge.close()
+    expect(sawCancel).toBe(true)
   })
 
   test("[CS-TEST-01] injected non-host crossOsEnv governs state permissionFloor, permission-gates, and governed artifact upgrade platform checks", async () => {

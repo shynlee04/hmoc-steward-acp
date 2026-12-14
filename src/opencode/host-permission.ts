@@ -123,6 +123,7 @@ export interface HostPermissionBridge {
   observeAsked(event: HostPermissionAskedInput): void
   observeReplied(event: HostPermissionRepliedInput): void
   observeEvaluate(event: HostPermissionEvaluateInput): void
+  armEvaluateWitness(): void
   disarmEvaluateWitness(): void
   hasPending(): boolean
   reconcile(sessionIDs?: readonly string[]): Promise<void>
@@ -140,8 +141,9 @@ type GateCorrelationBase = {
   readonly sessionID: string
   readonly saveRequested: boolean
   readonly isolatedSourceMessageID: string
+  disarmedBeforeEvaluate: boolean
   evaluateObserved: boolean
-  autoResolved: boolean
+  policyAutoResolved: boolean
   cancelRequested: boolean
 }
 
@@ -251,8 +253,9 @@ export const createHostPermissionBridge = (
       sessionID: state.sessionID,
       saveRequested: state.saveRequested,
       isolatedSourceMessageID: state.isolatedSourceMessageID,
+      disarmedBeforeEvaluate: state.disarmedBeforeEvaluate,
       evaluateObserved: state.evaluateObserved,
-      autoResolved: state.autoResolved,
+      policyAutoResolved: state.policyAutoResolved,
       cancelRequested: state.cancelRequested,
       hostRequestID,
       ...(observedSourceMessageID === undefined ? {} : { observedSourceMessageID }),
@@ -343,8 +346,9 @@ export const createHostPermissionBridge = (
         sessionID: input.sessionID,
         saveRequested: Boolean(input.save && input.save.length > 0),
         isolatedSourceMessageID,
+        disarmedBeforeEvaluate: evaluateWitnessDisarmed,
         evaluateObserved: false,
-        autoResolved: evaluateWitnessDisarmed,
+        policyAutoResolved: false,
         cancelRequested: false,
       }
       gatesByNonce.set(nonce, awaitingState)
@@ -369,18 +373,20 @@ export const createHostPermissionBridge = (
         if (current.reply === "reject") {
           return { kind: "decided", id: input.id, effect: "deny", source: "user" }
         }
+        const disarmedUnwitnessed = evaluateWitnessDisarmed || (current.disarmedBeforeEvaluate && !current.evaluateObserved)
+        const effectiveAutoResolved = current.policyAutoResolved || disarmedUnwitnessed
         const directAlways = qualifiesForDirectAlways({
           evaluateObserved: current.evaluateObserved,
           hostSaveAllowed: current.hostSaveAllowed,
           hostRequiredFresh: current.hostRequiredFresh,
-          evaluateWitnessDisarmed,
-          autoResolved: current.autoResolved,
+          evaluateWitnessDisarmed: disarmedUnwitnessed,
+          autoResolved: effectiveAutoResolved,
           saveRequested: current.saveRequested,
           reply: current.reply,
           replyOrigin: current.replyOrigin,
         })
         const nonUserOrigin =
-          current.autoResolved || isNonUserPermissionReplyOrigin(current.replyOrigin)
+          effectiveAutoResolved || isNonUserPermissionReplyOrigin(current.replyOrigin)
         return {
           kind: "decided",
           id: input.id,
@@ -460,7 +466,7 @@ export const createHostPermissionBridge = (
       if (state.reply !== undefined) return
       state.reply = event.reply
       state.replyOrigin = event.origin
-      if (event.reply === "always" && isNonUserPermissionReplyOrigin(event.origin)) state.autoResolved = true
+      if (event.reply === "always" && isNonUserPermissionReplyOrigin(event.origin)) state.policyAutoResolved = true
       const waiter = state.resolveReply
       state.resolveReply = undefined
       waiter?.(event.reply)
@@ -473,12 +479,15 @@ export const createHostPermissionBridge = (
       if (state === undefined) return
       if (event.sessionID !== undefined && event.sessionID !== state.sessionID) return
       state.evaluateObserved = true
-      if (event.effect === "allow") state.autoResolved = true
+      if (event.effect === "allow") state.policyAutoResolved = true
+    },
+    armEvaluateWitness: () => {
+      evaluateWitnessDisarmed = false
     },
     disarmEvaluateWitness: () => {
       evaluateWitnessDisarmed = true
       for (const state of gatesByNonce.values()) {
-        state.autoResolved = true
+        if (!state.evaluateObserved) state.disarmedBeforeEvaluate = true
       }
     },
     hasPending: () => gatesByNonce.size > 0,

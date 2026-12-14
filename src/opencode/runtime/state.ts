@@ -319,7 +319,11 @@ export interface CompactionWaiter {
   onMessageChunk?(update: SessionUpdate, meta: UpdateMeta): void
 }
 
-const driverRuntimes = new WeakMap<object, ProviderRuntime>()
+declare global {
+  var __hmocStewardDriverRuntimesV1: WeakMap<object, ProviderRuntime> | undefined
+}
+
+const driverRuntimes = (globalThis.__hmocStewardDriverRuntimesV1 ??= new WeakMap())
 
 export const registerDriverRuntime = (driver: object, runtime: ProviderRuntime): void => {
   driverRuntimes.set(driver, runtime)

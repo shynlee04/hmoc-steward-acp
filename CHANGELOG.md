@@ -1,11 +1,51 @@
 # Changelog
 
+## 0.8.1 — 2026-12-14
+
+Patch release eliminating false interruptions of long-running subagents across
+all five active Harnesses and preserving in-flight sessions across plugin
+hot-reloads. Published to npm without Sigstore provenance attestation.
+
+### Fixed
+
+- **Long-running subagent resilience across all five Harnesses:** Separated
+  HTTP transport disconnection and wait-slice handoffs from explicit user
+  cancellation on the per-session loopback MCP bridge so upstream Harness MCP
+  client timeouts (such as Antigravity's 3-minute tool deadline or the 60-second
+  MCP SDK default) no longer abort or interrupt active OpenCode subagents while
+  they are thinking, reading files, or awaiting long-running background shell
+  commands. Short synchronous delegations still finish in one call, while longer
+  active runs return a non-error `running` status with live activity telemetry
+  (`phase`, `activeTools`, `stepCount`, `elapsedSeconds`, and
+  `lastActivitySecondsAgo`) and can be awaited, inspected, or explicitly
+  cancelled through the companion `opencode_subagent_wait` bridge tool (single
+  or up to 32 parallel direct children with strict parent-lineage checks and
+  SSE progress notifications).
+- **Accurate status on continued child turns:** Guarded child activity
+  inspection against stale outcomes retained from earlier turns so continued
+  subagents stay `running` until their active turn actually finishes.
+- **Zero spurious ambient-MCP permission prompts on Steward's own bridge:**
+  Recognized Steward's active per-session `opencode-bridge` tools as host-owned
+  while keeping disabled bridges (`bridge: false`), unrelated tools on colliding
+  MCP server names, and other unlisted ambient MCP servers fail-closed.
+- **Foreground queueing, background tracking, and driver retirement safety:**
+  Kept detached-but-running foreground subagents protected from Enter-steer
+  preemption and engine auth-recycling until they settle, and tracked
+  `background: true` children accurately so background delegations do not
+  unnecessarily queue user prompts.
+- **Mid-turn plugin hot-reload continuity:** Shared process-scoped dispatch,
+  runtime, permission-staging, and session-ownership registries across snapshot
+  reloads and re-armed permission evaluation custody when a replacement plugin
+  snapshot mounts so active turns, live foreign subagent replays, steering,
+  compaction sync, and permission approvals keep working uninterrupted.
+
 ## 0.8.0 — 2026-12-13
+
+*(Tagged on private and public mirrors and superseded by `0.8.1` prior to npm publication.)*
 
 Minor release hardening security boundaries, cross-Harness parity, TUI/GUI
 provider management, OpenCode `2.5.1` / `agy 1.5.30` alignment, and release
-verification lockstep across all five active providers. Published to npm
-without Sigstore provenance attestation.
+verification lockstep across all five active providers.
 
 ### Breaking Changes
 

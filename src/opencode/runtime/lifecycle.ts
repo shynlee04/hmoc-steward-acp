@@ -254,7 +254,8 @@ export const isDriverIdleForAuthRecycle = (runtime: ProviderRuntime): boolean =>
   runtime.pendingByRequest.size === 0 &&
   runtime.fsGateWaiters.size === 0 &&
   !runtime.permissionRouter.hasPending() &&
-  runtime.options.permissionBridge?.hasPending?.() !== true
+  runtime.options.permissionBridge?.hasPending?.() !== true &&
+  ![...runtime.mcpBridges.values()].some((bridge) => bridge.hasActiveForegroundCalls?.() === true)
 
 export const settleIdle = (runtime: ProviderRuntime): void => {
   if (runtime.closeStarted || !isDriverIdleForAuthRecycle(runtime)) return
@@ -265,6 +266,9 @@ export const settleIdle = (runtime: ProviderRuntime): void => {
 export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
   if (runtime.closePromise !== undefined) return runtime.closePromise
   runtime.closeStarted = true
+  // ADR-19D: release eviction listener on every close path (`retire`, `settleIdle`,
+  // `close`) so process-scoped ownership registries never leak retired runtimes.
+  runtime.unregisterOwnershipEviction()
   // Publish non-admission and settle open asks / cancel streams synchronously before any await.
   runtime.permissionRouter.disposeAll()
   for (const [key, pending] of [...runtime.pendingByRequest.entries()]) settleRequest(runtime, key, "reject", driverCloseDetail(runtime, pending.toolCall))

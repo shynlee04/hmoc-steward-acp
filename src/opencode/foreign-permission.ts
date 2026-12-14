@@ -143,7 +143,11 @@ const denyMessage = (entry: ForeignAskStage, reason: ForeignPermissionReason): s
     : `the foreign ask for ${entry.action} on ${entry.resources.join(", ")} was denied (${reason})`
 }
 
-const sharedRegistriesByCwd = new Map<string, Map<string, ForeignAskStage>>()
+declare global {
+  var __hmocStewardForeignAskRegistriesV1: Map<string, Map<string, ForeignAskStage>> | undefined
+}
+
+const sharedRegistriesByCwd = (globalThis.__hmocStewardForeignAskRegistriesV1 ??= new Map())
 
 // Process-scoped per-cwd registry so staged tokens survive plugin reloads.
 export const foreignAskRegistryFor = (cwd: string): Map<string, ForeignAskStage> => {

@@ -16,7 +16,7 @@ import { createGranularDenyKvStore } from "../opencode/granular-deny-kv"
 import { createNativeIntegrationBridge, type NativeIntegrationBridge } from "../opencode/native-integration-bridge"
 import type { SessionFormDomain } from "../opencode/form-bridge"
 import { createOAuthIntegrationController } from "../opencode/oauth-integration"
-import { createSessionOwnershipRegistry } from "../opencode/provider-adapter"
+import { sessionOwnershipRegistryFor } from "../opencode/provider-adapter"
 import { createProviderSettingsStore, type ProviderSettingsStore } from "../opencode/provider-settings-store"
 import { admitOpenCodeHost, CANONICAL_HARNESS_ADAPTERS, canonicalSessionOpenerFor } from "../opencode/plugin"
 import { detachedChildWatcherFor } from "../harnesses/registry"
@@ -26,7 +26,7 @@ import { clearInboxSteerSession, createInboxSteerState, handleInboxSteerEvent } 
 import { handleChildSteerPrompt, ProviderCollisionError, providerCollisionError, registerHarnessDelegation, safeReadSession, stewardOwnsProvider, type ChildSteerPromptTarget } from "./native-registration"
 import { nativeBuiltinSelectionGuard } from "./builtin-subagent-guard"
 import { registerContextReplay } from "./context-replay"
-import { dispatchCellFor } from "./dispatch-cell"
+import { dispatchCellFor, dispatchLocationKey } from "./dispatch-cell"
 import type { DispatchCellDeps, ProviderDispatchCell } from "./dispatch-cell"
 import { createPostAuthDiscoveryScheduler } from "./post-auth-discovery"
 import { createProviderRegistrations } from "./provider-registrations"
@@ -90,6 +90,9 @@ const abortSetupDelegation = async (abort: SetupAbort, cause: unknown): Promise<
     try { await step() } catch {}
   }
   await safely(() => abort.stopEventPump?.())
+  if (abort.cells !== undefined && abort.token !== undefined) {
+    for (const cell of abort.cells) await safely(() => cell.disarmEvaluateWitness(abort.token!))
+  }
   for (const registration of abort.registrations.splice(0).reverse()) {
     await safely(() => registration.dispose())
   }
@@ -487,8 +490,8 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
   const selectionEventObservers: Array<(event: unknown) => void> = []
   const promptTargets: ChildSteerPromptTarget[] = []
   const forkParents = new Map<string, string>()
-  const ownershipRegistry = createSessionOwnershipRegistry()
-  const subagentPort = createOpenCodeSubagentPort(ctx)
+  const ownershipRegistry = sessionOwnershipRegistryFor(dispatchLocationKey(ctx.location))
+  const subagentPort = createOpenCodeSubagentPort(ctx, { ownershipRegistry })
 
   const mountedProfiles: HarnessProfile[] = []
   const mountProfile = async (profile: HarnessProfile): Promise<void> => {
@@ -660,6 +663,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
         for (const cell of dispatchCells) cell.deliverEvaluate(event)
       }),
     )
+    for (const cell of dispatchCells) cell.armEvaluateWitness(generation)
   } catch (error) {
     throw new HostCompatibilityError({
       feature: "delegation",
@@ -777,7 +781,10 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     if (event.type === "session.execution.started") {
       if (parentID !== undefined && !execSessionID.startsWith("ses_fsub")) {
         const execMeta = execRow !== undefined && isPlainRecord(execRow["metadata"]) ? execRow["metadata"] : undefined
-        const isBackground = (eventData !== undefined && Reflect.get(eventData, "background") === true) || execMeta?.["background"] === true
+        const isBackground =
+          (eventData !== undefined && Reflect.get(eventData, "background") === true) ||
+          execMeta?.["background"] === true ||
+          ownershipRegistry.isBackgroundSubagent(execSessionID)
         if (!isBackground) {
           ownershipRegistry.setForegroundSubagent(parentID, execSessionID, true)
         }
@@ -785,6 +792,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       return
     }
     if (event.type !== "session.execution.succeeded" && event.type !== "session.execution.failed" && event.type !== "session.execution.interrupted") return
+    ownershipRegistry.clearBackgroundSubagent(execSessionID)
     if (parentID !== undefined) ownershipRegistry.setForegroundSubagent(parentID, execSessionID, false)
     if (event.durable?.seq !== undefined && Number.isSafeInteger(event.durable.seq)) {
       if (event.durable.seq <= (terminalSequences.get(execSessionID) ?? -1)) return
@@ -808,7 +816,11 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     }
     formBridge?.dispose?.()
     await startupEvents.stop()
-    permissionBridge.disarmEvaluateWitness?.()
+    if (dispatchCells.size === 0) {
+      permissionBridge.disarmEvaluateWitness?.()
+    } else {
+      for (const cell of dispatchCells) cell.disarmEvaluateWitness(generation)
+    }
     for (const registration of registrations.reverse()) {
       await registration.dispose().catch(() => {})
     }

@@ -111,6 +111,8 @@ export interface NativePermissionBridge {
   readonly observeAsked?: (event: HostPermissionAsked) => void
   readonly observeReplied?: (event: HostPermissionReply) => void
   readonly observeEvaluate?: (event: HostPermissionEvaluate) => void
+  readonly armEvaluateWitness?: () => void
+  readonly disarmEvaluateWitness?: () => void
   readonly hasPending?: () => boolean
   readonly reconcile?: (sessionIDs?: readonly string[]) => Promise<void>
   readonly evaluateWitnessed?: (token: string) => boolean
@@ -200,15 +202,72 @@ export interface OpenCodeSubagentCallInput {
   readonly sessionID?: string
 }
 
+export type SubagentActivityPhase =
+  | "starting"
+  | "thinking"
+  | "streaming"
+  | "running-tool"
+  | "compacting"
+  | "retrying"
+  | "idle"
+
+export interface SubagentActivityMeta {
+  readonly active: boolean
+  readonly phase: SubagentActivityPhase
+  readonly elapsedSeconds: number
+  readonly lastActivitySecondsAgo: number
+  readonly stepCount: number
+  readonly activeTools: readonly string[]
+}
+
+export interface SubagentActivitySnapshot extends SubagentActivityMeta {
+  readonly sessionID: string
+  readonly status: "running" | "completed" | "error" | "interrupted"
+  readonly output: string
+}
+
+export interface OpenCodeSubagentWaitOptions {
+  /** Aborts ONLY on explicit user/parent cancellation (Esc / bridge close). */
+  readonly signal?: AbortSignal
+  /** Aborts when the HTTP MCP transport disconnects. Detaches waiter without interrupting child. */
+  readonly detachSignal?: AbortSignal
+  /** Safe per-call transport wait slice in ms. Yields status="running" without interrupting child. */
+  readonly waitSliceMs?: number
+  /** Invoked with a promise that resolves when a detached/sliced foreground child finishes. */
+  readonly onDetachedPending?: (pending: Promise<void>) => void
+}
+
 export interface OpenCodeSubagentCallResult {
   readonly sessionID?: string
   readonly status: "completed" | "running" | "error"
   readonly output: string
+  readonly activity?: SubagentActivityMeta
+}
+
+export interface OpenCodeSubagentWaitInput {
+  readonly parentSessionID: string
+  readonly sessionIDs: readonly string[]
+  readonly mode?: "any" | "all"
+  readonly waitMs: number
+  readonly cancel?: boolean
+}
+
+export interface OpenCodeSubagentWaitResult {
+  readonly status: "completed" | "running" | "error"
+  readonly children: readonly SubagentActivitySnapshot[]
 }
 
 export interface OpenCodeSubagentPort {
   readonly listAgents: (sessionID: string) => Promise<readonly OpenCodeSubagentAgentInfo[]>
-  readonly executeSubagent: (input: OpenCodeSubagentCallInput, signal: AbortSignal) => Promise<OpenCodeSubagentCallResult>
+  readonly executeSubagent: (
+    input: OpenCodeSubagentCallInput,
+    signal: AbortSignal,
+    options?: OpenCodeSubagentWaitOptions,
+  ) => Promise<OpenCodeSubagentCallResult>
+  readonly waitSubagents?: (
+    input: OpenCodeSubagentWaitInput,
+    options?: OpenCodeSubagentWaitOptions,
+  ) => Promise<OpenCodeSubagentWaitResult>
 }
 
 export interface SessionMcpBridge {
@@ -340,6 +399,8 @@ export interface NativeDelegationDriver extends LanguageModelV3 {
   hostPermissionAsked?(event: HostPermissionAsked): void
   hostPermissionReply(reply: HostPermissionReply): void
   hostPermissionEvaluate?(event: HostPermissionEvaluate): void
+  armPermissionEvaluateWitness?(): void
+  disarmPermissionEvaluateWitness?(): void
   reconcilePendingPermissions?(): Promise<void>
   // Read-only local projection for compaction; it never starts or contacts an engine.
   childCheckpoint(childSessionID: string): Promise<NativeCheckpoint>

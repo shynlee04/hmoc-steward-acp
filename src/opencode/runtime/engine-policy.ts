@@ -20,6 +20,7 @@ import { type PreparedEngineLaunch, markPinnedArtifactLaunch, resolveLiveEngineF
 import { packageSpecFromArgv, packageVersionFromSpec, replacePackageSpecInArgv } from "../../launch-resolution"
 import type { HarnessProfile } from "../../harness-profile"
 import type { CanonicalHarnessSession, NativeCreationLaunch, OwnedTrajectoryBinding } from "../provider-types"
+import { PENDING_SWITCH_PREFIX } from "./binding-format"
 import type { EnginePoolSlot } from "./engine-pool"
 import { journal } from "./journal"
 import { accountKeyOf, mapGet, mapHas } from "./runtime-account-maps"
@@ -314,6 +315,22 @@ export const isSlotBusy = (
     } else if (runtime.enginePool.liveSlots().length <= 1) {
       return true
     }
+  }
+  for (const fid of slot.attached) {
+    const child = runtime.foreignToChild.getFor(slot.accountKey, fid)
+    if (child === undefined) continue
+    if (
+      runtime.mcpBridges.get(child)?.hasActiveForegroundCalls?.() === true ||
+      runtime.mcpBridges.get(`${PENDING_SWITCH_PREFIX}${child}`)?.hasActiveForegroundCalls?.() === true
+    ) {
+      return true
+    }
+  }
+  if (
+    runtime.enginePool.liveSlots().length <= 1 &&
+    [...runtime.mcpBridges.values()].some((bridge) => bridge.hasActiveForegroundCalls?.() === true)
+  ) {
+    return true
   }
   return false
 }

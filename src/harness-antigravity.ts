@@ -276,6 +276,9 @@ export const antigravityProfile: HarnessProfile = {
   effortSelection: "strict-facet",
   subagentQuotaFailover: "gemini-4-hydrogen#xhigh",
   crossAccountLoadPatterns: [/gemini_home/i],
+  // ADR-19A: agy's Go MCP client enforces a 3m0s per-tools/call deadline; a 90s
+  // default slice and 120s explicit-wait ceiling stay safely below it.
+  mcpBridge: { waitSliceMs: 90_000, waitCeilingMs: 120_000 },
   observation: { tool: "antigravity-observation", metaKey: "antigravity", permissionPrefix: "antigravity-" },
   pluginSignIn: true,
   accountIsolation: {

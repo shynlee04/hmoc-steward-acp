@@ -70,7 +70,7 @@ export interface DispatchCellDeps {
   readonly resolveEndpoint: () => Promise<DiscoveredEndpoint | undefined>
   readonly fetch?: typeof globalThis.fetch
   readonly journal?: (entry: Record<string, unknown>) => void
-  readonly permissionBridge?: Partial<Pick<HostPermissionBridge, "observeAsked" | "observeReplied" | "observeEvaluate" | "hasPending" | "reconcile">>
+  readonly permissionBridge?: Partial<Pick<HostPermissionBridge, "observeAsked" | "observeReplied" | "observeEvaluate" | "armEvaluateWitness" | "disarmEvaluateWitness" | "hasPending" | "reconcile">>
   // Anti-hammer bound between open attempts on a NEVER-ESTABLISHED failed
   // feed (events failed with `feed: "never-established"`). An established
   // feed's loss stays quiescence-only — custody is unrecoverable, so it
@@ -111,6 +111,8 @@ export interface ProviderDispatchCell {
   deliverAsked(asked: HostPermissionAsked): void
   deliverReply(reply: HostPermissionReply): void
   deliverEvaluate(event: HostPermissionEvaluate): void
+  armEvaluateWitness(token: object): void
+  disarmEvaluateWitness(token: object): void
   reconcilePermissions(): Promise<void>
   deliverTerminal(parentSessionID: string | undefined, childSessionID: string): void
   forgetSession?(sessionID: string): Promise<void>
@@ -317,6 +319,24 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
   const deliverEvaluate = (event: HostPermissionEvaluate): void => {
     for (const bridge of allBridges()) bridge.observeEvaluate?.(event)
     for (const driver of drivers()) driver.hostPermissionEvaluate?.(event)
+  }
+
+  // ADR-19D: track generations whose `permission.hook("evaluate")` succeeded so
+  // serial (`Scope.close(A)` -> `load(B)`), overlapping, and failed-B reloads
+  // stay fail-closed during gaps and re-arm retired drivers once B mounts.
+  const armedEvaluateTokens = new Set<object>()
+
+  const armEvaluateWitness = (token: object): void => {
+    armedEvaluateTokens.add(token)
+    for (const bridge of allBridges()) bridge.armEvaluateWitness?.()
+    for (const driver of drivers()) driver.armPermissionEvaluateWitness?.()
+  }
+
+  const disarmEvaluateWitness = (token: object): void => {
+    armedEvaluateTokens.delete(token)
+    if (armedEvaluateTokens.size > 0) return
+    for (const bridge of allBridges()) bridge.disarmEvaluateWitness?.()
+    for (const driver of drivers()) driver.disarmPermissionEvaluateWitness?.()
   }
 
   const drainTerminal = (_parentSessionID: string | undefined, _childSessionID: string): void => {
@@ -593,6 +613,7 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
       journal({ event: "dispatch-cell.adopt", owners: owners.size })
     },
     async retire(token) {
+      if (armedEvaluateTokens.has(token)) disarmEvaluateWitness(token)
       const generation = owners.get(token)
       if (generation === undefined) {
         if (current !== undefined && !inOwners(current)) current = undefined
@@ -613,6 +634,7 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
       if (isQuiescent()) await closeEvents()
     },
     forget(token) {
+      if (armedEvaluateTokens.has(token)) disarmEvaluateWitness(token)
       retired.delete(token)
       closing.delete(token)
       const bridge = ownerBridges.get(token)
@@ -658,6 +680,8 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     deliverAsked,
     deliverReply,
     deliverEvaluate,
+    armEvaluateWitness,
+    disarmEvaluateWitness,
     reconcilePermissions,
     deliverTerminal: drainTerminal,
     async forgetSession(sessionID) {
@@ -669,14 +693,20 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
   }
 }
 
-// Module scope survives options-only reloads (the digest-cache reuses the
-// evaluated module), which is exactly why dispatch identity lives here.
-// Provider key first, then the structural location key — two providers never
-// share a cell, and two directories/workspaces never share a cell, so fixture
-// isolation and provider isolation hold by construction.
-const cells = new Map<string, Map<string, ProviderDispatchCell>>()
+// Typed process-scoped global slot survives both options-only reloads AND
+// cross-snapshot path reloads inside the same OpenCode server process with zero
+// non-const casts (`CS-TYPE-01`), so a retired snapshot's still-running parent
+// session continues routing `ses_fsub*` replay streams and permission replies
+// to its live owner. Provider key first, then structural location key so
+// workspace and provider isolation hold by construction.
+declare global {
+  var __hmocStewardDispatchCellsV1: Map<string, Map<string, ProviderDispatchCell>> | undefined
+}
 
-const dispatchLocationKey = (location: DispatchLocation): string =>
+const sharedDispatchCells = (): Map<string, Map<string, ProviderDispatchCell>> =>
+  (globalThis.__hmocStewardDispatchCellsV1 ??= new Map())
+
+export const dispatchLocationKey = (location: DispatchLocation): string =>
   JSON.stringify([location.directory, location.workspaceID ?? null])
 
 export const dispatchCellFor = (
@@ -684,6 +714,7 @@ export const dispatchCellFor = (
   modelId: string,
   location: DispatchLocation,
 ): ProviderDispatchCell => {
+  const cells = sharedDispatchCells()
   const locationKey = dispatchLocationKey(location)
   let perProvider = cells.get(provider)
   if (perProvider === undefined) {

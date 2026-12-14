@@ -12,6 +12,7 @@ import {
 } from "../../core/permission-policy"
 import type { NativePermissionBridge } from "../provider-types"
 import { journal } from "./journal"
+import { activeSessionMcpBridgeNames } from "./mcp-bridge-session"
 import { representableActionSave, representableExternalSave } from "./permission-operands"
 import {
   type NativeOutcomeDetail,
@@ -79,6 +80,7 @@ export type PermissionGate = {
   readonly forceAsk?: boolean
   readonly anchorPaths?: readonly string[]
   readonly mcpServer?: string
+  readonly mcpTool?: string
   readonly askUnsaveable?: boolean
 }
 
@@ -181,6 +183,7 @@ const planGates = async (
     ...(normalized.askUnsaveable === true ? { askUnsaveable: true } : {}),
     ...(normalized.anchorPaths === undefined ? {} : { anchorPaths: normalized.anchorPaths }),
     ...(normalized.mcpServer === undefined ? {} : { mcpServer: normalized.mcpServer }),
+    ...(normalized.mcpTool === undefined ? {} : { mcpTool: normalized.mcpTool }),
   })
   return { kind: "planned", gates: plan }
 }
@@ -341,7 +344,9 @@ export const runGates = (
         if (gate.slug === "action" && gate.mcpServer !== undefined) {
           const hostMcpServers = await runtime.options.listHostMcpServers?.().catch(() => undefined)
           if (stopIfTurnDisarmed()) return
-          const ambient = classifyAmbientMcp({ action: gate.action, mcpServer: gate.mcpServer, hostMcpServers, rules: liveRules, resources: gate.resources, platform: runtime.crossOsEnv.platform })
+          const ownedBridges = activeSessionMcpBridgeNames(runtime, [childSessionID, subagentTarget?.parentNativeSessionId], gate.mcpServer, gate.mcpTool)
+          const effectiveHostMcpServers = ownedBridges.length === 0 ? hostMcpServers : [...(hostMcpServers ?? []), ...ownedBridges]
+          const ambient = classifyAmbientMcp({ action: gate.action, mcpServer: gate.mcpServer, hostMcpServers: effectiveHostMcpServers, rules: liveRules, resources: gate.resources, platform: runtime.crossOsEnv.platform })
           ambientMcp = ambient.ambient
           ambientForceAsk = ambient.forceAsk
         }

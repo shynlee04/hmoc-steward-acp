@@ -1,7 +1,11 @@
 import { isPlainRecord } from "../../protocol/plain-record"
 import type { NativeForeignCoverage } from "../../core/permission-policy"
 import type { BridgeContinuationRead } from "../bridge/request"
-import type { OpenCodeSubagentAgentInfo, OpenCodeSubagentPort } from "../provider-types"
+import type {
+  OpenCodeSubagentAgentInfo,
+  OpenCodeSubagentPort,
+  OpenCodeSubagentWaitOptions,
+} from "../provider-types"
 import {
   authorizeBridgeAgent,
   authorizeBridgeContinuation,
@@ -14,7 +18,7 @@ export const OPENCODE_SUBAGENT_TOOL_NAME = "opencode_subagent"
 export const OPENCODE_SUBAGENT_TOOL_DEFINITION = {
   name: OPENCODE_SUBAGENT_TOOL_NAME,
   description:
-    "Delegate a bounded task to a registered OpenCode subagent (custom agent or built-in subagent), subject to active bridge scope and depth policy. Defaults to background=true (non-blocking); pass background=false to wait for completion. Pass sessionID to continue a child of this session, optionally switching agent or overriding model.",
+    "Delegate a bounded task to a registered OpenCode subagent (custom agent or built-in subagent), subject to active bridge scope and depth policy. Defaults to background=true (non-blocking — preferred for parallel fan-out and long-running work; use opencode_subagent_wait to check live activity or collect results without interrupting active children). Pass background=false to wait up to one transport-safe slice; if the child is still actively working, it returns status=\"running\" with sessionID and live activity without interrupting it so you can continue waiting via opencode_subagent_wait. Pass sessionID to continue a child of this session, optionally switching agent or overriding model.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
@@ -31,7 +35,7 @@ export const OPENCODE_SUBAGENT_TOOL_DEFINITION = {
       background: {
         type: "boolean",
         description:
-          "Run asynchronously in the background and return immediately with child sessionID (defaults to true; pass false to block until completion).",
+          "Run asynchronously in the background and return immediately with child sessionID (defaults to true; pass false to wait up to one transport-safe slice before yielding a live running handle).",
       },
       sessionID: {
         type: "string",
@@ -65,6 +69,8 @@ export interface SubagentToolContext {
   readonly readContinuation?: (sessionID: string) => Promise<BridgeContinuationRead>
   readonly checkDepthAllowed?: (sessionID: string) => Promise<{ readonly allowed: true } | { readonly allowed: false; readonly reason: string }>
   readonly foreignCoverage?: NativeForeignCoverage
+  readonly waitSliceMs?: number
+  readonly waitCeilingMs?: number
 }
 
 const refused = (reason: string): McpToolCallResult => ({
@@ -170,8 +176,8 @@ export const buildOpenCodeSubagentToolDefinition = (
 
 export const createOpenCodeSubagentHandler = (
   ctx: SubagentToolContext,
-): ((args: unknown, signal: AbortSignal) => Promise<McpToolCallResult>) =>
-  async (args, signal) => {
+): ((args: unknown, signal: AbortSignal, waitOptions?: OpenCodeSubagentWaitOptions) => Promise<McpToolCallResult>) =>
+  async (args, signal, waitOptions) => {
     if (!isPlainRecord(args)) {
       return refused("Invalid opencode_subagent arguments: expected an object.")
     }
@@ -323,18 +329,18 @@ export const createOpenCodeSubagentHandler = (
     }
 
     try {
-      const result = await ctx.subagentPort.executeSubagent(
-        {
-          parentSessionID: ctx.parentSessionID,
-          agent,
-          description,
-          prompt,
-          ...(model === undefined ? {} : { model }),
-          background,
-          ...(sessionID === undefined ? {} : { sessionID }),
-        },
-        signal,
-      )
+      const callInput = {
+        parentSessionID: ctx.parentSessionID,
+        agent,
+        description,
+        prompt,
+        ...(model === undefined ? {} : { model }),
+        background,
+        ...(sessionID === undefined ? {} : { sessionID }),
+      }
+      const result = waitOptions === undefined
+        ? await ctx.subagentPort.executeSubagent(callInput, signal)
+        : await ctx.subagentPort.executeSubagent(callInput, signal, waitOptions)
       return {
         ...(result.status === "error" ? { isError: true } : {}),
         content: [{
@@ -342,6 +348,7 @@ export const createOpenCodeSubagentHandler = (
           text: JSON.stringify({
             ...(result.sessionID === undefined ? {} : { sessionID: result.sessionID }),
             status: result.status,
+            ...(result.activity === undefined ? {} : { activity: result.activity }),
             output: result.output,
           }),
         }],

@@ -146,6 +146,13 @@ export interface HarnessProfile {
   readonly configAliases?: readonly string[]
   readonly supplyChain?: HarnessSupplyChainPolicy
   readonly clientFsTakeover?: ClientFsTakeoverQualification
+  // ADR-19A: profile-owned MCP bridge transport wait-slice budgets safely below
+  // this Harness's upstream MCP client RPC timeout. Omitted falls back to the
+  // bridge default (45s slice; 45s ceiling, widened to 120s with progressToken).
+  readonly mcpBridge?: {
+    readonly waitSliceMs?: number
+    readonly waitCeilingMs?: number
+  }
 }
 
 export interface ClientFsTakeoverQualification {

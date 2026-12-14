@@ -1,9 +1,19 @@
-import { randomBytes, timingSafeEqual } from "node:crypto"
+import { randomBytes } from "node:crypto"
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import type { Socket } from "node:net"
 import { asPlainRecord, isPlainRecord } from "../../protocol/plain-record"
 import { PACKAGE_VERSION } from "../../package-version"
 import type { SessionMcpBridge } from "../provider-types"
+import {
+  extractProgressToken,
+  negotiateEventStream,
+  parseJsonRpcRequest,
+  readBody,
+  startSseKeepalive,
+  verifyBearerToken,
+  writeJson,
+  type JsonRpcRequest,
+} from "./http-transport"
 import {
   buildOpenCodeSubagentToolDefinition,
   createOpenCodeSubagentHandler,
@@ -12,110 +22,25 @@ import {
   type OpenCodeSubagentToolDefinition,
   type SubagentToolContext,
 } from "./subagent-tool"
+import {
+  createOpenCodeSubagentWaitHandler,
+  OPENCODE_SUBAGENT_WAIT_TOOL_DEFINITION,
+  OPENCODE_SUBAGENT_WAIT_TOOL_NAME,
+  resolveTransportWaitSliceMs,
+  resolveWaitCeilingMs,
+  type OpenCodeSubagentWaitToolDefinition,
+} from "./subagent-wait-tool"
 
-const MAX_BODY_BYTES = 1_048_576
-const BODY_READ_TIMEOUT_MS = 15_000
 const TCP_KEEPALIVE_MS = 15_000
 const DEFAULT_SSE_KEEPALIVE_MS = 15_000
 const MCP_PATH = "/mcp"
 const MCP_PROTOCOL_VERSION = "2024-11-05"
 const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"])
 
-const negotiateEventStream = (acceptHeader: string | string[] | undefined, foreground: boolean): boolean => {
-  const raw = Array.isArray(acceptHeader) ? acceptHeader.join(",") : (acceptHeader ?? "")
-  const mediaTypes = raw
-    .split(",")
-    .map((entry) => entry.split(/;/)[0]?.trim().toLowerCase() ?? "")
-    .filter((entry) => entry !== "")
-  return mediaTypes.includes("text/event-stream") && (foreground || !mediaTypes.includes("application/json"))
-}
-
-interface JsonRpcRequest {
-  readonly id?: string | number | null
-  readonly method: string
-  readonly params?: unknown
-}
-
-const verifyBearerToken = (header: string | undefined, expectedToken: string): boolean => {
-  if (typeof header !== "string") return false
-  const prefixMatch = /^Bearer\s+(.+)$/i.exec(header.trim())
-  if (prefixMatch?.[1] === undefined) return false
-  const actualBuf = Buffer.from(prefixMatch[1], "utf8")
-  const expectedBuf = Buffer.from(expectedToken, "utf8")
-  if (actualBuf.length !== expectedBuf.length) return false
-  return timingSafeEqual(actualBuf, expectedBuf)
-}
-
-const writeJson = (res: ServerResponse, status: number, payload: unknown, closeConnection = false): void => {
-  if (res.writableEnded || res.destroyed) return
-  const body = JSON.stringify(payload)
-  res.writeHead(status, {
-    "content-type": "application/json",
-    "content-length": Buffer.byteLength(body),
-    ...(closeConnection ? { connection: "close" } : {}),
-  })
-  res.end(body, () => {
-    if (closeConnection && !res.socket?.destroyed) res.socket?.destroy()
-  })
-}
-
-type BodyReadOutcome =
-  | { readonly kind: "ok"; readonly text: string }
-  | { readonly kind: "too-large" }
-  | { readonly kind: "timeout" }
-  | { readonly kind: "aborted" }
-
-const readBody = (req: IncomingMessage, timeoutMs = BODY_READ_TIMEOUT_MS): Promise<BodyReadOutcome> =>
-  new Promise((resolve) => {
-    const chunks: Buffer[] = []
-    let bytes = 0
-    let settled = false
-    const timer = setTimeout(() => {
-      chunks.length = 0
-      req.pause()
-      finish({ kind: "timeout" })
-    }, timeoutMs)
-    const finish = (outcome: BodyReadOutcome): void => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve(outcome)
-    }
-    req.on("data", (chunk: Buffer) => {
-      if (settled) return
-      bytes += chunk.length
-      if (bytes > MAX_BODY_BYTES) {
-        chunks.length = 0
-        req.pause()
-        finish({ kind: "too-large" })
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on("end", () => {
-      finish({ kind: "ok", text: Buffer.concat(chunks).toString("utf8") })
-    })
-    req.on("error", () => finish({ kind: "aborted" }))
-    req.on("aborted", () => finish({ kind: "aborted" }))
-  })
-
-const parseJsonRpcRequest = (raw: unknown): JsonRpcRequest | undefined => {
-  if (!isPlainRecord(raw) || raw.jsonrpc !== "2.0" || typeof raw.method !== "string" || raw.method.length === 0) {
-    return undefined
-  }
-  const id = raw.id
-  if (id !== undefined && id !== null && typeof id !== "string" && (typeof id !== "number" || !Number.isFinite(id))) {
-    return undefined
-  }
-  return {
-    ...(id === undefined ? {} : { id }),
-    method: raw.method,
-    ...(raw.params === undefined ? {} : { params: raw.params }),
-  }
-}
-
 export interface SessionMcpBridgeOptions {
   readonly sseKeepaliveMs?: number
+  readonly foregroundSliceMs?: number
+  readonly onForegroundSettled?: () => void
 }
 
 export const startSessionMcpBridge = async (
@@ -124,15 +49,24 @@ export const startSessionMcpBridge = async (
 ): Promise<SessionMcpBridge> => {
   const token = randomBytes(32).toString("hex")
   const handleSubagent = createOpenCodeSubagentHandler(ctx)
+  const handleSubagentWait = createOpenCodeSubagentWaitHandler(ctx)
   const sseKeepaliveMs = options?.sseKeepaliveMs ?? DEFAULT_SSE_KEEPALIVE_MS
   const sockets = new Set<Socket>()
-  const inFlightAborts = new Set<AbortController>()
+  const inFlightCancels = new Set<AbortController>()
+  const detachedChildCancels = new Set<AbortController>()
   let foregroundInFlight = 0
   let closed = false
 
   const isBridgeEnabled = (): boolean => {
     const mode = ctx.resolveBridge()
     return ctx.isEnabled?.() !== false && (mode === true || mode === "same-provider" || mode === "same-provider-auto")
+  }
+
+  const hasActiveForeground = (): boolean => foregroundInFlight > 0 || detachedChildCancels.size > 0
+  const notifyForegroundTransition = (wasActive: boolean): void => {
+    if (wasActive && !hasActiveForeground() && !closed) {
+      options?.onForegroundSettled?.()
+    }
   }
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -169,9 +103,7 @@ export const startSessionMcpBridge = async (
         writeJson(res, 408, { error: "request_timeout" }, true)
         return
       }
-      if (bodyRead.kind === "aborted" || closed) {
-        return
-      }
+      if (bodyRead.kind === "aborted" || closed) return
 
       let parsed: unknown
       try {
@@ -234,10 +166,16 @@ export const startSessionMcpBridge = async (
           }
         }
         if (closed) return
+        const tools: Array<OpenCodeSubagentToolDefinition | OpenCodeSubagentWaitToolDefinition> =
+          toolDef === undefined
+            ? []
+            : ctx.subagentPort.waitSubagents !== undefined
+              ? [toolDef, OPENCODE_SUBAGENT_WAIT_TOOL_DEFINITION]
+              : [toolDef]
         writeJson(res, 200, {
           jsonrpc: "2.0",
           id: rpc.id,
-          result: { tools: toolDef === undefined ? [] : [toolDef] },
+          result: { tools },
         })
         return
       }
@@ -245,7 +183,9 @@ export const startSessionMcpBridge = async (
       if (rpc.method === "tools/call") {
         const params = asPlainRecord(rpc.params)
         const toolName = typeof params?.name === "string" ? params.name : undefined
-        if (toolName !== OPENCODE_SUBAGENT_TOOL_NAME) {
+        const isLaunchTool = toolName === OPENCODE_SUBAGENT_TOOL_NAME
+        const isWaitTool = toolName === OPENCODE_SUBAGENT_WAIT_TOOL_NAME
+        if (!isLaunchTool && !isWaitTool) {
           writeJson(res, 200, {
             jsonrpc: "2.0",
             id: rpc.id,
@@ -264,48 +204,71 @@ export const startSessionMcpBridge = async (
           })
           return
         }
-        const isForeground = isPlainRecord(params?.arguments) && params.arguments.background === false
+        const toolArgs = isPlainRecord(params?.arguments) ? params.arguments : undefined
+        const isForeground = isLaunchTool
+          ? toolArgs?.background === false
+          : !(toolArgs?.waitSeconds === 0 || toolArgs?.cancel === true)
         const useSse = negotiateEventStream(req.headers.accept, isForeground)
+        const progressToken = extractProgressToken(params)
+        const sliceMs = resolveTransportWaitSliceMs({
+          ...(ctx.waitSliceMs === undefined ? {} : { profileWaitSliceMs: ctx.waitSliceMs }),
+          ...(options?.foregroundSliceMs === undefined ? {} : { overrideMs: options.foregroundSliceMs }),
+        })
+        const ceilingMs = resolveWaitCeilingMs({
+          ...(ctx.waitSliceMs === undefined ? {} : { profileWaitSliceMs: ctx.waitSliceMs }),
+          ...(ctx.waitCeilingMs === undefined ? {} : { profileWaitCeilingMs: ctx.waitCeilingMs }),
+          hasProgressToken: progressToken !== undefined,
+        })
         req.setTimeout(0)
         res.setTimeout(0)
         req.socket?.setKeepAlive(true, TCP_KEEPALIVE_MS)
-        const callAbort = new AbortController()
-        inFlightAborts.add(callAbort)
-        let sseKeepaliveTimer: ReturnType<typeof setInterval> | undefined
-        const clearKeepalive = (): void => {
-          if (sseKeepaliveTimer !== undefined) {
-            clearInterval(sseKeepaliveTimer)
-            sseKeepaliveTimer = undefined
-          }
-        }
+        // Explicit cancellation (`cancelAbort`) is ONLY triggered by parent Esc
+        // (`cancelInFlight`) or bridge shutdown (`close`). An HTTP transport
+        // disconnect (`res.on("close")`) aborts `detachAbort` only so harness
+        // MCP client timeouts never interrupt a live OpenCode child session.
+        const cancelAbort = new AbortController()
+        const detachAbort = new AbortController()
+        inFlightCancels.add(cancelAbort)
+        let clearKeepalive: () => void = () => {}
         const onResClose = (): void => {
           clearKeepalive()
-          if (!res.writableFinished) {
-            callAbort.abort(new Error("MCP client connection closed"))
+          if (!res.writableFinished && !detachAbort.signal.aborted) {
+            detachAbort.abort(new Error("MCP client connection closed"))
           }
         }
         res.on("close", onResClose)
         if (isForeground) foregroundInFlight += 1
-        if (useSse && !res.writableEnded && !res.destroyed) {
-          res.writeHead(200, {
-            "content-type": "text/event-stream",
-            "cache-control": "no-cache",
-            connection: "keep-alive",
+        if (useSse) {
+          clearKeepalive = startSseKeepalive({
+            res,
+            intervalMs: sseKeepaliveMs,
+            progressToken,
+            isStopped: () => cancelAbort.signal.aborted || detachAbort.signal.aborted,
           })
-          res.flushHeaders?.()
-          if (sseKeepaliveMs > 0 && !res.writableEnded && !res.destroyed && !callAbort.signal.aborted) {
-            sseKeepaliveTimer = setInterval(() => {
-              if (res.writableEnded || res.destroyed) {
-                clearKeepalive()
-                return
-              }
-              res.write(": keepalive\n\n")
-            }, sseKeepaliveMs)
-            sseKeepaliveTimer.unref?.()
-          }
+        }
+        const trackDetachedPending = (pending: Promise<void>): void => {
+          if (cancelAbort.signal.aborted) return
+          detachedChildCancels.add(cancelAbort)
+          void pending.finally(() => {
+            const wasActive = hasActiveForeground()
+            detachedChildCancels.delete(cancelAbort)
+            notifyForegroundTransition(wasActive)
+          })
         }
         try {
-          const result = await handleSubagent(params?.arguments, callAbort.signal)
+          const result = isLaunchTool
+            ? await handleSubagent(params?.arguments, cancelAbort.signal, {
+                signal: cancelAbort.signal,
+                detachSignal: detachAbort.signal,
+                ...(isForeground && sliceMs > 0 && Number.isFinite(sliceMs) ? { waitSliceMs: sliceMs } : {}),
+                onDetachedPending: trackDetachedPending,
+              })
+            : await handleSubagentWait(params?.arguments, cancelAbort.signal, {
+                signal: cancelAbort.signal,
+                detachSignal: detachAbort.signal,
+                defaultWaitMs: sliceMs,
+                maxWaitMs: ceilingMs,
+              })
           clearKeepalive()
           if (useSse) {
             if (!res.writableEnded && !res.destroyed) {
@@ -332,9 +295,11 @@ export const startSessionMcpBridge = async (
           throw toolError
         } finally {
           clearKeepalive()
+          const wasActive = hasActiveForeground()
           if (isForeground) foregroundInFlight = Math.max(0, foregroundInFlight - 1)
           res.off("close", onResClose)
-          inFlightAborts.delete(callAbort)
+          inFlightCancels.delete(cancelAbort)
+          notifyForegroundTransition(wasActive)
         }
         return
       }
@@ -407,22 +372,23 @@ export const startSessionMcpBridge = async (
       url,
       headers: [{ name: "Authorization", value: `Bearer ${token}` }],
     },
-    hasActiveForegroundCalls: () => foregroundInFlight > 0,
-    // ADR-15A: `Esc` batches every in-flight foreground call without touching
-    // the listener or its keep-alive sockets, so the same endpoint serves the
-    // next turn.
+    hasActiveForegroundCalls: hasActiveForeground,
+    // ADR-15A / ADR-19A: `Esc` batches every in-flight foreground call (including
+    // any foreground-launched child that yielded/detached its HTTP waiter) without
+    // touching the listener or its keep-alive sockets.
     cancelInFlight: (reason = new Error("Parent turn cancelled")) => {
-      for (const ac of [...inFlightAborts]) {
+      for (const ac of new Set([...inFlightCancels, ...detachedChildCancels])) {
         if (!ac.signal.aborted) ac.abort(reason)
       }
     },
     close: () => {
       closePromise ??= (async () => {
         closed = true
-        for (const ac of [...inFlightAborts]) {
-          ac.abort(new Error("Session MCP bridge closed"))
+        for (const ac of new Set([...inFlightCancels, ...detachedChildCancels])) {
+          if (!ac.signal.aborted) ac.abort(new Error("Session MCP bridge closed"))
         }
-        inFlightAborts.clear()
+        inFlightCancels.clear()
+        detachedChildCancels.clear()
         for (const socket of [...sockets]) {
           socket.destroy()
         }
