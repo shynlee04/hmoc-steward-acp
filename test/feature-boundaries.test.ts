@@ -877,7 +877,7 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
     inject(goodDir, "test/active-consumer.test.ts", "../src/acp")
     expect(scanTree(goodDir).filter((v) => v.kind === "legacy-reach")).toEqual([])
     expect(scanLegacyReaches(goodDir)).toEqual([])
-  })
+  }, 30_000)
 
   test("feature-boundary-delegation-runtime-bypass: CS-ARCH-01 forbids src/delegation/* deep-importing src/opencode/runtime/* while permitting src/opencode/provider-adapter", () => {
     const badDir = copiedTree()

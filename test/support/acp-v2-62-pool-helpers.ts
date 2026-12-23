@@ -557,16 +557,17 @@ export const setupDelayedIncompatibleDrainBag = async (
 ): Promise<{ readonly events: string[]; readonly server: Server; readonly port: number }> => {
   const events: string[] = []
   const v2 = await bindTestLoopbackServer()
+  const accepted = new Promise<Socket>((resolve) => {
+    v2.server.once("connection", resolve)
+  })
   await attachConnectedClientSocket(v2.port, cleanups)
-  const trackedSock = [...v2.sockets][0]
-  if (trackedSock !== undefined) {
-    const origDestroy = trackedSock.destroy.bind(trackedSock)
-    const sockSpy = spyOn(trackedSock, "destroy").mockImplementation((...args) => {
-      events.push("socket:destroy")
-      return origDestroy(...args)
-    })
-    cleanups.push(() => sockSpy.mockRestore())
-  }
+  const trackedSock = await withTimeout(accepted, 1_000, "loopback drain server connection")
+  const origDestroy = trackedSock.destroy.bind(trackedSock)
+  const sockSpy = spyOn(trackedSock, "destroy").mockImplementation((...args) => {
+    events.push("socket:destroy")
+    return origDestroy(...args)
+  })
+  cleanups.push(() => sockSpy.mockRestore())
   const closeAllSpy = spyOn(v2.server, "closeAllConnections").mockImplementation(() => {
     events.push("closeAllConnections")
   })

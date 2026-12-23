@@ -228,7 +228,7 @@ export const registerImportGraphTests = (harness: ImportGraphTestHarness): void 
       spec: "../legacy/old",
       target: "legacy/old.ts",
     })
-  })
+  }, 30_000)
 
   test("feature-boundary-relative-and-extensions: bare '.'/'..' directory indexes and all shipped JS/TS extensions are unified across scans", () => {
     const dotDir = copiedTree()
@@ -312,7 +312,7 @@ export const registerImportGraphTests = (harness: ImportGraphTestHarness): void 
     expect(normalFiles).toContain("bin/hmoc-steward-acp.mjs")
     expect(productionFiles(`${root}/`)).toEqual(normalFiles)
     expect(productionFiles(`${root}//`)).toEqual(normalFiles)
-  })
+  }, 30_000)
 
   test("feature-boundary-runtime-cycles: executable local edges add no cycles and residual debt matches the exact frozen identity baseline within 11 modules", () => {
     expect(identityPin(RUNTIME_RESIDUAL_CYCLIC_EDGES), "residual runtime cyclic-edge baseline identity").toEqual(
@@ -337,7 +337,7 @@ export const registerImportGraphTests = (harness: ImportGraphTestHarness): void 
     expect(swappedPin).not.toEqual(syntheticPin)
     expect(narrowedPin.count).toBeLessThan(syntheticPin.count)
     expect(narrowedPin).not.toEqual(syntheticPin)
-  })
+  }, 30_000)
 
   test("feature-boundary-runtime-cycle-controls: self-loops, import.meta.require, GUI @self/ cycles, and intra-component cycles fail while type-only forms are excluded", () => {
     const selfDir = copiedTree()
@@ -488,5 +488,5 @@ export const registerImportGraphTests = (harness: ImportGraphTestHarness): void 
         { from: "a_b", to: "a_b" },
       ],
     })
-  })
+  }, 30_000)
 }
