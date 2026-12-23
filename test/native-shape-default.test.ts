@@ -6,7 +6,7 @@
 // driver on fake-acp. Only the host boundary is a fixture.
 
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -91,11 +91,53 @@ const collect = async (stream: ReadableStream<LanguageModelV3StreamPart>): Promi
 
 const userMsg = (text: string): LanguageModelV3Message => ({ role: "user", content: [{ type: "text", text }] })
 
-const nativeScenario = (profile: HarnessProfile): Record<string, string> => ({
-  FAKE_ACP_SCENARIO: "native",
-  FAKE_ACP_NATIVE_POLICY: "1",
-  FAKE_ACP_INITIAL_MODE: profile.delegatedMode,
-})
+const nativeScenario = (profile: HarnessProfile): Record<string, string> => {
+  const dir = mkdtempSync(join(tmpdir(), `nd-shape-cfg-${profile.id}-`))
+  dirs.push(dir)
+  const cfgPath = join(dir, "catalog.json")
+  writeFileSync(cfgPath, JSON.stringify([
+    {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      type: "select",
+      currentValue: profile.delegatedMode,
+      options: [
+        { value: profile.delegatedMode, name: profile.delegatedMode },
+        ...(profile.delegatedMode === "plan" ? [] : [{ value: "plan", name: "Plan" }]),
+      ],
+    },
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: "swe-2-high",
+      options: [
+        { value: "swe-2-high", name: "SWE 2 High" },
+        { value: "swe-1-7-lightning-medium", name: "SWE 1.7 Lightning Medium" },
+        { value: "adaptive", name: "Adaptive" },
+      ],
+    },
+    {
+      id: "thought_level",
+      name: "Thought Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: "low",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+      ],
+    },
+  ]))
+  return {
+    FAKE_ACP_SCENARIO: "native",
+    FAKE_ACP_CONFIG: cfgPath,
+    FAKE_ACP_INITIAL_MODE: profile.delegatedMode,
+  }
+}
 
 describe("native-only surface shape", () => {
   test("setup publishes all 5 active providers, native hooks and provider RPC only — no custom tool or alias", async () => {
@@ -108,9 +150,9 @@ describe("native-only surface shape", () => {
       "devin",
       "github-copilot-acp",
     ])
-    expect(host.tools.size).toBe(0)
-    expect(host.skills.size).toBe(0)
-    expect(host.commands.size).toBe(0)
+    expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
+    expect([...host.skills.keys()]).toEqual(["hmoc-steward-acp-onboarding"])
+    expect([...host.commands.keys()]).toEqual(["acp-doctor"])
     expect([...host.rpcRegistrations.keys()]).toEqual(["hmoc-steward.providers"])
     expect(host.prompts).toEqual([])
 

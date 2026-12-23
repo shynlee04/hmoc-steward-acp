@@ -7,6 +7,8 @@ export type ProviderScope = { readonly kind: "global" } | { readonly kind: "proj
 export type ProviderEnvScope = { readonly kind: "harness"; readonly harnessId: string } | { readonly kind: "shared-global" }
 export type ProviderAuthKind = "oauth-personal" | "oauth-browser" | "api-key" | "command" | "external"
 export type ProviderBridgeMode = boolean | "same-provider" | "same-provider-auto"
+export type ProviderConfigSource = "declarative" | "project-kv" | "global-kv" | "default"
+export type ProviderConfigSources = { readonly enabled: ProviderConfigSource; readonly binaryPath: ProviderConfigSource; readonly bridgeMode: ProviderConfigSource; readonly runtimeVariant: ProviderConfigSource }
 
 export type ProviderEnvEntryView = {
   readonly key: string
@@ -33,26 +35,11 @@ export type ProviderUpdateState = {
   readonly message?: string
 }
 
-export type ProviderDiscoveryOutcome =
-  | "observed"
-  | "no-catalog"
-  | "auth-required"
-  | "launch-unresolved"
-  | "timeout"
-  | "failed"
+export type ProviderDiscoveryOutcome = "observed" | "no-catalog" | "auth-required" | "launch-unresolved" | "timeout" | "failed"
 
-export type ProviderDiscoveryView = {
-  readonly outcome: ProviderDiscoveryOutcome
-  readonly attemptedAt: string
-  readonly observedAt?: string
-  readonly detail?: string
-}
+export type ProviderDiscoveryView = { readonly outcome: ProviderDiscoveryOutcome; readonly attemptedAt: string; readonly observedAt?: string; readonly detail?: string }
 
-export type ProviderRuntimeCapabilities = {
-  readonly canAddHarness: boolean
-  readonly canApplyUpdate: boolean
-  readonly canUpdateFromSource: boolean
-}
+export type ProviderRuntimeCapabilities = { readonly canAddHarness: boolean; readonly canApplyUpdate: boolean; readonly canUpdateFromSource: boolean }
 
 export type ProviderSummaryView = {
   readonly harnessId: string
@@ -61,8 +48,10 @@ export type ProviderSummaryView = {
   readonly version: string | null
   readonly enabled: boolean
   readonly binaryPath: string | null
+  readonly declarativeBinaryPath?: string | null
   readonly detectedBinaryPath: string | null
   readonly bridgeMode: ProviderBridgeMode
+  readonly configSources?: ProviderConfigSources
   readonly authKind: ProviderAuthKind
   readonly authStatus: "signed-in" | "signed-out" | "unknown" | "external"
   readonly accounts: readonly ProviderAccountView[]
@@ -214,20 +203,34 @@ const parseCapabilities = (v: unknown): Res<ProviderRuntimeCapabilities> =>
     ? ok({ canAddHarness: v.canAddHarness, canApplyUpdate: v.canApplyUpdate, canUpdateFromSource: v.canUpdateFromSource })
     : fail("invalid capabilities")
 
+const parseConfigSource = (v: unknown): ProviderConfigSource | undefined =>
+  v === "declarative" || v === "project-kv" || v === "global-kv" || v === "default" ? v : undefined
+
+const parseConfigSources = (v: unknown): Res<ProviderConfigSources> => {
+  if (!isRec(v)) return fail("invalid configSources")
+  const enabled = parseConfigSource(v.enabled), binaryPath = parseConfigSource(v.binaryPath)
+  const bridgeMode = parseConfigSource(v.bridgeMode), runtimeVariant = parseConfigSource(v.runtimeVariant)
+  return enabled && binaryPath && bridgeMode && runtimeVariant
+    ? ok({ enabled, binaryPath, bridgeMode, runtimeVariant })
+    : fail("invalid configSources")
+}
+
 const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
   if (!isRec(v) || typeof v.enabled !== "boolean") return fail("invalid provider summary")
   const harnessId = reqStr(v.harnessId), providerId = reqStr(v.providerId), displayName = reqStr(v.displayName)
   const version = nullOrStr(v.version), binaryPath = nullOrStr(v.binaryPath), detectedBinaryPath = nullOrStr(v.detectedBinaryPath)
+  const declarativeBinaryPath = v.declarativeBinaryPath === undefined ? undefined : nullOrStr(v.declarativeBinaryPath)
   const bridge = parseBridge(v.bridgeMode), updateState = parseUpdateState(v.updateState)
   const ak = v.authKind
-  const authKind: ProviderAuthKind | undefined =
-    ak === "oauth-personal" || ak === "oauth-browser" || ak === "api-key" || ak === "command" || ak === "external" ? ak : undefined
+  const authKind: ProviderAuthKind | undefined = ak === "oauth-personal" || ak === "oauth-browser" || ak === "api-key" || ak === "command" || ak === "external" ? ak : undefined
   const as = v.authStatus
-  const authStatus: ProviderSummaryView["authStatus"] | undefined =
-    as === "signed-in" || as === "signed-out" || as === "unknown" || as === "external" ? as : undefined
+  const authStatus: ProviderSummaryView["authStatus"] | undefined = as === "signed-in" || as === "signed-out" || as === "unknown" || as === "external" ? as : undefined
   const accounts = parseArray(v.accounts, parseAccount, "accounts"), env = parseArray(v.env, parseEnvEntry, "env")
   const discovery = v.discovery === undefined ? undefined : parseDiscoveryView(v.discovery)
+  const configSources = v.configSources === undefined ? undefined : parseConfigSources(v.configSources)
   if (discovery !== undefined && !discovery.ok) return discovery
+  if (configSources !== undefined && !configSources.ok) return configSources
+  if (v.declarativeBinaryPath !== undefined && declarativeBinaryPath === undefined) return fail("invalid declarativeBinaryPath")
   if (!harnessId || !providerId || !displayName || version === undefined || binaryPath === undefined || detectedBinaryPath === undefined || !bridge.ok || !updateState.ok || !authKind || !authStatus || !accounts.ok || !env.ok) {
     return fail("invalid provider summary")
   }
@@ -239,6 +242,8 @@ const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
   return ok({
     harnessId, providerId, displayName, version, enabled: v.enabled, binaryPath, detectedBinaryPath,
     bridgeMode: bridge.value, authKind, authStatus, accounts: accounts.value, env: env.value, updateState: updateState.value,
+    ...(declarativeBinaryPath === undefined ? {} : { declarativeBinaryPath }),
+    ...(configSources === undefined ? {} : { configSources: configSources.value }),
     ...(discovery === undefined ? {} : { discovery: discovery.value }),
     ...(source === undefined ? {} : { source }), ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
     ...(typeof v.canApplyUpdate === "boolean" ? { canApplyUpdate: v.canApplyUpdate } : {}),

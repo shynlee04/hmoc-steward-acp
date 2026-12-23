@@ -4,6 +4,7 @@ import { createFenceHold } from "../bridge/directive"
 import { createNativeObservations } from "../native-observations"
 import type { CanonicalHarnessSession, OwnedTrajectoryBinding } from "../provider-types"
 import type { AdmissionBindingCursor } from "./admission-engine"
+import { clearClaimedPostAbortWake, noteTurnAborted } from "./admission-abort"
 import { isBridgeEnabled } from "./bridge-grants"
 import type { RetryInvocation } from "./engine-retry"
 import { type RuntimeServingSession } from "./engine-session"
@@ -25,7 +26,8 @@ import {
 import type { ProviderRuntime, TurnCallbackSource } from "./state"
 import { accountKeyOf } from "./runtime-account-maps"
 import { createTurnUpdateEmitter } from "./turn-emit"
-import { type TurnStreamState, clearTurnSinks, createTurnReachabilityObserver, emitTurnPrelude, recoverFailedTurn, settleTurn } from "./turn-settlement"
+import { type TurnStreamState, createTurnReachabilityObserver, emitTurnPrelude, recoverFailedTurn, settleTurn } from "./turn-settlement"
+import { clearTurnSinks } from "./turn-sinks"
 import { createUsageBoundTracker } from "./turn-stream-usage"
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 
@@ -68,7 +70,14 @@ export interface Turn {
   readonly ownershipTurnId?: string
 }
 
+type TurnAbortMode =
+  | { readonly kind: "steer" }
+  | { readonly kind: "preempt" }
+  | { readonly kind: "host-abort"; readonly reason: unknown }
+  | { readonly kind: "stream-cancel" }
+
 export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream<LanguageModelV3StreamPart> => {
+  const sideEffects: TurnSideEffects = createTurnSideEffects()
   const streamState: TurnStreamState = {
     clientCancelled: false,
     preemptedForSteer: false,
@@ -84,15 +93,17 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     bridgeHeldJournaled: false,
     live: true,
     controller: undefined,
+    sideEffects,
   }
-  const sideEffects: TurnSideEffects = createTurnSideEffects()
   let attemptSettled = false
   let attemptAbort = new AbortController()
+  let attemptCancelPromise: Promise<void> | undefined
   const turnAbort = new AbortController()
   const turnId = `${turn.childSessionID}:${turn.sent.turn}:${++runtime.activeTurnSeq}`
   let markSettled: () => void = () => {}
   const settled = new Promise<void>((resolve) => { markSettled = resolve })
   runtime.settlingTurns.set(turn.childSessionID, settled)
+  let activeTurn: Turn = turn
   const disarmForeignTurn = (): void => {
     if (!turnAbort.signal.aborted) {
       turnAbort.abort(
@@ -102,8 +113,8 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
       )
     }
     if (!attemptAbort.signal.aborted) attemptAbort.abort(turnAbort.signal.reason)
-    if (runtime.activeForeignTurns.getFor(turn.sent.accountId, turn.sent.foreignSessionID)?.turnId === turnId) {
-      runtime.activeForeignTurns.deleteFor(turn.sent.accountId, turn.sent.foreignSessionID)
+    if (runtime.activeForeignTurns.getFor(activeTurn.sent.accountId, activeTurn.sent.foreignSessionID)?.turnId === turnId) {
+      runtime.activeForeignTurns.deleteFor(activeTurn.sent.accountId, activeTurn.sent.foreignSessionID)
     }
   }
   const observations = createNativeObservations({
@@ -121,7 +132,39 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
   // note is a driver annotation, never foreign answer text.
   const turnOutcomeNotes: NativeOutcomeDetail[] = []
   const usageTracker = createUsageBoundTracker(runtime, streamState, sideEffects)
-  let activeTurn: Turn = turn
+  const sendCancelOnce = (): Promise<void> => {
+    if (attemptSettled) return Promise.resolve()
+    streamState.clientCancelled = true
+    attemptCancelPromise ??= activeTurn.session
+      .cancelSession(activeTurn.hostSessionId, activeTurn.sent.foreignSessionID)
+      .catch(() => { })
+    return attemptCancelPromise
+  }
+  const abortTurn = async (mode: TurnAbortMode): Promise<void> => {
+    const wasAttemptSettled = attemptSettled
+    if (mode.kind === "steer") {
+      streamState.preemptedForSteer = true
+      disarmForeignTurn()
+      cancelTurnPermissions(runtime, activeTurn.sent.foreignSessionID, activeTurn.childSessionID, turnId)
+      if (!wasAttemptSettled) await sendCancelOnce()
+      return
+    }
+    const announces = mode.kind !== "preempt"
+    if (announces) noteTurnAborted(runtime, turn.childSessionID)
+    // ADR-15A: a stop (not a steer preemption) batches every in-flight
+    // foreground MCP call of this session before the wire cancel.
+    cancelSessionMcpBridgeInFlight(
+      runtime,
+      activeTurn.hostSessionId,
+      activeTurn.childSessionID,
+      mode.kind === "host-abort" && mode.reason instanceof Error ? mode.reason : undefined,
+    )
+    runtime.permissionRouter.abortParentSubagents(activeTurn.sent.foreignSessionID, activeTurn.sent.accountId, true)
+    if (announces) usageTracker.flush()
+    disarmForeignTurn()
+    cancelTurnPermissions(runtime, activeTurn.sent.foreignSessionID, activeTurn.childSessionID, turnId)
+    if (!wasAttemptSettled) await sendCancelOnce()
+  }
   const collectOutcomeNote = (detail: NativeOutcomeDetail): void => {
     if (attemptSettled || turnAbort.signal.aborted) return
     turnOutcomeNotes.push(detail)
@@ -232,6 +275,7 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
           throw turnAbort.signal.reason ?? activeTurn.retry.signal.reason
         }
         attemptSettled = false
+        attemptCancelPromise = undefined
         attemptAbort = new AbortController()
         runtime.inFlight.set(activeTurn.childSessionID, { phase: "executing", digest: activeTurn.claim, signal: activeTurn.retry.signal })
         runtime.activeForeignTurns.setFor(activeTurn.sent.accountId, activeTurn.sent.foreignSessionID, {
@@ -249,26 +293,19 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
           cancelTurn: async (reason?: "steer") => {
             if (turnAbort.signal.aborted) return
             if (runtime.activeForeignTurns.getFor(activeTurn.sent.accountId, activeTurn.sent.foreignSessionID)?.turnId !== turnId) return
-            const wasAttemptSettled = attemptSettled
             streamState.clientCancelled = true
-            if (reason === "steer") streamState.preemptedForSteer = true
-            // ADR-15A: a stop (not a steer preemption) batches every in-flight
-            // foreground MCP call of this session before the wire cancel.
-            if (reason !== "steer") {
-              cancelSessionMcpBridgeInFlight(runtime, activeTurn.hostSessionId, activeTurn.childSessionID)
-              runtime.permissionRouter.abortParentSubagents(activeTurn.sent.foreignSessionID, activeTurn.sent.accountId, true)
-            }
-            disarmForeignTurn()
-            cancelTurnPermissions(runtime, activeTurn.sent.foreignSessionID, activeTurn.childSessionID, turnId)
-            if (!wasAttemptSettled) {
-              await activeTurn.session.cancelSession(activeTurn.hostSessionId, activeTurn.sent.foreignSessionID).catch(() => { })
-            }
+            await abortTurn(reason === "steer" ? { kind: "steer" } : { kind: "preempt" })
           },
         })
         try {
           let promptOutcome: PromptOutcome
           try {
-            promptOutcome = await activeTurn.session.prompt(activeTurn.hostSessionId, activeTurn.sent.foreignSessionID, activeTurn.text)
+            promptOutcome = await activeTurn.session.prompt(
+              activeTurn.hostSessionId,
+              activeTurn.sent.foreignSessionID,
+              activeTurn.text,
+              attemptAbort.signal,
+            )
           } finally {
             attemptSettled = true
             if (!attemptAbort.signal.aborted) attemptAbort.abort(new Error("native delegation attempt settled"))
@@ -325,13 +362,14 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
       disarmForeignTurn()
       foreignSubagents?.bindHeldSink?.(undefined)
       turn.retry.signal.removeEventListener("abort", onAbort)
-      if (!streamState.cancelTimedOut) cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID, turnId)
+      if (!streamState.cancelTimedOut) cancelTurnPermissions(runtime, activeTurn.sent.foreignSessionID, turn.childSessionID, turnId)
       clearTurnSettledAsks(runtime, turn.sent.foreignSessionID, turnId, turn.sent.accountId, true)
       clearTurnSinks(runtime, turn.sent.foreignSessionID, emit, collectOutcomeNote, undefined, turn.sent.accountId, true)
       if (runtime.inFlight.get(turn.childSessionID)?.signal === turn.retry.signal) {
         runtime.inFlight.delete(turn.childSessionID)
         runtime.admissionAccountIds.delete(turn.childSessionID)
       }
+      clearClaimedPostAbortWake(runtime, turn.childSessionID, turn.retry.signal)
       if (runtime.deletedSessions.has(turn.childSessionID)) evictSessionMaps(runtime, turn.childSessionID)
       settleIdle(runtime)
       if (runtime.settlingTurns.get(turn.childSessionID) === settled) runtime.settlingTurns.delete(turn.childSessionID)
@@ -341,14 +379,10 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
   }
 
   const onAbort = (): void => {
-    // ADR-15A: Esc batches every in-flight foreground MCP call of this turn
-    // immediately, before the wire cancel path runs.
-    const reason = turn.retry.signal.reason
-    cancelSessionMcpBridgeInFlight(runtime, turn.hostSessionId, turn.childSessionID, reason instanceof Error ? reason : undefined)
-    runtime.permissionRouter.abortParentSubagents(activeTurn.sent.foreignSessionID, activeTurn.sent.accountId, true)
-    usageTracker.dispose()
-    disarmForeignTurn()
-    cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID, turnId)
+    // ADR-15A / ADR-20A: Esc batches every in-flight foreground MCP call immediately,
+    // preserves observed streamState.usage (flushing the debounce timer without wiping),
+    // and issues ACP session/cancel so peers unwind promptly.
+    void abortTurn({ kind: "host-abort", reason: turn.retry.signal.reason })
   }
   if (turn.retry.signal.aborted) onAbort()
   else turn.retry.signal.addEventListener("abort", onAbort, { once: true })
@@ -367,18 +401,9 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     // durable record is consistent before the driver lets go.
     cancel: async () => {
       streamState.live = false
-      const wasAttemptSettled = attemptSettled
       // ADR-15A: a host stream cancel unblocks in-flight foreground MCP calls
       // before awaiting the foreign `session/cancel`.
-      cancelSessionMcpBridgeInFlight(runtime, turn.hostSessionId, turn.childSessionID)
-      runtime.permissionRouter.abortParentSubagents(activeTurn.sent.foreignSessionID, activeTurn.sent.accountId, true)
-      usageTracker.dispose()
-      disarmForeignTurn()
-      cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID, turnId)
-      if (!wasAttemptSettled) {
-        streamState.clientCancelled = true
-        await turn.session.cancelSession(turn.hostSessionId, turn.sent.foreignSessionID).catch(() => { })
-      }
+      await abortTurn({ kind: "stream-cancel" })
       await settleBoundedCancel(runtime, {
         runPromise,
         hostSessionId: turn.hostSessionId,

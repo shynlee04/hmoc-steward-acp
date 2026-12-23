@@ -5,10 +5,16 @@
 // composes it; the host's `provider.reload()` seam replays the registration
 // transform, which re-reads `inventory()` for the freshest projection.
 import { Model, Plugin, Provider } from "@opencode/plugin"
-import { projectCatalogToProviderModels, providerCatalogPublicationInput } from "../acp-session-core"
+import {
+  lkgProviderCatalogEvidence,
+  projectCatalogToProviderModels,
+  providerCatalogPublicationInput,
+  type ProviderCatalogLastKnownGood,
+} from "../acp-session-core"
 import type { CatalogBinaryStamp, CatalogEvidence, ProjectedProviderModel } from "../acp-session-core"
+import { catalogBinaryStampMatchesOneWay } from "../core/catalog-evidence"
 import { ADVERTISED_INPUT_MODALITIES } from "../model-capabilities"
-import type { HarnessProfile } from "../harness-profile"
+import { DEFAULT_HARNESS_OUTPUT_LIMIT, type HarnessProfile } from "../harness-profile"
 
 type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
 type ProviderEditor = Parameters<Parameters<PluginContext["provider"]["transform"]>[0]>[0]
@@ -35,6 +41,8 @@ export interface CatalogPublishScope {
   readonly accountId?: string
   readonly cwd: string
 }
+
+export type CatalogInvalidationReason = "environment" | "transient-auth-refresh" | "signed-out" | "auth-failure"
 
 export interface CatalogPublishDeps {
   readonly profile: HarnessProfile
@@ -70,7 +78,7 @@ export interface CatalogPublisher {
   // The scope-invalidation port: the caller has already advanced the live
   // scope (authEpoch) — this republishes so rows the new scope no longer
   // proves withdraw instead of waiting for the next observation or reload.
-  readonly invalidate: (reason?: "environment") => Promise<void>
+  readonly invalidate: (reason?: CatalogInvalidationReason) => Promise<void>
 }
 
 // A projected observed-catalog row takes the sentinel row's declared field
@@ -105,12 +113,34 @@ export interface CatalogPublisher {
 // is the only row — an honest "default route only" surface.
 const FOREIGN_DEFAULT_ROUTE_NAME = "Foreign-default route"
 
+const positiveSafeInt = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
+
+const nonNegativeSafeInt = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+
+// `limit.context` stays strictly evidence-backed (`0` when unobserved), while
+// `limit.output` publishes observed wire output limits when present else the
+// profile's conservative `defaultOutputLimit` so OpenCode has truthful output
+// headroom without fabricating vendor SKUs.
+const resolvedOutputLimit = (
+  row: ProjectedProviderModel,
+  profile: HarnessProfile,
+  providerEnabled: boolean,
+  denyMode: boolean,
+): number => {
+  if (!providerEnabled || denyMode) return 0
+  const observed = positiveSafeInt(Reflect.get(row, "outputLimit"))
+  if (observed !== undefined) return observed
+  return nonNegativeSafeInt(profile.defaultOutputLimit) ?? DEFAULT_HARNESS_OUTPUT_LIMIT
+}
+
 const projectedModelInfo = (
   row: ProjectedProviderModel,
   profile: HarnessProfile,
   contextLimit: number,
   providerEnabled: boolean,
-  preserveVerifiedRouteName: boolean,
+  route: "unverified" | "sole-default" | "with-alternatives",
 ): ModelInfo => {
   const denyMode = profile.delegatedMode === "deny"
   const isRoute = row.id === profile.sentinelModel
@@ -118,14 +148,14 @@ const projectedModelInfo = (
     id: Model.ID.make(row.id),
     modelID: Model.ID.make(row.baseModelId),
     providerID: Provider.ID.make(row.providerID),
-    name: isRoute && !preserveVerifiedRouteName ? FOREIGN_DEFAULT_ROUTE_NAME : row.name,
+    name: isRoute && route !== "sole-default" ? FOREIGN_DEFAULT_ROUTE_NAME : row.name,
     capabilities: { tools: !denyMode && providerEnabled, input: [...ADVERTISED_INPUT_MODALITIES], output: ["text"] },
     variants: row.variants.map((variant) => ({ id: Model.VariantID.make(variant.id) })),
     time: { released: 0 },
     cost: [],
-    status: !providerEnabled || row.status === "deprecated" || (denyMode && row.id === profile.sentinelModel) ? "deprecated" : "active",
+    status: !providerEnabled || (isRoute && (denyMode || route === "with-alternatives")) ? "deprecated" : row.status,
     enabled: providerEnabled,
-    limit: { context: contextLimit, output: 0 },
+    limit: { context: contextLimit, output: resolvedOutputLimit(row, profile, providerEnabled, denyMode) },
   }
 }
 
@@ -142,8 +172,53 @@ export const createCatalogPublisher = (deps: CatalogPublishDeps): CatalogPublish
   // window where the supplier cannot prove a scope at all.
   let latestEvidence: CatalogEvidence | undefined = deps.catalog?.seed
   let latestScope: CatalogPublishScope | undefined
+  // Per-`(harness, acpBinary)` last-known-good effort cache: prevents reloads
+  // or truncated evidence tails from republishing active models with empty
+  // `variants: []` while clearing immediately on explicit withdrawal, binary
+  // swap, or environment invalidation.
+  let lkgBinaryStamp: CatalogBinaryStamp | undefined
+  const lkgEfforts = new Map<string, ReadonlyArray<string>>()
+  let lkgModels: ProviderCatalogLastKnownGood | undefined
+  let retainLkgAcrossAuthBump = false
   const publishedLimits = new Map<string, number>()
   const expectedScope = () => deps.catalog?.scope?.() ?? latestScope
+  const binaryStampOf = (scope: CatalogPublishScope | undefined): CatalogBinaryStamp | undefined =>
+    scope !== undefined && scope.acpBinary.path !== null
+      ? {
+        path: scope.acpBinary.path,
+        version: scope.acpBinary.version,
+        ...(scope.acpBinary.identity === undefined ? {} : { identity: scope.acpBinary.identity }),
+        ...(scope.acpBinary.package === undefined ? {} : { package: scope.acpBinary.package }),
+      }
+      : undefined
+  const recordLkg = (
+    activeBinary: CatalogBinaryStamp | undefined,
+    projected: ReturnType<typeof projectCatalogToProviderModels>,
+  ): void => {
+    if (activeBinary === undefined || !projected.catalogSustainable) return
+    for (const withdrawn of projected.explicitlyWithdrawnEfforts ?? []) lkgEfforts.delete(withdrawn)
+    for (const row of Object.values(projected.models)) {
+      if (row.id === projected.sentinelModelId) continue
+      if (row.availableEffortVariants.length > 0) {
+        lkgEfforts.set(row.id, [...row.availableEffortVariants])
+      }
+    }
+  }
+  const syncLkgBinary = (activeBinary: CatalogBinaryStamp | undefined): void => {
+    if (activeBinary === undefined) return
+    if (lkgBinaryStamp !== undefined && !catalogBinaryStampMatchesOneWay(lkgBinaryStamp, activeBinary)) {
+      lkgEfforts.clear()
+      lkgModels = undefined
+      retainLkgAcrossAuthBump = false
+    }
+    lkgBinaryStamp = activeBinary
+  }
+  const clearLkgModels = (): void => {
+    lkgModels = undefined
+    retainLkgAcrossAuthBump = false
+  }
+  const retainableLkg = (scope: CatalogPublishScope | undefined): CatalogEvidence | undefined =>
+    lkgProviderCatalogEvidence(lkgModels, scope)
   const projectedInventory = (): readonly ModelInfo[] => {
     // Provider-inventory membership reads the PROVIDER CATALOG scope
     // (decision 147): the shared seam derives the expected lens and the
@@ -151,19 +226,55 @@ export const createCatalogPublisher = (deps: CatalogPublishDeps): CatalogPublish
     // prove the scope, else an ephemeral restamp keeping only rows that
     // self-certify against it. `cwd` never joins membership; it rides
     // the restamp as workspace provenance.
-    const publication = providerCatalogPublicationInput(latestEvidence, expectedScope())
+    const scope = expectedScope()
+    const publication = providerCatalogPublicationInput(latestEvidence, scope)
+    const activeBinary = binaryStampOf(scope)
+    syncLkgBinary(activeBinary)
+    if (
+      lkgModels !== undefined &&
+      (lkgModels.accountId ?? "default") !== (scope?.accountId ?? "default")
+    ) {
+      clearLkgModels()
+    }
     const operatorLimits = deps.catalog?.contextLimits?.()
-    const projected = projectCatalogToProviderModels(profile, "provider-catalog", publication?.evidence, {
+    const projectionOptions = {
       ...(operatorLimits === undefined ? {} : { operatorContextLimits: operatorLimits }),
-    })
+      ...(activeBinary !== undefined && lkgEfforts.size > 0 ? { lastKnownGoodEfforts: lkgEfforts } : {}),
+    }
+    let projected = projectCatalogToProviderModels(profile, "provider-catalog", publication?.evidence, projectionOptions)
+    const lkgEvidence = projected.sessionAuthRejected
+      ? undefined
+      : retainLkgAcrossAuthBump
+        ? retainableLkg(scope)
+        : undefined
+    const retainedLkg = lkgEvidence !== undefined && !projected.catalogSustainable
+    if (retainedLkg && lkgEvidence !== undefined) {
+      projected = projectCatalogToProviderModels(profile, "provider-catalog", lkgEvidence, projectionOptions)
+    }
+    if (projected.sessionAuthRejected) clearLkgModels()
+    recordLkg(activeBinary, projected)
+    if (
+      !retainedLkg &&
+      !projected.sessionAuthRejected &&
+      publication?.evidence !== undefined &&
+      projected.catalogSustainable &&
+      activeBinary !== undefined
+    ) {
+      lkgModels = {
+        evidence: publication.evidence,
+        acpBinary: activeBinary,
+        ...(scope?.accountId === undefined ? {} : { accountId: scope.accountId }),
+      }
+      retainLkgAcrossAuthBump = false
+    }
     const providerEnabled = deps.enabled?.() ?? true
     const projectedModels = Object.values(projected.models)
-    const preserveVerifiedRouteName = projected.catalogSustainable && projectedModels.length === 1
+    const route = projectedModels.length > 1 ? "with-alternatives" : projected.catalogSustainable ? "sole-default" : "unverified"
     publishedLimits.clear()
     return projectedModels.map((row) => {
       const contextLimit = row.contextLimit ?? 0
       publishedLimits.set(row.id, contextLimit)
-      return projectedModelInfo(row, profile, contextLimit, providerEnabled, preserveVerifiedRouteName)
+      return projectedModelInfo(row, profile, contextLimit, providerEnabled, route)
     })
   }
   let providerEditor: CatalogProviderEditor | undefined
@@ -208,6 +319,23 @@ export const createCatalogPublisher = (deps: CatalogPublishDeps): CatalogPublish
       providerEditor = editor
     },
     observe: (doc) => {
+      if (latestEvidence !== undefined && (lkgEfforts.size === 0 || lkgModels === undefined)) {
+        const priorScope = expectedScope()
+        const priorBinary = binaryStampOf(priorScope)
+        const priorPublication = providerCatalogPublicationInput(latestEvidence, priorScope)
+        if (priorBinary !== undefined && priorPublication?.evidence !== undefined) {
+          syncLkgBinary(priorBinary)
+          const priorProjected = projectCatalogToProviderModels(profile, "provider-catalog", priorPublication.evidence)
+          if (lkgEfforts.size === 0) recordLkg(priorBinary, priorProjected)
+          if (lkgModels === undefined && priorProjected.catalogSustainable) {
+            lkgModels = {
+              evidence: priorPublication.evidence,
+              acpBinary: priorBinary,
+              ...(priorScope?.accountId === undefined ? {} : { accountId: priorScope.accountId }),
+            }
+          }
+        }
+      }
       latestEvidence = doc
       const newest = doc.updates.at(-1)
       if (
@@ -222,12 +350,39 @@ export const createCatalogPublisher = (deps: CatalogPublishDeps): CatalogPublish
           cwd: newest.cwd,
         }
       }
+      const scope = expectedScope()
+      const publication = providerCatalogPublicationInput(latestEvidence, scope)
+      if (publication?.evidence !== undefined && projectCatalogToProviderModels(profile, "provider-catalog", publication.evidence).sessionAuthRejected) {
+        clearLkgModels()
+      }
       return pushProviderInventory()
     },
     invalidate: (reason) => {
-      if (reason === "environment") {
+      if (reason === "environment" || reason === "signed-out" || reason === "auth-failure") {
         latestEvidence = undefined
         latestScope = undefined
+        lkgBinaryStamp = undefined
+        lkgEfforts.clear()
+        clearLkgModels()
+      } else if (reason === "transient-auth-refresh") {
+        retainLkgAcrossAuthBump = true
+        if (lkgModels === undefined && latestEvidence !== undefined) {
+          const scope = expectedScope()
+          const activeBinary = binaryStampOf(scope)
+          const sameBinary = activeBinary !== undefined &&
+            latestEvidence.acpBinary !== undefined &&
+            latestEvidence.harness === profile.id &&
+            catalogBinaryStampMatchesOneWay(latestEvidence.acpBinary, activeBinary) &&
+            (latestEvidence.accountId ?? "default") === (scope?.accountId ?? "default")
+          const registered = sameBinary && activeBinary !== undefined
+            ? { evidence: latestEvidence, acpBinary: activeBinary, ...(scope?.accountId === undefined ? {} : { accountId: scope.accountId }) }
+            : undefined
+          if (registered !== undefined && projectCatalogToProviderModels(profile, "provider-catalog", registered.evidence).catalogSustainable) {
+            lkgModels = registered
+          }
+        }
+      } else {
+        clearLkgModels()
       }
       return pushProviderInventory()
     },

@@ -1,10 +1,13 @@
+import { asPlainRecord } from "./protocol/plain-record"
 import type { CatalogBinaryStamp } from "./core/catalog-evidence"
 import type { LaunchSpec } from "./launch-resolution"
 import type { ProcessOwnership } from "./process-ownership"
 import { TERMINAL_FAILURE_CLASSES } from "./wire-dialect"
 import type {
+  AcpAuthStatusObservation,
   ErrorRefinement,
   FailureClass,
+  ModelContextLimit,
   SecurityWarning,
   SessionVendorCatalog,
   UpdateMeta,
@@ -49,15 +52,18 @@ export interface ConfigOptionChoice {
   readonly value: string
   readonly name: string
   readonly description?: string
+  readonly _meta?: Record<string, unknown> | null
 }
 
 export interface ConfigOption {
   readonly id: string
   readonly name: string
+  readonly description?: string
   readonly category?: string
   readonly type?: string
   readonly currentValue?: string
   readonly options?: ReadonlyArray<ConfigOptionChoice>
+  readonly _meta?: Record<string, unknown> | null
 }
 
 export interface SessionMode {
@@ -65,12 +71,20 @@ export interface SessionMode {
   readonly name?: string
 }
 
+export interface AcpSystemPromptInput {
+  readonly mode: "append" | "override"
+  readonly content: readonly { readonly type: "text"; readonly text: string }[]
+}
+
 export interface NewSessionResult {
   readonly sessionId: string
   readonly modes?: { readonly currentModeId?: string; readonly availableModes?: ReadonlyArray<SessionMode> }
   readonly configOptions?: ReadonlyArray<ConfigOption>
+  readonly legacyModelFacet?: boolean
   readonly vendorCatalog?: SessionVendorCatalog
   readonly vendorCatalogStatus?: "malformed"
+  readonly modelContextLimits?: readonly ModelContextLimit[]
+  readonly latestAuthStatus?: AcpAuthStatusObservation
   // Standard ACP `_meta` carrier — the only standard place vendor
   // extensions may live on a session result. `null` on the wire stays `null`.
   readonly _meta?: AcpJsonObject | null
@@ -123,6 +137,11 @@ export interface AcpClientCapabilities {
   readonly fs?: AcpClientFsCapabilities
   readonly plan?: boolean
   readonly subagents?: boolean
+  readonly session?: {
+    readonly configOptions?: {
+      readonly boolean?: Readonly<Record<string, never>>
+    }
+  }
 }
 
 export interface ReadTextFileParams {
@@ -152,6 +171,7 @@ export interface ElicitationRequestParams {
 }
 
 export interface AcpEvents {
+  readonly onConfigResponse?: (sessionId: string, options: readonly ConfigOption[], response: object) => void
   // `meta` is the dialect's typed read of `update._meta` — vendor keys never
   // cross the client seam.
   readonly onUpdate?: (sessionId: string, update: SessionUpdate, meta: UpdateMeta) => void
@@ -223,6 +243,9 @@ export interface PendingRequest {
   readonly reject: (error: Error) => void
   readonly timer: ReturnType<typeof setTimeout> | undefined
   readonly onSettled?: () => void
+  // Runs synchronously at wire settlement so attachment evidence lands in the
+  // same order the peer emitted its response relative to later frames.
+  readonly onResult?: (result: unknown) => void
 }
 
 // Wire-error taxonomy: the dialect refines `error.data` into typed fields
@@ -260,11 +283,11 @@ export class AcpError extends Error {
     this.wireMessage = message
     this.data = data
     this.operation = method === "initialize" ? "connect"
-      : method === "session/new" ? "new"
+      : method === "session/new" || method === "session/fork" ? "new"
         : method === "session/load" || method === "session/resume" ? "load"
           : method === "session/prompt" ? "prompt"
             : method === "session/set_mode" ? "mode"
-              : method === "session/set_config_option" ? "model" : undefined
+              : method === "session/set_config_option" || method === "session/set_model" ? "model" : undefined
     const refine = refinementOverride ?? (
       dialect.refineError !== undefined
         ? dialect.refineError({ code, message, data })
@@ -339,6 +362,31 @@ export const asString = (value: unknown): string | undefined => (typeof value ==
 export const asNumber = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined)
 export const asBoolean = (value: unknown): boolean | undefined => (typeof value === "boolean" ? value : undefined)
 
+export const systemPromptCapabilityOf = (
+  agentCapabilities: AcpJsonObject | undefined,
+): { readonly append: boolean; readonly override: boolean } => {
+  const capabilities = asPlainRecord(agentCapabilities)
+  const sessionCapabilities = asPlainRecord(capabilities?.sessionCapabilities)
+  const systemPrompt = sessionCapabilities?.systemPrompt
+  const append = systemPrompt === true || asPlainRecord(systemPrompt) !== undefined
+  if (!append) return { append: false, override: false }
+  const mode = asPlainRecord(asPlainRecord(systemPrompt)?.mode)
+  const override = mode?.override === true || asPlainRecord(mode?.override) !== undefined
+  return { append: true, override }
+}
+
+export const wireSystemPromptFor = (
+  input: AcpSystemPromptInput | undefined,
+  agentCapabilities: AcpJsonObject | undefined,
+): AcpSystemPromptInput | undefined => {
+  if (input === undefined) return undefined
+  const capability = systemPromptCapabilityOf(agentCapabilities)
+  if (!capability.append) throw new Error("session does not advertise systemPrompt capability")
+  if (input.mode === "override" && !capability.override) throw new Error("session does not advertise systemPrompt override capability")
+  if (!Array.isArray(input.content) || input.content.length === 0) throw new Error("systemPrompt content must be non-empty")
+  return input
+}
+
 
 export interface ToolDiff {
   readonly type: "diff"
@@ -352,6 +400,8 @@ export interface ToolResourceBlock {
   readonly uri?: string
   readonly name?: string
   readonly mimeType?: string
+  readonly description?: string
+  readonly sizeBytes?: number
   readonly text?: string
 }
 
@@ -359,6 +409,12 @@ export interface ToolImageBlock {
   readonly type: "image"
   readonly mimeType?: string
   readonly uri?: string
+  readonly dataBytes?: number
+}
+
+export interface ToolAudioBlock {
+  readonly type: "audio"
+  readonly mimeType?: string
   readonly dataBytes?: number
 }
 
@@ -372,6 +428,7 @@ export type ToolBlock =
   | ToolDiff
   | ToolResourceBlock
   | ToolImageBlock
+  | ToolAudioBlock
   | ToolTerminalBlock
 
 

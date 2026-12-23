@@ -1,11 +1,12 @@
 import { splitCompositeSelection } from "../../core/model-ref"
 import { currentSettingsView, isForeignObservedChildBinding, isOwnedTrajectoryBinding } from "../../core/native-binding"
-import type { NativeSessionParentage } from "../../core/permission-policy"
+import { assertNever, type NativeSessionParentage } from "../../core/permission-policy"
 import { planTrajectoryTransition, type TrajectoryTransitionDecision } from "../../core/trajectory-transition-planner"
 import type { readConsumedStamp } from "../native-inputs"
 import type { NativeSelectionStamp } from "../selection-provenance"
 import { buildLiveCatalogSnapshot, type SwitchVerdict } from "../native-switch"
 import type { SessionBinding } from "../provider-types"
+import { isForeignSessionTainted } from "./admission-abort"
 import { latestBarrierInHistory } from "./admission-inputs"
 import { PENDING_SWITCH_PREFIX, readSessionBindingDocument, switchedOutKeyFor } from "./binding-format"
 import { isRefusedPreSendPendingSwitch, pendingSwitchVerifiable } from "./binding-recovery"
@@ -18,6 +19,81 @@ import { headerValue, NATIVE_DELEGATION_MODEL_HEADER } from "./request-markers"
 import { mapHas } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
+
+export type TrajectorySwitchCause =
+  | "harness"
+  | "account-switch"
+  | "model"
+  | "compaction"
+  | "mode"
+  | "role-tightened"
+  | "tainted-session"
+
+export const preservePendingSwitchOccupant = async (
+  runtime: ProviderRuntime,
+  input: {
+    readonly childSessionID: string
+    readonly candidate: ReturnType<typeof readSessionBindingDocument>
+    readonly signal: AbortSignal
+    readonly reason: "foreign-harness-switch" | "foreign-leftover-overwrite"
+    readonly rejectCorrupt?: boolean
+    readonly formatError: (preserveKey: string, detail: string, replacedHarness: string) => string
+  },
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: Error }> => {
+  const { childSessionID, candidate, signal, reason, rejectCorrupt, formatError } = input
+  if (candidate.kind === "absent") return { ok: true }
+  if (candidate.kind === "corrupt") {
+    if (rejectCorrupt === true) {
+      return {
+        ok: false,
+        error: new Error(
+          `native delegation: switch mint for ${childSessionID} cannot read the pending row it would replace — refused before any foreign effects`,
+        ),
+      }
+    }
+    journal(runtime, {
+      event: "pending-switch-preserved",
+      session: childSessionID,
+      reason,
+      harness: "corrupt",
+    })
+    return { ok: true }
+  }
+  const preserveKey = switchedOutKeyFor(
+    childSessionID,
+    `pending-${candidate.binding.harness}`,
+    candidate.binding.foreignSessionID,
+  )
+  let wrote = false
+  try {
+    // A row already preserved at this exact trajectory key is immutable history.
+    const existing = await interruptible(runtime.options.storage.get(preserveKey), signal)
+    if (existing === undefined) {
+      await interruptible(runtime.options.storage.set(preserveKey, candidate.record), signal)
+      wrote = true
+    }
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    journal(runtime, {
+      event: "switch",
+      outcome: "preserve-refused",
+      session: childSessionID,
+      replacedHarness: candidate.binding.harness,
+      harness: runtime.options.profile.id,
+      key: preserveKey,
+    })
+    return { ok: false, error: new Error(formatError(preserveKey, detail, candidate.binding.harness)) }
+  }
+  if (wrote) {
+    journal(runtime, {
+      event: "pending-switch-preserved",
+      session: childSessionID,
+      reason,
+      harness: candidate.binding.harness,
+    })
+  }
+  return { ok: true }
+}
 
 export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
   readonly call: LanguageModelV3CallOptions
@@ -69,33 +145,18 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
     pendingCandidate.kind === "ok" &&
     pendingSwitchVerifiable(pendingCandidate.binding, bound, runtime.options.profile.id)
   if (harnessSwitch && !resumablePending && pendingCandidate !== undefined && pendingCandidate.kind !== "absent") {
-    if (pendingCandidate.kind === "ok") {
-      const pendingPreserveKey = switchedOutKeyFor(childSessionID, `pending-${pendingCandidate.binding.harness}`, pendingCandidate.binding.foreignSessionID)
-      try {
-        // A row already preserved at this exact trajectory key is immutable
-        // history — retain it verbatim rather than overwrite it.
-        const existing = await interruptible(runtime.options.storage.get(pendingPreserveKey), signal)
-        if (existing === undefined) await interruptible(runtime.options.storage.set(pendingPreserveKey, pendingCandidate.record), signal)
-      } catch (error) {
-        release()
-        const detail = error instanceof Error ? error.message : String(error)
-        journal(runtime, {
-          event: "switch", outcome: "preserve-refused", session: childSessionID,
-          replacedHarness: pendingCandidate.binding.harness, harness: runtime.options.profile.id, key: pendingPreserveKey,
-        })
-        return { kind: "stopped" as const, result: {
-          stream: errorStream(
-            new Error(`native delegation: harness switch ${pendingCandidate.binding.harness} -> ${runtime.options.profile.id} cannot preserve ${pendingPreserveKey} — refused before any foreign effects (${detail})`),
-          ),
-        } }
-      }
-    }
-    journal(runtime, {
-      event: "pending-switch-preserved",
-      session: childSessionID,
+    const preserved = await preservePendingSwitchOccupant(runtime, {
+      childSessionID,
+      candidate: pendingCandidate,
+      signal,
       reason: "foreign-harness-switch",
-      harness: pendingCandidate.kind === "ok" ? pendingCandidate.binding.harness : "corrupt",
+      formatError: (pendingPreserveKey, detail, replacedHarness) =>
+        `native delegation: harness switch ${replacedHarness} -> ${runtime.options.profile.id} cannot preserve ${pendingPreserveKey} — refused before any foreign effects (${detail})`,
     })
+    if (!preserved.ok) {
+      release()
+      return { kind: "stopped" as const, result: { stream: errorStream(preserved.error) } }
+    }
   }
   const pendingReconcile: { kind: "resolved"; bound: SessionBinding | undefined } | { kind: "paused"; error: Error } =
     harnessSwitch && !resumablePending
@@ -130,13 +191,18 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
     ownedBound !== undefined &&
     ownedBound.harness === runtime.options.profile.id &&
     (ownedBound.accountId ?? "default") !== (input.activeAuthAccountId ?? "default")
+  const taintedSession =
+    ownedBound !== undefined &&
+    ownedBound.harness === runtime.options.profile.id &&
+    isForeignSessionTainted(runtime, childSessionID, ownedBound.foreignSessionID)
   const stickyPausedOrRefused =
     !accountSwitch &&
+    !taintedSession &&
     bound !== undefined &&
     bound.harness === runtime.options.profile.id &&
     (mapHas(runtime.refusedForeign, bound.foreignSessionID, ownedBound?.accountId, ownedBound !== undefined) ||
       mapHas(runtime.unconfirmedForeign, bound.foreignSessionID, ownedBound?.accountId, ownedBound !== undefined))
-  let switchVerdict: SwitchVerdict = ownedBound === undefined || stickyPausedOrRefused || accountSwitch
+  let switchVerdict: SwitchVerdict = ownedBound === undefined || stickyPausedOrRefused || accountSwitch || taintedSession
     ? { kind: "none" }
     : await runtime.switchSupport.resolveSwitchVerdict({
       bound: currentSettingsView(ownedBound),
@@ -162,13 +228,21 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
     ownedBound?.currentModeAgent ??
     (ownedBound?.scopePolicy?.posture === "resolved" ? ownedBound.scopePolicy.agent : undefined) ??
     "build"
-  let switchCause: "harness" | "account-switch" | "model" | "compaction" | "mode" | "role-tightened" | undefined =
+  let switchCause: TrajectorySwitchCause | undefined =
     switchVerdict.kind === "switch" ? switchVerdict.cause : undefined
   let inPlace: Extract<SwitchVerdict, { readonly kind: "in-place" }> | undefined
   let deferEffortCheck = false
   let transitionDecision: TrajectoryTransitionDecision | undefined
 
   if (
+    taintedSession &&
+    !accountSwitch &&
+    bound !== undefined &&
+    bound.harness === runtime.options.profile.id
+  ) {
+    switchCause = "tainted-session"
+    switchVerdict = { kind: "switch", cause: "model" }
+  } else if (
     bound !== undefined &&
     !isForeignObservedChildBinding(bound) &&
     input.foreignResume !== true &&
@@ -263,50 +337,74 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
             }),
           }),
     })
-    if (transitionDecision.kind === "rotate-fresh") {
-      switchCause =
-        bound.harness !== runtime.options.profile.id
-          ? "harness"
-          : transitionDecision.cause === "account-switch"
-            ? "account-switch"
-            : transitionDecision.cause === "compaction"
-              ? "compaction"
-              : transitionDecision.cause === "mode-switch"
-                ? "mode"
-                : transitionDecision.cause === "role-tightened"
-                  ? "role-tightened"
-                  : "model"
-      if (switchVerdict.kind !== "switch") {
-        const resolvedModel =
-          switchVerdict.kind === "in-place"
-            ? switchVerdict.resolvedModel
-            : accountSwitch && wireModel === undefined
-              ? undefined
-              : targetWireModel !== "" ? targetWireModel : undefined
-        switchVerdict = {
-          kind: "switch",
-          cause: switchCause === "harness" ? "harness" : "model",
-          ...(resolvedModel === undefined ? {} : { resolvedModel }),
+    switch (transitionDecision.kind) {
+      case "rotate-fresh": {
+        switchCause =
+          bound.harness !== runtime.options.profile.id
+            ? "harness"
+            : transitionDecision.cause === "account-switch"
+              ? "account-switch"
+              : transitionDecision.cause === "compaction"
+                ? "compaction"
+                : transitionDecision.cause === "mode-switch"
+                  ? "mode"
+                  : transitionDecision.cause === "role-tightened"
+                    ? "role-tightened"
+                    : "model"
+        if (switchVerdict.kind !== "switch") {
+          const resolvedModel =
+            switchVerdict.kind === "in-place"
+              ? switchVerdict.resolvedModel
+              : accountSwitch && wireModel === undefined
+                ? undefined
+                : targetWireModel !== "" ? targetWireModel : undefined
+          switchVerdict = {
+            kind: "switch",
+            cause: switchCause === "harness" ? "harness" : "model",
+            ...(resolvedModel === undefined ? {} : { resolvedModel }),
+          }
+        }
+        break
+      }
+      case "switch-in-place": {
+        switchCause = undefined
+        deferEffortCheck = transitionDecision.deferEffortCheck
+        if (transitionDecision.writeModel !== undefined || transitionDecision.writeEffort !== undefined) {
+          inPlace = {
+            kind: "in-place",
+            ...(transitionDecision.writeModel === undefined ? {} : { resolvedModel: transitionDecision.writeModel }),
+            ...(transitionDecision.writeEffort === undefined ? {} : { resolvedEffort: transitionDecision.writeEffort }),
+            ...(switchVerdict.kind === "in-place" && switchVerdict.carriedEffort !== undefined
+              ? { carriedEffort: switchVerdict.carriedEffort }
+              : {}),
+            ...(switchVerdict.kind === "in-place" && switchVerdict.outcome !== undefined
+              ? { outcome: switchVerdict.outcome }
+              : {}),
+          }
+        }
+        break
+      }
+      case "refuse": {
+        release()
+        journal(runtime, {
+          event: "paused",
+          reason: transitionDecision.reason,
+          session: childSessionID,
+          foreignSession: bound.foreignSessionID,
+          model: wireModel ?? null,
+          message: transitionDecision.message,
+        })
+        return {
+          kind: "stopped" as const,
+          result: { stream: errorStream(new Error(transitionDecision.message)) },
         }
       }
-    } else if (transitionDecision.kind === "switch-in-place") {
-      switchCause = undefined
-      deferEffortCheck = transitionDecision.deferEffortCheck
-      if (transitionDecision.writeModel !== undefined || transitionDecision.writeEffort !== undefined) {
-        inPlace = {
-          kind: "in-place",
-          ...(transitionDecision.writeModel === undefined ? {} : { resolvedModel: transitionDecision.writeModel }),
-          ...(transitionDecision.writeEffort === undefined ? {} : { resolvedEffort: transitionDecision.writeEffort }),
-          ...(switchVerdict.kind === "in-place" && switchVerdict.carriedEffort !== undefined
-            ? { carriedEffort: switchVerdict.carriedEffort }
-            : {}),
-          ...(switchVerdict.kind === "in-place" && switchVerdict.outcome !== undefined
-            ? { outcome: switchVerdict.outcome }
-            : {}),
-        }
-      }
-    } else {
-      switchCause = undefined
+      case "stay-warm":
+      case "attach-cold":
+        switchCause = undefined
+        break
+      default:
+        assertNever(transitionDecision)
     }
   }
   // ND-54: an advertised same-Harness model/effort difference applies in

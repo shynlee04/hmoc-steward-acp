@@ -113,7 +113,10 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
         <text fg={mutedColor()}>
           {"Binary path [b]: "}
           <span style={{ fg: baseColor() }}>
-            {p().binaryPath ?? `auto (${p().detectedBinaryPath ?? "not detected"})`}
+            {p().binaryPath ??
+              (p().configSources?.binaryPath === "declarative" && p().declarativeBinaryPath
+                ? `opencode.json (${p().declarativeBinaryPath})`
+                : `auto (${p().detectedBinaryPath ?? "not detected"})`)}
           </span>
         </text>
         <text fg={mutedColor()}>

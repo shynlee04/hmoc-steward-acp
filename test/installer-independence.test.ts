@@ -17,7 +17,7 @@ import {
   REGISTERED_PROFILES,
   RUNTIME_PROFILES,
 } from "../src/harness-profile"
-import { resolveLaunch } from "../src/launch-resolution"
+import { packageSpecFromArgv, resolveLaunch } from "../src/launch-resolution"
 import {
   DECLARED_ACP_VERSIONS,
   DECLARED_ACP_VERSIONS_BY_TARGET,
@@ -40,10 +40,10 @@ const readPackageVersion = (): string => {
 const PKG_VERSION = readPackageVersion()
 const AGY_CMD = process.platform === "win32" ? "agy_acp_server.exe" : "agy_acp_server.par"
 const HAS_MANAGED_AGY_MANIFEST = antigravityProfile.launch.managedManifest?.(process.platform, process.arch) !== undefined
-// The frozen internal plugin registration id (src/delegation/server.ts
+// The canonical plugin registration id (src/delegation/server.ts
 // PLUGIN_ID): minus-prefixed plugin entries are ID/wildcard remove
 // directives on this host, never install-family specs.
-const PLUGIN_ID = "hivemind-steward-oc-devin"
+const PLUGIN_ID = "hmoc-steward-acp"
 
 const fixture = (label: string) => {
   const root = mkdtempSync(join(tmpdir(), `rel01-${label}-`))
@@ -186,7 +186,7 @@ describe("REL-01 installer", () => {
     const delegation = readFileSync(fileURLToPath(new URL("../src/delegation/server.ts", import.meta.url)), "utf8")
     expect(delegation).toContain("export { PLUGIN_ID }")
     const identity = readFileSync(fileURLToPath(new URL("../src/process-ownership.ts", import.meta.url)), "utf8")
-    expect(identity).toContain('PLUGIN_ID = "hivemind-steward-oc-devin"')
+    expect(identity).toContain('PLUGIN_ID = "hmoc-steward-acp"')
     const profiles = readFileSync(fileURLToPath(new URL("../src/harness-profile.ts", import.meta.url)), "utf8")
     // REQ-HARN-33: the Provider namespace is the Harness id; the historical
     // `devin-native` ID stays declared as the read-compatibility alias.
@@ -199,7 +199,7 @@ describe("REL-01 installer", () => {
     )
     expect(antigravity).toContain('provider: "antigravity"')
     expect(antigravity).toContain('historicalProviders: ["antigravity-native"]')
-    expect(antigravity).toContain('"hivemind-steward-oc-devin"')
+    expect(antigravity).toContain("PLUGIN_ID")
   }, INSTALLER_TIMEOUT_MS)
 
   test("installer-scope-flag: --scope project writes the cwd config and refuses conflicting or unknown scopes untouched", () => {
@@ -255,11 +255,21 @@ describe("REL-01 installer", () => {
         expect(existsSync(config)).toBe(false)
       }
 
-      for (const version of ["2.1.4", "2.2.0", "v2.1.4"]) {
+      for (const version of ["2.1.4", "2.2.0", "v2.1.4", "2.6.7", "opencode v2.6.7"]) {
         opencodeVersionStub(f.bin, version)
         rmSync(config, { force: true })
         const r = run(["--project", f.project], envFor(f))
         expect(r.code).toBe(0)
+        expect(r.err).not.toContain("verdict=newer")
+        expect(pluginsOf(config)).toEqual(["hmoc-steward-acp"])
+      }
+
+      for (const newerVersion of ["2.7.0", "2.6.8-rc.1"]) {
+        opencodeVersionStub(f.bin, newerVersion)
+        rmSync(config, { force: true })
+        const r = run(["--project", f.project], envFor(f))
+        expect(r.code).toBe(0)
+        expect(r.err).toContain("verdict=newer")
         expect(pluginsOf(config)).toEqual(["hmoc-steward-acp"])
       }
     } finally {
@@ -351,7 +361,7 @@ describe("REL-01 installer", () => {
       const agySrc = readFileSync(fileURLToPath(new URL("../src/harness-antigravity.ts", import.meta.url)), "utf8")
       const agyVersion = agySrc.match(/version: "([^"]+)"/)?.[1]
       expect(agyVersion).toBe("1.4.3")
-      const managed = join(f.xdgData, "opencode", "hivemind-steward-oc-devin", "antigravity-acp", agyVersion ?? "")
+      const managed = join(f.xdgData, "opencode", "hmoc-steward-acp", "antigravity-acp", agyVersion ?? "")
       mkdirSync(managed, { recursive: true })
       const managedExe = exe(managed, AGY_CMD)
       chmodSync(managedExe, 0o755)
@@ -406,7 +416,7 @@ describe("REL-01 installer", () => {
       const agySrc = readFileSync(fileURLToPath(new URL("../src/harness-antigravity.ts", import.meta.url)), "utf8")
       const version = agySrc.match(/version: "([^"]+)"/)?.[1]
       expect(version).toBe("1.4.3")
-      expect(agySrc).toContain('"hivemind-steward-oc-devin", "antigravity-acp"')
+      expect(agySrc).toContain('PLUGIN_ID, "antigravity-acp"')
       const installerSrc = readFileSync(INSTALLER, "utf8")
       expect(installerSrc).toContain("harness-antigravity.ts") // sync pointer
       // The version literal rides the fold's declared table — the managed
@@ -415,7 +425,7 @@ describe("REL-01 installer", () => {
       expect(installerSrc).toContain("DECLARED_ACP_VERSIONS.antigravity")
       expect(foldSrc).toContain(`"${version}"`)
 
-      const managed = join(f.xdgData, "opencode", "hivemind-steward-oc-devin", "antigravity-acp", version ?? "")
+      const managed = join(f.xdgData, "opencode", "hmoc-steward-acp", "antigravity-acp", version ?? "")
       mkdirSync(managed, { recursive: true })
       exe(managed, AGY_CMD)
       const r = run(["--project", f.project], envFor(f))
@@ -425,6 +435,51 @@ describe("REL-01 installer", () => {
       } else {
         expect(r.code).toBe(2)
         expect(antigravityProfile.launch.managedInstallFor?.(envFor(f), undefined)).toBeUndefined()
+      }
+    } finally {
+      f.cleanup()
+    }
+  }, INSTALLER_TIMEOUT_MS)
+
+  test("installer-managed-legacy-fallback: reads the legacy data root only when the canonical managed path is missing and never migrates", () => {
+    const f = fixture("managed-legacy")
+    try {
+      opencodeStub(f.bin)
+      const agyVersion = "1.4.3"
+      const legacyManaged = join(f.xdgData, "opencode", "hivemind-steward-oc-devin", "antigravity-acp", agyVersion)
+      mkdirSync(legacyManaged, { recursive: true })
+      const legacyExe = exe(legacyManaged, AGY_CMD)
+      chmodSync(legacyExe, 0o755)
+      const canonicalManaged = join(f.xdgData, "opencode", "hmoc-steward-acp", "antigravity-acp", agyVersion)
+
+      if (HAS_MANAGED_AGY_MANIFEST) {
+        const checkLegacy = run(["--check", "--project", f.project], envFor(f))
+        expect(checkLegacy.code, checkLegacy.err).toBe(0)
+        expect(checkLegacy.out).toContain(`harness antigravity acpBinary: resolved=${legacyExe}`)
+        expect(checkLegacy.out).toContain("declared=1.4.3 tested=1.4.3 verdict=consistent")
+        // Read-only fallback: the installer CLI never copies or migrates managed data.
+        expect(existsSync(canonicalManaged)).toBe(false)
+        expect(readFileSync(legacyExe, "utf8")).toBe("#!/bin/sh\nexit 0\n")
+
+        // An existing canonical managed path always wins over the legacy fallback.
+        mkdirSync(canonicalManaged, { recursive: true })
+        const canonicalExe = exe(canonicalManaged, AGY_CMD)
+        chmodSync(canonicalExe, 0o755)
+        const checkCanonical = run(["--check", "--project", f.project], envFor(f))
+        expect(checkCanonical.code, checkCanonical.err).toBe(0)
+        expect(checkCanonical.out).toContain(`harness antigravity acpBinary: resolved=${canonicalExe}`)
+        expect(checkCanonical.out).not.toContain(`resolved=${legacyExe}`)
+
+        // Wiring the project succeeds through the read-only legacy fallback without migrating.
+        rmSync(canonicalManaged, { recursive: true, force: true })
+        const install = run(["--project", f.project], envFor(f))
+        expect(install.code, install.err).toBe(0)
+        expect(pluginsOf(join(f.project, "opencode.json"))).toEqual(["hmoc-steward-acp"])
+        expect(existsSync(canonicalManaged)).toBe(false)
+      } else {
+        const checkLegacy = run(["--check", "--project", f.project], envFor(f))
+        expect(checkLegacy.code).toBe(2)
+        expect(existsSync(canonicalManaged)).toBe(false)
       }
     } finally {
       f.cleanup()
@@ -512,6 +567,25 @@ describe("REL-01 installer", () => {
       expect(spec?.envOverrideAliases ?? []).toEqual(profile.launch.envOverrideAliases ?? [])
       expect(spec?.optionBin).toBe(profile.options.bin ?? null)
       expect(spec?.defaultCommand).toBe(profile.launch.defaultCommand ?? null)
+      const expectedSubcmd =
+        profile.launch.defaultCommand === undefined
+          ? []
+          : profile.launch.argv(profile.launch.defaultCommand, undefined, "linux").slice(1)
+      expect(spec?.acpSubcommand ?? [], `${profile.id} acpSubcommand`).toEqual(expectedSubcmd)
+      const stripPkgVersion = (pkgSpec: string | undefined): string | undefined => {
+        if (pkgSpec === undefined) return undefined
+        const at = pkgSpec.lastIndexOf("@")
+        return at > 0 ? pkgSpec.slice(0, at) : pkgSpec
+      }
+      const expectedInstallPkg =
+        profile.launch.acpPackage ??
+        stripPkgVersion(profile.launch.variantArgv !== undefined ? packageSpecFromArgv(profile.launch.variantArgv("npx", "cli")) : undefined)
+      expect(spec?.installPackage, `${profile.id} installPackage`).toBe(expectedInstallPkg)
+      const expectedVariantPkg = stripPkgVersion(
+        profile.launch.variantArgv !== undefined ? packageSpecFromArgv(profile.launch.variantArgv("npx", "language-server")) : undefined,
+      )
+      expect(spec?.variantInstallPackage, `${profile.id} variantInstallPackage`).toBe(expectedVariantPkg)
+      expect(spec?.signInLabel, `${profile.id} signInLabel`).toBe(profile.accountIsolation?.signInLabel)
       expect(spec?.commands ?? []).toEqual(profile.launch.commands ?? [])
       expect(spec?.variantCommand).toBe(profile.launch.variantCommand?.("language-server"))
       expect(spec?.fallbackCommands ?? []).toEqual(profile.launch.fallbackCommands ?? [])
@@ -1166,7 +1240,7 @@ describe("REL-01 installer", () => {
                 package: "github:shynlee04/hivemind-steward-oc-devin",
                 options: { antigravity_bin: agyExe, custom_opt: { a: 1 } },
               },
-              "-hivemind-steward-oc-devin",
+              "-hmoc-steward-acp",
               "unrelated-plugin",
               { package: "unrelated-obj", options: { x: 1 } },
               "-unrelated-plugin",
@@ -1181,12 +1255,12 @@ describe("REL-01 installer", () => {
       expect(r.code).toBe(0)
       // The options-bearing object survives the family upgrade; the plain
       // migrated string converges into it. Minus selectors are plugin-ID
-      // directives on this host — the frozen registration id stays
+      // directives on this host — the registration id stays
       // byte-identical, and unrelated entries are untouched.
       const result = pluginsOf(config)
       expect(result).toEqual([
         { package: "hmoc-steward-acp", options: { antigravity_bin: agyExe, custom_opt: { a: 1 } } },
-        "-hivemind-steward-oc-devin",
+        "-hmoc-steward-acp",
         "unrelated-plugin",
         { package: "unrelated-obj", options: { x: 1 } },
         "-unrelated-plugin",
@@ -1197,22 +1271,23 @@ describe("REL-01 installer", () => {
 
       // A disabled install is never re-enabled: pure disable list stays
       // byte-identical, no new spec is appended — under --force too.
-      const disabledOnly = '{ "plugins": ["-hivemind-steward-oc-devin"] }'
-      writeFileSync(config, disabledOnly)
-      const r2 = run(["--project", f.project], envFor(f))
-      expect(r2.code).toBe(0)
-      expect(readFileSync(config, "utf8")).toBe(disabledOnly)
-      const r3 = run(["--project", f.project, "--force"], envFor(f))
-      expect(r3.code).toBe(0)
-      expect(readFileSync(config, "utf8")).toBe(disabledOnly)
+      for (const disabledOnly of ['{ "plugins": ["-hmoc-steward-acp"] }', '{ "plugins": ["-hivemind-steward-oc-devin"] }']) {
+        writeFileSync(config, disabledOnly)
+        const r2 = run(["--project", f.project], envFor(f))
+        expect(r2.code).toBe(0)
+        expect(readFileSync(config, "utf8")).toBe(disabledOnly)
+        const r3 = run(["--project", f.project, "--force"], envFor(f))
+        expect(r3.code).toBe(0)
+        expect(readFileSync(config, "utf8")).toBe(disabledOnly)
+      }
 
       // Order interleaving: remove-then-add enables the id (the add loads the
       // plugin), so migration runs and no extra spec is appended.
-      writeFileSync(config, JSON.stringify({ plugins: ["-hivemind-steward-oc-devin", "hivemind-steward-oc-devin"] }))
+      writeFileSync(config, JSON.stringify({ plugins: ["-hmoc-steward-acp", "hivemind-steward-oc-devin"] }))
       const r4 = run(["--project", f.project], envFor(f))
       expect(r4.code).toBe(0)
       const result4 = pluginsOf(config)
-      expect(result4).toEqual(["-hivemind-steward-oc-devin", "hmoc-steward-acp"])
+      expect(result4).toEqual(["-hmoc-steward-acp", "hmoc-steward-acp"])
       expect(projectEnabled(result4)).toBe(true)
 
       // An unknown explicit --spec is used verbatim and triggers no family
@@ -1327,10 +1402,10 @@ describe("REL-01 installer", () => {
       expect(r4.code).toBe(3)
       expect(readFileSync(config, "utf8")).toBe(mixed)
       // Fixture-side proof of why: two distinct specs of this family produce
-      // a duplicate-id load, while the original input is a harmless
+      // a duplicate-id load, while a bare active PLUGIN_ID after a pin is an
       // id-select of the already-loaded plugin.
-      expect(hostLoad(["hmoc-steward-acp@0.0.9", "hmoc-steward-acp"]).duplicateId).toBe(true)
-      expect(hostLoad(["hmoc-steward-acp@0.0.9", "hivemind-steward-oc-devin"])).toEqual({
+      expect(hostLoad(["hmoc-steward-acp@0.0.9", "hivemind-steward-oc-devin"]).duplicateId).toBe(true)
+      expect(hostLoad(["hmoc-steward-acp@0.0.9", "hmoc-steward-acp"])).toEqual({
         enabled: true,
         duplicateId: false,
       })
@@ -1352,18 +1427,18 @@ describe("REL-01 installer", () => {
       exe(f.bin, "devin")
       const config = join(f.project, "opencode.json")
 
-      // add – remove – add: the trailing add re-enables the frozen id, so
+      // add – remove – add: the trailing add re-enables the plugin id, so
       // identical spec adds across a matching remove are not duplicates.
       writeFileSync(
         config,
         JSON.stringify({
-          plugins: ["hivemind-steward-oc-devin", "-hivemind-steward-oc-devin", "hivemind-steward-oc-devin"],
+          plugins: ["hivemind-steward-oc-devin", "-hmoc-steward-acp", "hivemind-steward-oc-devin"],
         }),
       )
       const r = run(["--project", f.project], envFor(f))
       expect(r.code).toBe(0)
       const res = pluginsOf(config)
-      expect(res).toEqual(["hmoc-steward-acp", "-hivemind-steward-oc-devin", "hmoc-steward-acp"])
+      expect(res).toEqual(["hmoc-steward-acp", "-hmoc-steward-acp", "hmoc-steward-acp"])
       expect(hostLoad(res)).toEqual({ enabled: true, duplicateId: false })
 
       // Multiple barriers including a wildcard: every surviving op is
@@ -1373,7 +1448,7 @@ describe("REL-01 installer", () => {
           { package: "hmoc-steward-acp", options: { keep: 1 } },
           "-*",
           "hmoc-steward-acp",
-          "-hivemind-steward-oc-devin",
+          "-hmoc-steward-acp",
           "hmoc-steward-acp",
         ],
       })

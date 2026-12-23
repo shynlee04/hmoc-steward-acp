@@ -38,3 +38,6 @@ cfg.mdx
 
 # Generated stack-synthesis repomix index snapshots (rebuilt by stack-sync.sh)
 .agents/skills/stack-*/source/*.xml
+
+# Antigravity managed-fallback (1.4.3) real-copy skill mirror (allowlist indices [3, 8]); keeps .agents/skills/ 2-tier pure
+.gemini/skills/

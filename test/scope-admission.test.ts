@@ -448,8 +448,8 @@ describe("mh27-ask-intent: effective ask is permission intent, never an allow", 
     expect(verdict.uncovered).toEqual(["edit"])
   })
 
-  test("a fresh ask not covered by the frozen policy refuses as role-tightened — tightening precedes coverage", () => {
-    const verdict = decideScopeAdmission({
+  test("a fresh ask tightening rotates when covered and refuses as role-tightened when uncovered (ADR-20A)", () => {
+    const covered = decideScopeAdmission({
       floor: TEST_FLOOR,
       scope: resolvedScope("explore", [allowAll, { action: "edit", resource: "*", effect: "ask" }]),
       frozen: frozenPolicy("explore", [allowAll]),
@@ -457,14 +457,27 @@ describe("mh27-ask-intent: effective ask is permission intent, never an allow", 
       delegatedMode: "accept-edits",
       harness: "devin",
     })
-    expect(verdict.kind).toBe("refuse")
-    if (verdict.kind !== "refuse") return
-    expect(verdict.reason).toBe("role-tightened")
-    expect(verdict.uncovered).toEqual(["edit"])
+    expect(covered.kind).toBe("rotate-for-tightened-role")
+    if (covered.kind === "rotate-for-tightened-role") {
+      expect(covered.newlyRestricted).toEqual(["edit"])
+    }
+
+    const uncovered = decideScopeAdmission({
+      floor: TEST_FLOOR,
+      scope: resolvedScope("explore", [allowAll, { action: "edit", resource: "*", effect: "ask" }]),
+      frozen: frozenPolicy("explore", [allowAll]),
+      coverage: undefined,
+      delegatedMode: "accept-edits",
+      harness: "devin",
+    })
+    expect(uncovered.kind).toBe("refuse")
+    if (uncovered.kind !== "refuse") return
+    expect(uncovered.reason).toBe("role-tightened")
+    expect(uncovered.uncovered).toEqual(["edit"])
   })
 
-  test("a fresh row's no-match asks tighten past an unrestricted frozen policy", () => {
-    const verdict = decideScopeAdmission({
+  test("a fresh row's no-match asks tighten past an unrestricted frozen policy — rotates when covered, refuses when uncovered", () => {
+    const covered = decideScopeAdmission({
       floor: TEST_FLOOR,
       scope: resolvedScope("explore", [{ action: "read", resource: "*", effect: "allow" }]),
       frozen: frozenPolicy("explore", [allowAll]),
@@ -472,12 +485,25 @@ describe("mh27-ask-intent: effective ask is permission intent, never an allow", 
       delegatedMode: "accept-edits",
       harness: "devin",
     })
-    expect(verdict.kind).toBe("refuse")
-    if (verdict.kind !== "refuse") return
-    expect(verdict.reason).toBe("role-tightened")
-    // `edit` has no match in the fresh row, but the floor re-opens project
-    // CRUD, so it is not an uncovered ask class.
-    expect(verdict.uncovered).toEqual(["shell", "grep", "webfetch", "external_directory", "*"])
+    expect(covered.kind).toBe("rotate-for-tightened-role")
+    if (covered.kind === "rotate-for-tightened-role") {
+      // `edit` has no match in the fresh row, but the floor re-opens project
+      // CRUD, so it is not a tightened ask class.
+      expect(covered.newlyRestricted).toEqual(["shell", "grep", "webfetch", "external_directory", "*"])
+    }
+
+    const uncovered = decideScopeAdmission({
+      floor: TEST_FLOOR,
+      scope: resolvedScope("explore", [{ action: "read", resource: "*", effect: "allow" }]),
+      frozen: frozenPolicy("explore", [allowAll]),
+      coverage: undefined,
+      delegatedMode: "accept-edits",
+      harness: "devin",
+    })
+    expect(uncovered.kind).toBe("refuse")
+    if (uncovered.kind !== "refuse") return
+    expect(uncovered.reason).toBe("role-tightened")
+    expect(uncovered.uncovered).toEqual(["shell", "grep", "webfetch", "external_directory", "*"])
   })
 
   test("a frozen deny carried by interception admits even when the fresh read loosens it to ask — the frozen ceiling holds", () => {
@@ -584,12 +610,15 @@ describe("NBR-08 Outcome 1: canonical opencode.json .env read allow rules in hos
         ),
       ).toBe(false)
     }
-    // Existing restricted agent rows in the project document must not be widened.
-    expect(rawConfig.agents?.explore?.permissions?.[0]).toEqual({
-      action: "edit",
-      resource: "*",
-      effect: "deny",
-    })
+    // Existing restricted agent rows in the project document (when present; `explore`
+    // was retired from opencode.json in commit 16ec9682) must not be widened.
+    if (rawConfig.agents?.explore !== undefined) {
+      expect(rawConfig.agents.explore.permissions?.[0]).toEqual({
+        action: "edit",
+        resource: "*",
+        effect: "deny",
+      })
+    }
 
     const unrestrictedAgentRules = mergeEffectivePermissionRules(
       [...HOST_BUILTIN_DEFAULT, ...configRules, HOST_BROWSER_DENY],

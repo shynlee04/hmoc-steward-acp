@@ -6,6 +6,7 @@ import {
   asNumber,
   asRecord,
   asString,
+  decodeModelContextLimits,
   decodeTokenUsage,
   parseToolCallFor,
   STANDARD_SPELLINGS,
@@ -327,6 +328,7 @@ export const claudeAcpDialect: WireDialect = {
   id: "claude-acp",
   displayName: "Claude Agent ACP",
   envPreserve: /^(?:ANTHROPIC_|CLAUDE_)/i,
+  authStatusAliases: ["_auth/status_update"],
   clientCapabilities: () => ({
     subagents: {},
     meta: { "subagent-transcript": true },
@@ -389,7 +391,7 @@ export const claudeAcpDialect: WireDialect = {
       ...rec,
       ...(rfdErrorMsg === undefined ? {} : { summary: rfdErrorMsg }),
     }
-    const usage = asPlainRecord(meta?.usage)
+    const usage = { ...decodeTokenUsage(meta), ...decodeTokenUsage(meta?.usage) }
     const isAsync = asBoolean(toolResponse?.isAsync) ?? (rec.sessionUpdate === "session_message" ? asBoolean(meta?.isAsync) : undefined)
     return {
       ...opt("toolName", nonBlankString(claudeCode?.toolName)),
@@ -401,9 +403,7 @@ export const claudeAcpDialect: WireDialect = {
       ...(parent !== undefined && parent !== "root" ? { subagentParent: parent } : {}),
       ...opt("subagentAsync", isAsync),
       ...(rfdStopReason === "cancelled" || status === "cancelled" ? { canceled: true } : {}),
-      ...opt("inputTokens", asNumber(usage?.input_tokens ?? meta?.inputTokens)),
-      ...opt("outputTokens", asNumber(usage?.output_tokens ?? meta?.outputTokens)),
-      ...opt("cachedReadTokens", asNumber(usage?.cache_read_input_tokens ?? meta?.cachedReadTokens)),
+      ...usage,
     }
   },
   refineError: (input) => {
@@ -430,7 +430,30 @@ const CURSOR_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
   webSearch: "websearch",
   webFetch: "webfetch",
   skill: "skill",
+  read_file: "read",
+  search_replace: "edit",
+  hashline_edit: "edit",
+  run_terminal_cmd: "shell",
+  run_terminal_command: "shell",
+  list_dir: "list",
+  web_search: "websearch",
+  web_fetch: "webfetch",
+  todo_write: "write",
+  Task: "subagent",
 }
+
+const CURSOR_TOOL_ROLES_LOWER: ReadonlyMap<string, ForeignToolRole> = new Map(
+  Object.entries(CURSOR_TOOL_ROLES).map(([name, role]) => [name.toLowerCase(), role]),
+)
+
+const cursorToolRoleOf = (name: string): ForeignToolRole | undefined =>
+  Object.hasOwn(CURSOR_TOOL_ROLES, name) ? CURSOR_TOOL_ROLES[name] : CURSOR_TOOL_ROLES_LOWER.get(name.toLowerCase())
+
+const CURSOR_TOOL_ROLES_CASE_SAFE: Readonly<Record<string, ForeignToolRole>> = Object.freeze(
+  Object.fromEntries(
+    Object.entries(CURSOR_TOOL_ROLES).flatMap(([name, role]) => [[name, role], [name.toLowerCase(), role]]),
+  ),
+)
 
 const CURSOR_SPELLINGS: FactSpellings = {
   ...STANDARD_SPELLINGS,
@@ -444,7 +467,7 @@ const CURSOR_SPELLINGS: FactSpellings = {
   mcpServer: ["providerIdentifier", ...STANDARD_SPELLINGS.mcpServer],
   subagentType: ["subagentType", "subagent_type", ...STANDARD_SPELLINGS.subagentType],
   background: ["isBackground", "background"],
-  toolRoles: CURSOR_TOOL_ROLES,
+  toolRoles: CURSOR_TOOL_ROLES_CASE_SAFE,
 }
 
 const cursorBaseToolFacts = toolFactsFor(CURSOR_SPELLINGS, false)
@@ -460,7 +483,8 @@ const enrichCursorFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
   const input = asInputRecord(call.rawInput) ?? {}
   const title = asString(call.title) ?? ""
   const toolNameTag = asString(input._toolName) ?? call.name
-  let toolRole = base.toolRole
+  const roleName = call.name ?? toolNameTag
+  let toolRole = base.toolRole ?? (roleName === undefined ? undefined : cursorToolRoleOf(roleName))
   let query = base.query
   let pattern = base.pattern
   let mcpServer = base.mcpServer
@@ -577,8 +601,9 @@ export const cursorDialect: WireDialect = {
   clientCapabilities: () => ({ subagents: {} }),
   neverPromptedLoad32602Fallback: true,
   deferNamelessEditObservation: true,
-  toolRole: (name) => (Object.hasOwn(CURSOR_TOOL_ROLES, name) ? CURSOR_TOOL_ROLES[name] : undefined),
-  subagentCardOperands: (name) => (name === "task" || name === "subagent" ? "full" : undefined),
+  sessionModelContextLimits: decodeModelContextLimits,
+  toolRole: cursorToolRoleOf,
+  subagentCardOperands: (name) => (cursorToolRoleOf(name) === "subagent" ? "full" : undefined),
   toolFacts: (call) => enrichCursorFacts(call, cursorBaseToolFacts(call)),
   parseToolCall: (call) => {
     const res = cursorBaseParseToolCall(call)
@@ -842,7 +867,6 @@ export const copilotDialect: WireDialect = {
   id: "github-copilot",
   displayName: "GitHub Copilot",
   envPreserve: /^(?:COPILOT_|GITHUB_COPILOT_|GH_COPILOT_|GH_TOKEN$|GITHUB_TOKEN$)/i,
-  omitStdioMcpServers: true,
   clientCapabilities: () => ({
     meta: {
       "github.com/copilot": {

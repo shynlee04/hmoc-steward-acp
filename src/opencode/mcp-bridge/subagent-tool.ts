@@ -4,7 +4,6 @@ import type { BridgeContinuationRead } from "../bridge/request"
 import type {
   OpenCodeSubagentAgentInfo,
   OpenCodeSubagentPort,
-  OpenCodeSubagentWaitOptions,
 } from "../provider-types"
 import {
   authorizeBridgeAgent,
@@ -15,10 +14,18 @@ import {
 
 export const OPENCODE_SUBAGENT_TOOL_NAME = "opencode_subagent"
 
+export interface McpToolAnnotations {
+  readonly title: string
+  readonly readOnlyHint: boolean
+  readonly destructiveHint: boolean
+  readonly idempotentHint: boolean
+  readonly openWorldHint: boolean
+}
+
 export const OPENCODE_SUBAGENT_TOOL_DEFINITION = {
   name: OPENCODE_SUBAGENT_TOOL_NAME,
   description:
-    "Delegate a bounded task to a registered OpenCode subagent (custom agent or built-in subagent), subject to active bridge scope and depth policy. Defaults to background=true (non-blocking — preferred for parallel fan-out and long-running work; use opencode_subagent_wait to check live activity or collect results without interrupting active children). Pass background=false to wait up to one transport-safe slice; if the child is still actively working, it returns status=\"running\" with sessionID and live activity without interrupting it so you can continue waiting via opencode_subagent_wait. Pass sessionID to continue a child of this session, optionally switching agent or overriding model.",
+    "Launch a registered OpenCode subagent (custom agent or built-in subagent) asynchronously, subject to active bridge scope and depth policy. Always returns immediately with child sessionID and status=\"running\"; OpenCode wakes this session automatically in a follow-up turn via <background-result kind=\"subagent\"> when the child finishes. Do not poll or sleep waiting for completion — continue non-overlapping work or end your turn. Pass sessionID to continue a direct child of this session (optionally switching agent or overriding model). Use opencode_subagent_cancel only when explicitly aborting a running child.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
@@ -35,7 +42,7 @@ export const OPENCODE_SUBAGENT_TOOL_DEFINITION = {
       background: {
         type: "boolean",
         description:
-          "Run asynchronously in the background and return immediately with child sessionID (defaults to true; pass false to wait up to one transport-safe slice before yielding a live running handle).",
+          'Deprecated compatibility flag (ignored): subagents always launch asynchronously and wake this session automatically via <background-result kind="subagent">.',
       },
       sessionID: {
         type: "string",
@@ -44,12 +51,21 @@ export const OPENCODE_SUBAGENT_TOOL_DEFINITION = {
       },
     },
   },
+  annotations: {
+    title: "Launch OpenCode Subagent",
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  },
 } as const
 
 export interface OpenCodeSubagentToolDefinition {
   readonly name: typeof OPENCODE_SUBAGENT_TOOL_NAME
   readonly description: string
   readonly inputSchema: typeof OPENCODE_SUBAGENT_TOOL_DEFINITION.inputSchema
+  readonly annotations: McpToolAnnotations
+  readonly _meta?: Readonly<Record<string, unknown>>
 }
 
 export interface McpToolCallResult {
@@ -69,8 +85,7 @@ export interface SubagentToolContext {
   readonly readContinuation?: (sessionID: string) => Promise<BridgeContinuationRead>
   readonly checkDepthAllowed?: (sessionID: string) => Promise<{ readonly allowed: true } | { readonly allowed: false; readonly reason: string }>
   readonly foreignCoverage?: NativeForeignCoverage
-  readonly waitSliceMs?: number
-  readonly waitCeilingMs?: number
+  readonly toolMeta?: Readonly<Record<string, unknown>>
 }
 
 const refused = (reason: string): McpToolCallResult => ({
@@ -171,13 +186,14 @@ export const buildOpenCodeSubagentToolDefinition = (
       ...lines,
     ].join("\n"),
     inputSchema: OPENCODE_SUBAGENT_TOOL_DEFINITION.inputSchema,
+    annotations: OPENCODE_SUBAGENT_TOOL_DEFINITION.annotations,
   }
 }
 
 export const createOpenCodeSubagentHandler = (
   ctx: SubagentToolContext,
-): ((args: unknown, signal: AbortSignal, waitOptions?: OpenCodeSubagentWaitOptions) => Promise<McpToolCallResult>) =>
-  async (args, signal, waitOptions) => {
+): ((args: unknown, signal: AbortSignal) => Promise<McpToolCallResult>) =>
+  async (args, signal) => {
     if (!isPlainRecord(args)) {
       return refused("Invalid opencode_subagent arguments: expected an object.")
     }
@@ -207,7 +223,6 @@ export const createOpenCodeSubagentHandler = (
     if (args.background !== undefined && typeof args.background !== "boolean") {
       return refused("Invalid opencode_subagent arguments: 'background' must be a boolean when provided.")
     }
-    const background = typeof args.background === "boolean" ? args.background : true
     if (args.sessionID !== undefined && typeof args.sessionID !== "string") {
       return refused("Invalid opencode_subagent arguments: 'sessionID' must be a string when provided.")
     }
@@ -335,12 +350,10 @@ export const createOpenCodeSubagentHandler = (
         description,
         prompt,
         ...(model === undefined ? {} : { model }),
-        background,
+        background: true,
         ...(sessionID === undefined ? {} : { sessionID }),
       }
-      const result = waitOptions === undefined
-        ? await ctx.subagentPort.executeSubagent(callInput, signal)
-        : await ctx.subagentPort.executeSubagent(callInput, signal, waitOptions)
+      const result = await ctx.subagentPort.executeSubagent(callInput, signal)
       return {
         ...(result.status === "error" ? { isError: true } : {}),
         content: [{

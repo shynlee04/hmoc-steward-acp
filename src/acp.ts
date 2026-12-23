@@ -3,10 +3,10 @@ import { isWindowsPlatform, mergePlatformEnv, normalizeSpawnArgv, resolveCrossOs
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./package-version"
 import { PLUGIN_ID, sharedProcessOwnership, type OwnedProcessRecord, type ProcessOwnership } from "./process-ownership"
 import { declaredFallbackTargets, resolveExecutable, rethrowLaunchError } from "./launch-resolution"
-import { decodeConfigOptionsResponse } from "./acp-session-catalog"
+import { decodeConfigOptionsResponse, hasAmbiguousDuplicateConfigOption } from "./acp-session-catalog"
 import { resolveSanitizedMcpServers, type McpServerEntry, type SanitizedMcpServer } from "./acp-model-selection"
 import type { CatalogBinaryStamp } from "./core/catalog-evidence"
-import { decodeTokenUsage, type WireDialect } from "./wire-dialect"
+import { decodeAuthStatusNotification, decodeTokenUsage, type AcpAuthStatusObservation, type WireDialect } from "./wire-dialect"
 import {
   asBoolean,
   asRecord,
@@ -20,6 +20,8 @@ import {
   type InitializeResult,
   type LoadSessionResult,
   type NewSessionResult,
+  type AcpSystemPromptInput,
+  wireSystemPromptFor,
   type PendingPrompt,
   type PendingRequest,
   type PromptContent,
@@ -28,6 +30,7 @@ import {
 } from "./acp-types"
 import {
   acpJsonRecord,
+  AttachmentFrames,
   composeSpawnEnv,
   explicitSpawnEnvFor,
   parseInitializeResult,
@@ -42,10 +45,13 @@ import {
   handleInboundAcpRequest,
   type AcpInboundRequestContext,
 } from "./acp-requests"
+import { LegacyModelWriteCache, decodeLegacyModelsOption, summarizeSkippedConfigOptions } from "./acp-legacy-writes"
 
 export type {
+  AcpAuthStatusObservation,
   AgentStopped,
   FailureClass,
+  ModelContextLimit,
   OutputLine,
   SecurityWarning,
   SessionVendorCatalog,
@@ -70,6 +76,7 @@ export type {
   AcpJson,
   AcpJsonObject,
   AcpOptions,
+  AcpSystemPromptInput,
   AvailableCommand,
   ConfigOption,
   ConfigOptionChoice,
@@ -95,6 +102,12 @@ export type {
 export { bindExplicitSpawnEnv, foreignToolUpdate, parseAcpJson, parseInitializeResult, scrubSpawnEnv, stripLoaderEnv, toolBlocks } from "./acp-frames"
 
 const preparedSpawnEnvs = new WeakSet<NodeJS.ProcessEnv>()
+// Several frames can arrive in a single read before the write promise resumes.
+// Keep receive order off the wire and out of persisted catalogs.
+const configFrames = new WeakMap<object, number>()
+let configSequence = 0
+export const configFrameOrder = (frame: unknown): number | undefined =>
+  typeof frame === "object" && frame !== null ? configFrames.get(frame) : undefined
 // 16 MiB is far beyond any legitimate ACP frame; an unterminated peer frame must not grow without bound.
 const MAX_ACP_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024
 
@@ -119,15 +132,26 @@ export class Acp {
   private readonly toolCallFacts = new Map<string, Map<string, ToolCallFact>>()
   private readonly loadingSessions = new Map<string, number>()
   private readonly sessionCommands = new Map<string, ReadonlyArray<AvailableCommand>>()
+  // Legacy `models`-sourced sessions route model writes through `session/set_model`
+  // and carry the rest of the confirmed configOptions here so v1-session never
+  // keeps a second, stale ownership map for real Acp engines.
+  readonly handlesLegacyModelWrites = true
+  private readonly legacyModels = new LegacyModelWriteCache()
+  private readonly attachments = new AttachmentFrames()
   private readonly requestTimeoutMs: number
   private readonly dialect: WireDialect
   private stderrTail = ""
   // SET-02: the typed facts the engine answered at handshake — the probe
   // tier's whole payload, absent until a real response parsed.
   private initializedResult: InitializeResult | undefined
+  private latestAuthStatusValue: AcpAuthStatusObservation | undefined
 
   get initialized(): InitializeResult | undefined {
     return this.initializedResult
+  }
+
+  get latestAuthStatus(): AcpAuthStatusObservation | undefined {
+    return this.latestAuthStatusValue
   }
 
   availableCommandsFor(sessionId: string): ReadonlyArray<AvailableCommand> | undefined {
@@ -259,6 +283,7 @@ export class Acp {
         clientCapabilities: {
           fs: client.fsCapabilities,
           terminal: false,
+          session: { configOptions: { boolean: {} } },
           ...(client.planCapability ? { plan: {} } : {}),
           ...(options.events?.onElicitation !== undefined ? { elicitation: { form: {} } } : {}),
           ...(dialectCaps?.subagents === undefined ? {} : { subagents: dialectCaps.subagents }),
@@ -292,54 +317,19 @@ export class Acp {
   }
 
   private sanitizeMcpServers(mcpServers: ReadonlyArray<McpServerEntry> | undefined): ReadonlyArray<SanitizedMcpServer> {
-    const result = resolveSanitizedMcpServers(mcpServers, {
-      ...this.mcpCapabilities(),
-      ...(this.dialect.omitStdioMcpServers === true ? { omitStdio: true } : {}),
-    })
+    const result = resolveSanitizedMcpServers(mcpServers, this.mcpCapabilities())
     if (result.kind === "invalid") throw new Error(`${this.dialect.id} acp refused mcpServers: ${result.detail}`)
     return result.servers
   }
 
-  private decodeSessionVendorCatalog(record: Readonly<Record<string, unknown>> | undefined): Pick<LoadSessionResult, "vendorCatalog" | "vendorCatalogStatus"> {
+  private sessionEvidence(record: Readonly<Record<string, unknown>> | undefined): Pick<LoadSessionResult, "vendorCatalog" | "vendorCatalogStatus" | "modelContextLimits" | "latestAuthStatus"> {
     const decoded = record === undefined ? undefined : this.dialect.sessionVendorCatalog?.(record)
-    if (decoded?.kind === "catalog") return { vendorCatalog: decoded.catalog }
-    if (decoded?.kind === "malformed") return { vendorCatalogStatus: "malformed" }
-    return {}
-  }
-
-  private decodeFallbackModelsOption(record: Readonly<Record<string, unknown>> | undefined): ConfigOption | undefined {
-    const models = asRecord(record?.models)
-    if (models === undefined) return undefined
-    const rawCurrent = models.currentModelId
-    if (rawCurrent !== undefined && (typeof rawCurrent !== "string" || rawCurrent.trim() === "")) return undefined
-    const currentValue = typeof rawCurrent === "string" ? rawCurrent : undefined
-    const choices: Array<{ readonly value: string; readonly name: string; readonly description?: string }> = []
-    if (models.availableModels !== undefined) {
-      if (!Array.isArray(models.availableModels)) return undefined
-      const seen = new Set<string>()
-      for (const entry of models.availableModels) {
-        const rec = asRecord(entry)
-        const id = asString(rec?.modelId) ?? asString(rec?.id)
-        if (rec === undefined || id === undefined || id.trim() === "") return undefined
-        if (seen.has(id)) continue
-        seen.add(id)
-        const name = asString(rec.name)
-        const description = asString(rec.description)
-        choices.push({
-          value: id,
-          name: name !== undefined && name.trim() !== "" ? name : id,
-          ...(description === undefined ? {} : { description }),
-        })
-      }
-    }
-    if (currentValue === undefined && choices.length === 0) return undefined
+    const modelContextLimits = record === undefined ? undefined : this.dialect.sessionModelContextLimits?.(record)
     return {
-      id: "model",
-      name: "Model",
-      category: "model",
-      type: "select",
-      ...(currentValue === undefined ? {} : { currentValue }),
-      options: choices,
+      ...(decoded?.kind === "catalog" ? { vendorCatalog: decoded.catalog } : {}),
+      ...(decoded?.kind === "malformed" ? { vendorCatalogStatus: "malformed" as const } : {}),
+      ...(modelContextLimits?.length ? { modelContextLimits } : {}),
+      ...(this.latestAuthStatusValue === undefined ? {} : { latestAuthStatus: this.latestAuthStatusValue }),
     }
   }
 
@@ -362,55 +352,102 @@ export class Acp {
     decoded: ReturnType<typeof decodeConfigOptionsResponse>,
     source: string,
     sessionId?: string,
-  ): ReadonlyArray<ConfigOption> | undefined {
+  ): { readonly configOptions?: ReadonlyArray<ConfigOption>; readonly legacyModelFacet?: boolean } {
     if (decoded.kind === "malformed") {
       this.emitConfigOptionWarning(source, sessionId, decoded.detail)
     } else if (decoded.kind === "options" && decoded.skipped !== undefined && decoded.skipped.length > 0) {
-      const summary = decoded.skipped
-        .slice(0, 5)
-        .map((item) => `[${item.index}${item.id === undefined ? "" : `:${item.id}`}] ${item.detail}`)
-        .join("; ")
-      this.emitConfigOptionWarning(source, sessionId, summary)
+      this.emitConfigOptionWarning(source, sessionId, summarizeSkippedConfigOptions(decoded.skipped))
     }
     const base = decoded.kind === "options" ? decoded.configOptions : undefined
     if (base !== undefined && base.some((option) => option.id === "model" || option.category === "model")) {
-      return base
+      if (sessionId !== undefined) this.legacyModels.delete(sessionId)
+      return { configOptions: base }
     }
-    const fallbackModel = this.decodeFallbackModelsOption(record)
-    if (fallbackModel === undefined) return base
-    return base === undefined ? [fallbackModel] : [fallbackModel, ...base]
+    const fallbackModel = decodeLegacyModelsOption(record)
+    if (fallbackModel === undefined) {
+      if (sessionId !== undefined) this.legacyModels.delete(sessionId)
+      return base === undefined ? {} : { configOptions: base }
+    }
+    if (sessionId !== undefined) this.legacyModels.set(sessionId, fallbackModel, base ?? [])
+    return {
+      configOptions: base === undefined ? [fallbackModel] : [fallbackModel, ...base],
+      legacyModelFacet: true,
+    }
+  }
+
+  private parseSessionResult(raw: unknown, method: string, knownId?: string): NewSessionResult {
+    const record = asRecord(raw)
+    const sessionId = knownId ?? asString(record?.sessionId)
+    if (sessionId === undefined || sessionId.trim() === "") {
+      throw new Error(`${this.dialect.id} acp ${method} returned no valid sessionId`)
+    }
+    const modes = parseSessionModes(record?.modes)
+    const mergedOptions = this.mergeSessionConfigOptions(
+      record,
+      decodeConfigOptionsResponse(record, { mode: "resilient" }),
+      method,
+      sessionId,
+    )
+    const resultMeta = record?._meta === null ? null : acpJsonRecord(record?._meta)
+    return {
+      sessionId,
+      ...(this.events?.onConfigResponse ? this.attachments.begin(sessionId) : {}),
+      ...(modes !== undefined ? { modes } : {}),
+      ...(mergedOptions.configOptions !== undefined ? { configOptions: mergedOptions.configOptions } : {}),
+      ...(mergedOptions.legacyModelFacet === true ? { legacyModelFacet: true } : {}),
+      ...this.sessionEvidence(record),
+      ...(resultMeta === undefined ? {} : { _meta: resultMeta }),
+    }
   }
 
   async newSession(
     cwd: string,
     mcpServers?: ReadonlyArray<McpServerEntry>,
     meta?: AcpJsonObject,
+    signal?: AbortSignal,
+    systemPrompt?: AcpSystemPromptInput,
   ): Promise<NewSessionResult> {
-    const raw = await this.request("session/new", {
-      cwd,
-      mcpServers: this.sanitizeMcpServers(mcpServers),
-      ...(meta === undefined ? {} : { _meta: meta }),
-    })
-    const record = asRecord(raw)
-    const sessionId = asString(record?.sessionId)
-    if (sessionId === undefined || sessionId.trim() === "") {
-      throw new Error(`${this.dialect.id} acp session/new returned no valid sessionId`)
-    }
-    const modes = parseSessionModes(record?.modes)
-    const configOptions = this.mergeSessionConfigOptions(
-      record,
-      decodeConfigOptionsResponse(record, { mode: "resilient" }),
+    const wireSystemPrompt = wireSystemPromptFor(systemPrompt, this.initializedResult?.agentCapabilities)
+    let created!: NewSessionResult
+    await this.request(
       "session/new",
-      sessionId,
+      {
+        cwd,
+        mcpServers: this.sanitizeMcpServers(mcpServers),
+        ...(wireSystemPrompt === undefined ? {} : { systemPrompt: wireSystemPrompt }),
+        ...(meta === undefined ? {} : { _meta: meta }),
+      },
+      undefined,
+      signal,
+      (raw) => { created = this.parseSessionResult(raw, "session/new") },
     )
-    const resultMeta = record?._meta === null ? null : acpJsonRecord(record?._meta)
-    return {
-      sessionId,
-      ...(modes !== undefined ? { modes } : {}),
-      ...(configOptions !== undefined ? { configOptions } : {}),
-      ...this.decodeSessionVendorCatalog(record),
-      ...(resultMeta === undefined ? {} : { _meta: resultMeta }),
-    }
+    return created
+  }
+
+  async forkSession(
+    sessionId: string,
+    cwd: string,
+    mcpServers?: ReadonlyArray<McpServerEntry>,
+    meta?: AcpJsonObject,
+    signal?: AbortSignal,
+    systemPrompt?: AcpSystemPromptInput,
+  ): Promise<NewSessionResult> {
+    const wireSystemPrompt = wireSystemPromptFor(systemPrompt, this.initializedResult?.agentCapabilities)
+    let created!: NewSessionResult
+    await this.request(
+      "session/fork",
+      {
+        sessionId,
+        cwd,
+        mcpServers: this.sanitizeMcpServers(mcpServers),
+        ...(wireSystemPrompt === undefined ? {} : { systemPrompt: wireSystemPrompt }),
+        ...(meta === undefined ? {} : { _meta: meta }),
+      },
+      undefined,
+      signal,
+      (raw) => { created = this.parseSessionResult(raw, "session/fork") },
+    )
+    return created
   }
 
   private async attachSession(
@@ -419,39 +456,34 @@ export class Acp {
     cwd: string,
     mcpServers?: ReadonlyArray<McpServerEntry>,
     meta?: AcpJsonObject,
+    signal?: AbortSignal,
+    systemPrompt?: AcpSystemPromptInput,
   ): Promise<LoadSessionResult> {
-    if (method === "session/load") {
-      this.loadingSessions.set(sessionId, (this.loadingSessions.get(sessionId) ?? 0) + 1)
-    }
+    const wireSystemPrompt = wireSystemPromptFor(systemPrompt, this.initializedResult?.agentCapabilities)
+    this.loadingSessions.set(sessionId, (this.loadingSessions.get(sessionId) ?? 0) + 1)
     this.toolCallFacts.delete(sessionId)
+    this.legacyModels.delete(sessionId)
     try {
-      const raw = await this.request(method, {
-        sessionId,
-        cwd,
-        mcpServers: this.sanitizeMcpServers(mcpServers),
-        ...(meta === undefined ? {} : { _meta: meta }),
-      })
-      const record = asRecord(raw)
-      const modes = parseSessionModes(record?.modes)
-      const configOptions = this.mergeSessionConfigOptions(
-        record,
-        decodeConfigOptionsResponse(record, { mode: "resilient" }),
+      let loaded!: NewSessionResult
+      await this.request(
         method,
-        sessionId,
+        {
+          sessionId,
+          cwd,
+          mcpServers: this.sanitizeMcpServers(mcpServers),
+          ...(wireSystemPrompt === undefined ? {} : { systemPrompt: wireSystemPrompt }),
+          ...(meta === undefined ? {} : { _meta: meta }),
+        },
+        undefined,
+        signal,
+        (raw) => { loaded = this.parseSessionResult(raw, method, sessionId) },
       )
-      const resultMeta = record?._meta === null ? null : acpJsonRecord(record?._meta)
-      return {
-        ...(modes !== undefined ? { modes } : {}),
-        ...(configOptions !== undefined ? { configOptions } : {}),
-        ...this.decodeSessionVendorCatalog(record),
-        ...(resultMeta === undefined ? {} : { _meta: resultMeta }),
-      }
+      const { sessionId: _id, ...observation } = loaded
+      return observation
     } finally {
-      if (method === "session/load") {
-        const count = (this.loadingSessions.get(sessionId) ?? 1) - 1
-        if (count <= 0) this.loadingSessions.delete(sessionId)
-        else this.loadingSessions.set(sessionId, count)
-      }
+      const count = (this.loadingSessions.get(sessionId) ?? 1) - 1
+      if (count <= 0) this.loadingSessions.delete(sessionId)
+      else this.loadingSessions.set(sessionId, count)
       this.toolCallFacts.delete(sessionId)
     }
   }
@@ -461,8 +493,10 @@ export class Acp {
     cwd: string,
     mcpServers?: ReadonlyArray<McpServerEntry>,
     meta?: AcpJsonObject,
+    signal?: AbortSignal,
+    systemPrompt?: AcpSystemPromptInput,
   ): Promise<LoadSessionResult> {
-    return this.attachSession("session/load", sessionId, cwd, mcpServers, meta)
+    return this.attachSession("session/load", sessionId, cwd, mcpServers, meta, signal, systemPrompt)
   }
 
   async resumeSession(
@@ -470,8 +504,10 @@ export class Acp {
     cwd: string,
     mcpServers?: ReadonlyArray<McpServerEntry>,
     meta?: AcpJsonObject,
+    signal?: AbortSignal,
+    systemPrompt?: AcpSystemPromptInput,
   ): Promise<LoadSessionResult> {
-    return this.attachSession("session/resume", sessionId, cwd, mcpServers, meta)
+    return this.attachSession("session/resume", sessionId, cwd, mcpServers, meta, signal, systemPrompt)
   }
 
   async closeSessionIfAdvertised(sessionId: string): Promise<boolean> {
@@ -492,11 +528,13 @@ export class Acp {
       return true
     } finally {
       this.toolCallFacts.delete(sessionId)
+      this.legacyModels.delete(sessionId)
     }
   }
 
   clearToolCallFacts(sessionId: string): void {
     this.toolCallFacts.delete(sessionId)
+    this.legacyModels.delete(sessionId)
   }
 
   async prompt(sessionId: string, content: string | PromptContent[], signal?: AbortSignal): Promise<PromptOutcome> {
@@ -555,20 +593,72 @@ export class Acp {
     return this.prompt(sessionId, options?.command ?? "/compact", options?.signal)
   }
 
-  async setMode(sessionId: string, modeId: string): Promise<unknown> {
-    return this.request("session/set_mode", { sessionId, modeId })
+  private settleWriteOptions(sessionId: string, options: ReadonlyArray<ConfigOption> | undefined, response: unknown): void {
+    if (options === undefined) return
+    this.legacyModels.recordOptions(sessionId, options)
+    const effective = this.legacyModels.effectiveOptions(sessionId, options)
+    if (typeof response === "object" && response !== null) this.events?.onConfigResponse?.(sessionId, effective, response)
+  }
+
+  async setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<unknown> {
+    return this.request("session/set_mode", { sessionId, modeId }, undefined, signal, (result) => {
+      const effective = this.legacyModels.settleSetMode(sessionId, modeId, result, this.dialect.id)
+      if (effective !== undefined && typeof result === "object" && result !== null) {
+        this.events?.onConfigResponse?.(sessionId, effective, result)
+      }
+    })
+  }
+
+  async setModel(sessionId: string, modelId: string, signal?: AbortSignal): Promise<unknown> {
+    let settled: unknown
+    const raw = await this.request("session/set_model", { sessionId, modelId }, undefined, signal, (result) => {
+      const outcome = this.legacyModels.settleSetModel(sessionId, modelId, result, this.dialect.id, configFrames)
+      settled = outcome.response
+      if (outcome.effective !== undefined && typeof settled === "object" && settled !== null) {
+        this.events?.onConfigResponse?.(sessionId, outcome.effective, settled)
+      }
+    })
+    return settled ?? raw
   }
 
   async authenticate(methodId: string, timeoutMs: number = 900_000): Promise<void> {
     await this.request("authenticate", { methodId }, Math.min(timeoutMs, 900_000))
   }
 
-  async setConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<unknown> {
-    return this.request("session/set_config_option", typeof value === "boolean" ? { sessionId, configId, type: "boolean", value } : { sessionId, configId, value })
+  async setConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string | boolean,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    if (configId === "model" && typeof value === "string" && this.legacyModels.get(sessionId) !== undefined) {
+      const raw = await this.setModel(sessionId, value, signal)
+      if (asRecord(raw)?.configOptions !== undefined) return raw
+      const updated = this.legacyModels.get(sessionId)
+      if (updated === undefined) return raw
+      return { configOptions: [updated.model, ...updated.others] }
+    }
+    return this.request(
+      "session/set_config_option",
+      typeof value === "boolean" ? { sessionId, configId, type: "boolean", value } : { sessionId, configId, value },
+      undefined,
+      signal,
+      (result) => {
+        const decoded = decodeConfigOptionsResponse(result, { mode: "resilient" })
+        if (decoded.kind === "options" && !hasAmbiguousDuplicateConfigOption(decoded)) {
+          this.settleWriteOptions(sessionId, decoded.configOptions, result)
+        }
+      },
+    )
   }
 
-  async setBooleanConfigOption(sessionId: string, configId: string, value: boolean): Promise<unknown> {
-    return this.setConfigOption(sessionId, configId, value)
+  async setBooleanConfigOption(
+    sessionId: string,
+    configId: string,
+    value: boolean,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    return this.setConfigOption(sessionId, configId, value, signal)
   }
 
   private closePromise: Promise<void> | undefined
@@ -595,13 +685,20 @@ export class Acp {
     }
     this.failPending(this.exitError)
     this.toolCallFacts.clear()
+    this.legacyModels.clear()
   }
 
   get alive(): boolean {
     return this.exitError === undefined && this.proc.exitCode === null
   }
 
-  private request(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<unknown> {
+  private request(
+    method: string,
+    params: unknown,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+    onResult?: (result: unknown) => void,
+  ): Promise<unknown> {
     if (signal?.aborted) {
       return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error(`${this.dialect.id} acp ${method} aborted`))
     }
@@ -638,6 +735,7 @@ export class Acp {
         reject,
         timer,
         ...(cleanup === undefined ? {} : { onSettled: cleanup }),
+        ...(onResult === undefined ? {} : { onResult }),
       })
       try {
         this.proc.stdin.write(payload + "\n")
@@ -760,10 +858,25 @@ export class Acp {
       pending.reject(new AcpError(code, errMessage, asRecord(rpcError.data), pending.method, this.dialect))
       return
     }
+    if (!Object.prototype.hasOwnProperty.call(message, "result")) {
+      pending.reject(new Error(`${this.dialect.id} acp ${pending.method} response carried no result`))
+      return
+    }
+    if (pending.onResult !== undefined) {
+      try {
+        if (typeof message.result === "object" && message.result !== null) configFrames.set(message.result, ++configSequence)
+        pending.onResult(message.result)
+      } catch (error) {
+        pending.reject(error instanceof Error ? error : new Error(String(error)))
+        return
+      }
+    }
     pending.resolve(message.result)
   }
 
   private handleNotification(method: string, params: unknown): void {
+    const authStatus = decodeAuthStatusNotification(method, params, this.dialect)
+    if (authStatus !== undefined) this.latestAuthStatusValue = authStatus
     if (method === "session/update") {
       const record = asRecord(params)
       const sessionId = asString(record?.sessionId)
@@ -775,17 +888,25 @@ export class Acp {
           const decoded = decodeConfigOptionsResponse({ configOptions: rawUpdate.configOptions }, { mode: "resilient" })
           if (decoded.kind === "malformed") {
             this.emitConfigOptionWarning("config_option_update", sessionId, decoded.detail)
-          } else if (decoded.kind === "options" && decoded.skipped !== undefined && decoded.skipped.length > 0) {
-            const summary = decoded.skipped
-              .slice(0, 5)
-              .map((item) => `[${item.index}${item.id === undefined ? "" : `:${item.id}`}] ${item.detail}`)
-              .join("; ")
-            this.emitConfigOptionWarning("config_option_update", sessionId, summary)
-            if (update.configOptions === undefined) {
-              update = { ...update, configOptions: decoded.configOptions }
+          } else if (decoded.kind === "options") {
+            if (hasAmbiguousDuplicateConfigOption(decoded)) {
+              const duplicate = decoded.skipped?.find((item) => item.id !== undefined && decoded.configOptions.some((option) => option.id === item.id))
+              this.emitConfigOptionWarning("config_option_update", sessionId, duplicate?.detail ?? "duplicate configOptions id")
+            } else {
+              this.legacyModels.recordOptions(sessionId, decoded.configOptions)
+              if (decoded.skipped !== undefined && decoded.skipped.length > 0) {
+                this.emitConfigOptionWarning("config_option_update", sessionId, summarizeSkippedConfigOptions(decoded.skipped))
+              }
+              const effective = this.legacyModels.effectiveOptions(sessionId, decoded.configOptions)
+              if (effective !== decoded.configOptions || update.configOptions === undefined) {
+                update = { ...update, configOptions: effective }
+              }
             }
           }
         }
+      }
+      if (update.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string") {
+        this.legacyModels.applyMode(sessionId, update.currentModeId)
       }
       const updateMeta = this.dialect.updateMeta?.(update) ?? {}
       const pending = this.prompts.get(sessionId)
@@ -848,6 +969,13 @@ export class Acp {
         this.events?.onCompactionUpdate?.(sessionId, update)
       } else if (update.sessionUpdate === "compaction_summary_chunk") {
         this.events?.onCompactionSummaryChunk?.(sessionId, update)
+      }
+      if (update.sessionUpdate === "config_option_update" && update.configOptions !== undefined) {
+        configFrames.set(update.configOptions, ++configSequence)
+        this.attachments.observe(sessionId, update)
+      } else if (update.sessionUpdate === "current_mode_update") {
+        configFrames.set(update, ++configSequence)
+        this.attachments.observe(sessionId, update)
       }
       this.events?.onUpdate?.(sessionId, update, updateMeta)
       return

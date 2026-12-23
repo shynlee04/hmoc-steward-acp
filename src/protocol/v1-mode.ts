@@ -16,17 +16,19 @@ export const v1ModeChangeToConfigOption = (modeId: string): CanonicalConfigOptio
 
 export const v1ModesToCanonicalConfigOption = (modes: unknown): CanonicalConfigOption | undefined => {
   const record = isRecord(modes) ? modes : undefined
-  const currentValue = stringOf(record?.["currentModeId"])
+  const rawCurrent = record?.["currentModeId"]
+  if (rawCurrent !== undefined && (typeof rawCurrent !== "string" || rawCurrent === "")) return undefined
   const available = record?.["availableModes"]
-  if (record === undefined || currentValue === undefined || currentValue === "" || !Array.isArray(available) || available.length === 0) return undefined
+  if (record === undefined || !Array.isArray(available) || available.length === 0) return undefined
   const options: CanonicalConfigSelectOption[] = []
   for (const entry of available) {
     const mode = isRecord(entry) ? entry : undefined
     const value = stringOf(mode?.["id"])
-    const name = stringOf(mode?.["name"])
-    if (value === undefined || name === undefined) return undefined
-    options.push({ value, name })
+    const rawName = mode?.["name"]
+    if (value === undefined || value === "" || (rawName !== undefined && typeof rawName !== "string")) return undefined
+    options.push({ value, name: typeof rawName === "string" && rawName.length > 0 ? rawName : value })
   }
+  const currentValue = typeof rawCurrent === "string" ? rawCurrent : options[0]!.value
   return { configId: "mode", name: "Mode", category: "mode", type: "select", currentValue, options }
 }
 
@@ -37,7 +39,7 @@ export const applyV1ModeChange = (
   const replacement = v1ModeChangeToConfigOption(currentModeId)
   let found = false
   const options = prior.map((option) => {
-    if (option.configId !== "mode") return option
+    if (option.category !== "mode" && option.configId !== "mode") return option
     found = true
     return option.type === "select" ? { ...option, currentValue: currentModeId } : replacement
   })

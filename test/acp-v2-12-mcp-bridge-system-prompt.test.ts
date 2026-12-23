@@ -434,7 +434,7 @@ describe("ACP-V2-12: Scoped loopback MCP host-tool bridge & structured systemPro
         bin,
         harnessBridge: true,
         subagentBehavior: async (input, context) => {
-          if (input["background"] === false) {
+          if (input["prompt"] === "Wait") {
             return new Promise((_resolve, reject) => {
               releaseBlockingSubagent = () => reject(new Error("aborted"))
               context.signal.addEventListener("abort", () => {
@@ -510,7 +510,7 @@ describe("ACP-V2-12: Scoped loopback MCP host-tool bridge & structured systemPro
       expect(r2.status).toBe(200)
       expect(boot.subagentCalls.map((c) => c.input["agent"]).sort()).toEqual(["reviewer", "reviewer-2"])
 
-      // 3. Blocking background=false call aborts when session.deleted triggers teardown, and HTTP port closes
+      // 3. In-flight pre-response call aborts when session.deleted triggers teardown, and HTTP port closes
       const blockingCall = postMcpJsonRpc(ep!.url, "tools/call", {
         name: "opencode_subagent",
         arguments: { agent: "reviewer", description: "Blocking check", prompt: "Wait", background: false },
@@ -881,7 +881,7 @@ describe("ACP-V2-12: Scoped loopback MCP host-tool bridge & structured systemPro
       expect(extractHttpMcpEndpoint(isRecord(recorded) ? recorded["mcpServers"] : undefined)).toBeDefined()
     })
 
-    test("Copilot filters unsupported stdio MCP servers while passing http loopback MCP entries", async () => {
+    test("Copilot passes standard stdio and HTTP MCP servers through on session/new", async () => {
       const dir = scratchDir("acp-v2-12-copilot-filter-")
       const paramsPath = join(dir, "copilot-new.json")
       const peer = writeJsonRpcPeerScript(
@@ -915,8 +915,8 @@ describe("ACP-V2-12: Scoped loopback MCP host-tool bridge & structured systemPro
       ])
       const recorded: unknown = JSON.parse(readFileSync(paramsPath, "utf8"))
       const servers = isRecord(recorded) && Array.isArray(recorded["mcpServers"]) ? recorded["mcpServers"] : []
-      expect(servers.some((s) => isRecord(s) && s["name"] === "local-stdio")).toBe(false)
-      expect(servers.some((s) => isRecord(s) && s["name"] === "steward-host")).toBe(true)
+      expect(servers).toContainEqual({ name: "local-stdio", command: "node", args: ["mcp.js"], env: [] })
+      expect(servers.some((s) => isRecord(s) && s["name"] === "steward-host" && s["type"] === "http")).toBe(true)
     })
 
     test("zero-MCP fallback retains hivemind-bridge text directives when peer lacks HTTP MCP capability", async () => {

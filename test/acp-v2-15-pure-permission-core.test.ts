@@ -1,15 +1,17 @@
 import { describe, expect, test } from "bun:test"
 import { resolveCrossOsEnv, type ArtifactIdentity, type CrossOsEnv } from "../src/cross-os-platform"
 import {
-  HARNESS_PERMISSION_METADATA,
+  ACP_SESSION_MODE_URI_PREFIX,
   INTERACTIVE_ASK_CLASSES,
   STOCK_DEFAULT_HOST_ENV_TRIPLET,
   evaluateAskingCoverageSupport,
-  harnessPermissionMetadataFor,
   isRejectedAskingMode,
   isStockDefaultHostEnvRule,
+  modesMatch,
   stripStockDefaultHostEnvRules,
 } from "../src/core/harness-permission-config"
+import { antigravityProfile } from "../src/harness-antigravity"
+import { claudeAcpProfile, cursorProfile, devinProfile, githubCopilotProfile, REGISTERED_PROFILES } from "../src/harness-profile"
 import {
   extractPatchPaths,
   normalizeForeignPermissionCall,
@@ -37,7 +39,11 @@ import {
   type NativeForeignCoverage,
   type NativePermissionRule,
 } from "../src/core/permission-policy"
-import { withVendorPlanModeCoverage } from "../src/core/mode-policy"
+import {
+  selectPermissionMode,
+  withVendorPlanModeCoverage,
+  type PermissionModeSelectionInput,
+} from "../src/core/mode-policy"
 import { representableActionSave } from "../src/opencode/runtime/permission-operands"
 
 const POSIX_ENV: CrossOsEnv = {
@@ -403,35 +409,37 @@ describe("ACP-V2-15 Defect B: orthogonal { hasDeny, hasAsk }, per-class asking p
     }
 
     // Read-only Q&A modes and auto-approving modes MUST be rejected as asking coverage.
-    expect(isRejectedAskingMode("ask", "devin")).toBe(true)
-    expect(isRejectedAskingMode("ask", "cursor")).toBe(true)
-    expect(isRejectedAskingMode("accept-edits", "devin")).toBe(true)
-    expect(isRejectedAskingMode("auto", "claude-acp")).toBe(true)
-    expect(isRejectedAskingMode("acceptEdits", "claude-acp")).toBe(true)
-    expect(isRejectedAskingMode("yolo", "antigravity")).toBe(true)
-    expect(isRejectedAskingMode("https://agentclientprotocol.com/protocol/session-modes#autopilot", "github-copilot")).toBe(true)
+    expect(isRejectedAskingMode("ask", devinProfile.permissionMetadata)).toBe(true)
+    expect(isRejectedAskingMode("ask", cursorProfile.permissionMetadata)).toBe(true)
+    expect(isRejectedAskingMode("accept-edits", devinProfile.permissionMetadata)).toBe(true)
+    expect(isRejectedAskingMode("auto", claudeAcpProfile.permissionMetadata)).toBe(true)
+    expect(isRejectedAskingMode("acceptEdits", claudeAcpProfile.permissionMetadata)).toBe(true)
+    expect(isRejectedAskingMode("yolo", antigravityProfile.permissionMetadata)).toBe(true)
+    expect(isRejectedAskingMode("https://agentclientprotocol.com/protocol/session-modes#autopilot", githubCopilotProfile.permissionMetadata)).toBe(true)
 
-    expect(isRejectedAskingMode("default", "claude-acp")).toBe(false)
-    expect(isRejectedAskingMode("default", "antigravity")).toBe(false)
-    expect(isRejectedAskingMode("normal", "devin")).toBe(false)
+    expect(isRejectedAskingMode("default", claudeAcpProfile.permissionMetadata)).toBe(false)
+    expect(isRejectedAskingMode("default", antigravityProfile.permissionMetadata)).toBe(false)
+    expect(isRejectedAskingMode("ask", devinProfile.permissionMetadata)).toBe(true)
 
-    // Metadata covers all 5 active harnesses cleanly.
-    expect(Object.keys(HARNESS_PERMISSION_METADATA).sort()).toEqual([
+    // Metadata covers all 5 active harnesses cleanly via adapter-owned profile declarations.
+    expect(REGISTERED_PROFILES.map((profile) => profile.permissionMetadata?.harnessId).sort()).toEqual([
       "antigravity",
       "claude-acp",
       "cursor",
       "devin",
       "github-copilot",
     ])
-    expect(harnessPermissionMetadataFor("github-copilot")?.permissionsFacet).toEqual({
-      id: "allow_all",
-      askingValue: "off",
+    expect(githubCopilotProfile.permissionMetadata?.askingPosture).toEqual({
+      kind: "permissions-facet",
+      facet: { id: "allow_all", askingValue: "off" },
+      coveredAskClasses: INTERACTIVE_ASK_CLASSES,
     })
 
     // Copilot allow_all: "off" is accepted; "auto"/"on" are rejected.
     expect(
       evaluateAskingCoverageSupport({
         harness: "github-copilot",
+        metadata: githubCopilotProfile.permissionMetadata,
         mode: "https://agentclientprotocol.com/protocol/session-modes#agent",
         permissionMediationAvailable: true,
         permissionsFacetValue: "off",
@@ -440,16 +448,29 @@ describe("ACP-V2-15 Defect B: orthogonal { hasDeny, hasAsk }, per-class asking p
     expect(
       evaluateAskingCoverageSupport({
         harness: "github-copilot",
+        metadata: githubCopilotProfile.permissionMetadata,
         mode: "https://agentclientprotocol.com/protocol/session-modes#agent",
         permissionMediationAvailable: true,
         permissionsFacetValue: "on",
       }),
     ).toMatchObject({ kind: "unsupported", reason: "permissions-facet-not-asking" })
 
-    // Devin "normal" requires live advertisement; Devin "ask" and "accept-edits" are rejected.
+    // Devin 3000.17.27 advertises no asking mode; Q&A "ask" and auto-approving modes stay rejected,
+    // and the metadata posture declares its Q&A mode once under askingPosture.readOnlyQa.
+    expect(devinProfile.permissionMetadata?.readOnlyQaModes).toEqual([])
+    expect(devinProfile.permissionMetadata?.askingPosture).toEqual({
+      kind: "none",
+      reason: "devin-acp-lacks-edit-asking-mode",
+      readOnlyQa: {
+        modes: ["ask"],
+        coveredDenyClasses: ["edit", "shell"],
+        requiresLiveModeVerification: true,
+      },
+    })
     expect(
       evaluateAskingCoverageSupport({
         harness: "devin",
+        metadata: devinProfile.permissionMetadata,
         mode: "ask",
         permissionMediationAvailable: true,
         availableModeIds: ["accept-edits", "ask", "plan"],
@@ -458,41 +479,25 @@ describe("ACP-V2-15 Defect B: orthogonal { hasDeny, hasAsk }, per-class asking p
     expect(
       evaluateAskingCoverageSupport({
         harness: "devin",
-        mode: "normal",
+        metadata: devinProfile.permissionMetadata,
+        mode: "plan",
         permissionMediationAvailable: true,
-        availableModeIds: ["accept-edits", "ask", "plan"],
+        availableModeIds: ["accept-edits", "smart", "ask", "plan", "bypass"],
       }),
-    ).toMatchObject({ kind: "unsupported", reason: "asking-mode-unadvertised" })
-    expect(
-      evaluateAskingCoverageSupport({
-        harness: "devin",
-        mode: "normal",
-        permissionMediationAvailable: true,
-        availableModeIds: ["normal", "accept-edits", "plan"],
-      }),
-    ).toMatchObject({ kind: "supported" })
-
-    // A spoofed foreign URI ending in #normal never satisfies the live-mode check.
-    expect(
-      evaluateAskingCoverageSupport({
-        harness: "devin",
-        mode: "normal",
-        permissionMediationAvailable: true,
-        availableModeIds: ["https://evil.example/modes#normal", "accept-edits", "plan"],
-      }),
-    ).toMatchObject({ kind: "unsupported", reason: "asking-mode-unadvertised" })
+    ).toMatchObject({ kind: "unsupported", reason: "devin-acp-lacks-edit-asking-mode" })
 
     // withAskingModeCoverage refuses to attach coverage for rejected modes.
-    expect(withAskingModeCoverage({ channels: [] }, { harness: "devin", mode: "accept-edits" })).toEqual({ channels: [] })
-    expect(withAskingModeCoverage({ channels: [] }, { harness: "devin", mode: "ask" })).toEqual({ channels: [] })
-    expect(withAskingModeCoverage({ channels: [] }, { harness: "claude-acp", mode: "auto" })).toEqual({ channels: [] })
-    expect(withAskingModeCoverage({ channels: [] }, { harness: "cursor", mode: "ask" })).toEqual({ channels: [] })
+    expect(withAskingModeCoverage({ channels: [] }, { harness: "devin", metadata: devinProfile.permissionMetadata, mode: "accept-edits" })).toEqual({ channels: [] })
+    expect(withAskingModeCoverage({ channels: [] }, { harness: "devin", metadata: devinProfile.permissionMetadata, mode: "ask" })).toEqual({ channels: [] })
+    expect(withAskingModeCoverage({ channels: [] }, { harness: "claude-acp", metadata: claudeAcpProfile.permissionMetadata, mode: "auto" })).toEqual({ channels: [] })
+    expect(withAskingModeCoverage({ channels: [] }, { harness: "cursor", metadata: cursorProfile.permissionMetadata, mode: "ask" })).toEqual({ channels: [] })
 
     // Admits ask-only shell/webfetch/external_directory when host-owned asking mediation covers them.
     const askCov = withAskingModeCoverage(
       { channels: [] },
       {
         harness: "github-copilot",
+        metadata: githubCopilotProfile.permissionMetadata,
         mode: "https://agentclientprotocol.com/protocol/session-modes#agent",
         permissionsFacet: { id: "allow_all", value: "off" },
         actions: INTERACTIVE_ASK_CLASSES,
@@ -596,12 +601,14 @@ describe("ACP-V2-15 Defect B: orthogonal { hasDeny, hasAsk }, per-class asking p
     expect(
       withAskingModeCoverage(empty, {
         harness: "github-copilot",
+        metadata: githubCopilotProfile.permissionMetadata,
         mode: "https://agentclientprotocol.com/protocol/session-modes#agent",
       }),
     ).toEqual(empty)
     expect(
       withAskingModeCoverage(empty, {
         harness: "github-copilot",
+        metadata: githubCopilotProfile.permissionMetadata,
         mode: "https://agentclientprotocol.com/protocol/session-modes#agent",
         permissionsFacet: { id: "allow_all", value: "on" },
       }),
@@ -609,6 +616,7 @@ describe("ACP-V2-15 Defect B: orthogonal { hasDeny, hasAsk }, per-class asking p
     expect(
       withAskingModeCoverage(empty, {
         harness: "github-copilot",
+        metadata: githubCopilotProfile.permissionMetadata,
         mode: "https://agentclientprotocol.com/protocol/session-modes#agent",
         permissionsFacet: { id: "other_facet", value: "off" },
       }),
@@ -616,34 +624,74 @@ describe("ACP-V2-15 Defect B: orthogonal { hasDeny, hasAsk }, per-class asking p
     expect(
       withAskingModeCoverage(empty, {
         harness: "github-copilot",
+        metadata: githubCopilotProfile.permissionMetadata,
         mode: "https://agentclientprotocol.com/protocol/session-modes#agent",
         permissionsFacet: { id: "allow_all", value: "off" },
       })?.channels.map((c) => c.id),
     ).toEqual(["permissions-facet-asking"])
 
-    // Devin requires live availableModeIds proving "normal".
-    expect(withAskingModeCoverage(empty, { harness: "devin", mode: "normal" })).toEqual(empty)
+    // Devin advertises no asking mode: withAskingModeCoverage stays unchanged for every mode,
+    // including live-advertised plan/ask candidates.
+    expect(withAskingModeCoverage(empty, { harness: "devin", metadata: devinProfile.permissionMetadata, mode: "plan" })).toEqual(empty)
     expect(
       withAskingModeCoverage(empty, {
         harness: "devin",
-        mode: "normal",
-        availableModeIds: ["accept-edits", "plan"],
+        metadata: devinProfile.permissionMetadata,
+        mode: "plan",
+        availableModeIds: ["accept-edits", "smart", "ask", "plan", "bypass"],
       }),
     ).toEqual(empty)
     expect(
       withAskingModeCoverage(empty, {
         harness: "devin",
-        mode: "normal",
-        availableModeIds: ["normal", "accept-edits"],
+        metadata: devinProfile.permissionMetadata,
+        mode: "ask",
+        availableModeIds: ["accept-edits", "smart", "ask", "plan", "bypass"],
+      }),
+    ).toEqual(empty)
+    // Live-mode verification coverage stays tested through claude-acp/antigravity default.
+    expect(
+      withAskingModeCoverage(empty, {
+        harness: "claude-acp",
+        metadata: claudeAcpProfile.permissionMetadata,
+        mode: "default",
+      })?.channels.map((c) => c.id),
+    ).toEqual(["asking-mode"])
+    expect(
+      withAskingModeCoverage(empty, {
+        harness: "antigravity",
+        metadata: antigravityProfile.permissionMetadata,
+        mode: "default",
+        availableModeIds: ["default", "plan"],
       })?.channels.map((c) => c.id),
     ).toEqual(["asking-mode"])
 
-    // Undeclared modes on known harnesses MUST NOT attach coverage.
-    expect(withAskingModeCoverage(empty, { harness: "antigravity", mode: "custom-mode" })).toEqual(empty)
-    expect(withAskingModeCoverage(empty, { harness: "claude-acp", mode: "custom-mode" })).toEqual(empty)
+    // Omitted permissionMetadata fails closed and never grants asking coverage.
+    expect(
+      evaluateAskingCoverageSupport({
+        harness: "devin",
+        metadata: undefined,
+        mode: "plan",
+        permissionMediationAvailable: true,
+        availableModeIds: ["plan"],
+      }),
+    ).toMatchObject({ kind: "unsupported", reason: "edit-ask-without-asking-mode" })
     expect(
       withAskingModeCoverage(empty, {
         harness: "devin",
+        metadata: undefined,
+        mode: "plan",
+        availableModeIds: ["plan"],
+      }),
+    ).toEqual(empty)
+
+    // Undeclared modes on known harnesses MUST NOT attach coverage.
+    expect(withAskingModeCoverage(empty, { harness: "antigravity", metadata: antigravityProfile.permissionMetadata, mode: "custom-mode" })).toEqual(empty)
+    expect(withAskingModeCoverage(empty, { harness: "claude-acp", metadata: claudeAcpProfile.permissionMetadata, mode: "custom-mode" })).toEqual(empty)
+    expect(
+      withAskingModeCoverage(empty, {
+        harness: "devin",
+        metadata: devinProfile.permissionMetadata,
         mode: "custom-mode",
         availableModeIds: ["custom-mode"],
       }),
@@ -651,13 +699,42 @@ describe("ACP-V2-15 Defect B: orthogonal { hasDeny, hasAsk }, per-class asking p
 
     // Existing callers (e.g. antigravity default without explicit permissionMediationAvailable) stay supported.
     expect(
-      withAskingModeCoverage(empty, { harness: "antigravity", mode: "default" })?.channels.map((c) => c.id),
+      withAskingModeCoverage(empty, { harness: "antigravity", metadata: antigravityProfile.permissionMetadata, mode: "default" })?.channels.map((c) => c.id),
     ).toEqual(["asking-mode"])
     expect(
       withAskingModeCoverage(empty, {
         harness: "antigravity",
+        metadata: antigravityProfile.permissionMetadata,
         mode: "default",
         permissionMediationAvailable: false,
+      }),
+    ).toEqual(empty)
+
+    // Overbroad caller actions are intersected with verdict.coveredActions; empty intersection adds no channel.
+    const narrowedAntigravityMeta = {
+      ...antigravityProfile.permissionMetadata!,
+      askingPosture: {
+        kind: "mode" as const,
+        askingMode: "default",
+        askingModes: ["default"],
+        coveredAskClasses: ["edit"],
+        requiresLiveModeVerification: false,
+      },
+    }
+    expect(
+      withAskingModeCoverage(empty, {
+        harness: "antigravity",
+        metadata: narrowedAntigravityMeta,
+        mode: "default",
+        actions: ["edit", "shell", "undeclared_action", "*"],
+      })?.channels[0]?.actions,
+    ).toEqual(["edit"])
+    expect(
+      withAskingModeCoverage(empty, {
+        harness: "antigravity",
+        metadata: narrowedAntigravityMeta,
+        mode: "default",
+        actions: ["shell", "undeclared_action"],
       }),
     ).toEqual(empty)
   })
@@ -1239,5 +1316,134 @@ describe("ACP-V2-15 Defect D: representableActionSave origin webfetch and exact-
         }),
       }).toEqual({ cmd, saved: undefined })
     }
+  })
+})
+
+describe("ACP-V2-15 Pass-2: metadata-free selectPermissionMode never selects asking", () => {
+  const metadataFree = (overrides: Partial<PermissionModeSelectionInput> = {}) =>
+    selectPermissionMode({
+      harness: "fixture-harness",
+      metadata: undefined,
+      delegatedMode: "agent",
+      intent: { posture: "resolved", agent: "build" },
+      admittedRestrictions: new Map<string, { readonly hasDeny: boolean; readonly hasAsk: boolean }>(),
+      explicitRestrictions: new Map<string, { readonly hasDeny: boolean; readonly hasAsk: boolean }>(),
+      editRule: "allow",
+      permissionMediationAvailable: true,
+      planCapacityAvailable: true,
+      ...overrides,
+    })
+
+  test("without permissionMetadata, edit: ask fails closed with edit-ask-without-asking-mode", () => {
+    expect(metadataFree({ editRule: "ask" })).toEqual({
+      kind: "refuse",
+      reason: "edit-ask-without-asking-mode",
+      offending: ["edit"],
+    })
+  })
+
+  test("without permissionMetadata, admitted ask classes return delegated rather than legacy asking", () => {
+    const restricted = new Map([["edit", { hasDeny: false, hasAsk: true }]])
+    expect(metadataFree({ admittedRestrictions: restricted, explicitRestrictions: restricted })).toEqual({
+      kind: "delegated",
+      mode: "agent",
+      modeCandidates: ["agent"],
+      regime: "delegated",
+    })
+  })
+})
+
+describe("ACP-V2-15 Pass-2: canonical ACP mode-URI matching", () => {
+  test("matches official URIs case-insensitively while rejecting foreign schemes and bare-slug case drift", () => {
+    expect(ACP_SESSION_MODE_URI_PREFIX).toBe("https://agentclientprotocol.com/protocol/session-modes#")
+    expect(modesMatch(`${ACP_SESSION_MODE_URI_PREFIX}Agent`, "agent")).toBe(true)
+    expect(modesMatch("plan", `${ACP_SESSION_MODE_URI_PREFIX}PLAN`)).toBe(true)
+    expect(modesMatch("https://evil.example/modes#agent", "agent")).toBe(false)
+    expect(modesMatch("https://evil.example/modes#agent", `${ACP_SESSION_MODE_URI_PREFIX}agent`)).toBe(false)
+    expect(modesMatch("acceptEdits", "acceptedits")).toBe(false)
+  })
+
+  test("bridgeSubagentCovered exempts only host-bridged subagent ask across peers", () => {
+    const subagentOnly = new Map([["subagent", { hasDeny: false, hasAsk: true }]])
+    const subagentAndShell = new Map([
+      ["subagent", { hasDeny: false, hasAsk: true }],
+      ["shell", { hasDeny: false, hasAsk: true }],
+    ])
+    const base = {
+      harness: devinProfile.id,
+      metadata: devinProfile.permissionMetadata,
+      delegatedMode: devinProfile.delegatedMode,
+      delegatedModes: devinProfile.delegatedModes,
+      planMode: devinProfile.planMode,
+      planModes: devinProfile.planModes,
+      intent: { posture: "resolved" as const, agent: "researcher" },
+      editRule: "allow" as const,
+      permissionMediationAvailable: true,
+      planCapacityAvailable: true,
+    }
+    expect(
+      selectPermissionMode({
+        ...base,
+        admittedRestrictions: subagentOnly,
+        explicitRestrictions: subagentOnly,
+        bridgeSubagentCovered: true,
+      }),
+    ).toMatchObject({ kind: "delegated", mode: "accept-edits" })
+    expect(
+      selectPermissionMode({
+        ...base,
+        admittedRestrictions: subagentOnly,
+        explicitRestrictions: subagentOnly,
+        bridgeSubagentCovered: false,
+      }),
+    ).toEqual({ kind: "refuse", reason: "devin-acp-lacks-edit-asking-mode", offending: ["subagent"] })
+    expect(
+      selectPermissionMode({
+        ...base,
+        admittedRestrictions: subagentAndShell,
+        explicitRestrictions: subagentAndShell,
+        bridgeSubagentCovered: true,
+      }),
+    ).toEqual({ kind: "refuse", reason: "devin-acp-lacks-edit-asking-mode", offending: ["shell"] })
+
+    // Mediating peer (Copilot): bridged subagent-only stays delegated rather than forcing allow_all="off";
+    // unbridged subagent:ask or paired edit:ask still requires asking posture with allow_all="off".
+    const copilotBase = {
+      harness: githubCopilotProfile.id,
+      metadata: githubCopilotProfile.permissionMetadata,
+      delegatedMode: githubCopilotProfile.delegatedMode,
+      delegatedModes: githubCopilotProfile.delegatedModes,
+      planMode: githubCopilotProfile.planMode,
+      planModes: githubCopilotProfile.planModes,
+      intent: { posture: "resolved" as const, agent: "researcher" },
+      editRule: "allow" as const,
+      permissionMediationAvailable: true,
+      planCapacityAvailable: true,
+    }
+    expect(
+      selectPermissionMode({
+        ...copilotBase,
+        admittedRestrictions: subagentOnly,
+        explicitRestrictions: subagentOnly,
+        bridgeSubagentCovered: true,
+      }),
+    ).toMatchObject({ kind: "delegated" })
+    expect(
+      selectPermissionMode({
+        ...copilotBase,
+        admittedRestrictions: subagentOnly,
+        explicitRestrictions: subagentOnly,
+        bridgeSubagentCovered: false,
+      }),
+    ).toMatchObject({ kind: "asking", permissionsFacet: { id: "allow_all", value: "off" } })
+    expect(
+      selectPermissionMode({
+        ...copilotBase,
+        admittedRestrictions: subagentOnly,
+        explicitRestrictions: subagentOnly,
+        editRule: "ask",
+        bridgeSubagentCovered: true,
+      }),
+    ).toMatchObject({ kind: "asking", permissionsFacet: { id: "allow_all", value: "off" } })
   })
 })

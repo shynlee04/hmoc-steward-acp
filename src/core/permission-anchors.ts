@@ -66,6 +66,11 @@ export const stripStockDefaultHostEnvRules = <T extends StockPermissionRuleLike>
   return out
 }
 
+export const LEGACY_PLUGIN_ID = "hivemind-steward-oc-devin"
+export const PLUGIN_ID = "hmoc-steward-acp"
+
+export const STEWARD_DATA_IDS = Object.freeze([LEGACY_PLUGIN_ID, PLUGIN_ID] as const)
+
 // These anchors limit the floor and blanket universal allows; only an explicit
 // narrow host `allow` rule may override a protected anchor.
 export const PROTECTED_PERMISSION_ANCHORS: readonly string[] = [
@@ -101,18 +106,18 @@ export const PROTECTED_PERMISSION_ANCHORS: readonly string[] = [
   "**/.config/gcloud/application_default_credentials.json",
   "**/.azure/accessTokens.json",
   "**/.azure/msal_token_cache.json",
-  "**/hivemind-steward-oc-devin/provider-secrets.json",
-  "**/hivemind-steward-oc-devin/accounts/**",
+  ...STEWARD_DATA_IDS.flatMap(id => [
+    `**/${id}/provider-secrets.json`,
+    `**/${id}/accounts`,
+    `**/${id}/accounts/**`,
+    ...["opencode", "Library/Application Support", "AppData/Roaming", "AppData/Local"]
+      .flatMap(parent => [`**/${parent}/${id}`, `**/${parent}/${id}/**`]),
+  ]),
   "**/Library/Application Support/opencode/**",
-  "**/Library/Application Support/hivemind-steward-oc-devin/**",
   "**/AppData/Roaming/opencode",
   "**/AppData/Roaming/opencode/**",
-  "**/AppData/Roaming/hivemind-steward-oc-devin",
-  "**/AppData/Roaming/hivemind-steward-oc-devin/**",
   "**/AppData/Local/opencode",
   "**/AppData/Local/opencode/**",
-  "**/AppData/Local/hivemind-steward-oc-devin",
-  "**/AppData/Local/hivemind-steward-oc-devin/**",
   "**/.claude",
   "**/.claude/**",
   "**/.claude.json",

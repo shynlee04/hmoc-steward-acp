@@ -2,8 +2,10 @@
 // engines prove the closed outcomes, teardown, suppression and the zero
 // prompt/auth/mode/binding effects without spawning a vendor binary.
 import { describe, expect, test } from "bun:test"
-import { catalogEvidenceKey, parseCatalogEvidence } from "../src/acp-session-core"
+import { catalogEvidenceKey, parseCatalogEvidence, projectCatalogToProviderModels } from "../src/acp-session-core"
+import { antigravityProfile } from "../src/harness-antigravity"
 import {
+  buildScopedCatalogEvidence,
   catalogDiscoveryKey,
   parseCatalogDiscoveryReceipt,
   runCatalogDiscovery,
@@ -626,4 +628,140 @@ describe("catalog discovery runner — single flight", () => {
       await Promise.all(runs)
     }
   })
+})
+
+describe("buildScopedCatalogEvidence — H-3 ring-buffer & per-model LKG witness retention", () => {
+  test("more than 8 (and more than 32) noisy probe rows never evict a previously witnessed model's effort variants or vendorCatalog", () => {
+    const agyBinary = { path: "/usr/local/bin/agy", version: "1.6.1" }
+    const advertised = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-pro-orchestrator"]
+    let doc = buildScopedCatalogEvidence({
+      harness: "antigravity",
+      acpBinary: agyBinary,
+      authEpoch: 22,
+      accountId: "acct_1",
+      cwd: "/workspace",
+      catalog: {
+        foreignSessionID: "agy-seed",
+        observedAt: "2026-12-20T11:00:00.000Z",
+        models: advertised,
+        currentModel: "gemini-4-neon",
+        modes: [],
+        currentMode: null,
+        thinking: ["low", "medium", "high", "xhigh"],
+        currentThinking: "xhigh",
+        permissions: [],
+        currentPermissions: null,
+        sessionAuthVerified: true,
+        vendorCatalog: {
+          availableModelIds: [
+            "gemini-4-neon-low",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-pro-orchestrator",
+          ],
+        },
+      },
+    })
+
+    // Append 40 noisy probe rows without thinking/vendorCatalog on an effortless model.
+    for (let i = 1; i <= 40; i++) {
+      doc = buildScopedCatalogEvidence({
+        harness: "antigravity",
+        acpBinary: agyBinary,
+        authEpoch: 22,
+        accountId: "acct_1",
+        cwd: "/workspace",
+        priorUpdates: doc.updates,
+        catalog: {
+          foreignSessionID: `agy-noisy-${i}`,
+          observedAt: new Date(Date.parse("2026-12-20T11:00:00.000Z") + i * 1_000).toISOString(),
+          models: advertised,
+          currentModel: "gemini-pro-orchestrator",
+          modes: [],
+          currentMode: null,
+          thinking: [],
+          currentThinking: null,
+          permissions: [],
+          currentPermissions: null,
+          sessionAuthVerified: true,
+        },
+      })
+    }
+
+    const parsed = parseCatalogEvidence(doc)
+    expect(parsed).toBeDefined()
+    // Bounded tail + preserved overflow LKG anchor, strictly chronological.
+    expect(parsed!.updates.length).toBeGreaterThan(8)
+    expect(parsed!.updates.length).toBeLessThanOrEqual(40)
+    const timestamps = parsed!.updates.map((u) => u.observedAt)
+    expect(timestamps).toEqual([...timestamps].sort())
+
+    const projected = projectCatalogToProviderModels(antigravityProfile, "provider-catalog", parsed)
+    expect(projected.models["gemini-4-neon"]?.availableEffortVariants).toEqual(["low", "medium", "high", "xhigh"])
+    expect(projected.models["gemini-4-hydrogen"]?.availableEffortVariants).toEqual(["low", "medium", "high", "xhigh"])
+    expect(projected.models["gemini-pro-orchestrator"]?.variants).toEqual([])
+  })
+})
+
+describe("catalog discovery runner — explicit negative session auth", () => {
+  for (const variant of [
+    { label: "with carrier", withCarrier: true },
+    { label: "without carrier", withCarrier: false },
+  ] as const) {
+    test(`negative session/new ${variant.label} persists negative evidence, classifies auth-required, throttles, then retries`, async () => {
+      let currentNow = new Date(T0.getTime())
+      let attempt = 0
+      const { map, storage } = memoryStorage()
+      const probeCandidate = candidate({
+        prepare: () => ({
+          spawn: async () =>
+            fakeEngine({
+              session: async () => {
+                attempt += 1
+                const base = variant.withCarrier ? catalogSession(`foreign-${attempt}`) : { sessionId: `foreign-${attempt}` }
+                return {
+                  ...base,
+                  latestAuthStatus: {
+                    state: attempt <= 2 ? "unauthenticated" : "authenticated",
+                    source: "auth/status_update",
+                  },
+                }
+              },
+            }),
+        }),
+      })
+
+      const [first] = await runCatalogDiscovery({ candidates: [probeCandidate], storage, now: () => currentNow })
+      expect(first?.receipt?.outcome).toBe("auth-required")
+      const savedNeg = parseCatalogEvidence(map.get(catalogEvidenceKey("devin")))
+      expect(savedNeg?.sessionAuthVerified).toBe(false)
+      expect(savedNeg?.updates.at(-1)?.sessionAuthVerified).toBe(false)
+      expect(attempt).toBe(1)
+
+      currentNow = new Date(T0.getTime() + 60_000)
+      const [throttled] = await runCatalogDiscovery({ candidates: [probeCandidate], storage, now: () => currentNow })
+      expect(throttled?.suppressed).toBe(true)
+      expect(attempt).toBe(1)
+
+      currentNow = new Date(T0.getTime() + 5 * 60_000)
+      const [retried] = await runCatalogDiscovery({ candidates: [probeCandidate], storage, now: () => currentNow })
+      expect(retried?.suppressed).toBe(false)
+      expect(retried?.receipt?.outcome).toBe("auth-required")
+      expect(attempt).toBe(2)
+
+      currentNow = new Date(T0.getTime() + 10 * 60_000)
+      const [recovered] = await runCatalogDiscovery({ candidates: [probeCandidate], storage, now: () => currentNow })
+      expect(recovered?.suppressed).toBe(false)
+      expect(recovered?.receipt?.outcome).toBe(variant.withCarrier ? "observed" : "no-catalog")
+      expect(attempt).toBe(3)
+      if (variant.withCarrier) {
+        expect(parseCatalogEvidence(map.get(catalogEvidenceKey("devin")))?.sessionAuthVerified).toBe(true)
+      }
+    })
+  }
 })

@@ -12,6 +12,7 @@ import type { AcpBinarySource, ConfiguredLaunch, LaunchSpec } from "../src/launc
 import {
   isWindowsPlatform,
   normalizeSpawnArgv,
+  pathFor,
   platformOfTarget,
   resolveCrossOsEnv,
   SUPPORTED_TARGETS,
@@ -403,10 +404,10 @@ describe("ACP-V2-33 Copilot package-runner route identity", () => {
       }
       const cli = stampFor("cli")
       const ls = stampFor("language-server")
-      expect(cli.package).toBe("@github/copilot@1.0.125")
-      expect(ls.package).toBe("@github/copilot-language-server@1.580.1")
-      expect(cli.version).toBe("1.0.125")
-      expect(ls.version).toBe("1.580.1")
+      expect(cli.package).toBe("@github/copilot@1.0.129")
+      expect(ls.package).toBe("@github/copilot-language-server@1.582.0")
+      expect(cli.version).toBe("1.0.129")
+      expect(ls.version).toBe("1.582.0")
       const toStamp = (p: typeof cli) => {
         if (p.path === null) throw new Error("expected resolved binary path")
         return { path: p.path, version: p.version, ...(p.identity === undefined ? {} : { identity: p.identity }), ...(p.package === undefined ? {} : { package: p.package }) }
@@ -449,10 +450,10 @@ describe("ACP-V2-33 symlinked package runners keep package identity", () => {
       }
       const cli = stampFor("cli")
       const ls = stampFor("language-server")
-      expect(cli.package).toBe("@github/copilot@1.0.125")
-      expect(ls.package).toBe("@github/copilot-language-server@1.580.1")
-      expect(cli.version).toBe("1.0.125")
-      expect(ls.version).toBe("1.580.1")
+      expect(cli.package).toBe("@github/copilot@1.0.129")
+      expect(ls.package).toBe("@github/copilot-language-server@1.582.0")
+      expect(cli.version).toBe("1.0.129")
+      expect(ls.version).toBe("1.582.0")
     } finally {
       f.close()
     }
@@ -469,8 +470,8 @@ describe("ACP-V2-33 symlinked package runners keep package identity", () => {
       const resolution = resolveLaunch(githubCopilotProfile.launch, { optionBin: bunxLink, runtimeVariant: "language-server" }, f.cwd, env)
       if (resolution.outcome.kind !== "resolved") throw new Error("expected resolved bunx language-server")
       const provenance = resolveAcpBinary(githubCopilotProfile.launch, { optionBin: bunxLink, runtimeVariant: "language-server" }, f.cwd, env, resolution)
-      expect(provenance.package).toBe("@github/copilot-language-server@1.580.1")
-      expect(provenance.version).toBe("1.580.1")
+      expect(provenance.package).toBe("@github/copilot-language-server@1.582.0")
+      expect(provenance.version).toBe("1.582.0")
     } finally {
       f.close()
     }
@@ -650,8 +651,8 @@ describe("Phase 3D 1.2: Antigravity agy-primary + managed fallback across 4-OS m
     const lin = platform === "linux"
     const managedVersion = lin ? "1.5.2" : "1.4.3"
     const managedDir = win
-      ? `C:\\Users\\o\\.local\\share\\opencode\\hivemind-steward-oc-devin\\antigravity-acp\\${managedVersion}`
-      : `/Users/o/.local/share/opencode/hivemind-steward-oc-devin/antigravity-acp/${managedVersion}`
+      ? `C:\\Users\\o\\.local\\share\\opencode\\hmoc-steward-acp\\antigravity-acp\\${managedVersion}`
+      : `/Users/o/.local/share/opencode/hmoc-steward-acp/antigravity-acp/${managedVersion}`
     const managedBinaryName = win ? "agy_acp_server.exe" : "agy_acp_server.par"
     const managedCompanionName = win ? "localharness_external.exe" : "localharness_external"
     const managedBin = win ? `${managedDir}\\${managedBinaryName}` : `${managedDir}/${managedBinaryName}`
@@ -1002,37 +1003,37 @@ describe("Phase 3D 1.2: Antigravity agy-primary + managed fallback across 4-OS m
           launch: claudeAcpProfile.launch,
           options: {},
           executable: realpathSync(npxCli),
-          argv: [realpathSync(npxCli), "-y", "@agentclientprotocol/claude-agent-acp@0.117.1"],
+          argv: [realpathSync(npxCli), "-y", "@agentclientprotocol/claude-agent-acp@0.118.1"],
         },
         {
           launch: claudeAcpProfile.launch,
           options: { optionBin: bunxLink },
           executable: realpathSync(bunBin),
-          argv: [realpathSync(bunBin), "x", "@agentclientprotocol/claude-agent-acp@0.117.1"],
+          argv: [realpathSync(bunBin), "x", "@agentclientprotocol/claude-agent-acp@0.118.1"],
         },
         {
           launch: claudeAcpProfile.launch,
           options: { optionBin: directBunx },
           executable: realpathSync(directBunx),
-          argv: [realpathSync(directBunx), "@agentclientprotocol/claude-agent-acp@0.117.1"],
+          argv: [realpathSync(directBunx), "@agentclientprotocol/claude-agent-acp@0.118.1"],
         },
         {
           launch: githubCopilotProfile.launch,
           options: { optionBin: npxLink, runtimeVariant: "language-server" as const },
           executable: realpathSync(npxCli),
-          argv: [realpathSync(npxCli), "-y", "@github/copilot-language-server@1.580.1", "--acp"],
+          argv: [realpathSync(npxCli), "-y", "@github/copilot-language-server@1.582.0", "--acp"],
         },
         {
           launch: githubCopilotProfile.launch,
           options: { optionBin: bunxLink, runtimeVariant: "cli" as const },
           executable: realpathSync(bunBin),
-          argv: [realpathSync(bunBin), "x", "@github/copilot@1.0.125", "--acp"],
+          argv: [realpathSync(bunBin), "x", "@github/copilot@1.0.129", "--acp"],
         },
         {
           launch: githubCopilotProfile.launch,
           options: { optionBin: directBunx, runtimeVariant: "language-server" as const },
           executable: realpathSync(directBunx),
-          argv: [realpathSync(directBunx), "@github/copilot-language-server@1.580.1", "--acp"],
+          argv: [realpathSync(directBunx), "@github/copilot-language-server@1.582.0", "--acp"],
         },
       ] as const
       for (const entry of matrix) {
@@ -1044,6 +1045,162 @@ describe("Phase 3D 1.2: Antigravity agy-primary + managed fallback across 4-OS m
       }
     } finally {
       f.close()
+    }
+  })
+})
+
+describe("ACP-V2-68 installed package metadata detection", () => {
+  const bundled = [
+    { package: "@anthropic-ai/claude-agent-sdk", version: "0.1.2" },
+    { package: "@anthropic-ai/claude-code", version: "2.1.353" },
+  ]
+  const manifestBytes = (name: string, version: string): Uint8Array => enc(JSON.stringify({ name, version }))
+
+  const packageFixture = (platform: string, arch: string) => {
+    const sep = pathFor(platform).sep
+    const p = pathFor(platform)
+    const win = isWindowsPlatform(platform)
+    const cwd = win ? "C:\\work" : "/work"
+    const home = win ? "C:\\Users\\o" : "/Users/o"
+    const packageDir = p.join(cwd, "node_modules", "@agentclientprotocol", "claude-agent-acp")
+    const bin = p.join(packageDir, "dist", win ? "claude-acp.cmd" : "claude-acp.js")
+    const sdkDir = p.join(packageDir, "node_modules", "@anthropic-ai", "claude-agent-sdk")
+    const codeDir = p.join(packageDir, "node_modules", "@anthropic-ai", "claude-code")
+    const helperDir = p.join(packageDir, "node_modules", "bundled-helper")
+    const sdkManifest = p.join(sdkDir, "package.json")
+    const codeManifest = p.join(codeDir, "package.json")
+    const helperManifest = p.join(helperDir, "package.json")
+    const files: Record<string, FakeFile> = {
+      [bin]: { kind: "file", bytes: enc(win ? "@echo off\r\n" : "#!/bin/sh\nexit 0\n"), mode: 0o755 },
+      [p.join(packageDir, "package.json")]: {
+        kind: "file",
+        bytes: manifestBytes("@agentclientprotocol/claude-agent-acp", "0.118.1"),
+        mode: 0o644,
+      },
+      [sdkManifest]: {
+        kind: "file",
+        bytes: manifestBytes("@anthropic-ai/claude-agent-sdk", "0.1.2"),
+        mode: 0o644,
+      },
+      [codeManifest]: {
+        kind: "file",
+        bytes: manifestBytes("@anthropic-ai/claude-code", "2.1.353"),
+        mode: 0o644,
+      },
+      [helperManifest]: {
+        kind: "file",
+        bytes: manifestBytes("bundled-helper", "7.8.9"),
+        mode: 0o644,
+      },
+      ...(win
+        ? { "C:\\Windows\\System32\\cmd.exe": { kind: "file" as const, bytes: new Uint8Array([0x4d, 0x5a, 0x90, 0x00]), mode: 0o755 } }
+        : {}),
+    }
+    const base = fakeIo(files)
+    const reads: string[] = []
+    const readdirCalls: string[] = []
+    const readFile = (filePath: string): Uint8Array => {
+      reads.push(filePath)
+      let entry: FakeFile | undefined = files[filePath]
+      while (entry !== undefined && entry.kind === "symlink") entry = files[entry.target]
+      if (entry === undefined || entry.kind !== "file") {
+        throw Object.assign(new Error(`ENOENT: ${filePath}`), { code: "ENOENT" })
+      }
+      return entry.bytes
+    }
+    const readdir = (dirPath: string): readonly string[] => {
+      readdirCalls.push(dirPath)
+      const prefix = dirPath.endsWith(sep) ? dirPath : `${dirPath}${sep}`
+      const names = new Set<string>()
+      for (const key of Object.keys(files)) {
+        if (!key.startsWith(prefix)) continue
+        const rest = key.slice(prefix.length)
+        const slash = rest.indexOf(sep)
+        const name = slash === -1 ? rest : rest.slice(0, slash)
+        if (name !== "" && !name.startsWith(".")) names.add(name)
+      }
+      return [...names].sort()
+    }
+    const io: PlatformIo = { ...base, readFile, readdir }
+    const env: NodeJS.ProcessEnv = win
+      ? { USERPROFILE: home, HOME: home, PATH: p.join(cwd, "empty-path"), PATHEXT: ".COM;.EXE;.BAT;.CMD", ComSpec: "C:\\Windows\\System32\\cmd.exe" }
+      : { HOME: home, PATH: p.join(cwd, "empty-path") }
+    return { cwd, env, bin, files, io, reads, readdirCalls, sdkManifest, codeManifest, helperManifest, target: { platform, arch, homedir: home, io } }
+  }
+
+  for (const target of SUPPORTED_TARGETS) {
+    const platform = platformOfTarget(target)
+    if (platform === undefined) throw new Error(`unsupported target ${target}`)
+    const arch = target.endsWith("arm64") ? "arm64" : "x64"
+    test(`${target} detects declared package metadata and only declared bundled identities through injected PlatformIo`, () => {
+      const fixture = packageFixture(platform, arch)
+      const resolved = resolveLaunch(claudeAcpProfile.launch, { optionBin: fixture.bin }, fixture.cwd, fixture.env, fixture.target)
+      expect(resolved.outcome.kind).toBe("resolved")
+      if (resolved.outcome.kind !== "resolved") throw new Error("expected resolved package launch")
+      expect(resolved.outcome.acpBinaryVersion).toBe("0.118.1")
+      expect(resolved.outcome.bundledCli).toEqual(bundled)
+      expect(resolved.outcome.executable).toBe(fixture.bin)
+      expect(fixture.readdirCalls).toEqual([])
+      expect(fixture.reads).toContain(fixture.sdkManifest)
+      expect(fixture.reads).toContain(fixture.codeManifest)
+      expect(fixture.reads).not.toContain(fixture.helperManifest)
+
+      const provenance = resolveAcpBinary(claudeAcpProfile.launch, { optionBin: fixture.bin }, fixture.cwd, fixture.env, resolved, fixture.target)
+      expect(provenance.version).toBe("0.118.1")
+      expect(provenance.bundledCli).toEqual(bundled)
+      expect(provenance.source).toBe("options")
+
+      const direct = resolveLaunch(devinProfile.launch, { optionBin: fixture.bin }, fixture.cwd, fixture.env, fixture.target)
+      expect(direct.outcome.kind).toBe("resolved")
+      if (direct.outcome.kind === "resolved") {
+        expect(direct.outcome.acpBinaryVersion).toBeNull()
+        expect(direct.outcome.bundledCli).toBeUndefined()
+      }
+
+      const prepare = prepareProfileEngine(claudeAcpProfile, () => ({ optionBin: fixture.bin }), fixture.env)
+      const prepared = prepare({ cwd: fixture.cwd, events: {}, osTarget: fixture.target })
+      expect(prepared.acpBinaryProvenance.version).toBe("0.118.1")
+      expect(prepared.acpBinaryProvenance.bundledCli).toEqual(bundled)
+      expect(prepared.resolvedLaunch?.bundledCli).toEqual(bundled)
+
+      const frozen = prepare({ cwd: fixture.cwd, events: {}, launch: prepared.resolvedLaunch, osTarget: fixture.target })
+      expect(frozen.acpBinaryProvenance.version).toBe("0.118.1")
+      expect(frozen.acpBinaryProvenance.bundledCli).toEqual(bundled)
+      expect(frozen.resolvedLaunch?.bundledCli).toEqual(bundled)
+    })
+  }
+
+  test("declared bundled identities reject manifests whose name differs from the declared package", () => {
+    const fixture = packageFixture("darwin", "arm64")
+    fixture.files[fixture.codeManifest] = { kind: "file", bytes: manifestBytes("impostor-cli", "9.9.9"), mode: 0o644 }
+    const resolved = resolveLaunch(claudeAcpProfile.launch, { optionBin: fixture.bin }, fixture.cwd, fixture.env, fixture.target)
+    expect(resolved.outcome.kind).toBe("resolved")
+    if (resolved.outcome.kind !== "resolved") throw new Error("expected resolved package launch")
+    expect(resolved.outcome.bundledCli).toEqual([{ package: "@anthropic-ai/claude-agent-sdk", version: "0.1.2" }])
+    expect(fixture.reads).toContain(fixture.codeManifest)
+  })
+
+  test("metadata detection reuses the guarded canonical path and never throws when realpath races after resolution", () => {
+    const fixture = packageFixture("darwin", "arm64")
+    const baseRealpath = fixture.io.realpath
+    if (baseRealpath === undefined) throw new Error("fake io is missing realpath")
+    let binRealpaths = 0
+    const io: PlatformIo = {
+      ...fixture.io,
+      realpath: (filePath) => {
+        if (filePath === fixture.bin) {
+          binRealpaths += 1
+          if (binRealpaths > 2) throw Object.assign(new Error(`ENOENT: ${filePath}`), { code: "ENOENT" })
+        }
+        return baseRealpath(filePath)
+      },
+    }
+    const target = { platform: "darwin", arch: "arm64", homedir: fixture.target.homedir, io }
+    const resolved = resolveLaunch(claudeAcpProfile.launch, { optionBin: fixture.bin }, fixture.cwd, fixture.env, target)
+    expect(resolved.outcome.kind).toBe("resolved")
+    if (resolved.outcome.kind === "resolved") {
+      expect(resolved.outcome.acpBinaryVersion).toBe("0.118.1")
+      expect(resolved.outcome.bundledCli).toEqual(bundled)
     }
   })
 })

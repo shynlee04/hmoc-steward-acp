@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto"
 import type { IncomingMessage, ServerResponse } from "node:http"
-import { asPlainRecord, isPlainRecord } from "../../protocol/plain-record"
+import { isPlainRecord } from "../../protocol/plain-record"
 
 const MAX_BODY_BYTES = 1_048_576
 const BODY_READ_TIMEOUT_MS = 15_000
@@ -17,13 +17,13 @@ export type BodyReadOutcome =
   | { readonly kind: "timeout" }
   | { readonly kind: "aborted" }
 
-export const negotiateEventStream = (acceptHeader: string | string[] | undefined, foreground: boolean): boolean => {
+export const negotiateEventStream = (acceptHeader: string | string[] | undefined): boolean => {
   const raw = Array.isArray(acceptHeader) ? acceptHeader.join(",") : (acceptHeader ?? "")
   const mediaTypes = raw
     .split(",")
     .map((entry) => entry.split(/;/)[0]?.trim().toLowerCase() ?? "")
     .filter((entry) => entry !== "")
-  return mediaTypes.includes("text/event-stream") && (foreground || !mediaTypes.includes("application/json"))
+  return mediaTypes.includes("text/event-stream") && !mediaTypes.includes("application/json")
 }
 
 export const verifyBearerToken = (header: string | undefined, expectedToken: string): boolean => {
@@ -47,6 +47,17 @@ export const writeJson = (res: ServerResponse, status: number, payload: unknown,
   res.end(body, () => {
     if (closeConnection && !res.socket?.destroyed) res.socket?.destroy()
   })
+}
+
+export const writeSseJson = (res: ServerResponse, payload: unknown): void => {
+  if (res.writableEnded || res.destroyed) return
+  if (!res.headersSent) {
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+    })
+  }
+  res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`)
 }
 
 export const readBody = (req: IncomingMessage, timeoutMs = BODY_READ_TIMEOUT_MS): Promise<BodyReadOutcome> =>
@@ -96,60 +107,4 @@ export const parseJsonRpcRequest = (raw: unknown): JsonRpcRequest | undefined =>
     method: raw.method,
     ...(raw.params === undefined ? {} : { params: raw.params }),
   }
-}
-
-export const extractProgressToken = (params: Record<string, unknown> | undefined): string | number | undefined => {
-  const meta = asPlainRecord(params?._meta)
-  const token = meta?.progressToken
-  if (typeof token === "string" && token.length > 0) return token
-  if (typeof token === "number" && Number.isFinite(token)) return token
-  return undefined
-}
-
-export const startSseKeepalive = (input: {
-  readonly res: ServerResponse
-  readonly intervalMs: number
-  readonly progressToken: string | number | undefined
-  readonly isStopped: () => boolean
-}): (() => void) => {
-  const { res, intervalMs, progressToken, isStopped } = input
-  if (res.writableEnded || res.destroyed) return () => {}
-  res.writeHead(200, {
-    "content-type": "text/event-stream",
-    "cache-control": "no-cache",
-    connection: "keep-alive",
-  })
-  res.flushHeaders?.()
-  if (intervalMs <= 0 || isStopped()) return () => {}
-  let progressTick = 0
-  let timer: ReturnType<typeof setInterval> | undefined
-  const clear = (): void => {
-    if (timer !== undefined) {
-      clearInterval(timer)
-      timer = undefined
-    }
-  }
-  timer = setInterval(() => {
-    if (res.writableEnded || res.destroyed || isStopped()) {
-      clear()
-      return
-    }
-    res.write(": keepalive\n\n")
-    if (progressToken !== undefined) {
-      progressTick += 1
-      res.write(
-        `event: message\ndata: ${JSON.stringify({
-          jsonrpc: "2.0",
-          method: "notifications/progress",
-          params: {
-            progressToken,
-            progress: progressTick,
-            message: "Subagent active (working)",
-          },
-        })}\n\n`,
-      )
-    }
-  }, intervalMs)
-  timer.unref?.()
-  return clear
 }

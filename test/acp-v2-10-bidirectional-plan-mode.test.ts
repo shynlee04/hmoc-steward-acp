@@ -572,16 +572,62 @@ describe("ACP-V2-10: Symmetric bidirectional build <-> plan mode projection acro
       })
     }
 
-    test("devin: plan -> build under edit: allow + shell: ask preserves asking mode instead of overwriting with baselineModeId", async () => {
+    test("claude-acp: plan -> build under edit: allow + shell: ask preserves asking mode instead of overwriting with baselineModeId", async () => {
       const dir = scratchDir("acp-v2-10-p2b-ask-")
       const home = scratchDir("acp-v2-10-p2b-ask-home-")
+      const claudeEntry = HARNESS_MATRIX[2]!
+      const setup = createScriptedHarness({
+        entry: claudeEntry,
+        cwd: dir,
+        homePath: home,
+        advertisePlanMode: true,
+        scopeProvider: (agentID) =>
+          agentID === "plan"
+            ? planScope(home)
+            : {
+                kind: "resolved",
+                agent: agentID,
+                rules: [
+                  { action: "*", resource: "*", effect: "allow", provenance: "role-or-operator" },
+                  { action: "shell", resource: "*", effect: "ask", provenance: "session" },
+                ],
+                complete: true,
+              },
+      })
+      const sessionID = "ses_p2b_claude_shell_ask"
+      const m1 = userMsg("Plan first before shell ask")
+      const t1 = await runTurn({
+        setup,
+        entry: claudeEntry,
+        sessionID,
+        agent: "plan",
+        messages: [m1],
+      })
+      expect(t1.error).toBe("")
+      expect(setup.currentMode()).toBe("plan")
+
+      setup.setModeCalls.length = 0
+      const t2 = await runTurn({
+        setup,
+        entry: claudeEntry,
+        sessionID,
+        agent: "build",
+        messages: [m1, assistantMsg(t1.text), userMsg("Switch to build with shell: ask")],
+      })
+      expect(t2.error).toBe("")
+      expect(setup.setModeCalls.map((c) => c.modeId)).toEqual(["default"])
+      expect(setup.currentMode()).toBe("default")
+    })
+
+    test("devin: plan -> build under edit: allow + shell: ask refuses honestly and never writes fabricated normal", async () => {
+      const dir = scratchDir("acp-v2-10-p2b-devin-ask-")
+      const home = scratchDir("acp-v2-10-p2b-devin-ask-home-")
       const devinEntry = HARNESS_MATRIX[0]!
       const setup = createScriptedHarness({
         entry: devinEntry,
         cwd: dir,
         homePath: home,
         advertisePlanMode: true,
-        extraAvailableModes: ["normal"],
         scopeProvider: (agentID) =>
           agentID === "plan"
             ? planScope(home)
@@ -597,17 +643,12 @@ describe("ACP-V2-10: Symmetric bidirectional build <-> plan mode projection acro
       })
       const sessionID = "ses_p2b_devin_shell_ask"
       const m1 = userMsg("Plan first before shell ask")
-      const t1 = await runTurn({
-        setup,
-        entry: devinEntry,
-        sessionID,
-        agent: "plan",
-        messages: [m1],
-      })
+      const t1 = await runTurn({ setup, entry: devinEntry, sessionID, agent: "plan", messages: [m1] })
       expect(t1.error).toBe("")
       expect(setup.currentMode()).toBe("plan")
 
       setup.setModeCalls.length = 0
+      const promptsBefore = setup.promptCalls.length
       const t2 = await runTurn({
         setup,
         entry: devinEntry,
@@ -615,9 +656,10 @@ describe("ACP-V2-10: Symmetric bidirectional build <-> plan mode projection acro
         agent: "build",
         messages: [m1, assistantMsg(t1.text), userMsg("Switch to build with shell: ask")],
       })
-      expect(t2.error).toBe("")
-      expect(setup.setModeCalls.map((c) => c.modeId)).toEqual(["normal"])
-      expect(setup.currentMode()).toBe("normal")
+      expect(t2.error).toContain("devin-acp-lacks-edit-asking-mode")
+      expect(t2.error).toContain("accept-edits, smart, plan, or read-only ask")
+      expect(setup.setModeCalls).toEqual([])
+      expect(setup.promptCalls).toHaveLength(promptsBefore)
     })
 
     test("cross-harness switch devin (plan) -> antigravity (build) never asserts devin baselineModeId onto antigravity", async () => {

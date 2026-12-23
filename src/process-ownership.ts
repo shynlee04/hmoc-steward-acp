@@ -43,9 +43,16 @@ import type {
   ProcessReapReceipt,
   SubprocessHandle,
 } from "./cross-os-platform"
+import type {
+  LEGACY_PLUGIN_ID as CORE_LEGACY_PLUGIN_ID,
+  PLUGIN_ID as CORE_PLUGIN_ID,
+} from "./core/permission-anchors"
 import { asPlainRecord } from "./protocol/plain-record"
 
-export const PLUGIN_ID = "hivemind-steward-oc-devin"
+// Literal form preserved for REQ-REL-01 source-text check in test/installer-independence.test.ts;
+// compile-time locked to src/core/permission-anchors.ts via satisfies.
+export const LEGACY_PLUGIN_ID = "hivemind-steward-oc-devin" satisfies typeof CORE_LEGACY_PLUGIN_ID
+export const PLUGIN_ID = "hmoc-steward-acp" satisfies typeof CORE_PLUGIN_ID
 
 export interface OwnedProcessRecord {
   readonly version: 1
@@ -238,18 +245,26 @@ const READ_REFUSAL_CODES: ReadonlySet<string> = new Set([
   "EIO",
 ])
 
-// The host PROCESS generation. Memoized on `globalThis` so an in-process
-// plugin re-setup — which re-evaluates this module and therefore mints a
-// fresh `runId` — keeps the SAME generation, while a real restart (including
-// one that reuses this host pid) gets a fresh one. This is the discriminator
-// between a live sibling generation's records and a previous run's orphans.
+// The host PROCESS generation. Memoized and dual-mirrored on `globalThis`
+// across both current and legacy symbols so an in-process plugin re-setup
+// (including upgrade old -> new or rollback new -> 5c06069a) keeps the SAME
+// generation, while a real restart (including one that reuses this host pid)
+// gets a fresh one. This is the discriminator between a live sibling
+// generation's records and a previous run's orphans.
 const HOST_GENERATION_KEY = Symbol.for(`${PLUGIN_ID}.host-generation`)
+const LEGACY_HOST_GENERATION_KEY = Symbol.for(`${LEGACY_PLUGIN_ID}.host-generation`)
 const hostGeneration = (): string => {
-  const existing = Reflect.get(globalThis, HOST_GENERATION_KEY)
-  if (typeof existing === "string") return existing
-  const minted = randomUUID()
-  Reflect.set(globalThis, HOST_GENERATION_KEY, minted)
-  return minted
+  const current = Reflect.get(globalThis, HOST_GENERATION_KEY)
+  const legacy = Reflect.get(globalThis, LEGACY_HOST_GENERATION_KEY)
+  const resolved =
+    typeof current === "string" && current !== ""
+      ? current
+      : typeof legacy === "string" && legacy !== ""
+        ? legacy
+        : randomUUID()
+  if (current !== resolved) Reflect.set(globalThis, HOST_GENERATION_KEY, resolved)
+  if (legacy !== resolved) Reflect.set(globalThis, LEGACY_HOST_GENERATION_KEY, resolved)
+  return resolved
 }
 
 export const createProcessOwnership = (ports: ProcessOwnershipPorts = {}): ProcessOwnership => {

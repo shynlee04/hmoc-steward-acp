@@ -2,6 +2,8 @@ import { createHash } from "node:crypto"
 import type { SettingsFacet } from "../../continuation-provenance"
 import {
   asRecord,
+  isFoldableKind,
+  isGoalReminder,
   isUnknownArray,
   parsePendingInputs,
   type ConsumedRoleMarker,
@@ -17,6 +19,8 @@ import {
 export const consumedStamp = (input: {
   readonly rows: readonly ConsumedRow[]
   readonly system?: readonly WireSystemProjection[]
+  readonly goalReminder?: string
+  readonly goalReminderSlot?: 0 | 1
   readonly evidence?: ConsumedStampEvidence
   readonly role: ConsumedRoleMarker
   readonly folded?: readonly FoldedInput[] | "invalid"
@@ -25,6 +29,10 @@ export const consumedStamp = (input: {
   v: 1,
   rows: input.rows,
   system: input.system ?? [],
+  ...(input.goalReminder === undefined ? {} : {
+    goalReminder: input.goalReminder,
+    ...(input.goalReminderSlot === undefined ? {} : { goalReminderSlot: input.goalReminderSlot }),
+  }),
   ...(input.evidence === undefined ? {} : { evidence: input.evidence }),
   role: input.role,
   ...(input.folded === undefined ? {} : { folded: input.folded }),
@@ -45,13 +53,17 @@ export const readConsumedStamp = (raw: unknown): ConsumedStampRead => {
     const row = asRecord(item)
     const kind = row?.kind
     if (row === undefined || typeof row.id !== "string" || row.id === "" || typeof row.text !== "string") return { kind: "invalid" }
-    if (kind !== "user" && kind !== "skill" && kind !== "synthetic" && kind !== "foreign-notice" && kind !== "other" && kind !== "unknown") {
+    if (!isFoldableKind(kind) && kind !== "skill" && kind !== "foreign-notice" && kind !== "other" && kind !== "unknown") {
       return { kind: "invalid" }
     }
     const rowName = row.name
     if (rowName !== undefined && (kind !== "skill" || typeof rowName !== "string")) return { kind: "invalid" }
     const rowWire = row.wire
     if (rowWire !== undefined && typeof rowWire !== "string") return { kind: "invalid" }
+    const rowWireRole = row.wireRole
+    if (rowWireRole !== undefined && (kind !== "other" || (rowWireRole !== "user" && rowWireRole !== "non-user"))) {
+      return { kind: "invalid" }
+    }
     let unmodeledMedia: readonly UnmodeledMedia[] | undefined
     if (row.unmodeledMedia !== undefined) {
       if (!isUnknownArray(row.unmodeledMedia)) return { kind: "invalid" }
@@ -75,6 +87,7 @@ export const readConsumedStamp = (raw: unknown): ConsumedStampRead => {
       kind,
       text: row.text,
       ...(rowWire === undefined ? {} : { wire: rowWire }),
+      ...(kind === "other" && (rowWireRole === "user" || rowWireRole === "non-user") ? { wireRole: rowWireRole } : {}),
       ...(unmodeledMedia === undefined ? {} : { unmodeledMedia }),
       ...(kind === "skill" && typeof rowName === "string" ? { name: rowName } : {}),
     })
@@ -87,6 +100,12 @@ export const readConsumedStamp = (raw: unknown): ConsumedStampRead => {
       if (entry === undefined || typeof entry.text !== "string") return { kind: "invalid" }
       system.push({ text: entry.text })
     }
+  }
+  const goalReminder = record.goalReminder
+  if (goalReminder !== undefined && (typeof goalReminder !== "string" || !isGoalReminder(goalReminder))) return { kind: "invalid" }
+  const goalReminderSlot = record.goalReminderSlot
+  if (goalReminderSlot !== undefined && (goalReminder === undefined || (goalReminderSlot !== 0 && goalReminderSlot !== 1))) {
+    return { kind: "invalid" }
   }
   const evidence = record.evidence
   if (evidence !== undefined && evidence !== "verified" && evidence !== "unverified") return { kind: "invalid" }
@@ -116,8 +135,9 @@ export const readConsumedStamp = (raw: unknown): ConsumedStampRead => {
         const entry = asRecord(item)
         if (
           entry === undefined || typeof entry.id !== "string" || entry.id === "" ||
-          (entry.kind !== "user" && entry.kind !== "assistant" && entry.kind !== "compaction" &&
-            entry.kind !== "skill" && entry.kind !== "shell" && entry.kind !== "foreign-subagent") ||
+          (entry.kind !== "user" && entry.kind !== "goal" && entry.kind !== "assistant" && entry.kind !== "compaction" &&
+            entry.kind !== "skill" && entry.kind !== "shell" && entry.kind !== "foreign-subagent" &&
+            entry.kind !== "host-context") ||
           typeof entry.text !== "string"
         ) return { kind: "invalid" }
         projected.push({ id: entry.id, kind: entry.kind, text: entry.text })
@@ -131,6 +151,10 @@ export const readConsumedStamp = (raw: unknown): ConsumedStampRead => {
       v: 1,
       rows,
       system,
+      ...(goalReminder === undefined ? {} : {
+        goalReminder,
+        ...(goalReminderSlot === 0 || goalReminderSlot === 1 ? { goalReminderSlot } : {}),
+      }),
       ...(evidence === undefined ? {} : { evidence }),
       role: { agent: role.agent, system: role.system, updates },
       ...(folded === undefined ? {} : { folded }),

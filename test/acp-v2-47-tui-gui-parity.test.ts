@@ -1,10 +1,8 @@
-import { afterAll, afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { createRequire } from "node:module"
+import { afterEach, describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { testRender, useRenderer } from "@opentui/solid"
-import { buildGuiBundle } from "../scripts/build-npm"
 import { createProductionUpdatePort, registerStewardProviderRpc, type StewardProviderRpcDeps } from "../src/delegation/provider-rpc"
 import { setupDelegation } from "../src/delegation/server"
 import { antigravityProfile } from "../src/harness-antigravity"
@@ -25,6 +23,7 @@ import { frame, tick, untilFrame } from "./support/drive"
 import { FAKE_BIN } from "./support/engine"
 import { createMemorySecretStore } from "./support/memory-secret-store"
 import { hostStorage, pluginHostDouble } from "./support/plugin-host"
+import { findNode, mountPsychoscriptGui, nodeText } from "./support/psychoscript-gui"
 
 const ROOT = join(import.meta.dir, "..")
 
@@ -84,407 +83,6 @@ const invokeRpc = async (
     },
   })
   return await validateStandard(spec.output, rawOutput, `${method}.output`)
-}
-
-const guiTempDirs: string[] = []
-const buildFreshGuiBundle = async (): Promise<string> => {
-  const outDir = mkdtempSync(join(tmpdir(), "steward-gui-acp47-"))
-  guiTempDirs.push(outDir)
-  return await buildGuiBundle({
-    rootDir: ROOT,
-    outdir: outDir,
-    naming: "gui-experimental.cjs",
-  })
-}
-
-const loadCjsBundleWithRequire = (
-  bundleSource: string,
-  customRequire: (id: string) => unknown,
-): { exports: unknown } => {
-  const loadDir = mkdtempSync(join(tmpdir(), "steward-gui-load47-"))
-  try {
-    const wrapperPath = join(loadDir, "load-gui.cjs")
-    writeFileSync(wrapperPath, `module.exports = function(exports, require, module) {\n${bundleSource}\n};\n`, "utf8")
-    const load: unknown = createRequire(wrapperPath)(wrapperPath)
-    if (typeof load !== "function") throw new Error("GUI bundle loader is not callable")
-    const cjsMod: { exports: unknown } = { exports: {} }
-    Reflect.apply(load, undefined, [cjsMod.exports, customRequire, cjsMod])
-    return cjsMod
-  } finally {
-    rmSync(loadDir, { recursive: true, force: true })
-  }
-}
-
-interface LiveGuiButton {
-  readonly text: string
-  readonly getText: () => string
-  readonly isDisabled: () => boolean
-  readonly onClick?: () => void
-}
-interface LiveGuiIconButton {
-  readonly label: string
-  readonly isPressed: () => boolean
-  readonly onClick?: () => void
-}
-interface LiveGuiSelect {
-  readonly label: string
-  readonly getValue: () => unknown
-  readonly getOptions: () => ReadonlyArray<{ readonly value: unknown; readonly label: string }>
-  readonly onChange?: (value: unknown) => void
-}
-interface LiveGuiTextInput {
-  readonly label: string
-  readonly getValue: () => string
-  readonly getType: () => string
-  readonly onInput?: (value: string) => void
-  readonly onSubmit?: () => void
-}
-
-interface MockDomNode {
-  tag: string
-  text?: string
-  children: MockDomNode[]
-  parent?: MockDomNode
-  $$click?: (ev?: { stopPropagation?: () => void }) => void
-  readonly firstChild: MockDomNode | null
-  readonly nextSibling: MockDomNode | null
-}
-
-const mountGuiPage = async (options: {
-  readonly rpcClient: Record<string, unknown>
-  readonly projects?: ReadonlyArray<{ readonly id: string; readonly canonical: string; readonly name: string }>
-  readonly target?: string
-  readonly cleanups: Array<() => void>
-}) => {
-  const localRequire = createRequire(import.meta.url)
-  const clientSolid: Record<string, unknown> = localRequire(join(ROOT, "node_modules", "solid-js", "dist", "solid.cjs"))
-  const createRootFn = Reflect.get(clientSolid, "createRoot")
-  const createSignalFn = Reflect.get(clientSolid, "createSignal")
-  const createRenderEffectFn = Reflect.get(clientSolid, "createRenderEffect")
-  const createMemoFn = Reflect.get(clientSolid, "createMemo")
-  const untrackFn = Reflect.get(clientSolid, "untrack")
-  const onCleanupFn = Reflect.get(clientSolid, "onCleanup")
-
-  const buttons = new Map<string, LiveGuiButton>()
-  const iconButtons = new Map<string, LiveGuiIconButton>()
-  const selects = new Map<string, LiveGuiSelect>()
-  const textInputs = new Map<string, LiveGuiTextInput>()
-  const textChunks: string[] = []
-  const allNodes: MockDomNode[] = []
-  const addedEntries: Array<{ readonly key: unknown; readonly entry: Record<string, unknown> }> = []
-
-  const flattenText = (node: unknown): string => {
-    if (node === null || node === undefined || typeof node === "boolean") return ""
-    if (typeof node === "string" || typeof node === "number") return String(node)
-    if (Array.isArray(node)) return node.map(flattenText).join(" ")
-    if (typeof node === "function") return flattenText(Reflect.apply(node, undefined, []))
-    if (typeof node === "object" && "children" in node) return flattenText(Reflect.get(node, "children"))
-    return ""
-  }
-
-  const registerControl = <V>(map: Map<string, V>, key: string, entry: V): void => {
-    map.set(key, entry)
-    if (typeof onCleanupFn === "function") {
-      Reflect.apply(onCleanupFn, undefined, [() => { if (map.get(key) === entry) map.delete(key) }])
-    }
-  }
-
-  const makeDomNode = (tag: string, text?: string): MockDomNode => {
-    const node: MockDomNode = {
-      tag,
-      ...(text === undefined ? {} : { text }),
-      children: [],
-      get firstChild() { return this.children[0] ?? null },
-      get nextSibling() {
-        if (!this.parent) return null
-        const idx = this.parent.children.indexOf(this)
-        return idx >= 0 ? (this.parent.children[idx + 1] ?? null) : null
-      },
-    }
-    allNodes.push(node)
-    return node
-  }
-
-  const parseHtmlTemplate = (html: string): MockDomNode => {
-    const root = makeDomNode("fragment")
-    const stack: MockDomNode[] = [root]
-    const tokenRe = /(<\/?[a-zA-Z0-9-]+(?:\s+(?:"[^"]*"|'[^']*'|[^>"'])*)?>)|([^<]+)/g
-    let match: RegExpExecArray | null
-    while ((match = tokenRe.exec(html)) !== null) {
-      const tagToken = match[1]
-      const textToken = match[2]
-      const current = stack[stack.length - 1]!
-      if (textToken !== undefined) {
-        const t = makeDomNode("#text", textToken)
-        t.parent = current
-        current.children.push(t)
-        textChunks.push(textToken)
-      } else if (tagToken !== undefined) {
-        if (tagToken.startsWith("</")) {
-          if (stack.length > 1) stack.pop()
-        } else {
-          const el = makeDomNode(tagToken.slice(1).split(/[\s/>]/)[0] ?? "div")
-          el.parent = current
-          current.children.push(el)
-          if (!tagToken.endsWith("/>")) stack.push(el)
-        }
-      }
-    }
-    return root.children[0] ?? root
-  }
-
-  const cloneDomTree = (src: MockDomNode): MockDomNode => {
-    const copy = makeDomNode(src.tag, src.text)
-    for (const child of src.children) {
-      const c = cloneDomTree(child)
-      c.parent = copy
-      copy.children.push(c)
-    }
-    return copy
-  }
-
-  const nodeText = (node: MockDomNode): string =>
-    node.text !== undefined ? node.text : node.children.map(nodeText).join(" ")
-
-  const isMockDomNode = (v: unknown): v is MockDomNode =>
-    typeof v === "object" && v !== null && "tag" in v && "children" in v && Array.isArray(Reflect.get(v, "children"))
-
-  const mountReactiveValue = (parent: MockDomNode | undefined, value: unknown): void => {
-    if (value === null || value === undefined || typeof value === "boolean") return
-    if (typeof value === "string" || typeof value === "number") {
-      const text = String(value)
-      textChunks.push(text)
-      if (parent) {
-        const tn = makeDomNode("#text", text)
-        tn.parent = parent
-        parent.children.push(tn)
-      }
-      return
-    }
-    if (typeof value === "function" && typeof createRenderEffectFn === "function") {
-      Reflect.apply(createRenderEffectFn, undefined, [() => { mountReactiveValue(parent, Reflect.apply(value, undefined, [])) }])
-      return
-    }
-    if (Array.isArray(value)) {
-      for (const item of value) mountReactiveValue(parent, item)
-      return
-    }
-    if (isMockDomNode(value) && parent && !parent.children.includes(value)) {
-      value.parent = parent
-      parent.children.push(value)
-    }
-  }
-
-  const solidWebMock = {
-    template: (html: string) => { const bp = parseHtmlTemplate(html); return () => cloneDomTree(bp) },
-    createComponent: (comp: (p: Record<string, unknown>) => unknown, props: Record<string, unknown>) =>
-      typeof untrackFn === "function" ? Reflect.apply(untrackFn, undefined, [() => comp(props)]) : comp(props),
-    insert: (parent: MockDomNode, accessor: unknown) => { mountReactiveValue(parent, accessor) },
-    memo: (fn: () => unknown) => typeof createMemoFn === "function" ? Reflect.apply(createMemoFn, undefined, [fn]) : fn,
-    effect: (fn: (prev: unknown) => unknown, init?: unknown) => {
-      if (typeof createRenderEffectFn === "function") Reflect.apply(createRenderEffectFn, undefined, [fn, init])
-    },
-    setStyleProperty: () => {},
-    setAttribute: () => {},
-    className: () => {},
-    delegateEvents: () => {},
-    addEventListener: () => {},
-  }
-
-  const uiMock = {
-    SettingsLayout: (p: Record<string, unknown>) => [p["actions"], p["children"]],
-    SettingsSection: (p: Record<string, unknown>) => [p["title"], p["children"], p["footer"]],
-    SettingsRow: (p: Record<string, unknown>) => [p["title"], p["description"], p["children"]],
-    Select: (p: Record<string, unknown>) => {
-      const label = String(p["label"] ?? "")
-      const onChange = typeof p["onChange"] === "function" ? p["onChange"] : undefined
-      registerControl(selects, label, {
-        label,
-        getValue: () => p["value"],
-        getOptions: () => {
-          const raw = p["options"]
-          const out: Array<{ readonly value: unknown; readonly label: string }> = []
-          if (Array.isArray(raw)) {
-            for (const item of raw) {
-              if (typeof item === "object" && item !== null) {
-                out.push({ value: Reflect.get(item, "value"), label: String(Reflect.get(item, "label") ?? "") })
-              }
-            }
-          }
-          return out
-        },
-        onChange: onChange ? (v) => Reflect.apply(onChange, undefined, [v]) : undefined,
-      })
-      return null
-    },
-    Button: (p: Record<string, unknown>) => {
-      const text = flattenText(p["children"]).trim()
-      const onClick = typeof p["onClick"] === "function" ? p["onClick"] : undefined
-      registerControl(buttons, text, {
-        text,
-        getText: () => flattenText(p["children"]).trim(),
-        isDisabled: () => Boolean(p["disabled"]),
-        onClick: onClick ? () => Reflect.apply(onClick, undefined, []) : undefined,
-      })
-      return p["children"]
-    },
-    IconButton: (p: Record<string, unknown>) => {
-      const label = String(p["label"] ?? "")
-      const onClick = typeof p["onClick"] === "function" ? p["onClick"] : undefined
-      registerControl(iconButtons, label, {
-        label,
-        isPressed: () => Boolean(p["pressed"]),
-        onClick: onClick ? () => Reflect.apply(onClick, undefined, []) : undefined,
-      })
-      return null
-    },
-    Switch: () => null,
-    TextInput: (p: Record<string, unknown>) => {
-      const label = String(p["label"] ?? "")
-      const onInput = typeof p["onInput"] === "function" ? p["onInput"] : undefined
-      const onSubmit = typeof p["onSubmit"] === "function" ? p["onSubmit"] : undefined
-      registerControl(textInputs, label, {
-        label,
-        getValue: () => String(p["value"] ?? ""),
-        getType: () => String(p["type"] ?? "text"),
-        onInput: onInput ? (v) => Reflect.apply(onInput, undefined, [v]) : undefined,
-        onSubmit: onSubmit ? () => Reflect.apply(onSubmit, undefined, []) : undefined,
-      })
-      return null
-    },
-    Loader: () => null,
-    Icon: () => null,
-    Tooltip: (p: Record<string, unknown>) => p["children"],
-  }
-
-  const serverRef = {
-    id: "srv_local",
-    name: "Local OpenCode",
-    url: "http://127.0.0.1:4096",
-    local: true,
-    builtin: true,
-    compatible: true,
-    connected: true,
-    data: {
-      project: {
-        list: () => (options.projects ?? []).map((proj) => ({
-          id: proj.id, canonical: proj.canonical, name: proj.name, time: { created: 0, updated: 0 }, sandboxes: [],
-        })),
-      },
-    },
-    client: {
-      rpc: (def: { readonly id: string }) => {
-        expect(def.id).toBe(STEWARD_PROVIDER_RPC.id)
-        return options.rpcClient
-      },
-    },
-  }
-
-  const guiCtx: Record<string, unknown> = {
-    id: "hivemind-steward-oc-devin",
-    add: (key: unknown, entry: Record<string, unknown> | string) => {
-      addedEntries.push({ key, entry: typeof entry === "string" ? { css: entry } : entry })
-      return () => {}
-    },
-    layout: { settings: () => {} },
-    toast: { show: () => ({ update: () => {}, close: () => {} }) },
-    system: { openExternal: () => {}, copy: async () => {} },
-    ui: uiMock,
-    servers: { list: () => [serverRef.id], get: (id: string) => (id === serverRef.id ? serverRef : undefined) },
-  }
-
-  const bundlePath = await buildFreshGuiBundle()
-  const bundleSource = readFileSync(bundlePath, "utf8")
-  const cjsMod = loadCjsBundleWithRequire(bundleSource, (id) => {
-    if (id === "solid-js") return clientSolid
-    if (id === "solid-js/web") return solidWebMock
-    if (id === "@opencode/plugin/gui") {
-      return {
-        SettingsPage: { id: "settings-page" },
-        Style: { id: "style" },
-        Command: { id: "command" },
-        Plugin: { define: (def: Record<string, unknown>) => def },
-      }
-    }
-    if (id === "@opencode/plugin/rpc") return { Rpc: { define: (def: Record<string, unknown>) => def } }
-    throw new Error(`Unexpected external: ${id}`)
-  })
-  const loaded = cjsMod.exports
-  const pluginObj = isRecord(loaded) && "default" in loaded ? loaded["default"] : loaded
-  const setupFn = isRecord(pluginObj) ? pluginObj["setup"] : undefined
-  expect(typeof setupFn).toBe("function")
-  if (typeof setupFn === "function") await Reflect.apply(setupFn, pluginObj, [guiCtx])
-
-  const pageEntry = addedEntries.find((item) => item.entry["id"] === "steward-acp-harnesses")?.entry
-  expect(pageEntry).toBeDefined()
-  const renderFn = pageEntry!["render"]
-  expect(typeof renderFn).toBe("function")
-
-  let disposeRoot: (() => void) | undefined
-  let setTarget: (next: string | undefined) => void = () => {}
-  if (typeof createRootFn === "function" && typeof renderFn === "function") {
-    Reflect.apply(createRootFn, undefined, [
-      (d: () => void) => {
-        disposeRoot = d
-        options.cleanups.push(d)
-        let getTarget: () => string | undefined = () => options.target
-        if (typeof createSignalFn === "function") {
-          const pair: unknown = Reflect.apply(createSignalFn, undefined, [options.target])
-          if (Array.isArray(pair) && typeof pair[0] === "function" && typeof pair[1] === "function") {
-            const read = pair[0]
-            const write = pair[1]
-            getTarget = () => {
-              const value: unknown = Reflect.apply(read, undefined, [])
-              return typeof value === "string" ? value : undefined
-            }
-            setTarget = (next) => {
-              Reflect.apply(write, undefined, [() => next])
-            }
-          }
-        }
-        const renderInput = {
-          get target() {
-            return getTarget()
-          },
-        }
-        const tree = Reflect.apply(renderFn, pageEntry, [renderInput])
-        mountReactiveValue(makeDomNode("root"), tree)
-      },
-    ])
-  }
-
-  const flush = async (ms = 25) => { await new Promise((r) => setTimeout(r, ms)) }
-  await flush(45)
-
-  const findClickableCard = (name: string): (() => void) | undefined => {
-    for (let i = allNodes.length - 1; i >= 0; i -= 1) {
-      const node = allNodes[i]!
-      if (typeof node.$$click === "function" && nodeText(node).includes(name)) {
-        return () => node.$$click?.({ stopPropagation: () => {} })
-      }
-    }
-    return undefined
-  }
-
-  const findButton = (label: string): LiveGuiButton | undefined => {
-    for (const btn of buttons.values()) {
-      if (btn.getText() === label) return btn
-    }
-    return undefined
-  }
-
-  return {
-    buttons,
-    findButton,
-    iconButtons,
-    selects,
-    textInputs,
-    textChunks,
-    findClickableCard,
-    setTarget,
-    flush,
-    dispose: () => { disposeRoot?.() },
-  }
 }
 
 const makeProvidersFixture = (): ProviderSummaryView[] => [
@@ -560,12 +158,6 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
   afterEach(() => {
     while (cleanups.length > 0) cleanups.pop()?.()
     for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
-  })
-
-  afterAll(() => {
-    for (const dir of guiTempDirs.splice(0)) {
-      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
-    }
   })
 
   test("1. Unwired capability flags (B-05): default server.ts reports all unwired; wired registry/manifest reports truthful per-harness flags", async () => {
@@ -822,39 +414,37 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
       rendered.renderer.destroy()
     }
 
-    // GUI check: select Claude Agent ACP (updateState: available + open-source)
+    // Psychoscript GUI check: unwired capabilities hide Add harness / Update / From source and fail closed.
     const guiCalls: Array<{ readonly method: string; readonly input: unknown }> = []
-    const guiUnwiredRpc = {
-      ...unwiredRpc,
-      "providers.checkUpdates": async (input: unknown) => {
-        guiCalls.push({ method: "providers.checkUpdates", input })
-        return { checkedAt: "2026-12-13T12:00:00Z", updates: {} }
+    const gui = mountPsychoscriptGui({
+      rpc: {
+        ...unwiredRpc,
+        "providers.checkUpdates": async (input: unknown) => {
+          guiCalls.push({ method: "providers.checkUpdates", input })
+          return { checkedAt: "2026-12-13T12:00:00Z", updates: {} }
+        },
+        "providers.update": async (input: unknown) => {
+          guiCalls.push({ method: "providers.update", input })
+          throw new Error("CS-SEC-03: must never be called")
+        },
+        "providers.add": async (input: unknown) => {
+          guiCalls.push({ method: "providers.add", input })
+          throw new Error("CS-SEC-03: must never be called")
+        },
       },
-      "providers.update": async (input: unknown) => {
-        guiCalls.push({ method: "providers.update", input })
-        throw new Error("CS-SEC-03: must never be called")
-      },
-      "providers.add": async (input: unknown) => {
-        guiCalls.push({ method: "providers.add", input })
-        throw new Error("CS-SEC-03: must never be called")
-      },
-    }
-    const gui = await mountGuiPage({ rpcClient: guiUnwiredRpc, target: "claude-acp", cleanups })
-    try {
-      expect(gui.iconButtons.has("Add harness")).toBe(false)
-      expect(gui.buttons.has("Add harness")).toBe(false)
-      expect(gui.buttons.has("Update")).toBe(false)
-      expect(gui.buttons.has("From source")).toBe(false)
-      expect(gui.buttons.has("Check updates")).toBe(true)
-      expect(gui.buttons.has("Check")).toBe(true)
-      gui.buttons.get("Check")?.onClick?.()
-      await gui.flush(30)
-      expect(guiCalls.some((c) => c.method === "providers.checkUpdates")).toBe(true)
-      expect(guiCalls.some((c) => c.method === "providers.update")).toBe(false)
-      expect(guiCalls.some((c) => c.method === "providers.add")).toBe(false)
-    } finally {
-      gui.dispose()
-    }
+    })
+    gui.render("claude-acp")
+    await gui.flush()
+    const guiRoot = gui.render("claude-acp")
+    expect(findNode(guiRoot, (node) => node.type === "button" && node.props["text"] === "Add harness")).toBeUndefined()
+    expect(findNode(guiRoot, (node) => node.type === "button" && node.props["text"] === "Update")).toBeUndefined()
+    expect(findNode(guiRoot, (node) => node.type === "button" && node.props["text"] === "From source")).toBeUndefined()
+    expect(findNode(guiRoot, (node) => node.type === "button" && node.props["text"] === "Check updates")).toBeDefined()
+    await gui.press(guiRoot, "Check updates")
+    await gui.flush()
+    expect(guiCalls.some((c) => c.method === "providers.checkUpdates")).toBe(true)
+    expect(guiCalls.some((c) => c.method === "providers.update")).toBe(false)
+    expect(guiCalls.some((c) => c.method === "providers.add")).toBe(false)
   })
 
   test("2. TUI Antigravity auth UX prompts for label + isolation, offers external CLI option, and renders PendingTuiAuth.copyCommand explicitly", async () => {
@@ -969,7 +559,7 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
     }
   })
 
-  test("3. Desktop GUI parity: props.target deep-linking, env draft reset on scopeKey change, Sign-Out confirmation, and renaming non-active local accounts", async () => {
+  test("3. Desktop Psychoscript GUI parity: props.target deep-linking, /connect guards, and renaming non-active local accounts", async () => {
     const rpcCalls: Array<{ readonly method: string; readonly input: unknown }> = []
     const providers = makeProvidersFixture()
     const mockRpc = {
@@ -982,139 +572,68 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
           capabilities: { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false },
         }
       },
-      "providers.auth.renameAccount": async (input: { readonly harnessId: string; readonly accountId: string; readonly label: string }) => {
+      "providers.auth.renameAccount": async (input: unknown) => {
         rpcCalls.push({ method: "providers.auth.renameAccount", input })
-        const idx = providers.findIndex((entry) => entry.harnessId === input.harnessId)
-        const p = providers[idx]!
-        const target = p.accounts.find((a) => a.accountId === input.accountId)!
-        const renamed = { ...target, label: input.label }
-        providers[idx] = { ...p, accounts: p.accounts.map((a) => (a.accountId === input.accountId ? renamed : a)) }
-        return { harnessId: input.harnessId, account: renamed }
+        return { harnessId: "antigravity", account: { accountId: "acc_local", label: "Bob Secondary Local", active: false, recordedAt: "2026-12-10T00:00:00Z", ownership: "steward-local" } }
       },
-      "providers.auth.logout": async (input: { readonly harnessId: string; readonly accountId?: string }) => {
+      "providers.auth.logout": async (input: unknown) => {
         rpcCalls.push({ method: "providers.auth.logout", input })
-        const idx = providers.findIndex((entry) => entry.harnessId === input.harnessId)
-        const p = providers[idx]!
-        providers[idx] = { ...p, accounts: p.accounts.filter((a) => a.accountId !== input.accountId) }
-        return { harnessId: input.harnessId, signedOut: true }
+        return { harnessId: "antigravity", signedOut: true }
       },
       "providers.permissions.listDenies": async () => ({ denies: [] }),
-      events: { on: () => () => {} },
     }
+    const gui = mountPsychoscriptGui({ rpc: mockRpc })
+    gui.render("github-copilot-acp")
+    await gui.flush()
 
-    // 3a. Deep-link by providerId ("github-copilot-acp" -> selects GitHub Copilot!)
-    const targetGui = await mountGuiPage({
-      rpcClient: mockRpc,
-      target: "github-copilot-acp",
-      cleanups,
+    // 3a. Deep-link by providerId ("github-copilot-acp" -> selects GitHub Copilot).
+    const copilotRoot = gui.render("github-copilot-acp")
+    expect(nodeText(copilotRoot)).toContain("GitHub Copilot")
+    expect(findNode(copilotRoot, (node) => node.type === "select" && node.props["label"] === "Runtime variant")).toBeDefined()
+
+    // 3b. Deep-link by harnessId ("devin"), manual switch, and re-navigation after target clears.
+    const devinRoot = gui.render("devin")
+    expect(nodeText(devinRoot)).toContain("Devin")
+    expect(nodeText(devinRoot)).not.toContain("Accounts (2)")
+    await gui.press(devinRoot, "Antigravity")
+    await gui.flush()
+    const antigravityRoot = gui.render(undefined)
+    expect(nodeText(antigravityRoot)).toContain("Accounts (2)")
+    expect(nodeText(antigravityRoot)).toContain("Managed via OpenCode /connect")
+    expect(findNode(antigravityRoot, (node) => node.type === "button" && node.props["text"] === "Rename alice@connect.example")).toBeUndefined()
+    expect(findNode(antigravityRoot, (node) => node.type === "button" && node.props["text"] === "Sign out")).toBeUndefined()
+    expect(nodeText(gui.render("devin"))).not.toContain("Accounts (2)")
+
+    // 3c. Rename non-active Steward-local account and sign out its exact accountId.
+    await gui.press(antigravityRoot, "Antigravity")
+    await gui.flush()
+    await gui.press(gui.render(undefined), "Rename bob@local.example")
+    const renameRoot = gui.render(undefined)
+    gui.setField(renameRoot, "Account label", "Bob Secondary Local")
+    await gui.press(renameRoot, "Save name")
+    await gui.flush()
+    expect(rpcCalls).toContainEqual({
+      method: "providers.auth.renameAccount",
+      input: { harnessId: "antigravity", accountId: "acc_local", label: "Bob Secondary Local" },
     })
-    try {
-      expect(targetGui.selects.has("Runtime variant")).toBe(true)
-      expect(targetGui.textChunks.join(" ")).toContain("GitHub Copilot")
-    } finally {
-      targetGui.dispose()
-    }
-
-    // 3a-ii. Reactive props.target re-navigation: devin -> user clicks Antigravity -> undefined -> devin selects Devin again!
-    const renavGui = await mountGuiPage({
-      rpcClient: mockRpc,
-      target: "devin",
-      cleanups,
+    const signOutRoot = gui.render(undefined)
+    await gui.press(signOutRoot, "Sign out bob@local.example")
+    await gui.flush()
+    expect(rpcCalls.some((call) => call.method === "providers.auth.logout")).toBe(false)
+    const confirmSignOutRoot = gui.render(undefined)
+    expect(findNode(confirmSignOutRoot, (node) => node.type === "button" && node.props["text"] === "Confirm sign out")).toBeDefined()
+    expect(findNode(confirmSignOutRoot, (node) => node.type === "button" && node.props["text"] === "Cancel")).toBeDefined()
+    await gui.press(confirmSignOutRoot, "Cancel")
+    await gui.flush()
+    expect(rpcCalls.some((call) => call.method === "providers.auth.logout")).toBe(false)
+    await gui.press(gui.render(undefined), "Sign out bob@local.example")
+    await gui.flush()
+    await gui.press(gui.render(undefined), "Confirm sign out")
+    await gui.flush()
+    expect(rpcCalls).toContainEqual({
+      method: "providers.auth.logout",
+      input: { harnessId: "antigravity", accountId: "acc_local" },
     })
-    try {
-      expect(renavGui.selects.has("Active account")).toBe(false)
-      expect(renavGui.textInputs.get("Binary path")?.getValue()).toBe("")
-
-      renavGui.findClickableCard("Antigravity")?.()
-      await renavGui.flush(25)
-      expect(renavGui.selects.has("Active account")).toBe(true)
-      expect(renavGui.textInputs.get("Binary path")?.getValue()).toBe("/usr/local/bin/agy")
-
-      renavGui.setTarget(undefined)
-      await renavGui.flush(20)
-      expect(renavGui.selects.has("Active account")).toBe(true)
-
-      renavGui.setTarget("devin")
-      await renavGui.flush(20)
-      expect(renavGui.selects.has("Active account")).toBe(false)
-      expect(renavGui.textInputs.get("Binary path")?.getValue()).toBe("")
-    } finally {
-      renavGui.dispose()
-    }
-
-    // 3b. Env draft reset on scopeKey change (including newSecret) + Sign-Out confirmation + non-active local account rename
-    const gui = await mountGuiPage({
-      rpcClient: mockRpc,
-      projects: [{ id: "proj_a", canonical: "/tmp/gui-proj-a", name: "Proj A" }],
-      cleanups,
-    })
-    try {
-      // Env draft open + populated + secret toggled -> switching Project scope MUST reset env draft & newSecret!
-      gui.buttons.get("Add variable")?.onClick?.()
-      await gui.flush(20)
-      gui.textInputs.get("Variable name")?.onInput?.("STALE_DRAFT_KEY")
-      gui.textInputs.get("Variable value")?.onInput?.("stale-value")
-      gui.iconButtons.get("Toggle secret storage")?.onClick?.()
-      await gui.flush(15)
-      expect(gui.textInputs.get("Variable name")?.getValue()).toBe("STALE_DRAFT_KEY")
-      expect(gui.iconButtons.get("Toggle secret storage")?.isPressed()).toBe(true)
-      expect(gui.textInputs.get("Variable value")?.getType()).toBe("password")
-
-      gui.selects.get("Project scope")?.onChange?.("/tmp/gui-proj-a")
-      await gui.flush(40)
-      expect(gui.textInputs.get("Variable name")).toBeUndefined()
-      gui.buttons.get("Add variable")?.onClick?.()
-      await gui.flush(20)
-      expect(gui.textInputs.get("Variable name")?.getValue()).toBe("")
-      expect(gui.textInputs.get("Variable value")?.getValue()).toBe("")
-      expect(gui.iconButtons.get("Toggle secret storage")?.isPressed()).toBe(false)
-      expect(gui.textInputs.get("Variable value")?.getType()).toBe("text")
-
-      // Rename non-active Steward-local account ("bob@local.example") without switching away from active /connect account!
-      const renameNonActiveBtn = gui.buttons.get("Rename bob@local.example")
-      expect(renameNonActiveBtn).toBeDefined()
-      renameNonActiveBtn!.onClick?.()
-      await gui.flush(20)
-      const labelInput = gui.textInputs.get("Account label")
-      expect(labelInput).toBeDefined()
-      expect(labelInput!.getValue()).toBe("bob@local.example")
-      labelInput!.onInput?.("Bob Secondary Local")
-      await gui.flush(10)
-      gui.buttons.get("Save name")?.onClick?.()
-      await gui.flush(30)
-      expect(rpcCalls).toContainEqual({
-        method: "providers.auth.renameAccount",
-        input: { harnessId: "antigravity", accountId: "acc_local", label: "Bob Secondary Local" },
-      })
-
-      // Sign-Out confirmation parity: first click MUST NOT call providers.auth.logout!
-      const signOutNonActiveBtn = gui.buttons.get("Sign out Bob Secondary Local")
-      expect(signOutNonActiveBtn).toBeDefined()
-      signOutNonActiveBtn!.onClick?.()
-      await gui.flush(25)
-      expect(rpcCalls.some((c) => c.method === "providers.auth.logout")).toBe(false)
-      expect(gui.buttons.has("Confirm sign out")).toBe(true)
-
-      // Switching harness resets pending Sign-Out confirmation.
-      gui.findClickableCard("Devin")?.()
-      await gui.flush(25)
-      expect(gui.buttons.has("Confirm sign out")).toBe(false)
-
-      // Back to Antigravity: click Sign out Bob Secondary Local -> Confirm sign out -> calls logout with exact accountId.
-      gui.findClickableCard("Antigravity")?.()
-      await gui.flush(25)
-      gui.buttons.get("Sign out Bob Secondary Local")?.onClick?.()
-      await gui.flush(20)
-      expect(rpcCalls.some((c) => c.method === "providers.auth.logout")).toBe(false)
-      gui.buttons.get("Confirm sign out")?.onClick?.()
-      await gui.flush(30)
-      expect(rpcCalls).toContainEqual({
-        method: "providers.auth.logout",
-        input: { harnessId: "antigravity", accountId: "acc_local" },
-      })
-    } finally {
-      gui.dispose()
-    }
   })
 
   test("4. Scoped granular deny listing: RPC, TUI, and GUI filter listDenies and clearAllDenies by selected Global vs Project scope", async () => {
@@ -1242,32 +761,29 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
       rendered.renderer.destroy()
     }
 
-    // GUI scope change filters denies and scopes Clear all denies button & RPC
+    // Psychoscript GUI scope change filters denies and scopes Clear all denies RPC.
     listDenyInputs.length = 0
     clearAllDenyInputs.length = 0
-    const gui = await mountGuiPage({
-      rpcClient: scopedMockRpc,
-      projects: [{ id: "pa", canonical: "/tmp/scope-a", name: "Scope A" }],
-      cleanups,
+    const gui = mountPsychoscriptGui({
+      rpc: scopedMockRpc,
+      routed: { directory: "/tmp/scope-a" },
+      sessions: [{ directory: "/tmp/scope-a" }],
     })
-    try {
-      expect(listDenyInputs.some((inp) => isRecord(inp["scope"]) && inp["scope"]["kind"] === "global")).toBe(true)
-      expect(gui.findButton("Clear all denies (all projects/accounts)")).toBeDefined()
-      gui.selects.get("Project scope")?.onChange?.("/tmp/scope-a")
-      await gui.flush(40)
-      expect(listDenyInputs.some((inp) => isRecord(inp["scope"]) && inp["scope"]["kind"] === "project" && inp["scope"]["directory"] === "/tmp/scope-a")).toBe(true)
-      const clearProjBtn = gui.findButton("Clear all denies (this project)")
-      expect(clearProjBtn).toBeDefined()
-      expect(gui.findButton("Clear all denies (all projects/accounts)")).toBeUndefined()
-      clearProjBtn!.onClick?.()
-      await gui.flush(30)
-      expect(clearAllDenyInputs).toContainEqual({
-        scope: { kind: "project", directory: "/tmp/scope-a" },
-        projectRoot: "/tmp/scope-a",
-        harnessId: "devin",
-      })
-    } finally {
-      gui.dispose()
-    }
+    gui.render()
+    await gui.flush()
+    let guiRoot = gui.render()
+    expect(listDenyInputs.some((inp) => isRecord(inp["scope"]) && inp["scope"]["kind"] === "global")).toBe(true)
+    expect(findNode(guiRoot, (node) => node.type === "button" && node.props["text"] === "Clear all denies")).toBeDefined()
+    await gui.changeSelect(guiRoot, "Project scope", "/tmp/scope-a")
+    await gui.flush()
+    guiRoot = gui.render()
+    expect(listDenyInputs.some((inp) => isRecord(inp["scope"]) && inp["scope"]["kind"] === "project" && inp["scope"]["directory"] === "/tmp/scope-a")).toBe(true)
+    await gui.press(guiRoot, "Clear all denies")
+    await gui.flush()
+    expect(clearAllDenyInputs).toContainEqual({
+      scope: { kind: "project", directory: "/tmp/scope-a" },
+      projectRoot: "/tmp/scope-a",
+      harnessId: "devin",
+    })
   })
 })

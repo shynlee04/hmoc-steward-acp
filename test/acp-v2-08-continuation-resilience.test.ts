@@ -271,7 +271,6 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
         const baseEnv: Record<string, string> = {
           FAKE_ACP_DIALECT: entry.profile.id,
           FAKE_ACP_CONFIG: configPath,
-          FAKE_ACP_NATIVE_POLICY: "1",
           ...(modelThinking === undefined ? {} : { FAKE_ACP_MODEL_THINKING: modelThinking }),
         }
 
@@ -377,7 +376,6 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
         env: {
           FAKE_ACP_DIALECT: "antigravity",
           FAKE_ACP_CONFIG: configPath,
-          FAKE_ACP_NATIVE_POLICY: "1",
           FAKE_ACP_LOG: wire1,
         },
         parentage: rootParentage,
@@ -406,7 +404,6 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
         env: {
           FAKE_ACP_DIALECT: "antigravity",
           FAKE_ACP_CONFIG: configPath,
-          FAKE_ACP_NATIVE_POLICY: "1",
           FAKE_ACP_REJECT_CONFIG: "model",
           FAKE_ACP_LOG: wireReject,
         },
@@ -465,7 +462,6 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
         env: {
           FAKE_ACP_DIALECT: "antigravity",
           FAKE_ACP_CONFIG: configPath,
-          FAKE_ACP_NATIVE_POLICY: "1",
           FAKE_ACP_LOG: wireUnadv,
         },
         parentage: rootParentage,

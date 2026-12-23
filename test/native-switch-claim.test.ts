@@ -108,7 +108,7 @@ const boot = async (opts?: { readonly options?: Record<string, unknown> }): Prom
   const toolHooks: Array<{ name: string; callback: (event: unknown) => unknown; options?: unknown }> = []
   const languages = new Map<string, NativeDelegationDriver>()
   const registration = { dispose: async () => { } }
-  const devinRow = { id: PROVIDER, name: "Devin (native delegation)", activation: "auto", package: nativeProviderPackage() }
+  const devinRow = { id: PROVIDER, name: "Devin", activation: "auto", package: nativeProviderPackage() }
   // The provider/agent editors record what native registration writes —
   // `devin` is seeded as our own prior generation (in-place refresh), the
   // sibling Provider arrives through `add`.

@@ -287,8 +287,8 @@ export const openScriptedV1Peer = async (options: ScriptedV1PeerOptions = {}): P
       name: "Session Mode",
       category: "mode",
       type: "select",
-      currentValue: "accept-edits",
-      options: [{ value: "accept-edits", name: "Code" }, { value: "plan", name: "Plan" }],
+      currentValue: "default",
+      options: [{ value: "default", name: "Default" }, { value: "plan", name: "Plan" }],
     },
     { id: "verbose", name: "Verbose", type: "boolean", currentValue: false },
   ]))

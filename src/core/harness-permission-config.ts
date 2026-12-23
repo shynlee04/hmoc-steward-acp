@@ -23,9 +23,16 @@ export interface HarnessPermissionsFacetConfig {
   readonly askingValue: string
 }
 
+export interface HarnessReadOnlyQaConfig {
+  readonly modes: readonly string[]
+  readonly coveredDenyClasses: readonly string[]
+  readonly requiresLiveModeVerification: true
+}
+
 export type HarnessAskingPosture =
   | {
     readonly kind: "mode"
+    readonly askingMode?: string
     readonly askingModes: readonly string[]
     readonly coveredAskClasses: readonly string[]
     readonly requiresLiveModeVerification: boolean
@@ -39,126 +46,57 @@ export type HarnessAskingPosture =
     readonly facet: HarnessPermissionsFacetConfig
     readonly coveredAskClasses: readonly string[]
   }
+  | {
+    readonly kind: "none"
+    readonly reason: "devin-acp-lacks-edit-asking-mode" | "edit-ask-without-asking-mode"
+    readonly readOnlyQa?: HarnessReadOnlyQaConfig
+  }
 
 export interface HarnessPermissionMetadata {
   readonly harnessId: string
+  readonly delegatedMode: string
   readonly delegatedModes: readonly string[]
+  readonly planMode?: string
   readonly planModes: readonly string[]
-  readonly askingModes: readonly string[]
   readonly readOnlyQaModes: readonly string[]
   readonly autoApprovingModes: readonly string[]
-  readonly permissionsFacet?: HarnessPermissionsFacetConfig
   readonly askingPosture: HarnessAskingPosture
 }
 
-const ACP_MODE_URI_PREFIX = "https://agentclientprotocol.com/protocol/session-modes#"
+export const ACP_SESSION_MODE_URI_PREFIX = "https://agentclientprotocol.com/protocol/session-modes#"
 
-export const HARNESS_PERMISSION_METADATA: Readonly<Record<string, HarnessPermissionMetadata>> = Object.freeze({
-  devin: Object.freeze({
-    harnessId: "devin",
-    delegatedModes: Object.freeze(["accept-edits", "smart", "bypass"]),
-    planModes: Object.freeze(["plan"]),
-    askingModes: Object.freeze(["normal"]),
-    readOnlyQaModes: Object.freeze(["ask"]),
-    autoApprovingModes: Object.freeze(["accept-edits", "smart", "bypass", "autonomous"]),
-    askingPosture: Object.freeze({
-      kind: "mode",
-      askingModes: Object.freeze(["normal"]),
-      coveredAskClasses: INTERACTIVE_ASK_CLASSES,
-      requiresLiveModeVerification: true,
-    }),
-  }),
-  antigravity: Object.freeze({
-    harnessId: "antigravity",
-    delegatedModes: Object.freeze(["default"]),
-    planModes: Object.freeze(["plan"]),
-    askingModes: Object.freeze(["default"]),
-    readOnlyQaModes: Object.freeze([]),
-    autoApprovingModes: Object.freeze(["yolo", "auto", "auto_edit", "accept-edits"]),
-    askingPosture: Object.freeze({
-      kind: "mode",
-      askingModes: Object.freeze(["default"]),
-      coveredAskClasses: INTERACTIVE_ASK_CLASSES,
-      requiresLiveModeVerification: false,
-    }),
-  }),
-  "claude-acp": Object.freeze({
-    harnessId: "claude-acp",
-    // Default first: candidates precede the primary in modeCandidateList,
-    // so "auto" here would win over the profile's declared default mode.
-    delegatedModes: Object.freeze(["default", "auto"]),
-    planModes: Object.freeze(["plan"]),
-    askingModes: Object.freeze(["default"]),
-    readOnlyQaModes: Object.freeze([]),
-    autoApprovingModes: Object.freeze(["auto", "acceptEdits", "accept-edits", "bypassPermissions", "dontAsk"]),
-    askingPosture: Object.freeze({
-      kind: "mode",
-      askingModes: Object.freeze(["default"]),
-      coveredAskClasses: INTERACTIVE_ASK_CLASSES,
-      requiresLiveModeVerification: false,
-    }),
-  }),
-  cursor: Object.freeze({
-    harnessId: "cursor",
-    delegatedModes: Object.freeze(["agent", "default"]),
-    planModes: Object.freeze(["plan"]),
-    askingModes: Object.freeze([]),
-    readOnlyQaModes: Object.freeze(["ask"]),
-    autoApprovingModes: Object.freeze(["auto", "accept-edits", "yolo", "bypass"]),
-    askingPosture: Object.freeze({
-      kind: "default-interactive",
-      coveredAskClasses: INTERACTIVE_ASK_CLASSES,
-    }),
-  }),
-  "github-copilot": Object.freeze({
-    harnessId: "github-copilot",
-    delegatedModes: Object.freeze([`${ACP_MODE_URI_PREFIX}agent`, "agent", "default"]),
-    planModes: Object.freeze([`${ACP_MODE_URI_PREFIX}plan`, "plan"]),
-    askingModes: Object.freeze([]),
-    readOnlyQaModes: Object.freeze([]),
-    autoApprovingModes: Object.freeze([`${ACP_MODE_URI_PREFIX}autopilot`, "autopilot", "auto", "on"]),
-    permissionsFacet: Object.freeze({ id: "allow_all", askingValue: "off" }),
-    askingPosture: Object.freeze({
-      kind: "permissions-facet",
-      facet: Object.freeze({ id: "allow_all", askingValue: "off" }),
-      coveredAskClasses: INTERACTIVE_ASK_CLASSES,
-    }),
-  }),
-})
-
-export const harnessPermissionMetadataFor = (harnessId: string): HarnessPermissionMetadata | undefined =>
-  Object.hasOwn(HARNESS_PERMISSION_METADATA, harnessId) ? HARNESS_PERMISSION_METADATA[harnessId] : undefined
-
-// The profile mode-list spread, owned beside the metadata it derives from
-// so every profile (including Antigravity's, which cannot import the
-// profile module without a cycle) declares identical lists.
-export const permissionModesFor = (id: string) => {
-  const meta = HARNESS_PERMISSION_METADATA[id]
-  return meta === undefined
-    ? {}
-    : {
-      delegatedModes: meta.delegatedModes,
-      planModes: meta.planModes,
-      ...(meta.askingModes.length > 0 ? { askingModes: meta.askingModes } : {}),
-      ...(meta.permissionsFacet === undefined ? {} : { permissionsFacet: meta.permissionsFacet }),
-    }
+// Derive profile mode fields directly from the adapter-owned metadata row so
+// every profile declares its permission contract once.
+export const permissionModesFor = (meta: HarnessPermissionMetadata) => {
+  const modePosture = meta.askingPosture.kind === "mode" ? meta.askingPosture : undefined
+  const askingMode = modePosture === undefined ? undefined : (modePosture.askingMode ?? modePosture.askingModes[0])
+  return {
+    permissionMetadata: meta,
+    delegatedMode: meta.delegatedMode,
+    delegatedModes: meta.delegatedModes,
+    ...(meta.planMode === undefined ? {} : { planMode: meta.planMode }),
+    planModes: meta.planModes,
+    ...(askingMode === undefined ? {} : { askingMode }),
+    ...(modePosture === undefined || modePosture.askingModes.length === 0 ? {} : { askingModes: modePosture.askingModes }),
+    ...(meta.askingPosture.kind !== "permissions-facet" ? {} : { permissionsFacet: meta.askingPosture.facet }),
+  }
 }
 
-// Slug comparison is anchored to the official ACP mode-URI prefix (see
-// modesMatch in ./mode-policy): a foreign URI that merely ends in `#agent`
-// must never satisfy an official `#agent` candidate.
+// Slug comparison is anchored to the official ACP mode-URI prefix: a foreign
+// URI that merely ends in `#agent` must never satisfy an official `#agent`
+// candidate.
 const modeSlug = (mode: string): string => {
   const trimmed = mode.trim()
-  return (trimmed.startsWith(ACP_MODE_URI_PREFIX) ? trimmed.slice(ACP_MODE_URI_PREFIX.length) : trimmed).toLowerCase()
+  return (trimmed.startsWith(ACP_SESSION_MODE_URI_PREFIX) ? trimmed.slice(ACP_SESSION_MODE_URI_PREFIX.length) : trimmed).toLowerCase()
 }
 
-const modeIdMatchesCandidate = (actual: string, candidate: string): boolean => {
-  const a = actual.trim()
-  const c = candidate.trim()
-  if (a === "" || c === "") return false
-  if (a === c) return true
-  if (a.startsWith(ACP_MODE_URI_PREFIX) || c.startsWith(ACP_MODE_URI_PREFIX)) {
-    return modeSlug(a) === modeSlug(c)
+export const modesMatch = (a: string, b: string): boolean => {
+  const left = a.trim()
+  const right = b.trim()
+  if (left === "" || right === "") return false
+  if (left === right) return true
+  if (left.startsWith(ACP_SESSION_MODE_URI_PREFIX) || right.startsWith(ACP_SESSION_MODE_URI_PREFIX)) {
+    return modeSlug(left) === modeSlug(right)
   }
   return false
 }
@@ -180,25 +118,27 @@ const GLOBAL_REJECTED_ASKING_SLUGS: ReadonlySet<string> = new Set([
 
 // Rejection is defense-in-depth and deliberately broader than acceptance
 // matching: any URI whose last `#` segment names a rejected mode counts,
-// even from a foreign scheme. Acceptance (modeIdMatchesCandidate) stays
-// anchored to the official ACP prefix.
+// even from a foreign scheme. Acceptance (modesMatch) stays anchored to the
+// official ACP prefix.
 const rejectionSlug = (mode: string): string => {
   const trimmed = mode.trim()
   const hash = trimmed.lastIndexOf("#")
   return (hash === -1 ? trimmed : trimmed.slice(hash + 1)).toLowerCase()
 }
 
-export const isRejectedAskingMode = (mode: string, harnessId?: string): boolean => {
+export const isRejectedAskingMode = (mode: string, metadata?: HarnessPermissionMetadata): boolean => {
   const trimmed = mode.trim()
   if (trimmed === "") return true
   const slug = rejectionSlug(trimmed)
   if (GLOBAL_REJECTED_ASKING_SLUGS.has(slug)) return true
-  const meta = harnessId === undefined ? undefined : harnessPermissionMetadataFor(harnessId)
-  if (meta === undefined) return false
-  return (
-    meta.readOnlyQaModes.some((candidate) => modeIdMatchesCandidate(trimmed, candidate) || rejectionSlug(candidate) === slug) ||
-    meta.autoApprovingModes.some((candidate) => modeIdMatchesCandidate(trimmed, candidate) || rejectionSlug(candidate) === slug)
-  )
+  if (metadata === undefined) return false
+  const qaModes = [
+    ...metadata.readOnlyQaModes,
+    ...(metadata.askingPosture.kind === "none" ? (metadata.askingPosture.readOnlyQa?.modes ?? []) : []),
+  ]
+  const matchesAny = (list: readonly string[]) =>
+    list.some((candidate) => modesMatch(trimmed, candidate) || rejectionSlug(candidate) === slug)
+  return matchesAny(qaModes) || matchesAny(metadata.autoApprovingModes)
 }
 
 export type AskingCoverageSupportVerdict =
@@ -215,11 +155,14 @@ export type AskingCoverageSupportVerdict =
       | "mode-not-asking"
       | "asking-mode-unadvertised"
       | "permissions-facet-not-asking"
+      | "devin-acp-lacks-edit-asking-mode"
+      | "edit-ask-without-asking-mode"
     readonly detail: string
   }
 
 export const evaluateAskingCoverageSupport = (input: {
   readonly harness: string
+  readonly metadata: HarnessPermissionMetadata | undefined
   readonly mode?: string
   readonly permissionMediationAvailable: boolean
   readonly availableModeIds?: readonly string[]
@@ -232,47 +175,52 @@ export const evaluateAskingCoverageSupport = (input: {
       detail: `${input.harness} asking mediation requires a wired host permission bridge`,
     }
   }
-  if (input.mode !== undefined && isRejectedAskingMode(input.mode, input.harness)) {
+  if (input.mode !== undefined && isRejectedAskingMode(input.mode, input.metadata)) {
     return {
       kind: "unsupported",
       reason: "mode-not-asking",
       detail: `${input.harness} mode "${input.mode}" is auto-approving or read-only Q&A, never asking coverage`,
     }
   }
-  const meta = harnessPermissionMetadataFor(input.harness)
+  const meta = input.metadata
   if (meta === undefined) {
-    if (input.mode === undefined) {
-      return {
-        kind: "unsupported",
-        reason: "mode-not-asking",
-        detail: `${input.harness} did not declare an asking mode`,
-      }
-    }
-    if (
-      input.availableModeIds !== undefined &&
-      !input.availableModeIds.some((avail) => modeIdMatchesCandidate(avail, input.mode!))
-    ) {
-      return {
-        kind: "unsupported",
-        reason: "asking-mode-unadvertised",
-        detail: `${input.harness} live availableModes [${input.availableModeIds.join(", ") || "none"}] omits "${input.mode}"`,
-      }
-    }
     return {
-      kind: "supported",
-      channelId: "asking-mode",
-      coveredActions: INTERACTIVE_ASK_CLASSES,
-      evidence: `${input.harness} asserted asking mode "${input.mode}" with host session/request_permission mediation`,
+      kind: "unsupported",
+      reason: "edit-ask-without-asking-mode",
+      detail: `${input.harness} declares no verified permissionMetadata for asking coverage`,
     }
   }
   switch (meta.askingPosture.kind) {
+    case "none": {
+      return {
+        kind: "unsupported",
+        reason: meta.askingPosture.reason,
+        detail: `${input.harness} ACP advertises no asking/mediation mode for prompted actions`,
+      }
+    }
     case "permissions-facet": {
       const { facet, coveredAskClasses } = meta.askingPosture
+      const mode = input.mode
+      if (mode !== undefined && !meta.delegatedModes.some((candidate) => modesMatch(mode, candidate))) {
+        return {
+          kind: "unsupported",
+          reason: "mode-not-asking",
+          detail: `${input.harness} mode "${mode}" does not support ${facet.id} mediation`,
+        }
+      }
       if (input.permissionsFacetValue !== facet.askingValue) {
         return {
           kind: "unsupported",
           reason: "permissions-facet-not-asking",
           detail: `${input.harness} requires ${facet.id}="${facet.askingValue}" for asking coverage (observed "${input.permissionsFacetValue ?? "unset"}")`,
+        }
+      }
+      if (input.availableModeIds !== undefined &&
+        !input.availableModeIds.some((id) => meta.delegatedModes.some((candidate) => modesMatch(id, candidate)))) {
+        return {
+          kind: "unsupported",
+          reason: "asking-mode-unadvertised",
+          detail: `${input.harness} live availableModes omit every declared mode for ${facet.id} mediation`,
         }
       }
       return {
@@ -286,7 +234,7 @@ export const evaluateAskingCoverageSupport = (input: {
       if (
         input.mode !== undefined &&
         input.availableModeIds !== undefined &&
-        !input.availableModeIds.some((avail) => modeIdMatchesCandidate(avail, input.mode!))
+        !input.availableModeIds.some((avail) => modesMatch(avail, input.mode!))
       ) {
         return {
           kind: "unsupported",
@@ -303,7 +251,7 @@ export const evaluateAskingCoverageSupport = (input: {
     }
     case "mode": {
       const { askingModes, coveredAskClasses, requiresLiveModeVerification } = meta.askingPosture
-      if (input.mode === undefined || !askingModes.some((m) => modeIdMatchesCandidate(input.mode!, m))) {
+      if (input.mode === undefined || !askingModes.some((m) => modesMatch(input.mode!, m))) {
         return {
           kind: "unsupported",
           reason: "mode-not-asking",
@@ -313,7 +261,7 @@ export const evaluateAskingCoverageSupport = (input: {
       if (requiresLiveModeVerification) {
         if (
           input.availableModeIds === undefined ||
-          !input.availableModeIds.some((avail) => modeIdMatchesCandidate(avail, input.mode!))
+          !input.availableModeIds.some((avail) => modesMatch(avail, input.mode!))
         ) {
           return {
             kind: "unsupported",
@@ -323,7 +271,7 @@ export const evaluateAskingCoverageSupport = (input: {
         }
       } else if (
         input.availableModeIds !== undefined &&
-        !input.availableModeIds.some((avail) => modeIdMatchesCandidate(avail, input.mode!))
+        !input.availableModeIds.some((avail) => modesMatch(avail, input.mode!))
       ) {
         return {
           kind: "unsupported",

@@ -1,20 +1,7 @@
-// MH-23 (REQ-HARN-18/REQ-HARN-19): the provider dispatch cell — the
-// Location+provider-scoped dispatch identity that survives an options-only
-// plugin reload. The host's `AISDK.language` cache keys without generation,
-// so the object it caches must be a stateless facade: every `doStream`
-// resolves the request's work owner — the live driver that owns the child or
-// the generation currently installed in the cell — instead of closing over
-// one generation's driver. On generation teardown the owner retires (idle
-// drivers close now; busy drivers close on quiescence), and a work-owned
-// HTTP `/api/event` subscription — owned by this cell's outstanding work,
-// not the generation's `event.subscribe` scope — keeps permission replies
-// and child-terminal drains deliverable through the async cleanup gap and
-// final removal.
-//
-// Module scope is intentional: an options-only reload re-evaluates no module
-// state, so this map is the one place dispatch identity may live. Cells carry
-// no process resources — a cell with no owners is inert data; the work-owned
-// subscription opens only while work demands it.
+// MH-23: provider dispatch cell preserving Location+provider identity across
+// plugin reloads. Backed by a versioned state bag + mutable `impl` table on
+// `globalThis.__hmocStewardDispatchCellsV1` so host-cached `language` routes
+// through the latest snapshot's methods while preserving reference identity.
 import type {
   LanguageModelV3CallOptions,
   LanguageModelV3GenerateResult,
@@ -43,6 +30,7 @@ import type {
   NativeDelegationDriver,
 } from "../opencode/provider-adapter"
 import type { NativeCheckpoint } from "../opencode/native-checkpoint"
+import { createDispatchCellTrampoline, upgradeLegacyDispatchCell } from "./dispatch-cell-upgrade"
 
 export interface DispatchLocation {
   readonly directory: string
@@ -115,6 +103,7 @@ export interface ProviderDispatchCell {
   disarmEvaluateWitness(token: object): void
   reconcilePermissions(): Promise<void>
   deliverTerminal(parentSessionID: string | undefined, childSessionID: string): void
+  interruptSession(sessionID: string, terminalSeq?: number): Promise<void>
   forgetSession?(sessionID: string): Promise<void>
   // Quiescence notification from an owner drain: closes the work-owned
   // channel once every owner is idle.
@@ -152,55 +141,108 @@ const headerValue = (options: LanguageModelV3CallOptions, key: string): string |
 
 const TERMINAL_EVENT = /^session\.execution\.(succeeded|failed|interrupted|cancelled|deleted)$/
 
-export const createDispatchCell = (provider: string, modelId: string): ProviderDispatchCell => {
-  // Token → generation. A retired generation stays while its driver holds
-  // in-flight work; `current` is the latest adopted generation.
-  const owners = new Map<object, DispatchGeneration>()
-  const ownerBridges = new Map<object, NonNullable<DispatchCellDeps["permissionBridge"]>>()
-  const drainingBridges = new Set<NonNullable<DispatchCellDeps["permissionBridge"]>>()
-  // A token stays in `retired` until `forget` — the close is in flight for
-  // the whole window, not just until retire's await starts. `closing`
-  // marks tokens whose driver.retire() has already been dispatched so a
-  // deferred drain never fires it twice.
-  const retired = new Set<object>()
-  const closing = new Set<object>()
-  let current: DispatchGeneration | undefined
-  let deps: DispatchCellDeps | undefined
-  let journalSink: DispatchCellDeps["journal"]
+const DISPATCH_CELL_BAG_V2 = Symbol.for("hmoc.steward.dispatchCell.bag.v2")
+
+type OpeningEvents = {
+  readonly kind: "opening"
+  readonly abort: AbortController
+  readonly promise: Promise<NativeWorkEventSubscription>
+}
+
+type DispatchCellEvents =
+  | { readonly kind: "idle" }
+  | OpeningEvents
+  | { readonly kind: "ready"; readonly abort: AbortController; readonly subscription: NativeWorkEventSubscription }
+  | { readonly kind: "closing"; readonly promise: Promise<void> }
+  | {
+      readonly kind: "failed"
+      readonly error: Error
+      readonly at: number
+      readonly feed: "never-established" | "established"
+      refusal?: Error
+    }
+
+export type DispatchCellMethods = Omit<ProviderDispatchCell, "provider" | "language" | "forgetSession"> & {
+  forgetSession(sessionID: string): Promise<void>
+}
+
+export type DispatchCellLanguageImpl = Required<
+  Pick<
+    NativeDelegationDriver,
+    | "doStream"
+    | "doGenerate"
+    | "inFlightClaim"
+    | "childState"
+    | "childInspection"
+    | "childCheckpoint"
+    | "ownsChild"
+    | "hasActiveForegroundSubagents"
+    | "forgetSession"
+    | "noteChildTerminal"
+    | "interruptSession"
+    | "observeAuthEpoch"
+    | "onAuthEpochAdvance"
+    | "hostPermissionAsked"
+    | "hostPermissionReply"
+    | "hostPermissionEvaluate"
+    | "reconcilePendingPermissions"
+    | "dropPermissionReplies"
+    | "isIdle"
+    | "retire"
+    | "close"
+  >
+>
+
+export interface DispatchCellImpl extends DispatchCellMethods {
+  readonly language: DispatchCellLanguageImpl
+}
+
+interface DispatchCellState {
+  readonly version: 2
+  readonly provider: string
+  readonly modelId: string
+  readonly owners: Map<object, DispatchGeneration>
+  readonly ownerBridges: Map<object, NonNullable<DispatchCellDeps["permissionBridge"]>>
+  readonly drainingBridges: Set<NonNullable<DispatchCellDeps["permissionBridge"]>>
+  readonly retired: Set<object>
+  readonly closing: Set<object>
+  current: DispatchGeneration | undefined
+  deps: DispatchCellDeps | undefined
+  journalSink: DispatchCellDeps["journal"]
+  events: DispatchCellEvents
+  readonly establishedFeeds: WeakSet<AbortController>
+  readonly armedEvaluateTokens: Set<object>
+}
+
+interface DispatchCellStateBag extends DispatchCellState {
+  impl: DispatchCellImpl
+}
+
+const EVENTS_REOPEN_COOLDOWN_MS = 2_000
+
+const buildDispatchCellImpl = (
+  bag: DispatchCellState,
+  getImpl: () => DispatchCellImpl,
+): DispatchCellImpl => {
+  const {
+    provider,
+    owners,
+    ownerBridges,
+    drainingBridges,
+    retired,
+    closing,
+    establishedFeeds,
+    armedEvaluateTokens,
+  } = bag
+
   const journal = (entry: Record<string, unknown>): void => {
     try {
-      journalSink?.({ provider, ...entry })
+      bag.journalSink?.({ provider, ...entry })
     } catch {
       // Journal is observability only — a broken sink never breaks dispatch.
     }
   }
-  type OpeningEvents = { readonly kind: "opening"; readonly abort: AbortController; readonly promise: Promise<NativeWorkEventSubscription> }
-  type Events =
-    | { readonly kind: "idle" }
-    | OpeningEvents
-    | { readonly kind: "ready"; readonly abort: AbortController; readonly subscription: NativeWorkEventSubscription }
-    | { readonly kind: "closing"; readonly promise: Promise<void> }
-    // `at` stamps the latch for the anti-hammer cooldown. `feed` is the
-    // failure's establishment class, fixed at fail time: only a
-    // "never-established" failure (the open delivered nothing) may re-open
-    // after the cooldown; an "established" loss stays terminal until the
-    // quiescence reset — custody lost on a non-replaying channel. `refusal`
-    // is the settled terminal-refusal instance a stranded established-loss
-    // cell hands every ask — cached so refused asks share one named error
-    // until genuine idle replaces the whole state.
-    | { readonly kind: "failed"; readonly error: Error; readonly at: number; readonly feed: "never-established" | "established"; refusal?: Error }
-  let events: Events = { kind: "idle" }
-  // Anti-hammer floor between re-open attempts on a never-established
-  // failure — asks are caller-paced, so one transport attempt per 2s bounds
-  // endpoint probes while keeping recovery inside an operator's patience.
-  const EVENTS_REOPEN_COOLDOWN_MS = 2_000
-  const eventState = (): Events => events
-  // Feeds that delivered a validated SSE stream and a usable server.connected
-  // handshake. Their later failure may have lost events this non-replaying
-  // channel cannot recover, so it withdraws. An open that never reached the
-  // server, or whose response never established a usable handshake, delivered
-  // nothing and withdraws nothing.
-  const establishedFeeds = new WeakSet<AbortController>()
+  const eventState = (): DispatchCellEvents => bag.events
 
   const drivers = (): NativeDelegationDriver[] => [...owners.values()].map((generation) => generation.driver)
 
@@ -213,7 +255,7 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
 
   const reconcilePermissions = async (): Promise<void> => {
     const bridges = allBridges()
-    if (deps?.permissionBridge !== undefined) bridges.add(deps.permissionBridge)
+    if (bag.deps?.permissionBridge !== undefined) bridges.add(bag.deps.permissionBridge)
     await Promise.all([
       ...[...bridges].map((bridge) => bridge.reconcile?.().catch(() => {})),
       ...drivers().map((driver) => driver.reconcilePendingPermissions?.().catch(() => {})),
@@ -221,7 +263,7 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
   }
 
   const closeEvents = (): Promise<void> => {
-    const previous = events
+    const previous = bag.events
     if (previous.kind === "closing") return previous.promise
     if (previous.kind !== "opening" && previous.kind !== "ready") return Promise.resolve()
     previous.abort.abort()
@@ -229,29 +271,27 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
       const sub = previous.kind === "ready" ? previous.subscription : await previous.promise.catch(() => undefined)
       await sub?.close().catch(() => {})
     })()
-    const closing: Events = { kind: "closing", promise }
-    events = closing
+    const closingEvent: DispatchCellEvents = { kind: "closing", promise }
+    bag.events = closingEvent
     void promise.then(() => {
-      if (events === closing) events = { kind: "idle" }
-      if (current === undefined && owners.size === 0 && isQuiescent()) deps = undefined
+      if (bag.events === closingEvent) bag.events = { kind: "idle" }
+      if (bag.current === undefined && owners.size === 0 && isQuiescent()) bag.deps = undefined
     })
     return promise
   }
 
-  // Route-existence checks against the owner set: a forgotten generation is
-  // unreachable everywhere.
   const inOwners = (generation: DispatchGeneration): boolean => {
     for (const owned of owners.values()) if (owned === generation) return true
     return false
   }
 
   const liveCurrentGeneration = (): DispatchGeneration | undefined =>
-    current !== undefined && inOwners(current) ? current : undefined
+    bag.current !== undefined && inOwners(bag.current) ? bag.current : undefined
 
   const liveCurrentDriver = (): NativeDelegationDriver | undefined =>
     liveCurrentGeneration()?.driver
 
-  // Gen-stable disabled verdict: read from the CURRENTLY adopted generation so
+  // Gen-stable disabled verdict: read from the currently adopted generation so
   // a settings reload that disables the provider takes effect on the one
   // language object the host cached at Gen 1.
   const currentDisabledError = (): Error | undefined => {
@@ -271,9 +311,9 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
   const ownerFor = (childSessionID: string): NativeDelegationDriver | undefined =>
     owningGeneration(childSessionID)?.driver
 
-  // Exactly-once owner of the driver-retire edge: `closing` is both the
-  // guard and the in-flight marker — once a token enters, no path
-  // dispatches driver.retire() again, and `forget` is the only exit.
+  // Exactly-once owner of the driver-retire edge: `closing` is both the guard
+  // and the in-flight marker — once a token enters, no path dispatches
+  // driver.retire() again, and `forget` is the only exit.
   const dispatchRetireClose = (token: object, generation: DispatchGeneration): Promise<void> | undefined => {
     if (closing.has(token)) return undefined
     closing.add(token)
@@ -286,8 +326,6 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     }
     for (const token of retired) {
       const generation = owners.get(token)
-      // A driver's retirement hold defers its close — the owner stays routed
-      // until the hold itself clears.
       if (generation !== undefined && generation.driver.hasRetirementHold?.() !== true) {
         const close = dispatchRetireClose(token, generation)
         if (close !== undefined) {
@@ -297,12 +335,12 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
       }
     }
     if (isQuiescent()) {
-      if (events.kind === "failed") {
-        journal({ event: "dispatch-cell.events-unlatched", feed: events.feed })
-        events = { kind: "idle" }
+      if (bag.events.kind === "failed") {
+        journal({ event: "dispatch-cell.events-unlatched", feed: bag.events.feed })
+        bag.events = { kind: "idle" }
       }
       void closeEvents()
-      if (current === undefined && owners.size === 0) deps = undefined
+      if (bag.current === undefined && owners.size === 0) bag.deps = undefined
     }
   }
 
@@ -321,11 +359,10 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     for (const driver of drivers()) driver.hostPermissionEvaluate?.(event)
   }
 
-  // ADR-19D: track generations whose `permission.hook("evaluate")` succeeded so
-  // serial (`Scope.close(A)` -> `load(B)`), overlapping, and failed-B reloads
-  // stay fail-closed during gaps and re-arm retired drivers once B mounts.
-  const armedEvaluateTokens = new Set<object>()
-
+  // ADR-19D: track generations whose `permission.hook("evaluate")` succeeded.
+  // Teardown stays fail-closed (disarmed) across serial/overlapping/failed-B
+  // gaps because disarm notifies bridges/drivers only when the last armed
+  // token leaves; a later successful arm adds its token and re-arms them.
   const armEvaluateWitness = (token: object): void => {
     armedEvaluateTokens.add(token)
     for (const bridge of allBridges()) bridge.armEvaluateWitness?.()
@@ -339,7 +376,15 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     for (const driver of drivers()) driver.disarmPermissionEvaluateWitness?.()
   }
 
-  const drainTerminal = (_parentSessionID: string | undefined, _childSessionID: string): void => {
+  const drainTerminal = (_parentSessionID: string | undefined, childSessionID: string): void => {
+    for (const driver of drivers()) driver.noteChildTerminal?.(childSessionID)
+    noteQuiescence()
+  }
+
+  const interruptSession = async (sessionID: string, terminalSeq?: number): Promise<void> => {
+    await Promise.all(
+      drivers().map((driver) => Promise.resolve(driver.interruptSession?.(sessionID, terminalSeq)).catch(() => {})),
+    )
     noteQuiescence()
   }
 
@@ -347,16 +392,16 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     if (
       dispatchHostPermissionEvent(event, {
         onAsked: (asked) => {
-          if (deps?.permissionBridge !== undefined && ![...ownerBridges.values()].includes(deps.permissionBridge)) {
-            deps.permissionBridge.observeAsked?.(asked)
+          if (bag.deps?.permissionBridge !== undefined && ![...ownerBridges.values()].includes(bag.deps.permissionBridge)) {
+            bag.deps.permissionBridge.observeAsked?.(asked)
           }
-          deliverAsked(asked)
+          getImpl().deliverAsked(asked)
         },
         onReplied: (replied) => {
-          if (deps?.permissionBridge !== undefined && ![...ownerBridges.values()].includes(deps.permissionBridge)) {
-            deps.permissionBridge.observeReplied?.(replied)
+          if (bag.deps?.permissionBridge !== undefined && ![...ownerBridges.values()].includes(bag.deps.permissionBridge)) {
+            bag.deps.permissionBridge.observeReplied?.(replied)
           }
-          deliverReply(replied)
+          getImpl().deliverReply(replied)
         },
       })
     ) {
@@ -366,14 +411,15 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     if (TERMINAL_EVENT.test(event.type)) {
       const childSessionID = asString(data?.sessionID)
       if (childSessionID === undefined) return
-      drainTerminal(asString(data?.parentID), childSessionID)
+      if (event.type === "session.execution.interrupted") {
+        const durableSeq = event.durable?.seq
+        const seq = typeof durableSeq === "number" && Number.isSafeInteger(durableSeq) ? durableSeq : undefined
+        void getImpl().interruptSession(childSessionID, seq).catch(() => {})
+      }
+      getImpl().deliverTerminal(asString(data?.parentID), childSessionID)
     }
   }
 
-  // A cell that cannot reach quiescence after its withdrawal settles asks
-  // in a named terminal-refusal class — never the stale transport cause
-  // replayed verbatim. `cause` keeps the approved classifier's wire class;
-  // the journal row carries the quiescence inputs as counts only.
   const establishedLossRefusal = (cause: Error): Error => {
     const nonIdleOwners = drivers().filter((driver) => !driver.isIdle()).length
     const refusal = new Error(
@@ -395,22 +441,19 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
   }
 
   const failEvents = (abort: AbortController, cause: unknown): void => {
-    if ((events.kind !== "opening" && events.kind !== "ready") || events.abort !== abort) return
-    const previous = events
+    if ((bag.events.kind !== "opening" && bag.events.kind !== "ready") || bag.events.abort !== abort) return
+    const previous = bag.events
     const error = cause instanceof Error ? cause : new Error("native work event channel unavailable")
     const established = previous.kind === "ready" || establishedFeeds.has(previous.abort)
     const at = Date.now()
-    events = { kind: "failed", error, at, feed: established ? "established" : "never-established" }
+    bag.events = { kind: "failed", error, at, feed: established ? "established" : "never-established" }
     journal({ event: "dispatch-cell.events-failed", at, feed: established ? "established" : "never-established" })
     abort.abort()
     if (previous.kind === "ready") void previous.subscription.close()
-    // An ESTABLISHED feed that dies mid-flight has lost events this
-    // non-replaying channel cannot recover: cancel its actual work owners
-    // and never reconnect or resend a possibly accepted foreign prompt. A
-    // feed that never reached the server delivered nothing and every caller
-    // treats its failure as local. Establishment, not readiness, is the
-    // boundary: a feed that delivered a usable server.connected handshake and
-    // then ended still rejects its open with custody lost.
+    // Established vs never-established is the feed-custody boundary: a
+    // validated stream that later dies lost events this non-replaying channel
+    // cannot recover (cancel owners, never replay foreign work); an open that
+    // never established delivered nothing and withdraws nothing.
     if (established) {
       for (const driver of drivers()) {
         driver.dropPermissionReplies()
@@ -422,35 +465,29 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
   }
 
   const openEvents = (intent: WorkEventIntent = "caller"): Promise<NativeWorkEventSubscription> => {
-    if (events.kind === "ready") return Promise.resolve(events.subscription)
-    if (events.kind === "opening") return events.promise
-    if (events.kind === "closing") return events.promise.then(() => openEvents(intent))
-    if (events.kind === "failed") {
-      if (events.feed === "established") {
-        // An established feed's death is custody this non-replaying
-        // channel cannot recover — the quiescence reset is its only
-        // unlatch, never a re-open that could double-accept foreign work.
-        // A still-stranded cell settles in the named refusal instead of
-        // replaying the stale transport cause to every later ask.
+    const currentEvents = bag.events
+    if (currentEvents.kind === "ready") return Promise.resolve(currentEvents.subscription)
+    if (currentEvents.kind === "opening") return currentEvents.promise
+    if (currentEvents.kind === "closing") return currentEvents.promise.then(() => openEvents(intent))
+    if (currentEvents.kind === "failed") {
+      if (currentEvents.feed === "established") {
+        // Established loss is unrecoverable custody on a non-replaying
+        // channel: only quiescence unlatches it, never an implicit re-open.
         if (!isQuiescent()) {
-          events.refusal ??= establishedLossRefusal(events.error)
-          return Promise.reject(events.refusal)
+          currentEvents.refusal ??= establishedLossRefusal(currentEvents.error)
+          return Promise.reject(currentEvents.refusal)
         }
         noteQuiescence()
-        // The fresh open below fires only for a real caller — the
-        // internal observer may unlatch but never becomes the re-open.
         if (intent === "observer") return Promise.reject(new Error("native work event channel unavailable"))
-      } else if (Date.now() - events.at < (deps?.eventsReopenCooldownMs ?? EVENTS_REOPEN_COOLDOWN_MS)) {
-        // A never-established failure delivered nothing, so its latch is
-        // a local error: past the anti-hammer cooldown the next caller
-        // falls through to the one singleflight open below rather than
-        // replaying the cached error forever.
-        return Promise.reject(events.error)
+      } else if (Date.now() - currentEvents.at < (bag.deps?.eventsReopenCooldownMs ?? EVENTS_REOPEN_COOLDOWN_MS)) {
+        // Anti-hammer cooldown: a never-established failure is local, so the
+        // next caller waits out the floor instead of replaying the cached error.
+        return Promise.reject(currentEvents.error)
       } else {
-        journal({ event: "dispatch-cell.events-reopen", failedAt: events.at })
+        journal({ event: "dispatch-cell.events-reopen", failedAt: currentEvents.at })
       }
     }
-    const openingDeps = deps
+    const openingDeps = bag.deps
     if (openingDeps === undefined) return Promise.reject(new Error("native work event channel unavailable"))
     const abort = new AbortController()
     const promise = (async () => {
@@ -479,24 +516,24 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
         void sub.close()
         throw new Error("native work event channel cancelled")
       }
-      events = { kind: "ready", abort, subscription: sub }
+      bag.events = { kind: "ready", abort, subscription: sub }
       if (isQuiescent()) void closeEvents()
       return sub
     })().catch((error: unknown) => {
       if (!abort.signal.aborted) failEvents(abort, error)
       throw error
     })
-    events = { kind: "opening", abort, promise }
+    bag.events = { kind: "opening", abort, promise }
     return promise
   }
 
   const ensureWorkEvents = async (intent: WorkEventIntent = "caller"): Promise<void> => {
     const sub = await openEvents(intent)
-    if (events.kind !== "ready" || events.subscription !== sub) throw new Error("native work event channel unavailable")
+    if (bag.events.kind !== "ready" || bag.events.subscription !== sub) {
+      throw new Error("native work event channel unavailable")
+    }
   }
 
-  // Introspection port: the child's owner, else the current generation,
-  // else any surviving row — reads only.
   const servingDriver = (childSessionID: string): NativeDelegationDriver | undefined =>
     ownerFor(childSessionID) ?? liveCurrentDriver() ?? drivers()[0]
 
@@ -505,19 +542,12 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     if (disabled !== undefined) return { stream: errorStream(disabled) }
     const childSessionID = headerValue(call, "x-opencode-session-id")
     const kind = headerValue(call, NATIVE_DELEGATION_KIND_HEADER)
-    // Owner resolution is by the request's own identity only: an owning
-    // driver preserves the child's foreign session across generations;
-    // otherwise the currently installed generation answers — including for
-    // the stateless/auxiliary requests it default-denies identically.
+    // Owner resolution is by the request's own identity only: an owning driver
+    // preserves the child's foreign session across generations; otherwise the
+    // current generation answers — stateless/auxiliary requests default-deny alike.
     const target = (childSessionID === undefined ? undefined : ownerFor(childSessionID)) ?? liveCurrentDriver()
     if (target !== undefined) return target.doStream(call)
-    // Dormant: no generation owns the route. Stateless and non-primary
-    // requests carry no child intent — the driver's own short-circuit
-    // verdict, still zero foreign work.
     if (childSessionID === undefined) return { stream: finishedStream("stateless") }
-    // ND-38 (REQ-NDEL-23): a withheld kind:"compaction" reaching the dormant
-    // fallthrough has no driver to fence it — the cell refuses loudly here,
-    // naming the session and the no-generation class.
     if (kind === "compaction") {
       journal({
         event: "dispatch-cell.refused",
@@ -536,23 +566,23 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     return { stream: errorStream(new Error("native delegation dormant: no active generation owns this route")) }
   }
 
-  const language: NativeDelegationDriver = {
-    specificationVersion: "v3",
-    provider,
-    modelId,
-    supportedUrls: {},
+  const forgetSession = async (sessionID: string): Promise<void> => {
+    await Promise.all(drivers().map((driver) => Promise.resolve(driver.forgetSession?.(sessionID)).catch(() => {})))
+    noteQuiescence()
+  }
+
+  const language: DispatchCellLanguageImpl = {
     doStream: async (call) => dispatch(call),
     doGenerate: async (): Promise<LanguageModelV3GenerateResult> => {
       const disabled = currentDisabledError()
       if (disabled !== undefined) throw disabled
       return {
-        content: [], warnings: [], usage: emptyUsage(),
+        content: [],
+        warnings: [],
+        usage: emptyUsage(),
         finishReason: { unified: "stop", raw: "generate" },
       }
     },
-    // Introspection and terminal ports resolve through the cell per call:
-    // owner-pinned for a bound child, the current generation otherwise —
-    // the cached object never pins a dead generation's answers.
     inFlightClaim: (childSessionID) => {
       for (const driver of drivers()) {
         const claim = driver.inFlightClaim(childSessionID)
@@ -573,17 +603,21 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
       return owner === undefined ? Promise.resolve({ kind: "unbound" as const }) : owner.childCheckpoint(childSessionID)
     },
     ownsChild: (childSessionID) => ownerFor(childSessionID) !== undefined,
-    hasActiveForegroundSubagents: (childSessionID) => ownerFor(childSessionID)?.hasActiveForegroundSubagents?.(childSessionID) === true,
-    forgetSession: async (sessionID) => {
-      await Promise.all(drivers().map((driver) => Promise.resolve(driver.forgetSession?.(sessionID)).catch(() => {})))
-      noteQuiescence()
+    hasActiveForegroundSubagents: (childSessionID) =>
+      ownerFor(childSessionID)?.hasActiveForegroundSubagents?.(childSessionID) === true,
+    forgetSession,
+    noteChildTerminal: (childSessionID) => {
+      for (const driver of drivers()) driver.noteChildTerminal?.(childSessionID)
     },
+    interruptSession,
     observeAuthEpoch: async (authEpoch) => {
       await Promise.all(drivers().map((driver) => Promise.resolve(driver.observeAuthEpoch?.(authEpoch))))
     },
     onAuthEpochAdvance: (listener) => {
       const offs = drivers().map((driver) => driver.onAuthEpochAdvance?.(listener))
-      return () => { for (const off of offs) off?.() }
+      return () => {
+        for (const off of offs) off?.()
+      }
     },
     hostPermissionAsked: (asked) => deliverAsked(asked),
     hostPermissionReply: (reply) => deliverReply(reply),
@@ -602,24 +636,23 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
   }
 
   return {
-    provider,
     language,
     adopt(generation, token, generationDeps) {
       owners.set(token, generation)
       if (generationDeps.permissionBridge !== undefined) ownerBridges.set(token, generationDeps.permissionBridge)
-      current = generation
-      deps = generationDeps
-      journalSink = generationDeps.journal
+      bag.current = generation
+      bag.deps = generationDeps
+      bag.journalSink = generationDeps.journal
       journal({ event: "dispatch-cell.adopt", owners: owners.size })
     },
     async retire(token) {
       if (armedEvaluateTokens.has(token)) disarmEvaluateWitness(token)
       const generation = owners.get(token)
       if (generation === undefined) {
-        if (current !== undefined && !inOwners(current)) current = undefined
+        if (bag.current !== undefined && !inOwners(bag.current)) bag.current = undefined
         return
       }
-      if (current === generation) current = undefined
+      if (bag.current === generation) bag.current = undefined
       retired.add(token)
       const deferred = generation.driver.hasRetirementHold?.() === true
       journal({ event: "dispatch-cell.retire", deferred })
@@ -641,10 +674,8 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
       ownerBridges.delete(token)
       if (bridge?.hasPending?.() === true) drainingBridges.add(bridge)
       const generation = owners.get(token)
-      if (generation !== undefined) {
-        // Nothing may still route to the closing driver: a stale `current`
-        // would keep answering work against a closed generation.
-        if (current === generation) current = undefined
+      if (generation !== undefined && bag.current === generation) {
+        bag.current = undefined
       }
       if (!owners.delete(token)) return
       journal({ event: "dispatch-cell.forget", owners: owners.size })
@@ -673,9 +704,7 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
       await Promise.all(drivers().map((driver) => Promise.resolve(driver.observeAuthEpoch?.(authEpoch))))
     },
     forwardAuthEpoch(harnessId, authEpoch) {
-      // A retired-but-serving owner advancing the epoch still reaches the
-      // live generation's auth-epoch sink — future-call collaborator.
-      return current?.authEpochSink?.(harnessId, authEpoch)
+      return bag.current?.authEpochSink?.(harnessId, authEpoch)
     },
     deliverAsked,
     deliverReply,
@@ -684,21 +713,66 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     disarmEvaluateWitness,
     reconcilePermissions,
     deliverTerminal: drainTerminal,
-    async forgetSession(sessionID) {
-      await Promise.all(drivers().map((driver) => Promise.resolve(driver.forgetSession?.(sessionID)).catch(() => {})))
-      noteQuiescence()
-    },
+    interruptSession,
+    forgetSession,
     noteQuiescence,
     ensureWorkEvents,
   }
 }
 
-// Typed process-scoped global slot survives both options-only reloads AND
-// cross-snapshot path reloads inside the same OpenCode server process with zero
-// non-const casts (`CS-TYPE-01`), so a retired snapshot's still-running parent
-// session continues routing `ses_fsub*` replay streams and permission replies
-// to its live owner. Provider key first, then structural location key so
-// workspace and provider isolation hold by construction.
+export const createDispatchCell = (provider: string, modelId: string): ProviderDispatchCell => {
+  const state: DispatchCellState = {
+    version: 2,
+    provider,
+    modelId,
+    owners: new Map(),
+    ownerBridges: new Map(),
+    drainingBridges: new Set(),
+    retired: new Set(),
+    closing: new Set(),
+    current: undefined,
+    deps: undefined,
+    journalSink: undefined,
+    events: { kind: "idle" },
+    establishedFeeds: new WeakSet(),
+    armedEvaluateTokens: new Set(),
+  }
+  let bag: DispatchCellStateBag
+  bag = Object.assign(state, {
+    impl: buildDispatchCellImpl(state, () => bag.impl),
+  })
+  const trampoline = createDispatchCellTrampoline(provider, modelId, () => bag.impl)
+  Object.defineProperty(trampoline, DISPATCH_CELL_BAG_V2, {
+    value: bag,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  })
+  return trampoline
+}
+
+const isDispatchCellStateBag = (value: unknown): value is DispatchCellStateBag => {
+  if (typeof value !== "object" || value === null) return false
+  const events = Reflect.get(value, "events")
+  const impl = Reflect.get(value, "impl")
+  return (
+    Reflect.get(value, "version") === 2 &&
+    typeof Reflect.get(value, "provider") === "string" &&
+    typeof Reflect.get(value, "modelId") === "string" &&
+    Reflect.get(value, "owners") instanceof Map &&
+    Reflect.get(value, "ownerBridges") instanceof Map &&
+    Reflect.get(value, "drainingBridges") instanceof Set &&
+    Reflect.get(value, "retired") instanceof Set &&
+    Reflect.get(value, "closing") instanceof Set &&
+    Reflect.get(value, "establishedFeeds") instanceof WeakSet &&
+    Reflect.get(value, "armedEvaluateTokens") instanceof Set &&
+    typeof events === "object" &&
+    events !== null &&
+    typeof impl === "object" &&
+    impl !== null
+  )
+}
+
 declare global {
   var __hmocStewardDispatchCellsV1: Map<string, Map<string, ProviderDispatchCell>> | undefined
 }
@@ -721,10 +795,20 @@ export const dispatchCellFor = (
     perProvider = new Map()
     cells.set(provider, perProvider)
   }
-  let cell = perProvider.get(locationKey)
-  if (cell === undefined) {
-    cell = createDispatchCell(provider, modelId)
-    perProvider.set(locationKey, cell)
+  const existing = perProvider.get(locationKey)
+  if (existing !== undefined) {
+    const bag: unknown = Reflect.get(existing, DISPATCH_CELL_BAG_V2)
+    if (isDispatchCellStateBag(bag)) {
+      bag.impl = buildDispatchCellImpl(bag, () => bag.impl)
+      return existing
+    }
+    const upgraded = upgradeLegacyDispatchCell(existing, modelId)
+    if (upgraded !== undefined) {
+      if (upgraded !== existing) perProvider.set(locationKey, upgraded)
+      return upgraded
+    }
   }
-  return cell
+  const created = createDispatchCell(provider, modelId)
+  perProvider.set(locationKey, created)
+  return created
 }

@@ -115,7 +115,7 @@ describe("third-harness native registration", () => {
     }
     const registration = await registerHarnessDelegation({
       ctx: h.ctx,
-      pluginId: "hivemind-steward-oc-devin",
+      pluginId: "hmoc-steward-acp",
       profile: THIRD,
       spawnEngine,
     })

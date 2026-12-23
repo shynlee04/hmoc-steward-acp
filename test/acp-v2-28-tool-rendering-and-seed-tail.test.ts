@@ -550,7 +550,7 @@ describe("ACP-V2-28 T-4 & T-5: 5-harness roles, shared rawOutput, oldText:null, 
     expect(plainEffort?.id).toBe("custom_effort_2")
   })
 
-  test("resilient configOptions skips single malformed option with CS-DBG-01 trace and preserves result.models fallback, while set_config_option stays strict", async () => {
+  test("resilient configOptions skips single malformed option with CS-DBG-01 trace and preserves result.models fallback, while write confirmation validates the target and default decode stays strict", async () => {
     const dir = scratchDir("acp-v2-28-config-resilience-")
     const script = join(dir, "resilient-peer.mjs")
     writeFileSync(
@@ -618,7 +618,7 @@ rl.on("line", (line) => {
     expect(loaded.configOptions?.map((opt) => opt.id)).toEqual(["model"])
     expect(loaded.configOptions?.[0]?.currentValue).toBe("fallback-model-2")
 
-    // Strict write confirmation on session/set_config_option MUST still reject a response carrying a malformed option!
+    // Default strict decode still treats a malformed sibling as malformed.
     const strictDecoded = decodeConfigOptionsResponse({
       configOptions: [
         { id: "model", name: "Model", category: "model", type: "select", currentValue: "m2", options: [{ value: "m2", name: "M2" }] },
@@ -642,6 +642,7 @@ rl.on("line", (line) => {
       },
       devinProfile,
     )
+    // A valid selected target is confirmed despite a malformed unrelated boolean sibling.
     const writeRes = await executeConfirmedConfigWrite({
       engine: {
         setMode: async () => ({}),
@@ -657,9 +658,30 @@ rl.on("line", (line) => {
       catalog,
       desired: { model: "m2" },
     })
-    expect(writeRes.kind).toBe("unconfirmed")
-    if (writeRes.kind === "unconfirmed") {
-      expect(writeRes.reason).toBe("malformed-write-response")
+    expect(writeRes.kind).toBe("confirmed")
+    if (writeRes.kind === "confirmed") {
+      expect(writeRes.confirmedApplied.model).toBe("m2")
+    }
+
+    // A malformed target still fails confirmation while a valid unrelated sibling decodes.
+    const malformedTargetRes = await executeConfirmedConfigWrite({
+      engine: {
+        setMode: async () => ({}),
+        setConfigOption: async () => ({
+          configOptions: [
+            { id: "model", name: "Model", category: "model", type: "select", currentValue: "", options: [{ value: "m2", name: "M2" }] },
+            { id: "broken_bool", type: "boolean", currentValue: true },
+          ],
+        }),
+      },
+      sessionId: "ses-strict-2",
+      profile: devinProfile,
+      catalog,
+      desired: { model: "m2" },
+    })
+    expect(malformedTargetRes.kind).toBe("unconfirmed")
+    if (malformedTargetRes.kind === "unconfirmed") {
+      expect(malformedTargetRes.reason).toBe("malformed-write-response")
     }
   })
 })

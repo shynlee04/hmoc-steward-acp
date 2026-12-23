@@ -5,7 +5,7 @@
 // listing are host-owned facts; the host double supplies them verbatim.
 
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -44,11 +44,54 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-const nativeScenario = (initialMode: string): Record<string, string> => ({
-  FAKE_ACP_SCENARIO: "native",
-  FAKE_ACP_NATIVE_POLICY: "1",
-  FAKE_ACP_INITIAL_MODE: initialMode,
-})
+const nativeScenario = (initialMode: string): Record<string, string> => {
+  const dir = mkdtempSync(join(tmpdir(), "nd-cont-cfg-"))
+  dirs.push(dir)
+  const cfgPath = join(dir, "catalog.json")
+  writeFileSync(cfgPath, JSON.stringify([
+    {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      type: "select",
+      currentValue: initialMode,
+      options: [
+        { value: initialMode, name: initialMode },
+        ...(initialMode === "plan" ? [] : [{ value: "plan", name: "Plan" }]),
+      ],
+    },
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: "swe-2-high",
+      options: [
+        { value: "adaptive", name: "Adaptive" },
+        { value: "swe-2-high", name: "SWE 2 High" },
+        { value: "swe-1-7-lightning-medium", name: "SWE 1.7 Lightning Medium" },
+        { value: "claude-opus-5-5-medium", name: "Claude Opus 5.5 Medium" },
+      ],
+    },
+    {
+      id: "thought_level",
+      name: "Thought Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: "max",
+      options: [
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "max", name: "Max" },
+      ],
+    },
+  ]))
+  return {
+    FAKE_ACP_SCENARIO: "native",
+    FAKE_ACP_CONFIG: cfgPath,
+    FAKE_ACP_INITIAL_MODE: initialMode,
+  }
+}
 
 const boot = async (): Promise<JourneyBoot> => {
   const host = await bootJourney({
@@ -119,6 +162,83 @@ const tempDir = (prefix: string): string => {
 }
 
 describe("native continuation", () => {
+  test("MH-88: an incomplete foreground shell pauses the bound child, then the same follow-up resumes once", async () => {
+    const host = await boot()
+    const sessionID = "ses_shellChild"
+    const providerID = antigravityProfile.provider
+    host.sessions.set(sessionID, {
+      id: sessionID, parentID: "ses_parent", agent: antigravityProfile.internalAgent,
+      model: { providerID, id: antigravityProfile.sentinelModel, variant: "default" },
+    })
+    const first = { id: "msg_1", type: "user", text: "Review the change" }
+    host.listings.set(sessionID, [first])
+    expect((await host.turn({ sessionID, providerID, prompt: first.text })).errors).toBe("")
+    const before = structuredClone(host.binding(sessionID))
+    const path = host.wirePaths.antigravity
+    const shell = { id: "msg_2", type: "shell", command: "echo ok", shellID: "sh_1", status: "running", time: { created: 1 } }
+    const next = { id: "msg_3", type: "user", text: "Finish the review" }
+    const followUp = (output: string) => host.turn({
+      sessionID, providerID,
+      prompt: [first.text, `The following shell command was executed by the user:\n\nCommand:\necho ok\n\nOutput:\n${output}`, next.text],
+    })
+    host.listings.set(sessionID, [first, shell, next])
+    expect((await followUp("")).errors).toContain("trajectory divergence cannot be classified")
+    expect(host.binding(sessionID)).toEqual(before)
+    expect(sentParams(path, "session/prompt")).toHaveLength(1)
+    host.listings.set(sessionID, [first, { ...shell, status: "exited", output: { output: "ok" } }, next])
+    expect((await followUp("ok")).errors).toBe("")
+    expect((await followUp("ok")).errors).toBe("")
+    const prompts = sentParams(path, "session/prompt")
+    expect(prompts).toHaveLength(2)
+    expect(sentParams(path, "session/new")).toHaveLength(1)
+    expect(prompts[1]?.sessionId).toBe(before?.foreignSessionID)
+    expect(deliveryRowTexts(promptText(prompts[1]!))).toEqual([
+      "The following shell command was executed by the user:\n\nCommand:\necho ok\n\nOutput:\nok", next.text,
+    ])
+    expect(host.binding(sessionID)?.consumedInputs).toEqual(["msg_1", "msg_2", "msg_3"])
+  })
+
+  test("MH-88: v2.6.6 empty-output steer synthetic row lets a bound child resume cleanly instead of pausing on trajectory divergence", async () => {
+    const host = await boot()
+    const sessionID = "ses_emptySteerChild"
+    const providerID = antigravityProfile.provider
+    host.sessions.set(sessionID, {
+      id: sessionID, parentID: "ses_parent", agent: antigravityProfile.internalAgent,
+      model: { providerID, id: antigravityProfile.sentinelModel, variant: "default" },
+    })
+    const first = { id: "msg_1", type: "user", text: "Inspect the logs" }
+    host.listings.set(sessionID, [first])
+    expect((await host.turn({ sessionID, providerID, prompt: first.text })).errors).toBe("")
+    const before = structuredClone(host.binding(sessionID))
+    const path = host.wirePaths.antigravity
+
+    const emptySteer = {
+      id: "msg_2",
+      type: "synthetic",
+      text: "Your previous response had no visible output. Continue and produce a visible response.",
+    }
+    const next = { id: "msg_3", type: "user", text: "Summarize the findings" }
+    host.listings.set(sessionID, [first, emptySteer, next])
+    const resumed = await host.turn({
+      sessionID,
+      providerID,
+      prompt: [first.text, emptySteer.text, next.text],
+      messages: [
+        { id: first.id, role: "user", text: first.text },
+        { id: emptySteer.id, role: "user", text: emptySteer.text },
+        { id: next.id, role: "user", text: next.text },
+      ],
+    })
+    expect(resumed.errors).toBe("")
+    expect(resumed.parts.at(-1)?.type).toBe("finish")
+    const prompts = sentParams(path, "session/prompt")
+    expect(prompts).toHaveLength(2)
+    expect(sentParams(path, "session/new")).toHaveLength(1)
+    expect(prompts[1]?.sessionId).toBe(before?.foreignSessionID)
+    expect(deliveryRowTexts(promptText(prompts[1]!))).toEqual([next.text])
+    expect(host.binding(sessionID)?.consumedInputs).toEqual(["msg_1", "msg_3"])
+  })
+
   for (const { profile, wire } of ACTIVE_TARGETS) {
     test(`[${profile.id}] a second turn on the same stamped child continues the one foreign session with zero model writes`, async () => {
       const host = await boot()

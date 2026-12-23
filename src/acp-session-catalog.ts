@@ -50,7 +50,13 @@ export type CatalogSemanticRole = "mode" | "model" | "effort" | "permissions"
 // Devin's `thought_level`, then the generic `thinking` spelling. Matching
 // prefers an exact id hit; the wire `category` is the semantic fallback so
 // `id: "thinking_level", category: "thought_level"` still resolves.
-export const DEFAULT_EFFORT_OPTION_IDS: readonly string[] = ["thinking_level", "thought_level", "thinking"]
+export const DEFAULT_EFFORT_OPTION_IDS: readonly string[] = [
+  "thinking_level",
+  "thought_level",
+  "thinking",
+  "reasoning_effort",
+  "effort",
+]
 const EFFORT_CATEGORIES: ReadonlySet<string> = new Set([
   "thought_level",
   "thinking_level",
@@ -125,6 +131,8 @@ const optionCatalogOf = (option: ConfigOption): ForeignOptionCatalog => {
   return {
     optionId: option.id,
     ...(option.category === undefined ? {} : { category: option.category }),
+    ...(option.type === undefined ? {} : { type: option.type }),
+    ...(option.description === undefined ? {} : { description: option.description }),
     ...(option.currentValue === undefined ? {} : { currentValue: option.currentValue }),
     values: (option.options ?? []).map((choice) => choice.value).filter((value) => value.length > 0),
     options: option.options ?? [],
@@ -317,12 +325,28 @@ const decodeFlatChoice = (
     }
   }
   seenChoices.add(choiceRecord.value)
+  let choiceMeta: Record<string, unknown> | null | undefined
+  if (choiceRecord._meta !== undefined) {
+    if (choiceRecord._meta === null) {
+      choiceMeta = null
+    } else {
+      const metaRecord = asRecord(choiceRecord._meta)
+      if (metaRecord === undefined) {
+        return {
+          ok: false,
+          detail: `config option ${JSON.stringify(optionId)} choice ${JSON.stringify(choiceRecord.value)} _meta is not an object or null`,
+        }
+      }
+      choiceMeta = metaRecord
+    }
+  }
   return {
     ok: true,
     choice: {
       value: choiceRecord.value,
       name: typeof choiceRecord.name === "string" ? choiceRecord.name : choiceRecord.value,
       ...(typeof choiceRecord.description === "string" ? { description: choiceRecord.description } : {}),
+      ...(choiceMeta === undefined ? {} : { _meta: choiceMeta }),
     },
   }
 }
@@ -340,9 +364,9 @@ const decodeOptionChoices = (
   if (first === undefined) {
     return { ok: false, detail: `config option ${JSON.stringify(optionId)} has a non-object choice` }
   }
-  const seenChoices = new Set<string>()
   if (first.group !== undefined || first.groupId !== undefined) {
     const seenGroups = new Set<string>()
+    const seenAcrossGroups = new Set<string>()
     for (const item of rawOptions) {
       const group = asRecord(item)
       if (group === undefined) {
@@ -356,17 +380,24 @@ const decodeOptionChoices = (
         return { ok: false, detail: `config option ${JSON.stringify(optionId)} has duplicate group ${JSON.stringify(groupKey)}` }
       }
       seenGroups.add(groupKey)
-      if (!Array.isArray(group.options) || group.options.length === 0) {
-        return { ok: false, detail: `config option ${JSON.stringify(optionId)} group ${JSON.stringify(groupKey)} has empty or non-array options` }
+      if (!Array.isArray(group.options)) {
+        return { ok: false, detail: `config option ${JSON.stringify(optionId)} group ${JSON.stringify(groupKey)} has non-array options` }
       }
+      const seenInGroup = new Set<string>()
       for (const child of group.options) {
-        const parsedChild = decodeFlatChoice(optionId, child, seenChoices)
+        const parsedChild = decodeFlatChoice(optionId, child, seenInGroup)
         if (!parsedChild.ok) return parsedChild
-        choices.push(parsedChild.choice)
+        // ACP v1 select groups (e.g. Recommended + All) may repeat the same
+        // value across distinct groups; preserve first occurrence deterministically.
+        if (!seenAcrossGroups.has(parsedChild.choice.value)) {
+          seenAcrossGroups.add(parsedChild.choice.value)
+          choices.push(parsedChild.choice)
+        }
       }
     }
     return { ok: true, choices }
   }
+  const seenChoices = new Set<string>()
   for (const choice of rawOptions) {
     const parsedChoice = decodeFlatChoice(optionId, choice, seenChoices)
     if (!parsedChoice.ok) return parsedChoice
@@ -403,8 +434,11 @@ const decodeSingleConfigOption = (
   if (entry.name !== undefined && typeof entry.name !== "string") {
     return { ok: false, id, detail: `config option ${JSON.stringify(id)} name is not a string` }
   }
-  if (entry.category !== undefined && typeof entry.category !== "string") {
-    return { ok: false, id, detail: `config option ${JSON.stringify(id)} category is not a string` }
+  if (entry.description !== undefined && entry.description !== null && typeof entry.description !== "string") {
+    return { ok: false, id, detail: `config option ${JSON.stringify(id)} description is not a string or null` }
+  }
+  if (entry.category !== undefined && entry.category !== null && typeof entry.category !== "string") {
+    return { ok: false, id, detail: `config option ${JSON.stringify(id)} category is not a string or null` }
   }
   if (entry.type !== undefined && typeof entry.type !== "string") {
     return { ok: false, id, detail: `config option ${JSON.stringify(id)} type is not a string` }
@@ -459,6 +493,7 @@ const decodeSingleConfigOption = (
     option: {
       id,
       name: typeof entry.name === "string" ? entry.name : id,
+      ...(typeof entry.description === "string" ? { description: entry.description } : {}),
       ...(typeof entry.category === "string" ? { category: entry.category } : {}),
       ...(typeof entry.type === "string" ? { type: entry.type } : {}),
       ...(currentValue === undefined ? {} : { currentValue }),
@@ -500,6 +535,44 @@ export const decodeConfigOptionsResponse = (
     ...(skipped.length === 0 ? {} : { skipped }),
   }
 }
+
+export type TargetConfigOptionCheck =
+  | { readonly ok: true; readonly option: ConfigOption }
+  | { readonly ok: false; readonly reason: "duplicate" | "skipped" | "missing"; readonly detail: string }
+
+// Target-specific integrity for resiliently decoded write confirmations: an
+// unrelated malformed sibling stays tolerated, while the requested option must
+// appear exactly once, decode cleanly, and be reported by exact requested id.
+export const validateDecodedTargetOption = (
+  raw: unknown,
+  decoded: Extract<ConfigResponseDecode, { readonly kind: "options" }>,
+  targetId: string,
+): TargetConfigOptionCheck => {
+  const rawList = asRecord(raw)?.configOptions
+  let occurrences = 0
+  if (Array.isArray(rawList)) {
+    for (const item of rawList) {
+      if (asRecord(item)?.id === targetId) occurrences += 1
+    }
+  }
+  if (occurrences > 1) {
+    return { ok: false, reason: "duplicate", detail: `configOptions repeated target ${JSON.stringify(targetId)} ${occurrences} times` }
+  }
+  const skipped = decoded.skipped?.find((item) => item.id === targetId)
+  if (skipped !== undefined) {
+    return { ok: false, reason: "skipped", detail: `target ${JSON.stringify(targetId)} was malformed: ${skipped.detail}` }
+  }
+  const option = decoded.configOptions.find((item) => item.id === targetId)
+  if (option === undefined) {
+    return { ok: false, reason: "missing", detail: `configOptions omitted target ${JSON.stringify(targetId)}` }
+  }
+  return { ok: true, option }
+}
+
+export const hasAmbiguousDuplicateConfigOption = (
+  decoded: Extract<ConfigResponseDecode, { readonly kind: "options" }>,
+): boolean =>
+  decoded.skipped?.some((item) => item.id !== undefined && decoded.configOptions.some((option) => option.id === item.id)) ?? false
 
 // --- Catalog evidence --------------------------------------------------------
 

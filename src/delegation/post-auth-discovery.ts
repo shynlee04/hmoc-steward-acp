@@ -1,4 +1,4 @@
-import { evaluateCatalogEvidenceScope } from "../core/catalog-evidence"
+import { evaluateCatalogEvidenceScope, type CatalogScopeIdentity } from "../core/catalog-evidence"
 import { runCatalogDiscovery, startupDiscoveryCandidates, startupDiscoveryEnabled } from "../core/discovery"
 import type { CatalogDiscoveryPreparedEngine, CatalogDiscoveryStorage, StartupDiscoveryProfile } from "../core/discovery"
 import { catalogEvidenceKey, parseCatalogEvidence } from "../acp-session-core"
@@ -7,12 +7,14 @@ import type { HarnessProfile } from "../harness-profile"
 import type { AcpBinaryProvenance } from "../launch-resolution"
 import { boundedJournalMessage, readAuthState, setAccountAuthStatus, type AuthStateDocument, type AuthStateStorage } from "../opencode/harness-auth-state"
 
+export type PostAuthCatalogInvalidation = "environment" | "transient-auth-refresh" | "signed-out" | "auth-failure"
+
 export interface PostAuthDiscoveryRegistrations {
   byHarness(harnessId: string): {
     readonly cell: { observeAuthEpoch(authEpoch: number): Promise<void> }
     readonly registration: {
       observeCatalog(doc: CatalogEvidence): Promise<void>
-      invalidateCatalog(): Promise<void>
+      invalidateCatalog(reason?: PostAuthCatalogInvalidation): Promise<void>
     }
   } | undefined
 }
@@ -91,8 +93,9 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
     profile: HarnessProfile,
     authEpoch: number,
     signInOverride?: "signed-in" | "signed-out",
+    accountIdOverride?: string,
   ): StartupDiscoveryProfile => {
-    const accountId = deps.readActiveAccountId(profile.id)
+    const accountId = accountIdOverride ?? deps.readActiveAccountId(profile.id)
     const signInState = signInOverride ?? deps.signIn[profile.id]
     const binary = deps.acpBinary[profile.id] ?? deps.refreshAcpBinary(profile)
     return {
@@ -112,18 +115,21 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
     }
   }
 
-  const readFreshProviderCatalog = async (harnessId: string, authEpoch: number): Promise<CatalogEvidence | undefined> => {
-    const binary = deps.acpBinary[harnessId]
-    if (binary === undefined) return undefined
-    const parsed = parseCatalogEvidence(await deps.storage.get(catalogEvidenceKey(harnessId)).catch((cause: unknown) => {
+  const readFreshProviderCatalog = async (
+    scope: CatalogScopeIdentity,
+  ): Promise<{ readonly evidence: CatalogEvidence; readonly authRejected: boolean } | undefined> => {
+    const parsed = parseCatalogEvidence(await deps.storage.get(catalogEvidenceKey(scope.harness)).catch((cause: unknown) => {
       const detail = boundedJournalMessage(cause)
-      discoveryJournal?.(`catalog-evidence "${harnessId}"`, `read failed: ${detail}`)
+      discoveryJournal?.(`catalog-evidence "${scope.harness}"`, `read failed: ${detail}`)
       return undefined
     }))
-    if (parsed === undefined || parsed.harness !== harnessId) return undefined
-    const accountId = deps.readActiveAccountId(harnessId) ?? "default"
-    const verdict = evaluateCatalogEvidenceScope(parsed, { kind: "provider-catalog", harness: harnessId, acpBinary: binary, authEpoch, accountId })
-    return verdict.status === "fresh" ? parsed : undefined
+    if (parsed === undefined || parsed.harness !== scope.harness) return undefined
+    const verdict = evaluateCatalogEvidenceScope(parsed, { kind: "provider-catalog", ...scope })
+    if (verdict.status !== "fresh") return undefined
+    return {
+      evidence: parsed,
+      authRejected: verdict.sessionAuthVerified === false,
+    }
   }
 
   const canScheduleDiscovery = (harnessId: string): boolean =>
@@ -144,7 +150,14 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
       profile,
       authEpoch,
       pendingAccountId === undefined ? undefined : "signed-in",
+      pendingAccountId,
     )
+    const expectedScope: CatalogScopeIdentity = {
+      harness: discoveryProfile.harness,
+      acpBinary: discoveryProfile.acpBinary,
+      authEpoch: discoveryProfile.authEpoch,
+      accountId: discoveryProfile.accountId ?? "default",
+    }
     const task = (async () => {
       try {
         const discovered = await runCatalogDiscovery({
@@ -156,13 +169,50 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
         })
         if (disposed || controller.signal.aborted || (deps.liveAuthEpoch[profile.id] ?? 0) !== authEpoch) return
         const outcome = discovered[0]?.receipt?.outcome
-        const evidence = discovered[0]?.evidence ?? (await readFreshProviderCatalog(profile.id, authEpoch))
+        const discoveredEvidence = discovered[0]?.evidence
+        const discoveredVerdict = discoveredEvidence === undefined
+          ? undefined
+          : evaluateCatalogEvidenceScope(discoveredEvidence, { kind: "provider-catalog", ...expectedScope })
+        const scopedDiscovered = discoveredEvidence !== undefined && discoveredVerdict?.status === "fresh"
+          ? { evidence: discoveredEvidence, authRejected: discoveredVerdict.sessionAuthVerified === false }
+          : undefined
+        const freshFallback = scopedDiscovered === undefined
+          ? await readFreshProviderCatalog(expectedScope)
+          : undefined
         if (disposed || controller.signal.aborted || (deps.liveAuthEpoch[profile.id] ?? 0) !== authEpoch) return
+        const evidence = scopedDiscovered?.evidence ?? freshFallback?.evidence
+        const authRejected = scopedDiscovered !== undefined
+          ? scopedDiscovered.authRejected
+          : freshFallback?.authRejected === true
+        const authFailure = outcome === "auth-required" || authRejected
+        const invalidateAuthFailure = async (): Promise<void> => {
+          try {
+            await deps.providerRegistrations.byHarness(profile.id)?.registration.invalidateCatalog("auth-failure")
+          } catch (cause: unknown) {
+            const detail = boundedJournalMessage(cause)
+            discoveryJournal?.(`catalog-invalidate "${profile.id}"`, `auth failure invalidation failed: ${detail}`)
+          }
+        }
         if (pendingAccountId !== undefined) {
-          // A created session with no catalog carrier still proves the
-          // account authenticates (same rule as the manual login probe);
-          // requiring evidence would strand zero-carrier accounts pending.
-          if (evidence !== undefined || outcome === "no-catalog") {
+          if (authFailure) {
+            const updated = deps.authStorage === undefined
+              ? undefined
+              : await setAccountAuthStatus(deps.authStorage, profile.id, pendingAccountId, "auth-failed", { bumpEpoch: false }).catch(() => undefined)
+            if (updated !== undefined) {
+              deps.signIn[profile.id] = updated.state
+              await deps.syncAccountLaunchCache(profile.id, updated).catch(() => {})
+            }
+            await invalidateAuthFailure()
+            await Promise.resolve(
+              deps.onAccountAuthStatus?.(profile.id, pendingAccountId, {
+                status: "needs_auth",
+                message: discovered[0]?.receipt?.detail ?? `${profile.id}: vendor CLI login required`,
+              }),
+            ).catch(() => {})
+          } else if (evidence !== undefined || outcome === "no-catalog") {
+            // A created session with no catalog carrier still proves the
+            // account authenticates (same rule as the manual login probe);
+            // requiring evidence would strand zero-carrier accounts pending.
             const updated = deps.authStorage === undefined
               ? undefined
               : await setAccountAuthStatus(deps.authStorage, profile.id, pendingAccountId, "verified", { bumpEpoch: false }).catch(() => undefined)
@@ -171,21 +221,11 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
               await deps.syncAccountLaunchCache(profile.id, updated).catch(() => {})
             }
             await Promise.resolve(deps.onAccountAuthStatus?.(profile.id, pendingAccountId, undefined)).catch(() => {})
-          } else if (outcome === "auth-required") {
-            const updated = deps.authStorage === undefined
-              ? undefined
-              : await setAccountAuthStatus(deps.authStorage, profile.id, pendingAccountId, "auth-failed", { bumpEpoch: false }).catch(() => undefined)
-            if (updated !== undefined) {
-              deps.signIn[profile.id] = updated.state
-              await deps.syncAccountLaunchCache(profile.id, updated).catch(() => {})
-            }
-            await Promise.resolve(
-              deps.onAccountAuthStatus?.(profile.id, pendingAccountId, {
-                status: "needs_auth",
-                message: discovered[0]?.receipt?.detail ?? `${profile.id}: vendor CLI login required`,
-              }),
-            ).catch(() => {})
           }
+        }
+        if (authFailure) {
+          if (pendingAccountId === undefined) await invalidateAuthFailure()
+          return
         }
         if (evidence === undefined) return
         deps.startupCatalog[profile.id] = evidence
@@ -226,18 +266,75 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
       await deps.syncAccountLaunchCache(harnessId, recorded)
       if (disposed) return
       deps.liveAuthEpoch[harnessId] = effectiveEpoch
-      deps.acpBinary[harnessId] = deps.refreshAcpBinary(profile)
+      const refreshedBinary = deps.refreshAcpBinary(profile)
+      deps.acpBinary[harnessId] = refreshedBinary
       abortHarness(harnessId, new Error(`superseded by authEpoch ${effectiveEpoch}`))
       const registered = deps.providerRegistrations.byHarness(harnessId)
+      const activeRecord = recorded?.accounts?.find((entry) => entry.accountId === recorded.activeAccountId)
+      const intendedAccountId = activeRecord?.accountId ?? deps.readActiveAccountId(harnessId) ?? "default"
+      const invalidationReason: PostAuthCatalogInvalidation =
+        activeRecord?.authStatus === "auth-failed"
+          ? "auth-failure"
+          : activeRecord?.authStatus === "pending-login"
+            ? "transient-auth-refresh"
+            : recorded?.state === "signed-out"
+              ? "signed-out"
+              : "transient-auth-refresh"
+      // Arm retention (or clear LKG) synchronously before any await after the
+      // epoch change so a mid-recycle projection cannot collapse to the sentinel.
+      let invalidationSettled: Promise<void> | undefined
+      if (registered !== undefined) {
+        try {
+          invalidationSettled = registered.registration.invalidateCatalog(invalidationReason).catch((cause: unknown) => {
+            const detail = boundedJournalMessage(cause)
+            discoveryJournal?.(`catalog-invalidate "${profile.id}"`, `auth-epoch invalidation failed: ${detail}`)
+          })
+        } catch (cause: unknown) {
+          const detail = boundedJournalMessage(cause)
+          discoveryJournal?.(`catalog-invalidate "${profile.id}"`, `auth-epoch invalidation failed: ${detail}`)
+        }
+      }
       await registered?.cell.observeAuthEpoch(effectiveEpoch)
+      await invalidationSettled
       if (registered === undefined || disposed) return
+      if (invalidationReason === "auth-failure") return
       if (recorded?.state === "signed-in") {
-        const fresh = await readFreshProviderCatalog(profile.id, effectiveEpoch)
+        const fresh = await readFreshProviderCatalog({
+          harness: profile.id,
+          acpBinary: refreshedBinary,
+          authEpoch: effectiveEpoch,
+          accountId: intendedAccountId,
+        })
         if (disposed || (deps.liveAuthEpoch[profile.id] ?? 0) !== effectiveEpoch) return
         if (fresh !== undefined) {
-          deps.startupCatalog[profile.id] = fresh
+          if (fresh.authRejected) {
+            const accountId = activeRecord?.accountId
+            const updated = deps.authStorage === undefined || accountId === undefined
+              ? undefined
+              : await setAccountAuthStatus(deps.authStorage, profile.id, accountId, "auth-failed", { bumpEpoch: false }).catch(() => undefined)
+            if (updated !== undefined) {
+              deps.signIn[profile.id] = updated.state
+              await deps.syncAccountLaunchCache(profile.id, updated).catch(() => {})
+            }
+            try {
+              await registered.registration.invalidateCatalog("auth-failure")
+            } catch (cause: unknown) {
+              const detail = boundedJournalMessage(cause)
+              discoveryJournal?.(`catalog-invalidate "${profile.id}"`, `auth failure invalidation failed: ${detail}`)
+            }
+            if (accountId !== undefined) {
+              await Promise.resolve(
+                deps.onAccountAuthStatus?.(profile.id, accountId, {
+                  status: "needs_auth",
+                  message: `${profile.id}: session reported unauthenticated`,
+                }),
+              ).catch(() => {})
+            }
+            return
+          }
+          deps.startupCatalog[profile.id] = fresh.evidence
           try {
-            await registered.registration.observeCatalog(fresh)
+            await registered.registration.observeCatalog(fresh.evidence)
           } catch (cause: unknown) {
             const detail = boundedJournalMessage(cause)
             discoveryJournal?.(`catalog-observe "${profile.id}"`, `auth-epoch publish failed: ${detail}`)
@@ -245,13 +342,6 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
           return
         }
       }
-      try {
-        await registered.registration.invalidateCatalog()
-      } catch (cause: unknown) {
-        const detail = boundedJournalMessage(cause)
-        discoveryJournal?.(`catalog-invalidate "${profile.id}"`, `auth-epoch invalidation failed: ${detail}`)
-      }
-      const activeRecord = recorded?.accounts?.find((entry) => entry.accountId === recorded.activeAccountId)
       const pendingLoginAccountId = activeRecord?.authStatus === "pending-login" ? activeRecord.accountId : undefined
       if ((recorded?.state === "signed-in" || pendingLoginAccountId !== undefined) && canScheduleDiscovery(profile.id)) {
         schedule(profile, effectiveEpoch, pendingLoginAccountId === undefined ? undefined : { pendingLoginAccountId })
@@ -324,13 +414,30 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
     if (currentEpoch <= startupEpoch || deps.signIn[profile.id] !== "signed-in") return
     const registered = deps.providerRegistrations.byHarness(profile.id)
     if (registered === undefined) return
-    const fresh = await readFreshProviderCatalog(profile.id, currentEpoch)
+    const binary = deps.acpBinary[profile.id]
+    const fresh = binary === undefined
+      ? undefined
+      : await readFreshProviderCatalog({
+          harness: profile.id,
+          acpBinary: binary,
+          authEpoch: currentEpoch,
+          accountId: deps.readActiveAccountId(profile.id) ?? "default",
+        })
     if (disposed || (deps.liveAuthEpoch[profile.id] ?? 0) !== currentEpoch) return
     if (fresh !== undefined) {
-      if (deps.startupCatalog[profile.id]?.authEpoch !== currentEpoch) {
-        deps.startupCatalog[profile.id] = fresh
+      if (fresh.authRejected) {
         try {
-          await registered.registration.observeCatalog(fresh)
+          await registered.registration.invalidateCatalog("auth-failure")
+        } catch (cause: unknown) {
+          const detail = boundedJournalMessage(cause)
+          discoveryJournal?.(`catalog-invalidate "${profile.id}"`, `mount catch-up invalidation failed: ${detail}`)
+        }
+        return
+      }
+      if (deps.startupCatalog[profile.id]?.authEpoch !== currentEpoch) {
+        deps.startupCatalog[profile.id] = fresh.evidence
+        try {
+          await registered.registration.observeCatalog(fresh.evidence)
         } catch (cause: unknown) {
           const detail = boundedJournalMessage(cause)
           discoveryJournal?.(`catalog-observe "${profile.id}"`, `mount catch-up failed: ${detail}`)

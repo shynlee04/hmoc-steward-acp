@@ -218,23 +218,17 @@ export interface SubagentActivityMeta {
   readonly lastActivitySecondsAgo: number
   readonly stepCount: number
   readonly activeTools: readonly string[]
+  readonly completedToolCount: number
+  readonly totalToolCount: number
+  readonly lastToolName?: string
+  readonly reasoningCount: number
+  readonly textChars: number
 }
 
 export interface SubagentActivitySnapshot extends SubagentActivityMeta {
   readonly sessionID: string
   readonly status: "running" | "completed" | "error" | "interrupted"
   readonly output: string
-}
-
-export interface OpenCodeSubagentWaitOptions {
-  /** Aborts ONLY on explicit user/parent cancellation (Esc / bridge close). */
-  readonly signal?: AbortSignal
-  /** Aborts when the HTTP MCP transport disconnects. Detaches waiter without interrupting child. */
-  readonly detachSignal?: AbortSignal
-  /** Safe per-call transport wait slice in ms. Yields status="running" without interrupting child. */
-  readonly waitSliceMs?: number
-  /** Invoked with a promise that resolves when a detached/sliced foreground child finishes. */
-  readonly onDetachedPending?: (pending: Promise<void>) => void
 }
 
 export interface OpenCodeSubagentCallResult {
@@ -244,16 +238,13 @@ export interface OpenCodeSubagentCallResult {
   readonly activity?: SubagentActivityMeta
 }
 
-export interface OpenCodeSubagentWaitInput {
+export interface OpenCodeSubagentCancelInput {
   readonly parentSessionID: string
   readonly sessionIDs: readonly string[]
-  readonly mode?: "any" | "all"
-  readonly waitMs: number
-  readonly cancel?: boolean
 }
 
-export interface OpenCodeSubagentWaitResult {
-  readonly status: "completed" | "running" | "error"
+export interface OpenCodeSubagentCancelResult {
+  readonly status: "running" | "error" | "cancelled" | "completed"
   readonly children: readonly SubagentActivitySnapshot[]
 }
 
@@ -262,12 +253,11 @@ export interface OpenCodeSubagentPort {
   readonly executeSubagent: (
     input: OpenCodeSubagentCallInput,
     signal: AbortSignal,
-    options?: OpenCodeSubagentWaitOptions,
   ) => Promise<OpenCodeSubagentCallResult>
-  readonly waitSubagents?: (
-    input: OpenCodeSubagentWaitInput,
-    options?: OpenCodeSubagentWaitOptions,
-  ) => Promise<OpenCodeSubagentWaitResult>
+  readonly cancelSubagents?: (
+    input: OpenCodeSubagentCancelInput,
+    signal?: AbortSignal,
+  ) => Promise<OpenCodeSubagentCancelResult>
 }
 
 export interface SessionMcpBridge {
@@ -275,9 +265,8 @@ export interface SessionMcpBridge {
   readonly port: number
   readonly token: string
   readonly mcpServerEntry: McpServerEntry
-  readonly hasActiveForegroundCalls?: () => boolean
-  // ADR-15A: abort every in-flight MCP call without closing the loopback
-  // server, so `Esc` unblocks a foreground wait and the next turn reuses it.
+  // ADR-021: abort only in-flight HTTP JSON-RPC handlers pre-response without
+  // closing the loopback listener or interrupting already-launched async children.
   readonly cancelInFlight?: (reason?: Error) => void
   readonly close: () => Promise<void>
 }
@@ -285,10 +274,35 @@ export interface SessionMcpBridge {
 export type CanonicalHarnessSession = HarnessSession<
   Partial<CanonicalSessionClientCapabilities>,
   ObservedSessionClient<
-    { readonly mcpServers?: readonly McpServerEntry[]; readonly systemPrompt?: string; readonly meta?: AcpJsonObject },
+    {
+      readonly mcpServers?: readonly McpServerEntry[]
+      readonly systemPrompt?: string
+      readonly meta?: AcpJsonObject
+      readonly preferResume?: boolean
+      readonly forkFromSessionId?: string
+      readonly signal?: AbortSignal
+    },
     LoadSessionResult,
     Omit<PromptOutcome, "stopReason"> & { readonly rawStopReason?: string }
   > & {
+    readonly forkSession?: (
+      request: {
+        readonly sessionId: string
+        readonly cwd: string
+        readonly mcpServers?: readonly McpServerEntry[]
+        readonly systemPrompt?: string
+      },
+      input?: {
+        readonly mcpServers?: readonly McpServerEntry[]
+        readonly systemPrompt?: string
+        readonly meta?: AcpJsonObject
+        readonly signal?: AbortSignal
+      },
+    ) => Promise<{
+      readonly sessionId: string
+      readonly observation: LoadSessionResult
+      readonly configOptions?: readonly import("../protocol/canonical").CanonicalConfigOption[]
+    }>
     readonly compactSession?: (sessionId: string, signal?: AbortSignal) => Promise<unknown>
     readonly clearToolCallFacts?: (sessionId: string) => void
   }
@@ -408,12 +422,14 @@ export interface NativeDelegationDriver extends LanguageModelV3 {
   childState(childSessionID: string): Promise<"busy" | "paused-ambiguous" | "settled" | "unknown">
   inFlightClaim(childSessionID: string): "admission" | "executing" | undefined
   preemptTurn?(childSessionID: string, options?: { readonly emitCancelFinish?: boolean }): Promise<void>
+  interruptSession?(childSessionID: string, terminalSeq?: number): Promise<void>
   observeAuthEpoch?(authEpoch: number): Promise<void> | void
   refreshEnvironment?(): Promise<void>
   onAuthEpochAdvance?(listener: (harnessId: string, authEpoch: number) => void | Promise<void>): () => void
   ownsChild(childSessionID: string): boolean
   hasActiveForegroundSubagents?(childSessionID: string): boolean
   forgetSession?(childSessionID: string): Promise<void> | void
+  noteChildTerminal?(childSessionID: string): void
   isIdle(): boolean
   hasRetirementHold?(): boolean
   retire(): Promise<void>

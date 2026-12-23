@@ -5,6 +5,7 @@
 import { realpath } from "node:fs/promises"
 import { scrubSpawnEnv, stripLoaderEnv, type Acp } from "../acp"
 import { stripIsolatedAccountEnv } from "../acp-frames"
+import { sessionAuthVerifiedFor } from "../core/discovery-helpers"
 import {
   isWindowsPlatform,
   mergeExplicitHarnessEnv,
@@ -268,6 +269,9 @@ export const probeManualAccountAuth: ManualAccountAuthProber = async (input) => 
       throw new Error("session/new returned an empty sessionId")
     }
     await client.closeSessionIfAdvertised(session.sessionId).catch(() => false)
+    if (!sessionAuthVerifiedFor(session.latestAuthStatus, session.sessionId)) {
+      throw new Error("session/new reported unauthenticated")
+    }
   } catch (error) {
     throw new Error(
       `${profile.id}: sign-in verification failed (${boundedJournalMessage(error)}); complete login in your terminal and try again`,

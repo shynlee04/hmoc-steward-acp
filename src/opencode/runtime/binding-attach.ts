@@ -4,7 +4,7 @@ import { frozenCreationSettings, type ContinuationDriftVerdict } from "../../con
 import type { ConfigWriteContext } from "../../core/harness-session"
 import { currentSettingsView } from "../../core/native-binding"
 import type { LiveSessionCatalogSnapshot, TrajectorySwitchCause } from "../../core/trajectory-transition-planner"
-import { advertisesResumeSession, type V1SessionInput } from "../../harnesses/v1-session"
+import { advertisesResumeSession, systemPromptModeFor, type V1SessionInput } from "../../harnesses/v1-session"
 import type { CanonicalSetConfigOptionRequest, CanonicalSystemPrompt } from "../../protocol/canonical"
 import { decideContinuationReconciliation, evaluateResumeVerdict } from "../../resume-policy"
 import type { CanonicalHarnessSession, OwnedTrajectoryBinding } from "../provider-types"
@@ -12,7 +12,7 @@ import { buildLiveCatalogSnapshot } from "../native-switch"
 import { recordCatalogObservation } from "./catalog-evidence"
 import { dropSessionCatalog, journalDriftVerdict, learnSession } from "./catalog-state"
 import { initConfigWrite } from "./creation-settings"
-import { markAccountAuthVerified, notifyAuthEpochAdvance } from "./engine-auth"
+import { markAccountAuthVerified, notifyAuthEpochAdvance, rejectSessionAuth } from "./engine-auth"
 import { unwrapBridge, type RuntimeServingSession } from "./engine-session"
 import { journal } from "./journal"
 import { closeSessionMcpBridge, openRuntimeSessionMcpBridge } from "./mcp-bridge-session"
@@ -158,18 +158,23 @@ export async function attachForeignSession(
   })
   const effectiveMcpServers = input.mcpServers ?? mcp.mcpServers
   const effectiveSystemPrompt = input.systemPrompt ?? [binding.roleSystemText, binding.operator?.text].filter(Boolean).join("\n\n")
-  const promptForMeta =
+  const promptMode =
+    runtime.options.profile.dialect.sessionSystemPromptMeta === undefined
+      ? systemPromptModeFor(session.capabilities.initialized)
+      : undefined
+  const promptForSession =
     effectiveSystemPrompt.length > 0 &&
-    runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined
+    (runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined || promptMode !== undefined)
       ? effectiveSystemPrompt
       : undefined
   const useResume = supportsResume && !requireLoadReplay
   const attachInput: V1SessionInput | undefined =
-    useResume || effectiveMcpServers !== undefined || promptForMeta !== undefined
+    useResume || effectiveMcpServers !== undefined || promptForSession !== undefined
       ? {
           ...(useResume ? { preferResume: true } : {}),
           ...(effectiveMcpServers === undefined ? {} : { mcpServers: effectiveMcpServers }),
-          ...(promptForMeta === undefined ? {} : { systemPrompt: promptForMeta }),
+          ...(promptForSession === undefined ? {} : { systemPrompt: promptForSession }),
+          ...(promptForSession === undefined || promptMode === undefined ? {} : { systemPromptMode: promptMode }),
         }
       : undefined
   const closeOpenedMcp = async (): Promise<void> => {
@@ -201,7 +206,7 @@ export async function attachForeignSession(
             sessionId: foreignSessionID,
             cwd: runtime.options.cwd,
             ...(effectiveMcpServers === undefined ? {} : { mcpServers: effectiveMcpServers }),
-            ...(promptForMeta === undefined ? {} : { systemPrompt: promptForMeta }),
+            ...(promptForSession === undefined ? {} : { systemPrompt: promptForSession }),
           },
           ...(attachInput === undefined ? {} : { input: attachInput }),
         }),
@@ -249,8 +254,13 @@ export async function attachForeignSession(
   }
 
   const observedAt = new Date().toISOString()
-  learnSession(runtime, foreignSessionID, loaded, "session/load", binding.accountId, true)
   recordCatalogObservation(runtime, "session/load", session, foreignSessionID, sessionID, loaded, observedAt, binding.accountId, true)
+  if (loaded.latestAuthStatus?.state === "unauthenticated") {
+    runtime.enginePool.unbindHost(hostSessionId, foreignSessionID, owningSlot?.accountKey)
+    await closeOpenedMcp()
+    return { kind: "error", error: await rejectSessionAuth(runtime, binding.accountId) }
+  }
+  learnSession(runtime, foreignSessionID, loaded, "session/load", binding.accountId, true)
   if (input.verifyReplayed !== undefined) {
     const replayCheck = input.verifyReplayed()
     if (!replayCheck.ok) {

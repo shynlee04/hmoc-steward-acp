@@ -2,14 +2,15 @@ import { currentSettingsView, isForeignObservedChildBinding, isOwnedTrajectoryBi
 import { isForeignSubagentReplaySeedPrompt } from "./native-subagent-format"
 import { SteerSettlementAmbiguousError } from "./steer-admission"
 import type { NativeDelegationDriver, NativeDelegationDriverOptions, SessionBindingRead } from "./provider-types"
-import { doStream, preemptAdmission } from "./runtime/admission"
-import { cleanPersistedOwnedBinding, PENDING_SWITCH_PREFIX } from "./runtime/binding-format"
+import { doStream } from "./runtime/admission"
+import { interruptSession, preemptAdmission } from "./runtime/admission-abort"
+import { cleanPersistedOwnedBinding } from "./runtime/binding-format"
 import { persistBinding, readSessionBinding } from "./runtime/binding-storage"
-import { observeAuthEpoch, refreshEngineEnvironment } from "./runtime/engine-auth"
+import { observeAuthEpoch, recycleIdleDriverEngine, refreshEngineEnvironment } from "./runtime/engine-auth"
 import { readNativeCheckpoint, inspectChild } from "./runtime/inspection"
 import { journal } from "./runtime/journal"
 import { emptyUsage } from "./runtime/language-stream"
-import { steerSettleDeadlineMs, isDriverIdleForAuthRecycle, closeDriver, forgetSession } from "./runtime/lifecycle"
+import { steerSettleDeadlineMs, isDriverIdleForAuthRecycle, closeDriver, forgetSession, settleIdle } from "./runtime/lifecycle"
 import { repliesDroppedDetail } from "./runtime/permission-outcomes"
 import { settleRequest } from "./runtime/permission-requests"
 import { handleHostPermissionReply } from "./runtime/permission-router"
@@ -54,6 +55,10 @@ export const createNativeDelegationDriver = (
   runtimeOverrides?: { readonly ownershipRegistry?: SessionOwnershipRegistry },
 ): NativeDelegationDriver => {
   const runtime = new ProviderRuntime(options, runtimeOverrides)
+  runtime.unregisterBackgroundClear = runtime.ownershipRegistry.registerBackgroundClearListener(() => {
+    if (runtime.closeStarted) return
+    void recycleIdleDriverEngine(runtime).catch(() => {}).finally(() => settleIdle(runtime))
+  })
   const driver: NativeDelegationDriver = {
     specificationVersion: "v3",
     provider: options.profile.provider,
@@ -144,6 +149,7 @@ export const createNativeDelegationDriver = (
       journal(runtime, { event: "steer-settlement-ambiguous", session: childSessionID, deadlineMs })
       throw new SteerSettlementAmbiguousError(childSessionID, deadlineMs)
     },
+    interruptSession: (childSessionID, terminalSeq) => interruptSession(runtime, childSessionID, terminalSeq),
     observeAuthEpoch: (epoch) => observeAuthEpoch(runtime, epoch),
     refreshEnvironment: () => refreshEngineEnvironment(runtime),
     onAuthEpochAdvance: (listener) => {
@@ -176,12 +182,6 @@ export const createNativeDelegationDriver = (
       if (replayChannel !== undefined && !replayChannel.isSettled() && !replayChannel.isDisposed()) {
         return true
       }
-      if (
-        runtime.mcpBridges.get(childSessionID)?.hasActiveForegroundCalls?.() === true ||
-        runtime.mcpBridges.get(`${PENDING_SWITCH_PREFIX}${childSessionID}`)?.hasActiveForegroundCalls?.() === true
-      ) {
-        return true
-      }
       for (const [entryKey, foreignID, turn] of runtime.activeForeignTurns.scopedEntries()) {
         if (turn.nativeSessionID === childSessionID && mapGet(runtime.subagentsByForeign, foreignID, entryKey, entryKey !== undefined)?.hasActiveForegroundSubagents?.() === true) {
           return true
@@ -197,6 +197,7 @@ export const createNativeDelegationDriver = (
       return false
     },
     forgetSession: (sessionID) => forgetSession(runtime, sessionID),
+    noteChildTerminal: (childSessionID) => runtime.ownershipRegistry.clearBackgroundSubagent(childSessionID),
     isIdle: () => isDriverIdleForAuthRecycle(runtime),
     hasRetirementHold: () => false,
     retire: async () => {
@@ -214,6 +215,7 @@ export const createNativeDelegationDriver = (
     },
     close: async () => {
       runtime.unregisterOwnershipEviction()
+      runtime.unregisterBackgroundClear()
       await closeDriver(runtime)
     },
   }

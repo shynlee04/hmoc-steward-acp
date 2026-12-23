@@ -94,7 +94,6 @@ const makeDriver = (
     spawnEngine: fakeEngineSpawn({
       env: {
         FAKE_ACP_LOG: opts.log,
-        FAKE_ACP_NATIVE_POLICY: "1",
         FAKE_ACP_INITIAL_MODE: "accept-edits",
         ...(opts.env ?? {}),
       },

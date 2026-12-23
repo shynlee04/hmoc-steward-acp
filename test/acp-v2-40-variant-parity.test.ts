@@ -185,12 +185,12 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
     expect(cliResult.agentInfo).toEqual({
       name: "github-copilot-acp",
       title: "GitHub Copilot",
-      version: "1.0.125",
+      version: "1.0.129",
     })
     expect(lsResult.agentInfo).toEqual({
       name: "copilot-language-server",
       title: "GitHub Copilot Language Server",
-      version: "1.580.1",
+      version: "1.582.0",
     })
 
     const cliModelFacet = cliResult.configOptions.find((opt) => opt.configId === "model")

@@ -20,7 +20,7 @@ import { parseCatalogEvidence } from "../src/acp-session-core"
 import type { CatalogBinaryStamp, CatalogEvidence } from "../src/acp-session-core"
 import { createCatalogPublisher } from "../src/delegation/catalog-publish"
 import type { CatalogPublishScope } from "../src/delegation/catalog-publish"
-import { devinProfile } from "../src/harness-profile"
+import { DEFAULT_HARNESS_OUTPUT_LIMIT, devinProfile } from "../src/harness-profile"
 
 const BIN = "/fake/devin"
 const VER = "3000.0.0"
@@ -87,13 +87,13 @@ test("published rows explicitly advertise text-only input and output (ADR-F)", (
   }
 })
 
-// Honest-unknown `{context: 0, output: 0}` with no context bound, and the scoped freshest
-// learned window with provenance once a usage observation lands.
+// Evidence-backed `limit.context` (`0` when unevidenced, scoped learned window
+// once usage lands) paired with conservative `defaultOutputLimit` on active rows.
 test("honest-unknown limit without usage; scoped usage bound publishes cleanly", () => {
   const unevidenced = publisher({ seed: devinEvidence() }).inventory()
   for (const row of unevidenced) {
     expect(row.limit.context).toBe(0)
-    expect(row.limit.output).toBe(0)
+    expect(row.limit.output).toBe(devinProfile.defaultOutputLimit ?? DEFAULT_HARNESS_OUTPUT_LIMIT)
   }
   const bound = publisher({
     seed: devinEvidence([
@@ -111,7 +111,7 @@ test("honest-unknown limit without usage; scoped usage bound publishes cleanly",
   }).inventory()
   const carrier = bound.find((row) => row.id === "swe-2-high")!
   expect(carrier.limit.context).toBe(196_608)
-  expect(carrier.limit.output).toBe(0)
+  expect(carrier.limit.output).toBe(devinProfile.defaultOutputLimit ?? DEFAULT_HARNESS_OUTPUT_LIMIT)
   expect(carrier.capabilities.input).toEqual(["text"])
 })
 

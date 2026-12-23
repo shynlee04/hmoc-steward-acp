@@ -1,5 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
-import type { SessionCompaction, SessionContext } from "@opencode/plugin/promise/session"
+import type { SessionCompaction, SessionCompactionResult, SessionContext } from "@opencode/plugin/promise/session"
 import { isOwnedTrajectoryBinding } from "../core/native-binding"
 import { RUNTIME_PROFILES, type HarnessProfile } from "../harness-profile"
 import { foldWindow, isFoldCheckpointRow, type FoldPrior } from "../opencode/native-checkpoint"
@@ -7,9 +7,13 @@ import {
   NATIVE_CONSUMED_KEY,
   asRecord,
   classifyContextRow,
+  classifySyntheticRow,
   collectFoldablePendingInputs,
   consumedStamp,
+  ephemeralGoalReminderText,
   hostNoticeText,
+  isForkNoticeRow,
+  isStrippedSystemMessage,
   joinedText,
   modeledWireText,
   parsePendingInputs,
@@ -34,6 +38,7 @@ import {
 } from "../opencode/provider-adapter"
 import { createNativeSelectionObserver, stampNativeSelection } from "../opencode/selection-provenance"
 import { asPlainRecord, isPlainRecord } from "../protocol/plain-record"
+import { attachChildLineageToCompaction, collectDirectChildLineageIndex } from "./child-lineage-index"
 import { sanitizeCompactionReplay } from "./context-replay"
 import type { ProviderDispatchCell } from "./dispatch-cell"
 
@@ -220,24 +225,19 @@ const priorFoldOf = (
 ): FoldPrior | undefined => {
   if (barrier === undefined) return undefined
   const id = barrier.id
-  const transcript = metadata?.source === "native-delegation" && metadata["fold"] !== undefined &&
-    typeof metadata["transcript"] === "string" && metadata["transcript"] !== ""
+  const isPriorFold = metadata?.source === "native-delegation" && metadata["fold"] !== undefined
+  const transcript = isPriorFold && typeof metadata["transcript"] === "string" && metadata["transcript"] !== ""
     ? metadata["transcript"]
+    : undefined
+  const summary = isPriorFold && typeof barrier.summary === "string" && barrier.summary !== ""
+    ? barrier.summary
     : undefined
   return {
     ...(typeof id === "string" ? { checkpointID: id } : {}),
     ...(transcript === undefined ? {} : { transcript }),
+    ...(summary === undefined ? {} : { summary }),
   }
 }
-
-const hasNativeCompactionBarrier = (infos: readonly unknown[] | undefined): boolean =>
-  infos !== undefined && infos.some((row) => {
-    const rec = asRecord(row)
-    if (rec === undefined) return false
-    if (rec["type"] === "compaction") return true
-    const win = extractCompactionWindowMessages(rec)
-    return win !== undefined && win.length > 0
-  })
 
 export interface SessionHookDeps {
   readonly ctx: PluginContext
@@ -263,36 +263,68 @@ export const buildSessionContextHook = (deps: SessionHookDeps) => {
       resolvePromotedForeignChildIDs(storageGet, ctx.session, profile.provider, infos, messages),
       resolveSuppressedNoticeIds(storageGet, event.sessionID, infos, undefined, messages),
     ])
-    const nativeBarrierPresent = hasNativeCompactionBarrier(infos)
+    const barrier = infos === undefined ? undefined : newestCompletedBarrier(infos)
+    const nativeWindow = typeof barrier?.summary === "string" && barrier.summary.trim() !== ""
+      ? undefined : extractCompactionWindowMessages(barrier)
+    const beforeBarrier = new Set<string>()
     const infoById = new Map<string, Record<string, unknown>>()
     const skillNames = new Map<string, string>()
     if (infos !== undefined) {
+      let foldedPrefix = barrier !== undefined
       for (const info of infos) {
+        if (info === barrier) foldedPrefix = false
         const record = asRecord(info)
         if (record !== undefined && typeof record.id === "string" && typeof record.type === "string") {
+          if (foldedPrefix) {
+            beforeBarrier.add(record.id)
+            continue
+          }
           infoById.set(record.id, record)
           if (record.type === "skill" && typeof record.name === "string" && record.name !== "") skillNames.set(record.id, record.name)
         }
       }
     }
     const system: WireSystemProjection[] = []
+    let goalReminder: string | undefined
+    let goalReminderSlot: 0 | 1 | undefined
+    let strippedSystem = 0
+    let nonStrippedNonReminder = 0
+    const firstListedIdx = nativeWindow === undefined ? -1 :
+      messages.findIndex((message) => typeof message.id === "string" && infoById.has(message.id))
     const eventSystemKeys = new Map<string, number>()
-    const rows = messages.flatMap((message) => {
+    const rows = messages.flatMap((message, index) => {
       if (message.role === "system") {
-        if (Array.isArray(message.content)) {
-          const hasTextPart = message.content.some(
-            (part) => isPlainRecord(part) && part.type === "text" && typeof part.text === "string",
-          )
-          const isEffortOnly = message.content.every(
-            (part) => isPlainRecord(part) && part.type === "effort",
-          )
-          if (!hasTextPart || isEffortOnly) return []
+        if (isStrippedSystemMessage(message.content)) {
+          strippedSystem += 1
+          return []
         }
+        nonStrippedNonReminder += 1
         const raw = rawJoinedText(message.content)
+        const systemId = typeof message.id === "string" && message.id !== "" ? message.id : undefined
+        const syntheticInfo = systemId === undefined ? undefined : infoById.get(systemId)
+        if (systemId !== undefined && syntheticInfo?.type === "synthetic") {
+          const synthetic = { id: systemId, text: syntheticInfo.text ?? raw, metadata: syntheticInfo.metadata ?? asRecord(asRecord(message)?.["metadata"]) }
+          return classifySyntheticRow(synthetic, promotedChildIDs, suppressedNoticeIds) === "host-context"
+            ? [{ id: systemId, kind: "other" as const, wireRole: "user" as const, text: wireSystemProjection(raw) }]
+            : [{ id: systemId, kind: "unknown" as const, text: wireSystemProjection(raw) }]
+        }
         eventSystemKeys.set(raw, (eventSystemKeys.get(raw) ?? 0) + 1)
         system.push({ text: wireSystemProjection(raw) })
         return []
       }
+      const postStripIndex = index - strippedSystem
+      const isGoalReminderSlot =
+        strippedSystem === 0 ? index === Math.min(1, messages.length - 1) : (postStripIndex === 0 || postStripIndex === 1)
+      if (goalReminder === undefined && isGoalReminderSlot) {
+        const reminder = ephemeralGoalReminderText(message)
+        if (reminder !== undefined) {
+          goalReminder = reminder
+          goalReminderSlot = postStripIndex === 0 ? 0 : 1
+          return []
+        }
+      }
+      const entryIndex = nonStrippedNonReminder
+      nonStrippedNonReminder += 1
       if (typeof message.id !== "string" || message.id === "") return []
       const info = infos === undefined ? undefined : infoById.get(message.id)
       const msgRec = asRecord(message)
@@ -300,24 +332,23 @@ export const buildSessionContextHook = (deps: SessionHookDeps) => {
       const text = joinedText(content)
       const modeled = modeledWireText(content)
       const messageMeta = asRecord(msgRec?.["metadata"])
-      const syntheticFallback = hostNoticeText(text) || (messageMeta !== undefined && (
-        ["subagent", "native-delegation", "shell", "codemode", "generate_image", "generate_video"].includes(String(messageMeta["source"])) ||
-        messageMeta["foreignSubagent"] !== undefined || messageMeta["notice"] !== undefined || messageMeta["instruction"] !== undefined
-      ))
-      const fallbackRow = !nativeBarrierPresent ? undefined
-        : message.role === "assistant" || message.role === "tool" ? { id: message.id, type: message.role, text, metadata: messageMeta }
-        : message.role === "user" ? { id: message.id, type: syntheticFallback ? "synthetic" : "user", text, metadata: messageMeta }
-        : undefined
-      const kind = infos === undefined ? ("unknown" as const) : classifyContextRow(
-        info === undefined ? fallbackRow : { id: message.id, type: info.type, text: info.text ?? text, metadata: info.metadata ?? messageMeta },
-        promotedChildIDs,
-        suppressedNoticeIds,
-      )
+      // Switching providers can re-expand the native window on wire. The barrier already represents its prefix.
+      const inNativeWindowPrefix =
+        nativeWindow !== undefined && (firstListedIdx !== -1 ? index < firstListedIdx : entryIndex < nativeWindow.length)
+      const contextOnly = beforeBarrier.has(message.id) || inNativeWindowPrefix ||
+        (barrier !== undefined && message.role === "user" && (hostNoticeText(text) || isForkNoticeRow({ id: message.id, text })))
+      const kind = info !== undefined
+        ? classifyContextRow({ id: message.id, type: info.type, text: info.text ?? text, metadata: info.metadata ?? messageMeta },
+          promotedChildIDs, suppressedNoticeIds)
+        : !contextOnly ? "unknown" as const
+        : suppressedNoticeIds?.has(message.id) || isForeignSubagentNoticeMessage(msgRec, undefined) !== undefined
+          ? "foreign-notice" as const : "other" as const
       const name = kind === "skill" ? skillNames.get(message.id) : undefined
       return [{
         id: message.id,
         kind,
         text,
+        ...(kind === "other" ? { wireRole: message.role === "user" ? "user" as const : "non-user" as const } : {}),
         ...(modeled.text === text ? {} : { wire: modeled.text }),
         ...(modeled.unmodeledMedia.length === 0 ? {} : { unmodeledMedia: modeled.unmodeledMedia }),
         ...(name === undefined ? {} : { name }),
@@ -340,7 +371,6 @@ export const buildSessionContextHook = (deps: SessionHookDeps) => {
       }).join("\n\n")
     let folded: readonly FoldedInput[] | "invalid" | undefined
     if (infos !== undefined) {
-      const barrier = newestCompletedBarrier(infos)
       const barrierId = barrier === undefined ? undefined : Reflect.get(barrier, "id")
       const stewardCompaction = barrier === undefined ? undefined : extractStewardCompactionMetadata(barrier)
       if (
@@ -367,6 +397,10 @@ export const buildSessionContextHook = (deps: SessionHookDeps) => {
     options[NATIVE_CONSUMED_KEY] = consumedStamp({
       rows,
       system,
+      ...(goalReminder === undefined ? {} : {
+        goalReminder,
+        ...(goalReminderSlot === undefined ? {} : { goalReminderSlot }),
+      }),
       evidence: infos === undefined ? "unverified" : "verified",
       role: { agent: String(event.agent), system: baseline, updates },
       ...(folded === undefined ? {} : { folded }),
@@ -388,6 +422,9 @@ export const buildSessionCompactionHook = (deps: Omit<SessionHookDeps, "selectio
     const contextRows = (): Promise<readonly unknown[] | undefined> => typeof lookup === "function"
       ? lookup({ sessionID: event.sessionID }).then((rows) => rows, () => undefined)
       : Promise.resolve(undefined)
+    const setResult = async (result: SessionCompactionResult): Promise<void> => {
+      event.result = attachChildLineageToCompaction(result, await collectDirectChildLineageIndex(ctx.session, event.sessionID))
+    }
     if (checkpoint.kind !== "bound") {
       const infos = await contextRows()
       if (checkpointSeen && infos === undefined) {
@@ -397,7 +434,7 @@ export const buildSessionCompactionHook = (deps: Omit<SessionHookDeps, "selectio
       const prior = infos === undefined ? undefined : newestCompletedBarrier(infos)
       const fold = foldWindow({ sessionID: event.sessionID, kind: "unbound", messages, prior: priorFoldOf(prior, prior === undefined ? undefined : barrierMetadata(prior)), harness: profile.id })
       if (fold.kind !== "folded") { console.error(`[${pluginId}] native-delegation: unbound fold withheld for ${event.sessionID} — ${fold.reason}`); return }
-      event.result = { summary: fold.summary, metadata: { source: "native-delegation", fold: "unbound", transcript: fold.transcript } }
+      await setResult({ summary: fold.summary, metadata: { source: "native-delegation", fold: "unbound", transcript: fold.transcript } })
       return
     }
     const bareSummary = checkpoint.summary.split("\n").filter((line) => !line.startsWith("Continue this child on the same binding")).join("\n")
@@ -405,11 +442,13 @@ export const buildSessionCompactionHook = (deps: Omit<SessionHookDeps, "selectio
     const legacy = checkpoint.turn > 0 && checkpoint.consumedInputs === undefined
     const infos = (!legacy || checkpointSeen) ? await contextRows() : []
     if (infos === undefined) {
-      if (legacy) { event.result = bare; return }
+      if (legacy) { await setResult(bare); return }
       console.error(`[${pluginId}] native-delegation: durable context unavailable for ${event.sessionID} — checkpoint withheld`)
       return
     }
     const prior = newestCompletedBarrier(infos)
+    const priorIdx = prior === undefined ? -1 : infos.lastIndexOf(prior)
+    const postBarrierInfos = priorIdx === -1 ? infos : infos.slice(priorIdx + 1)
     const priorMetadata = prior === undefined ? undefined : barrierMetadata(prior)
     let envelope: readonly FoldedInput[] = []
     if (!legacy) {
@@ -429,10 +468,10 @@ export const buildSessionCompactionHook = (deps: Omit<SessionHookDeps, "selectio
       }
       const storageGet = ctx.storage.get.bind(ctx.storage)
       const [promotedChildIDs, suppressedNoticeIds] = await Promise.all([
-        resolvePromotedForeignChildIDs(storageGet, ctx.session, profile.provider, infos),
-        resolveSuppressedNoticeIds(storageGet, event.sessionID, infos, consumed),
+        resolvePromotedForeignChildIDs(storageGet, ctx.session, profile.provider, postBarrierInfos),
+        resolveSuppressedNoticeIds(storageGet, event.sessionID, postBarrierInfos, consumed),
       ])
-      const fresh = collectFoldablePendingInputs(infos, consumed, promotedChildIDs, suppressedNoticeIds)
+      const fresh = collectFoldablePendingInputs(postBarrierInfos, consumed, promotedChildIDs, suppressedNoticeIds)
       if (fresh === "unsupported") {
         console.error(`[${pluginId}] native-delegation: unconsumed input row cannot fold safely for ${event.sessionID} — checkpoint withheld`)
         return
@@ -445,14 +484,14 @@ export const buildSessionCompactionHook = (deps: Omit<SessionHookDeps, "selectio
       envelope = composed
     }
     const synced = await runSyncedCompaction(cell.driverFor(event.sessionID) ?? driver, { sessionID: event.sessionID, pendingInputs: envelope })
-    if (synced.kind === "synced") { event.result = synced.result; return }
+    if (synced.kind === "synced") { await setResult(synced.result); return }
     const fold = foldWindow({ sessionID: event.sessionID, kind: "bound", provenance: bareSummary, messages, prior: priorFoldOf(prior, priorMetadata), harness: profile.id })
     if (fold.kind === "folded") {
-      event.result = { summary: fold.summary, metadata: { source: "native-delegation", fold: "bound", transcript: fold.transcript, ...(envelope.length === 0 ? {} : { pendingInputs: [...envelope] }) } }
+      await setResult({ summary: fold.summary, metadata: { source: "native-delegation", fold: "bound", transcript: fold.transcript, ...(envelope.length === 0 ? {} : { pendingInputs: [...envelope] }) } })
       return
     }
-    event.result = envelope.length === 0
+    await setResult(envelope.length === 0
       ? { ...bare, metadata: { source: "native-delegation", fold: "bare" } }
-      : { ...bare, metadata: { source: "native-delegation", pendingInputs: [...envelope] } }
+      : { ...bare, metadata: { source: "native-delegation", pendingInputs: [...envelope] } })
   }
 }

@@ -272,6 +272,11 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
       if (isRecord(issuesOn)) {
         expect(issuesOn.types).toEqual(["opened"])
       }
+      const commentOn = onBlock.issue_comment
+      expect(isRecord(commentOn)).toBe(true)
+      if (isRecord(commentOn)) {
+        expect(commentOn.types).toEqual(["created"])
+      }
     }
 
     expect(wf.permissions).toEqual({
@@ -302,6 +307,12 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     expect(env.ISSUE_TITLE).toBe("${{ github.event.issue.title }}")
     expect(env.ISSUE_BODY).toBe("${{ github.event.issue.body }}")
     expect(env.ISSUE_NUMBER).toBe("${{ github.event.issue.number }}")
+    expect(env.COMMENT_BODY).toBe("${{ github.event.comment.body }}")
+    expect(env.COMMENT_USER_LOGIN).toBe("${{ github.event.comment.user.login }}")
+    expect(env.ISSUE_USER_LOGIN).toBe("${{ github.event.issue.user.login }}")
+    expect(env.ACTOR).toBe("${{ github.actor }}")
+    expect(env.SENDER_TYPE).toBe("${{ github.event.sender.type }}")
+    expect(env.EVENT_NAME).toBe("${{ github.event_name }}")
 
     const scriptBody =
       isRecord(scriptStep.with) && typeof scriptStep.with.script === "string"
@@ -313,6 +324,17 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     expect(scriptBody).toContain("needs-triage")
     expect(scriptBody).toContain("compat-conflict")
     expect(scriptBody).toContain("npx hmoc-steward-acp --diagnostics")
+    expect(scriptBody).toContain("needs-info")
+    expect(scriptBody).toContain("triage:ready")
+    expect(scriptBody).toContain("updateComment")
+    expect(scriptBody).toContain("<!-- hmoc-triage-bot:v2 -->")
+    expect(scriptBody).toContain("#quick-troubleshooting")
+    expect(scriptBody).toContain("#google-ai-ultra-vs-antigravity")
+    expect(scriptBody).toContain("#diagnostics-and-doctor")
+    expect(scriptBody).toContain("npx hmoc-steward-acp@latest")
+    expect(scriptBody).toContain("endsWith(\"[bot]\")")
+    expect(scriptBody).toContain("provider-collision")
+    expect(scriptBody).toContain("signed-out")
     expect(scriptBody).not.toMatch(/state\s*:\s*["']closed["']/)
     expect(noComments).not.toMatch(/issues\.update\b/)
     expect(noComments).not.toContain("NPM_TOKEN")
@@ -333,11 +355,14 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     expect([...PUBLIC_REPO_REQUIRED_WORKFLOWS].sort()).toEqual([
       "ci.yml",
       "hol-plugin-scanner.yml",
+      "nightly-upstream-alignment.yml",
       "triage-public-issues.yml",
     ])
     expect([...PUBLIC_REPO_REQUIRED_SCRIPTS].sort()).toEqual([
       "build-npm.ts",
+      "check-upstream-versions.ts",
       "scan-secrets.ts",
+      "upstream-version-utils.ts",
     ])
 
     const admittedPublicPaths = [
@@ -347,17 +372,20 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
       ".github/workflows/triage-public-issues.yml",
       ".github/workflows/hol-plugin-scanner.yml",
       ".github/workflows/ci.yml",
+      ".github/workflows/nightly-upstream-alignment.yml",
       "scripts/build-npm.ts",
       "scripts/scan-secrets.ts",
+      "scripts/check-upstream-versions.ts",
+      "scripts/upstream-version-utils.ts",
       "skills/hmoc-steward-acp-onboarding/SKILL.md",
       "skills/hmoc-steward-acp-onboarding/LICENSE",
       "skills/hmoc-steward-acp-onboarding/SECURITY.md",
     ]
     const refusedPrivatePaths = [
-      ".github/workflows/nightly-upstream-alignment.yml",
       ".github/workflows/release-public.yml",
       ".github/workflows/release-readback.yml",
-      "scripts/check-upstream-versions.ts",
+      "scripts/sync-and-release-local.ts",
+      "scripts/local-cron-triage-template.sh",
       "scripts/check-baseline.ts",
       "scripts/local-build.mjs",
       "scripts/release-gate.ts",
@@ -399,7 +427,9 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
 
     const runTriage = async (envVars: Record<string, string>) => {
       const addedLabels: string[][] = []
+      const removedLabels: string[] = []
       const createdComments: string[] = []
+      const updatedComments: Array<{ readonly id: number; readonly body: string }> = []
       let closedCount = 0
       const github = {
         rest: {
@@ -409,21 +439,42 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
               addedLabels.push(params.labels)
               return { data: [] }
             },
+            removeLabel: async (params: { readonly name: string }) => {
+              removedLabels.push(params.name)
+              return { data: [] }
+            },
             listComments: async () => ({ data: [] }),
             createComment: async (params: { readonly body: string }) => {
               createdComments.push(params.body)
               return { data: { id: 1 } }
+            },
+            updateComment: async (params: { readonly comment_id: number; readonly body: string }) => {
+              updatedComments.push({ id: params.comment_id, body: params.body })
+              return { data: { id: params.comment_id } }
             },
             update: async () => {
               closedCount += 1
               return { data: {} }
             },
           },
+          repos: {
+            getContent: async () => {
+              const payload = JSON.stringify({ name: "hmoc-steward-acp", version: "0.7.1" })
+              return { data: { content: Buffer.from(payload, "utf8").toString("base64"), encoding: "base64" } }
+            },
+          },
         },
       }
       const context = { repo: { owner: "shynlee04", repo: "hmoc-steward-acp" } }
+      const defaults: Record<string, string> = {
+        EVENT_NAME: "issues",
+        ACTOR: "reporter",
+        SENDER_TYPE: "User",
+        ISSUE_USER_LOGIN: "reporter",
+      }
+      const effectiveEnv: Record<string, string> = { ...defaults, ...envVars }
       const saved: Record<string, string | undefined> = {}
-      for (const [k, v] of Object.entries(envVars)) {
+      for (const [k, v] of Object.entries(effectiveEnv)) {
         saved[k] = process.env[k]
         process.env[k] = v
       }
@@ -441,7 +492,7 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
           else process.env[k] = prev
         }
       }
-      return { addedLabels, createdComments, closedCount }
+      return { addedLabels, removedLabels, createdComments, updatedComments, closedCount }
     }
 
     const missingDiag = await runTriage({
@@ -458,11 +509,12 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
         "_No response_",
       ].join("\n"),
     })
-    expect(missingDiag.addedLabels).toEqual([["needs-triage", "compat-conflict"]])
+    expect(missingDiag.addedLabels).toEqual([["needs-triage", "compat-conflict", "needs-info"]])
     expect(missingDiag.createdComments).toHaveLength(1)
     expect(missingDiag.createdComments[0]?.startsWith("> *This checklist was posted automatically by deterministic rule-based issue triage.*")).toBe(true)
     expect(missingDiag.createdComments[0]).not.toContain("generated by AI")
     expect(missingDiag.createdComments[0]).toContain("npx hmoc-steward-acp --diagnostics")
+    expect(missingDiag.createdComments[0]).toContain("<!-- hmoc-triage-bot:v2 -->")
     expect(missingDiag.closedCount).toBe(0)
 
     const completeBug = await runTriage({
@@ -481,6 +533,7 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     })
     expect(completeBug.addedLabels).toEqual([["needs-triage", "bug"]])
     expect(completeBug.createdComments).toEqual([])
+    expect(completeBug.updatedComments).toEqual([])
     expect(completeBug.closedCount).toBe(0)
   })
 

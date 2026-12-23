@@ -419,6 +419,19 @@ export const devinDialect: WireDialect = {
         },
       }
     }
+    if (method === "_cognition.ai/mcp/serversChanged") {
+      const rec = asRecord(params)
+      const servers = Array.isArray(rec?.servers) ? rec.servers.length : undefined
+      return {
+        type: "output",
+        line: {
+          channel: "mcp",
+          level: "info",
+          message: servers === undefined ? "mcp servers changed" : `mcp servers changed (${servers})`,
+          ...(rec === undefined ? {} : { sessionId: asString(rec.sessionId) }),
+        },
+      }
+    }
     return undefined
   },
   errorData: devinErrorData,
@@ -434,7 +447,7 @@ export const devinDialect: WireDialect = {
       ...(rawKind === undefined || structured?.rawKind !== undefined ? {} : { rawKind }),
       ...(userMessage === undefined || structured?.userMessage !== undefined ? {} : { userMessage }),
     }
-    if (DEVIN_QUOTA_RE.test(combined)) return { ...base, retryable: false, failureClass: "quota" }
+    if (DEVIN_QUOTA_RE.test(combined)) return { ...base, retryable: structured?.retryable ?? false, failureClass: "quota" }
     if (DEVIN_AUTH_RE.test(combined)) return { ...base, retryable: false, failureClass: "auth" }
     return base
   },
@@ -888,6 +901,11 @@ export const antigravityDialect: WireDialect = {
   sessionSystemPromptMeta: (systemPrompt) => ({
     antigravity: { systemPrompt: { append: systemPrompt } },
   }),
+  sessionMcpMeta: (mcpServers) => {
+    const names = [...new Set(mcpServers.map((server) => server.name.trim()).filter((name) => name.length > 0))]
+    return names.length === 0 ? undefined : { antigravity: { eagerMcpServers: names } }
+  },
+  persistsPreTokenCancelledPrompt: true,
   refineError: refineAntigravityError,
   isQuotaStopReason: (stopReason) => ANTIGRAVITY_QUOTA_STOP_REASON_RE.test(stopReason.trim()),
   denialText: (text) => ANTIGRAVITY_DENIAL_MARKERS.find((marker) => text.includes(marker)),

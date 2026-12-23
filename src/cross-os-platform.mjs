@@ -17,7 +17,9 @@
 // never the test host's defaults. Real filesystem/process I/O rides the
 // injectable `io`/`PlatformIo` surface so deterministic coverage never
 // runs foreign commands or binaries.
+import { randomUUID } from "node:crypto"
 import { constants, existsSync, renameSync } from "node:fs"
+import { link as linkAsync, lstat as lstatAsync, open as openAsync, realpath as realpathAsync, rm as rmAsync } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -253,6 +255,100 @@ export const workspaceIdentity = (value, platform = process.platform) => {
 export const hostMatchIdentity = (value, platform = process.platform) => {
   const slashed = value.replaceAll("\\", "/")
   return isWindowsPlatform(platform) ? slashed.toLowerCase() : slashed
+}
+
+const CELLAR_VERSION_SEG_RE = /^v?\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:_\d+)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+
+const isTrustedLocalCellarPath = (rawPath, platform) => {
+  if (typeof rawPath !== "string" || rawPath === "" || /[\0\p{Cc}]/u.test(rawPath)) return false
+  if (rawPath.split(/[\\/]+/).some((seg) => seg === ".." || seg === ".")) return false
+  if (isWindowsPlatform(platform)) {
+    return /^[A-Za-z]:[\\/]/.test(rawPath) && !rawPath.slice(2).includes(":")
+  }
+  return rawPath.startsWith("/") && !rawPath.startsWith("//")
+}
+
+const parseManagedCellarSlot = (rawPath, platform = process.platform) => {
+  if (!isTrustedLocalCellarPath(rawPath, platform)) return undefined
+  const win = isWindowsPlatform(platform)
+  const norm = workspaceIdentity(rawPath, platform)
+  const canonical = win ? norm.toLowerCase() : norm
+  const makeSlot = (manager, managerRoot, packageKey, versionSegment, relativeTail) => {
+    if (
+      !managerRoot ||
+      !packageKey ||
+      !relativeTail ||
+      !CELLAR_VERSION_SEG_RE.test(versionSegment) ||
+      relativeTail.split("/").some((seg) => seg === ".." || seg === ".")
+    ) {
+      return undefined
+    }
+    return { manager, managerRoot, packageKey, versionSegment, relativeTail }
+  }
+  if (!win) {
+    const brew = /^(\/opt\/homebrew\/Cellar|\/usr\/local\/Cellar|\/home\/linuxbrew\/\.linuxbrew\/Cellar|\/.+\/\.linuxbrew\/Cellar|\/.+\/homebrew\/Cellar)\/([^/]+)\/([^/]+)\/(.+)$/.exec(canonical)
+    if (brew !== null) return makeSlot("homebrew-cellar", brew[1], brew[2], brew[3], brew[4])
+  }
+  const devin = win
+    ? /^([a-z]:\/(?:.+\/)?devin\/cli\/_versions)\/([^/]+)\/(.+)$/.exec(canonical)
+    : /^(\/.+\/devin\/cli\/_versions)\/([^/]+)\/(.+)$/.exec(canonical)
+  if (devin !== null) return makeSlot("devin-versions", devin[1], "devin-cli", devin[2], devin[3])
+  const isLinux = platform === "linux"
+  const nvm = win
+    ? /^([a-z]:\/(?:.+\/)?nvm)\/([^/]+)\/(.+)$/.exec(canonical)
+    : (/^(\/.+\/\.?nvm\/versions\/node)\/([^/]+)\/(.+)$/.exec(canonical) ??
+      (isLinux ? /^(\/mnt\/[a-z]\/(?:.+\/)?nvm)\/([^/]+)\/(.+)$/.exec(canonical) : null))
+  if (nvm !== null) return makeSlot("nvm", nvm[1], "node", nvm[2], nvm[3])
+  const fnm = win
+    ? /^([a-z]:\/(?:.+\/)?\.?fnm\/node-versions)\/([^/]+)\/(.+)$/.exec(canonical)
+    : /^(\/.+\/\.?fnm\/node-versions)\/([^/]+)\/(.+)$/.exec(canonical)
+  if (fnm !== null) return makeSlot("fnm", fnm[1], "node", fnm[2], fnm[3])
+  const mise = win
+    ? /^([a-z]:\/(?:.+\/)?mise\/installs)\/([^/]+)\/([^/]+)\/(.+)$/.exec(canonical)
+    : /^(\/.+\/mise\/installs)\/([^/]+)\/([^/]+)\/(.+)$/.exec(canonical)
+  if (mise !== null) return makeSlot("mise", mise[1], mise[2], mise[3], mise[4])
+  const voltaNode = win
+    ? /^([a-z]:\/(?:.+\/)?\.?volta\/tools\/image\/node)\/([^/]+)\/(.+)$/.exec(canonical)
+    : /^(\/.+\/\.?volta\/tools\/image\/node)\/([^/]+)\/(.+)$/.exec(canonical)
+  if (voltaNode !== null) return makeSlot("volta", voltaNode[1], "node", voltaNode[2], voltaNode[3])
+  const voltaScoped = win
+    ? /^([a-z]:\/(?:.+\/)?\.?volta\/tools\/image\/packages)\/(@[^/]+\/[^/]+)\/([^/]+)\/(.+)$/.exec(canonical)
+    : /^(\/.+\/\.?volta\/tools\/image\/packages)\/(@[^/]+\/[^/]+)\/([^/]+)\/(.+)$/.exec(canonical)
+  if (voltaScoped !== null) return makeSlot("volta", voltaScoped[1], voltaScoped[2], voltaScoped[3], voltaScoped[4])
+  const voltaUnscoped = win
+    ? /^([a-z]:\/(?:.+\/)?\.?volta\/tools\/image\/packages)\/([^/@][^/]*)\/([^/]+)\/(.+)$/.exec(canonical)
+    : /^(\/.+\/\.?volta\/tools\/image\/packages)\/([^/@][^/]*)\/([^/]+)\/(.+)$/.exec(canonical)
+  if (voltaUnscoped !== null) return makeSlot("volta", voltaUnscoped[1], voltaUnscoped[2], voltaUnscoped[3], voltaUnscoped[4])
+  const scoop = win
+    ? /^([a-z]:\/(?:.+\/)?scoop\/apps)\/([^/]+)\/([^/]+)\/(.+)$/.exec(canonical)
+    : isLinux
+      ? /^(\/mnt\/[a-z]\/(?:.+\/)?scoop\/apps)\/([^/]+)\/([^/]+)\/(.+)$/.exec(canonical)
+      : null
+  if (scoop !== null) return makeSlot("scoop", scoop[1], scoop[2], scoop[3], scoop[4])
+  return undefined
+}
+
+export const isManagedCellarUpgradePath = (previousRealpath, nextRealpath, platform = process.platform) => {
+  const prev = parseManagedCellarSlot(previousRealpath, platform)
+  const next = parseManagedCellarSlot(nextRealpath, platform)
+  if (prev === undefined || next === undefined) return undefined
+  if (
+    prev.manager !== next.manager ||
+    prev.managerRoot !== next.managerRoot ||
+    prev.packageKey !== next.packageKey ||
+    prev.relativeTail !== next.relativeTail ||
+    prev.versionSegment === next.versionSegment
+  ) {
+    return undefined
+  }
+  return {
+    manager: prev.manager,
+    managerRoot: prev.managerRoot,
+    packageKey: prev.packageKey,
+    previousVersionSegment: prev.versionSegment,
+    nextVersionSegment: next.versionSegment,
+    relativeTail: prev.relativeTail,
+  }
 }
 
 // ---- F3: PATH/PATHEXT search and spec-declared fallbacks -------------------
@@ -560,6 +656,173 @@ export const atomicRenameWithRetry = (src, dest, options = {}) => {
       if (!RETRYABLE_WIN_RENAME_CODES.has(code) || attempt >= maxAttempts) throw error
       sleep(baseDelayMs * attempt)
     }
+  }
+}
+
+const fileReadError = (code, message) => Object.assign(new Error(message), { code })
+
+const readHandleBounded = async (handle, maxBytes) => {
+  const chunkSize = maxBytes !== undefined ? Math.min(64 * 1024, Math.max(1, maxBytes + 1)) : 64 * 1024
+  const chunks = []
+  let total = 0
+  while (true) {
+    const buf = Buffer.allocUnsafe(chunkSize)
+    const { bytesRead } = await handle.read(buf, 0, chunkSize, null)
+    if (bytesRead === 0) break
+    total += bytesRead
+    if (maxBytes !== undefined && total > maxBytes) {
+      throw fileReadError("EFBIG", `File exceeds maximum read limit of ${maxBytes} bytes`)
+    }
+    chunks.push(buf.subarray(0, bytesRead))
+  }
+  return new Uint8Array(Buffer.concat(chunks, total))
+}
+
+const OPEN_LINK_FALLBACK_CODES = new Set(["EXDEV", "EPERM", "ENOTSUP", "ENOSYS"])
+const COPY_CHUNK_BYTES = 64 * 1024
+
+const openRegularSourceNoFollow = async (filePath, platform) => {
+  if (isWindowsPlatform(platform)) {
+    const before = await lstatAsync(filePath)
+    if (before.isSymbolicLink() || !before.isFile()) {
+      throw fileReadError("ELOOP", "Refusing to read symlink or non-regular file")
+    }
+    const expectedReal = await realpathAsync(filePath)
+    const parentReal = await realpathAsync(path.dirname(filePath))
+    const expectedJoined = path.join(parentReal, path.basename(filePath))
+    if (hostMatchIdentity(expectedReal, platform) !== hostMatchIdentity(expectedJoined, platform)) {
+      throw fileReadError("ELOOP", "Refusing to read file whose canonical path escapes its parent directory")
+    }
+    const handle = await openAsync(filePath, "r")
+    try {
+      const stat = await handle.stat()
+      if (!stat.isFile()) throw fileReadError("EINVAL", "Refusing to read non-regular file")
+      return {
+        handle,
+        stat,
+        verifyAfter: async () => {
+          const afterReal = await realpathAsync(filePath)
+          if (hostMatchIdentity(afterReal, platform) !== hostMatchIdentity(expectedReal, platform)) {
+            throw fileReadError("ELOOP", "Refusing file whose canonical path changed during read")
+          }
+        },
+      }
+    } catch (cause) {
+      await handle.close().catch(() => {})
+      throw cause
+    }
+  }
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+  const handle = await openAsync(filePath, flags)
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile()) throw fileReadError("EINVAL", "Refusing to read non-regular file")
+    return { handle, stat, verifyAfter: async () => {} }
+  } catch (cause) {
+    await handle.close().catch(() => {})
+    throw cause
+  }
+}
+
+const writeHandleAll = async (handle, buffer, length) => {
+  let offset = 0
+  while (offset < length) {
+    const { bytesWritten } = await handle.write(buffer, offset, length - offset, null)
+    if (bytesWritten <= 0) throw fileReadError("EIO", "Short write while copying regular file")
+    offset += bytesWritten
+  }
+}
+
+const copyHandleChunks = async (sourceHandle, destHandle, sourcePosition = null) => {
+  const buffer = Buffer.allocUnsafe(COPY_CHUNK_BYTES)
+  let position = sourcePosition
+  while (true) {
+    const { bytesRead } = await sourceHandle.read(buffer, 0, buffer.length, position)
+    if (bytesRead === 0) break
+    await writeHandleAll(destHandle, buffer, bytesRead)
+    if (position !== null) position += bytesRead
+  }
+}
+
+export const readRegularFileNoFollow = async (filePath, options = {}) => {
+  const platform = options.platform ?? process.platform
+  const maxBytes = options.maxBytes
+  if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0)) {
+    throw fileReadError("EINVAL", "maxBytes must be a non-negative safe integer")
+  }
+  const source = await openRegularSourceNoFollow(filePath, platform)
+  try {
+    if (maxBytes !== undefined && source.stat.size > maxBytes) {
+      throw fileReadError("EFBIG", `File exceeds maximum read limit of ${maxBytes} bytes`)
+    }
+    const bytes = await readHandleBounded(source.handle, maxBytes)
+    await source.verifyAfter()
+    return bytes
+  } finally {
+    await source.handle.close().catch(() => {})
+  }
+}
+
+// Bounded streaming copy behind the same no-follow source open and exclusive
+// atomic destination contract as writeAtomicFile in startup-compat: source
+// bytes never accumulate in memory, an existing destination is never
+// overwritten under skipIfExists, and the final mode is applied before the
+// temp inode is linked/renamed into place.
+export const copyRegularFileNoFollow = async (sourcePath, destPath, options = {}) => {
+  const platform = options.platform ?? process.platform
+  const posix = !isWindowsPlatform(platform)
+  const mode = options.mode ?? 0o600
+  const skipIfExists = options.skipIfExists === true
+  const source = await openRegularSourceNoFollow(sourcePath, platform)
+  try {
+    const tmp = `${destPath}.${process.pid}.${randomUUID()}.tmp`
+    const tmpHandle = await openAsync(tmp, "wx+", mode)
+    let tmpOpen = true
+    const closeTmp = async () => {
+      if (!tmpOpen) return
+      tmpOpen = false
+      await tmpHandle.close().catch(() => {})
+    }
+    try {
+      await copyHandleChunks(source.handle, tmpHandle)
+      await source.verifyAfter()
+      if (posix) await tmpHandle.chmod(mode)
+      if (skipIfExists) {
+        try {
+          await linkAsync(tmp, destPath)
+          return "written"
+        } catch (cause) {
+          const code = errorCode(cause)
+          if (code === "EEXIST") return "skipped"
+          if (code === undefined || !OPEN_LINK_FALLBACK_CODES.has(code)) throw cause
+        }
+        let destHandle
+        try {
+          destHandle = await openAsync(destPath, "wx", mode)
+        } catch (cause) {
+          if (errorCode(cause) === "EEXIST") return "skipped"
+          throw cause
+        }
+        let completed = false
+        try {
+          await copyHandleChunks(tmpHandle, destHandle, 0)
+          if (posix) await destHandle.chmod(mode)
+          completed = true
+          return "written"
+        } finally {
+          await destHandle.close().catch(() => {})
+          if (!completed) await rmAsync(destPath, { force: true }).catch(() => {})
+        }
+      }
+      await closeTmp()
+      atomicRenameWithRetry(tmp, destPath, { platform })
+      return "written"
+    } finally {
+      await closeTmp()
+      await rmAsync(tmp, { force: true }).catch(() => {})
+    }
+  } finally {
+    await source.handle.close().catch(() => {})
   }
 }
 

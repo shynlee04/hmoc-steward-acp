@@ -47,6 +47,7 @@ export interface HostSkillRecord {
   readonly id: string
   readonly name: string
   readonly description?: string
+  readonly autoinvoke?: boolean
   readonly path: string
   readonly content: string
 }
@@ -199,6 +200,15 @@ export interface HostPromptCall {
   readonly delivery?: string
 }
 
+export interface HostSyntheticCall {
+  readonly sessionID: string
+  readonly text: string
+  readonly description?: string
+  readonly metadata?: Record<string, unknown>
+  readonly delivery?: string
+  readonly resume?: boolean
+}
+
 export type HostSessionCreateCall = Readonly<Record<string, unknown>>
 export type HostPermissionReplyCall = Readonly<Record<string, unknown>>
 export type HostPermissionAssertCall = Readonly<Record<string, unknown>>
@@ -250,6 +260,7 @@ interface HostDoubleState {
   readonly hooks: HostHookCall[]
   readonly sessionCreates: HostSessionCreateCall[]
   readonly prompts: HostPromptCall[]
+  readonly synthetics: HostSyntheticCall[]
   readonly permissionReplies: HostPermissionReplyCall[]
   readonly permissionAsserts: HostPermissionAssertCall[]
   readonly rpcRegistrations: Map<string, HostRpcRegistration>
@@ -273,6 +284,7 @@ const newHostDoubleState = (): HostDoubleState => ({
   hooks: [],
   sessionCreates: [],
   prompts: [],
+  synthetics: [],
   permissionReplies: [],
   permissionAsserts: [],
   rpcRegistrations: new Map(),
@@ -331,18 +343,75 @@ const decodeToolResult = (value: unknown): HostToolResult => {
   }
 }
 
+interface StandardSchemaShape {
+  readonly validate: (value: unknown) => unknown
+  readonly jsonSchema?: {
+    readonly input?: (options: { readonly target: string }) => unknown
+    readonly output?: (options: { readonly target: string }) => unknown
+  }
+}
+
+const standardPropsOf = (schema: unknown): StandardSchemaShape | undefined => {
+  if (!isRecord(schema)) return undefined
+  const std = schema["~standard"]
+  if (!isRecord(std)) return undefined
+  const validate = std["validate"]
+  if (!isCallable(validate)) return undefined
+  const rawJson = isRecord(std["jsonSchema"]) ? std["jsonSchema"] : undefined
+  const inputFn = rawJson !== undefined && isCallable(rawJson["input"]) ? rawJson["input"] : undefined
+  const outputFn = rawJson !== undefined && isCallable(rawJson["output"]) ? rawJson["output"] : undefined
+  return {
+    validate: (value) => Reflect.apply(validate, std, [value]),
+    ...(rawJson === undefined
+      ? {}
+      : {
+          jsonSchema: {
+            ...(inputFn === undefined ? {} : { input: (opts) => Reflect.apply(inputFn, rawJson, [opts]) }),
+            ...(outputFn === undefined ? {} : { output: (opts) => Reflect.apply(outputFn, rawJson, [opts]) }),
+          },
+        }),
+  }
+}
+
+const validateStandardValue = async (
+  schema: StandardSchemaShape,
+  value: unknown,
+  label: string,
+): Promise<unknown> => {
+  const raw: unknown = await Promise.resolve(schema.validate(value))
+  const res = requireRecord(raw, `${label} standard validate result`)
+  const issues = res["issues"]
+  if (Array.isArray(issues) && issues.length > 0) {
+    const msgs = issues.map((issue) =>
+      isRecord(issue) && typeof issue["message"] === "string" ? issue["message"] : String(issue),
+    )
+    throw new Error(`${label}: ${msgs.join(", ")}`)
+  }
+  return res["value"]
+}
+
 const decodeToolRecord = (value: unknown): HostToolRecord => {
   const record = requireRecord(value, "tool add")
   const name = requireString(record, "name", "tool add")
   const execute = record["execute"]
   if (!isCallable(execute)) throw new Error("host-double tool add needs an execute function")
   const options = isRecord(record["options"]) ? record["options"] : undefined
+  const inputSchema = record["input"]
+  const outputSchema = record["output"]
+  const inputStd = standardPropsOf(inputSchema)
+  const outputStd = standardPropsOf(outputSchema)
+  if (inputStd?.jsonSchema?.input !== undefined) {
+    requireRecord(inputStd.jsonSchema.input({ target: "draft-2020-12" }), "tool.input jsonSchema.input")
+  }
+  if (outputStd?.jsonSchema?.output !== undefined) {
+    requireRecord(outputStd.jsonSchema.output({ target: "draft-2020-12" }), "tool.output jsonSchema.output")
+  }
   return {
     ...(typeof record["id"] === "string" ? { id: record["id"] } : {}),
     name,
     ...(typeof record["description"] === "string" ? { description: record["description"] } : {}),
-    input: record["input"],
-    output: record["output"],
+    input: inputSchema,
+    output: outputSchema,
     ...(options === undefined
       ? {}
       : {
@@ -353,18 +422,50 @@ const decodeToolRecord = (value: unknown): HostToolRecord => {
           },
         }),
     execute: async (input, context) => {
-      const result: unknown = await Reflect.apply(execute, record, [input, context])
-      return decodeToolResult(result)
+      const validatedInput =
+        inputStd === undefined
+          ? input
+          : await validateStandardValue(inputStd, input, `Invalid arguments for tool "${name}"`)
+      const rawResult: unknown = await Reflect.apply(execute, record, [validatedInput, context])
+      const resultRecord = rawResult === undefined ? {} : requireRecord(rawResult, "tool.execute result")
+      if (outputSchema === undefined) {
+        if ("output" in resultRecord) {
+          throw new Error("Tool result declared output without an output schema")
+        }
+        return decodeToolResult(rawResult)
+      }
+      if (!("output" in resultRecord)) {
+        throw new Error("Tool did not return its declared output")
+      }
+      const settledOutput =
+        outputStd === undefined
+          ? resultRecord["output"]
+          : await validateStandardValue(
+              outputStd,
+              resultRecord["output"],
+              "Tool returned an invalid value for its output schema",
+            )
+      const decoded = decodeToolResult(rawResult)
+      return {
+        ...(decoded.content === undefined ? {} : { content: decoded.content }),
+        ...(decoded.metadata === undefined ? {} : { metadata: decoded.metadata }),
+        output: settledOutput,
+      }
     },
   }
 }
 
 const decodeSkillRecord = (value: unknown): HostSkillRecord => {
   const record = requireRecord(value, "skill add")
+  const autoinvoke = record["autoinvoke"]
+  if (autoinvoke !== undefined && typeof autoinvoke !== "boolean") {
+    throw new Error("host-double skill add autoinvoke must be a boolean")
+  }
   return {
     id: requireString(record, "id", "skill add"),
     name: requireString(record, "name", "skill add"),
     ...(typeof record["description"] === "string" ? { description: record["description"] } : {}),
+    ...(autoinvoke === undefined ? {} : { autoinvoke }),
     path: requireString(record, "path", "skill add"),
     content: requireString(record, "content", "skill add"),
   }
@@ -383,10 +484,11 @@ const decodeCommandRecord = (value: unknown): HostCommandRecord => {
   }
 }
 
-const toolEditor = (state: HostDoubleState, builtin: HostToolRecord): ToolEditor => ({
+const toolEditor = (state: HostDoubleState, builtin: HostToolRecord, added?: Set<string>): ToolEditor => ({
   add: (input) => {
     const tool = decodeToolRecord(input)
     state.tools.set(tool.name, tool)
+    added?.add(tool.name)
   },
   get: (id) => state.tools.get(id) ?? (id === builtin.name ? builtin : undefined),
   update: () => {
@@ -399,10 +501,11 @@ const toolEditor = (state: HostDoubleState, builtin: HostToolRecord): ToolEditor
   },
 })
 
-const skillEditor = (state: HostDoubleState): SkillEditor => ({
+const skillEditor = (state: HostDoubleState, added?: Set<string>): SkillEditor => ({
   add: (input) => {
     const skill = decodeSkillRecord(input)
     state.skills.set(skill.id, skill)
+    added?.add(skill.id)
   },
   get: (id) => state.skills.get(id),
   update: () => {
@@ -412,8 +515,12 @@ const skillEditor = (state: HostDoubleState): SkillEditor => ({
   list: () => [...state.skills.values()],
 })
 
-const commandEditor = (state: HostDoubleState): CommandEditor => ({
-  add: (input) => state.commands.set(decodeCommandRecord(input).name, decodeCommandRecord(input)),
+const commandEditor = (state: HostDoubleState, added?: Set<string>): CommandEditor => ({
+  add: (input) => {
+    const command = decodeCommandRecord(input)
+    state.commands.set(command.name, command)
+    added?.add(command.name)
+  },
 })
 
 const agentEditor = (state: HostDoubleState): AgentEditor => ({
@@ -559,6 +666,28 @@ const decodePromptInput = (input: unknown): HostPromptCall => {
   }
 }
 
+const decodeSyntheticInput = (input: unknown): HostSyntheticCall => {
+  const record = requireRecord(input, "session.synthetic input")
+  const description = optionalString(record, "description")
+  const delivery = optionalString(record, "delivery")
+  const metadata = record["metadata"]
+  if (metadata !== undefined && !isRecord(metadata)) {
+    throw new Error("host-double session.synthetic metadata must be an object")
+  }
+  const resume = record["resume"]
+  if (resume !== undefined && typeof resume !== "boolean") {
+    throw new Error("host-double session.synthetic resume must be a boolean")
+  }
+  return {
+    sessionID: requireString(record, "sessionID", "session.synthetic"),
+    text: requireString(record, "text", "session.synthetic"),
+    ...(description === undefined ? {} : { description }),
+    ...(metadata === undefined ? {} : { metadata }),
+    ...(delivery === undefined ? {} : { delivery }),
+    ...(resume === undefined ? {} : { resume }),
+  }
+}
+
 const decodeRpcDefinition = (value: unknown): { id: string } => {
   const record = requireRecord(value, "rpc.register definition")
   return { id: requireString(record, "id", "rpc.register definition") }
@@ -577,8 +706,13 @@ const decodeRpcHandlers = (value: unknown): HostRpcRegistration["handlers"] => {
 const toolDomain = (state: HostDoubleState, builtin: HostToolRecord) => ({
   transform: async (fn: unknown) => {
     if (!isCallable(fn)) throw new Error("host-double tool.transform needs an editor callback")
-    Reflect.apply(fn, undefined, [toolEditor(state, builtin)])
-    return registration
+    const added = new Set<string>()
+    Reflect.apply(fn, undefined, [toolEditor(state, builtin, added)])
+    return {
+      dispose: async () => {
+        for (const name of added) state.tools.delete(name)
+      },
+    }
   },
   hook: async (name: string, callback: unknown, scope?: unknown) => {
     if (!isCallable(callback)) throw new Error("host-double tool.hook needs a callback")
@@ -594,8 +728,13 @@ const toolDomain = (state: HostDoubleState, builtin: HostToolRecord) => ({
 const skillDomain = (state: HostDoubleState) => ({
   transform: async (fn: unknown) => {
     if (!isCallable(fn)) throw new Error("host-double skill.transform needs an editor callback")
-    Reflect.apply(fn, undefined, [skillEditor(state)])
-    return registration
+    const added = new Set<string>()
+    Reflect.apply(fn, undefined, [skillEditor(state, added)])
+    return {
+      dispose: async () => {
+        for (const id of added) state.skills.delete(id)
+      },
+    }
   },
   reload: async () => {
     throw new Error("host-double skill.reload is not modeled")
@@ -605,8 +744,13 @@ const skillDomain = (state: HostDoubleState) => ({
 const commandDomain = (state: HostDoubleState) => ({
   transform: async (fn: unknown) => {
     if (!isCallable(fn)) throw new Error("host-double command.transform needs an editor callback")
-    Reflect.apply(fn, undefined, [commandEditor(state)])
-    return registration
+    const added = new Set<string>()
+    Reflect.apply(fn, undefined, [commandEditor(state, added)])
+    return {
+      dispose: async () => {
+        for (const name of added) state.commands.delete(name)
+      },
+    }
   },
   reload: async () => {
     throw new Error("host-double command.reload is not modeled")
@@ -667,6 +811,11 @@ const sessionDomain = (state: HostDoubleState, spec: PluginHostSpec) => ({
   },
   prompt: async (input: unknown) => {
     state.prompts.push(decodePromptInput(input))
+  },
+  synthetic: async (input: unknown) => {
+    const call = decodeSyntheticInput(input)
+    state.synthetics.push(call)
+    return { id: `syn_${state.synthetics.length}`, ...call }
   },
   context: async () => [],
 })
@@ -843,6 +992,7 @@ export const pluginHostDouble = (spec: PluginHostSpec = {}) => {
     commands: state.commands,
     sessionCreates: state.sessionCreates,
     prompts: state.prompts,
+    synthetics: state.synthetics,
     providers,
     languages: state.languages,
     get sessionHooks() {
@@ -867,6 +1017,7 @@ export interface HostDoubleCalls {
   readonly hooks: readonly HostHookCall[]
   readonly sessionCreates: readonly HostSessionCreateCall[]
   readonly prompts: readonly HostPromptCall[]
+  readonly synthetics: readonly HostSyntheticCall[]
   readonly permissionReplies: readonly HostPermissionReplyCall[]
   readonly permissionAsserts: readonly HostPermissionAssertCall[]
   readonly rpc: readonly HostRpcCall[]
@@ -882,6 +1033,7 @@ export const hostDoubleCalls = (ctx: object): HostDoubleCalls => {
     hooks: [...state.hooks],
     sessionCreates: [...state.sessionCreates],
     prompts: [...state.prompts],
+    synthetics: [...state.synthetics],
     permissionReplies: [...state.permissionReplies],
     permissionAsserts: [...state.permissionAsserts],
     rpc: [...state.rpcRegistrations.values()].map((row) => ({ id: row.contractId, handlers: row.handlers })),

@@ -44,15 +44,23 @@ export interface FakeEngineOptions {
   readonly acpVersion?: string
 }
 
+// The same provenance the real spawnProfileEngine stamps (MH-28 S-2):
+// canonical binary path, the launch contract's declared version, and
+// the artifact's measured identity — evidence rows scope-match
+// exactly what the lane's acpBinary provenance reports.
+export const fakeEngineProvenance = (acpVersion?: string) => {
+  const launched = realPathOf(FAKE_BIN)
+  return {
+    path: launched,
+    version: acpVersion ?? null,
+    identity: readArtifactIdentity(launched),
+  }
+}
+
 export const fakeEngineSpawn =
   (options: FakeEngineOptions = {}) =>
-    (input: { cwd: string; events: AcpEvents; clientCapabilities?: AcpClientCapabilities }) => {
-      // The same provenance the real spawnProfileEngine stamps (MH-28 S-2):
-      // canonical binary path, the launch contract's declared version, and
-      // the artifact's measured identity — evidence rows scope-match
-      // exactly what the lane's acpBinary provenance reports.
-      const launched = realPathOf(FAKE_BIN)
-      return Acp.spawn({
+    (input: { cwd: string; events: AcpEvents; clientCapabilities?: AcpClientCapabilities }) =>
+      Acp.spawn({
         argv: [process.execPath, FAKE_BIN, "acp"],
         cwd: input.cwd,
         autoApprove: false,
@@ -66,10 +74,5 @@ export const fakeEngineSpawn =
         },
         events: input.events,
         ...(input.clientCapabilities === undefined ? {} : { clientCapabilities: input.clientCapabilities }),
-        acpBinaryProvenance: {
-          path: launched,
-          version: options.acpVersion ?? null,
-          identity: readArtifactIdentity(launched),
-        },
+        acpBinaryProvenance: fakeEngineProvenance(options.acpVersion),
       })
-    }

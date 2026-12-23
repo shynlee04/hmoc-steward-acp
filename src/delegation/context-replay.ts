@@ -1,11 +1,18 @@
 import { Plugin } from "@opencode/plugin"
 import type { SessionContext } from "@opencode/plugin/promise/session"
 import { appendFileSync } from "node:fs"
-import { classifyDiagnosticFault, isUnsupportedOptionalHookError, redactDiagnosticText } from "../core/conflict-diagnostics.mjs"
+import {
+  classifyDiagnosticFault,
+  isUnsupportedOptionalHookError,
+  redactDiagnosticText,
+  redactDiagnosticValue,
+  type DiagnosticRedactionOptions,
+} from "../core/conflict-diagnostics.mjs"
 import { resolveCrossOsEnv, resolveHome } from "../cross-os-platform"
 import { QUARANTINED_HARNESS_METADATA, REGISTERED_PROFILES } from "../harness-profile"
+import { sanitizeUrlsInText } from "../opencode/native-observation-format"
 import { PLUGIN_ID } from "../process-ownership"
-import { isPlainRecord } from "../protocol/plain-record"
+import { asPlainRecord, isPlainRecord } from "../protocol/plain-record"
 
 type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
 type HookMessage = SessionContext["messages"][number]
@@ -49,6 +56,164 @@ const strippablePart = (part: ToolPart, destination: string): boolean => {
 // strippable call whose marked result survived stays with it.
 type AssistantHookMessage = Extract<HookMessage, { readonly role: "assistant" }>
 
+const MAX_PRIOR_TOOL_SUMMARY_CHARS = 2_000
+const MAX_TOOL_TARGET_CHARS = 120
+const MAX_TOOL_OUTCOME_CHARS = 160
+
+const currentRedactOptions = (): DiagnosticRedactionOptions => {
+  const osEnv = resolveCrossOsEnv()
+  return { homeDir: resolveHome(osEnv), env: osEnv.env, platform: osEnv.platform }
+}
+
+const collapseInline = (raw: string, maxChars: number, redactOpts: DiagnosticRedactionOptions): string => {
+  const scrubbed = redactDiagnosticText(sanitizeUrlsInText(raw), redactOpts)
+    .replace(/\p{Cc}+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (scrubbed.length <= maxChars) return scrubbed
+  if (maxChars <= 1) return scrubbed.slice(0, Math.max(0, maxChars))
+  return `${scrubbed.slice(0, maxChars - 1)}…`
+}
+
+const summarizeToolInput = (input: unknown, redactOpts: DiagnosticRedactionOptions): string | undefined => {
+  if (typeof input === "string") {
+    const clean = collapseInline(input, MAX_TOOL_TARGET_CHARS, redactOpts)
+    return clean === "" ? undefined : clean
+  }
+  const rec = asPlainRecord(input)
+  if (rec === undefined) return undefined
+  for (const key of ["path", "file_path", "AbsolutePath", "TargetFile", "command", "CommandLine", "pattern", "Query", "url", "Url", "description", "target", "id"] as const) {
+    const value = rec[key]
+    if (typeof value === "string" && value.trim() !== "") {
+      return collapseInline(value, MAX_TOOL_TARGET_CHARS, redactOpts)
+    }
+  }
+  try {
+    const json = JSON.stringify(redactDiagnosticValue(rec, redactOpts))
+    if (typeof json === "string" && json !== "{}") return collapseInline(json, MAX_TOOL_TARGET_CHARS, redactOpts)
+  } catch {}
+  return undefined
+}
+
+const summarizeToolResult = (rawResult: unknown, redactOpts: DiagnosticRedactionOptions): string | undefined => {
+  if (typeof rawResult === "string") {
+    const clean = collapseInline(rawResult, MAX_TOOL_OUTCOME_CHARS, redactOpts)
+    return clean === "" ? undefined : clean
+  }
+  const rec = asPlainRecord(rawResult)
+  if (rec === undefined) return undefined
+  const type = rec["type"]
+  const value = rec["value"]
+  if (type === "execution-denied") {
+    const reason = typeof rec["reason"] === "string"
+      ? collapseInline(rec["reason"], MAX_TOOL_OUTCOME_CHARS, redactOpts)
+      : "denied"
+    return `denied: ${reason}`
+  }
+  if (type === "error" || type === "error-text" || type === "error-json") {
+    const detail = typeof value === "string"
+      ? value
+      : typeof rec["message"] === "string"
+        ? rec["message"]
+        : (() => {
+            try {
+              return JSON.stringify(redactDiagnosticValue(value ?? rec, redactOpts))
+            } catch {
+              return "error"
+            }
+          })()
+    const clean = collapseInline(detail ?? "error", MAX_TOOL_OUTCOME_CHARS, redactOpts)
+    return clean === "" ? "error" : `error: ${clean}`
+  }
+  if (type === "text" && typeof value === "string") {
+    const clean = collapseInline(value, MAX_TOOL_OUTCOME_CHARS, redactOpts)
+    return clean === "" ? undefined : clean
+  }
+  if (type === "content" && Array.isArray(value)) {
+    const texts: string[] = []
+    for (const item of value) {
+      const entry = asPlainRecord(item)
+      if (entry?.["type"] === "text" && typeof entry["text"] === "string" && entry["text"].trim() !== "") {
+        texts.push(entry["text"])
+      }
+    }
+    if (texts.length > 0) return collapseInline(texts.join(" "), MAX_TOOL_OUTCOME_CHARS, redactOpts)
+  }
+  if (type === "json" && value !== undefined) {
+    try {
+      const json = JSON.stringify(redactDiagnosticValue(value, redactOpts))
+      if (typeof json === "string") return collapseInline(json, MAX_TOOL_OUTCOME_CHARS, redactOpts)
+    } catch {}
+  }
+  return undefined
+}
+
+const summarizeStrippedTools = (stripped: readonly ToolPart[]): string | undefined => {
+  if (stripped.length === 0) return undefined
+  const redactOpts = currentRedactOptions()
+  type Entry = {
+    readonly id?: string
+    name: string
+    target?: string
+    outcome?: string
+  }
+  const entries: Entry[] = []
+  const byId = new Map<string, Entry>()
+  for (const part of stripped) {
+    const id = typeof part.id === "string" && part.id !== "" ? part.id : undefined
+    const name = typeof part.name === "string" && part.name !== "" ? collapseInline(part.name, 48, redactOpts) : "tool"
+    let entry = id === undefined ? undefined : byId.get(id)
+    if (entry === undefined) {
+      entry = { ...(id === undefined ? {} : { id }), name }
+      entries.push(entry)
+      if (id !== undefined) byId.set(id, entry)
+    } else if (entry.name === "tool" && name !== "tool") {
+      entry.name = name
+    }
+    if (part.type === "tool-call") {
+      const target = summarizeToolInput(Reflect.get(part, "input"), redactOpts)
+      if (target !== undefined) entry.target = target
+    } else {
+      const outcome = summarizeToolResult(Reflect.get(part, "result"), redactOpts)
+      if (outcome !== undefined) entry.outcome = outcome
+    }
+  }
+  if (entries.length === 0) return undefined
+  const formatted = entries.map((entry) => {
+    const head = entry.target === undefined ? entry.name : `${entry.name}(${entry.target})`
+    return entry.outcome === undefined ? head : `${head} -> ${entry.outcome}`
+  })
+  const prefix = "[Prior tool activity: "
+  const suffix = "]"
+  const maxBody = MAX_PRIOR_TOOL_SUMMARY_CHARS - prefix.length - suffix.length
+  const parts: string[] = []
+  let used = 0
+  for (let i = 0; i < formatted.length; i += 1) {
+    const item = formatted[i]!
+    const sep = parts.length === 0 ? "" : "; "
+    const remainingAfter = formatted.length - i - 1
+    const overflowReserve = remainingAfter > 0 ? `; … (+${remainingAfter} more)`.length : 0
+    if (used + sep.length + item.length + overflowReserve <= maxBody) {
+      parts.push(item)
+      used += sep.length + item.length
+      continue
+    }
+    if (parts.length === 0) {
+      const ellipsisTail = remainingAfter > 0 ? `; … (+${remainingAfter} more)` : ""
+      const allowed = Math.max(0, maxBody - ellipsisTail.length)
+      parts.push(collapseInline(item, allowed, redactOpts))
+      if (remainingAfter > 0) parts.push(`… (+${remainingAfter} more)`)
+    } else {
+      parts.push(`… (+${formatted.length - i} more)`)
+    }
+    break
+  }
+  const summary = `${prefix}${parts.join("; ")}${suffix}`
+  return summary.length <= MAX_PRIOR_TOOL_SUMMARY_CHARS
+    ? summary
+    : `${summary.slice(0, MAX_PRIOR_TOOL_SUMMARY_CHARS - 2)}…]`
+}
+
 const sanitizeAssistant = (message: AssistantHookMessage, destination: string): AssistantHookMessage => {
   const content = message.content
   if (!Array.isArray(content)) return message
@@ -56,15 +221,25 @@ const sanitizeAssistant = (message: AssistantHookMessage, destination: string): 
   for (const part of content) {
     if (part?.type === "tool-result" && typeof part.id === "string") resultDropped.set(part.id, strippablePart(part, destination))
   }
-  const kept = content.filter((part) => {
-    if (part === null || typeof part !== "object" || !isToolPart(part)) return true
-    if (!strippablePart(part, destination)) {
-      return !(part.type === "tool-call" && part.providerExecuted === true && resultDropped.get(part.id) === true)
+  const kept: AssistantHookMessage["content"][number][] = []
+  const stripped: ToolPart[] = []
+  for (const part of content) {
+    if (part === null || typeof part !== "object" || !isToolPart(part)) {
+      kept.push(part)
+      continue
     }
-    if (part.type === "tool-result") return false
-    return resultDropped.get(part.id) === false
-  })
-  return kept.length === content.length ? message : { ...message, content: kept }
+    const keep = !strippablePart(part, destination)
+      ? !(part.type === "tool-call" && part.providerExecuted === true && resultDropped.get(part.id) === true)
+      : part.type !== "tool-result" && resultDropped.get(part.id) === false
+    if (keep) kept.push(part)
+    else stripped.push(part)
+  }
+  if (stripped.length === 0) return message
+  const summary = summarizeStrippedTools(stripped)
+  if (summary !== undefined) {
+    kept.push({ type: "text", text: summary })
+  }
+  return { ...message, content: kept }
 }
 
 // Provider-executed observation pairs persisted by a Harness turn are replayed

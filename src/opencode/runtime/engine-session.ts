@@ -14,15 +14,14 @@ import type {
 } from "../../protocol/canonical"
 import type { CanonicalHarnessSession, NativeCreationLaunch } from "../provider-types"
 import { PENDING_SWITCH_PREFIX } from "./binding-format"
-import { clearSessionCatalogs, dropSessionCatalog } from "./catalog-state"
+import { dropSessionCatalog } from "./catalog-state"
 import { buildEngineEvents } from "./engine-events"
 import { isPinnedEngineMismatch, isSlotBusy, sameArtifactIdentity, TrajectoryAdmissionRefusal } from "./engine-policy"
 import type { EnginePoolSlot } from "./engine-pool"
 import type { RetryInvocation } from "./engine-retry"
 import { journal } from "./journal"
 import { interruptible } from "./language-stream"
-import { isDriverIdleForAuthRecycle } from "./lifecycle"
-import { closeAllMcpBridges, closeSessionMcpBridge } from "./mcp-bridge-session"
+import { evictRuntimeSlot } from "./lifecycle"
 import { resolveFsTakeoverEvidence, type ProviderRuntime, type RuntimeSessionBridge } from "./state"
 
 export interface RuntimeServingSession {
@@ -125,31 +124,6 @@ export const ensureSession = async (
     if (retry !== undefined) await interruptible(settled, retry.signal)
     else await settled
   }
-  const evictStaleSlot = async (): Promise<void> => {
-    await runtime.enginePool.evictSlot(slot, {
-      knownAuthEpoch: runtime.knownAuthEpoch,
-      environmentEpoch: runtime.environmentEpoch,
-      onBeforeClose: async (_evicted, foreignIds, noLiveSlotsRemaining) => {
-        for (const fid of foreignIds) {
-          runtime.toolBridges.deleteFor(slot.accountKey, fid)
-          dropSessionCatalog(runtime, fid, slot.accountKey, true)
-          const child = runtime.foreignToChild.getFor(slot.accountKey, fid)
-          if (child !== undefined) {
-            await closeSessionMcpBridge(runtime, child)
-            await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${child}`)
-          }
-        }
-        if (noLiveSlotsRemaining) {
-          runtime.toolBridges.clear()
-          clearSessionCatalogs(runtime)
-          if (isDriverIdleForAuthRecycle(runtime)) await closeAllMcpBridges(runtime)
-        }
-      },
-      onCloseError: (cause: unknown) => {
-        journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
-      },
-    })
-  }
   const prepareForSpawn = async (): Promise<CanonicalHarnessSession | undefined> => {
     for (;;) {
       const inFlightStart = slot.sessionStarting
@@ -177,7 +151,7 @@ export const ensureSession = async (
           pinnedArtifactMismatch) &&
         canRecycle
       ) {
-        await evictStaleSlot()
+        await evictRuntimeSlot(runtime, slot, "stale")
       }
       if (slot.session?.alive) {
         runtime.enginePool.focusSlot(slot)
@@ -234,6 +208,7 @@ export const ensureSession = async (
                       ...(launch === undefined ? {} : { launch }),
                     }),
               runtime.options.profile.dialect.sessionSystemPromptMeta,
+              runtime.options.profile.dialect.sessionMcpMeta,
             )
       if (runtime.closeStarted) {
         await spawned.close().catch(() => {})

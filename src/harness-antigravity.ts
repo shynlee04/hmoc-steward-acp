@@ -16,8 +16,13 @@ import {
   type CrossOsEnv,
 } from "./cross-os-platform"
 import { DEFAULT_EFFORT_OPTION_IDS } from "./acp-session-core"
-import { permissionModesFor } from "./core/harness-permission-config"
-import type { HarnessProfile } from "./harness-profile"
+import { PLUGIN_ID } from "./process-ownership"
+import {
+  INTERACTIVE_ASK_CLASSES,
+  permissionModesFor,
+  type HarnessPermissionMetadata,
+} from "./core/harness-permission-config"
+import type { BuiltinHarnessProfileDeclaration, HarnessProfile } from "./harness-profile"
 import { antigravityDialect } from "./wire-dialect"
 
 // The ACP registry entry at witness 8770ebd64bc41c175e5eeca90270ca9fa2dc14c0
@@ -143,7 +148,7 @@ export const antigravityManagedRoot = (
   const version = antigravityPlatform(ctx.platform, ctx.arch)?.version ?? ANTIGRAVITY_REGISTRY.version
   return resolveManagedArtifactDir(
     resolveOsDirs(ctx).data,
-    "hivemind-steward-oc-devin", "antigravity-acp",
+    PLUGIN_ID, "antigravity-acp",
     version,
     ctx.platform,
   )
@@ -177,7 +182,27 @@ const managedBinFor = (
 }
 const managedBin = managedBinFor()
 
-export const antigravityProfile: HarnessProfile = {
+const ANTIGRAVITY_PERMISSION_METADATA: HarnessPermissionMetadata = Object.freeze({
+  harnessId: "antigravity",
+  delegatedMode: "default",
+  delegatedModes: Object.freeze(["default"]),
+  planMode: "plan",
+  planModes: Object.freeze(["plan"]),
+  readOnlyQaModes: Object.freeze([]),
+  autoApprovingModes: Object.freeze(["yolo", "auto", "auto_edit", "accept-edits"]),
+  askingPosture: Object.freeze({
+    kind: "mode",
+    askingMode: "default",
+    askingModes: Object.freeze(["default"]),
+    coveredAskClasses: INTERACTIVE_ASK_CLASSES,
+    requiresLiveModeVerification: false,
+  }),
+})
+
+export const antigravityProfile: HarnessProfile & {
+  readonly id: "antigravity"
+  readonly provider: "antigravity"
+} = {
   id: "antigravity",
   provider: "antigravity",
   historicalProviders: ["antigravity-native"],
@@ -188,6 +213,8 @@ export const antigravityProfile: HarnessProfile = {
   supplyChain: {
     proprietaryClosedCli: true,
     supportsOpenSourceUpdate: false,
+    unverifiedDownloadRefusal:
+      "CS-SEC-03: Linux antigravity-acp 1.5.2 archive lacks measured per-member digests; install the Antigravity CLI (`agy acp`) or set AGY_ACP_BIN / harnesses.antigravity.bin.",
   },
   launch: {
     envOverride: "AGY_ACP_BIN",
@@ -248,15 +275,9 @@ export const antigravityProfile: HarnessProfile = {
   // The delegated lane never runs the vendor's auto-approve modes: the pinned
   // server's `_permission_handler` returns allow for every tool under `yolo`
   // and for file edits under `auto_edit`, so the host card and the per-Harness
-  // `permissionPolicy` would never be consulted. `default` is the advertised
-  // "Default permission prompt flow" (WF-11 modes frame), the mode whose asks
-  // reach `client.request_permission`.
-  delegatedMode: "default",
-  // `default` already raises the host card for edits, so an effective
-  // `edit: allow` and `edit: ask` both resolve to it.
-  askingMode: "default",
-  planMode: "plan",
-  ...permissionModesFor("antigravity"),
+  // `permissionPolicy` would never be consulted. `default` already raises the
+  // host card for edits, so edit allow and ask both resolve to it.
+  ...permissionModesFor(ANTIGRAVITY_PERMISSION_METADATA),
   // REQ-HM-08 (MH-87): a new unrestricted conversation keeps the selected
   // executable's own permission posture — the owner's `toolPermission`,
   // `allowNonWorkspaceAccess` and permission rules load from the CLI's own
@@ -276,9 +297,8 @@ export const antigravityProfile: HarnessProfile = {
   effortSelection: "strict-facet",
   subagentQuotaFailover: "gemini-4-hydrogen#xhigh",
   crossAccountLoadPatterns: [/gemini_home/i],
-  // ADR-19A: agy's Go MCP client enforces a 3m0s per-tools/call deadline; a 90s
-  // default slice and 120s explicit-wait ceiling stay safely below it.
-  mcpBridge: { waitSliceMs: 90_000, waitCeilingMs: 120_000 },
+  // ADR-021: eager-load loopback MCP bridge tools immediately on `tools/list`.
+  mcpBridge: { toolMeta: { "antigravity/alwaysLoad": true } },
   observation: { tool: "antigravity-observation", metaKey: "antigravity", permissionPrefix: "antigravity-" },
   pluginSignIn: true,
   accountIsolation: {
@@ -317,9 +337,13 @@ export const antigravityProfile: HarnessProfile = {
     signIn: "sign in with Antigravity",
     signOut: "sign out in /acp-harnesses (or OpenCode /connect)",
     install: "install the Antigravity CLI or set AGY_ACP_BIN",
-    providerName: "Antigravity (native delegation)",
+    providerName: "Antigravity",
     modelName: "Antigravity delegate (foreign session default)",
     agentDescription:
       "Delegate a task to Antigravity: runs it in a native Antigravity ACP session (the foreign session's own default model) and streams the result back as this child session.",
   },
-}
+} satisfies BuiltinHarnessProfileDeclaration<
+  "antigravity",
+  "parameterizedModelPicker" | "defaultRank" | "defaultOutputLimit" | "clientFsTakeover",
+  "autoDownloadAllowed" | "pinnedArchives" | "defaultRuntimeVariant"
+>

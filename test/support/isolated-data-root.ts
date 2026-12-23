@@ -16,7 +16,10 @@ import { join } from "node:path"
 
 const PREFIX = "hmoc-test-data-"
 const OWNER = new RegExp(`^${PREFIX}(\\d+)-`)
-const storeSubdir = (root: string) => join(root, "opencode", "hivemind-steward-oc-devin", "owned-processes")
+const storeSubdirs = (root: string) => [
+  join(root, "opencode", "hmoc-steward-acp", "owned-processes"),
+  join(root, "opencode", "hivemind-steward-oc-devin", "owned-processes"),
+]
 
 const removeRoot = (root: string) => {
   try {
@@ -24,8 +27,10 @@ const removeRoot = (root: string) => {
   } catch {
     // The mh46 lane chmods its store read-only mid-test; restore before
     // one retry, then leave residue for the OS tmpdir sweep.
+    for (const dir of storeSubdirs(root)) {
+      try { chmodSync(dir, 0o755) } catch { }
+    }
     try {
-      chmodSync(storeSubdir(root), 0o755)
       rmSync(root, { recursive: true, force: true })
     } catch { }
   }

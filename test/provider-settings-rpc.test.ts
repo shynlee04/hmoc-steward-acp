@@ -1140,7 +1140,7 @@ process.stdin.on("end", () => process.exit(0));
         expect(providerRow?.["sourceConnection"]).toBeUndefined()
       }
 
-      const rawList = await invokeRpc(host, "providers.list", { scope: { kind: "global" } })
+      const rawList = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
       expect(isRecord(rawList)).toBe(true)
       const hostLabel = isRecord(rawList) ? rawList["hostLabel"] : undefined
       expect(typeof hostLabel === "string" && hostLabel.length > 0).toBe(true)
@@ -2009,7 +2009,7 @@ process.stdin.on("end", () => process.exit(0));
     })
 
     try {
-      const listOpt = await invokeRpc(host, "providers.list", { scope: { kind: "global" } })
+      const listOpt = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
       const optProviders = isRecord(listOpt) && Array.isArray(listOpt["providers"]) ? listOpt["providers"].filter(isRecord) : []
       const devinOpt = optProviders.find((p) => p["harnessId"] === "devin")
       expect(devinOpt?.["binaryPath"]).toBeNull()
@@ -2018,7 +2018,7 @@ process.stdin.on("end", () => process.exit(0));
 
       // packageRunnerFallback skips version probe when override.binaryPath is null
       acpBinary["devin"] = { path: fallbackRunner, version: null, source: "path", packageRunnerFallback: true }
-      const listRunner = await invokeRpc(host, "providers.list", { scope: { kind: "global" } })
+      const listRunner = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
       const runnerProviders = isRecord(listRunner) && Array.isArray(listRunner["providers"]) ? listRunner["providers"].filter(isRecord) : []
       const devinRunner = runnerProviders.find((p) => p["harnessId"] === "devin")
       expect(devinRunner?.["version"]).toBeNull()

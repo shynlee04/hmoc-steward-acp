@@ -706,7 +706,6 @@ const makeBridgeDriver = (options: {
     spawnEngine: fakeEngineSpawn({
       env: {
         FAKE_ACP_LOG: options.log,
-        FAKE_ACP_NATIVE_POLICY: "1",
         FAKE_ACP_INITIAL_MODE: "accept-edits",
         ...(options.replay === undefined ? {} : { FAKE_ACP_REPLAY: options.replay }),
         ...(options.env ?? {}),

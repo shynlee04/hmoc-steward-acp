@@ -8,6 +8,7 @@ import { antigravityProfile } from "../src/harness-antigravity"
 import { bridgeContinuationIdentity, nativeProviderPackage, registerHarnessDelegation } from "../src/delegation/native-registration"
 import type { NativeSpawnEngine } from "../src/opencode/provider-adapter"
 import { resolveAcpBinary } from "../src/launch-resolution"
+import { isPlainRecord } from "../src/protocol/plain-record"
 import { admitHostDouble } from "./support/plugin-host"
 
 // ND-17 self-registration, driven through the plugin's public setup with a
@@ -50,6 +51,7 @@ const registration = { dispose: async () => {} }
 const hostDouble = (seed: {
   providers?: ProviderRow[]
   agents?: AgentRow[]
+  defaultAgentPermissions?: ReadonlyArray<{ readonly action: string; readonly resource: string; readonly effect: "allow" | "deny" | "ask" }>
   directory?: string
   options?: Record<string, unknown>
   storage?: Map<string, unknown>
@@ -85,7 +87,15 @@ const hostDouble = (seed: {
     get: (id: string) => agents.get(id),
     update: (id: string, mutate: (agent: AgentRow) => void) => {
       agentUpdates.push(id)
-      const row = agents.get(id) ?? { id, name: id, mode: "primary", hidden: false }
+      const row = agents.get(id) ?? {
+        id,
+        name: id,
+        mode: "primary",
+        hidden: false,
+        ...(seed.defaultAgentPermissions === undefined
+          ? {}
+          : { permissions: seed.defaultAgentPermissions.map((rule) => ({ ...rule })) }),
+      }
       mutate(row)
       row.id = id
       agents.set(id, row)
@@ -193,7 +203,7 @@ const runSetup = async (host: HostDouble) => {
 // (our shipped package). That record is refreshed in place; anything else
 // under a Steward-owned ID is an external collision.
 const consumerProvider: ProviderRow = {
-  provider: { id: "devin", name: "Devin (native delegation)", activation: "auto", package: nativeProviderPackage() },
+  provider: { id: "devin", name: "Devin", activation: "auto", package: nativeProviderPackage() },
   models: new Map([["nd-delegate", { id: "nd-delegate", providerID: "devin", name: "consumer" }]]),
 }
 // Exactly the two first-class Providers — no historical alias namespaces.
@@ -248,6 +258,7 @@ describe("ND-17 self-registration", () => {
       expect(agent?.model).toEqual({ providerID: profile.provider, id: profile.sentinelModel })
       expect(agent?.mode).toBe("subagent")
       expect(agent?.description).toBe(profile.copy.agentDescription)
+      expect(agent?.permissions).toContainEqual({ action: "question", resource: "*", effect: "ask" })
     }
 
     // Each Harness owns its provider-scoped language and request hooks — the
@@ -266,6 +277,25 @@ describe("ND-17 self-registration", () => {
 
     // A historical namespace is never registered as a second Provider.
     for (const alias of ["devin-native", "antigravity-native"]) expect(host.providers.has(alias)).toBe(false)
+  })
+
+  test("delegate subagent registration appends question: * ask while preserving existing stock permissions", async () => {
+    const stockRules = [
+      { action: "*", resource: "*", effect: "allow" as const },
+      { action: "read", resource: "*.env", effect: "ask" as const },
+      { action: "read", resource: "*.env.*", effect: "ask" as const },
+      { action: "read", resource: "*.env.example", effect: "allow" as const },
+    ]
+    const host = hostDouble({ defaultAgentPermissions: stockRules })
+    await runSetup(host)
+
+    for (const profile of RUNTIME_PROFILES) {
+      const agent = host.agents.get(profile.internalAgent)
+      expect(agent?.permissions).toEqual([
+        ...stockRules,
+        { action: "question", resource: "*", effect: "ask" },
+      ])
+    }
   })
 
   test("provider-only declared: our prior generation is kept and refreshed in place, the other Provider is added", async () => {
@@ -391,7 +421,7 @@ describe("CS-SEAM-04 registration drift rows", () => {
   const register = async (host: HostDouble) => {
     const registration = await registerHarnessDelegation({
       ctx: host.context,
-      pluginId: "hivemind-steward-oc-devin",
+      pluginId: "hmoc-steward-acp",
       profile: devinProfile,
       spawnEngine,
     })
@@ -456,7 +486,7 @@ describe("CS-SEAM-04 registration drift rows", () => {
     const host = hostDouble({ agents: [overrideAgent] })
     const registration = await registerHarnessDelegation({
       ctx: host.context,
-      pluginId: "hivemind-steward-oc-devin",
+      pluginId: "hmoc-steward-acp",
       profile: antigravityProfile,
       spawnEngine,
     })
@@ -613,9 +643,12 @@ describe("MH-51 foreign-default route on the published provider seam", () => {
     await runSetup(host)
     const models = host.providers.get("devin")!.models
     expect([...models.keys()]).toEqual(["nd-delegate", "fixture-default", "fixture-choice"])
-    expect(models.get("nd-delegate")!.name).toBe("Foreign-default route")
-    expect(models.get("fixture-default")).toMatchObject({ id: "fixture-default", modelID: "fixture-default", name: "fixture-default", providerID: "devin", enabled: true })
-    expect(models.get("fixture-choice")).toMatchObject({ id: "fixture-choice", modelID: "fixture-choice", name: "fixture-choice", providerID: "devin", enabled: true })
+    expect(models.get("nd-delegate")).toMatchObject({ name: "Foreign-default route", status: "deprecated", enabled: true })
+    expect(models.get("fixture-default")).toMatchObject({ id: "fixture-default", modelID: "fixture-default", name: "fixture-default", providerID: "devin", status: "active", enabled: true })
+    expect(models.get("fixture-choice")).toMatchObject({ id: "fixture-choice", modelID: "fixture-choice", name: "fixture-choice", providerID: "devin", status: "active", enabled: true })
+    const listedRoute = ((await host.context.model.list()).data ?? [])
+      .find((row) => isPlainRecord(row) && row.providerID === "devin" && row.id === "nd-delegate")
+    expect(listedRoute).toMatchObject({ name: "Foreign-default route", status: "deprecated", enabled: true })
     // The route keeps claiming no effort even beside a fresh concrete
     // inventory — its variants stay empty regardless of what vendors
     // advertise.

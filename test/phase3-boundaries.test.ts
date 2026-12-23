@@ -459,18 +459,22 @@ describe("Phase 3 module boundaries", () => {
       ...sourceFiles(join(ROOT, "src", "harnesses")),
       ...[
         "artifact-upgrade.ts",
+        "config-precedence.ts",
         "conflict-diagnostics.mjs",
         "detached-subagent-watcher.ts",
+        "discovery-helpers.ts",
         "granular-deny-store.ts",
         "harness-contract.ts",
         "harness-permission-config.ts",
         "harness-session.ts",
+        "legacy-disable.ts",
         "mode-policy.ts",
         "permission-action.ts",
         "permission-mcp.ts",
         "permission-narrowing.ts",
         "permission-policy.ts",
         "permission-coverage.ts",
+        "plugin-id-migration.ts",
         "session-bridge.ts",
         "tool-bridge.ts",
         "trajectory-transition-planner.ts",
@@ -711,14 +715,13 @@ describe("Phase 3 module boundaries", () => {
 
   test("active UI and protocol files never contain retired 'ACP lane' or 'separate from OpenCode native' copy", () => {
     const uiFiles = [
-      ...sourceFiles(join(ROOT, "src", "gui")),
+      ...sourceFiles(join(ROOT, "gui")),
       ...sourceFiles(join(ROOT, "src", "tui")),
       join(ROOT, "src", "protocol", "provider-ui-format.ts"),
       join(ROOT, "src", "harness-ui-descriptors.ts"),
       join(ROOT, "tui.tsx"),
-      join(ROOT, "src", "gui.tsx"),
     ]
-    expect(uiFiles.length).toBeGreaterThanOrEqual(10)
+    expect(uiFiles.length).toBeGreaterThanOrEqual(7)
     for (const path of uiFiles) {
       expect(existsSync(path)).toBe(true)
       const rel = relative(ROOT, path).replaceAll("\\", "/")

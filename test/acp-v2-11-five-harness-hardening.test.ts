@@ -16,6 +16,7 @@ import {
 } from "../src/acp"
 import { resolveModelSelection } from "../src/acp-model-selection"
 import { copilotDialect, cursorDialect } from "../src/wire-dialect"
+import { selectPermissionMode } from "../src/core/mode-policy"
 import { normalizeForeignPermissionCall } from "../src/core/permission-policy"
 import { resolveCrossOsEnv } from "../src/cross-os-platform"
 import { createCatalogPublisher } from "../src/delegation/catalog-publish"
@@ -24,7 +25,6 @@ import { antigravityProfile } from "../src/harness-antigravity"
 import {
   claudeAcpProfile,
   cursorProfile,
-  deriveAskingPosture,
   devinProfile,
   githubCopilotProfile,
   type HarnessProfile,
@@ -555,7 +555,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
       expect(result.kind).toBe("fallback")
     })
 
-    test("Copilot omits unsupported stdio MCP servers on session/new while preserving http/sse MCP entries", async () => {
+    test("Copilot forwards stdio MCP servers on session/new alongside http/sse MCP entries", async () => {
       const dir = scratchDir("acp-v2-11-copilot-stdio-")
       const logPath = join(dir, "new-session.json")
       const peer = writeJsonRpcPeerScript(
@@ -601,9 +601,11 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
       const names = Array.isArray(mcpServers)
         ? mcpServers.map((entry) => (typeof entry === "object" && entry !== null ? Reflect.get(entry, "name") : undefined))
         : []
-      expect(names).not.toContain("stdio-server")
-      expect(names).toContain("http-server")
-      expect(names).toContain("sse-server")
+      expect(names).toEqual(expect.arrayContaining(["stdio-server", "http-server", "sse-server"]))
+      const stdio = Array.isArray(mcpServers)
+        ? mcpServers.find((entry) => typeof entry === "object" && entry !== null && Reflect.get(entry, "name") === "stdio-server")
+        : undefined
+      expect(stdio).toMatchObject({ name: "stdio-server", command: "node", args: ["server.js"] })
     })
   })
 
@@ -754,7 +756,7 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
 
       resolvedBins["github-copilot"] = null
       const copilotNpxCmd = await oauth.start({ harnessId: "github-copilot", methodId: "command" })
-      expect(copilotNpxCmd.command).toEqual(["npx", "-y", "@github/copilot@1.0.125", "login"])
+      expect(copilotNpxCmd.command).toEqual(["npx", "-y", "@github/copilot@1.0.129", "login"])
       await oauth.cancel({ harnessId: "github-copilot", attemptId: copilotNpxCmd.attemptId })
 
       const devinCmd = await oauth.start({ harnessId: "devin", methodId: "command" })
@@ -1044,12 +1046,20 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
       // Single-source posture: no profile askingMode shadow — the metadata
       // default-interactive posture derives asking mode "agent".
       expect(cursorProfile.askingMode).toBeUndefined()
-      expect(deriveAskingPosture({
-        edit: "ask",
-        askClasses: ["edit"],
+      expect(selectPermissionMode({
+        harness: cursorProfile.id,
+        metadata: cursorProfile.permissionMetadata,
+        delegatedMode: cursorProfile.delegatedMode,
+        delegatedModes: cursorProfile.delegatedModes,
+        planMode: cursorProfile.planMode,
+        planModes: cursorProfile.planModes,
+        intent: { posture: "resolved", agent: "build" },
+        admittedRestrictions: new Map([["edit", { hasDeny: false, hasAsk: true }]]),
+        explicitRestrictions: new Map([["edit", { hasDeny: false, hasAsk: true }]]),
+        editRule: "ask",
         permissionMediationAvailable: true,
-        profile: cursorProfile,
-      })).toMatchObject({ kind: "mode", mode: "agent", regime: "asking" })
+        planCapacityAvailable: true,
+      })).toMatchObject({ kind: "asking", mode: "agent", regime: "asking" })
       expect(Reflect.get(cursorProfile, "parameterizedModelPicker")).toBe(true)
       const launchCommands = Reflect.get(cursorProfile.launch, "commands")
       expect(Array.isArray(launchCommands) ? launchCommands : [cursorProfile.launch.defaultCommand]).toContain("agent")
@@ -1123,9 +1133,10 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
           cancel: async () => {},
           setMode: async () => ({}),
           setConfigOption: async (_sesId, configId, value) => {
-            setConfigCalls.push({ configId, value })
-            if (configId === "model") currentModel = value
-            if (configId === "effort") currentEffort = value
+            const textValue = String(value)
+            setConfigCalls.push({ configId, value: textValue })
+            if (configId === "model") currentModel = textValue
+            if (configId === "effort") currentEffort = textValue
             return { configOptions: facetConfigOptions() }
           },
           close: async () => {},

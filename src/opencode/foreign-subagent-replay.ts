@@ -63,11 +63,26 @@ export const createForeignSubagentReplayChannel = (
   let terminalEnqueued = false
   let openBlock: { readonly kind: ReplayProgressChannel; readonly id: string } | undefined
   let openTextAccum = ""
-  let lastEmittedTextBlock = ""
+  const emittedTextBlocks: string[] = []
   let blockSeq = 0
   let detachedDropNotified = false
   let waiter: (() => void) | undefined
   let settledListener: ((outcome: ReplayTerminalOutcome) => void) | undefined
+
+  const normalizeReplayText = (text: string): string => text.replace(/\s+/g, " ").trim()
+
+  const recordEmittedText = (text: string): void => {
+    const normalized = normalizeReplayText(text)
+    if (normalized !== "") emittedTextBlocks.push(normalized)
+  }
+
+  const alreadyEmittedSummary = (summary: string): boolean => {
+    const normalized = normalizeReplayText(summary)
+    if (normalized === "") return true
+    if (emittedTextBlocks.some((block) => block === normalized)) return true
+    const joined = normalizeReplayText(emittedTextBlocks.join(" "))
+    return joined !== "" && (joined === normalized || joined.endsWith(normalized))
+  }
 
   const wake = (): void => {
     const resolve = waiter
@@ -86,7 +101,7 @@ export const createForeignSubagentReplayChannel = (
   const closeOpenBlock = (): void => {
     if (openBlock === undefined) return
     if (openBlock.kind === "text") {
-      lastEmittedTextBlock = openTextAccum.trim()
+      recordEmittedText(openTextAccum)
       openTextAccum = ""
     }
     buffer.push(
@@ -105,14 +120,14 @@ export const createForeignSubagentReplayChannel = (
     if (terminal.kind === "parent-evicted") return
     if (terminal.kind === "completed") {
       const summary = sanitizeUrlsInText(terminal.summary)
-      if (summary.trim() !== "" && summary.trim() !== lastEmittedTextBlock) {
+      if (!alreadyEmittedSummary(summary)) {
         const id = `text-replay-${blockSeq++}`
         buffer.push(
           { type: "text-start", id },
           { type: "text-delta", id, delta: summary },
           { type: "text-end", id },
         )
-        lastEmittedTextBlock = summary.trim()
+        recordEmittedText(summary)
       }
       buffer.push({
         type: "finish",
@@ -156,7 +171,7 @@ export const createForeignSubagentReplayChannel = (
         channel === "text" ? { type: "text-delta", id, delta: clean } : { type: "reasoning-delta", id, delta: clean },
         channel === "text" ? { type: "text-end", id } : { type: "reasoning-end", id },
       )
-      if (channel === "text") lastEmittedTextBlock = clean.trim()
+      if (channel === "text") recordEmittedText(clean)
     }
     wake()
   }

@@ -1,7 +1,8 @@
 import type { PromptOutcome } from "../../acp"
 import { settingsRefusalMessage } from "../../continuation-provenance"
+import type { AdmittedPermissionModeSelection } from "../../core/mode-policy"
 import { isOwnedTrajectoryBinding } from "../../core/native-binding"
-import type { NativeRoleScope, NativeForeignCoverage, NativeSessionParentage } from "../../core/permission-policy"
+import type { NativeRoleScope, NativeForeignCoverage, NativeScopePolicy, NativeSessionParentage } from "../../core/permission-policy"
 import type { PreparedEngineLaunch } from "../../engine-launch"
 import type { CanonicalContentBlock } from "../../protocol/canonical"
 import type { CanonicalHarnessSession, NativeCreationLaunch, OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
@@ -14,14 +15,20 @@ import { interruptible } from "./language-stream"
 import {
   assertBypass,
   resolveBypassAssertionTarget,
-  verifyLiveAskingPosture,
-  type PermissionsFacetAssertion,
+  verifyLivePermissionPosture,
 } from "./mode-settings"
 import type { ProviderRuntime } from "./state"
+
+export interface ForkModeProvenance {
+  readonly priorScopePolicy?: NativeScopePolicy
+  readonly priorBaselineModeId?: string
+}
 
 export interface AdmissionBindingCursor {
   // Reconnects must read the latest persisted init or continuation state.
   prior: SessionBinding | undefined
+  verifyPosture?: () => void
+  forkModeProvenance?: ForkModeProvenance
 }
 
 export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
@@ -29,7 +36,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
   readonly preparedLaunch: PreparedEngineLaunch | undefined
   readonly pinnedLaunch?: NativeCreationLaunch
   readonly requestedAccountId?: string
-  readonly parentage?: Exclude<NativeSessionParentage, { kind: "unknown" }>
+  readonly parentage: Exclude<NativeSessionParentage, { kind: "unknown" }>
   readonly signal: AbortSignal
   readonly verifyServingPolicy: (servingSession: CanonicalHarnessSession, binding: SessionBinding | undefined) => boolean
   readonly freshTrajectory: boolean
@@ -37,21 +44,18 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
   readonly bound: SessionBinding | undefined
   readonly childSessionID: string
   readonly scope: NativeRoleScope
-  readonly assertedMode: string
-  readonly modeCandidates?: readonly string[]
-  readonly derivedRegime?: "delegated" | "asking" | "plan"
+  readonly permissionSelection: AdmittedPermissionModeSelection
   readonly modeDerivation?: { readonly edit: "allow" | "ask" | "deny" }
-  readonly askingPermissionsFacet?: PermissionsFacetAssertion
   readonly scopedCoverage: (coverage: NativeForeignCoverage | undefined) => NativeForeignCoverage | undefined
   readonly cursor: AdmissionBindingCursor
 }) => {
   const {
     retry, preparedLaunch, signal, verifyServingPolicy, freshTrajectory, rotateForTightenedRole,
-    bound, childSessionID, scope, assertedMode, scopedCoverage, cursor,
+    bound, childSessionID, scope, permissionSelection, scopedCoverage, cursor,
   } = input
   const ownedBound: OwnedTrajectoryBinding | undefined =
     bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
-  const actorLabel = input.parentage?.kind === "root" ? "session" : "child"
+  const actorLabel = input.parentage.kind === "root" ? "session" : "child"
   const rotatingFresh = freshTrajectory || rotateForTightenedRole === true
   let switchedInSession = false
   const currentPrior = (): OwnedTrajectoryBinding | undefined => {
@@ -79,9 +83,9 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     childSessionID,
     scope,
     rotatingFresh ? undefined : ownedBound?.scopePolicy,
-    assertedMode,
+    permissionSelection.mode,
     scopedCoverage,
-    input.parentage?.kind,
+    input.parentage.kind,
   )
   let physicalPromptInFlight = false
 
@@ -94,7 +98,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     // newly-refused load cannot feed a retried prompt.
     const marked = runtime.refusedForeign.getFor(slot.accountId, sid)
     if (marked !== undefined) {
-      throw new SessionRestoreError(new Error(settingsRefusalMessage(childSessionID, sid, marked.drifts, input.parentage?.kind)))
+      throw new SessionRestoreError(new Error(settingsRefusalMessage(childSessionID, sid, marked.drifts, input.parentage.kind)))
     }
     // The live claim must still name this child — a re-minted id
     // rebound to another child must never carry this child's writes,
@@ -139,7 +143,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
         // Track restored sessions on this base until asking-posture and bypass checks succeed.
         restoredWithoutBypass.add(sid)
         if (restored.verdict?.kind === "refused") {
-          throw new Error(settingsRefusalMessage(childSessionID, sid, restored.verdict.drifts, input.parentage?.kind))
+          throw new Error(settingsRefusalMessage(childSessionID, sid, restored.verdict.drifts, input.parentage.kind))
         }
         // SET-16: a mid-turn re-attach landing unconfirmed pauses the
         // retried write/prompt too — the sticky mark the caller's next
@@ -149,40 +153,42 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
         }
       }
       if (requireBypass) {
+        const liveCurrentModeId = runtime.sessionCatalogs.getFor(slot.accountId, sid)?.mode?.currentModeId
         const { restoreFromPlan, targetAssertedMode, targetModeCandidates } = resolveBypassAssertionTarget({
-          freshTrajectory: rotatingFresh,
+          freshTrajectory: priorOwned !== undefined && priorOwned.foreignSessionID === sid ? false : rotatingFresh,
+          parentage: input.parentage.kind,
           priorScopePolicy: priorOwned?.scopePolicy,
           priorBaselineModeId: priorOwned?.baselineModeId,
           currentAgent: scope.kind === "resolved" ? scope.agent : undefined,
+          ...(liveCurrentModeId === undefined ? {} : { liveCurrentModeId }),
           profile: runtime.options.profile,
           harnessOwnedPolicy,
-          assertedMode,
-          modeCandidates: input.modeCandidates,
-          derivedRegime: input.derivedRegime,
+          permissionSelection,
           modeDerivation: input.modeDerivation,
         })
-        if (input.derivedRegime === "asking") {
-          const askingCheck = verifyLiveAskingPosture(runtime, sid, {
-            derivedRegime: input.derivedRegime,
-            assertedMode: targetAssertedMode,
-            ...(input.askingPermissionsFacet === undefined ? {} : { permissionsFacet: input.askingPermissionsFacet }),
-          }, slot.accountId, true)
-          if (!askingCheck.ok) {
-            journal(runtime, {
-              event: "refused",
-              reason: askingCheck.reason,
-              session: childSessionID,
-              foreignSession: sid,
-            })
-            throw new Error(`native delegation: ${askingCheck.detail}`)
-          }
+        const postureCheck = verifyLivePermissionPosture(runtime, sid, { selection: permissionSelection }, slot.accountId, true)
+        if (!postureCheck.ok) {
+          journal(runtime, {
+            event: "refused",
+            reason: postureCheck.reason,
+            session: childSessionID,
+            foreignSession: sid,
+          })
+          throw new Error(`native delegation: ${postureCheck.detail}`)
         }
+        const permissionsFacet = permissionSelection.kind === "asking" ? permissionSelection.permissionsFacet : undefined
+        delete cursor.verifyPosture
         await assertBypass(
           runtime,
           {
             provenance: base.provenance,
             setConfigOption: (targetHost, request, context) =>
-              slot.sessionBridge!.setConfigOption({ hostSessionId: targetHost, cwd: runtime.options.cwd, request, context }).then(unwrapBridge),
+              slot.sessionBridge!.setConfigOption({
+                hostSessionId: targetHost,
+                cwd: runtime.options.cwd,
+                request,
+                context: { ...(context ?? { route: "option" }), signal },
+              }).then(unwrapBridge),
           },
           hostSessionId,
           sid,
@@ -191,7 +197,8 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
           {
             ...(restoreFromPlan ? { forceModeRestore: true } : {}),
             ...(targetModeCandidates === undefined ? {} : { modeCandidates: targetModeCandidates }),
-            ...(input.askingPermissionsFacet === undefined ? {} : { permissionsFacet: input.askingPermissionsFacet }),
+            ...(permissionsFacet === undefined ? {} : { permissionsFacet }),
+            onConfirmed: (verify) => { cursor.verifyPosture = verify },
             accountId: slot.accountId,
             scoped: true,
           },
@@ -203,6 +210,14 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     }
   }
 
+  const connectServing = async (prior: OwnedTrajectoryBinding | undefined): Promise<void> => {
+    const acct = accountFor(prior)
+    base = await interruptible(ensureSession(runtime, retry, launchFor(prior), undefined, acct, childSessionID), signal)
+    slot = runtime.enginePool.slotForSession(base) ?? runtime.enginePool.slotFor(acct)
+    harnessOwnedPolicy = verifyServingPolicy(base, prior)
+    verifyServingEngineCoverage(runtime, base, childSessionID, scope, prior?.scopePolicy, permissionSelection.mode, scopedCoverage, input.parentage.kind)
+  }
+
   const session: RuntimeServingSession = {
     get alive() { return base.alive },
     // The provenance of the session that actually served the last call —
@@ -210,26 +225,21 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     // binary, never a stale facade snapshot (MH-28 S-2).
     get provenance() { return base.provenance },
     get capabilities() { return base.capabilities },
-    newSession: (hostSessionId, cwd, sessionInput) => retry.operation("new", async () => {
-      switchedInSession = true
-      base = await interruptible(ensureSession(runtime, retry, undefined, undefined, input.requestedAccountId, childSessionID), signal)
-      slot = runtime.enginePool.slotForSession(base) ?? runtime.enginePool.slotFor(input.requestedAccountId)
-      harnessOwnedPolicy = verifyServingPolicy(base, undefined)
-      verifyServingEngineCoverage(runtime, base, childSessionID, scope, undefined, assertedMode, scopedCoverage, input.parentage?.kind)
-      return unwrapBridge(await slot.sessionBridge!.newSession({
-        hostSessionId,
-        cwd,
-        request: { cwd },
-        ...(sessionInput === undefined ? {} : { input: sessionInput }),
-      }))
-    }),
+    newSession: (hostSessionId, cwd, sessionInput) => {
+      const invoke = async () => {
+        switchedInSession = true
+        await connectServing(undefined)
+        return unwrapBridge(await slot.sessionBridge!.newSession({
+          hostSessionId,
+          cwd,
+          request: { cwd },
+          ...(sessionInput === undefined ? {} : { input: sessionInput }),
+        }))
+      }
+      return sessionInput?.forkFromSessionId !== undefined ? invoke() : retry.operation("new", invoke)
+    },
     resumeSession: (hostSessionId, sid, cwd, sessionInput) => retry.operation("load", async () => {
-      const prior = currentPrior()
-      const acct = accountFor(prior)
-      base = await interruptible(ensureSession(runtime, retry, launchFor(prior), undefined, acct, childSessionID), signal)
-      slot = runtime.enginePool.slotForSession(base) ?? runtime.enginePool.slotFor(acct)
-      harnessOwnedPolicy = verifyServingPolicy(base, prior)
-      verifyServingEngineCoverage(runtime, base, childSessionID, scope, prior?.scopePolicy, assertedMode, scopedCoverage, input.parentage?.kind)
+      await connectServing(currentPrior())
       return unwrapBridge(await slot.sessionBridge!.resumeSession({
         hostSessionId,
         cwd,
@@ -238,12 +248,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
       }))
     }, sid),
     setConfigOption: (hostSessionId, request, context) => retry.operation(context?.route === "mode" ? "mode" : "model", async () => {
-      const prior = currentPrior()
-      const acct = accountFor(prior)
-      base = await interruptible(ensureSession(runtime, retry, launchFor(prior), undefined, acct, childSessionID), signal)
-      slot = runtime.enginePool.slotForSession(base) ?? runtime.enginePool.slotFor(acct)
-      harnessOwnedPolicy = verifyServingPolicy(base, prior)
-      verifyServingEngineCoverage(runtime, base, childSessionID, scope, prior?.scopePolicy, assertedMode, scopedCoverage, input.parentage?.kind)
+      await connectServing(currentPrior())
       await restoreOnReplacedBase(hostSessionId, request.sessionId, false)
       return unwrapBridge(await slot.sessionBridge!.setConfigOption({
         hostSessionId,
@@ -253,12 +258,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
       }))
     }, request.sessionId),
     prompt: (hostSessionId, sid, content, promptSignal) => retry.operation("prompt", async () => {
-      const prior = currentPrior()
-      const acct = accountFor(prior)
-      base = await interruptible(ensureSession(runtime, retry, launchFor(prior), undefined, acct, childSessionID), signal)
-      slot = runtime.enginePool.slotForSession(base) ?? runtime.enginePool.slotFor(acct)
-      harnessOwnedPolicy = verifyServingPolicy(base, prior)
-      verifyServingEngineCoverage(runtime, base, childSessionID, scope, prior?.scopePolicy, assertedMode, scopedCoverage, input.parentage?.kind)
+      await connectServing(currentPrior())
       await restoreOnReplacedBase(hostSessionId, sid, true)
       physicalPromptInFlight = true
       try {
@@ -268,6 +268,13 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
           hostSessionId,
           cwd: runtime.options.cwd,
           request: { sessionId: sid, prompt: blocks },
+          beforeDispatch: () => {
+            try {
+              cursor.verifyPosture?.()
+            } catch (error) {
+              throw new SessionRestoreError(error)
+            }
+          },
           ...(promptSignal === undefined ? {} : { signal: promptSignal }),
         }))
         const settled = unwrapBridge(await slot.sessionBridge!.settleTurn(hostSessionId))

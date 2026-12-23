@@ -78,6 +78,27 @@ export function workspaceIdentity(value: string, platform?: string): string
 // host `Wildcard.match` folds `\\`→`/` unconditionally and runs "si" on
 // win32 — a full-path case fold — POSIX stays case-exact.
 export function hostMatchIdentity(value: string, platform?: string): string
+export type ManagedCellarManager =
+  | "homebrew-cellar"
+  | "devin-versions"
+  | "nvm"
+  | "fnm"
+  | "mise"
+  | "volta"
+  | "scoop"
+export interface ManagedCellarUpgradeMatch {
+  readonly manager: ManagedCellarManager
+  readonly managerRoot: string
+  readonly packageKey: string
+  readonly previousVersionSegment: string
+  readonly nextVersionSegment: string
+  readonly relativeTail: string
+}
+export function isManagedCellarUpgradePath(
+  previousRealpath: string,
+  nextRealpath: string,
+  platform?: string,
+): ManagedCellarUpgradeMatch | undefined
 // OPENCODE_CONFIG_DIR → XDG config shape → win32 host APPDATA existence
 // probe. For a non-host target the XDG primary returns verbatim.
 export function resolveGlobalOpenCodeConfigDir(overrides?: Partial<CrossOsEnv>): string
@@ -269,6 +290,23 @@ export interface AtomicRenameOptions {
   readonly sleep?: (ms: number) => void
 }
 export function atomicRenameWithRetry(src: string, dest: string, options?: AtomicRenameOptions): void
+
+export interface ReadRegularFileOptions {
+  readonly maxBytes?: number
+  readonly platform?: string
+}
+export function readRegularFileNoFollow(filePath: string, options?: ReadRegularFileOptions): Promise<Uint8Array>
+
+export interface CopyRegularFileNoFollowOptions {
+  readonly mode?: number
+  readonly platform?: string
+  readonly skipIfExists?: boolean
+}
+export function copyRegularFileNoFollow(
+  sourcePath: string,
+  destPath: string,
+  options?: CopyRegularFileNoFollowOptions,
+): Promise<"written" | "skipped">
 
 // ---- F8: subprocess spawn argv ----
 export function resolveCommandProcessor(ctx?: CrossOsEnv, io?: PlatformIo): string

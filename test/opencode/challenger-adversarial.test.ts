@@ -272,7 +272,7 @@ describe("Challenger adversarial regressions (Gate 2 Shard 1)", () => {
     expect(admitted.kind).toBe("ready")
     if (admitted.kind !== "ready") throw new Error("expected ready")
     expect(admitted.rotateForTightenedRole).toBe(true)
-    expect(admitted.assertedMode).toBe("plan")
+    expect(admitted.permissionSelection.mode).toBe("plan")
     expect(admitted.scopedCoverage(undefined)?.channels.some((c) => c.id === "vendor-plan-mode")).toBe(true)
   })
 
@@ -340,26 +340,34 @@ describe("Challenger adversarial regressions (Gate 2 Shard 1)", () => {
       { action: "shell", resource: "*", effect: "deny" },
     ])
 
-    // 3. Foreground tool path: preserve tool progress, handle async jobs.start race, and scan past synthetic/system/skill/shell rows
-    let pollCount = 0
+    // 3. Builtin tool path: always launches async (background=true), preserves tool progress, and cancelSubagents scans past synthetic/system/skill/shell rows without interrupting settled children
+    let observedToolBackground: unknown
+    let waitCalled = false
+    const interrupts: string[] = []
     Reflect.set(host.context.tool, "list", async () => [
       {
         id: "subagent",
-        execute: async (_args: unknown, toolCtx: { readonly progress?: (u: unknown) => Promise<void> }) => {
+        execute: async (args: Record<string, unknown>, toolCtx: { readonly progress?: (u: unknown) => Promise<void> }) => {
+          observedToolBackground = args["background"]
           await toolCtx.progress?.({ sessionID: "ses_fg_child", step: "launched" })
           return { output: { status: "running", sessionID: "ses_fg_child" } }
         },
       },
     ])
-    Reflect.set(host.context.session, "wait", async () => {})
+    Reflect.set(host.context.session, "wait", async () => {
+      waitCalled = true
+    })
+    Reflect.set(host.context.session, "interrupt", async ({ sessionID }: { readonly sessionID: string }) => {
+      interrupts.push(sessionID)
+    })
     Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => {
       if (sessionID === "ses_fg_child") {
-        pollCount += 1
         return {
           id: sessionID,
+          parentID: "ses_p",
           agent: "restricted",
           location: { directory: "/tmp/repo" },
-          ...(pollCount < 2 ? { status: "running" } : { outcome: "succeeded" }),
+          outcome: "succeeded",
         }
       }
       return {
@@ -378,14 +386,158 @@ describe("Challenger adversarial regressions (Gate 2 Shard 1)", () => {
       { type: "shell", text: "!git status" },
     ])
 
-    const fgRes = await port.executeSubagent(
+    const launchRes = await port.executeSubagent(
       { parentSessionID: "ses_p", agent: "restricted", description: "fg", prompt: "work", background: false },
       new AbortController().signal,
     )
-    expect(pollCount).toBeGreaterThanOrEqual(2)
-    expect(fgRes.status).toBe("completed")
-    expect(fgRes.output).toBe("Real child answer")
+    expect(observedToolBackground).toBe(true)
+    expect(waitCalled).toBe(false)
+    expect(launchRes.status).toBe("running")
+    expect(launchRes.sessionID).toBe("ses_fg_child")
     expect(observedProgress.some((e) => e.data.metadata?.step === "launched")).toBe(true)
+
+    const settledInspect = await port.cancelSubagents?.({
+      parentSessionID: "ses_p",
+      sessionIDs: ["ses_fg_child"],
+    })
+    expect(interrupts).toEqual([])
+    expect(settledInspect?.status).toBe("completed")
+    expect(settledInspect?.children[0]?.output).toBe("Real child answer")
+  })
+
+  for (const platform of ["linux", "darwin", "win32"] as const) {
+    const home = platform === "win32" ? "C:/Users/fixture" : "/fixture-home"
+    const data = `${home}/xdg/opencode`
+    const directory = `${home}/workspace`
+    const stores = ["hmoc-steward-acp", "hivemind-steward-oc-devin"].flatMap(id => [
+      `${data}/${id}`,
+      ...(platform === "darwin" ? [`${home}/Library/Application Support/${id}`] : []),
+      ...(platform === "win32" ? [`${home}/AppData/Roaming/${id.toUpperCase()}`, `${home}/AppData/Local/${id}`] : []),
+    ])
+    const paths = stores.flatMap(root => [root, `${root}/provider-secrets.json`, `${root}/accounts/fixture`, `${root}/owned-processes/1.json`])
+
+    test(`${platform} asks before reading either Steward data root`, () => {
+      const floor = foreignPermissionFloor(directory, platform)
+      for (const path of paths) {
+        expect(decideForeignPermission({ floor, rules: [], action: "read", resources: [path] }))
+          .toMatchObject({ effect: "ask", reason: "protected-anchor" })
+      }
+      expect(decideForeignPermission({ floor, rules: [], action: "read", resources: [`${data}/repos/hmoc-steward-acp/README.md`] }))
+        .toMatchObject({ effect: "allow" })
+    })
+
+    test(`${platform} omits both Steward data roots from references but keeps sibling checkouts`, async () => {
+      const safe = `${data}/repos/hmoc-steward-acp`
+      const osEnv = resolveCrossOsEnv({
+        platform, homedir: home,
+        env: { HOME: home, USERPROFILE: home, XDG_DATA_HOME: `${home}/xdg`, APPDATA: `${home}/AppData/Roaming`, LOCALAPPDATA: `${home}/AppData/Local` },
+      })
+      const catalog = await bridgeCatalogPort({
+        location: { directory },
+        session: { get: async () => ({ agent: "devin-delegate", permissions: [], location: { directory } }) },
+        reference: { list: async () => ({ data: [...paths, safe].map(path => ({ path })) }) },
+      }, osEnv)("ses_steward_roots")
+      expect(catalog.references).toEqual([safe])
+    })
+  }
+
+  test("win32 keeps both Steward AppData roots filtered without AppData variables and preserves AppData-backed data checkouts", async () => {
+    const home = "C:/Users/fixture"
+    const directory = `${home}/workspace`
+    const ids = ["hmoc-steward-acp", "hivemind-steward-oc-devin"]
+    const homePaths = ids.flatMap(id => [
+      `${home}/AppData/Roaming/${id}`,
+      `${home}/AppData/Roaming/${id}/provider-secrets.json`,
+      `${home}/AppData/Local/${id}`,
+      `${home}/AppData/Local/${id}/accounts/fixture`,
+    ])
+    const localStores = ids.flatMap(id => [
+      `${home}/AppData/Local/opencode/${id}`,
+      `${home}/AppData/Local/opencode/${id}/provider-secrets.json`,
+      `${home}/AppData/Roaming/opencode/${id}`,
+      `${home}/AppData/Roaming/opencode/${id}/provider-secrets.json`,
+    ])
+    const sibling = `${home}/AppData/Local/opencode/repos/hmoc-steward-acp`
+    const roamingSibling = `${home}/AppData/Roaming/opencode/repos/hmoc-steward-acp`
+    const references = async (
+      env: Record<string, string>,
+      paths: readonly string[],
+      realpathOf?: (target: string) => string,
+    ) => {
+      const osEnv = resolveCrossOsEnv({
+        platform: "win32", homedir: home,
+        env: { HOME: home, USERPROFILE: home, ...env },
+      })
+      const catalog = await bridgeCatalogPort({
+        location: { directory },
+        session: { get: async () => ({ agent: "devin-delegate", permissions: [], location: { directory } }) },
+        reference: { list: async () => ({ data: paths.map(path => ({ path })) }) },
+      }, osEnv, undefined, realpathOf)("ses_steward_win32_roots")
+      return catalog.references
+    }
+    expect(await references({ XDG_DATA_HOME: `${home}/xdg` }, [...homePaths, ...localStores, sibling, roamingSibling])).toEqual([sibling, roamingSibling])
+    const realHome = "D:/Profiles/realuser"
+    const junctionRealpath = (target: string): string => {
+      if (target.toLowerCase() === "c:\\users\\fixture") return "D:\\Profiles\\realuser"
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" })
+    }
+    const realHomeLeaks = ids.flatMap(id => [
+      `${realHome}/AppData/Local/${id}`,
+      `${realHome}/AppData/Roaming/${id}/provider-secrets.json`,
+      `${realHome}/AppData/Local/opencode/${id}`,
+      `${realHome}/AppData/Roaming/opencode/${id}/provider-secrets.json`,
+    ])
+    const realSibling = `${realHome}/AppData/Local/opencode/repos/hmoc-steward-acp`
+    expect(await references(
+      { XDG_DATA_HOME: `${home}/xdg` },
+      [...homePaths, ...localStores, ...realHomeLeaks, sibling, realSibling],
+      junctionRealpath,
+    )).toEqual([sibling, realSibling])
+    expect(await references(
+      { XDG_DATA_HOME: `${home}/AppData/Local`, APPDATA: `${home}/AppData/Roaming`, LOCALAPPDATA: `${home}/AppData/Local` },
+      [...homePaths, ...localStores, sibling],
+    )).toEqual([sibling])
+
+    // Junctioned AppData\Local -> D:\LocalData blocks direct & opencode-nested Steward stores on target drive.
+    const junctionLocal = (target: string): string => {
+      if (target.toLowerCase() === "c:\\users\\fixture\\appdata\\local") return "D:\\LocalData"
+      throw Object.assign(new Error("ENOENT"), { code: "ENOENT" })
+    }
+    const localJunctionLeaks = [
+      ...ids.flatMap(id => [
+        `D:/LocalData/${id}/provider-secrets.json`,
+        `D:/LocalData/opencode/${id}/provider-secrets.json`,
+      ]),
+      "D:/LocalData/opencode/auth.json",
+      "D:/LocalData/opencode/opencode.db",
+    ]
+    const localJunctionSafe = "D:/LocalData/opencode/repos/hmoc-steward-acp"
+    expect(await references(
+      { XDG_DATA_HOME: `${home}/xdg` },
+      [...localJunctionLeaks, localJunctionSafe],
+      junctionLocal,
+    )).toEqual([localJunctionSafe])
+
+    // Env-unset APPDATA/LOCALAPPDATA still blocks opencode auth/db/config files under AppData/{Local,Roaming}.
+    const appDataSensitiveFiles = [
+      `${home}/AppData/Local/opencode/auth.json`,
+      `${home}/AppData/Local/opencode/opencode.db`,
+      `${home}/AppData/Local/opencode/opencode.db-wal`,
+      `${home}/AppData/Local/opencode/opencode.db-shm`,
+      `${home}/AppData/Local/opencode/opencode.db-journal`,
+      `${home}/AppData/Roaming/opencode/opencode.json`,
+      `${home}/AppData/Roaming/opencode/opencode.jsonc`,
+    ]
+    expect(await references(
+      {},
+      [...homePaths, ...localStores, ...appDataSensitiveFiles, sibling, roamingSibling],
+    )).toEqual([sibling, roamingSibling])
+
+    // Standard Windows env (APPDATA + LOCALAPPDATA set, XDG_DATA_HOME unset) still allows AppData/{Local,Roaming}/opencode/repos/*.
+    expect(await references(
+      { APPDATA: `${home}/AppData/Roaming`, LOCALAPPDATA: `${home}/AppData/Local` },
+      [...homePaths, ...localStores, ...appDataSensitiveFiles, sibling, roamingSibling],
+    )).toEqual([sibling, roamingSibling])
   })
 
   test("permission-coverage: protects Steward/macOS/sibling CLI anchors (ask-first), rejects file:/etc/passwd single-slash URI, and honors win32 platform case-folding", () => {

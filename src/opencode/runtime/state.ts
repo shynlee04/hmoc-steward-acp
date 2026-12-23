@@ -158,6 +158,7 @@ export class ProviderRuntime {
   readonly turnFrontierIds = new AccountPartitionedMap<ReadonlySet<string>>()
   readonly syncedInPlaceBarriers = new AccountPartitionedMap<Set<string>>()
   readonly unregisterOwnershipEviction: () => void
+  unregisterBackgroundClear: () => void = () => {}
 
   constructor(
     options: NativeDelegationDriverOptions,

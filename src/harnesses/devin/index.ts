@@ -1,10 +1,8 @@
-import { defineHarnessAdapter } from "../../core/harness-contract"
-import type { HarnessAdapter } from "../../core/harness-contract"
+import { defineHarnessAdapter, type HarnessAdapter } from "../../core/harness-contract"
+import { devinProfile } from "../../harness-profile"
 
 export const devinAdapter: HarnessAdapter = defineHarnessAdapter({
-  id: "devin",
+  id: devinProfile.id,
   displayName: "Devin",
   wireProtocol: 1,
 })
-
-export { openDevinSession } from "./session"

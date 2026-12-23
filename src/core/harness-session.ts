@@ -22,6 +22,7 @@ export interface HarnessSession<Capabilities = object, Client = CanonicalSession
 export interface ConfigWriteContext {
   readonly route: "mode" | "option"
   readonly observe?: (response: unknown) => void
+  readonly signal?: AbortSignal
 }
 
 export interface ObservedSessionClient<SessionInput, SessionObservation, TurnObservation>

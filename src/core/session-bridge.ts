@@ -82,7 +82,7 @@ export interface SessionBridge<
 > {
   newSession(input: SessionOperationInput & { readonly request: CanonicalNewSessionRequest; readonly input?: SessionInput }): Promise<SessionBridgeResult<NewResult>>
   resumeSession(input: SessionOperationInput & { readonly request: CanonicalResumeSessionRequest; readonly input?: SessionInput }): Promise<SessionBridgeResult<ResumeResult>>
-  prompt(input: SessionOperationInput & { readonly request: CanonicalPromptRequest; readonly signal?: AbortSignal }): Promise<SessionBridgeResult<CanonicalPromptReceipt>>
+  prompt(input: SessionOperationInput & { readonly request: CanonicalPromptRequest; readonly signal?: AbortSignal; readonly beforeDispatch?: () => void }): Promise<SessionBridgeResult<CanonicalPromptReceipt>>
   nextUpdate(hostSessionId: string): Promise<SessionBridgeResult<CanonicalSessionUpdate>>
   settleTurn(hostSessionId: string): Promise<SessionBridgeResult<TurnResult>>
   cancelSession(input: SessionOperationInput): Promise<SessionBridgeResult<void>>
@@ -194,7 +194,10 @@ export const createSessionBridge = <
       if (current.kind === "refused") return current
       if (current.value.turn !== undefined) return refused({ kind: "turn-busy", sessionId: input.request.sessionId })
       current.value.turn = { state: "awaiting-settlement" }
-      const receipt = await attempt(() => deps.client.prompt(input.request, input.signal))
+      const receipt = await attempt(() => {
+        input.beforeDispatch?.()
+        return deps.client.prompt(input.request, input.signal)
+      })
       if (receipt.kind === "refused") current.value.turn = undefined
       return receipt
     },

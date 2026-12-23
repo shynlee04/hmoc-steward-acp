@@ -1,10 +1,19 @@
 // DSH-04 (REQ-DS-16/17): real production import/ownership gate.
 // Public TypeScript AST extraction preserves type-only edges and nested expressions.
 import { afterEach, describe, expect, test } from "bun:test"
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join, normalize } from "node:path"
-import ts from "typescript"
+import { dirname, join } from "node:path"
+import { identityPin } from "./support/identity-pin"
+import {
+  edgesOf,
+  inspectGuiSpecifier,
+  isRelativeSpecifier,
+  normalizeRelativeBase,
+  resolveSpecifier,
+  walkCodeFiles,
+} from "./support/import-graph"
+import { registerImportGraphTests } from "./support/import-graph-controls"
 
 const ROOT = join(import.meta.dirname, "..")
 
@@ -12,11 +21,11 @@ const ROOT_ENTRIES = ["index.ts", "tui.tsx", "native-delegate-provider.mjs"] as 
 const COMPOSITION = new Set<string>([
   ...ROOT_ENTRIES,
   "bin/hmoc-steward-acp.mjs",
-  "src/gui.tsx",
 ])
 const FOUNDATION = new Set([
   "acp",
   "acp-frames",
+  "acp-legacy-writes",
   "acp-model-selection",
   "acp-requests",
   "acp-session-catalog",
@@ -30,6 +39,7 @@ const FOUNDATION = new Set([
   "cross-os-process",
   "host-detect-fold",
   "host-wildcard-match",
+  "installer-config-scope",
   "launch-command-match",
   "launch-resolution",
   "mcp-tool-name",
@@ -57,6 +67,7 @@ const CORE = new Set([
   "src/core/catalog-evidence.ts",
   "src/core/catalog-metadata.ts",
   "src/core/conflict-diagnostics.mjs",
+  "src/core/config-precedence.ts",
   "src/core/detached-subagent-watcher.ts",
   "src/core/discovery.ts",
   "src/core/discovery-helpers.ts",
@@ -65,7 +76,9 @@ const CORE = new Set([
   "src/core/model-ref.ts",
   "src/core/harness-contract.ts",
   "src/core/harness-permission-config.ts",
+  "src/core/legacy-disable.ts",
   "src/core/permission-anchors.ts",
+  "src/core/plugin-id-migration.ts",
   "src/core/harness-session.ts",
   "src/core/mode-policy.ts",
   "src/core/permission-action.ts",
@@ -86,6 +99,14 @@ const GRANDFATHER_LEAVES = new Set([
   "src/core/catalog-evidence.ts",
   "src/core/discovery.ts",
 ])
+
+// Frozen identity pin of the grandfathered core v1-wire exceptions so edits
+// to GRANDFATHER_LEAVES cannot mask additions, equal-count substitutions, or
+// removals without explicitly narrowing this pin too.
+const FROZEN_CORE_V1_WIRE_EXCEPTIONS_PIN = {
+  count: 2,
+  sha256: "39b101b0432addd1b3e74a4484d3b2e0991bb2883bbece84a7ca4e7120bcca3a",
+} as const
 
 const PHASE2_V1_WIRE_TARGETS = new Set([
   "src/acp.ts",
@@ -111,94 +132,37 @@ const PUBLIC_ENTRIES = {
 type Owner = "composition" | "foundation" | "delegation" | "opencode" | "harnesses" | "tui" | "gui"
 type Classification = Owner | "unowned"
 
-const toSlash = (path: string): string => path.replace(/\\/g, "/")
-
 const ownerOf = (rel: string): Classification => {
   if (COMPOSITION.has(rel)) return "composition"
+  if (rel.startsWith("gui/")) return "gui"
   if (rel.startsWith("src/delegation/")) return "delegation"
   if (rel.startsWith("src/opencode/")) return "opencode"
   if (rel.startsWith("src/harnesses/")) return "harnesses"
   if (rel.startsWith("src/tui/")) return "tui"
-  if (rel.startsWith("src/gui/")) return "gui"
   if (rel.startsWith("src/protocol/")) return "foundation"
   if (CORE.has(rel)) return "foundation"
   if (rel.startsWith("src/")) {
     const leaf = rel.slice("src/".length)
     // A foundation module may carry a node-distributable `.mjs` body (the
     // packaged seam `bin/` consumes); its basename classifies identically.
-    if (!leaf.includes("/") && FOUNDATION.has(leaf.replace(/\.(tsx?|jsx?|mjs|cjs)$/, ""))) return "foundation"
+    if (!leaf.includes("/") && FOUNDATION.has(leaf.replace(/\.(?:tsx?|jsx?|m[jt]s|c[jt]s)$/, ""))) return "foundation"
   }
   return "unowned"
 }
 
-type Edge =
-  | { readonly kind: "literal"; readonly spec: string }
-  | { readonly kind: "dynamic"; readonly expression: string }
-
-const scriptKindOf = (rel: string): ts.ScriptKind =>
-  rel.endsWith(".tsx")
-    ? ts.ScriptKind.TSX
-    : rel.endsWith(".mjs") || rel.endsWith(".js")
-      ? ts.ScriptKind.JS
-      : ts.ScriptKind.TS
-
-const edgesOf = (filePath: string, rel: string): Edge[] => {
-  const text = readFileSync(filePath, "utf8")
-  const file = ts.createSourceFile(
-    rel,
-    text,
-    ts.ScriptTarget.Latest,
-    false,
-    scriptKindOf(rel),
-  )
-  const edges: Edge[] = []
-  const add = (node: ts.Node | undefined) => {
-    if (!node) return
-    edges.push(
-      ts.isStringLiteralLike(node)
-        ? { kind: "literal", spec: node.text }
-        : { kind: "dynamic", expression: node.getText(file) },
-    )
-  }
-  const visit = (node: ts.Node) => {
-    if (ts.isImportDeclaration(node)) {
-      add(node.moduleSpecifier)
-    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
-      add(node.moduleSpecifier)
-    } else if (ts.isImportTypeNode(node)) {
-      if (ts.isLiteralTypeNode(node.argument)) add(node.argument.literal)
-      else add(node.argument)
-    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
-      add(node.moduleReference.expression)
-    } else if (
-      ts.isCallExpression(node) &&
-      (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-        (ts.isIdentifier(node.expression) && node.expression.text === "require"))
-    ) {
-      if (node.arguments.length > 0) add(node.arguments[0])
-      else edges.push({ kind: "dynamic", expression: "missing" })
-    }
-    ts.forEachChild(node, visit)
-  }
-  visit(file)
-  return edges
-}
-
-const resolveSpecifier = (root: string, importerRel: string, spec: string): string | undefined => {
-  const base = toSlash(normalize(join(dirname(importerRel), spec)))
-  const candidates = /\.(ts|tsx|js|mjs)$/.test(base)
-    ? [base, base.replace(/\.(js|mjs)$/, ".ts"), base.replace(/\.(js|mjs)$/, ".tsx")]
-    : [`${base}.ts`, `${base}.tsx`, `${base}.mjs`, `${base}/index.ts`, `${base}/index.tsx`]
-  for (const candidate of candidates) {
-    const absolute = join(root, candidate)
-    if (existsSync(absolute) && statSync(absolute).isFile()) return candidate
-  }
-  return undefined
-}
-
 const legacyReachOf = (root: string, importerRel: string, spec: string): BoundaryViolation | undefined => {
-  if (!spec.startsWith("./") && !spec.startsWith("../")) return undefined
-  const normalizedSpec = toSlash(normalize(join(dirname(importerRel), spec)))
+  if (importerRel.startsWith("gui/")) {
+    const inspected = inspectGuiSpecifier(root, importerRel, spec)
+    if (inspected.kind !== "legacy") return undefined
+    return {
+      kind: "legacy-reach",
+      file: importerRel,
+      spec,
+      ...(inspected.target === undefined ? {} : { target: inspected.target }),
+    }
+  }
+  if (!isRelativeSpecifier(spec)) return undefined
+  const normalizedSpec = normalizeRelativeBase(importerRel, spec)
   const target = resolveSpecifier(root, importerRel, spec)
   if (normalizedSpec !== "legacy" && !normalizedSpec.startsWith("legacy/") && !target?.startsWith("legacy/")) return undefined
   return {
@@ -206,19 +170,6 @@ const legacyReachOf = (root: string, importerRel: string, spec: string): Boundar
     file: importerRel,
     spec,
     ...(target === undefined ? {} : { target }),
-  }
-}
-
-const walkSources = (root: string, dir: string, sink: string[]): void => {
-  for (const entry of readdirSync(dir)) {
-    const path = join(dir, entry)
-    const rel = toSlash(normalize(path.slice(root.length + 1)))
-    if (statSync(path).isDirectory()) {
-      walkSources(root, path, sink)
-      continue
-    }
-    if (!/\.(ts|tsx|mjs)$/.test(entry)) continue
-    sink.push(rel)
   }
 }
 
@@ -235,20 +186,29 @@ export interface BoundaryViolation {
   | "reaches-composition"
   | "deep-bypass"
   | "phase2-v1-wire"
+  | "gui-isolation"
+  | "gui-forbidden-import"
   readonly file: string
   readonly spec?: string
   readonly target?: string
 }
 
-const scanTree = (root: string): BoundaryViolation[] => {
+const PRODUCTION_SUBDIRS = ["bin", "src", "gui"] as const
+
+const productionFiles = (root: string): string[] => {
   const files: string[] = []
   for (const file of ROOT_ENTRIES) {
     if (existsSync(join(root, file))) files.push(file)
   }
-  for (const sub of ["bin", "src"]) {
+  for (const sub of PRODUCTION_SUBDIRS) {
     const subRoot = join(root, sub)
-    if (existsSync(subRoot)) walkSources(root, subRoot, files)
+    if (existsSync(subRoot)) walkCodeFiles(root, subRoot, files)
   }
+  return files
+}
+
+const scanTree = (root: string): BoundaryViolation[] => {
+  const files = productionFiles(root)
 
   const owners = new Map<string, Classification>()
   const violations: BoundaryViolation[] = []
@@ -270,7 +230,42 @@ const scanTree = (root: string): BoundaryViolation[] => {
         continue
       }
       const { spec } = edge
-      if (!spec.startsWith("./") && !spec.startsWith("../")) continue
+      if (importer === "gui") {
+        const inspected = inspectGuiSpecifier(root, rel, spec)
+        switch (inspected.kind) {
+          case "host-allowlisted":
+            break
+          case "local":
+            if (owners.get(inspected.target) !== "gui") {
+              violations.push({ kind: "gui-isolation", file: rel, spec, target: inspected.target })
+            }
+            break
+          case "legacy":
+            violations.push({
+              kind: "legacy-reach",
+              file: rel,
+              spec,
+              ...(inspected.target === undefined ? {} : { target: inspected.target }),
+            })
+            break
+          case "escape":
+            violations.push({
+              kind: "gui-isolation",
+              file: rel,
+              spec,
+              ...(inspected.target === undefined ? {} : { target: inspected.target }),
+            })
+            break
+          case "unresolved":
+            violations.push({ kind: "unresolved", file: rel, spec })
+            break
+          case "forbidden-external":
+            violations.push({ kind: "gui-forbidden-import", file: rel, spec })
+            break
+        }
+        continue
+      }
+      if (!isRelativeSpecifier(spec)) continue
       if (rel === "src/package-version.ts" && spec === "../package.json" && existsSync(join(root, "package.json"))) continue
       const target = resolveSpecifier(root, rel, spec)
       const legacyReach = legacyReachOf(root, rel, spec)
@@ -287,9 +282,13 @@ const scanTree = (root: string): BoundaryViolation[] => {
         violations.push({ kind: "external-reach", file: rel, spec, target })
         continue
       }
+      if (owner === "gui") {
+        violations.push({ kind: "gui-isolation", file: rel, spec, target })
+        continue
+      }
       if (owner === "unowned" || owner === importer) continue
       const verticalOwner = owner === "delegation" || owner === "opencode" || owner === "harnesses"
-      const surfaceOwner = owner === "tui" || owner === "gui"
+      const surfaceOwner = owner === "tui"
       const publicEntry = owner === "delegation" ? PUBLIC_ENTRIES.delegation : owner === "opencode" ? PUBLIC_ENTRIES.opencode : undefined
       const kind: BoundaryViolation["kind"] | undefined =
         importer === "foundation" && (verticalOwner || surfaceOwner)
@@ -299,11 +298,11 @@ const scanTree = (root: string): BoundaryViolation[] => {
             : (importer === "harnesses" && (owner === "opencode" || owner === "delegation" || surfaceOwner)) ||
                 (importer === "opencode" && (owner === "delegation" || surfaceOwner)) ||
                 (importer === "delegation" && surfaceOwner) ||
-                ((importer === "tui" || importer === "gui") && (verticalOwner || (surfaceOwner && owner !== importer)))
+                (importer === "tui" && (verticalOwner || (surfaceOwner && owner !== importer)))
               ? "vertical-layer-breach"
               : importer === "composition" && verticalOwner && (publicEntry === undefined || target !== publicEntry)
                 ? "deep-bypass"
-                : importer === "composition" && ((owner === "tui" && rel !== "tui.tsx") || (owner === "gui" && rel !== "src/gui.tsx"))
+                : importer === "composition" && owner === "tui" && rel !== "tui.tsx"
                   ? "deep-bypass"
                   : importer === "delegation" && target.startsWith("src/opencode/runtime/")
                     ? "deep-bypass"
@@ -319,9 +318,9 @@ const scanLegacyReaches = (root: string): BoundaryViolation[] => {
   for (const file of ROOT_ENTRIES) {
     if (existsSync(join(root, file))) files.push(file)
   }
-  for (const sub of ["bin", "src", "test"]) {
+  for (const sub of ["bin", "src", "gui", "test"]) {
     const subRoot = join(root, sub)
-    if (existsSync(subRoot)) walkSources(root, subRoot, files)
+    if (existsSync(subRoot)) walkCodeFiles(root, subRoot, files)
   }
   const violations: BoundaryViolation[] = []
   for (const rel of files) {
@@ -337,12 +336,12 @@ const scanLegacyReaches = (root: string): BoundaryViolation[] => {
 const scanPhase2V1WireReaches = (root: string): BoundaryViolation[] => {
   const files: string[] = []
   const protocolRoot = join(root, "src/protocol")
-  if (existsSync(protocolRoot)) walkSources(root, protocolRoot, files)
+  if (existsSync(protocolRoot)) walkCodeFiles(root, protocolRoot, files)
   if (existsSync(join(root, "src/core/harness-contract.ts"))) files.push("src/core/harness-contract.ts")
   const violations: BoundaryViolation[] = []
   for (const rel of files) {
     for (const edge of edgesOf(join(root, rel), rel)) {
-      if (edge.kind !== "literal" || (!edge.spec.startsWith("./") && !edge.spec.startsWith("../"))) continue
+      if (edge.kind !== "literal" || !isRelativeSpecifier(edge.spec)) continue
       const target = resolveSpecifier(root, rel, edge.spec)
       if (target !== undefined && PHASE2_V1_WIRE_TARGETS.has(target)) {
         violations.push({ kind: "phase2-v1-wire", file: rel, spec: edge.spec, target })
@@ -356,11 +355,11 @@ const coreV1WireReaches = (root: string): string[] => {
   const coreRoot = join(root, "src", "core")
   if (!existsSync(coreRoot)) return []
   const files: string[] = []
-  walkSources(root, coreRoot, files)
+  walkCodeFiles(root, coreRoot, files)
   return files
     .filter((rel) =>
       edgesOf(join(root, rel), rel).some((edge) => {
-        if (edge.kind !== "literal" || (!edge.spec.startsWith("./") && !edge.spec.startsWith("../"))) return false
+        if (edge.kind !== "literal" || !isRelativeSpecifier(edge.spec)) return false
         const target = resolveSpecifier(root, rel, edge.spec)
         return target !== undefined && PHASE2_V1_WIRE_TARGETS.has(target)
       }),
@@ -376,7 +375,7 @@ afterEach(() => {
 const copiedTree = (): string => {
   const dir = mkdtempSync(join(tmpdir(), "fb-tree-"))
   dirs.push(dir)
-  for (const sub of ["bin", "src"]) cpSync(join(ROOT, sub), join(dir, sub), { recursive: true })
+  for (const sub of ["bin", "src", "gui"]) cpSync(join(ROOT, sub), join(dir, sub), { recursive: true })
   for (const file of ROOT_ENTRIES) cpSync(join(ROOT, file), join(dir, file))
   cpSync(join(ROOT, "package.json"), join(dir, "package.json"))
   return dir
@@ -448,22 +447,85 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
     })
   })
 
-  test("feature-boundary-core-grandfather: the actual src/core v1-wire reach set is exactly the two named leaves", () => {
-    expect(coreV1WireReaches(ROOT)).toEqual([...GRANDFATHER_LEAVES].sort())
+  test("feature-boundary-core-grandfather: the actual src/core v1-wire reach set matches the frozen pinned exceptions", () => {
+    expect(identityPin(GRANDFATHER_LEAVES), "grandfathered core v1-wire baseline identity").toEqual(
+      FROZEN_CORE_V1_WIRE_EXCEPTIONS_PIN,
+    )
+    const liveReaches = coreV1WireReaches(ROOT)
+    expect(liveReaches).toEqual([...GRANDFATHER_LEAVES].sort())
     for (const rel of GRANDFATHER_LEAVES) expect(existsSync(join(ROOT, rel))).toBe(true)
 
     const dir = copiedTree()
     inject(dir, "src/core/model-ref.ts", "../wire-dialect")
     inject(dir, "src/core/session-bridge.ts", "../acp-types")
     inject(dir, "src/core/planted-core.ts", "../acp-session-core")
-    expect(coreV1WireReaches(dir)).toEqual([
-      "src/core/catalog-evidence.ts",
-      "src/core/discovery.ts",
+    const plantedAdditions = [
       "src/core/model-ref.ts",
       "src/core/planted-core.ts",
       "src/core/session-bridge.ts",
-    ].sort())
-    expect(coreV1WireReaches(dir)).not.toEqual([...GRANDFATHER_LEAVES].sort())
+    ]
+    const addedReaches = coreV1WireReaches(dir)
+    expect(addedReaches).toEqual([...new Set([...GRANDFATHER_LEAVES, ...plantedAdditions])].sort())
+    expect(identityPin(addedReaches), "planted additions must not match the frozen pin").not.toEqual(
+      FROZEN_CORE_V1_WIRE_EXCEPTIONS_PIN,
+    )
+
+    const syntheticBaselinePin = identityPin(["src/core/alpha.ts", "src/core/beta.ts"])
+    const swapDir = mkdtempSync(join(tmpdir(), "fb-core-swap-"))
+    dirs.push(swapDir)
+    touch(swapDir, "src/wire-dialect.ts")
+    inject(swapDir, "src/core/beta.ts", "../wire-dialect")
+    inject(swapDir, "src/core/replacement.ts", "../wire-dialect")
+    const swappedReaches = coreV1WireReaches(swapDir)
+    expect(swappedReaches).toEqual(["src/core/beta.ts", "src/core/replacement.ts"])
+    const swappedPin = identityPin(swappedReaches)
+    expect(swappedPin.count, "equal-count substitution keeps the baseline count").toBe(syntheticBaselinePin.count)
+    expect(swappedPin, "equal-count substitution must not match the frozen pin").not.toEqual(syntheticBaselinePin)
+
+    const narrowedDir = mkdtempSync(join(tmpdir(), "fb-core-narrowed-"))
+    dirs.push(narrowedDir)
+    touch(narrowedDir, "src/wire-dialect.ts")
+    inject(narrowedDir, "src/core/beta.ts", "../wire-dialect")
+    const narrowedReaches = coreV1WireReaches(narrowedDir)
+    expect(narrowedReaches).toEqual(["src/core/beta.ts"])
+    const narrowedPin = identityPin(narrowedReaches)
+    expect(narrowedPin.count, "removal narrows the count").toBeLessThan(syntheticBaselinePin.count)
+    expect(narrowedPin, "removal must not match the un-narrowed frozen pin").not.toEqual(syntheticBaselinePin)
+    expect(narrowedPin, "explicitly narrowed pin accepts the removal").toEqual({
+      count: 1,
+      sha256: "ddd15b80d830a19bb3fcd5f7d1e0210b659e3d9570e5dc435191590e5e4cd23c",
+    })
+  })
+
+  test("feature-boundary-golden-path-owners: upward protocol/core/harness breaches fail while documented owner imports pass", () => {
+    const badDir = copiedTree()
+    inject(badDir, "src/protocol/canonical.ts", "../opencode/plugin")
+    inject(badDir, "src/core/permission-policy.ts", "../opencode/foreign-permission")
+    inject(badDir, "src/harnesses/registry.ts", "../delegation/server")
+    const violations = scanTree(badDir)
+    expect(violations).toContainEqual({
+      kind: "foundation-to-feature",
+      file: "src/protocol/canonical.ts",
+      spec: "../opencode/plugin",
+      target: "src/opencode/plugin.ts",
+    })
+    expect(violations).toContainEqual({
+      kind: "foundation-to-feature",
+      file: "src/core/permission-policy.ts",
+      spec: "../opencode/foreign-permission",
+      target: "src/opencode/foreign-permission.ts",
+    })
+    expect(violations).toContainEqual({
+      kind: "vertical-layer-breach",
+      file: "src/harnesses/registry.ts",
+      spec: "../delegation/server",
+      target: "src/delegation/server.ts",
+    })
+
+    const goodDir = copiedTree()
+    inject(goodDir, "src/opencode/host-capabilities.ts", "../core/permission-policy")
+    inject(goodDir, "src/delegation/native-registration.ts", "../process-ownership")
+    expect(scanTree(goodDir)).toEqual([])
   })
 
   test("feature-boundary-rejects-revived-hosted: a revived src/hosted module is unowned — the production gate never silently accepts a second feature", () => {
@@ -531,13 +593,11 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
     })
   })
 
-  test("feature-boundary-tui-gui-tiers: TUI and GUI modules reach only foundation/self and forbid server/harness/cross-surface edges", () => {
+  test("feature-boundary-tui-tier: TUI modules reach only foundation/self and forbid server/harness edges", () => {
     const dir = copiedTree()
     inject(dir, "src/tui/providers-state.tsx", "../opencode/plugin")
-    inject(dir, "src/gui/providers-page.tsx", "../delegation/provider-rpc")
-    inject(dir, "src/gui/providers-runtime.tsx", "../tui/providers-state")
-    inject(dir, "src/protocol/provider-rpc.ts", "../gui/providers-page")
-    inject(dir, "index.ts", "./src/gui/providers-page")
+    inject(dir, "src/protocol/provider-rpc.ts", "../tui/providers-state")
+    inject(dir, "index.ts", "./src/tui/providers-state")
     const violations = scanTree(dir)
     expect(violations).toContainEqual({
       kind: "vertical-layer-breach",
@@ -546,28 +606,10 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
       target: "src/opencode/plugin.ts",
     })
     expect(violations).toContainEqual({
-      kind: "vertical-layer-breach",
-      file: "src/gui/providers-page.tsx",
-      spec: "../delegation/provider-rpc",
-      target: "src/delegation/provider-rpc.ts",
-    })
-    expect(violations).toContainEqual({
-      kind: "vertical-layer-breach",
-      file: "src/gui/providers-runtime.tsx",
-      spec: "../tui/providers-state",
-      target: "src/tui/providers-state.tsx",
-    })
-    expect(violations).toContainEqual({
       kind: "foundation-to-feature",
       file: "src/protocol/provider-rpc.ts",
-      spec: "../gui/providers-page",
-      target: "src/gui/providers-page.tsx",
-    })
-    expect(violations).toContainEqual({
-      kind: "deep-bypass",
-      file: "index.ts",
-      spec: "./src/gui/providers-page",
-      target: "src/gui/providers-page.tsx",
+      spec: "../tui/providers-state",
+      target: "src/tui/providers-state.tsx",
     })
   })
 
@@ -866,5 +908,15 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
     injectCode(goodDir, "src/delegation/session-hooks.ts", 'import { bindingKeyFor } from "../opencode/provider-adapter"')
     injectCode(goodDir, "src/delegation/bridge-catalog-port.ts", 'import type { NativeDelegationDriver } from "../opencode/provider-adapter"')
     expect(scanTree(goodDir)).toEqual([])
+  })
+
+  registerImportGraphTests({
+    root: ROOT,
+    copiedTree,
+    injectCode,
+    touch,
+    productionFiles,
+    scanTree,
+    scanLegacyReaches,
   })
 })

@@ -406,21 +406,37 @@ test("ACP-V2-10: two-stage vendor-plan-mode coverage and build <-> plan transiti
     )
   }
 
-  // Same-role tightening (`build` -> `build` with `edit: deny` uncovered) stays strictly refused.
-  const sameRoleTightened = decideScopeAdmission({
+  // ADR-20A: covered same-role tightening (`build` -> `build` with `edit: deny` covered by `planCov`)
+  // rotates cleanly, while uncovered same-role tightening stays strictly refused.
+  const sameRoleTightenedCovered = decideScopeAdmission({
     harness: "devin",
     delegatedMode: "default",
     scope: {
       kind: "resolved",
       agent: "build",
-      rules: [{ action: "edit", resource: "*", effect: "deny" }],
+      rules: [...unrestrictedBuildRules, { action: "edit", resource: "*", effect: "deny" }],
       complete: true,
     },
     floor: foreignPermissionFloor("/workspace/project"),
     coverage: planCov,
     frozen: buildFrozen,
   })
-  expect(sameRoleTightened).toMatchObject({ kind: "refuse", reason: "role-tightened" })
+  expect(sameRoleTightenedCovered).toMatchObject({ kind: "rotate-for-tightened-role", newlyRestricted: ["edit"] })
+
+  const sameRoleTightenedUncovered = decideScopeAdmission({
+    harness: "devin",
+    delegatedMode: "default",
+    scope: {
+      kind: "resolved",
+      agent: "build",
+      rules: [...unrestrictedBuildRules, { action: "edit", resource: "*", effect: "deny" }],
+      complete: true,
+    },
+    floor: foreignPermissionFloor("/workspace/project"),
+    coverage: undefined,
+    frozen: buildFrozen,
+  })
+  expect(sameRoleTightenedUncovered).toMatchObject({ kind: "refuse", reason: "role-tightened" })
 })
 
 test("ACP-V2-10: SessionBinding strictly decodes baselineModeId and fails closed on empty/non-string", () => {

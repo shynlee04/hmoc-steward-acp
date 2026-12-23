@@ -1,5 +1,5 @@
 import { settingsRefusalMessage, frozenCreationSettings } from "../../continuation-provenance"
-import { evaluateVendorPlanModeStage, isPlanAgentScope, isPrimaryModeAgent } from "../../core/mode-policy"
+import { isPlanAgentScope, isPrimaryModeAgent, type AdmittedPermissionModeSelection } from "../../core/mode-policy"
 import { currentSettingsView, isOwnedTrajectoryBinding } from "../../core/native-binding"
 import { type readConsumedStamp, type planSeed, resumeMarkerRows } from "../native-inputs"
 import type { NativeSelectionStamp } from "../selection-provenance"
@@ -9,6 +9,7 @@ import { evaluateResumeVerdict } from "../../resume-policy"
 import type { CanonicalHarnessSession, NativeCreationPolicy, NativeDelegationDriverOptions, OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
 import type { AdmissionBindingCursor, connectAdmissionEngine } from "./admission-engine"
 import { resumePauseGate } from "./admission-resume"
+import type { TrajectorySwitchCause } from "./admission-switch"
 import { attachForeignSession } from "./binding-attach"
 import { cleanPersistedOwnedBinding } from "./binding-format"
 import { persistBinding } from "./binding-storage"
@@ -17,14 +18,15 @@ import { journalDriftVerdict } from "./catalog-state"
 import { detectForeignCompactionCapability } from "./compaction-sync"
 import { writeInPlaceSettings } from "./continuation-settings"
 import { evictForeignBinding } from "./foreign-subagents"
+import type { HarnessPolicyUpgradeReceipt } from "./engine-policy"
 import { journal } from "./journal"
 import { stoppedError } from "./language-stream"
 import { mintFreshTrajectoryPipeline, resolveUpgradedHarnessPolicy } from "./mint-pipeline"
-import { verifyLiveAskingPosture, type PermissionsFacetAssertion } from "./mode-settings"
+import { verifyLivePermissionPosture } from "./mode-settings"
 import type { ProviderRuntime } from "./state"
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 
-type SwitchCause = "harness" | "account-switch" | "model" | "compaction" | "mode" | "role-tightened"
+type SwitchCause = TrajectorySwitchCause
 
 interface BindAdmissionInput {
   readonly bound: SessionBinding | undefined
@@ -66,10 +68,8 @@ interface BindAdmissionInput {
   readonly selectionStamp?: NativeSelectionStamp
   readonly cursor: AdmissionBindingCursor
   readonly serving: Awaited<ReturnType<typeof connectAdmissionEngine>>
-  readonly qualifiesUnrestrictedPin?: (servingEngine: Pick<CanonicalHarnessSession, "provenance">) => boolean
-  readonly derivedRegime?: "delegated" | "asking" | "plan"
-  readonly assertedMode?: string
-  readonly askingPermissionsFacet?: PermissionsFacetAssertion
+  readonly qualifiesPlanUpgrade?: (servingEngine: Pick<CanonicalHarnessSession, "provenance">) => boolean
+  readonly permissionSelection: AdmittedPermissionModeSelection
 }
 
 type StoppedResult = ReturnType<typeof stoppedError>
@@ -104,8 +104,10 @@ const mintTrajectory = async (
     isSwitch: opts.mintIsSwitch,
     targetKey: opts.mintTargetKey,
     text: minted.text,
+    plan: minted.plan,
     sourceMessageID: minted.sourceMessageID,
     prefetchedCreationPolicy: minted.prefetchedCreationPolicy,
+    ...(minted.harnessPolicyUpgrade === undefined ? {} : { harnessPolicyUpgrade: minted.harnessPolicyUpgrade }),
   }
 }
 
@@ -322,30 +324,19 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
     release()
     return { kind: "stopped" as const, result: gateResult }
   }
-  if (isPlanAgentScope(admittedPolicy)) {
-    const stage2 = evaluateVendorPlanModeStage({
-      harness: runtime.options.profile.id,
-      planMode: runtime.options.profile.planMode,
-      ...(runtime.options.profile.planModes === undefined ? {} : { planModes: runtime.options.profile.planModes }),
-      permissionMediationAvailable: runtime.fsCapable && runtime.options.permissionBridge !== undefined,
-      availableModeIds: runtime.sessionCatalogs.getFor(bound.accountId, bound.foreignSessionID)?.mode?.availableModeIds ?? [],
+  const planScope = isPlanAgentScope(admittedPolicy)
+  const stage2 = verifyLivePermissionPosture(runtime, bound.foreignSessionID, {
+    selection: input.permissionSelection,
+  }, bound.accountId, true)
+  if (!stage2.ok) {
+    release()
+    journal(runtime, {
+      event: "refused",
+      reason: stage2.reason,
+      session: childSessionID,
+      ...(planScope ? { agent: "plan", denied: ["edit"], uncovered: ["edit"] } : {}),
     })
-    if (stage2.kind === "refused") {
-      release()
-      journal(runtime, { event: "refused", reason: stage2.reason, session: childSessionID, agent: "plan", denied: ["edit"], uncovered: ["edit"] })
-      return stoppedError(new Error(`native delegation: ${stage2.detail}`))
-    }
-  } else {
-    const askingStage2 = verifyLiveAskingPosture(runtime, bound.foreignSessionID, {
-      derivedRegime: input.derivedRegime,
-      assertedMode: input.assertedMode,
-      permissionsFacet: input.askingPermissionsFacet,
-    }, bound.accountId, true)
-    if (!askingStage2.ok) {
-      release()
-      journal(runtime, { event: "refused", reason: askingStage2.reason, session: childSessionID })
-      return stoppedError(new Error(`native delegation: ${askingStage2.detail}`))
-    }
+    return stoppedError(new Error(`native delegation: ${stage2.detail}`))
   }
 
   const stray = resumeMarkerRows(stampRead.stamp.rows.filter((row) => deliveredIds.has(row.id)), new Set(bound.consumedInputs ?? []))
@@ -386,10 +377,20 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
     })
   }
 
-  const upgradedHarnessPolicy = resolveUpgradedHarnessPolicy(runtime, bound, input.serving)
+  const upgradedHarnessPolicy = resolveUpgradedHarnessPolicy(runtime, bound, input.serving, {
+    ...(input.qualifiesPlanUpgrade === undefined ? {} : { qualifiesPlanUpgrade: input.qualifiesPlanUpgrade }),
+  })
   let effectiveBound: OwnedTrajectoryBinding = { ...bound, kind: "owned-trajectory" }
+  let harnessPolicyUpgrade: HarnessPolicyUpgradeReceipt | undefined
   if (upgradedHarnessPolicy !== undefined && upgradedHarnessPolicy !== bound.harnessPolicy) {
     effectiveBound = { ...effectiveBound, harnessPolicy: upgradedHarnessPolicy }
+    if (upgradedHarnessPolicy.upgradedFrom !== undefined) {
+      harnessPolicyUpgrade = {
+        realpath: upgradedHarnessPolicy.acpBinary.realpath,
+        fromSha256: upgradedHarnessPolicy.upgradedFrom.sha256,
+        toSha256: upgradedHarnessPolicy.acpBinary.sha256,
+      }
+    }
   }
   if (inPlaceOutcome?.kind === "applied" && inPlaceOutcome.applied !== undefined) {
     const { quotaFailover: _clearedFailover, ...rest } = effectiveBound
@@ -419,5 +420,6 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
     text,
     sourceMessageID: input.sourceMessageID,
     prefetchedCreationPolicy: input.prefetchedCreationPolicy,
+    ...(harnessPolicyUpgrade === undefined ? {} : { harnessPolicyUpgrade }),
   }
 }

@@ -198,7 +198,6 @@ const bootPluginHost = async (opts: {
   const devinBin = writeFakeRunnerBin(opts.dir, "devin", {
     FAKE_ACP_LOG: opts.log,
     FAKE_ACP_SCENARIO: opts.scenario ?? "jobs",
-    FAKE_ACP_NATIVE_POLICY: "1",
     FAKE_ACP_INITIAL_MODE: "accept-edits",
     ...(opts.extraEnv ?? {}),
   })
@@ -834,7 +833,7 @@ describe("ACP-V2-09: Post-admit steering, cancellation fencing, lifecycle GC, an
     const swSessionID = "ses_switch_rewind_cancelled"
     const swSpawn = fakeEngineSpawn({
       scenario: "jobs",
-      env: { FAKE_ACP_LOG: swLog, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits" },
+      env: { FAKE_ACP_LOG: swLog, FAKE_ACP_INITIAL_MODE: "accept-edits" },
     })
     const agyDriver = createNativeDelegationDriver({
       profile: antigravityProfile,
@@ -1293,7 +1292,7 @@ describe("ACP-V2-09: Post-admit steering, cancellation fencing, lifecycle GC, an
       sessionParentage: rootParentage,
       roleScope: async () => unrestrictedScope,
       spawnEngine: fakeEngineSpawn({
-        env: { FAKE_ACP_REPLAY: outLimitReplay, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits" },
+        env: { FAKE_ACP_REPLAY: outLimitReplay, FAKE_ACP_INITIAL_MODE: "accept-edits" },
       }),
     })
     cleanups.push(() => outDriver.close())

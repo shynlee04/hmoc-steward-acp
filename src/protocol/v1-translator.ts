@@ -174,6 +174,16 @@ const decodeAll = <T>(value: unknown, decode: (item: unknown) => T | undefined):
   }
   return decoded
 }
+// ACP v1 schema marks `availableCommands` with `x-deserialize-skip-invalid-items: true`.
+const decodeSkippingInvalid = <T>(value: unknown, decode: (item: unknown) => T | undefined): T[] | undefined => {
+  if (!Array.isArray(value)) return undefined
+  const decoded: T[] = []
+  for (const item of value) {
+    const entry = decode(item)
+    if (entry !== undefined) decoded.push(entry)
+  }
+  return decoded
+}
 const decodeToolContent = (value: unknown): CanonicalToolCallContent | undefined => {
   const record = recordOf(value)
   const type = record === undefined ? undefined : stringOf(record["type"])
@@ -247,8 +257,11 @@ const decodeChildState = (value: unknown): CanonicalStateUpdate | undefined => {
 const decodeAvailableCommand = (item: unknown): CanonicalAvailableCommand | undefined => {
   const record = recordOf(item)
   const name = record === undefined ? undefined : stringOf(record["name"])
-  const description = record === undefined ? undefined : stringOf(record["description"])
-  if (record === undefined || name === undefined || description === undefined) return undefined
+  if (record === undefined || name === undefined || name.trim() === "") return undefined
+  const rawDesc = record["description"]
+  if (rawDesc !== undefined && rawDesc !== null && typeof rawDesc !== "string") return undefined
+  // Tolerant peer compatibility (not a schema requirement): default omitted description to "".
+  const description = typeof rawDesc === "string" ? rawDesc : ""
   const input = recordOf(record["input"])
   const hint = input === undefined ? undefined : stringOf(input["hint"])
   return { name, description, ...(hint === undefined ? {} : { input: { type: "text", hint } }) }
@@ -323,7 +336,7 @@ const UPDATE_DECODERS: { readonly [tag: string]: (record: Readonly<Record<string
   },
 
   available_commands_update: (record) => {
-    const availableCommands = decodeAll(record["availableCommands"], decodeAvailableCommand)
+    const availableCommands = decodeSkippingInvalid(record["availableCommands"], decodeAvailableCommand)
     return availableCommands === undefined ? undefined : { sessionUpdate: "available_commands_update", availableCommands }
   },
   session_info_update: (record) => ({ sessionUpdate: "session_info_update", ...(stringOf(record["title"]) === undefined ? {} : { title: stringOf(record["title"]) }), ...(stringOf(record["updatedAt"]) === undefined ? {} : { updatedAt: stringOf(record["updatedAt"]) }) }),

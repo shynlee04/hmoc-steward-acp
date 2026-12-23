@@ -1,14 +1,20 @@
 import { asPlainRecord as asRecord } from "../../protocol/plain-record"
+import { classifySyntheticRow, hostNoticeText, isForkNoticeRow, type SyntheticRowClass } from "./synthetic-classify"
+
+export { classifySyntheticRow, hostNoticeText, isForkNoticeRow, type SyntheticRowClass }
+export { ephemeralGoalReminderText, isGoalReminder } from "./synthetic-classify"
 
 export const NATIVE_CONSUMED_KEY = "nd-consumed"
 
-export type ConsumedKind = "user" | "skill" | "synthetic" | "foreign-notice" | "other" | "unknown"
+type FoldableKind = "user" | "synthetic" | "goal"
+export type ConsumedKind = FoldableKind | "skill" | "foreign-notice" | "other" | "unknown"
 
 export interface ConsumedRow {
   readonly id: string
   readonly kind: ConsumedKind
   readonly text: string
   readonly wire?: string
+  readonly wireRole?: "user" | "non-user"
   readonly unmodeledMedia?: readonly UnmodeledMedia[]
   readonly name?: string
 }
@@ -28,21 +34,13 @@ export type ConsumedStampEvidence = "verified" | "unverified"
 export interface FoldedInput {
   readonly id: string
   readonly text: string
-  readonly kind?: "user" | "synthetic"
+  readonly kind?: FoldableKind
 }
 
 const FOLDED_INPUT_LIMIT = 64
 const FOLDED_ENVELOPE_BYTES = 512 * 1024
 
-export const FOLDED_INPUT_ID = /^msg_[0-9A-Za-z]+$/
-const FOREIGN_CHILD_SESSION_ID_RE = /^ses_fsub[0-9a-f]{20}$/
-const FOREIGN_CHILD_COMPLETION_ID_RE = /^msg_fsub[0-9a-f]{16}_done$/
-
-const isForeignChildSessionID = (value: unknown): value is string =>
-  typeof value === "string" && FOREIGN_CHILD_SESSION_ID_RE.test(value)
-
-const isForeignChildCompletionID = (value: unknown): value is string =>
-  typeof value === "string" && FOREIGN_CHILD_COMPLETION_ID_RE.test(value)
+export const FOLDED_INPUT_ID = /^msg_(?:watch_[0-9a-f]{26}|[0-9A-Za-z]+)$/
 
 export { asRecord }
 
@@ -174,7 +172,7 @@ export const parsePendingInputs = (value: unknown): readonly FoldedInput[] | und
     const text = record?.text
     const kind = record?.kind
     if (typeof id !== "string" || !FOLDED_INPUT_ID.test(id) || typeof text !== "string" || text === "" || seen.has(id)) return undefined
-    if (kind !== undefined && kind !== "user" && kind !== "synthetic") return undefined
+    if (kind !== undefined && !isFoldableKind(kind)) return undefined
     seen.add(id)
     entries.push({ id, text, ...(kind === undefined ? {} : { kind }) })
   }
@@ -185,7 +183,7 @@ export const pendingInputsEnvelope = (
   carried: readonly FoldedInput[],
   fresh: readonly FoldedInput[],
 ): readonly FoldedInput[] | undefined => {
-  const byId = new Map<string, { readonly text: string; readonly kind: "user" | "synthetic" }>()
+  const byId = new Map<string, { readonly text: string; readonly kind: FoldableKind }>()
   const entries: FoldedInput[] = []
   for (const entry of [...carried, ...fresh]) {
     const effectiveKind = entry.kind ?? "user"
@@ -198,7 +196,7 @@ export const pendingInputsEnvelope = (
     entries.push({
       id: entry.id,
       text: entry.text,
-      ...(effectiveKind === "synthetic" ? { kind: "synthetic" as const } : {}),
+      ...(effectiveKind === "user" ? {} : { kind: effectiveKind }),
     })
   }
   return parsePendingInputs(entries)
@@ -206,20 +204,22 @@ export const pendingInputsEnvelope = (
 
 export interface HistoryRow {
   readonly id: string
-  readonly kind: "user" | "assistant" | "compaction" | "skill" | "shell" | "foreign-subagent"
+  readonly kind: "user" | "goal" | "assistant" | "compaction" | "skill" | "shell" | "foreign-subagent" | "host-context"
   readonly text: string
 }
 
-export const isDeliverableKind = (kind: ConsumedKind | HistoryRow["kind"]): kind is "user" | "skill" | "synthetic" | "shell" =>
-  kind === "user" || kind === "skill" || kind === "synthetic" || kind === "shell"
+export const isDeliverableKind = (kind: unknown): kind is FoldableKind | "skill" | "shell" =>
+  isFoldableKind(kind) || kind === "skill" || kind === "shell"
 
-export const isFoldableKind = (kind: ConsumedKind): kind is "user" | "synthetic" =>
-  kind === "user" || kind === "synthetic"
+export const isFoldableKind = (kind: unknown): kind is FoldableKind =>
+  kind === "user" || kind === "synthetic" || kind === "goal"
 
 export interface ConsumedStamp {
   readonly v: 1
   readonly rows: readonly ConsumedRow[]
   readonly system: readonly WireSystemProjection[]
+  readonly goalReminder?: string
+  readonly goalReminderSlot?: 0 | 1
   readonly evidence?: ConsumedStampEvidence
   readonly role: ConsumedRoleMarker
   readonly folded?: readonly FoldedInput[] | "invalid"
@@ -299,6 +299,18 @@ export const modeledWireText = (
 const escapeSystemUpdateText = (text: string): string => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
 export const wireSystemProjection = (rawText: string): string => `<system-update>\n${escapeSystemUpdateText(rawText)}\n</system-update>`
 
+export const isStrippedSystemMessage = (content: unknown): boolean => {
+  if (!Array.isArray(content)) return false
+  let hasTextPart = false
+  let allEffort = true
+  for (const part of content) {
+    const record = asRecord(part)
+    if (record?.type === "text" && typeof record.text === "string") hasTextPart = true
+    if (record?.type !== "effort") allEffort = false
+  }
+  return !hasTextPart || allEffort
+}
+
 const CODE_MODE_TOOLS_HEADING = /^## Code Mode tools(?:\b[^\n]*)?$/m
 const NEXT_TOP_HEADING = /^#{1,2}(?!#)\s/m
 const CODE_MODE_RENDER_HEADING = /^# Code Mode$/m
@@ -339,80 +351,6 @@ export const stripCodeModeInstructions = (text: string): string => {
   return stripped.replace(/\n{3,}/g, "\n\n").trim()
 }
 
-const HOST_STEER_TEXTS: ReadonlySet<string> = new Set([
-  "The previous response was interrupted. Continue from where you left off without repeating completed content.",
-  "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.",
-])
-const BACKGROUND_NOTICE_HEAD = "User requested that active blocking work be moved to the background."
-const BACKGROUND_NOTICE_TAIL = "until a later completion notification is added to the conversation."
-
-export const hostNoticeText = (text: string): boolean =>
-  HOST_STEER_TEXTS.has(text) ||
-  (text.startsWith("<system-reminder>") && text.endsWith("</system-reminder>")) ||
-  (text.startsWith(BACKGROUND_NOTICE_HEAD) && text.endsWith(BACKGROUND_NOTICE_TAIL))
-
-export type SyntheticRowClass = "foreign-subagent" | "deliverable-background" | "host-context" | "unrecognized"
-
-const DELIVERABLE_BACKGROUND_SOURCES: ReadonlySet<string> = new Set(["shell", "codemode", "generate_image", "generate_video"])
-
-const isInstructionMeta = (value: unknown): boolean => {
-  const record = asRecord(value)
-  return record !== undefined && Array.isArray(record.paths) && record.paths.every((entry) => typeof entry === "string")
-}
-
-export const classifySyntheticRow = (
-  row: {
-    readonly id?: unknown
-    readonly text?: unknown
-    readonly metadata?: unknown
-  },
-  promotedChildIDs?: ReadonlySet<string>,
-  suppressedNoticeIds?: ReadonlySet<string>,
-): SyntheticRowClass => {
-  if (typeof row.text !== "string") return "unrecognized"
-  const meta = asRecord(row.metadata)
-  const source = meta?.["source"]
-  const childID = typeof meta?.["childID"] === "string" ? meta["childID"] : undefined
-  const suppressed = typeof row.id === "string" && suppressedNoticeIds?.has(row.id) === true
-  if (
-    !suppressed &&
-    source === "subagent" &&
-    isForeignChildSessionID(childID) &&
-    typeof meta?.["state"] === "string" &&
-    promotedChildIDs?.has(childID) === true
-  ) {
-    return "deliverable-background"
-  }
-  // Foreign-subagent notices are matched before generic `source: "subagent"`
-  // so OpenCode's automatic SubagentReport for `ses_fsub...` children never
-  // re-enters the parent's foreign trajectory unless promoted.
-  if (
-    isForeignChildCompletionID(row.id) ||
-    meta?.["foreignSubagent"] === true ||
-    asRecord(meta?.["foreignSubagent"]) !== undefined ||
-    (source === "native-delegation" && meta?.["kind"] === "foreign-subagent") ||
-    (source === "subagent" && isForeignChildSessionID(childID) && typeof meta?.["state"] === "string")
-  ) {
-    return "foreign-subagent"
-  }
-  if (
-    (source === "subagent" && childID !== undefined && childID.length > 0 && typeof meta?.["state"] === "string") ||
-    (typeof source === "string" && DELIVERABLE_BACKGROUND_SOURCES.has(source) && typeof meta?.["state"] === "string")
-  ) {
-    return "deliverable-background"
-  }
-  const notice = meta?.["notice"]
-  if (
-    (source === "native-delegation" && meta?.["kind"] === "foreign-subagent-task") ||
-    (source === undefined && notice === "restart") ||
-    (source === undefined && notice === undefined && isInstructionMeta(meta?.["instruction"])) ||
-    ((row.metadata === undefined || row.metadata === null) && hostNoticeText(row.text))
-  ) {
-    return "host-context"
-  }
-  return "unrecognized"
-}
-
 export const classifyContextRow = (
   row: { readonly id?: unknown; readonly type?: unknown; readonly text?: unknown; readonly metadata?: unknown } | undefined,
   promotedChildIDs?: ReadonlySet<string>,
@@ -421,6 +359,7 @@ export const classifyContextRow = (
   if (row === undefined || typeof row.type !== "string") return "unknown"
   if (row.type === "synthetic") {
     const syntheticClass = classifySyntheticRow(row, promotedChildIDs, suppressedNoticeIds)
+    if (syntheticClass === "goal") return "goal"
     if (syntheticClass === "deliverable-background") return "synthetic"
     if (syntheticClass === "foreign-subagent") return "foreign-notice"
     return "other"
@@ -480,10 +419,12 @@ export const collectFoldablePendingInputs = (
     }
     if (record.type === "skill") return "unsupported"
     if (record.type === "synthetic") {
-      if (classifySyntheticRow(record, promotedChildIDs, suppressedNoticeIds) !== "deliverable-background") continue
+      const classification = classifySyntheticRow(record, promotedChildIDs, suppressedNoticeIds)
+      if (classification === "unrecognized") return "unsupported"
+      if (classification !== "deliverable-background" && classification !== "goal") continue
       if (typeof record.text !== "string" || record.text === "") continue
       if (typeof record.id !== "string" || !FOLDED_INPUT_ID.test(record.id)) return "unsupported"
-      fresh.push({ id: record.id, text: record.text, kind: "synthetic" })
+      fresh.push({ id: record.id, text: record.text, kind: classification === "goal" ? "goal" : "synthetic" })
     }
   }
   return fresh

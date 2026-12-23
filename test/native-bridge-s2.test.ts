@@ -581,7 +581,6 @@ describe("NBR-13 fence-shaped failure — fake-ACP native-bridge-s2 seam", () =>
       spawnEngine: fakeEngineSpawn({
         env: {
           FAKE_ACP_LOG: join(dir, "wire.ndjson"),
-          FAKE_ACP_NATIVE_POLICY: "1",
           FAKE_ACP_INITIAL_MODE: "accept-edits",
           FAKE_ACP_BRIDGE_TRAILING: "1",
         },
@@ -628,7 +627,7 @@ describe("NBR-14 the bridge fence is held out of the presentation stream", () =>
       cwd: process.cwd(),
       storage: memoryStore(),
       spawnEngine: fakeEngineSpawn({
-        env: { FAKE_ACP_LOG: join(dir, "wire.ndjson"), FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits", ...env },
+        env: { FAKE_ACP_LOG: join(dir, "wire.ndjson"), FAKE_ACP_INITIAL_MODE: "accept-edits", ...env },
       }),
       sessionParentage: async (sessionID) => (sessionID === PARENT ? { kind: "root" } : { kind: "child", parentID: PARENT }),
       bridge: true,

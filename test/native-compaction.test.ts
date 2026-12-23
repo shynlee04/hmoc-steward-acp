@@ -789,7 +789,7 @@ describe("ND-36 portable context fold", () => {
     } finally { await cleanup?.() }
   })
 
-  test("fold-chaining: the second fold re-supplies the first transcript verbatim plus its own window", async () => {
+  test("fold-chaining: the second fold carries forward the prior compact summary linearly without re-nesting the first transcript verbatim (ADR-020)", async () => {
     const first = hostDouble({}, [])
     const cleanup = await plugin.setup(first.context)
     try {
@@ -817,13 +817,14 @@ describe("ND-36 portable context fold", () => {
           assistantRow("msg_a2", "second window answer"),
         ]), "devin")
         const t2 = transcriptOf(fold2.result)
-        // Chain rule: prior transcript verbatim, then this window's rows.
-        expect(t2.startsWith(t1)).toBe(true)
+        // ADR-020 bounded linear chain: carry forward the prior compact summary
+        // and this window's rows without verbatim prior-transcript re-nesting.
+        expect(t2.startsWith(t1)).toBe(false)
         expect(t2).toContain("second window question")
         expect(t2).toContain("second window answer")
         expect(t2).toContain(s1)
-        // The rebuilt tail is already inside the prior transcript — the
-        // checkpoint row's recent block must not re-expand on top of it.
+        // The prior fold barrier's rebuilt tail must not re-expand on top of
+        // the carried-forward compact summary.
         expect(t2).not.toContain("<recent-context>")
         expect(t2).not.toContain("tail-question one\nanswer one")
       } finally { await cleanup2?.() }
@@ -1019,7 +1020,7 @@ describe("ND-36 portable context fold", () => {
       },
       sessionParentage: verifiedChildParentage(),
       creationPolicy: { contextLimits: { "nd-delegate": 8 } },
-      spawnEngine: fakeEngineSpawn({ env: { FAKE_ACP_NATIVE_POLICY: "1" } }),
+      spawnEngine: fakeEngineSpawn({ env: {} }),
     })
     try {
       // A bound child whose verified history is one giant fold row — the seed
@@ -1065,7 +1066,7 @@ describe("ND-36 portable context fold", () => {
           remove: async (key: string) => { store.delete(key) },
         },
         sessionParentage: verifiedChildParentage(),
-        spawnEngine: fakeEngineSpawn({ env: { FAKE_ACP_NATIVE_POLICY: "1" } }),
+        spawnEngine: fakeEngineSpawn({ env: {} }),
       })
       try {
         const parts: LanguageModelV3StreamPart[] = []

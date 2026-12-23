@@ -284,10 +284,10 @@ describe("NBR-11 S2 tool loop over the real registered map", () => {
   test("bridge-real-tool-host-minted-context", async () => {
     const fixture = await host()
     // The seam's carrier IS the host builtin: the plugin registers no
-    // delegation facade, so a catalog can only ever advertise `subagent`.
+    // delegation facade, only the read-only diagnostic tool alongside `subagent`.
     expect(BRIDGE_FOREIGN_TOOL).toBe(HOST_SUBAGENT)
     const registered = [...fixture.tools.keys()]
-    expect(registered).toEqual([HOST_SUBAGENT])
+    expect(registered).toEqual([HOST_SUBAGENT, "hmoc_steward_doctor"])
 
     const catalog: BridgeCatalog = {
       profiles: [devinProfile, antigravityProfile],
@@ -633,7 +633,7 @@ const wirePrompts = (path: string): Record<string, unknown>[] =>
 const makeBridgeDriver = (options: {
   readonly log: string
   readonly store: NativeDelegationStore
-  readonly bridge?: boolean
+  readonly bridge?: boolean | "same-provider" | "same-provider-auto"
   readonly catalog?: () => Promise<BridgeCatalog>
   readonly root?: boolean
   readonly roleScope?: () => Promise<NativeRoleScope>
@@ -647,7 +647,7 @@ const makeBridgeDriver = (options: {
     cwd: process.cwd(),
     storage: options.store,
     spawnEngine: fakeEngineSpawn({
-      env: { ...(options.env ?? {}), FAKE_ACP_LOG: options.log, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits" },
+      env: { ...(options.env ?? {}), FAKE_ACP_LOG: options.log, FAKE_ACP_INITIAL_MODE: "accept-edits" },
     }),
     sessionParentage: options.root === true ? rootParentage : verifiedChildParentage(DRIVER_PARENT),
     ...(options.bridge === undefined ? {} : { bridge: options.bridge }),
@@ -1019,6 +1019,148 @@ describe("NBR-11 S2 bridge through the real driver seam", () => {
     expect(emitted!.toolName).toBe(HOST_SUBAGENT)
     // The scheduled grant is auditable in the durable root record.
     expect(store.data.get(`root-bindings/${rootSession}`)).toMatchObject({ bridge: { enabled: true } })
+
+    // Negative controls: without bridge coverage Devin refuses subagent:ask fail-closed,
+    // and with bridge enabled Devin still refuses non-subagent asks like shell:ask.
+    const unbridgedStore = memoryStore()
+    const unbridgedDriver = makeBridgeDriver({
+      log: newLogPath(),
+      store: unbridgedStore,
+      bridge: false,
+      catalog: driverCatalog(),
+      root: true,
+      roleScope: async () => scoped,
+    })
+    const unbridgedParts = await collect(
+      (await unbridgedDriver.doStream(driverCall([userMsg("delegating unbridged root")], "ses_unbridged_root"))).stream,
+    )
+    const unbridgedErr = unbridgedParts.find((p) => p.type === "error")
+    expect(unbridgedErr?.type === "error" ? String(unbridgedErr.error) : "").toContain("devin-acp-lacks-edit-asking-mode")
+    expect(unbridgedStore.data.size).toBe(0)
+
+    const shellAndSubagentStore = memoryStore()
+    const shellAndSubagentDriver = makeBridgeDriver({
+      log: newLogPath(),
+      store: shellAndSubagentStore,
+      bridge: true,
+      catalog: driverCatalog(),
+      root: true,
+      roleScope: async () => ({
+        kind: "resolved",
+        agent: "researcher",
+        rules: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "subagent", resource: "researcher", effect: "ask" },
+          { action: "shell", resource: "*", effect: "ask" },
+        ],
+      }),
+    })
+    const shellParts = await collect(
+      (await shellAndSubagentDriver.doStream(driverCall([userMsg("delegating shell ask root")], "ses_shell_ask_root"))).stream,
+    )
+    const shellErr = shellParts.find((p) => p.type === "error")
+    expect(shellErr?.type === "error" ? String(shellErr.error) : "").toContain("devin-acp-lacks-edit-asking-mode")
+    expect(shellAndSubagentStore.data.size).toBe(0)
+
+    // same-provider-auto without custom agents fails closed on fresh turn (no bridgeCatalog or empty agents).
+    const autoStore = memoryStore()
+    const autoDriver = makeBridgeDriver({
+      log: newLogPath(),
+      store: autoStore,
+      bridge: "same-provider-auto",
+      catalog: driverCatalog(),
+      root: true,
+      roleScope: async () => scoped,
+    })
+    const autoParts = await collect(
+      (await autoDriver.doStream(driverCall([userMsg("delegating auto root")], "ses_auto_root"))).stream,
+    )
+    const autoErr = autoParts.find((p) => p.type === "error")
+    expect(autoErr?.type === "error" ? String(autoErr.error) : "").toContain("devin-acp-lacks-edit-asking-mode")
+    expect(autoStore.data.size).toBe(0)
+
+    // Grantless bound continuation (Turn 1 minted with bridge:false -> bridge === undefined)
+    // tightening to subagent:ask refuses even after flipping bridge:true.
+    const grantlessStore = memoryStore()
+    const grantlessTurn1Driver = makeBridgeDriver({
+      log: newLogPath(),
+      store: grantlessStore,
+      bridge: false,
+      catalog: driverCatalog(),
+      root: true,
+    })
+    const grantlessTurn1 = await collect(
+      (await grantlessTurn1Driver.doStream(driverCall([userMsg("initial unbridged turn")], "ses_grantless_root"))).stream,
+    )
+    expect(grantlessTurn1.at(-1)?.type).toBe("finish")
+    expect(grantlessStore.data.get("root-bindings/ses_grantless_root")).not.toHaveProperty("bridge")
+    await grantlessTurn1Driver.close()
+
+    const grantlessDriver = makeBridgeDriver({
+      log: newLogPath(),
+      store: grantlessStore,
+      bridge: true,
+      catalog: driverCatalog(),
+      root: true,
+      roleScope: async () => scoped,
+    })
+    const grantlessParts = await collect(
+      (await grantlessDriver.doStream(driverCall([
+        userMsg("initial unbridged turn"),
+        { role: "assistant", content: [{ type: "text", text: "ok" }] },
+        userMsg("tighten grantless"),
+      ], "ses_grantless_root"))).stream,
+    )
+    const grantlessErr = grantlessParts.find((p) => p.type === "error")
+    expect(grantlessErr?.type === "error" ? String(grantlessErr.error) : "").toContain("devin-acp-lacks-edit-asking-mode")
+
+    // Paired edit:ask still refuses fail-closed even with bridge:true, and subagent:deny without bridge refuses scoped-role-uncovered.
+    const editAskStore = memoryStore()
+    const editAskDriver = makeBridgeDriver({
+      log: newLogPath(),
+      store: editAskStore,
+      bridge: true,
+      catalog: driverCatalog(),
+      root: true,
+      roleScope: async () => ({
+        kind: "resolved",
+        agent: "researcher",
+        rules: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "subagent", resource: "researcher", effect: "ask" },
+          { action: "edit", resource: "*", effect: "ask" },
+        ],
+      }),
+    })
+    const editAskParts = await collect(
+      (await editAskDriver.doStream(driverCall([userMsg("edit ask root")], "ses_edit_ask_root"))).stream,
+    )
+    const editAskErr = editAskParts.find((p) => p.type === "error")
+    expect(editAskErr?.type === "error" ? String(editAskErr.error) : "").toContain("devin-acp-lacks-edit-asking-mode")
+    expect(editAskStore.data.size).toBe(0)
+
+    const denyStore = memoryStore()
+    const denyDriver = makeBridgeDriver({
+      log: newLogPath(),
+      store: denyStore,
+      bridge: false,
+      catalog: driverCatalog(),
+      root: true,
+      roleScope: async () => ({
+        kind: "resolved",
+        agent: "researcher",
+        rules: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "subagent", resource: "*", effect: "deny" },
+        ],
+      }),
+    })
+    const denyParts = await collect(
+      (await denyDriver.doStream(driverCall([userMsg("subagent deny root")], "ses_subagent_deny_root"))).stream,
+    )
+    const denyErr = denyParts.find((p) => p.type === "error")
+    expect(denyErr?.type === "error" ? String(denyErr.error) : "").toContain("restricted action classes [subagent]")
+    expect(denyStore.data.size).toBe(0)
   })
 
   // The emitted `agent:<id>` call names the host builtin, whose own pre-action

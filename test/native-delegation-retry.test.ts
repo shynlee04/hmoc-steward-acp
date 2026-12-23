@@ -1,6 +1,6 @@
 import { verifiedChildParentage } from "./support/parentage"
 import { afterEach, expect, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -52,11 +52,53 @@ const fixture = (overrides: Partial<NativeDelegationDriverOptions> = {}, env: Re
   const journal: Record<string, unknown>[] = []
   const waits: number[] = []
   let now = 0
+  const cfgPath = join(dir, "devin-catalog.json")
+  writeFileSync(cfgPath, JSON.stringify([
+    {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      type: "select",
+      currentValue: env.FAKE_ACP_INITIAL_MODE ?? "accept-edits",
+      options: [
+        { value: "accept-edits", name: "Accept Edits" },
+        { value: "smart", name: "Smart" },
+        { value: "ask", name: "Ask" },
+        { value: "plan", name: "Plan" },
+        { value: "bypass", name: "Bypass" },
+      ],
+    },
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: "swe-2-high",
+      options: [
+        { value: "adaptive", name: "Adaptive" },
+        { value: "swe-2-high", name: "SWE 2 High" },
+        { value: "swe-1-7-lightning-medium", name: "SWE 1.7 Lightning Medium" },
+        { value: "claude-opus-5-5-medium", name: "Claude Opus 5.5 Medium" },
+      ],
+    },
+    {
+      id: "thought_level",
+      name: "Thought Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: "max",
+      options: [
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "max", name: "Max" },
+      ],
+    },
+  ]))
   const driver = createNativeDelegationDriver({
     sessionParentage: verifiedChildParentage(),
     profile: legacyDevinProfile,
     cwd: dir, storage: { get: async (key) => data.get(key), set: async (key, value) => { data.set(key, value) }, remove: async (key) => { data.delete(key) } },
-    spawnEngine: fakeEngineSpawn({ scenario: "retry", dialect, requestTimeoutMs: 500, env: { FAKE_ACP_LOG: log, FAKE_ACP_TRANSCRIPT: join(dir, "foreign.json"), FAKE_ACP_RETRY_FAILURES: "20", FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits", ...env } }),
+    spawnEngine: fakeEngineSpawn({ scenario: "retry", dialect, requestTimeoutMs: 500, env: { FAKE_ACP_LOG: log, FAKE_ACP_TRANSCRIPT: join(dir, "foreign.json"), FAKE_ACP_RETRY_FAILURES: "20", FAKE_ACP_CONFIG: cfgPath, FAKE_ACP_INITIAL_MODE: "accept-edits", ...env } }),
     assessFailure: fakeRejection,
     bridgeJournal: (entry) => journal.push(entry),
     retryClock: { now: () => now, wait: async (ms, signal) => {
@@ -92,7 +134,7 @@ test(`[${dialect}] ND-22 default safe connect/load failures retry without eviden
     let log = ""
     const f = fixture({ assessFailure: undefined, spawnEngine: async (input) => {
       if (++spawns <= 2) throw new Error("local connection temporarily unavailable")
-      return fakeEngineSpawn({ scenario: "retry", dialect, env: { FAKE_ACP_LOG: log, FAKE_ACP_RETRY_LOAD_FAILURES: "2", FAKE_ACP_RETRY_FAILURES: "0", FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits" } })(input)
+      return fakeEngineSpawn({ scenario: "retry", dialect, env: { FAKE_ACP_LOG: log, FAKE_ACP_RETRY_LOAD_FAILURES: "2", FAKE_ACP_RETRY_FAILURES: "0", FAKE_ACP_INITIAL_MODE: "accept-edits" } })(input)
     } })
     log = f.log
     f.data.set("bindings/ses_retry-child", preTurn("prior-foreign"))
@@ -124,7 +166,7 @@ test(`[${dialect}] ND-22 children sharing a failed initialization each retain th
     const waits: number[] = []
     const f = fixture({ assessFailure: undefined, retryClock: { now: () => 0, wait: async (ms) => { waits.push(ms); await heldWaits } }, spawnEngine: async (input) => {
       if (++spawns === 1) { await failedConnection; throw new Error("shared initialization unavailable") }
-      return fakeEngineSpawn({ dialect, env: { FAKE_ACP_LOG: log, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits" } })(input)
+      return fakeEngineSpawn({ dialect, env: { FAKE_ACP_LOG: log, FAKE_ACP_INITIAL_MODE: "accept-edits" } })(input)
     } })
     log = f.log
     const a = await f.driver.doStream(call("ses_retry-A"))
@@ -240,7 +282,7 @@ for (const mode of ["hint", "accepted", "wrong-response", "wrong-operation"] as 
       kind: "rejected", response: mode === "wrong-response" || !(error instanceof AcpError) ? new AcpError(-32099, "not this call", undefined, undefined, devinDialect) : error,
       evidence: "deliberately mismatched fixture proof",
     } }), ...(mode !== "wrong-operation" ? {} : { spawnEngine: async (input) => {
-      const base = await fakeEngineSpawn({ scenario: "retry", env: { FAKE_ACP_LOG: log, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits" } })(input)
+      const base = await fakeEngineSpawn({ scenario: "retry", env: { FAKE_ACP_LOG: log, FAKE_ACP_INITIAL_MODE: "accept-edits" } })(input)
       const prompt = base.prompt.bind(base)
       base.prompt = async (sid, content, signal) => {
         try { return await prompt(sid, content, signal) }
@@ -492,7 +534,7 @@ for (const mutation of ["new", "mode", "config-mode", "config-model"] as const) 
       let ownedSID: string | undefined
       const f = fixture({ spawnEngine: async (input) => {
         const base = await fakeEngineSpawn({ env: {
-          FAKE_ACP_LOG: log, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: mutation === "mode" || mutation === "config-mode" ? "ask" : "accept-edits",
+          FAKE_ACP_LOG: log, FAKE_ACP_INITIAL_MODE: mutation === "mode" || mutation === "config-mode" ? "ask" : "accept-edits",
           ...(mutation === "config-mode" ? { FAKE_ACP_NO_MODES: "1" } : {}),
         } })(input)
         return {

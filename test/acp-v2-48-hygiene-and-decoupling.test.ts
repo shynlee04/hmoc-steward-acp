@@ -29,10 +29,10 @@ afterEach(() => {
 })
 
 describe("ACP-V2-48: identity, dynamic version, modalities, and declarative decoupling", () => {
-  test("exports createStewardAcpPlugin cleanly, drops createDevinPlugin, and preserves frozen PLUGIN_ID", () => {
+  test("exports createStewardAcpPlugin cleanly, drops createDevinPlugin, and unifies PLUGIN_ID on hmoc-steward-acp", () => {
     expect(typeof rootEntry.createStewardAcpPlugin).toBe("function")
     expect("createDevinPlugin" in rootEntry).toBe(false)
-    expect(PLUGIN_ID).toBe("hivemind-steward-oc-devin")
+    expect(PLUGIN_ID).toBe("hmoc-steward-acp")
     expect(rootEntry.default.id).toBe(PLUGIN_ID)
     expect(PACKAGE_NAME).toBe("hmoc-steward-acp")
     expect(PACKAGE_VERSION).toBe(pkg.version)

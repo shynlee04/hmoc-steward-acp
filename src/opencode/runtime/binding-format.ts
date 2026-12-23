@@ -223,6 +223,7 @@ export const cleanPersistedOwnedBinding = (
     ...(binding.sentText === undefined ? {} : { sentText: binding.sentText }),
     ...(binding.consumedInputs === undefined ? {} : { consumedInputs: binding.consumedInputs }),
     ...(binding.inputDispositions === undefined ? {} : { inputDispositions: binding.inputDispositions }),
+    ...(binding.replayableCancelledInputs === undefined ? {} : { replayableCancelledInputs: binding.replayableCancelledInputs }),
     ...(binding.catchUpRows === undefined ? {} : { catchUpRows: binding.catchUpRows }),
     ...(binding.roleDelivery === undefined ? {} : { roleDelivery: binding.roleDelivery }),
     ...(binding.operator === undefined ? {} : { operator: binding.operator }),

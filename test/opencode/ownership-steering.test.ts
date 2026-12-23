@@ -30,7 +30,7 @@ import {
 } from "../../src/opencode/runtime/session-ownership"
 import { readSessionBindingDocument } from "../../src/opencode/runtime/binding-format"
 import { runtimeForDriver } from "../../src/opencode/runtime/state"
-import { clearTurnSinks } from "../../src/opencode/runtime/turn-settlement"
+import { clearTurnSinks } from "../../src/opencode/runtime/turn-sinks"
 import { createForeignSubagentReplayChannel } from "../../src/opencode/foreign-subagent-replay"
 import { AcpError } from "../../src/acp"
 import { isPlainRecord } from "../../src/protocol/plain-record"
@@ -985,9 +985,39 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
       expect(ownershipRegistry.activeStateOf(sessionID)?.activeTurn).toBeDefined()
       expect(runtime.activeOwnershipTurns.has("devin-cancel-1")).toBe(true)
 
+      const activeLease = runtime.activeOwnershipTurns.get("devin-cancel-1")
+      expect(activeLease).toBeDefined()
+      if (activeLease === undefined) return
+      // Timeout cleanup must release this turn's unsigned lease and sinks without touching a sibling.
+      runtime.activeOwnershipTurns.set("devin-cancel-1", { childSessionID: sessionID, turnId: activeLease.turnId })
+      runtime.sinks.setFor(undefined, "devin-sibling", () => {})
+      runtime.turnAcceptance.setFor(undefined, "devin-sibling", () => {})
+      runtime.noteCollectors.setFor(undefined, "devin-sibling", () => {})
+      runtime.activeOwnershipTurns.setFor(undefined, "devin-sibling", {
+        childSessionID: "ses_cancel_sibling",
+        turnId: "turn_sibling",
+        signal: new AbortController().signal,
+      })
+      ownershipRegistry.beginTurn({
+        sessionID: "ses_cancel_sibling",
+        harness: "devin",
+        turnId: "turn_sibling",
+        transportRef: "",
+        modeAgent: "",
+        startedAt: Date.now(),
+      })
+
       await reader.cancel()
       expect(runtime.activeOwnershipTurns.has("devin-cancel-1")).toBe(false)
+      expect(runtime.sinks.has("devin-cancel-1")).toBe(false)
+      expect(runtime.turnAcceptance.has("devin-cancel-1")).toBe(false)
+      expect(runtime.noteCollectors.has("devin-cancel-1")).toBe(false)
       expect(ownershipRegistry.activeStateOf(sessionID)?.activeTurn).toBeUndefined()
+      expect(runtime.activeOwnershipTurns.getFor(undefined, "devin-sibling")?.turnId).toBe("turn_sibling")
+      expect(runtime.sinks.has("devin-sibling")).toBe(true)
+      expect(runtime.turnAcceptance.has("devin-sibling")).toBe(true)
+      expect(runtime.noteCollectors.has("devin-sibling")).toBe(true)
+      expect(ownershipRegistry.activeStateOf("ses_cancel_sibling")?.activeTurn?.turnId).toBe("turn_sibling")
 
       // Guarded clearTurnSinks: Turn 1's late cleanup must NOT clear Turn 2's active lease
       const emit1 = () => {}

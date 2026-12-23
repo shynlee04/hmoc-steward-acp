@@ -1,6 +1,7 @@
-import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart, LanguageModelV3StreamResult } from "@ai-sdk/provider"
 import { isForeignObservedChildBinding } from "../../core/native-binding"
-import type { readConsumedStamp } from "../native-inputs"
+import type { NativeSessionParentage } from "../../core/permission-policy"
+import { readConsumedStamp } from "../native-inputs"
 import { sameForeignSubagentBinding } from "../native-subagent-children"
 import type { ForeignObservedChildBinding } from "../provider-types"
 import { persistBinding } from "./binding-storage"
@@ -8,6 +9,38 @@ import { journal } from "./journal"
 import { interruptible, stoppedError, stoppedIdle } from "./language-stream"
 import { settleIdle } from "./lifecycle"
 import type { ProviderRuntime } from "./state"
+
+const ABORTED_REPLAY_PARENTAGE_TIMEOUT_MS = 100
+
+const hasActiveSharedOwner = (runtime: ProviderRuntime, childSessionID: string): boolean => {
+  const state = runtime.ownershipRegistry.activeStateOf(childSessionID)
+  return state?.activeTurn !== undefined || (state?.foreignExecuted.size ?? 0) > 0
+}
+
+const resolveParentageBounded = async (
+  lookup: (sessionID: string) => Promise<NativeSessionParentage>,
+  childSessionID: string,
+  timeoutMs: number,
+): Promise<NativeSessionParentage | undefined> => {
+  let promise: Promise<NativeSessionParentage>
+  try {
+    promise = Promise.resolve(lookup(childSessionID))
+  } catch {
+    return undefined
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise.catch(() => undefined),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 
 export interface ForeignAdmitInput {
   readonly stampRead: Extract<ReturnType<typeof readConsumedStamp>, { kind: "ok" }>
@@ -33,39 +66,146 @@ export const attachForeignReplayStream = (
     readonly signal: AbortSignal
     readonly releaseRequestClaim: () => void
     readonly markReplayStream: () => void
+    readonly skipTurnLease?: boolean
   },
 ): ReadableStream<LanguageModelV3StreamPart> => {
-  const { childSessionID, parentSessionID, claim, signal, releaseRequestClaim, markReplayStream } = params
+  const { childSessionID, parentSessionID, claim, signal, releaseRequestClaim, markReplayStream, skipTurnLease } = params
   const replayTurnId = `replay_${registered.toolCallId}`
-  runtime.inFlight.set(childSessionID, { phase: "executing", digest: claim, signal })
-  runtime.ownershipRegistry.beginTurn({
-    sessionID: childSessionID,
-    harness: runtime.options.profile.id,
-    turnId: replayTurnId,
-    transportRef: "",
-    modeAgent: "subagent",
-    startedAt: Date.now(),
-  })
+  if (skipTurnLease !== true) {
+    runtime.inFlight.set(childSessionID, { phase: "executing", digest: claim, signal })
+    runtime.ownershipRegistry.beginTurn({
+      sessionID: childSessionID,
+      harness: runtime.options.profile.id,
+      turnId: replayTurnId,
+      transportRef: "",
+      modeAgent: "subagent",
+      startedAt: Date.now(),
+    })
+  }
   runtime.ownershipRegistry.setForeignExecuted(childSessionID, childSessionID, true)
   if (parentSessionID !== undefined) {
     runtime.ownershipRegistry.setForeignExecuted(parentSessionID, childSessionID, true)
+  }
+  const clearOwnership = (): void => {
+    if (skipTurnLease !== true) {
+      runtime.ownershipRegistry.endTurn(childSessionID, runtime.options.profile.id, replayTurnId)
+      if (runtime.inFlight.get(childSessionID)?.signal === signal) {
+        runtime.inFlight.delete(childSessionID)
+      }
+    }
+    runtime.ownershipRegistry.setForeignExecuted(childSessionID, childSessionID, false)
+    if (parentSessionID !== undefined) {
+      runtime.ownershipRegistry.setForeignExecuted(parentSessionID, childSessionID, false)
+    }
   }
   releaseRequestClaim()
   runtime.foreignReplayChannels.markAttached(childSessionID)
   markReplayStream()
   journal(runtime, { event: "replayed", reason: "foreign-subagent", session: childSessionID, foreignSession: registered.foreignSessionID, toolCallId: registered.toolCallId })
-  return registered.attach(signal, {
-    onDrained: () => {
-      runtime.ownershipRegistry.endTurn(childSessionID, runtime.options.profile.id, replayTurnId)
-      runtime.ownershipRegistry.setForeignExecuted(childSessionID, childSessionID, false)
-      if (parentSessionID !== undefined) {
-        runtime.ownershipRegistry.setForeignExecuted(parentSessionID, childSessionID, false)
-      }
-      runtime.inFlight.delete(childSessionID)
-      runtime.foreignReplayChannels.markDrained(childSessionID)
-      settleIdle(runtime)
-    },
-  })
+  try {
+    return registered.attach(signal, {
+      onDrained: () => {
+        clearOwnership()
+        runtime.foreignReplayChannels.markDrained(childSessionID)
+        settleIdle(runtime)
+      },
+    })
+  } catch (error) {
+    clearOwnership()
+    throw error
+  }
+}
+
+export const tryAttachAbortedForeignReplay = async (
+  runtime: ProviderRuntime,
+  params: {
+    readonly childSessionID: string
+    readonly resolvedParentID?: string
+    readonly rawStamp: unknown
+    readonly claim: string
+    readonly signal: AbortSignal
+    readonly releaseRequestClaim: () => void
+    readonly markReplayStream: () => void
+    readonly resolveParent: boolean
+    readonly attachStream: typeof attachForeignReplayStream
+    readonly hasIndependent: (
+      stamp: Extract<ReturnType<typeof readConsumedStamp>, { kind: "ok" }>["stamp"],
+      promptId: string | undefined,
+    ) => boolean
+  },
+): Promise<LanguageModelV3StreamResult | undefined> => {
+  const {
+    childSessionID,
+    resolvedParentID,
+    rawStamp,
+    claim,
+    signal,
+    releaseRequestClaim,
+    markReplayStream,
+    resolveParent,
+    attachStream,
+    hasIndependent,
+  } = params
+  if (
+    !signal.aborted ||
+    runtime.closeStarted ||
+    runtime.inFlight.has(childSessionID) ||
+    runtime.settlingTurns.has(childSessionID) ||
+    hasActiveSharedOwner(runtime, childSessionID)
+  ) {
+    return undefined
+  }
+  const registered = runtime.foreignReplayChannels.get(childSessionID)
+  if (registered === undefined || registered.isDisposed() || registered.hasAttached()) return undefined
+  const stampRead = readConsumedStamp(rawStamp)
+  if (stampRead.kind !== "ok") return undefined
+  const { stamp } = stampRead
+  if (stamp.history === "invalid" || stamp.rows.some((row) => row.kind === "unknown")) return undefined
+  const carriesPromptId =
+    stamp.rows.some((row) => row.id === registered.promptId && row.kind !== "foreign-notice") ||
+    (Array.isArray(stamp.folded) && stamp.folded.some((entry) => entry.id === registered.promptId))
+  if (!carriesPromptId || hasIndependent(stamp, registered.promptId)) return undefined
+  let parentID = resolvedParentID
+  if (parentID === undefined && resolveParent && runtime.options.sessionParentage !== undefined) {
+    const fallbackParentage = await resolveParentageBounded(
+      runtime.options.sessionParentage,
+      childSessionID,
+      ABORTED_REPLAY_PARENTAGE_TIMEOUT_MS,
+    )
+    if (fallbackParentage?.kind === "child") parentID = fallbackParentage.parentID
+  }
+  // Recheck all ownership and channel state synchronously before reserving so a
+  // stalled/racing lookup never disables the unattached timer or overwrites a peer.
+  if (
+    runtime.closeStarted ||
+    runtime.inFlight.has(childSessionID) ||
+    runtime.settlingTurns.has(childSessionID) ||
+    hasActiveSharedOwner(runtime, childSessionID) ||
+    runtime.foreignReplayChannels.get(childSessionID) !== registered ||
+    registered.isDisposed() ||
+    registered.hasAttached()
+  ) {
+    return undefined
+  }
+  if (!runtime.foreignReplayChannels.reserveAttach(childSessionID)) return undefined
+  try {
+    return {
+      stream: attachStream(runtime, registered, {
+        childSessionID,
+        ...(parentID === undefined ? {} : { parentSessionID: parentID }),
+        claim,
+        signal,
+        releaseRequestClaim,
+        markReplayStream,
+        skipTurnLease: true,
+      }),
+    }
+  } catch (error) {
+    if (runtime.foreignReplayChannels.get(childSessionID) === registered) {
+      runtime.foreignReplayChannels.releaseAttachReservation(childSessionID)
+    }
+    throw error
+  }
 }
 
 const markReplayPromptConsumed = (runtime: ProviderRuntime, key: string, suspected: ForeignObservedChildBinding, replayPromptId: string): Promise<void> =>
@@ -114,11 +254,15 @@ const admitRegisteredReplay = async (
   try {
     await interruptible(markReplayPromptConsumed(runtime, key, bound, registered.promptId), signal)
   } catch (error) {
-    runtime.foreignReplayChannels.releaseAttachReservation(childSessionID)
+    if (runtime.foreignReplayChannels.get(childSessionID) === registered) {
+      runtime.foreignReplayChannels.releaseAttachReservation(childSessionID)
+    }
     throw error
   }
   if (runtime.foreignReplayChannels.get(childSessionID) !== registered || registered.isDisposed()) {
-    runtime.foreignReplayChannels.releaseAttachReservation(childSessionID)
+    if (runtime.foreignReplayChannels.get(childSessionID) === registered) {
+      runtime.foreignReplayChannels.releaseAttachReservation(childSessionID)
+    }
     release(); return stoppedIdle(runtime, childSessionID, "foreign-executed-idle")
   }
   const stream = attachForeignReplayStream(runtime, registered, {

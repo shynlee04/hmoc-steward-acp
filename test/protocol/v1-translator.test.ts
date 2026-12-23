@@ -19,6 +19,68 @@ import {
 } from "../../src/protocol/v1-translator"
 import { connectV1SdkClient, spawnScriptedV1Peer } from "../support/canonical-peer"
 import type { PeerProcess } from "../support/canonical-peer"
+import { asPlainRecord, isPlainRecord } from "../../src/protocol/plain-record"
+import { V2TransportError, type V2RequestFailure } from "../../src/protocol/transport-error"
+
+test("transport errors retain every failure without embedding RPC codes in messages", () => {
+  const failures = {
+    "session-not-found": { kind: "session-not-found" },
+    "auth-required": { kind: "auth-required" },
+    "request-cancelled": { kind: "request-cancelled" },
+    "invalid-params": { kind: "invalid-params" },
+    "unsupported-method": { kind: "unsupported-method" },
+    "connection-closed": { kind: "connection-closed" },
+    "schema-mismatch": { kind: "schema-mismatch" },
+    "protocol-error": { kind: "protocol-error" },
+    "json-rpc": { kind: "json-rpc", code: -32602 },
+  } satisfies Record<V2RequestFailure["kind"], V2RequestFailure>
+  for (const [kind, failure] of Object.entries(failures)) {
+    const error = new V2TransportError(Object.freeze(failure))
+    expect(error).toBeInstanceOf(Error)
+    expect(error.name).toBe("V2TransportError")
+    expect(error.failure).toBe(failure)
+    expect(error.message).toBe(`ACP v2 transport refused: ${kind}`)
+  }
+})
+
+test("record admission preserves identity without reading fields or accepting arrays", () => {
+  for (const value of [null, undefined, false, true, 0, "", 1n, Symbol(), () => 1, []]) {
+    expect(isPlainRecord(value)).toBe(false)
+    expect(asPlainRecord(value)).toBeUndefined()
+  }
+  for (const value of [{}, Object.create(null), Object.create({ key: 1 }), new Date(0), {
+    get key() { throw new Error("unexpected property access") },
+  }]) {
+    expect(isPlainRecord(value)).toBe(true)
+    expect(asPlainRecord(value)).toBe(value)
+  }
+})
+
+test("config translation preserves boolean false and reports malformed record indexes", () => {
+  const valid = { id: "flag", name: "Flag", type: "boolean", currentValue: false }
+  const array = Object.assign([], valid)
+  expect(v1ConfigOptionsToCanonical([null, array, 0, valid, "text", true, {}, { ...valid, currentValue: "false" }])).toEqual({
+    options: [{ configId: "flag", name: "Flag", type: "boolean", currentValue: false }],
+    issues: [0, 1, 2, 4, 5, 6, 7].map(index => ({ kind: "invalid-config-option", index })),
+  })
+})
+
+test("OpenCode keeps empty select lists distinct from malformed records", () => {
+  const select = { id: "mode", name: "Mode", type: "select", currentValue: "on" }
+  const expected = { configId: "mode", name: "Mode", type: "select", currentValue: "on" } as const
+  expect(v1ConfigOptionsToCanonical([
+    { ...select, options: [] },
+    { ...select, options: [{ groupId: "g", name: "Group", options: [] }] },
+    { ...select, options: [{ value: "on", name: "On" }] },
+  ])).toEqual({
+    options: [
+      { ...expected, options: [] },
+      { ...expected, options: [{ groupId: "g", name: "Group", options: [] }] },
+      { ...expected, options: [{ value: "on", name: "On" }] },
+    ],
+    issues: [],
+  })
+})
 
 const peers: PeerProcess[] = []
 const dirs: string[] = []
@@ -418,6 +480,187 @@ describe("v1 translator — non-lossless canonical mapping", () => {
       prompt: [{ type: "text", text: "hello" }],
     })
     expect(v1CancelNotification("s1")).toEqual({ sessionId: "s1" })
+  })
+
+  test("builds literal new, resume, and load requests with omitted keys, retained directories, and preserved prompt", () => {
+    const stdioServer = { name: "stdio-srv", command: "bun", args: ["run"] }
+    const httpServer = { type: "http" as const, name: "http-srv", url: "https://example.test/mcp" }
+    const dirs = ["/extra"]
+
+    const minimal = v1NewSessionRequest({ cwd: "/repo" })
+    expect(minimal).toEqual({ cwd: "/repo", mcpServers: [] })
+    expect(Object.keys(minimal).sort()).toEqual(["cwd", "mcpServers"])
+    expect(Object.hasOwn(minimal, "additionalDirectories")).toBe(false)
+    expect(Object.hasOwn(minimal, "systemPrompt")).toBe(false)
+
+    const newParams = v1NewSessionRequest({
+      cwd: "/repo",
+      additionalDirectories: dirs,
+      systemPrompt: "",
+      mcpServers: [stdioServer, httpServer],
+      _meta: { trace: "new" },
+    })
+    expect(newParams).toEqual({
+      cwd: "/repo",
+      additionalDirectories: ["/extra"],
+      systemPrompt: "",
+      mcpServers: [stdioServer, httpServer],
+    })
+    expect(Object.keys(newParams).sort()).toEqual(["additionalDirectories", "cwd", "mcpServers", "systemPrompt"])
+    expect(Object.hasOwn(newParams, "_meta")).toBe(false)
+    expect(v1NewSessionRequest({ cwd: "/repo", additionalDirectories: [] })).toEqual({
+      cwd: "/repo",
+      additionalDirectories: [],
+      mcpServers: [],
+    })
+    expect(v1NewSessionRequest({ cwd: "/repo", systemPrompt: "Stay concise" })).toEqual({
+      cwd: "/repo",
+      systemPrompt: "Stay concise",
+      mcpServers: [],
+    })
+
+    const continuation = {
+      sessionId: "s1",
+      cwd: "/repo",
+      additionalDirectories: dirs,
+      systemPrompt: "",
+      mcpServers: [stdioServer, httpServer],
+      replayFrom: { type: "start" as const },
+      _meta: { trace: "resume" },
+    }
+    const resumed = v1ResumeSessionRequest(continuation)
+    expect(resumed).toEqual({
+      method: "session/resume",
+      replay: false,
+      params: {
+        sessionId: "s1",
+        cwd: "/repo",
+        additionalDirectories: ["/extra"],
+        systemPrompt: "",
+        mcpServers: [stdioServer, httpServer],
+      },
+    })
+    expect(Object.keys(resumed).sort()).toEqual(["method", "params", "replay"])
+    expect(Object.keys(resumed.params).sort()).toEqual([
+      "additionalDirectories",
+      "cwd",
+      "mcpServers",
+      "sessionId",
+      "systemPrompt",
+    ])
+    expect(Object.hasOwn(resumed.params, "replayFrom")).toBe(false)
+    expect(Object.hasOwn(resumed.params, "_meta")).toBe(false)
+
+    const loaded = v1LoadSessionRequest(continuation)
+    expect(loaded).toEqual({
+      method: "session/load",
+      replay: true,
+      params: {
+        sessionId: "s1",
+        cwd: "/repo",
+        systemPrompt: "",
+        mcpServers: [stdioServer, httpServer],
+      },
+    })
+    expect(Object.keys(loaded.params).sort()).toEqual(["cwd", "mcpServers", "sessionId", "systemPrompt"])
+    expect(Object.hasOwn(loaded.params, "additionalDirectories")).toBe(false)
+    expect(Object.hasOwn(loaded.params, "replayFrom")).toBe(false)
+    expect(Object.hasOwn(loaded.params, "_meta")).toBe(false)
+
+    const minimalResume = v1ResumeSessionRequest({ sessionId: "s1", cwd: "/repo" })
+    expect(minimalResume).toEqual({
+      method: "session/resume",
+      replay: false,
+      params: { sessionId: "s1", cwd: "/repo", mcpServers: [] },
+    })
+    expect(Reflect.ownKeys(minimalResume).map(String).sort()).toEqual(["method", "params", "replay"])
+    expect(Reflect.ownKeys(minimalResume.params).map(String).sort()).toEqual(["cwd", "mcpServers", "sessionId"])
+    expect(v1ResumeSessionRequest({ sessionId: "s1", cwd: "/repo", additionalDirectories: [] })).toEqual({
+      method: "session/resume",
+      replay: false,
+      params: { sessionId: "s1", cwd: "/repo", additionalDirectories: [], mcpServers: [] },
+    })
+    expect(v1ResumeSessionRequest({ sessionId: "s1", cwd: "/repo", systemPrompt: "Stay concise" })).toEqual({
+      method: "session/resume",
+      replay: false,
+      params: { sessionId: "s1", cwd: "/repo", systemPrompt: "Stay concise", mcpServers: [] },
+    })
+
+    const minimalLoad = v1LoadSessionRequest({ sessionId: "s1", cwd: "/repo" })
+    expect(minimalLoad).toEqual({
+      method: "session/load",
+      replay: true,
+      params: { sessionId: "s1", cwd: "/repo", mcpServers: [] },
+    })
+    expect(Reflect.ownKeys(minimalLoad).map(String).sort()).toEqual(["method", "params", "replay"])
+    expect(Reflect.ownKeys(minimalLoad.params).map(String).sort()).toEqual(["cwd", "mcpServers", "sessionId"])
+    const emptyDirsLoad = v1LoadSessionRequest({ sessionId: "s1", cwd: "/repo", additionalDirectories: [] })
+    expect(emptyDirsLoad).toEqual({
+      method: "session/load",
+      replay: true,
+      params: { sessionId: "s1", cwd: "/repo", mcpServers: [] },
+    })
+    expect(Reflect.ownKeys(emptyDirsLoad.params).map(String).sort()).toEqual(["cwd", "mcpServers", "sessionId"])
+    expect(v1LoadSessionRequest({ sessionId: "s1", cwd: "/repo", systemPrompt: "Stay concise" })).toEqual({
+      method: "session/load",
+      replay: true,
+      params: { sessionId: "s1", cwd: "/repo", systemPrompt: "Stay concise", mcpServers: [] },
+    })
+  })
+
+  test("returns fresh server and directory arrays while preserving server order after caller mutation", () => {
+    const servers = [
+      { name: "first", command: "bun", args: ["run"] },
+      { type: "sse" as const, name: "second", url: "https://example.test/sse" },
+      { type: "http" as const, name: "third", url: "https://example.test/mcp" },
+    ]
+    const dirs = ["/first-extra", "/second-extra"]
+
+    const defaultNew = v1NewSessionRequest({ cwd: "/repo" })
+    const defaultNewAgain = v1NewSessionRequest({ cwd: "/repo" })
+    const defaultResume = v1ResumeSessionRequest({ sessionId: "s1", cwd: "/repo" })
+    const defaultResumeAgain = v1ResumeSessionRequest({ sessionId: "s1", cwd: "/repo" })
+    const defaultLoad = v1LoadSessionRequest({ sessionId: "s1", cwd: "/repo" })
+    const defaultLoadAgain = v1LoadSessionRequest({ sessionId: "s1", cwd: "/repo" })
+    const defaultServerArrays = [
+      defaultNew.mcpServers,
+      defaultNewAgain.mcpServers,
+      defaultResume.params.mcpServers,
+      defaultResumeAgain.params.mcpServers,
+      defaultLoad.params.mcpServers,
+      defaultLoadAgain.params.mcpServers,
+    ]
+    expect(new Set(defaultServerArrays).size).toBe(6)
+    expect(defaultServerArrays).toEqual([[], [], [], [], [], []])
+
+    const newResult = v1NewSessionRequest({ cwd: "/repo", additionalDirectories: dirs, mcpServers: servers })
+    const resumeResult = v1ResumeSessionRequest({ sessionId: "s1", cwd: "/repo", additionalDirectories: dirs, mcpServers: servers })
+    const loadResult = v1LoadSessionRequest({ sessionId: "s1", cwd: "/repo", additionalDirectories: dirs, mcpServers: servers })
+    expect(newResult.mcpServers).not.toBe(servers)
+    expect(resumeResult.params.mcpServers).not.toBe(servers)
+    expect(loadResult.params.mcpServers).not.toBe(servers)
+    expect(newResult.mcpServers).not.toBe(resumeResult.params.mcpServers)
+    expect(resumeResult.params.mcpServers).not.toBe(loadResult.params.mcpServers)
+    expect(newResult.mcpServers).not.toBe(loadResult.params.mcpServers)
+    expect(newResult.additionalDirectories).not.toBe(dirs)
+    expect(resumeResult.params.additionalDirectories).not.toBe(dirs)
+
+    servers.reverse()
+    servers.pop()
+    dirs.reverse()
+    dirs.push("/mutated")
+
+    const expectedServers = [
+      { name: "first", command: "bun", args: ["run"] },
+      { type: "sse" as const, name: "second", url: "https://example.test/sse" },
+      { type: "http" as const, name: "third", url: "https://example.test/mcp" },
+    ]
+    expect(newResult.mcpServers).toEqual(expectedServers)
+    expect(resumeResult.params.mcpServers).toEqual(expectedServers)
+    expect(loadResult.params.mcpServers).toEqual(expectedServers)
+    expect(newResult.additionalDirectories).toEqual(["/first-extra", "/second-extra"])
+    expect(resumeResult.params.additionalDirectories).toEqual(["/first-extra", "/second-extra"])
+    expect(Object.hasOwn(loadResult.params, "additionalDirectories")).toBe(false)
   })
 
   test("maps a canonical mode write to session/set_mode and keeps other config writes on set_config_option", () => {

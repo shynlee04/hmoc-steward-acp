@@ -450,6 +450,7 @@ interface WireFrame {
       readonly clientCapabilities?: {
         readonly fs?: { readonly readTextFile?: boolean; readonly writeTextFile?: boolean }
         readonly terminal?: boolean
+        readonly session?: { readonly configOptions?: { readonly boolean?: Record<string, never> } }
       }
     }
   }
@@ -541,6 +542,7 @@ describe("NBR-08 prepared engine launch and evidenced fs capability takeover (RE
     expect(readInitializeCaps(log)).toEqual({
       fs: { readTextFile: true, writeTextFile: true },
       terminal: false,
+      session: { configOptions: { boolean: {} } },
     })
   })
 
@@ -693,6 +695,7 @@ describe("NBR-08 prepared engine launch and evidenced fs capability takeover (RE
     expect(readInitializeCaps(log)).toEqual({
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
+      session: { configOptions: { boolean: {} } },
     })
   })
 

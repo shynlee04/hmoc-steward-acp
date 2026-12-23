@@ -171,50 +171,6 @@ export const sanitizeObservationSnapshotNamed = (named: AcpJsonObject): AcpJsonO
   return out
 }
 
-// Persisted provenance keeps a body's identity and measure, never the body.
-export const compactDiffBlock = (block: AcpJson): AcpJson => {
-  if (block === null || typeof block !== "object" || Array.isArray(block) || block.type !== "diff") return block
-  const { oldText, newText, ...rest } = block
-  return {
-    ...rest,
-    ...(typeof rest.path === "string" ? { path: sanitizeUrlsInText(rest.path) } : {}),
-    ...(typeof newText === "string" ? { newLines: newText.split("\n").length } : {}),
-    ...(typeof oldText === "string" ? { oldLines: oldText.split("\n").length } : {}),
-  }
-}
-
-export const compactBlock = (block: AcpJson): AcpJson => {
-  if (block === null || typeof block !== "object" || Array.isArray(block)) return block
-  if (block.type === "diff") return compactDiffBlock(block)
-  if (block.type === "resource") {
-    return {
-      type: "resource",
-      ...(typeof block.uri === "string" ? { uri: sanitizeUrlsInText(block.uri) } : {}),
-      ...(typeof block.name === "string" ? { name: sanitizeUrlsInText(block.name) } : {}),
-      ...(typeof block.mimeType === "string" ? { mimeType: block.mimeType } : {}),
-      ...(typeof block.text === "string" ? { textChars: block.text.length } : {}),
-    }
-  }
-  if (block.type === "image") {
-    return {
-      type: "image",
-      ...(typeof block.mimeType === "string" ? { mimeType: block.mimeType } : {}),
-      ...(typeof block.uri === "string" ? { uri: sanitizeUrlsInText(block.uri) } : {}),
-      ...(typeof block.dataBytes === "number" ? { dataBytes: block.dataBytes } : {}),
-    }
-  }
-  if (block.type === "terminal") {
-    return {
-      type: "terminal",
-      ...(typeof block.terminalId === "string" ? { terminalId: block.terminalId } : {}),
-    }
-  }
-  return {
-    ...(typeof block.type === "string" ? { type: block.type } : {}),
-    ...(block.type === "text" && typeof block.text === "string" ? { textChars: block.text.length } : {}),
-  }
-}
-
 const bodyChars = (value: AcpJson): number =>
   typeof value === "string" ? value.length : JSON.stringify(value).length
 
@@ -474,4 +430,26 @@ export const nativeToolInput = (
     return { name: "subagent", input: adapted }
   }
   return { name: observationTool, input: genericObservationInput(name, data, facts, diffs) }
+}
+
+// Synthesizes a concise factual completion line when a completed edit/write/patch
+// tool carries empty `outputBlocks` and `rawOutput` so tool `state.content` is never blank.
+export const synthesizeEmptyObservationOutput = (
+  toolName: string,
+  observationTool: string,
+  data: AcpJsonObject,
+  facts: ForeignToolFacts,
+  diffs: readonly AcpJson[],
+): string => {
+  const paths = [...new Set([
+    ...(facts.path !== undefined && facts.path.trim() !== "" ? [sanitizeUrlsInText(facts.path.trim())] : []),
+    ...diffs.map(parseObservationDiff).flatMap((d) => (d === undefined ? [] : [sanitizeUrlsInText(d.path)])),
+  ])]
+  const target = paths.length === 0 ? undefined : paths.length === 1 ? paths[0]! : `${paths[0]!} (+${paths.length - 1} more)`
+  if (toolName === "edit" || (toolName === observationTool && (data.kind === "edit" || (facts.editHunkCount ?? 0) > 1))) {
+    return target === undefined ? "Edited file" : `Edited ${target}`
+  }
+  if (toolName === "write") return target === undefined ? "Wrote file" : `Wrote ${target}`
+  if (toolName === "patch") return target === undefined ? "Applied patch" : `Applied patch to ${target}`
+  return ""
 }

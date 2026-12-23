@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { readFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { z } from "zod"
 import plugin from "../index"
@@ -12,6 +15,8 @@ import {
   admitServerHost,
 } from "../src/host-compatibility"
 import type { RequiredHostContract } from "../src/host-compatibility"
+import { classifyOpenCodeHostVersion } from "../src/host-detect-fold.mjs"
+import { INSTALLER_TIMEOUT_MS } from "./support/timeouts"
 import {
   admitHostDouble,
   deleteHostContextPath,
@@ -164,10 +169,12 @@ describe("REL-24 host admission — capability-only, version is diagnostic metad
         "devin",
         "github-copilot-acp",
       ])
-      expect(host.tools.size).toBe(0)
+      expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
+      expect([...host.skills.keys()]).toEqual(["hmoc-steward-acp-onboarding"])
+      expect([...host.commands.keys()]).toEqual(["acp-doctor"])
       expect([...host.rpcRegistrations.keys()]).toEqual(["hmoc-steward.providers"])
     }
-  })
+  }, INSTALLER_TIMEOUT_MS)
 
   test("admission reports the trimmed app.version or unknown when absent", () => {
     const host = pluginHostDouble({ directory: process.cwd() })
@@ -183,7 +190,7 @@ describe("REL-24 host admission — capability-only, version is diagnostic metad
       setHostAppVersion(host.context, version)
       expect(admitServerHost(host.context)).toEqual({ kind: "admitted", version: observed })
     }
-  })
+  }, INSTALLER_TIMEOUT_MS)
 })
 
 describe("REL-24 host admission — required contracts", () => {
@@ -210,7 +217,7 @@ describe("REL-24 host admission — required contracts", () => {
 
   test("the mutation matrix covers the exported required-contract union", () => {
     expect(Object.keys(missingPaths).sort()).toEqual(REQUIRED_SERVER_CONTRACTS.map((required) => required.contract).sort())
-  })
+  }, INSTALLER_TIMEOUT_MS)
 
   test("a host without skill, command or RPC registration still serves native providers", async () => {
     const host = await boot({}, (ctx) => {
@@ -225,16 +232,37 @@ describe("REL-24 host admission — required contracts", () => {
       "devin",
       "github-copilot-acp",
     ])
-    expect(host.tools.size).toBe(0)
+    expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
+    expect(host.skills.size).toBe(0)
+    expect(host.commands.size).toBe(0)
     expect(host.rpcRegistrations.size).toBe(0)
-  })
+  }, INSTALLER_TIMEOUT_MS)
+
+  test("a minimal host without tool.transform, skill.transform, or command.transform degrades with zero onboarding surfaces and all 5 providers registered", async () => {
+    const host = await boot({}, (ctx) => {
+      expect(deleteHostContextPath(ctx, "tool.transform")).toBe(true)
+      expect(deleteHostContextPath(ctx, "skill.transform")).toBe(true)
+      expect(deleteHostContextPath(ctx, "command.transform")).toBe(true)
+    })
+    expect([...host.providers.keys()].sort()).toEqual([
+      "antigravity",
+      "claude-acp",
+      "cursor",
+      "devin",
+      "github-copilot-acp",
+    ])
+    expect(host.languages.size).toBe(5)
+    expect(host.tools.size).toBe(0)
+    expect(host.skills.size).toBe(0)
+    expect(host.commands.size).toBe(0)
+  }, INSTALLER_TIMEOUT_MS)
 
   for (const { contract } of REQUIRED_SERVER_CONTRACTS) {
     test(`missing ${contract} refuses with one typed diagnostic and zero registrations`, async () => {
       await expectRefused((ctx) => {
         expect(deleteHostContextPath(ctx, missingPaths[contract])).toBe(true)
       }, contract, "2.4.2")
-    })
+    }, INSTALLER_TIMEOUT_MS)
   }
 
   test("incomplete hosts report the exact missing function plus observed or unknown version before any registration", async () => {
@@ -251,7 +279,7 @@ describe("REL-24 host admission — required contracts", () => {
         expect(deleteHostContextPath(ctx, row.path)).toBe(true)
       }, row.contract, row.observed)
     }
-  })
+  }, INSTALLER_TIMEOUT_MS)
 
   test("missing optional worktree does not refuse the server path", async () => {
     const host = await boot({ worktreeAbsent: true })
@@ -263,9 +291,11 @@ describe("REL-24 host admission — required contracts", () => {
       "devin",
       "github-copilot-acp",
     ])
-    expect(host.tools.size).toBe(0)
+    expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
+    expect([...host.skills.keys()]).toEqual(["hmoc-steward-acp-onboarding"])
+    expect([...host.commands.keys()]).toEqual(["acp-doctor"])
     expect([...host.rpcRegistrations.keys()]).toEqual(["hmoc-steward.providers"])
-  })
+  }, INSTALLER_TIMEOUT_MS)
 
   test("storage.scan is optional for native provider and hook registration", async () => {
     const host = await boot({}, (ctx) => {
@@ -279,10 +309,12 @@ describe("REL-24 host admission — required contracts", () => {
       "devin",
       "github-copilot-acp",
     ])
-    expect(host.tools.size).toBe(0)
+    expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
+    expect([...host.skills.keys()]).toEqual(["hmoc-steward-acp-onboarding"])
+    expect([...host.commands.keys()]).toEqual(["acp-doctor"])
     expect([...host.rpcRegistrations.keys()]).toEqual(["hmoc-steward.providers"])
     expect(host.languages.size).toBe(5)
-  })
+  }, INSTALLER_TIMEOUT_MS)
 })
 
 describe("REL-24 fixture stubs — recorded calls, provider replay and disposal", () => {
@@ -309,7 +341,7 @@ describe("REL-24 fixture stubs — recorded calls, provider replay and disposal"
     const afterDispose = hostDoubleProviderRows(ctx)
     expect([...afterDispose.keys()]).toEqual(["seeded"])
     expect(afterDispose.get("seeded")?.models.has("seed-model")).toBe(true)
-  })
+  }, INSTALLER_TIMEOUT_MS)
 
   test("a throwing transform commits nothing and leaves the previous provider view intact", async () => {
     const ctx = bareHost()
@@ -330,7 +362,7 @@ describe("REL-24 fixture stubs — recorded calls, provider replay and disposal"
     expect([...hostDoubleProviderRows(ctx).keys()]).toEqual(["stable"])
     await disposableAt(registration)()
     expect(hostDoubleProviderRows(ctx).size).toBe(0)
-  })
+  }, INSTALLER_TIMEOUT_MS)
 
   test("hook, create, prompt and permission stubs record calls without inventing events", async () => {
     const ctx = bareHost()
@@ -369,11 +401,11 @@ describe("REL-24 fixture stubs — recorded calls, provider replay and disposal"
     expect(calls.permissionAsserts).toEqual([{ action: "read", resource: "README.md" }])
     expect(calls.permissionReplies).toEqual([{ requestID: "perm_1", decision: "reject" }])
     expect(calls.rpc).toEqual([])
-  })
+  }, INSTALLER_TIMEOUT_MS)
 })
 
 describe("REL-24 declared install interval — installer and package peers", () => {
-  test("package peers and installer bounds agree on their declared install interval", () => {
+  test("package peers, shared classifier boundaries, and actual installer agree on their declared install interval with zero duplicate constants", () => {
     const packageSchema = z.object({
       dependencies: z.record(z.string(), z.string()),
       peerDependencies: z.record(z.string(), z.string()),
@@ -383,12 +415,73 @@ describe("REL-24 declared install interval — installer and package peers", () 
     expect(pkg.peerDependencies["@opencode/theme"]).toBeUndefined()
     expect(pkg.dependencies["@opencode/client"]).toBe(HOST_VERSION_RANGE)
 
-    const installer = readFileSync(fileURLToPath(new URL("../bin/hmoc-steward-acp.mjs", import.meta.url)), "utf8")
-    const min = installer.match(/HOST_MIN_VERSION = \{ major: (\d+), minor: (\d+), patch: (\d+) \}/)
-    const max = installer.match(/HOST_MAX_MAJOR_EXCLUSIVE = (\d+)/)
-    expect(min).not.toBeNull()
-    expect(max).not.toBeNull()
-    expect(`${min![1]}.${min![2]}.${min![3]}`).toBe(HOST_MIN_VERSION)
-    expect(Number(max![1])).toBe(HOST_MAX_MAJOR_EXCLUSIVE)
-  })
+    const minParts = HOST_MIN_VERSION.split(".").map(Number)
+    const [minMajor, minMinor, minPatch] = [minParts[0]!, minParts[1]!, minParts[2]!]
+    const belowFloor = `${minMajor}.${minMinor}.${minPatch - 1}`
+    const floorPrerelease = `${HOST_MIN_VERSION}-rc.1`
+    const floorHexPrerelease = `${HOST_MIN_VERSION}-0a1b2c3`
+    const maxMinorHigh = `${HOST_MAX_MAJOR_EXCLUSIVE - 1}.99.99`
+    const nextMajorPre = `${HOST_MAX_MAJOR_EXCLUSIVE}.0.0-rc.1`
+    const nextMajor = `${HOST_MAX_MAJOR_EXCLUSIVE}.0.0`
+
+    for (const rejected of [belowFloor, floorPrerelease, floorHexPrerelease, nextMajorPre, nextMajor, "not-a-version", ""]) {
+      expect(classifyOpenCodeHostVersion(rejected), rejected).toMatchObject({
+        supported: false,
+        status: "unsupported",
+        verdict: "mismatch",
+        range: HOST_VERSION_RANGE,
+      })
+    }
+    for (const admitted of [HOST_MIN_VERSION, `opencode v${HOST_MIN_VERSION}`, `${HOST_MIN_VERSION}+build.1`]) {
+      expect(classifyOpenCodeHostVersion(admitted), admitted).toMatchObject({
+        supported: true,
+        status: "supported",
+        verdict: "consistent",
+        range: HOST_VERSION_RANGE,
+      })
+    }
+    expect(classifyOpenCodeHostVersion(maxMinorHigh)).toMatchObject({
+      supported: true,
+      status: "supported",
+      verdict: "newer",
+      range: HOST_VERSION_RANGE,
+    })
+
+    const installerPath = fileURLToPath(new URL("../bin/hmoc-steward-acp.mjs", import.meta.url))
+    const installer = readFileSync(installerPath, "utf8")
+    expect(installer).toContain('from "../src/host-detect-fold.mjs"')
+    expect(installer).toContain("classifyOpenCodeHostVersion(")
+    expect(installer).not.toMatch(/(?:const|let|var|function)\s+(?:HOST_MIN_VERSION|HOST_MAX_MAJOR_EXCLUSIVE|HOST_VERSION_RANGE|classifyOpenCodeHostVersion)\b/)
+
+    const root = mkdtempSync(join(tmpdir(), "rel24-bounds-"))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }))
+    const bin = join(root, "bin")
+    const home = join(root, "home")
+    const xdgConfig = join(root, "xdg-config")
+    const xdgData = join(root, "xdg-data")
+    const project = join(root, "project")
+    for (const d of [bin, home, xdgConfig, xdgData, project]) mkdirSync(d, { recursive: true })
+    const writeExe = (name: string, body: string) => {
+      const target = join(bin, name)
+      writeFileSync(target, body, { mode: 0o755 })
+      chmodSync(target, 0o755)
+    }
+    writeExe("devin", '#!/bin/sh\necho "devin 3000.17.27"\n')
+    const env = { PATH: `${bin}:/usr/bin:/bin`, HOME: home, XDG_CONFIG_HOME: xdgConfig, XDG_DATA_HOME: xdgData }
+    const runCheck = (banner: string) => {
+      writeExe("opencode", `#!/bin/sh\necho "${banner}"\n`)
+      return spawnSync(process.execPath, [installerPath, "--check", "--project", project], { env, encoding: "utf8" })
+    }
+
+    for (const bad of [belowFloor, floorPrerelease, floorHexPrerelease, nextMajorPre, nextMajor]) {
+      expect(runCheck(bad).status, bad).toBe(1)
+    }
+    const floorRun = runCheck(`opencode v${HOST_MIN_VERSION}`)
+    expect(floorRun.status, floorRun.stderr).toBe(0)
+    expect(floorRun.stdout).toContain(`detected=${HOST_MIN_VERSION} status=supported verdict=consistent (within ${HOST_VERSION_RANGE}`)
+    const newerRun = runCheck(`opencode v${maxMinorHigh}`)
+    expect(newerRun.status, newerRun.stderr).toBe(0)
+    expect(newerRun.stderr).toContain("verdict=newer")
+    expect(newerRun.stdout).toContain(`detected=${maxMinorHigh} status=supported verdict=newer (within ${HOST_VERSION_RANGE}`)
+  }, INSTALLER_TIMEOUT_MS)
 })

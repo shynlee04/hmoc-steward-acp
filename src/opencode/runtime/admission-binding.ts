@@ -3,6 +3,7 @@ import { settingsRefusalMessage } from "../../continuation-provenance"
 import { isDeliverableKind, readConsumedStamp } from "../native-inputs"
 import type { NativeSessionParentage } from "../../core/permission-policy"
 import type { OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
+import { isForeignSessionTainted } from "./admission-abort"
 import { bindingKeyFor, readSessionBindingDocument, BINDING_PREFIX } from "./binding-format"
 import { settlementObserved, reconcileAmbiguous, reconcilePauseMessage } from "./binding-recovery"
 import { evictForeignBinding } from "./foreign-subagents"
@@ -153,6 +154,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
       const accountSwitched = !foreignHarness &&
         activeAuthAccountId !== undefined &&
         (owned.accountId ?? "default") !== activeAuthAccountId
+      const taintedSession = !foreignHarness && isForeignSessionTainted(runtime, childSessionID, owned.foreignSessionID)
       if (accountSwitched) {
         const bypassReason =
           owned.creationRefusal !== undefined || owned.creationAdmission === "pending"
@@ -177,7 +179,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
       // continuation (no attach, no prompt, no mediating read). Continuity: a
       // harness switch is independent of the old harness's init state, so
       // those marks cannot block the new trajectory.
-      if (!foreignHarness && !accountSwitched && bound.creationRefusal !== undefined) {
+      if (!foreignHarness && !accountSwitched && !taintedSession && bound.creationRefusal !== undefined) {
         release()
         journal(runtime, { event: "paused", reason: "creation-admission-failed", session: childSessionID, foreignSession: bound.foreignSessionID, refusal: bound.creationRefusal })
         return stoppedError(new Error(`native delegation: session binding for ${childSessionID} is bound to foreign session ${bound.foreignSessionID} whose creation admission failed — paused with no foreign effects (${bound.creationRefusal})`))
@@ -187,12 +189,12 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
       // It pauses with zero foreign effects on the same driver and
       // across cold restart, and is never read as an admitted
       // continuation (F1).
-      if (!foreignHarness && !accountSwitched && bound.creationAdmission === "pending") {
+      if (!foreignHarness && !accountSwitched && !taintedSession && bound.creationAdmission === "pending") {
         release()
         journal(runtime, { event: "paused", reason: "creation-admission-pending", session: childSessionID, foreignSession: bound.foreignSessionID })
         return stoppedError(new Error(`native delegation: session binding for ${childSessionID} is bound to foreign session ${bound.foreignSessionID} whose creation admission never completed — paused with no foreign effects`))
       }
-      if (!foreignHarness) {
+      if (!foreignHarness && !taintedSession) {
         const owner = runtime.foreignToChild.getFor(bound.accountId, bound.foreignSessionID)
         if (owner !== undefined && owner !== childSessionID) {
           release()
@@ -205,7 +207,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
       // No account-switch bypass here: an unacknowledged turn reconciles
       // under the bound account first (its mount threads the old account);
       // only a settled/healed turn reaches the switch planner's rotation.
-      if (!foreignHarness && bound.turn > 0 && !settlementObserved(owned)) {
+      if (!foreignHarness && !taintedSession && bound.turn > 0 && !settlementObserved(owned)) {
         // Sent-not-acknowledged: the foreign side may already hold this
         // turn. A witnessed settlement heals its lost receipt first; the
         // rest enforce permission admission BEFORE any engine spawn or
@@ -246,7 +248,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
                   childSessionID,
                   admitted.scope,
                   targetBound.scopePolicy,
-                  admitted.assertedMode,
+                  admitted.permissionSelection.mode,
                   admitted.scopedCoverage,
                   parentage.kind,
                 )
@@ -280,7 +282,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
           )
         }
       }
-      if (bound !== undefined && !foreignHarness && !accountSwitched && bound.turn > 0 && bound.consumedInputs === undefined) {
+      if (bound !== undefined && !foreignHarness && !accountSwitched && !taintedSession && bound.turn > 0 && bound.consumedInputs === undefined) {
         // A pre-amendment delivered binding cannot reconstruct its consumed
         // set — delivered and merely-present inputs are indistinguishable
         // in the replay. Pause visibly; never bulk-replay history, never

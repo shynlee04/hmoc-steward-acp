@@ -508,7 +508,7 @@ describe("ACP-V2-29 A-1: Live account-switch rotation & per-(cwd, accountId) eng
               sessionUpdate: "agent_message_chunk",
               content: { type: "text", text: `ok:${tag}` },
             }, {})
-            input.events.onUpdate?.(sessionId, { sessionUpdate: "usage_update", used: 500, size: 30_000 }, {})
+            input.events.onUpdate?.(sessionId, { sessionUpdate: "usage_update", used: tag === "acct_a" ? 500 : 700, size: 30_000 }, {})
             return { stopReason: "end_turn", text: `ok:${tag}`, thoughts: "" }
           },
           cancel: async () => {},
@@ -565,7 +565,12 @@ describe("ACP-V2-29 A-1: Live account-switch rotation & per-(cwd, accountId) eng
       expect.objectContaining({ childSessionID: "ses_pool_a", accountId: "acct_a", authEpoch: switched.authEpoch - 1, contextLimit: { model: "swe-2", tokens: 30_000 } }),
     ])
     expect(publications).toEqual(new Set(["acct_b", "acct_a"]))
-    expect(partsA.find((part) => part.type === "finish")?.usage.inputTokens.total).toBeUndefined()
+    expect(partsA.find((part) => part.type === "finish")?.usage.inputTokens).toEqual({
+      total: 500, noCache: 500, cacheRead: undefined, cacheWrite: undefined,
+    })
+    expect(partsB.find((part) => part.type === "finish")?.usage.inputTokens).toEqual({
+      total: 700, noCache: 700, cacheRead: undefined, cacheWrite: undefined,
+    })
 
     expect(spawnedKeys).toEqual(["acct_a", "acct_b"])
     await driver.close()

@@ -1,0 +1,144 @@
+name: nightly-upstream-alignment
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: hmoc-nightly-upstream-alignment
+  cancel-in-progress: false
+
+# Public-repo nightly upstream alignment tracker ($0 private Actions spend).
+# Scheduled runs execute only on shynlee04/hmoc-steward-acp (free ubuntu-latest
+# minutes); manual workflow_dispatch stays available everywhere. Never mutates
+# `main`, never publishes, and never spams duplicate issues: opens or updates
+# ONE deduplicated [Upstream Alignment] tracking issue only when a true
+# compatibility conflict (major bump, unsupported host range, or missing
+# contract) is detected. Uses only github.token and zero third-party secret env usage.
+# Every GitHub expression stays outside `run:` blocks.
+jobs:
+  check-upstream:
+    if: github.repository == 'shynlee04/hmoc-steward-acp' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: install dependencies
+        shell: bash
+        run: bun install --frozen-lockfile
+      - name: check upstream versions and docs drift
+        id: upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          json_path="$RUNNER_TEMP/upstream-drift.json"
+          md_path="$RUNNER_TEMP/upstream-drift.md"
+          status=0
+          bun scripts/check-upstream-versions.ts --json --check-docs > "$json_path" || status=$?
+          if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+            echo "check-upstream-versions failed with unexpected exit code $status" >&2
+            exit "$status"
+          fi
+          bun -e '
+            import { readFileSync, writeFileSync } from "node:fs"
+            import { formatMarkdownReport } from "./scripts/check-upstream-versions.ts"
+            const report = JSON.parse(readFileSync(process.argv[1], "utf8"))
+            writeFileSync(process.argv[2], formatMarkdownReport(report), "utf8")
+          ' "$json_path" "$md_path"
+          cat "$md_path" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$status" -eq 2 ]; then
+            echo "has_true_conflict=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_true_conflict=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: upload upstream drift report artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstream-alignment-report
+          path: |
+            ${{ runner.temp }}/upstream-drift.json
+            ${{ runner.temp }}/upstream-drift.md
+      - name: open or update deduplicated true-conflict tracking issue
+        if: steps.upstream.outputs.has_true_conflict == 'true'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0
+        env:
+          REPORT_JSON_PATH: ${{ runner.temp }}/upstream-drift.json
+          REPORT_MD_PATH: ${{ runner.temp }}/upstream-drift.md
+        with:
+          script: |
+            const fs = require("node:fs")
+            const reportJsonPath = process.env.REPORT_JSON_PATH
+            const reportMdPath = process.env.REPORT_MD_PATH
+            if (!reportJsonPath || !reportMdPath) return
+
+            const report = JSON.parse(fs.readFileSync(reportJsonPath, "utf8"))
+            if (report.status !== "true-conflict") return
+
+            const conflicts = Array.isArray(report.items)
+              ? report.items.filter((item) => item.status === "true-conflict")
+              : []
+            if (conflicts.length === 0) return
+
+            const marker = "<!-- hmoc-nightly-upstream-alignment -->"
+            const issueTitle = "[Upstream Alignment] True compatibility conflict detected"
+            const legacyTitle = "[Upstream Compat Drift] True compatibility conflict detected"
+            const markdown = fs.readFileSync(reportMdPath, "utf8").trim()
+            const conflictSummary = conflicts
+              .map((item) => `- **${item.label}**: pinned \`${item.pinnedVersion ?? "none"}\` -> upstream \`${item.upstreamVersion ?? "unavailable"}\` (${item.reason})`)
+              .join("\n")
+
+            const issueBody = [
+              "> *This report was generated automatically by the nightly upstream alignment workflow.*",
+              "",
+              "The nightly upstream alignment check detected one or more **true compatibility conflicts** requiring maintainer evaluation (no pins or branches were modified automatically):",
+              "",
+              conflictSummary,
+              "",
+              markdown,
+              "",
+              marker,
+            ].join("\n")
+
+            const owner = context.repo.owner
+            const repo = context.repo.repo
+            const openIssues = await github.rest.issues.listForRepo({
+              owner,
+              repo,
+              state: "open",
+              labels: "compat-drift",
+              per_page: 50,
+            })
+
+            const existing = openIssues.data.find(
+              (issue) =>
+                !issue.pull_request &&
+                ((typeof issue.body === "string" && issue.body.includes(marker)) ||
+                  issue.title === issueTitle ||
+                  issue.title === legacyTitle),
+            )
+
+            if (existing) {
+              await github.rest.issues.update({
+                owner,
+                repo,
+                issue_number: existing.number,
+                body: issueBody,
+              })
+            } else {
+              await github.rest.issues.create({
+                owner,
+                repo,
+                title: issueTitle,
+                body: issueBody,
+                labels: ["compat-drift", "needs-triage"],
+              })
+            }

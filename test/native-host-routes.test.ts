@@ -974,7 +974,6 @@ describe.skipIf(!DRIVE)(`MH-73 installed OpenCode ${hostVersion} native host rou
            FAKE_ACP_LOG: wire,
            FAKE_ACP_TRANSCRIPT: join(createdRunDir, "foreign-sessions.json"),
            FAKE_ACP_STAGE_MS: "120",
-          FAKE_ACP_NATIVE_POLICY: "1",
           FAKE_ACP_MODEL_THINKING: AGY_1_4_3_MODEL_THINKING,
           AGY_ACP_BIN: wrapper,
           MH73_LOOPBACK_LOG: loopbackLog,

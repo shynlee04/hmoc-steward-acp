@@ -4,9 +4,10 @@
 // the profile objects they are handed. A profile is data plus small
 // adapters; shared driver logic never moves in here.
 import {
-  HARNESS_PERMISSION_METADATA,
-  harnessPermissionMetadataFor,
+  ACP_SESSION_MODE_URI_PREFIX,
+  INTERACTIVE_ASK_CLASSES,
   permissionModesFor,
+  type HarnessPermissionMetadata,
   type HarnessPermissionsFacetConfig,
 } from "./core/harness-permission-config"
 import { modeCandidateList, resolveAdvertisedMode } from "./core/mode-policy"
@@ -39,45 +40,59 @@ export interface HarnessCopy {
   readonly agentDescription: string
 }
 
-export interface HarnessProfile {
-  readonly id: string
-  // REQ-HARN-33: the canonical OpenCode Provider ID is the Harness id itself
-  // (`devin`, `antigravity`, …). Declared as plain data: the coordinated
-  // cutover moved every profile together, and no shared module may re-spell a
-  // Harness's namespace.
-  readonly provider: string
-  // Historical Provider IDs this profile still resolves for stored bytes
-  // (ADR-012 alias amendment). Each is published as an enabled canonical alias
-  // whose model rows are deprecated, so persisted `<id>-native/...` refs keep
-  // reaching the canonical driver while every picker omits the rows. Never a
-  // second active namespace: no new Steward-owned selection is admitted on
-  // one. Optional so synthetic test profiles stay complete without it.
-  readonly historicalProviders?: readonly string[]
-  readonly sentinelModel: string
-  readonly internalAgent: string
-  readonly badge: string
-  readonly options: HarnessOptionKeys
-  readonly launch: LaunchSpec
-  readonly dialect: WireDialect
-  readonly delegatedMode: string
-  // Ordered candidate vendor mode IDs (bare slugs or full ACP mode URIs) for
-  // delegated execution, interactive asking, and read-only planning.
-  readonly delegatedModes?: readonly string[]
-  // REQ-NDEL-06 2026-11-12: the advertised vendor mode under which each
-  // foreign edit raises `session/request_permission`, asserted when the
-  // Role agent's effective `edit` rule is `ask`. Declared only where the
-  // vendor mode catalog evidences such a mode; absent refuses `edit: ask`.
-  readonly askingMode?: string
-  readonly askingModes?: readonly string[]
-  // ADR-014 (ADR-C): the advertised vendor read-only/planning mode ID,
-  // admitted as pre-action `edit` coverage (`vendor-plan-mode`) only after
-  // two-stage proof (profile declaration + live `availableModeIds` check)
-  // paired with `session/request_permission` mediation.
-  readonly planMode?: string
-  readonly planModes?: readonly string[]
-  // First-class ACP `category: "permissions"` config option (e.g. Copilot
-  // `allow_all`) whose `askingValue` enforces interactive ask mediation.
-  readonly permissionsFacet?: HarnessPermissionsFacetConfig
+export const DEFAULT_HARNESS_OUTPUT_LIMIT = 16_384
+
+export const ACTIVE_HARNESS_IDS = [
+  "devin",
+  "antigravity",
+  "claude-acp",
+  "cursor",
+  "github-copilot",
+] as const
+
+export type ActiveHarnessId = (typeof ACTIVE_HARNESS_IDS)[number]
+
+const ACTIVE_HARNESS_PROVIDERS = {
+  devin: "devin",
+  antigravity: "antigravity",
+  "claude-acp": "claude-acp",
+  cursor: "cursor",
+  "github-copilot": "github-copilot-acp",
+} as const satisfies Readonly<Record<ActiveHarnessId, string>>
+
+type ActiveProviderId<H extends ActiveHarnessId> = (typeof ACTIVE_HARNESS_PROVIDERS)[H]
+
+type BuiltinHarnessProfileMap = {
+  readonly [H in ActiveHarnessId]: HarnessProfile & {
+    readonly id: H
+    readonly provider: ActiveProviderId<H>
+  }
+}
+
+type BuiltinHarnessProfile = BuiltinHarnessProfileMap[ActiveHarnessId]
+
+type OptionalKeys<T extends object> = {
+  [K in keyof T]-?: Record<never, never> extends Pick<T, K> ? K : never
+}[keyof T]
+
+// Built-in profile exhaustiveness helper: every optional key of `T` must be
+// supplied with a non-undefined value or explicitly named in `Omitted`
+// (forbidding defined values via `?: never`; under `exactOptionalPropertyTypes:
+// false`, absent own keys for omitted fields are enforced by the AST and
+// runtime `Object.hasOwn` guards in `test/locality-boundaries.test.ts`).
+type ExhaustiveOptionalDecisions<
+  T extends object,
+  Omitted extends OptionalKeys<T> = never,
+> = Required<Omit<T, Omitted>> & {
+  readonly [K in Omitted]?: never
+}
+
+type BuiltinMcpBridgeDecision<Omitted extends OptionalKeys<HarnessCapabilityDecisions>> =
+  "mcpBridge" extends Omitted
+    ? { readonly mcpBridge?: never }
+    : { readonly mcpBridge: Required<NonNullable<HarnessCapabilityDecisions["mcpBridge"]>> }
+
+export interface HarnessCapabilityDecisions {
   // REQ-HM-08 (MH-87): this Harness decides and executes its own tools, and
   // the selected executable's own permission policy governs a new
   // conversation. Undeclared keeps the legacy delegated-mode assertion for a
@@ -130,6 +145,74 @@ export interface HarnessProfile {
   // carries it (e.g., quarantined or opt-in harnesses — no auto-enable).
   // Undeclared means every registered id keeps its default-rank seat.
   readonly defaultRank?: boolean
+  // ADR-20A: conservative `ModelInfo.limit.output` default used when a projected
+  // model is enabled and no observed wire/catalog output limit is present.
+  // `limit.context` remains strictly evidence-backed (`0` when unobserved).
+  readonly defaultOutputLimit?: number
+  readonly clientFsTakeover?: ClientFsTakeoverQualification
+  // ADR-021: profile-owned per-tool `_meta` attached to every tool advertised
+  // by Steward's loopback MCP bridge (`tools/list`), keeping vendor eager-load
+  // hints strictly inside harness profiles and out of `src/opencode/mcp-bridge/**`.
+  readonly mcpBridge?: {
+    readonly toolMeta?: Readonly<Record<string, unknown>>
+  }
+}
+
+export type BuiltinHarnessProfileDeclaration<
+  H extends ActiveHarnessId,
+  OmittedCapabilities extends OptionalKeys<HarnessCapabilityDecisions> = never,
+  OmittedSupplyChain extends OptionalKeys<HarnessSupplyChainPolicy> = never,
+> = Omit<
+  HarnessProfile,
+  "id" | "provider" | "permissionMetadata" | keyof HarnessCapabilityDecisions | "supplyChain"
+> & {
+  readonly id: H
+  readonly provider: ActiveProviderId<H>
+  readonly permissionMetadata: HarnessPermissionMetadata
+  readonly supplyChain: ExhaustiveOptionalDecisions<HarnessSupplyChainPolicy, OmittedSupplyChain>
+} & Omit<ExhaustiveOptionalDecisions<HarnessCapabilityDecisions, OmittedCapabilities>, "mcpBridge"> &
+  BuiltinMcpBridgeDecision<OmittedCapabilities>
+
+export interface HarnessProfile extends HarnessCapabilityDecisions {
+  readonly id: string
+  // REQ-HARN-33: the canonical OpenCode Provider ID is the Harness id itself
+  // (`devin`, `antigravity`, …). Declared as plain data: the coordinated
+  // cutover moved every profile together, and no shared module may re-spell a
+  // Harness's namespace.
+  readonly provider: string
+  // Historical Provider IDs this profile still resolves for stored bytes
+  // (ADR-012 alias amendment). Each is published as an enabled canonical alias
+  // whose model rows are deprecated, so persisted `<id>-native/...` refs keep
+  // reaching the canonical driver while every picker omits the rows. Never a
+  // second active namespace: no new Steward-owned selection is admitted on
+  // one. Optional so synthetic test profiles stay complete without it.
+  readonly historicalProviders?: readonly string[]
+  readonly sentinelModel: string
+  readonly internalAgent: string
+  readonly badge: string
+  readonly options: HarnessOptionKeys
+  readonly launch: LaunchSpec
+  readonly dialect: WireDialect
+  readonly delegatedMode: string
+  // Ordered candidate vendor mode IDs (bare slugs or full ACP mode URIs) for
+  // delegated execution, interactive asking, and read-only planning.
+  readonly delegatedModes?: readonly string[]
+  // REQ-NDEL-06 2026-11-12: the advertised vendor mode under which each
+  // foreign edit raises `session/request_permission`, asserted when the
+  // Role agent's effective `edit` rule is `ask`. Declared only where the
+  // vendor mode catalog evidences such a mode; absent refuses `edit: ask`.
+  readonly askingMode?: string
+  readonly askingModes?: readonly string[]
+  // ADR-014 (ADR-C): the advertised vendor read-only/planning mode ID,
+  // admitted as pre-action `edit` coverage (`vendor-plan-mode`) only after
+  // two-stage proof (profile declaration + live `availableModeIds` check)
+  // paired with `session/request_permission` mediation.
+  readonly planMode?: string
+  readonly planModes?: readonly string[]
+  // First-class ACP `category: "permissions"` config option (e.g. Copilot
+  // `allow_all`) whose `askingValue` enforces interactive ask mediation.
+  readonly permissionsFacet?: HarnessPermissionsFacetConfig
+  readonly permissionMetadata?: HarnessPermissionMetadata
   readonly observation: {
     readonly tool: string
     readonly metaKey: string
@@ -145,14 +228,6 @@ export interface HarnessProfile {
   readonly copy: HarnessCopy
   readonly configAliases?: readonly string[]
   readonly supplyChain?: HarnessSupplyChainPolicy
-  readonly clientFsTakeover?: ClientFsTakeoverQualification
-  // ADR-19A: profile-owned MCP bridge transport wait-slice budgets safely below
-  // this Harness's upstream MCP client RPC timeout. Omitted falls back to the
-  // bridge default (45s slice; 45s ceiling, widened to 120s with progressToken).
-  readonly mcpBridge?: {
-    readonly waitSliceMs?: number
-    readonly waitCeilingMs?: number
-  }
 }
 
 export interface ClientFsTakeoverQualification {
@@ -265,57 +340,112 @@ export const assertDelegatedMode = (
 }
 
 
-export type AskingPostureDerivation =
-  | {
-    readonly kind: "mode"
-    readonly mode: string
-    readonly regime: "delegated" | "asking"
-    readonly modeCandidates: readonly string[]
-    readonly permissionsFacet?: { readonly id: string; readonly value: string }
-  }
-  | { readonly kind: "refuse"; readonly reason: "edit-ask-without-asking-mode" }
-
-export const deriveAskingPosture = (input: {
-  readonly edit: "allow" | "ask" | "deny"
-  readonly askClasses: readonly string[]
-  readonly permissionMediationAvailable: boolean
-  readonly profile: Pick<
-    HarnessProfile,
-    "id" | "delegatedMode" | "delegatedModes" | "askingMode" | "askingModes" | "permissionsFacet"
-  >
-}): AskingPostureDerivation => {
-  const { edit, askClasses, permissionMediationAvailable, profile } = input
-  const meta = harnessPermissionMetadataFor(profile.id)
-  const delegatedCandidates = modeCandidateList(profile.delegatedMode, profile.delegatedModes ?? meta?.delegatedModes)
-  const needsAnyAsk = permissionMediationAvailable && askClasses.length > 0
-  const needsEditAsk = edit === "ask"
-  if (!needsAnyAsk && !needsEditAsk) {
-    return { kind: "mode", mode: profile.delegatedMode, regime: "delegated", modeCandidates: delegatedCandidates }
-  }
-  const facet = profile.permissionsFacet ?? meta?.permissionsFacet
-  if (facet !== undefined) {
-    const mode = profile.askingMode ?? profile.delegatedMode
-    const modeCandidates = modeCandidateList(mode, profile.askingModes ?? profile.delegatedModes ?? meta?.delegatedModes)
-    return {
-      kind: "mode",
-      mode,
-      regime: "asking",
-      modeCandidates,
-      permissionsFacet: { id: facet.id, value: facet.askingValue },
-    }
-  }
-  if (profile.askingMode !== undefined) {
-    const modeCandidates = modeCandidateList(profile.askingMode, profile.askingModes ?? meta?.askingModes)
-    return { kind: "mode", mode: profile.askingMode, regime: "asking", modeCandidates }
-  }
-  if (meta?.askingPosture.kind === "default-interactive") {
-    return { kind: "mode", mode: profile.delegatedMode, regime: "asking", modeCandidates: delegatedCandidates }
-  }
-  if (needsEditAsk) return { kind: "refuse", reason: "edit-ask-without-asking-mode" }
-  return { kind: "mode", mode: profile.delegatedMode, regime: "delegated", modeCandidates: delegatedCandidates }
+const liveModeLabels = (profile: Pick<HarnessProfile, "delegatedMode" | "permissionMetadata">): string => {
+  const metadata = profile.permissionMetadata
+  const readOnlyQaModes =
+    metadata?.askingPosture.kind === "none" ? (metadata.askingPosture.readOnlyQa?.modes ?? []) : []
+  const modes = [
+    metadata?.delegatedMode ?? profile.delegatedMode,
+    ...(metadata?.delegatedModes ?? []),
+    ...(metadata?.planMode === undefined ? [] : [metadata.planMode]),
+    ...(metadata?.planModes ?? []),
+  ]
+  const labels = [
+    ...modes
+      .map((mode) => mode.trim())
+      .filter((mode) => mode !== "" && !mode.toLowerCase().includes("bypass")),
+    ...readOnlyQaModes
+      .map((mode) => mode.trim())
+      .filter((mode) => mode !== "")
+      .map((mode) => `read-only ${mode}`),
+  ]
+  const unique = [...new Set(labels)]
+  if (unique.length <= 1) return unique[0] ?? profile.delegatedMode
+  if (unique.length === 2) return `${unique[0]} or ${unique[1]}`
+  return `${unique.slice(0, -1).join(", ")}, or ${unique.at(-1)}`
 }
 
-export const devinProfile: HarnessProfile = {
+export const askingRefusalMessage = (
+  profile: Pick<HarnessProfile, "id" | "delegatedMode" | "permissionMetadata">,
+  reason: "edit-ask-without-asking-mode" | "devin-acp-lacks-edit-asking-mode",
+  agent: string,
+  source: string,
+  offending: readonly string[],
+): string => reason === "devin-acp-lacks-edit-asking-mode"
+  ? `native delegation: role "${agent}" requests prompted action mediation on [${offending.join(", ")}], but ${profile.id} ACP advertises no asking/mediation mode for prompted actions — ` +
+    `refused before any foreign work, mode assertion or session/prompt rather than auto-approving prompted actions ` +
+    `(${reason}); use one of ${profile.id}'s live modes (${liveModeLabels(profile)})`
+  : `native delegation: role "${agent}" asks for edits (${source}) but ${profile.id} has no asking mode — ` +
+    `refused before any foreign work, mode assertion or session/prompt rather than auto-approving edits under ${profile.delegatedMode}`
+
+const DEVIN_PERMISSION_METADATA: HarnessPermissionMetadata = Object.freeze({
+  harnessId: "devin",
+  delegatedMode: "accept-edits",
+  delegatedModes: Object.freeze(["accept-edits", "smart", "bypass"]),
+  planMode: "plan",
+  planModes: Object.freeze(["plan"]),
+  readOnlyQaModes: Object.freeze([]),
+  autoApprovingModes: Object.freeze(["accept-edits", "smart", "bypass"]),
+  askingPosture: Object.freeze({
+    kind: "none",
+    reason: "devin-acp-lacks-edit-asking-mode",
+    readOnlyQa: Object.freeze({
+      modes: Object.freeze(["ask"]),
+      coveredDenyClasses: Object.freeze(["edit", "shell"]),
+      requiresLiveModeVerification: true,
+    }),
+  }),
+})
+
+const CLAUDE_ACP_PERMISSION_METADATA: HarnessPermissionMetadata = Object.freeze({
+  harnessId: "claude-acp",
+  delegatedMode: "default",
+  // Default first: candidates precede the primary in modeCandidateList,
+  // so "auto" here would win over the profile's declared default mode.
+  delegatedModes: Object.freeze(["default", "auto"]),
+  planMode: "plan",
+  planModes: Object.freeze(["plan"]),
+  readOnlyQaModes: Object.freeze([]),
+  autoApprovingModes: Object.freeze(["auto", "acceptEdits", "bypassPermissions"]),
+  askingPosture: Object.freeze({
+    kind: "mode",
+    askingMode: "default",
+    askingModes: Object.freeze(["default"]),
+    coveredAskClasses: INTERACTIVE_ASK_CLASSES,
+    requiresLiveModeVerification: false,
+  }),
+})
+
+const CURSOR_PERMISSION_METADATA: HarnessPermissionMetadata = Object.freeze({
+  harnessId: "cursor",
+  delegatedMode: "agent",
+  delegatedModes: Object.freeze(["agent", "default"]),
+  planMode: "plan",
+  planModes: Object.freeze(["plan"]),
+  readOnlyQaModes: Object.freeze(["ask"]),
+  autoApprovingModes: Object.freeze(["auto", "accept-edits", "yolo", "bypass"]),
+  askingPosture: Object.freeze({
+    kind: "default-interactive",
+    coveredAskClasses: INTERACTIVE_ASK_CLASSES,
+  }),
+})
+
+const GITHUB_COPILOT_PERMISSION_METADATA: HarnessPermissionMetadata = Object.freeze({
+  harnessId: "github-copilot",
+  delegatedMode: "default",
+  delegatedModes: Object.freeze([`${ACP_SESSION_MODE_URI_PREFIX}agent`, "agent", "default"]),
+  planMode: "plan",
+  planModes: Object.freeze([`${ACP_SESSION_MODE_URI_PREFIX}plan`, "plan"]),
+  readOnlyQaModes: Object.freeze([]),
+  autoApprovingModes: Object.freeze([`${ACP_SESSION_MODE_URI_PREFIX}autopilot`, "autopilot", "auto", "on"]),
+  askingPosture: Object.freeze({
+    kind: "permissions-facet",
+    facet: Object.freeze({ id: "allow_all", askingValue: "off" }),
+    coveredAskClasses: INTERACTIVE_ASK_CLASSES,
+  }),
+})
+
+export const devinProfile: BuiltinHarnessProfileMap["devin"] = {
   id: "devin",
   provider: "devin",
   historicalProviders: ["devin-native"],
@@ -348,10 +478,7 @@ export const devinProfile: HarnessProfile = {
     argv: (bin) => [bin, "acp"],
   },
   dialect: devinDialect,
-  delegatedMode: "accept-edits",
-  askingMode: "normal",
-  planMode: "plan",
-  ...permissionModesFor("devin"),
+  ...permissionModesFor(DEVIN_PERMISSION_METADATA),
   // REQ-HM-08 (MH-87): a new unrestricted conversation keeps the selected
   // executable's own permission posture (`~/.config/devin/` global plus
   // project `.devin/` granularity). Steward writes no mode unless an explicit
@@ -362,6 +489,7 @@ export const devinProfile: HarnessProfile = {
   effortOptionIds: ["thought_level", "thinking_level", "thinking"],
   effortVocabulary: Object.freeze(["low", "medium", "high", "xhigh", "max"]),
   effortSelection: "encoded-tier-ladder",
+  defaultOutputLimit: DEFAULT_HARNESS_OUTPUT_LIMIT,
   observation: { tool: "devin-observation", metaKey: "devin", permissionPrefix: "devin-" },
   pluginSignIn: true,
   accountIsolation: {
@@ -389,19 +517,28 @@ export const devinProfile: HarnessProfile = {
     signIn: "devin auth login",
     signOut: "devin auth logout",
     install: "install the Devin CLI or set DEVIN_BIN",
-    providerName: "Devin (native delegation)",
+    providerName: "Devin",
     modelName: "Devin delegate (foreign session default)",
     agentDescription:
       "Delegate a task to Devin: runs it in a native Devin ACP session (the foreign session's own default model) and streams the result back as this child session.",
   },
-}
+} satisfies BuiltinHarnessProfileDeclaration<
+  "devin",
+  | "parameterizedModelPicker"
+  | "subagentQuotaFailover"
+  | "crossAccountLoadPatterns"
+  | "defaultRank"
+  | "clientFsTakeover"
+  | "mcpBridge",
+  "autoDownloadAllowed" | "unverifiedDownloadRefusal" | "pinnedArchives" | "defaultRuntimeVariant"
+>
 
-const CLAUDE_ACP_VERSION = "0.117.1"
+const CLAUDE_ACP_VERSION = "0.118.1"
 const CLAUDE_ACP_PACKAGE = `@agentclientprotocol/claude-agent-acp@${CLAUDE_ACP_VERSION}`
 const CURSOR_ACP_VERSION = "2026.12.10"
-const COPILOT_CLI_VERSION = "1.0.125"
+const COPILOT_CLI_VERSION = "1.0.129"
 const COPILOT_CLI_PACKAGE = `@github/copilot@${COPILOT_CLI_VERSION}`
-const COPILOT_LS_PACKAGE = "@github/copilot-language-server@1.580.1"
+const COPILOT_LS_PACKAGE = "@github/copilot-language-server@1.582.0"
 
 const commandBasenameLower = (bin: string): string => (bin.split(/[\\/]/).pop() ?? "").toLowerCase()
 
@@ -440,7 +577,7 @@ const copilotArgvFor = (
   return packageRunnerArgv(bin, pkg, ["--acp"], discovered)
 }
 
-export const claudeAcpProfile: HarnessProfile = {
+export const claudeAcpProfile: BuiltinHarnessProfileMap["claude-acp"] = {
   id: "claude-acp",
   provider: "claude-acp",
   historicalProviders: ["claude-native", "claude"],
@@ -454,6 +591,7 @@ export const claudeAcpProfile: HarnessProfile = {
     precedence: "env-first",
     acpVersion: CLAUDE_ACP_VERSION,
     acpPackage: "@agentclientprotocol/claude-agent-acp",
+    bundledCliPackages: ["@anthropic-ai/claude-agent-sdk", "@anthropic-ai/claude-code"],
     defaultCommand: "claude-agent-acp",
     fallbackCommands: ["npx"],
     homeFallback: [
@@ -469,16 +607,15 @@ export const claudeAcpProfile: HarnessProfile = {
     argv: (bin, discovered) => packageRunnerArgv(bin, CLAUDE_ACP_PACKAGE, [], discovered),
   },
   dialect: claudeAcpDialect,
-  delegatedMode: "default",
-  ...permissionModesFor("claude-acp"),
-  askingMode: "default",
-  planMode: "plan",
+  ...permissionModesFor(CLAUDE_ACP_PERMISSION_METADATA),
   harnessOwnedPolicy: true,
   modelFacet: true,
   thinkingFacet: true,
   effortOptionIds: ["effort", "thought_level", "thinking"],
   effortVocabulary: ["low", "medium", "high", "xhigh", "max"],
   effortSelection: "strict-facet",
+  defaultOutputLimit: DEFAULT_HARNESS_OUTPUT_LIMIT,
+  mcpBridge: { toolMeta: { "anthropic/alwaysLoad": true } },
   observation: { tool: "claude-acp-observation", metaKey: "claude-acp", permissionPrefix: "claude-" },
   pluginSignIn: true,
   accountIsolation: {
@@ -510,33 +647,33 @@ export const claudeAcpProfile: HarnessProfile = {
     pinnedArchives: {
       "darwin-aarch64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-darwin-arm64.zip",
-        sha256: "58480d5aa55e941d2c75f8a7109e86c03fa25538b4cbc9e5639894b48c6f2ce0",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.118.1/claude-agent-acp-darwin-arm64.zip",
+        sha256: "70b58429c886114e06c808ae7f3fa5367999920d2859eceaff6321aa431cabf0",
       },
       "darwin-x86_64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-darwin-x64.zip",
-        sha256: "2ce9512cf6ebf5868acf0b71d12438fba4290359bd1a122f966e7a52d8680c4d",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.118.1/claude-agent-acp-darwin-x64.zip",
+        sha256: "e3a36cbbeb9bd322ece5c8acd032a07858ad50a3a2f6b26a796caf1d8d7c54a5",
       },
       "linux-aarch64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-linux-arm64.tar.gz",
-        sha256: "fb1c62e51db545e05e2c4b18b748edd9d5e2acddbe166ed59f93b3bb04c944f4",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.118.1/claude-agent-acp-linux-arm64.tar.gz",
+        sha256: "fe94ba58d0057920098b038c367af9ccf8bdc129cdaaf4f158876b22a54907bb",
       },
       "linux-x86_64": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-linux-x64.tar.gz",
-        sha256: "b5629b4dadc8b4f6129e34adee9a2b19cd79674cfbe84dab853d4e8737d674e5",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.118.1/claude-agent-acp-linux-x64.tar.gz",
+        sha256: "803c87cf98d0b4e2b2ac14bf7d29b8c95618df77f6be6bf6b6d1170ec6b568d3",
       },
       "linux-aarch64-musl": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-linux-arm64-musl.tar.gz",
-        sha256: "f89fd5f6459e6c4a93f64eec4d2dd8f9205c4279b4c9230f0b7f081c81bedb78",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.118.1/claude-agent-acp-linux-arm64-musl.tar.gz",
+        sha256: "61078c8cdcb82e9ace63b7ab7ba6910e2b5d526069ca95c0ab8615f3d93d771b",
       },
       "linux-x86_64-musl": {
         cmd: "./claude-agent-acp",
-        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.117.1/claude-agent-acp-linux-x64-musl.tar.gz",
-        sha256: "bc939358469b8ee14c3e478ec86a287619b3f499bd8569df5b1532eeac397eaf",
+        archive: "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.118.1/claude-agent-acp-linux-x64-musl.tar.gz",
+        sha256: "a8da9bcf2ef1d717641e1f81a1a5b68747affe0fa0c4271a2a14eed629fd833c",
       },
     },
   },
@@ -544,14 +681,18 @@ export const claudeAcpProfile: HarnessProfile = {
     signIn: "claude auth login",
     signOut: "claude auth logout",
     install: `install ${CLAUDE_ACP_PACKAGE} or set CLAUDE_ACP_BIN`,
-    providerName: "Claude Agent ACP (native delegation)",
+    providerName: "Claude Agent ACP",
     modelName: "Claude Agent ACP delegate (foreign session default)",
     agentDescription:
       "Delegate a task to Claude Agent ACP: runs it in a native Claude ACP session (the foreign session's own default model) and streams the result back as this child session.",
   },
-}
+} satisfies BuiltinHarnessProfileDeclaration<
+  "claude-acp",
+  "parameterizedModelPicker" | "subagentQuotaFailover" | "crossAccountLoadPatterns" | "defaultRank",
+  "unverifiedDownloadRefusal" | "defaultRuntimeVariant"
+>
 
-export const cursorProfile: HarnessProfile = {
+export const cursorProfile: BuiltinHarnessProfileMap["cursor"] = {
   id: "cursor",
   provider: "cursor",
   historicalProviders: ["cursor-native"],
@@ -583,15 +724,12 @@ export const cursorProfile: HarnessProfile = {
     argv: (bin) => [bin, "acp"],
   },
   dialect: cursorDialect,
-  delegatedMode: "agent",
-  planMode: "plan",
-  // No profile askingMode: metadata posture is default-interactive, and
-  // deriveAskingPosture falls back to the delegated mode as asking mode.
-  ...permissionModesFor("cursor"),
+  ...permissionModesFor(CURSOR_PERMISSION_METADATA),
   harnessOwnedPolicy: true,
   modelFacet: true,
   parameterizedModelPicker: true,
   effortOptionIds: ["reasoning_effort", "effort", "thought_level", "thinking"],
+  defaultOutputLimit: DEFAULT_HARNESS_OUTPUT_LIMIT,
   observation: { tool: "cursor-observation", metaKey: "cursor", permissionPrefix: "cursor-" },
   pluginSignIn: true,
   accountIsolation: {
@@ -622,14 +760,25 @@ export const cursorProfile: HarnessProfile = {
     signIn: "grok login (or cursor-agent login)",
     signOut: "grok logout (or cursor-agent logout)",
     install: "install Cursor / Grok Build CLI (cursor-agent / grok) or set CURSOR_AGENT_BIN / GROK_AGENT_BIN",
-    providerName: "Cursor / Grok Build (native delegation)",
+    providerName: "Cursor / Grok Build",
     modelName: "Cursor / Grok Build delegate (foreign session default)",
     agentDescription:
       "Delegate a task to Cursor / Grok Build: runs it in a native Cursor / Grok Build ACP session (the foreign session's own default model) and streams the result back as this child session.",
   },
-}
+} satisfies BuiltinHarnessProfileDeclaration<
+  "cursor",
+  | "thinkingFacet"
+  | "effortVocabulary"
+  | "effortSelection"
+  | "subagentQuotaFailover"
+  | "crossAccountLoadPatterns"
+  | "defaultRank"
+  | "clientFsTakeover"
+  | "mcpBridge",
+  "pinnedArchives" | "defaultRuntimeVariant"
+>
 
-export const githubCopilotProfile: HarnessProfile = {
+export const githubCopilotProfile: BuiltinHarnessProfileMap["github-copilot"] = {
   id: "github-copilot",
   // OpenCode V2 ships a built-in first-party `"github-copilot"` HTTP/API provider
   // (`@opencode/ai/providers/openai/responses`), so the ACP Harness claims
@@ -654,17 +803,14 @@ export const githubCopilotProfile: HarnessProfile = {
     variantArgv: (bin, runtimeVariant, discovered) => copilotArgvFor(bin, runtimeVariant, discovered),
   },
   dialect: copilotDialect,
-  delegatedMode: "default",
-  askingMode: "default",
-  planMode: "plan",
-  ...permissionModesFor("github-copilot"),
-  askingModes: HARNESS_PERMISSION_METADATA["github-copilot"]!.delegatedModes,
+  ...permissionModesFor(GITHUB_COPILOT_PERMISSION_METADATA),
   harnessOwnedPolicy: true,
   modelFacet: true,
   thinkingFacet: true,
   effortOptionIds: ["reasoning_effort", "effort", "thought_level", "thinking"],
-  effortVocabulary: ["low", "medium", "high", "xhigh"],
+  effortVocabulary: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
   effortSelection: "strict-facet",
+  defaultOutputLimit: DEFAULT_HARNESS_OUTPUT_LIMIT,
   observation: { tool: "github-copilot-observation", metaKey: "github-copilot", permissionPrefix: "github-copilot-" },
   pluginSignIn: true,
   accountIsolation: {
@@ -687,7 +833,6 @@ export const githubCopilotProfile: HarnessProfile = {
     target: { kind: "variant-cli" },
     args: ["logout"],
     stripArgvFlags: ["--acp"],
-    skipPlatforms: ["darwin"],
     isolatedOnly: true,
   },
   supplyChain: {
@@ -699,22 +844,37 @@ export const githubCopilotProfile: HarnessProfile = {
     signIn: "sign in with GitHub Copilot",
     signOut: "copilot logout",
     install: `install ${COPILOT_CLI_PACKAGE} or set COPILOT_ACP_BIN`,
-    providerName: "GitHub Copilot (native delegation)",
+    providerName: "GitHub Copilot",
     modelName: "GitHub Copilot delegate (foreign session default)",
     agentDescription:
       "Delegate a task to GitHub Copilot: runs it in a native Copilot ACP session (the foreign session's own default model) and streams the result back as this child session.",
   },
-}
+} satisfies BuiltinHarnessProfileDeclaration<
+  "github-copilot",
+  | "parameterizedModelPicker"
+  | "subagentQuotaFailover"
+  | "crossAccountLoadPatterns"
+  | "defaultRank"
+  | "clientFsTakeover"
+  | "mcpBridge",
+  "autoDownloadAllowed" | "unverifiedDownloadRefusal" | "pinnedArchives"
+>
 
 // Active profiles: Devin, Antigravity, Claude Agent ACP, Cursor, and GitHub Copilot.
 // Freebuff remains quarantined under `legacy/` and is never imported by active source.
-export const REGISTERED_PROFILES: readonly HarnessProfile[] = Object.freeze([
-  devinProfile,
-  antigravityProfile,
-  claudeAcpProfile,
-  cursorProfile,
-  githubCopilotProfile,
-])
+export const REGISTERED_PROFILE_BY_ID: BuiltinHarnessProfileMap = Object.freeze({
+  devin: devinProfile,
+  antigravity: antigravityProfile,
+  "claude-acp": claudeAcpProfile,
+  cursor: cursorProfile,
+  "github-copilot": githubCopilotProfile,
+})
+
+const builtinProfiles: readonly BuiltinHarnessProfile[] = ACTIVE_HARNESS_IDS.map(
+  (id) => REGISTERED_PROFILE_BY_ID[id],
+)
+
+export const REGISTERED_PROFILES: readonly HarnessProfile[] = Object.freeze(builtinProfiles)
 
 export const RUNTIME_PROFILES: readonly HarnessProfile[] = REGISTERED_PROFILES
 

@@ -2,9 +2,9 @@ import type { ArtifactIdentity } from "../cross-os-platform"
 import { catalogBinaryStampEqual, type CatalogBinaryStamp } from "./catalog-evidence"
 import {
   evaluateAskingCoverageSupport,
-  harnessPermissionMetadataFor,
+  type HarnessPermissionMetadata,
 } from "./harness-permission-config"
-import { isPrimaryAgentModeSwitch } from "./mode-policy"
+import { isPrimaryAgentModeSwitch, modesMatch, type PermissionModeSelection } from "./mode-policy"
 import {
   admittedClassRestrictionFlags,
   assertNever,
@@ -28,8 +28,6 @@ export { wildcardMatch as scopeWildcardMatch } from "../host-wildcard-match.mjs"
 export {
   evaluateAskingCoverageSupport,
   foreignToolKindHostAction,
-  HARNESS_PERMISSION_METADATA,
-  harnessPermissionMetadataFor,
   INTERACTIVE_ASK_CLASSES,
   isRejectedAskingMode,
   isStockDefaultHostEnvRule,
@@ -40,6 +38,7 @@ export {
   type HarnessAskingPosture,
   type HarnessPermissionMetadata,
   type HarnessPermissionsFacetConfig,
+  type HarnessReadOnlyQaConfig,
 } from "./harness-permission-config"
 export {
   extractPatchPaths,
@@ -267,6 +266,7 @@ export const foreignEffectVerdict = (
 
 export interface AskingModeCoverageInput {
   readonly harness: string
+  readonly metadata: HarnessPermissionMetadata | undefined
   readonly mode: string
   readonly actions?: readonly string[]
   readonly availableModeIds?: readonly string[]
@@ -285,22 +285,29 @@ export const withAskingModeCoverage = (
   asking: AskingModeCoverageInput | undefined,
 ): NativeForeignCoverage | undefined => {
   if (asking === undefined) return coverage
-  const meta = harnessPermissionMetadataFor(asking.harness)
+  const meta = asking.metadata
+  const facetConfig = meta?.askingPosture.kind === "permissions-facet" ? meta.askingPosture.facet : undefined
   const permissionsFacetValue =
-    meta?.permissionsFacet !== undefined && asking.permissionsFacet?.id === meta.permissionsFacet.id
+    facetConfig !== undefined && asking.permissionsFacet?.id === facetConfig.id
       ? asking.permissionsFacet.value
       : undefined
   const verdict = evaluateAskingCoverageSupport({
     harness: asking.harness,
+    metadata: meta,
     mode: asking.mode,
     permissionMediationAvailable: asking.permissionMediationAvailable ?? true,
     ...(asking.availableModeIds === undefined ? {} : { availableModeIds: asking.availableModeIds }),
     ...(permissionsFacetValue === undefined ? {} : { permissionsFacetValue }),
   })
   if (verdict.kind !== "supported") return coverage
+  const actions =
+    asking.actions === undefined
+      ? verdict.coveredActions
+      : asking.actions.filter((action) => verdict.coveredActions.includes(action))
+  if (actions.length === 0) return coverage
   const addedChannel: NativeForeignCoverageChannel = {
     id: verdict.channelId,
-    actions: asking.actions ?? verdict.coveredActions,
+    actions,
     askMediation: "host-owned",
     ...(asking.actions === undefined ? { denyActions: ["edit"] } : {}),
     ...(asking.denyInterception === undefined ? {} : { denyInterception: asking.denyInterception }),
@@ -310,6 +317,35 @@ export const withAskingModeCoverage = (
   }
   return {
     channels: [...(coverage?.channels ?? []), addedChannel],
+    ...(coverage?.notes === undefined ? {} : { notes: coverage.notes }),
+  }
+}
+
+export const withDenyOnlyModeCoverage = (
+  coverage: NativeForeignCoverage | undefined,
+  input: {
+    readonly harness: string
+    readonly selection: PermissionModeSelection
+    readonly metadata?: HarnessPermissionMetadata
+  },
+): NativeForeignCoverage | undefined => {
+  if (input.selection.kind !== "read-only-mode" || input.metadata?.askingPosture.kind !== "none") return coverage
+  const qa = input.metadata.askingPosture.readOnlyQa
+  const { mode, coveredDenyClasses } = input.selection
+  if (qa === undefined || coveredDenyClasses.length === 0) return coverage
+  if (!qa.modes.some((candidate) => modesMatch(mode, candidate))) return coverage
+  if (!coveredDenyClasses.every((klass) => qa.coveredDenyClasses.includes(klass))) return coverage
+  const channel: NativeForeignCoverageChannel = {
+    id: "read-only-mode",
+    actions: coveredDenyClasses,
+    denyInterception: true,
+    denyActions: coveredDenyClasses,
+    evidence:
+      `${input.harness} read-only Q&A mode "${mode}" advertises no prompted mediation; ` +
+      `covered deny classes [${coveredDenyClasses.join(", ")}] are hard-denied before execution with zero ask classes`,
+  }
+  return {
+    channels: [...(coverage?.channels ?? []), channel],
     ...(coverage?.notes === undefined ? {} : { notes: coverage.notes }),
   }
 }

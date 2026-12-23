@@ -328,8 +328,8 @@ export interface CanonicalSessionUpdatePayloads {
   readonly config_option_update: { readonly configOptions: readonly CanonicalConfigOption[] }
   readonly session_info_update: { readonly title?: string | null; readonly updatedAt?: string | null }
   readonly usage_update: {
-    readonly used: number
-    readonly size: number
+    readonly used?: number | null
+    readonly size?: number | null
     readonly cost?: { readonly amount: number; readonly currency: string } | null
   }
   readonly notice: { readonly severity: string; readonly title: string; readonly description?: string | null }

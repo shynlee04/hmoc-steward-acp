@@ -17,6 +17,7 @@ import { journal } from "./journal"
 import { accountKeyOf, mapGet, mapHas } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 import { catalogEvidenceLocks } from "../../core/scoped-lock"
+import { normalizeObservedModelContextLimits, sessionAuthVerifiedFor } from "../../core/discovery-helpers"
 
 const EVIDENCE_TAIL = 8
 
@@ -197,7 +198,7 @@ export const recordCatalogObservation = (
   session: Pick<CanonicalHarnessSession, "provenance"> | undefined,
   foreignSessionID: string,
   childSessionID: string | undefined,
-  carrier: Pick<LoadSessionResult, "configOptions" | "vendorCatalog" | "vendorCatalogStatus">,
+  carrier: Pick<LoadSessionResult, "configOptions" | "vendorCatalog" | "vendorCatalogStatus" | "modelContextLimits" | "latestAuthStatus">,
   observedAt: string,
   accountId?: string,
   scoped = accountId !== undefined,
@@ -206,9 +207,16 @@ export const recordCatalogObservation = (
   if (vendorCatalogStatus === "malformed") {
     journal(runtime, { event: "catalog-evidence", outcome: "malformed-vendor-carrier", source, foreignSessionID })
   }
-  const sessionAuthVerified =
-    (source === "session/new" || source === "session/load") && foreignSessionID.trim() !== ""
-  if (configOptions === undefined && vendorCatalog === undefined && !sessionAuthVerified) return
+  const authApplicable = source === "session/new" || source === "session/load"
+  const authObserved = carrier.latestAuthStatus !== undefined
+  const sessionAuthVerified = authApplicable && sessionAuthVerifiedFor(carrier.latestAuthStatus, foreignSessionID)
+  const modelContextLimits = normalizeObservedModelContextLimits(carrier.modelContextLimits)
+  if (
+    configOptions === undefined &&
+    vendorCatalog === undefined &&
+    modelContextLimits === undefined &&
+    !(authApplicable && (authObserved || sessionAuthVerified))
+  ) return
   const model = extractCatalogFacetEvidence(findCatalogFacet(configOptions, "model"))
   const thinking = extractCatalogFacetEvidence(findCatalogFacet(configOptions, "effort", runtime.options.profile))
   const permissions = extractCatalogFacetEvidence(findCatalogFacet(configOptions, "permissions", runtime.options.profile))
@@ -236,7 +244,10 @@ export const recordCatalogObservation = (
     ...(thinking === undefined ? {} : { thinking }),
     ...(permissions === undefined ? {} : { permissions }),
     ...(vendorCatalog === undefined ? {} : { vendorCatalog }),
-    ...(sessionAuthVerified ? { sessionAuthVerified: true } : {}),
+    ...(modelContextLimits === undefined
+      ? {}
+      : { modelContextLimits: modelContextLimits.map((limit) => ({ model: limit.modelId, tokens: limit.tokens })) }),
+    ...(authApplicable ? { sessionAuthVerified } : {}),
   })
 }
 

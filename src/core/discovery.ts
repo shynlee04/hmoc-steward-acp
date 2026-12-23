@@ -24,10 +24,15 @@ import type {
 import {
   CATALOG_DISCOVERY_DISCLOSURE,
   artifactIdentityKey,
+  discoveryErrorDetail,
+  normalizeObservedModelContextLimits,
   parseDiscoveryReceipt,
+  retainCatalogEvidenceUpdates,
+  sessionAuthVerifiedFor,
   type DiscoveryOutcome,
   type DiscoveryReceiptShape,
   type DiscoveryTeardown,
+  type ObservedModelContextLimit,
 } from "./discovery-helpers"
 import { catalogEvidenceLocks } from "./scoped-lock"
 
@@ -89,6 +94,7 @@ interface SessionCatalogSnapshot {
   readonly permissions: readonly string[]
   readonly currentPermissions: string | null
   readonly sessionAuthVerified: boolean
+  readonly modelContextLimits?: readonly ObservedModelContextLimit[]
   readonly catalog?: CatalogMetadata
   readonly vendorCatalog?: SessionVendorCatalog
   readonly vendorCatalogStatus?: NewSessionResult["vendorCatalogStatus"]
@@ -113,6 +119,7 @@ export const extractSessionCatalog = (
   const modes = modesFromState.length > 0 ? modesFromState : optionChoices(modeOpt)
   const currentMode = session.modes?.currentModeId ?? modeOpt?.currentValue ?? null
   const catalog = modelFacet?.catalog
+  const modelContextLimits = normalizeObservedModelContextLimits(session.modelContextLimits)
   return {
     foreignSessionID: session.sessionId,
     observedAt,
@@ -124,7 +131,8 @@ export const extractSessionCatalog = (
     currentThinking: thinkingOpt?.currentValue ?? null,
     permissions: optionChoices(permissionsOpt),
     currentPermissions: permissionsOpt?.currentValue ?? null,
-    sessionAuthVerified: session.sessionId.trim() !== "",
+    sessionAuthVerified: sessionAuthVerifiedFor(session.latestAuthStatus, session.sessionId),
+    ...(modelContextLimits === undefined ? {} : { modelContextLimits }),
     ...(catalog === undefined ? {} : { catalog }),
     ...(session.vendorCatalog === undefined ? {} : { vendorCatalog: session.vendorCatalog }),
     ...(session.vendorCatalogStatus === undefined ? {} : { vendorCatalogStatus: session.vendorCatalogStatus }),
@@ -167,7 +175,10 @@ export const buildScopedCatalogEvidence = (input: {
       ? { permissions: { choices: [...catalog.permissions], ...(catalog.currentPermissions === null ? {} : { current: catalog.currentPermissions }) } }
       : {}),
     ...(catalog.vendorCatalog === undefined ? {} : { vendorCatalog: catalog.vendorCatalog }),
-    ...(catalog.sessionAuthVerified ? { sessionAuthVerified: true } : {}),
+    ...(catalog.modelContextLimits === undefined
+      ? {}
+      : { modelContextLimits: catalog.modelContextLimits.map((limit) => ({ model: limit.modelId, tokens: limit.tokens })) }),
+    sessionAuthVerified: catalog.sessionAuthVerified,
   }
   return {
     v: 1,
@@ -185,9 +196,9 @@ export const buildScopedCatalogEvidence = (input: {
     ...(catalog.currentThinking === null ? {} : { currentThinking: catalog.currentThinking }),
     ...(catalog.permissions.length > 0 ? { permissions: [...catalog.permissions] } : {}),
     ...(catalog.currentPermissions === null ? {} : { currentPermissions: catalog.currentPermissions }),
-    ...(catalog.sessionAuthVerified ? { sessionAuthVerified: true } : {}),
+    sessionAuthVerified: catalog.sessionAuthVerified,
     ...(catalog.catalog === undefined ? {} : { catalog: catalog.catalog }),
-    updates: [...priorUpdates, row].slice(-8),
+    updates: retainCatalogEvidenceUpdates(priorUpdates, row, harness, stamp),
   }
 }
 
@@ -250,7 +261,8 @@ const freshEvidenceForScope = (
   const target = scopeKind === "provider-catalog"
     ? { kind: "provider-catalog" as const, ...scopeBase }
     : { kind: "workspace-observation" as const, ...scopeBase, cwd: expected.cwd }
-  return evaluateCatalogEvidenceScope(evidence, target).status === "fresh" ? evidence : undefined
+  const verdict = evaluateCatalogEvidenceScope(evidence, target)
+  return verdict.status === "fresh" && verdict.sessionAuthVerified !== false ? evidence : undefined
 }
 
 // A fresh same-scope CatalogEvidence document suppresses a repeat probe; a
@@ -417,35 +429,13 @@ const raceAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =>
     )
   })
 
-const URL_IN_TEXT_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>'"`)\]]+/gi
-const URL_SENSITIVE_PARAM_RE =
-  /(?:^|[_-])(?:token|key|secret|auth|password|passwd|pwd|sig|signature|credential|cred|session|sessionid|sid|jwt|bearer|code|oauth|apikey|api_key|access_token|refresh_token|id_token|client_secret|private_key)$|(?:access|refresh|id|auth|session|api|client|private)(?:Token|Key|Secret|Id|Signature|Credential)$|^(?:x-amz-(?:security-token|signature|credential))$/i
-
-const safeDecodeParamKey = (key: string): string => {
-  try { return decodeURIComponent(key) } catch { return key }
-}
-
-const scrubUrlSecrets = (text: string): string =>
-  text.replace(URL_IN_TEXT_RE, (raw) =>
-    raw
-      .replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#\s]+@/i, "$1")
-      .replace(/([?&#])([^=&#\s]+)=([^&#\s]*)/g, (full, sep: string, key: string) =>
-        URL_SENSITIVE_PARAM_RE.test(safeDecodeParamKey(key).trim()) || URL_SENSITIVE_PARAM_RE.test(key.trim())
-          ? `${sep}${key}=REDACTED`
-          : full,
-      ),
-  )
-
-const errorDetail = (error: unknown): string => {
-  const message = scrubUrlSecrets(error instanceof Error ? error.message : String(error))
-  const normalized = message.replace(/\s+/g, " ").trim()
-  return normalized.length > 300 ? `${normalized.slice(0, 297)}...` : normalized
-}
+const errorDetail = discoveryErrorDetail
 
 const carrierPresent = (catalog: SessionCatalogSnapshot): boolean =>
   catalog.models.length > 0 || catalog.currentModel !== null || catalog.modes.length > 0 ||
   catalog.permissions.length > 0 || catalog.currentPermissions !== null ||
-  catalog.catalog !== undefined || (catalog.vendorCatalog?.availableModelIds.length ?? 0) > 0
+  catalog.catalog !== undefined || (catalog.vendorCatalog?.availableModelIds.length ?? 0) > 0 ||
+  (catalog.modelContextLimits?.length ?? 0) > 0
 
 const outcomeOfError = (error: unknown, deadline: DeadlineState): CatalogDiscoveryOutcome => {
   if (deadline.timedOut) return "timeout"
@@ -635,15 +625,21 @@ const classifyCatalogProbe = async (
 ): Promise<CatalogProbeRun> => {
   const { candidate, journal } = attempt
   const observedAt = catalog.observedAt
-  if (!carrierPresent(catalog)) {
+  const hasCarrier = carrierPresent(catalog)
+  const unauthenticated = catalog.sessionAuthVerified === false
+  if (!hasCarrier && !unauthenticated) {
     return { outcome: "no-catalog", foreignSessionID, observedAt }
   }
+  const outcome: CatalogDiscoveryOutcome = unauthenticated ? "auth-required" : "observed"
+  const unauthDetail = hasCarrier
+    ? "session/new reported unauthenticated"
+    : "session/new reported unauthenticated with no catalog carrier"
   if (candidate.acpBinary === null) {
     return {
-      outcome: "failed",
+      outcome: unauthenticated ? "auth-required" : "failed",
       foreignSessionID,
       observedAt,
-      detail: "session/new carried a catalog without a resolved artifact stamp",
+      detail: unauthenticated ? unauthDetail : "session/new carried a catalog without a resolved artifact stamp",
     }
   }
   const acpBinary = candidate.acpBinary
@@ -672,16 +668,17 @@ const classifyCatalogProbe = async (
     })
   } catch (error) {
     journal(`catalog-discovery "${candidate.harness}"`, `catalog evidence write failed: ${errorDetail(error)}`)
-    return {
-      outcome: "failed",
-      foreignSessionID,
-      observedAt,
-      detail: "catalog evidence could not be persisted",
-    }
+    return unauthenticated
+      ? { outcome: "auth-required", foreignSessionID, observedAt, detail: unauthDetail }
+      : { outcome: "failed", foreignSessionID, observedAt, detail: "catalog evidence could not be persisted" }
   }
-  return evidence === undefined
-    ? { outcome: "observed", foreignSessionID, observedAt }
-    : { outcome: "observed", evidence, foreignSessionID, observedAt }
+  return {
+    outcome,
+    foreignSessionID,
+    observedAt,
+    ...(unauthenticated ? { detail: unauthDetail } : {}),
+    ...(evidence === undefined ? {} : { evidence }),
+  }
 }
 
 const failedProbeRun = (error: unknown, deadline: DeadlineState): CatalogProbeRun => {

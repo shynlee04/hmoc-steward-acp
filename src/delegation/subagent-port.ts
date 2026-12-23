@@ -8,23 +8,15 @@ import type {
   OpenCodeSubagentAgentInfo,
   OpenCodeSubagentCallInput,
   OpenCodeSubagentCallResult,
+  OpenCodeSubagentCancelInput,
+  OpenCodeSubagentCancelResult,
   OpenCodeSubagentPermissionRule,
   OpenCodeSubagentPort,
-  OpenCodeSubagentWaitInput,
-  OpenCodeSubagentWaitOptions,
-  OpenCodeSubagentWaitResult,
 } from "../opencode/provider-types"
 import { authorizeBridgeAgent } from "../opencode/subagent-policy"
 import type { ResolvedBridgeMode } from "../project-options"
 import { isAbsentAgentRead } from "./agent-read"
-import {
-  awaitForegroundChild,
-  inspectSubagentActivity,
-  raceWithControls,
-  readSessionRecordSafe,
-  snapshotToCallResult,
-  waitSubagentsOnHost,
-} from "./subagent-activity"
+import { cancelSubagentsOnHost, readSessionRecordSafe } from "./subagent-activity"
 import {
   authorizeAndObserveSubagentToolCall,
   nativeBuiltinSelectionGuard,
@@ -104,12 +96,9 @@ const parseAgentInfo = (row: unknown): OpenCodeSubagentAgentInfo | undefined => 
   }
 }
 
-const extractToolOutput = (
-  raw: unknown,
-  fallbackBackground: boolean,
-): OpenCodeSubagentCallResult => {
+const extractToolOutput = (raw: unknown): OpenCodeSubagentCallResult => {
   if (!isRecord(raw)) {
-    return { status: fallbackBackground ? "running" : "completed", output: raw === undefined ? "" : String(raw) }
+    return { status: "running", output: raw === undefined ? "" : String(raw) }
   }
   const outputVal = raw.output
   const metadata = isRecord(raw.metadata) ? raw.metadata : undefined
@@ -121,12 +110,7 @@ const extractToolOutput = (
         ? metadata.sessionID
         : undefined
   const rawStatus = typeof outputRec?.status === "string" ? outputRec.status : undefined
-  const status: OpenCodeSubagentCallResult["status"] =
-    rawStatus === "error"
-      ? "error"
-      : rawStatus === "running" || fallbackBackground
-        ? "running"
-        : "completed"
+  const status: OpenCodeSubagentCallResult["status"] = rawStatus === "error" ? "error" : "running"
   const output =
     typeof outputRec?.output === "string"
       ? outputRec.output
@@ -216,7 +200,6 @@ const executeViaSessionFallback = async (
     readonly emitProgress: (event: SubagentProgressEvent) => Promise<void>
     readonly ownershipRegistry?: Pick<SessionOwnershipRegistry, "markBackgroundSubagent" | "isBackgroundSubagent" | "clearBackgroundSubagent">
   },
-  waitOptions?: OpenCodeSubagentWaitOptions,
 ): Promise<OpenCodeSubagentCallResult> => {
   if (signal.aborted) {
     throw new Error("opencode_subagent aborted")
@@ -312,11 +295,7 @@ const executeViaSessionFallback = async (
     }
   }
   const priorWasBackground = auth.ownershipRegistry?.isBackgroundSubagent(childSessionID) ?? false
-  if (input.background === false) {
-    auth.ownershipRegistry?.clearBackgroundSubagent(childSessionID)
-  } else {
-    auth.ownershipRegistry?.markBackgroundSubagent(childSessionID)
-  }
+  auth.ownershipRegistry?.markBackgroundSubagent(childSessionID)
   try {
     await Reflect.apply(promptFn, ctx.session, [{
       sessionID: childSessionID,
@@ -324,18 +303,14 @@ const executeViaSessionFallback = async (
       delivery: "steer",
     }])
   } catch (error) {
-    if (priorWasBackground) auth.ownershipRegistry?.markBackgroundSubagent(childSessionID)
-    else auth.ownershipRegistry?.clearBackgroundSubagent(childSessionID)
+    if (!priorWasBackground) auth.ownershipRegistry?.clearBackgroundSubagent(childSessionID)
     throw error
   }
-  if (input.background !== false) {
-    return {
-      sessionID: childSessionID,
-      status: "running",
-      output: `running:${childSessionID}`,
-    }
+  return {
+    sessionID: childSessionID,
+    status: "running",
+    output: `running:${childSessionID}`,
   }
-  return awaitForegroundChild(ctx, childSessionID, signal, waitOptions)
 }
 
 export interface SubagentProgressEvent {
@@ -418,7 +393,7 @@ export const createOpenCodeSubagentPort = (
         return parsed === undefined ? [] : [parsed]
       })
     },
-    executeSubagent: async (input, signal, waitOptions) => {
+    executeSubagent: async (input, signal) => {
       if (options?.isEnabled !== undefined && !options.isEnabled()) {
         throw new Error("subagent: Hivemind Steward bridge is disabled in settings.")
       }
@@ -431,6 +406,12 @@ export const createOpenCodeSubagentPort = (
       let preLaunchMutatedID: string | undefined
       let preLaunchPriorWasBackground = false
       let launchStarted = false
+      const rollbackPreLaunchBackground = (): void => {
+        if (preLaunchMutatedID !== undefined && !launchStarted && ownershipRegistry !== undefined) {
+          if (preLaunchPriorWasBackground) ownershipRegistry.markBackgroundSubagent(preLaunchMutatedID)
+          else ownershipRegistry.clearBackgroundSubagent(preLaunchMutatedID)
+        }
+      }
       try {
         const tools: readonly unknown[] = typeof ctx.tool?.list === "function"
           ? await ctx.tool.list().then((rows) => (Array.isArray(rows) ? rows : []), () => [])
@@ -442,7 +423,6 @@ export const createOpenCodeSubagentPort = (
             input,
             signal,
             { callID, guard, observers, emitProgress, ...(ownershipRegistry === undefined ? {} : { ownershipRegistry }) },
-            waitOptions,
           )
         }
         await authorizeAndObserveSubagentToolCall({
@@ -463,7 +443,7 @@ export const createOpenCodeSubagentPort = (
           description: input.description,
           prompt: input.prompt,
           ...(input.model === undefined ? {} : { model: input.model }),
-          ...(input.background === undefined ? {} : { background: input.background }),
+          background: true,
           ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
         }
         let progressSessionID: string | undefined = input.sessionID
@@ -471,18 +451,10 @@ export const createOpenCodeSubagentPort = (
         if (input.sessionID !== undefined && ownershipRegistry !== undefined) {
           preLaunchMutatedID = input.sessionID
           preLaunchPriorWasBackground = ownershipRegistry.isBackgroundSubagent(input.sessionID)
-          if (input.background === false) {
-            ownershipRegistry.clearBackgroundSubagent(input.sessionID)
-          } else {
-            ownershipRegistry.markBackgroundSubagent(input.sessionID)
-            markedBackgroundID = input.sessionID
-          }
+          ownershipRegistry.markBackgroundSubagent(input.sessionID)
+          markedBackgroundID = input.sessionID
         }
-        const startedAt = Date.now()
-        // Only explicit parent cancellation (`signal`) is passed into OpenCode's
-        // builtin `subagent` tool so an HTTP client disconnect or transport slice
-        // yield NEVER triggers OpenCode's `Effect.onInterrupt -> sessions.interrupt`.
-        const toolPromise = subagentTool.execute(toolInput, {
+        const result = await subagentTool.execute(toolInput, {
           sessionID: input.parentSessionID,
           agent: parentAgent,
           messageID: `msg_mcp_${randomUUID()}`,
@@ -492,10 +464,8 @@ export const createOpenCodeSubagentPort = (
             if (isRecord(update) && typeof update.sessionID === "string" && update.sessionID.length > 0) {
               launchStarted = true
               progressSessionID = update.sessionID
-              if (input.background !== false) {
-                ownershipRegistry?.markBackgroundSubagent(update.sessionID)
-                markedBackgroundID = update.sessionID
-              }
+              ownershipRegistry?.markBackgroundSubagent(update.sessionID)
+              markedBackgroundID = update.sessionID
             }
             await emitProgress({
               type: "session.tool.progress",
@@ -508,79 +478,23 @@ export const createOpenCodeSubagentPort = (
             },
           },
         })
-
-        const isForeground = input.background === false
-        if (isForeground && (waitOptions?.detachSignal !== undefined || (waitOptions?.waitSliceMs !== undefined && waitOptions.waitSliceMs > 0))) {
-          const race = await raceWithControls(toolPromise, {
-            cancelSignal: signal,
-            ...(waitOptions.detachSignal === undefined ? {} : { detachSignal: waitOptions.detachSignal }),
-            ...(waitOptions.waitSliceMs === undefined ? {} : { sliceMs: waitOptions.waitSliceMs }),
-          })
-          if (race.kind === "cancelled") {
-            void toolPromise.catch(() => {})
-            return {
-              ...(progressSessionID === undefined ? {} : { sessionID: progressSessionID }),
-              status: "error",
-              output: `Subagent cancelled${progressSessionID === undefined ? "" : ` (sessionID: ${progressSessionID})`}`,
-            }
-          }
-          if (race.kind === "detached" || race.kind === "slice-elapsed") {
-            const backgroundSettled = toolPromise.then(() => {}, () => {})
-            waitOptions.onDetachedPending?.(backgroundSettled)
-            if (progressSessionID !== undefined) {
-              const snapshot = await inspectSubagentActivity(ctx, progressSessionID)
-              return snapshotToCallResult(snapshot)
-            }
-            return {
-              status: "running",
-              output: "Subagent is still starting in the background (not timed out or interrupted).",
-            }
-          }
-          const extracted = extractToolOutput(race.value, false)
-          const output =
-            extracted.sessionID === undefined && progressSessionID !== undefined
-              ? { ...extracted, sessionID: progressSessionID }
-              : extracted
-          if (output.status !== "running" || output.sessionID === undefined) {
-            return output
-          }
-          const elapsed = Date.now() - startedAt
-          const remaining =
-            waitOptions.waitSliceMs !== undefined && Number.isFinite(waitOptions.waitSliceMs) && waitOptions.waitSliceMs > 0
-              ? Math.max(1, waitOptions.waitSliceMs - elapsed)
-              : undefined
-          return await awaitForegroundChild(ctx, output.sessionID, signal, {
-            ...waitOptions,
-            ...(remaining === undefined ? {} : { waitSliceMs: remaining }),
-          })
-        }
-
-        const result = await toolPromise
-        const extracted = extractToolOutput(result, input.background !== false)
+        const extracted = extractToolOutput(result)
         const output =
           extracted.sessionID === undefined && progressSessionID !== undefined
             ? { ...extracted, sessionID: progressSessionID }
             : extracted
-        if (
-          input.background !== false &&
+        if (output.status === "error") {
+          rollbackPreLaunchBackground()
+        } else if (
           output.status === "running" &&
           output.sessionID !== undefined &&
           output.sessionID !== markedBackgroundID
         ) {
           ownershipRegistry?.markBackgroundSubagent(output.sessionID)
         }
-        // ADR-15C: some hosts report `status: "running"` from builtin `subagent`
-        // even when `background: false` is passed. A foreground bridge call still
-        // awaits the child up to its safe transport slice.
-        if (input.background !== false || output.status !== "running" || output.sessionID === undefined) {
-          return output
-        }
-        return await awaitForegroundChild(ctx, output.sessionID, signal, waitOptions)
+        return output
       } catch (error) {
-        if (preLaunchMutatedID !== undefined && !launchStarted && ownershipRegistry !== undefined) {
-          if (preLaunchPriorWasBackground) ownershipRegistry.markBackgroundSubagent(preLaunchMutatedID)
-          else ownershipRegistry.clearBackgroundSubagent(preLaunchMutatedID)
-        }
+        rollbackPreLaunchBackground()
         failed = true
         throw error
       } finally {
@@ -592,11 +506,11 @@ export const createOpenCodeSubagentPort = (
         }
       }
     },
-    waitSubagents: async (input: OpenCodeSubagentWaitInput, waitOptions?: OpenCodeSubagentWaitOptions): Promise<OpenCodeSubagentWaitResult> => {
+    cancelSubagents: async (input: OpenCodeSubagentCancelInput, signal?: AbortSignal): Promise<OpenCodeSubagentCancelResult> => {
       if (options?.isEnabled !== undefined && !options.isEnabled()) {
         throw new Error("subagent: Hivemind Steward bridge is disabled in settings.")
       }
-      return waitSubagentsOnHost(ctx, input, waitOptions)
+      return cancelSubagentsOnHost(ctx, input, signal)
     },
   }
 }

@@ -20,8 +20,11 @@
     "src/**/*.ts",
     "src/**/*.tsx",
     "test/**/*.ts",
+    "scripts/build-npm.ts",
+    "scripts/check-upstream-versions.ts",
     "scripts/release-gate.ts",
     "scripts/verify-release-readback.ts",
-    "scripts/scan-secrets.ts"
+    "scripts/scan-secrets.ts",
+    "scripts/upstream-version-utils.ts"
   ]
 }

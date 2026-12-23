@@ -50,20 +50,28 @@ describe("public packed npm payload smoke", () => {
       "tui.tsx",
       "native-delegate-provider.mjs",
       "dist/tui.js",
-      "dist/gui-experimental.cjs",
+      "gui/plugin.toml",
+      "gui/init.ts",
+      "gui/tsconfig.json",
       "bin/hmoc-steward-acp.mjs",
       "src/acp.ts",
       "src/protocol/canonical.ts",
+      "src/protocol/mcp-bridge-types.ts",
+      "src/protocol/plain-record.ts",
+      "src/protocol/transport-error.ts",
+      "src/protocol/v1-translator.ts",
       "README.md",
       "LICENSE",
       "SECURITY.md",
       "CHANGELOG.md",
       "skills/hmoc-steward-acp-onboarding/SKILL.md",
+      "skills/hmoc-steward-acp-onboarding/LICENSE",
+      "skills/hmoc-steward-acp-onboarding/SECURITY.md",
     ]) {
       expect(paths, `packed npm payload missing ${required}`).toContain(required)
     }
 
-    const ALLOWED_PREPACK_DIST = new Set(["dist/tui.js", "dist/gui-experimental.cjs"])
+    const ALLOWED_PREPACK_DIST = new Set(["dist/tui.js"])
     for (const p of paths) {
       expect(p.startsWith("test/"), `packed npm payload leaked test file: ${p}`).toBe(false)
       expect(p.startsWith("scripts/"), `packed npm payload leaked script file: ${p}`).toBe(false)

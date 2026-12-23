@@ -1,3 +1,4 @@
+import type { ActiveHarnessId } from "./harness-profile"
 import type { ProviderAuthKind, ProviderSummaryView } from "./protocol/provider-rpc"
 
 export type HarnessAuthMethodValue = "oauth-personal" | "oauth" | "api-key" | "command" | "external"
@@ -36,7 +37,11 @@ const FALLBACK_AUTH_OPTIONS: readonly HarnessAuthMethodOption[] = [
   { value: "external", label: "Existing CLI session" },
 ]
 
-const HARNESS_UI_DESCRIPTORS: Readonly<Record<string, HarnessUiDescriptor>> = {
+type HarnessUiDescriptorsById = {
+  readonly [H in ActiveHarnessId]: HarnessUiDescriptor & { readonly harnessId: H }
+}
+
+const HARNESS_UI_DESCRIPTORS: HarnessUiDescriptorsById = {
   antigravity: {
     harnessId: "antigravity",
     glyph: "▲",
@@ -122,8 +127,12 @@ const HARNESS_UI_DESCRIPTORS: Readonly<Record<string, HarnessUiDescriptor>> = {
   },
 }
 
+const HARNESS_UI_DESCRIPTOR_BY_ID: ReadonlyMap<string, HarnessUiDescriptor> = new Map(
+  Object.entries(HARNESS_UI_DESCRIPTORS),
+)
+
 export const harnessUiDescriptor = (harnessId: string): HarnessUiDescriptor =>
-  HARNESS_UI_DESCRIPTORS[harnessId] ?? {
+  HARNESS_UI_DESCRIPTOR_BY_ID.get(harnessId) ?? {
     harnessId,
     glyph: "▸",
     defaultAuthKind: "external",
@@ -143,32 +152,12 @@ export const supportsFromSourceUi = (harnessId: string): boolean =>
   harnessUiDescriptor(harnessId).showFromSourceOption
 
 export const authKindForHarness = (harnessId: string, pluginSignIn: boolean): ProviderAuthKind =>
-  !pluginSignIn ? "external" : (HARNESS_UI_DESCRIPTORS[harnessId]?.defaultAuthKind ?? "oauth-browser")
-
-export const authMethodForSummary = (
-  summary: Pick<ProviderSummaryView, "harnessId" | "authKind">,
-): HarnessAuthMethodValue => {
-  const known = HARNESS_UI_DESCRIPTORS[summary.harnessId]
-  switch (summary.authKind) {
-    case "api-key":
-      return "api-key"
-    case "command":
-      return "command"
-    case "oauth-personal":
-      return known?.defaultAuthMethod === "oauth-personal" ? "oauth-personal" : "oauth"
-    case "oauth-browser":
-      return "oauth"
-    case "external":
-      return "external"
-    default:
-      return known?.defaultAuthMethod ?? "external"
-  }
-}
+  !pluginSignIn ? "external" : (HARNESS_UI_DESCRIPTOR_BY_ID.get(harnessId)?.defaultAuthKind ?? "oauth-browser")
 
 export const signInMethodTitleFor = (
   summary: Pick<ProviderSummaryView, "harnessId" | "authKind">,
 ): string => {
-  const known = HARNESS_UI_DESCRIPTORS[summary.harnessId]
+  const known = HARNESS_UI_DESCRIPTOR_BY_ID.get(summary.harnessId)
   if (known !== undefined && known.defaultAuthKind === "oauth-personal") {
     return known.signInMethodTitle
   }

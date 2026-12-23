@@ -15,6 +15,8 @@ import { NATIVE_CONSUMED_KEY, consumedStamp } from "../src/opencode/native-input
 import { foreignChildDigest, foreignChildPromptID, foreignChildSessionID } from "../src/opencode/native-subagent-children"
 import {
   createNativeDelegationDriver,
+  createSessionOwnershipRegistry,
+  NATIVE_CLAIM_REQUEST_KEY,
   NATIVE_DELEGATION_KIND_HEADER,
   NATIVE_DELEGATION_MODEL_HEADER,
   readSessionBindingDocument,
@@ -2829,5 +2831,876 @@ describe("Slice 2 UAT-1 ForeignSubagentReplayChannel", () => {
     expect(quiescentCalls).toBeGreaterThanOrEqual(1)
 
     await driver.close()
+  })
+
+  test("27. Pre-aborted replay rejects missing/malformed/mismatched/independent stamps without detaching channel, double claim release, or leaking ownership", async () => {
+    const parentID = "ses_parent_aborted_neg"
+    const foreignID = "devin-aborted-neg"
+    const store = makeStore()
+    const childPort = makeChildPort()
+    const counts = { newSessions: 0, prompts: 0 }
+    const releasedClaims: Array<readonly [string, string | undefined]> = []
+    const ownershipRegistry = createSessionOwnershipRegistry()
+
+    const driver = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd: "/tmp/repo",
+      storage: store,
+      foreignChildren: childPort.port,
+      releaseClaim: (sessionID, requestID) => {
+        releasedClaims.push([sessionID, requestID])
+      },
+      sessionParentage: async (sid) => (sid === parentID ? { kind: "root" } : { kind: "child", parentID }),
+      roleScope: async ({ agentID }) => unrestrictedScope(agentID),
+      spawnEngine: async () => { throw new Error("unused") },
+      openSession: makeMockOpenSession({
+        sessionId: foreignID,
+        modelId: "swe-2",
+        modelName: "SWE-2",
+        counts,
+        onTurn: async (emit) => {
+          emit(
+            { sessionUpdate: "tool_call", toolCallId: "sub-neg-1", kind: "other", status: "in_progress" },
+            { toolName: "run_subagent", subagentStarted: { agentId: "ag-neg-1", title: "Settled Neg", task: "First task" } },
+          )
+          emit(
+            { sessionUpdate: "tool_call_update", toolCallId: "sub-neg-1", status: "completed" },
+            { subagentCompleted: { agentId: "ag-neg-1", success: true, summary: "Buffered summary 1" } },
+          )
+          emit(
+            { sessionUpdate: "tool_call", toolCallId: "sub-neg-2", kind: "other", status: "in_progress" },
+            { toolName: "run_subagent", subagentStarted: { agentId: "ag-neg-2", title: "Settled Pos", task: "Second task" } },
+          )
+          emit(
+            { sessionUpdate: "tool_call_update", toolCallId: "sub-neg-2", status: "completed" },
+            { subagentCompleted: { agentId: "ag-neg-2", success: true, summary: "Buffered summary 2" } },
+          )
+          emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Parent finished." } })
+        },
+      }),
+    }, { ownershipRegistry })
+    cleanups.push(() => driver.close())
+
+    const parentParts = await collectStream(
+      (await driver.doStream(primaryCall(devinProfile.provider, parentID, "spawn two", "swe-2"))).stream,
+    )
+    expect(parentParts.at(-1)?.type).toBe("finish")
+
+    const digest1 = foreignChildDigest(parentID, foreignID, "sub-neg-1")
+    const childID1 = foreignChildSessionID(digest1)
+    const promptId1 = foreignChildPromptID(digest1)
+    const digest2 = foreignChildDigest(parentID, foreignID, "sub-neg-2")
+    const childID2 = foreignChildSessionID(digest2)
+    const promptId2 = foreignChildPromptID(digest2)
+    await waitUntil(() =>
+      childPort.prompts.some((p) => p.sessionID === childID1) &&
+      childPort.prompts.some((p) => p.sessionID === childID2),
+    )
+    expect(counts).toEqual({ newSessions: 1, prompts: 1 })
+
+    const preAbortedCall = (
+      sessionID: string,
+      requestTag: string,
+      rawStamp: JSONValue | undefined,
+    ): LanguageModelV3CallOptions => {
+      const abort = new AbortController()
+      abort.abort(new Error("pre-aborted"))
+      return {
+        prompt: [{ role: "user", content: [{ type: "text", text: "probe" }] }],
+        headers: {
+          "x-opencode-session-id": sessionID,
+          [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+        },
+        providerOptions: {
+          [devinProfile.provider]: {
+            [NATIVE_CLAIM_REQUEST_KEY]: requestTag,
+            ...(rawStamp === undefined ? {} : { [NATIVE_CONSUMED_KEY]: rawStamp }),
+          },
+        },
+        abortSignal: abort.signal,
+      }
+    }
+
+    const negativeCases: ReadonlyArray<readonly [string, JSONValue | undefined]> = [
+      ["req-missing", undefined],
+      ["req-malformed", { v: 99, rows: "bad" }],
+      ["req-empty-rows", asJsonValue(consumedStamp({ rows: [], role: { agent: devinProfile.internalAgent, system: "", updates: [] } }))],
+      ["req-wrong-other", asJsonValue(consumedStamp({ rows: [{ id: "msg_other", kind: "other", text: "noise" }], role: { agent: devinProfile.internalAgent, system: "", updates: [] } }))],
+      ["req-wrong-user", asJsonValue(consumedStamp({ rows: [{ id: "msg_wrong_prompt", kind: "user", text: "different" }], role: { agent: devinProfile.internalAgent, system: "", updates: [] } }))],
+      [
+        "req-independent",
+        asJsonValue(
+          consumedStamp({
+            rows: [
+              { id: promptId1, kind: "user", text: "First task" },
+              { id: "msg_human_followup", kind: "user", text: "independent human turn" },
+            ],
+            role: { agent: devinProfile.internalAgent, system: "", updates: [] },
+          }),
+        ),
+      ],
+      [
+        "req-invalid-history",
+        asJsonValue(
+          consumedStamp({
+            rows: [{ id: promptId1, kind: "user", text: "First task" }],
+            history: "invalid",
+            role: { agent: devinProfile.internalAgent, system: "", updates: [] },
+          }),
+        ),
+      ],
+    ]
+
+    for (const [tag, stamp] of negativeCases) {
+      const parts = await collectStream((await driver.doStream(preAbortedCall(childID1, tag, stamp))).stream)
+      expect(parts).toEqual([{ type: "stream-start", warnings: [] }])
+      expect(driver.inFlightClaim(childID1)).toBeUndefined()
+      expect(driver.ownsChild(childID1)).toBe(true)
+      expect(releasedClaims.filter(([, id]) => id === tag)).toHaveLength(1)
+    }
+    expect(counts).toEqual({ newSessions: 1, prompts: 1 })
+    expect(ownershipRegistry.activeStateOf(childID1)).toBeUndefined()
+
+    // Channel 1 was untouched by all invalid/mismatched aborted calls, so a real attach drains normally.
+    const liveParts = await collectStream(
+      (await driver.doStream(replayCall({
+        provider: devinProfile.provider,
+        sessionID: childID1,
+        agent: devinProfile.internalAgent,
+        promptId: promptId1,
+        promptText: "First task",
+      }))).stream,
+    )
+    expect(liveParts.at(-1)?.type).toBe("finish")
+    expect(liveParts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toContain("Buffered summary 1")
+    await waitUntil(() => !driver.ownsChild(childID1))
+
+    // Valid matching pre-aborted replay on channel 2 drains cleanly with exactly one releaseClaim and zero ownership leak.
+    const matchingStamp = asJsonValue(
+      consumedStamp({
+        rows: [{ id: promptId2, kind: "user", text: "Second task" }],
+        role: { agent: devinProfile.internalAgent, system: "", updates: [] },
+      }),
+    )
+    const posParts = await collectStream((await driver.doStream(preAbortedCall(childID2, "req-valid-match", matchingStamp))).stream)
+    expect(posParts).toEqual([{ type: "stream-start", warnings: [] }])
+    expect(driver.inFlightClaim(childID2)).toBeUndefined()
+    expect(releasedClaims.filter(([, id]) => id === "req-valid-match")).toHaveLength(1)
+    expect(ownershipRegistry.activeStateOf(childID2)).toBeUndefined()
+    expect(counts).toEqual({ newSessions: 1, prompts: 1 })
+    await waitUntil(() => !driver.ownsChild(childID2) && driver.isIdle())
+  })
+
+  test("28. Pre-aborted matching replay never hijacks an attached peer or concurrent admission, and preserves ADR-015 individual abort on unsettled child", async () => {
+    const parentID = "ses_parent_aborted_conc"
+    const foreignID = "devin-aborted-conc"
+    const store = makeStore()
+    const childPort = makeChildPort()
+    const ownershipRegistry = createSessionOwnershipRegistry()
+    const holdParent = Promise.withResolvers<void>()
+    let parentCancelled = 0
+    const releasedClaims: Array<readonly [string, string | undefined]> = []
+    let blockStorageFor: string | undefined
+    const storageGate = Promise.withResolvers<void>()
+    const storageEntered = Promise.withResolvers<void>()
+
+    const gatedStore: NativeDelegationStore = {
+      get: async (key) => {
+        if (blockStorageFor !== undefined && key === `bindings/${blockStorageFor}`) {
+          blockStorageFor = undefined
+          storageEntered.resolve()
+          await storageGate.promise
+        }
+        return store.get(key)
+      },
+      set: (key, value) => store.set(key, value),
+      remove: (key) => store.remove(key),
+    }
+
+    const driver = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd: "/tmp/repo",
+      storage: gatedStore,
+      foreignChildren: childPort.port,
+      releaseClaim: (sessionID, requestID) => {
+        releasedClaims.push([sessionID, requestID])
+      },
+      sessionParentage: async (sid) => (sid === parentID ? { kind: "root" } : { kind: "child", parentID }),
+      roleScope: async ({ agentID }) => unrestrictedScope(agentID),
+      spawnEngine: async () => { throw new Error("unused") },
+      openSession: makeMockOpenSession({
+        sessionId: foreignID,
+        modelId: "swe-2",
+        modelName: "SWE-2",
+        onCancelSession: () => { parentCancelled += 1 },
+        onTurn: async (emit) => {
+          emit(
+            { sessionUpdate: "tool_call", toolCallId: "sub-attached", kind: "other", status: "in_progress" },
+            { toolName: "run_subagent", subagentStarted: { agentId: "ag-att", title: "Attached Worker", task: "Stream live" } },
+          )
+          emit(
+            { sessionUpdate: "tool_call", toolCallId: "sub-concurrent", kind: "other", status: "in_progress" },
+            { toolName: "run_subagent", subagentStarted: { agentId: "ag-conc", title: "Concurrent Worker", task: "Concurrent admit" } },
+          )
+          emit(
+            { sessionUpdate: "tool_call", toolCallId: "sub-unsettled", kind: "other", status: "in_progress" },
+            { toolName: "run_subagent", subagentStarted: { agentId: "ag-unset", title: "Unsettled Worker", task: "Pre-abort running" } },
+          )
+          emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "attached-part-1" } }, { subagentParent: "ag-att" })
+          await holdParent.promise
+          emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "attached-part-2" } }, { subagentParent: "ag-att" })
+          emit(
+            { sessionUpdate: "tool_call_update", toolCallId: "sub-attached", status: "completed" },
+            { subagentCompleted: { agentId: "ag-att", success: true, summary: "Attached done" } },
+          )
+          emit(
+            { sessionUpdate: "tool_call_update", toolCallId: "sub-concurrent", status: "completed" },
+            { subagentCompleted: { agentId: "ag-conc", success: true, summary: "Concurrent done" } },
+          )
+          emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Parent survived all." } })
+        },
+      }),
+    }, { ownershipRegistry })
+    cleanups.push(() => driver.close())
+
+    const parentPromise = collectStream(
+      (await driver.doStream(primaryCall(devinProfile.provider, parentID, "spawn three", "swe-2"))).stream,
+    )
+    const digestAtt = foreignChildDigest(parentID, foreignID, "sub-attached")
+    const childAtt = foreignChildSessionID(digestAtt)
+    const promptAtt = foreignChildPromptID(digestAtt)
+    const digestConc = foreignChildDigest(parentID, foreignID, "sub-concurrent")
+    const childConc = foreignChildSessionID(digestConc)
+    const promptConc = foreignChildPromptID(digestConc)
+    const digestUnset = foreignChildDigest(parentID, foreignID, "sub-unsettled")
+    const childUnset = foreignChildSessionID(digestUnset)
+    const promptUnset = foreignChildPromptID(digestUnset)
+
+    await waitUntil(() =>
+      childPort.prompts.some((p) => p.sessionID === childAtt) &&
+      childPort.prompts.some((p) => p.sessionID === childConc) &&
+      childPort.prompts.some((p) => p.sessionID === childUnset),
+    )
+
+    const withClaimTag = (call: LanguageModelV3CallOptions, tag: string): LanguageModelV3CallOptions => ({
+      ...call,
+      providerOptions: {
+        ...call.providerOptions,
+        [devinProfile.provider]: {
+          ...(call.providerOptions?.[devinProfile.provider] ?? {}),
+          [NATIVE_CLAIM_REQUEST_KEY]: tag,
+        },
+      },
+    })
+
+    // 1. Peer already attached on childAtt: pre-aborted matching call must NOT hijack or detach it.
+    const liveAttPromise = collectStream(
+      (await driver.doStream(replayCall({
+        provider: devinProfile.provider,
+        sessionID: childAtt,
+        agent: devinProfile.internalAgent,
+        promptId: promptAtt,
+        promptText: "Stream live",
+      }))).stream,
+    )
+    await waitUntil(() => driver.inFlightClaim(childAtt) === "executing")
+    // Positive live control: injected ownershipRegistry actively observes the live replay lease.
+    expect(ownershipRegistry.activeStateOf(childAtt)?.activeTurn?.turnId).toBe("replay_sub-attached")
+    expect(ownershipRegistry.activeStateOf(childAtt)?.foreignExecuted.has(childAtt)).toBe(true)
+    expect(ownershipRegistry.activeStateOf(parentID)?.foreignExecuted.has(childAtt)).toBe(true)
+    const abortAtt = new AbortController()
+    abortAtt.abort(new Error("late pre-aborted duplicate"))
+    const dupAttParts = await collectStream(
+      (await driver.doStream(withClaimTag(replayCall({
+        provider: devinProfile.provider,
+        sessionID: childAtt,
+        agent: devinProfile.internalAgent,
+        promptId: promptAtt,
+        promptText: "Stream live",
+        abortSignal: abortAtt.signal,
+      }), "req-hijack-attached"))).stream,
+    )
+    expect(dupAttParts).toEqual([{ type: "stream-start", warnings: [] }])
+    expect(driver.inFlightClaim(childAtt)).toBe("executing")
+    expect(releasedClaims.filter(([, id]) => id === "req-hijack-attached")).toHaveLength(1)
+
+    // 2. Concurrent admission parked in inFlight on childConc: pre-aborted call must NOT hijack inFlight or steal channel.
+    blockStorageFor = childConc
+    const liveConcStream = (await driver.doStream(replayCall({
+      provider: devinProfile.provider,
+      sessionID: childConc,
+      agent: devinProfile.internalAgent,
+      promptId: promptConc,
+      promptText: "Concurrent admit",
+    }))).stream
+    const liveConcPromise = collectStream(liveConcStream)
+    await storageEntered.promise
+    expect(driver.inFlightClaim(childConc)).toBe("admission")
+    const abortConc = new AbortController()
+    abortConc.abort(new Error("pre-aborted rival"))
+    const rivalConcParts = await collectStream(
+      (await driver.doStream(withClaimTag(replayCall({
+        provider: devinProfile.provider,
+        sessionID: childConc,
+        agent: devinProfile.internalAgent,
+        promptId: promptConc,
+        promptText: "Concurrent admit",
+        abortSignal: abortConc.signal,
+      }), "req-hijack-concurrent"))).stream,
+    )
+    expect(rivalConcParts).toEqual([{ type: "stream-start", warnings: [] }])
+    expect(driver.inFlightClaim(childConc)).toBe("admission")
+    expect(driver.ownsChild(childConc)).toBe(true)
+    expect(releasedClaims.filter(([, id]) => id === "req-hijack-concurrent")).toHaveLength(1)
+    storageGate.resolve()
+    await waitUntil(() => driver.inFlightClaim(childConc) === "executing")
+
+    // 3. Valid matching pre-aborted replay on unsettled unattached childUnset triggers ADR-015 individual abort without aborting parent.
+    const abortUnset = new AbortController()
+    abortUnset.abort(new Error("user stopped unsettled child"))
+    const unsetParts = await collectStream(
+      (await driver.doStream(withClaimTag(replayCall({
+        provider: devinProfile.provider,
+        sessionID: childUnset,
+        agent: devinProfile.internalAgent,
+        promptId: promptUnset,
+        promptText: "Pre-abort running",
+        abortSignal: abortUnset.signal,
+      }), "req-unsettled-abort"))).stream,
+    )
+    expect(unsetParts).toEqual([{ type: "stream-start", warnings: [] }])
+    expect(driver.inFlightClaim(childUnset)).toBeUndefined()
+    expect(releasedClaims.filter(([, id]) => id === "req-unsettled-abort")).toHaveLength(1)
+    await waitUntil(() => !driver.ownsChild(childUnset))
+    expect(readSessionBindingDocument(store.map.get(`bindings/${childUnset}`))).toMatchObject({
+      kind: "ok",
+      binding: { foreignSubagent: { status: "failed" } },
+    })
+    expect(parentCancelled).toBe(0)
+
+    // Release parent -> both attached & concurrent peers finish cleanly and parent survives.
+    holdParent.resolve()
+    const [parentParts, liveAttParts, liveConcParts] = await Promise.all([parentPromise, liveAttPromise, liveConcPromise])
+    expect(parentParts.at(-1)?.type).toBe("finish")
+    expect(parentParts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toContain("Parent survived all.")
+    expect(liveAttParts.at(-1)?.type).toBe("finish")
+    expect(liveAttParts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toContain("attached-part-2")
+    expect(liveConcParts.at(-1)?.type).toBe("finish")
+    expect(liveConcParts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toContain("Concurrent done")
+    expect(parentCancelled).toBe(0)
+    expect(ownershipRegistry.activeStateOf(childAtt)).toBeUndefined()
+    expect(ownershipRegistry.activeStateOf(childUnset)).toBeUndefined()
+    await waitUntil(() => driver.isIdle())
+  })
+
+  test("29. Stalled or sync-throwing sessionParentage never delays pre-aborted replay or strands reservation, while preserving mid-admission abort and post-abort wake dedupe", async () => {
+    const parentID = "ses_parent_stalled_parentage"
+    const foreignID = "devin-stalled-parentage"
+    const store = makeStore()
+    const childPort = makeChildPort()
+    const ownershipRegistry = createSessionOwnershipRegistry()
+    const journal: Array<Record<string, unknown>> = []
+    const parentageCalls: string[] = []
+    let stallMidChildID: string | undefined
+    let throwMidChildID: string | undefined
+    let throwChildID: string | undefined
+    let stallPreChildID: string | undefined
+    let delayStorageChildID: string | undefined
+    const storageEntered = Promise.withResolvers<void>()
+    const storageGate = Promise.withResolvers<void>()
+    let parentTurn = 0
+    const holdInterruptTurn = Promise.withResolvers<void>()
+    const interruptTurnEntered = Promise.withResolvers<void>()
+    const holdWakeTurn = Promise.withResolvers<void>()
+    const wakeTurnEntered = Promise.withResolvers<void>()
+    let parentCancelled = 0
+
+    const driver = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd: "/tmp/repo",
+      storage: {
+        get: async (key) => {
+          if (delayStorageChildID !== undefined && key === `bindings/${delayStorageChildID}`) {
+            delayStorageChildID = undefined
+            storageEntered.resolve()
+            await storageGate.promise
+          }
+          return store.get(key)
+        },
+        set: (key, value) => store.set(key, value),
+        remove: (key) => store.remove(key),
+      },
+      foreignChildren: childPort.port,
+      bridgeJournal: (entry) => journal.push(entry),
+      sessionParentage: (sid) => {
+        parentageCalls.push(sid)
+        if (sid === parentID) return Promise.resolve({ kind: "root" })
+        if (sid === throwChildID || sid === throwMidChildID) throw new Error("sync parentage failure")
+        if (sid === stallPreChildID || sid === stallMidChildID) return new Promise(() => {})
+        return Promise.resolve({ kind: "child", parentID })
+      },
+      roleScope: async ({ agentID }) => unrestrictedScope(agentID),
+      spawnEngine: async () => { throw new Error("unused") },
+      openSession: makeMockOpenSession({
+        sessionId: foreignID,
+        modelId: "swe-2",
+        modelName: "SWE-2",
+        onCancelSession: () => {
+          parentCancelled += 1
+          holdInterruptTurn.resolve()
+        },
+        onTurn: async (emit) => {
+          parentTurn += 1
+          if (parentTurn === 1) {
+            for (const id of ["sub-stall-pre", "sub-throw-pre", "sub-stall-mid", "sub-throw-mid"]) {
+              emit(
+                { sessionUpdate: "tool_call", toolCallId: id, kind: "other", status: "in_progress" },
+                { toolName: "run_subagent", subagentStarted: { agentId: `ag-${id}`, title: id, task: `Task ${id}` } },
+              )
+              emit(
+                { sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" },
+                { subagentCompleted: { agentId: `ag-${id}`, success: true, summary: `Done ${id}` } },
+              )
+            }
+            emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Spawned three." } })
+            return
+          }
+          if (parentTurn === 2) {
+            interruptTurnEntered.resolve()
+            await holdInterruptTurn.promise
+            return
+          }
+          wakeTurnEntered.resolve()
+          await holdWakeTurn.promise
+          emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Wake handled." } })
+        },
+      }),
+    }, { ownershipRegistry })
+    cleanups.push(async () => {
+      storageGate.resolve()
+      holdInterruptTurn.resolve()
+      holdWakeTurn.resolve()
+    })
+    cleanups.push(() => driver.close())
+
+    const p1 = await collectStream((await driver.doStream(primaryCall(devinProfile.provider, parentID, "spawn three", "swe-2"))).stream)
+    expect(p1.at(-1)?.type).toBe("finish")
+
+    const childPair = (toolCallId: string) => {
+      const d = foreignChildDigest(parentID, foreignID, toolCallId)
+      return [foreignChildSessionID(d), foreignChildPromptID(d)] as const
+    }
+    const [childPre, promptPre] = childPair("sub-stall-pre")
+    const [childThrow, promptThrow] = childPair("sub-throw-pre")
+    const [childMid, promptMid] = childPair("sub-stall-mid")
+    const [childThrowMid, promptThrowMid] = childPair("sub-throw-mid")
+    await waitUntil(() =>
+      childPort.prompts.some((p) => p.sessionID === childPre) &&
+      childPort.prompts.some((p) => p.sessionID === childThrow) &&
+      childPort.prompts.some((p) => p.sessionID === childMid) &&
+      childPort.prompts.some((p) => p.sessionID === childThrowMid),
+    )
+
+    stallPreChildID = childPre
+    throwChildID = childThrow
+    stallMidChildID = childMid
+    parentageCalls.length = 0
+
+    // 1. Pre-aborted gate path skips sessionParentage entirely: never-resolving or sync-throwing lookup causes zero delay or hang.
+    const preAbort1 = new AbortController()
+    preAbort1.abort(new Error("pre-aborted stalled"))
+    const preResult = await Promise.race([
+      collectStream((await driver.doStream(replayCall({
+        provider: devinProfile.provider,
+        sessionID: childPre,
+        agent: devinProfile.internalAgent,
+        promptId: promptPre,
+        promptText: "Task sub-stall-pre",
+        abortSignal: preAbort1.signal,
+      }))).stream),
+      Bun.sleep(300).then(() => "TIMED_OUT" as const),
+    ])
+    expect(preResult).toEqual([{ type: "stream-start", warnings: [] }])
+    expect(parentageCalls.filter((id) => id === childPre)).toEqual([])
+    await waitUntil(() => !driver.ownsChild(childPre))
+
+    const preAbort2 = new AbortController()
+    preAbort2.abort(new Error("pre-aborted sync throw"))
+    const throwParts = await collectStream((await driver.doStream(replayCall({
+      provider: devinProfile.provider,
+      sessionID: childThrow,
+      agent: devinProfile.internalAgent,
+      promptId: promptThrow,
+      promptText: "Task sub-throw-pre",
+      abortSignal: preAbort2.signal,
+    }))).stream)
+    expect(throwParts).toEqual([{ type: "stream-start", warnings: [] }])
+    expect(parentageCalls.filter((id) => id === childThrow)).toEqual([])
+    await waitUntil(() => !driver.ownsChild(childThrow))
+
+    // 2. Mid-admission abort against stalled sessionParentage uses a bounded fallback and still drains cleanly without stranding reservation.
+    const midAbort = new AbortController()
+    const midStream = (await driver.doStream(replayCall({
+      provider: devinProfile.provider,
+      sessionID: childMid,
+      agent: devinProfile.internalAgent,
+      promptId: promptMid,
+      promptText: "Task sub-stall-mid",
+      abortSignal: midAbort.signal,
+    }))).stream
+    await waitUntil(() => driver.inFlightClaim(childMid) === "admission")
+    midAbort.abort(new Error("mid-admission abort during stalled parentage"))
+    const midResult = await Promise.race([
+      collectStream(midStream),
+      Bun.sleep(500).then(() => "TIMED_OUT" as const),
+    ])
+    expect(midResult).toEqual([{ type: "stream-start", warnings: [] }])
+    expect(driver.inFlightClaim(childMid)).toBeUndefined()
+    expect(ownershipRegistry.activeStateOf(childMid)).toBeUndefined()
+    await waitUntil(() => !driver.ownsChild(childMid))
+
+    // 2b. Mid-admission abort whose fallback sessionParentage throws synchronously still drains cleanly without leaking.
+    delayStorageChildID = childThrowMid
+    const throwMidAbort = new AbortController()
+    const throwMidStream = (await driver.doStream(replayCall({
+      provider: devinProfile.provider,
+      sessionID: childThrowMid,
+      agent: devinProfile.internalAgent,
+      promptId: promptThrowMid,
+      promptText: "Task sub-throw-mid",
+      abortSignal: throwMidAbort.signal,
+    }))).stream
+    await storageEntered.promise
+    throwMidChildID = childThrowMid
+    throwMidAbort.abort(new Error("mid-admission abort before sync throw fallback"))
+    storageGate.resolve()
+    const throwMidParts = await collectStream(throwMidStream)
+    expect(throwMidParts).toEqual([{ type: "stream-start", warnings: [] }])
+    expect(driver.inFlightClaim(childThrowMid)).toBeUndefined()
+    await waitUntil(() => !driver.ownsChild(childThrowMid))
+
+    expect(parentCancelled).toBe(0)
+
+    // 3. Post-abort wake dedupe on parent remains intact and isolated after child aborted replay drains.
+    const parentTurn2 = collectStream((await driver.doStream({
+      prompt: [
+        { role: "user", content: [{ type: "text", text: "spawn three" }] },
+        { role: "assistant", content: [{ type: "text", text: "Spawned three." }] },
+        { role: "user", content: [{ type: "text", text: "interruptible parent turn" }] },
+      ],
+      headers: {
+        "x-opencode-session-id": parentID,
+        [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+        [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2",
+      },
+      providerOptions: {
+        [devinProfile.provider]: {
+          [NATIVE_CONSUMED_KEY]: asJsonValue(consumedStamp({
+            rows: [
+              { id: "msg_u1", kind: "user", text: "spawn three" },
+              { id: "msg_a1", kind: "other", text: "Spawned three." },
+              { id: "msg_u2", kind: "user", text: "interruptible parent turn" },
+            ],
+            role: { agent: devinProfile.internalAgent, system: "", updates: [] },
+          })),
+        },
+      },
+    })).stream)
+    await interruptTurnEntered.promise
+    await driver.interruptSession?.(parentID)
+    await parentTurn2
+    const wakeCall = (id: string): LanguageModelV3CallOptions => {
+      const wakeText = `<background-result kind="subagent" session_id="ses_bg_1">done</background-result>`
+      return {
+        prompt: [
+          { role: "user", content: [{ type: "text", text: "spawn three" }] },
+          { role: "assistant", content: [{ type: "text", text: "Spawned three." }] },
+          { role: "user", content: [{ type: "text", text: wakeText }] },
+        ],
+        headers: {
+          "x-opencode-session-id": parentID,
+          [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+          [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2",
+        },
+        providerOptions: {
+          [devinProfile.provider]: {
+            [NATIVE_CONSUMED_KEY]: asJsonValue(consumedStamp({
+              rows: [
+                { id: "msg_u1", kind: "user", text: "spawn three" },
+                { id: "msg_a1", kind: "other", text: "Spawned three." },
+                { id, kind: "synthetic", text: wakeText },
+              ],
+              role: { agent: devinProfile.internalAgent, system: "", updates: [] },
+            })),
+          },
+        },
+      }
+    }
+    const wake1Promise = collectStream((await driver.doStream(wakeCall("msg_wake_1"))).stream)
+    await wakeTurnEntered.promise
+    // Same wake arriving again while wake1 is in flight dedupes cleanly.
+    const dupWakeParts = await collectStream((await driver.doStream(wakeCall("msg_wake_1"))).stream)
+    expect(dupWakeParts).toEqual([{ type: "stream-start", warnings: [] }])
+    expect(journal.some((e) => e.event === "post-abort-wake-deduped" && e.session === parentID)).toBe(true)
+    holdWakeTurn.resolve()
+    const wake1Parts = await wake1Promise
+    expect(wake1Parts.at(-1)?.type).toBe("finish")
+    await waitUntil(() => driver.isIdle())
+  })
+
+  test("30. Shared ownership registry: pre-aborted replay protects another driver's active lease (incl. post-await) while allowing cross-session drain", async () => {
+    const parentID = "ses_parent_2driver"
+    const foreignID = "devin-2driver"
+    const otherSessionID = "ses_other_driver_live"
+    const storeA = makeStore()
+    const storeB = makeStore()
+    const childPort = makeChildPort()
+    const ownershipRegistry = createSessionOwnershipRegistry()
+    const evictedOnB: string[] = []
+    const unregEvict = ownershipRegistry.registerEvictionListener(antigravityProfile.id, (sid) => {
+      evictedOnB.push(sid)
+    })
+    cleanups.push(async () => unregEvict())
+
+    const releasedClaimsA: Array<readonly [string, string | undefined]> = []
+    let blockStorageForA: string | undefined
+    const storageEnteredA = Promise.withResolvers<void>()
+    const storageGateA = Promise.withResolvers<void>()
+    let gateParentageForA: string | undefined
+    const parentageEnteredA = Promise.withResolvers<void>()
+    const parentageGateA = Promise.withResolvers<void>()
+    const raceFallbackConsumed = Promise.withResolvers<void>()
+
+    const driverA = createNativeDelegationDriver({
+      profile: devinProfile,
+      cwd: "/tmp/repo",
+      storage: {
+        get: async (key) => {
+          if (blockStorageForA !== undefined && key === `bindings/${blockStorageForA}`) {
+            blockStorageForA = undefined
+            storageEnteredA.resolve()
+            await storageGateA.promise
+          }
+          return storeA.get(key)
+        },
+        set: (key, value) => storeA.set(key, value),
+        remove: (key) => storeA.remove(key),
+      },
+      foreignChildren: childPort.port,
+      releaseClaim: (sessionID, requestID) => { releasedClaimsA.push([sessionID, requestID]) },
+      sessionParentage: async (sid) => {
+        if (sid === parentID) return { kind: "root" }
+        if (sid === gateParentageForA) {
+          gateParentageForA = undefined
+          parentageEnteredA.resolve()
+          await parentageGateA.promise
+          return {
+            get kind(): "child" {
+              raceFallbackConsumed.resolve()
+              return "child"
+            },
+            parentID,
+          }
+        }
+        return { kind: "child", parentID }
+      },
+      roleScope: async ({ agentID }) => unrestrictedScope(agentID),
+      spawnEngine: async () => { throw new Error("unused") },
+      openSession: makeMockOpenSession({
+        sessionId: foreignID,
+        modelId: "swe-2",
+        modelName: "SWE-2",
+        onTurn: async (emit) => {
+          for (const id of ["sub-contended", "sub-race", "sub-free"]) {
+            emit(
+              { sessionUpdate: "tool_call", toolCallId: id, kind: "other", status: "in_progress" },
+              { toolName: "run_subagent", subagentStarted: { agentId: `ag-${id}`, title: id, task: `Task ${id}` } },
+            )
+            emit(
+              { sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" },
+              { subagentCompleted: { agentId: `ag-${id}`, success: true, summary: `Done ${id}` } },
+            )
+          }
+          emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Driver A spawned three." } })
+        },
+      }),
+    }, { ownershipRegistry })
+    cleanups.push(() => driverA.close())
+
+    const holdTurnB = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>()
+    const enteredTurnB = new Map<string, ReturnType<typeof Promise.withResolvers<void>>>()
+    const driverB = createNativeDelegationDriver({
+      profile: antigravityProfile,
+      cwd: "/tmp/repo",
+      storage: storeB,
+      harnessPolicyEvidence: {
+        harness: antigravityProfile.id,
+        acpBinary: { path: "/mock/acp", realpath: "/mock/acp", sha256: "a".repeat(64), dependencies: [] },
+        evidence: "fixture:antigravity",
+      },
+      sessionParentage: async () => ({ kind: "root" }),
+      roleScope: async ({ agentID }) => unrestrictedScope(agentID),
+      spawnEngine: async () => { throw new Error("unused") },
+      openSession: makeMockOpenSession({
+        sessionId: "agy-peer",
+        modelId: "gemini-4-carbon",
+        modelName: "Carbon",
+        onTurn: async (emit, _sid, text) => {
+          const key = text.includes("contended") ? "contended" : "other"
+          enteredTurnB.get(key)?.resolve()
+          await holdTurnB.get(key)?.promise
+          emit({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Driver B ${key} done.` } })
+        },
+      }),
+    }, { ownershipRegistry })
+    cleanups.push(async () => {
+      for (const h of holdTurnB.values()) h.resolve()
+      storageGateA.resolve()
+      parentageGateA.resolve()
+    })
+    cleanups.push(() => driverB.close())
+
+    await collectStream((await driverA.doStream(primaryCall(devinProfile.provider, parentID, "spawn three", "swe-2"))).stream)
+    const childPair = (toolCallId: string) => {
+      const d = foreignChildDigest(parentID, foreignID, toolCallId)
+      return [foreignChildSessionID(d), foreignChildPromptID(d)] as const
+    }
+    const [childContended, promptContended] = childPair("sub-contended")
+    const [childRace, promptRace] = childPair("sub-race")
+    const [childFree, promptFree] = childPair("sub-free")
+    const replayText = (parts: readonly LanguageModelV3StreamPart[]): string =>
+      parts.filter((part) => part.type === "text-delta").map((part) => part.delta).join("")
+    const normalReplay = async (sessionID: string, promptId: string, promptText: string): Promise<LanguageModelV3StreamPart[]> =>
+      collectStream((await driverA.doStream(replayCall({
+        provider: devinProfile.provider,
+        sessionID,
+        agent: devinProfile.internalAgent,
+        promptId,
+        promptText,
+      }))).stream)
+    await waitUntil(() =>
+      childPort.prompts.some((p) => p.sessionID === childContended) &&
+      childPort.prompts.some((p) => p.sessionID === childRace) &&
+      childPort.prompts.some((p) => p.sessionID === childFree),
+    )
+
+    // 1. Driver B holds active lease on childContended -> pre-aborted replay on Driver A MUST NOT overwrite/evict it.
+    enteredTurnB.set("contended", Promise.withResolvers<void>())
+    holdTurnB.set("contended", Promise.withResolvers<void>())
+    const turnBContended = collectStream(
+      (await driverB.doStream(primaryCall(antigravityProfile.provider, childContended, "contended turn", "gemini-4-carbon"))).stream,
+    )
+    await enteredTurnB.get("contended")!.promise
+    const activeLeaseBefore = ownershipRegistry.activeStateOf(childContended)?.activeTurn
+    expect(activeLeaseBefore?.harness).toBe(antigravityProfile.id)
+    evictedOnB.length = 0
+
+    const abortContended = new AbortController()
+    abortContended.abort(new Error("pre-aborted on contended child"))
+    const contendedCall = replayCall({
+      provider: devinProfile.provider,
+      sessionID: childContended,
+      agent: devinProfile.internalAgent,
+      promptId: promptContended,
+      promptText: "Task sub-contended",
+      abortSignal: abortContended.signal,
+    })
+    const contendedWithTag: LanguageModelV3CallOptions = {
+      ...contendedCall,
+      providerOptions: {
+        ...contendedCall.providerOptions,
+        [devinProfile.provider]: {
+          ...(contendedCall.providerOptions?.[devinProfile.provider] ?? {}),
+          [NATIVE_CLAIM_REQUEST_KEY]: "req-contended-peer",
+        },
+      },
+    }
+    const contendedParts = await collectStream((await driverA.doStream(contendedWithTag)).stream)
+    expect(contendedParts).toEqual([{ type: "stream-start", warnings: [] }])
+    expect(ownershipRegistry.activeStateOf(childContended)?.activeTurn).toEqual(activeLeaseBefore)
+    expect(evictedOnB).not.toContain(childContended)
+    expect(releasedClaimsA.filter(([, id]) => id === "req-contended-peer")).toHaveLength(1)
+
+    holdTurnB.get("contended")!.resolve()
+    const turnBContendedParts = await turnBContended
+    expect(turnBContendedParts.at(-1)?.type).toBe("finish")
+    expect(ownershipRegistry.activeStateOf(childContended)).toBeUndefined()
+
+    const contendedReplay = await normalReplay(childContended, promptContended, "Task sub-contended")
+    expect(contendedReplay.at(-1)?.type).toBe("finish")
+    expect(replayText(contendedReplay)).toBe("Done sub-contended")
+    await waitUntil(() => !driverA.ownsChild(childContended))
+    expect(ownershipRegistry.activeStateOf(childContended)).toBeUndefined()
+
+    // 2. Post-await shared ownership recheck: Driver B claims childRace while Driver A awaits mid-admission fallback parentage.
+    blockStorageForA = childRace
+    const raceAbort = new AbortController()
+    const raceStream = (await driverA.doStream(replayCall({
+      provider: devinProfile.provider,
+      sessionID: childRace,
+      agent: devinProfile.internalAgent,
+      promptId: promptRace,
+      promptText: "Task sub-race",
+      abortSignal: raceAbort.signal,
+    }))).stream
+    await storageEnteredA.promise
+    gateParentageForA = childRace
+    raceAbort.abort(new Error("abort during storage"))
+    storageGateA.resolve()
+    await parentageEnteredA.promise
+    const peerLease = {
+      sessionID: childRace,
+      harness: antigravityProfile.id,
+      turnId: "turn_peer_race_1",
+      transportRef: "gemini-4-carbon",
+      modeAgent: "build",
+      startedAt: Date.now(),
+    }
+    ownershipRegistry.beginTurn(peerLease)
+    evictedOnB.length = 0
+    parentageGateA.resolve()
+    // The aborted outer stream closes early; wait for fallback parentage consumption so the post-await recheck has run.
+    await raceFallbackConsumed.promise
+    const raceParts = await collectStream(raceStream)
+    expect(raceParts).toEqual([{ type: "stream-start", warnings: [] }])
+    expect(ownershipRegistry.activeStateOf(childRace)?.activeTurn).toEqual(peerLease)
+    expect(evictedOnB).not.toContain(childRace)
+    ownershipRegistry.endTurn(childRace, antigravityProfile.id, peerLease.turnId)
+
+    const raceReplay = await normalReplay(childRace, promptRace, "Task sub-race")
+    expect(raceReplay.at(-1)?.type).toBe("finish")
+    expect(replayText(raceReplay)).toBe("Done sub-race")
+    await waitUntil(() => !driverA.ownsChild(childRace))
+    expect(ownershipRegistry.activeStateOf(childRace)).toBeUndefined()
+
+    // 3. Cross-session 2-driver positive control: Driver B active on otherSessionID still allows Driver A to drain childFree.
+    enteredTurnB.set("other", Promise.withResolvers<void>())
+    holdTurnB.set("other", Promise.withResolvers<void>())
+    const turnBOther = collectStream(
+      (await driverB.doStream(primaryCall(antigravityProfile.provider, otherSessionID, "other live turn", "gemini-4-carbon"))).stream,
+    )
+    await enteredTurnB.get("other")!.promise
+    const otherLeaseBefore = ownershipRegistry.activeStateOf(otherSessionID)?.activeTurn
+    expect(otherLeaseBefore?.harness).toBe(antigravityProfile.id)
+
+    const abortFree = new AbortController()
+    abortFree.abort(new Error("pre-aborted cross-session free"))
+    const freeParts = await collectStream((await driverA.doStream(replayCall({
+      provider: devinProfile.provider,
+      sessionID: childFree,
+      agent: devinProfile.internalAgent,
+      promptId: promptFree,
+      promptText: "Task sub-free",
+      abortSignal: abortFree.signal,
+    }))).stream)
+    expect(freeParts).toEqual([{ type: "stream-start", warnings: [] }])
+    await waitUntil(() => !driverA.ownsChild(childFree))
+    expect(ownershipRegistry.activeStateOf(childFree)).toBeUndefined()
+    expect(ownershipRegistry.activeStateOf(otherSessionID)?.activeTurn).toEqual(otherLeaseBefore)
+
+    holdTurnB.get("other")!.resolve()
+    const turnBOtherParts = await turnBOther
+    expect(turnBOtherParts.at(-1)?.type).toBe("finish")
+    expect(ownershipRegistry.activeStateOf(otherSessionID)).toBeUndefined()
   })
 })

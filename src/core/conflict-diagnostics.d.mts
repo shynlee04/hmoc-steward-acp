@@ -121,6 +121,8 @@ export interface DiagnosticsHarnessEntry {
   readonly disagreement?: readonly string[]
 }
 
+export type OpenCodeHostVerdict = "consistent" | "newer" | "mismatch" | "unverified"
+
 export interface DiagnosticsReportInput {
   readonly package: { readonly name: string; readonly version: string }
   readonly host: {
@@ -137,6 +139,7 @@ export interface DiagnosticsReportInput {
     readonly supported: boolean
     readonly range: string
     readonly status: "supported" | "unsupported" | "missing"
+    readonly verdict?: OpenCodeHostVerdict
     readonly desktop: DiagnosticsDesktopProbe
   }
   readonly harnesses: readonly DiagnosticsHarnessEntry[]
@@ -149,7 +152,7 @@ export interface RedactedDiagnosticsReport {
   readonly schemaVersion: 1
   readonly package: DiagnosticsReportInput["package"]
   readonly host: DiagnosticsReportInput["host"]
-  readonly opencode: DiagnosticsReportInput["opencode"]
+  readonly opencode: DiagnosticsReportInput["opencode"] & { readonly verdict: OpenCodeHostVerdict }
   readonly harnesses: readonly DiagnosticsHarnessEntry[]
   readonly configError?: string
   readonly invalidClaims?: readonly string[]
@@ -174,7 +177,7 @@ export function buildRedactedDiagnosticsReport(
   redactOptions?: DiagnosticRedactionOptions,
 ): RedactedDiagnosticsReport
 export function formatRedactedDiagnosticsMarkdown(
-  report: RedactedDiagnosticsReport,
+  report: Omit<RedactedDiagnosticsReport, "opencode"> & { readonly opencode: DiagnosticsReportInput["opencode"] },
   redactOptions?: DiagnosticRedactionOptions,
 ): string
 export function formatDiagnosticsCliOutput(

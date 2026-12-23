@@ -13,6 +13,7 @@ import {
   isEligibleForGranularDenyPersistence,
 } from "../src/core/granular-deny-store"
 import { classifyAmbientMcp } from "../src/core/permission-mcp"
+import { antigravityProfile } from "../src/harness-antigravity"
 import {
   decideForeignPermission,
   decideProtectedAnchor,
@@ -499,7 +500,7 @@ describe("ACP-V2-27 P-4 & P-5: non-injection ask-unsaveable degradation and wide
 
     const cov = withAskingModeCoverage(
       { channels: [] },
-      { harness: "antigravity", mode: "default", availableModeIds: ["default"], denyInterception: false },
+      { harness: "antigravity", metadata: antigravityProfile.permissionMetadata, mode: "default", availableModeIds: ["default"], denyInterception: false },
     )
     const admitted = decideScopeAdmission({
       floor: TEST_FLOOR,
@@ -840,16 +841,23 @@ describe("ACP-V2-27 P-6, P-2 edge outcomes, P-5 onForeignEffect mediation, and c
     writeFileSync(join(cwd, "secret.txt"), "top-secret", "utf8")
     writeFileSync(join(cwd, ".env"), "API_KEY=123", "utf8")
     const store = memoryStore()
-    const granularDenyStore = createGranularDenyKvStore(store, { platform: POSIX_ENV.platform })
+    const granularDenyStore = createGranularDenyKvStore(store, {
+      platform: POSIX_ENV.platform,
+      policy: "persist-plain-reject",
+    })
 
-    // Write guard rejects wildcards, external_directory, multi-resource, ask-unsaveable, CorrectedError, and policy declines
-    expect(isEligibleForGranularDenyPersistence({ policy: DEFAULT_GRANULAR_DENY_POLICY, slug: "external_directory", resources: ["/tmp/*"], declineSource: "user" })).toBe(false)
-    expect(isEligibleForGranularDenyPersistence({ policy: DEFAULT_GRANULAR_DENY_POLICY, slug: "action", resources: ["a.ts", "b.ts"], declineSource: "user" })).toBe(false)
-    expect(isEligibleForGranularDenyPersistence({ policy: DEFAULT_GRANULAR_DENY_POLICY, slug: "action", resources: ["src/*.ts"], declineSource: "user" })).toBe(false)
-    expect(isEligibleForGranularDenyPersistence({ policy: DEFAULT_GRANULAR_DENY_POLICY, slug: "action", resources: ["src/a.ts"], askUnsaveable: true, declineSource: "user" })).toBe(false)
-    expect(isEligibleForGranularDenyPersistence({ policy: DEFAULT_GRANULAR_DENY_POLICY, slug: "action", resources: ["src/a.ts"], corrected: true, declineSource: "user" })).toBe(false)
-    expect(isEligibleForGranularDenyPersistence({ policy: DEFAULT_GRANULAR_DENY_POLICY, slug: "action", resources: ["src/a.ts"], declineSource: "policy" })).toBe(false)
-    expect(isEligibleForGranularDenyPersistence({ policy: DEFAULT_GRANULAR_DENY_POLICY, slug: "action", resources: ["src/a.ts"], declineSource: "user" })).toBe(true)
+    // ADR-20A: default policy ("explicit-only") does NOT auto-persist plain user rejects.
+    expect(DEFAULT_GRANULAR_DENY_POLICY).toBe("explicit-only")
+    expect(isEligibleForGranularDenyPersistence({ policy: DEFAULT_GRANULAR_DENY_POLICY, slug: "action", resources: ["src/a.ts"], declineSource: "user" })).toBe(false)
+
+    // Under opt-in "persist-plain-reject", write guard still rejects wildcards, external_directory, multi-resource, ask-unsaveable, CorrectedError, and policy declines
+    expect(isEligibleForGranularDenyPersistence({ policy: "persist-plain-reject", slug: "external_directory", resources: ["/tmp/*"], declineSource: "user" })).toBe(false)
+    expect(isEligibleForGranularDenyPersistence({ policy: "persist-plain-reject", slug: "action", resources: ["a.ts", "b.ts"], declineSource: "user" })).toBe(false)
+    expect(isEligibleForGranularDenyPersistence({ policy: "persist-plain-reject", slug: "action", resources: ["src/*.ts"], declineSource: "user" })).toBe(false)
+    expect(isEligibleForGranularDenyPersistence({ policy: "persist-plain-reject", slug: "action", resources: ["src/a.ts"], askUnsaveable: true, declineSource: "user" })).toBe(false)
+    expect(isEligibleForGranularDenyPersistence({ policy: "persist-plain-reject", slug: "action", resources: ["src/a.ts"], corrected: true, declineSource: "user" })).toBe(false)
+    expect(isEligibleForGranularDenyPersistence({ policy: "persist-plain-reject", slug: "action", resources: ["src/a.ts"], declineSource: "policy" })).toBe(false)
+    expect(isEligibleForGranularDenyPersistence({ policy: "persist-plain-reject", slug: "action", resources: ["src/a.ts"], declineSource: "user" })).toBe(true)
 
     let capturedEvents: NativeDelegationEvents | undefined
     let promptStarted = false
@@ -1349,7 +1357,7 @@ describe("Review remediation [B-1..B-4]: MCP URL validation, alias preservation,
     writeFileSync(join(cwd, "c.txt"), "C", "utf8")
     writeFileSync(join(cwd, "d.txt"), "D", "utf8")
     const store = memoryStore()
-    const kv = createGranularDenyKvStore(store, { platform: POSIX_ENV.platform })
+    const kv = createGranularDenyKvStore(store, { platform: POSIX_ENV.platform, policy: "persist-plain-reject" })
     let capturedEvents: NativeDelegationEvents | undefined
     let promptStarted = false
     let finishPrompt: ((v: { stopReason: string; text: string; thoughts: string }) => void) | undefined
@@ -1427,7 +1435,7 @@ describe("Review remediation [M-3, M-4, M-5]: Harness-scoped granular denies, on
   test("[M-3] default-account granular deny in one harness does not bleed across to another harness in the same workspace", async () => {
     const cwd = tempWorkspace("acp-v2-27-m3-harness-scope-")
     const store = memoryStore()
-    const kv = createGranularDenyKvStore(store, { platform: POSIX_ENV.platform })
+    const kv = createGranularDenyKvStore(store, { platform: POSIX_ENV.platform, policy: "persist-plain-reject" })
 
     const makeHarnessDriver = (profile: HarnessProfile, sessionId: string) => {
       let events: NativeDelegationEvents | undefined

@@ -1,3 +1,10 @@
+import {
+  createOwnershipTrampoline,
+  notifyBackgroundClearListeners,
+  registerIdempotentBackgroundClearListener,
+  upgradeLegacyOwnershipRegistry,
+} from "./session-ownership-upgrade"
+
 export type DriverIdentity =
   | { readonly kind: "harness"; readonly harness: string }
   | { readonly kind: "native"; readonly providerID: string }
@@ -150,6 +157,7 @@ export interface SessionOwnershipRegistry {
   markBackgroundSubagent(childSessionID: string): void
   isBackgroundSubagent(childSessionID: string): boolean
   clearBackgroundSubagent(childSessionID: string): void
+  registerBackgroundClearListener(cb: (childSessionID: string) => void): () => void
   activeStateOf(sessionID: string): SessionOwnershipState | undefined
   registerEvictionListener(harness: string, evict: (sessionID: string) => void): () => void
   evictOtherDrivers(sessionID: string, current: DriverIdentity): void
@@ -162,12 +170,23 @@ interface MutableOwnershipEntry {
   readonly foreignExecuted: Set<string>
 }
 
-const MAX_BACKGROUND_SUBAGENTS = 256
+const MAX_BACKGROUND_SUBAGENTS = 1024
+const OWNERSHIP_BAG_V2 = Symbol.for("hmoc.steward.ownership.bag.v2")
 
-export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
-  const entries = new Map<string, MutableOwnershipEntry>()
-  const listeners = new Map<string, Set<(sessionID: string) => void>>()
-  const backgroundSubagents = new Set<string>()
+interface OwnershipStateData {
+  readonly version: 2
+  readonly entries: Map<string, MutableOwnershipEntry>
+  readonly listeners: Map<string, Set<(sessionID: string) => void>>
+  readonly backgroundSubagents: Set<string>
+  readonly backgroundClearListeners: Set<(childSessionID: string) => void>
+}
+
+interface OwnershipStateBag extends OwnershipStateData {
+  impl: SessionOwnershipRegistry
+}
+
+const buildSessionOwnershipImpl = (bag: OwnershipStateData): SessionOwnershipRegistry => {
+  const { entries, listeners, backgroundSubagents, backgroundClearListeners } = bag
 
   const getOrCreate = (sessionID: string): MutableOwnershipEntry => {
     let entry = entries.get(sessionID)
@@ -258,7 +277,6 @@ export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
         if (oldest !== undefined) backgroundSubagents.delete(oldest)
       }
       backgroundSubagents.add(childSessionID)
-      // Self-heal if session.execution.started raced ahead of launch metadata.
       for (const [parentID, entry] of [...entries.entries()]) {
         if (entry.foregroundSubagents.delete(childSessionID)) {
           pruneIfEmpty(parentID, entry)
@@ -269,7 +287,12 @@ export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
       return backgroundSubagents.has(childSessionID)
     },
     clearBackgroundSubagent(childSessionID) {
-      backgroundSubagents.delete(childSessionID)
+      if (backgroundSubagents.delete(childSessionID)) {
+        notifyBackgroundClearListeners(backgroundClearListeners, childSessionID)
+      }
+    },
+    registerBackgroundClearListener(cb) {
+      return registerIdempotentBackgroundClearListener(backgroundClearListeners, cb)
     },
     activeStateOf(sessionID) {
       const entry = entries.get(sessionID)
@@ -297,29 +320,75 @@ export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
     evictOtherDrivers,
     forgetSession(sessionID) {
       entries.delete(sessionID)
-      backgroundSubagents.delete(sessionID)
+      const removedBackground = backgroundSubagents.delete(sessionID)
       for (const [parentID, entry] of [...entries.entries()]) {
         entry.foregroundSubagents.delete(sessionID)
         entry.foreignExecuted.delete(sessionID)
         pruneIfEmpty(parentID, entry)
       }
+      if (removedBackground) notifyBackgroundClearListeners(backgroundClearListeners, sessionID)
     },
   }
+}
+
+export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
+  const data: OwnershipStateData = {
+    version: 2,
+    entries: new Map(),
+    listeners: new Map(),
+    backgroundSubagents: new Set(),
+    backgroundClearListeners: new Set(),
+  }
+  const bag: OwnershipStateBag = Object.assign(data, {
+    impl: buildSessionOwnershipImpl(data),
+  })
+  const trampoline = createOwnershipTrampoline(() => bag.impl)
+  Object.defineProperty(trampoline, OWNERSHIP_BAG_V2, {
+    value: bag,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  })
+  return trampoline
+}
+
+const isOwnershipStateBag = (value: unknown): value is OwnershipStateBag => {
+  if (typeof value !== "object" || value === null) return false
+  const impl = Reflect.get(value, "impl")
+  return (
+    Reflect.get(value, "version") === 2 &&
+    Reflect.get(value, "entries") instanceof Map &&
+    Reflect.get(value, "listeners") instanceof Map &&
+    Reflect.get(value, "backgroundSubagents") instanceof Set &&
+    Reflect.get(value, "backgroundClearListeners") instanceof Set &&
+    typeof impl === "object" &&
+    impl !== null
+  )
 }
 
 declare global {
   var __hmocStewardOwnershipRegistriesV1: Map<string, SessionOwnershipRegistry> | undefined
 }
 
-// Process-scoped ownership registry keyed by structural workspace location so
-// active turn leases, foreground/background subagents, and eviction listeners
-// survive cross-snapshot path reloads while keeping isolated unit-test maps.
+// Process-scoped ownership registry keyed by structural workspace location.
+// Stores a generation-stable trampoline backed by a mutable bag+impl so reloads
+// refresh methods in place while preserving object identity and rollback safety.
 export const sessionOwnershipRegistryFor = (locationKey: string): SessionOwnershipRegistry => {
   const registries = (globalThis.__hmocStewardOwnershipRegistriesV1 ??= new Map())
-  let registry = registries.get(locationKey)
-  if (registry === undefined) {
-    registry = createSessionOwnershipRegistry()
-    registries.set(locationKey, registry)
+  const existing = registries.get(locationKey)
+  if (existing !== undefined) {
+    const bag: unknown = Reflect.get(existing, OWNERSHIP_BAG_V2)
+    if (isOwnershipStateBag(bag)) {
+      bag.impl = buildSessionOwnershipImpl(bag)
+      return existing
+    }
+    const upgraded = upgradeLegacyOwnershipRegistry(existing)
+    if (upgraded !== undefined) {
+      if (upgraded !== existing) registries.set(locationKey, upgraded)
+      return upgraded
+    }
   }
-  return registry
+  const created = createSessionOwnershipRegistry()
+  registries.set(locationKey, created)
+  return created
 }

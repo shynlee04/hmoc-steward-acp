@@ -318,7 +318,6 @@ describe("VJ-3 builtin subagent and universal results", () => {
         antigravity: {
           FAKE_ACP_CONFIG: configPath,
           FAKE_ACP_MODEL_THINKING: AGY_1_4_3_MODEL_THINKING,
-          FAKE_ACP_NATIVE_POLICY: "1",
           FAKE_ACP_SCENARIO: "rich",
         },
       },

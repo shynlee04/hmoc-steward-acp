@@ -1,5 +1,6 @@
 import { type SessionUpdate } from "../../acp"
 import { advertisesLoadSession } from "../../acp-session-core"
+import { advertisesResumeSession } from "../../harnesses/v1-session"
 import { bindingText, isOwnedTrajectoryBinding } from "../../core/native-binding"
 import { harnessPolicyArtifactRefusal } from "../../core/permission-policy"
 import type { PreparedEngineLaunch } from "../../engine-launch"
@@ -209,14 +210,20 @@ const healSettledWitness = async (runtime: ProviderRuntime, binding: OwnedTrajec
   // The settlement gate applies to the witness too: a `reconciled` ack is
   // echo-fabricated history, not observed settlement — never heal it.
   if (!settlementObserved(witness)) return { kind: "none" }
+  const {
+    inputDispositions: _staleDispositions,
+    replayableCancelledInputs: _staleReplayable,
+    ...bindingBase
+  } = binding
   const healed: OwnedTrajectoryBinding = {
-    ...binding,
+    ...bindingBase,
     phase: "acknowledged",
     foreignAck: witness.foreignAck,
     digest: witness.digest,
     sentText: witness.sentText,
     consumedInputs: witness.consumedInputs,
     ...(witness.inputDispositions === undefined ? {} : { inputDispositions: witness.inputDispositions }),
+    ...(witness.replayableCancelledInputs === undefined ? {} : { replayableCancelledInputs: witness.replayableCancelledInputs }),
     roleDelivery: witness.roleDelivery,
   }
   try {
@@ -341,8 +348,10 @@ export const reconcileAmbiguous = async (
   if (refused !== undefined) return paused(refused.reason, { message: refused.message })
   authorizeServing?.(session)
   // ND-52: same advertised-capability gate as attachForeignSession — a named
-  // pause before any session/load frame, the ambiguous record untouched.
-  if (session.capabilities.initialized !== undefined && !advertisesLoadSession(session.capabilities.initialized)) {
+  // pause before any session/load or session/resume frame, the ambiguous record untouched.
+  const supportsLoad = advertisesLoadSession(session.capabilities.initialized)
+  const supportsResume = advertisesResumeSession(session.capabilities.initialized)
+  if (session.capabilities.initialized !== undefined && !supportsLoad && !supportsResume) {
     return paused("load-unsupported", { harness: runtime.options.profile.id, capability: "loadSession" })
   }
   const replayed: SessionUpdate[] = []
@@ -352,7 +361,7 @@ export const reconcileAmbiguous = async (
     targetHost: string,
     sid: string,
     cwd: string,
-    resumeInput?: { readonly mcpServers?: readonly import("../../acp").McpServerEntry[]; readonly systemPrompt?: string },
+    resumeInput?: { readonly mcpServers?: readonly import("../../acp").McpServerEntry[]; readonly systemPrompt?: string; readonly preferResume?: boolean },
   ) => {
     const doResume = async () => {
       const slot = runtime.enginePool.slotForSession(session) ?? runtime.enginePool.peekSlot(binding.accountId)
@@ -395,7 +404,7 @@ export const reconcileAmbiguous = async (
     },
     hostSessionId,
     allowNeverPromptedFallback: false,
-    forceLoadForReplay: true,
+    forceLoadForReplay: supportsLoad,
     driftJournalTag: "reconcile",
     onReplayUpdate: (update) => replayed.push(update),
     verifyReplayed: () => {

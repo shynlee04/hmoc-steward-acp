@@ -8,13 +8,9 @@ export const GRANULAR_DENY_KV_KEY = "permission-denies/v1"
 
 const CTRL_CHARS = /[\p{Cc}]/u
 
-export interface GranularDenyPolicy {
-  readonly persistOnPlainReject: boolean
-}
+export type GranularDenyPolicy = "explicit-only" | "persist-plain-reject"
 
-export const DEFAULT_GRANULAR_DENY_POLICY: GranularDenyPolicy = Object.freeze({
-  persistOnPlainReject: true,
-})
+export const DEFAULT_GRANULAR_DENY_POLICY: GranularDenyPolicy = "explicit-only"
 
 export interface GranularDenyKey {
   readonly harnessId: string
@@ -251,7 +247,7 @@ export const isEligibleForGranularDenyPersistence = (input: {
   readonly declineSource?: "user" | "policy"
 }): boolean => {
   const policy = input.policy ?? DEFAULT_GRANULAR_DENY_POLICY
-  if (!policy.persistOnPlainReject) return false
+  if (policy !== "persist-plain-reject") return false
   if (input.slug !== "action") return false
   if (input.askUnsaveable === true) return false
   if (input.corrected === true) return false

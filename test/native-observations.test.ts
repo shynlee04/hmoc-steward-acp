@@ -48,7 +48,7 @@ const open = async (
   writeFileSync(config, JSON.stringify(AGY_CATALOG))
   const records = new Map<string, unknown>()
   const baseSpawn = fakeEngineSpawn({ scenario: "observations", dialect, env: {
-    FAKE_ACP_LOG: wire, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits",
+    FAKE_ACP_LOG: wire, FAKE_ACP_INITIAL_MODE: "accept-edits",
     FAKE_ACP_OBSERVATIONS: script, FAKE_ACP_OBSERVATIONS_RELEASE: release,
     ...(profile === antigravityProfile ? { FAKE_ACP_CONFIG: config } : {}),
   } })
@@ -356,7 +356,7 @@ test("ND-23: per-ID lifecycle retains running detail before its result; foreign 
     toolName: "edit",
     result: {
       type: "text",
-      value: "",
+      value: `Edited ${join(session.dir, "edit-target.txt")}`,
     },
   })
   expect(results(session.parts)[1]?.result).toEqual({ type: "text", value: "write step one" })
@@ -369,14 +369,14 @@ test("ND-23: per-ID lifecycle retains running detail before its result; foreign 
 })
 
 for (const entry of [
-  { foreign: "read", input: { file_path: "/foreign/a.ts", offset: 4, limit: 9 }, native: "read", expected: { path: "/foreign/a.ts", offset: 4, limit: 9 } },
-  { foreign: "edit", input: { file_path: "/foreign/a.ts", old_string: "a", new_string: "b", replace_all: true }, native: "edit", expected: { path: "/foreign/a.ts", oldString: "a", newString: "b", replaceAll: true } },
-  { foreign: "write", input: { file_path: "/foreign/new.ts", content: "actual full file" }, native: "write", expected: { path: "/foreign/new.ts", content: "actual full file" } },
-  { foreign: "apply_patch", input: { patch_text: "*** Begin Patch\n*** Delete File: a.ts\n*** End Patch" }, native: "patch", expected: { patchText: "*** Begin Patch\n*** Delete File: a.ts\n*** End Patch" } },
-  { foreign: "bash", input: { command: "foreign-command", cwd: "/foreign", timeout: 987, background: false }, native: "shell", expected: { command: "foreign-command", workdir: "/foreign", timeout: 987, background: false } },
-  { foreign: "shell", input: { command: "foreign-command" }, native: "shell", expected: { command: "foreign-command" } },
-  { foreign: "grep", input: { pattern: "needle", path: "src", include: "*.ts", literal: true, caseSensitive: false, limit: 7 }, native: "grep", expected: { pattern: "needle", path: "src", include: "*.ts", literal: true, caseSensitive: false, limit: 7 } },
-  { foreign: "glob", input: { pattern: "**/*.ts", path: "src", hidden: true, limit: 6 }, native: "glob", expected: { pattern: "**/*.ts", path: "src", hidden: true, limit: 6 } },
+  { foreign: "read", input: { file_path: "/foreign/a.ts", offset: 4, limit: 9 }, native: "read", expected: { path: "/foreign/a.ts", offset: 4, limit: 9 }, expectedValue: "" },
+  { foreign: "edit", input: { file_path: "/foreign/a.ts", old_string: "a", new_string: "b", replace_all: true }, native: "edit", expected: { path: "/foreign/a.ts", oldString: "a", newString: "b", replaceAll: true }, expectedValue: "Edited /foreign/a.ts" },
+  { foreign: "write", input: { file_path: "/foreign/new.ts", content: "actual full file" }, native: "write", expected: { path: "/foreign/new.ts", content: "actual full file" }, expectedValue: "Wrote /foreign/new.ts" },
+  { foreign: "apply_patch", input: { patch_text: "*** Begin Patch\n*** Delete File: a.ts\n*** End Patch" }, native: "patch", expected: { patchText: "*** Begin Patch\n*** Delete File: a.ts\n*** End Patch" }, expectedValue: "Applied patch" },
+  { foreign: "bash", input: { command: "foreign-command", cwd: "/foreign", timeout: 987, background: false }, native: "shell", expected: { command: "foreign-command", workdir: "/foreign", timeout: 987, background: false }, expectedValue: "" },
+  { foreign: "shell", input: { command: "foreign-command" }, native: "shell", expected: { command: "foreign-command" }, expectedValue: "" },
+  { foreign: "grep", input: { pattern: "needle", path: "src", include: "*.ts", literal: true, caseSensitive: false, limit: 7 }, native: "grep", expected: { pattern: "needle", path: "src", include: "*.ts", literal: true, caseSensitive: false, limit: 7 }, expectedValue: "" },
+  { foreign: "glob", input: { pattern: "**/*.ts", path: "src", hidden: true, limit: 6 }, native: "glob", expected: { pattern: "**/*.ts", path: "src", hidden: true, limit: 6 }, expectedValue: "" },
 ]) {
   test(`ND-23: ${entry.foreign} uses literal v2.0.25 fields, preserving actual foreign input`, async () => {
     const session = await open([
@@ -389,7 +389,7 @@ for (const entry of [
     expect(JSON.parse(calls(session.parts)[0]!.input)).toEqual(entry.expected)
     expect(provenance(calls(session.parts)[0])).toMatchObject({ foreignToolName: entry.foreign, rawInputChars: JSON.stringify(entry.input).length })
     expect(results(session.parts)).toHaveLength(1)
-    expect(results(session.parts)[0]).toMatchObject({ toolName: entry.native, result: { type: "text", value: "" } })
+    expect(results(session.parts)[0]).toMatchObject({ toolName: entry.native, result: { type: "text", value: entry.expectedValue } })
     expect(provenance(results(session.parts)[0])).toMatchObject({ rawOutputChars: JSON.stringify({ actual: [1, false, null] }).length, rawInputChars: JSON.stringify(entry.input).length })
   })
 }
@@ -514,7 +514,8 @@ test("ND-23: call previews/diffs are retained, never invented as a foreign resul
   await session.release()
   expect(results(session.parts)).toHaveLength(1)
   const result = results(session.parts)[0]!
-  expect(result.result).toEqual({ type: "text", value: "" })
+  expect(result.result).toEqual({ type: "text", value: "Wrote /foreign/new.ts" })
+  expect(JSON.stringify(result.result)).not.toContain("preview, not output")
   expect(provenance(result)).toMatchObject({ missing: ["result not reported"],
     blocks: [{ type: "text", textChars: "preview, not output".length }, { type: "diff", path: "/foreign/new.ts", newLines: 1 }] })
 })
@@ -1316,7 +1317,7 @@ test("MH-22: Antigravity file tools normalize to native read/write/edit cards wi
   const observedResults = results(parts)
   expect(observedResults.find((r) => r.toolCallId === "mh22-edit-raw")?.result).toEqual({
     type: "text",
-    value: "",
+    value: "Edited /repo/src/acp.ts",
   })
   expect(observedResults.find((r) => r.toolCallId === "mh22-replace-diff")?.result).toEqual({
     type: "text",
@@ -1324,15 +1325,15 @@ test("MH-22: Antigravity file tools normalize to native read/write/edit cards wi
   })
   expect(observedResults.find((r) => r.toolCallId === "mh22-nameless-edit-diff")?.result).toEqual({
     type: "text",
-    value: "",
+    value: "Edited /repo/src/nameless.ts",
   })
   expect(observedResults.find((r) => r.toolCallId === "mh22-edit-small-interior")?.result).toEqual({
     type: "text",
-    value: "",
+    value: "Edited /repo/src/small-interior.ts",
   })
   expect(observedResults.find((r) => r.toolCallId === "mh22-edit-over-budget")?.result).toEqual({
     type: "text",
-    value: "",
+    value: "Edited /repo/src/over-budget.ts",
   })
 
   // Verbatim foreignToolName preserved in providerMetadata
@@ -1375,7 +1376,7 @@ test("MH-30: a wire AcpToolDiff projects path/oldText/newText verbatim into the 
   const result = results(session.parts).find((part) => part.toolCallId === "mh30-edit-diff")!
   expect(result).toMatchObject({
     toolName: "edit", isError: false,
-    result: { type: "text", value: "" },
+    result: { type: "text", value: "Edited /foreign/truth.ts" },
   })
   expect(provenance(result)).toMatchObject({
     status: "completed", foreignToolName: "edit",
@@ -1426,7 +1427,7 @@ test("ND-23 snapshot bound: a ~200 KB diff's operand bodies never persist in pro
     expect(JSON.stringify(meta)).not.toContain("oldText")
     expect(JSON.stringify(meta)).not.toContain("newText")
   }
-  expect(results(parts)[0]).toMatchObject({ toolName: "edit", isError: false, result: { type: "text", value: "" } })
+  expect(results(parts)[0]).toMatchObject({ toolName: "edit", isError: false, result: { type: "text", value: "Edited /foreign/fat.ts" } })
 })
 
 test("ND-23 snapshot bound: a write-shaped diff without a baseline projects newLines only — no oldLines, no operand body", () => {

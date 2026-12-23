@@ -3,15 +3,15 @@ import type { AcpJson, AcpJsonObject, ForeignToolUpdate } from "../acp"
 import type { ForeignReachability } from "../foreign-reachability"
 import type { HarnessProfile } from "../harness-profile"
 import { asString, CAPACITY_FAILURE_REMEDY, standardDialect, type ForeignToolFacts } from "../wire-dialect"
+import { compactBlock, compactDiffBlock, reportedTextOutput } from "./native-observation-blocks"
 import {
   boundSummary,
-  compactBlock,
   compactBody,
-  compactDiffBlock,
   formatObservationDiffs,
   nativeToolInput,
   sanitizeObservationSnapshotNamed,
   sanitizeUrlsInText,
+  synthesizeEmptyObservationOutput,
 } from "./native-observation-format"
 
 export interface HeldObservationOutcome {
@@ -67,45 +67,6 @@ const newObservation = (): Observation => ({
 })
 
 const isForeignTerminal = (status: AcpJson | undefined): boolean => status !== undefined && FOREIGN_TERMINAL_STATUSES.has(status)
-
-const blockText = (block: AcpJson): { readonly text: string; readonly nonText: boolean } | undefined => {
-  if (block === null || typeof block !== "object" || Array.isArray(block)) return undefined
-  if (block.type === "text" && typeof block.text === "string") return { text: block.text, nonText: false }
-  if (block.type === "resource") {
-    const label =
-      (typeof block.name === "string" && block.name.trim() !== "" ? block.name.trim() : undefined) ??
-      (typeof block.uri === "string" && block.uri.trim() !== "" ? block.uri.trim() : undefined)
-    const mime = typeof block.mimeType === "string" && block.mimeType.trim() !== "" ? block.mimeType.trim() : undefined
-    const header = label !== undefined
-      ? `[resource ${label}${mime === undefined ? "" : ` (${mime})`}]`
-      : `[resource${mime === undefined ? "" : ` (${mime})`}]`
-    if (typeof block.text === "string" && block.text !== "") {
-      return { text: `${header}\n${block.text}`, nonText: true }
-    }
-    return { text: header, nonText: true }
-  }
-  if (block.type === "image") {
-    const mime = typeof block.mimeType === "string" && block.mimeType.trim() !== "" ? ` ${block.mimeType.trim()}` : ""
-    const uri = typeof block.uri === "string" && block.uri.trim() !== "" ? ` ${block.uri.trim()}` : ""
-    const bytes = typeof block.dataBytes === "number" ? ` (${block.dataBytes}B)` : ""
-    return { text: `[image${mime}${uri}${bytes}]`, nonText: true }
-  }
-  if (block.type === "terminal" && typeof block.terminalId === "string" && block.terminalId.trim() !== "") {
-    return { text: `[terminal ${block.terminalId.trim()}]`, nonText: true }
-  }
-  return undefined
-}
-
-// ACP update content replaces earlier content, so the latest reported blocks form the output.
-const reportedTextOutput = (blocks: readonly AcpJson[] | undefined): string => {
-  const entries = (blocks ?? []).flatMap((block) => {
-    const entry = blockText(block)
-    return entry === undefined ? [] : [entry]
-  })
-  if (entries.length === 0) return ""
-  if (entries.every((entry) => !entry.nonText)) return entries.map((entry) => entry.text).join("")
-  return entries.map((entry) => entry.text).filter((text) => text !== "").join("\n")
-}
 
 const missingSignals = (state: Observation, hasDerivedOutput = false): AcpJson[] => [
   ...(state.data.foreignToolName === undefined ? ["tool name not reported"] : []),
@@ -273,13 +234,15 @@ export const createNativeObservations = (options: ObservationOptions) => {
         ? sanitizeUrlsInText(facts.planText)
         : undefined
     const diffText =
-      toolName === options.profile.observation.tool &&
-      state.diffs.length > 0 &&
-      (state.outputBlocks === undefined || state.outputBlocks.length > 0 || state.diffs.length > 1 || (facts.editHunkCount ?? 0) > 1)
+      toolName === options.profile.observation.tool && state.diffs.length > 0
         ? formatObservationDiffs(state.diffs)
         : multiHunkDiffText
-    const upstream =
+    const combined =
       diffText === undefined ? upstreamClean : upstreamClean === "" ? diffText : `${upstreamClean}\n\n${diffText}`
+    const upstream =
+      !failed && combined === ""
+        ? synthesizeEmptyObservationOutput(toolName, options.profile.observation.tool, state.data, facts, state.diffs)
+        : combined
     // NBR-10: attribution runs only on a genuine foreign failure — a
     // `status:"failed"` the foreign side itself reported. Cancelled and
     // user-stopped calls (`canceled` meta or "cancelled" status) render
@@ -334,6 +297,13 @@ export const createNativeObservations = (options: ObservationOptions) => {
     return result
   }
 
+  const compactHeldSubagentOutput = (toolName: string, outcome: HeldObservationOutcome): string => {
+    const clean = sanitizeUrlsInText(outcome.output)
+    if (toolName !== "subagent" || outcome.childSessionIDs.length === 0 || outcome.state === "running" || clean.length <= 512) return clean
+    const suffix = `\n\n[Full output (${clean.length} chars) stored in child session ${outcome.childSessionIDs.join(", ")}]`
+    return `${clean.slice(0, Math.max(64, 512 - suffix.length - 1)).trimEnd()}…${suffix}`
+  }
+
   const recordHeldResult = (
     state: Observation,
     toolCallId: string,
@@ -341,7 +311,7 @@ export const createNativeObservations = (options: ObservationOptions) => {
     outcome: HeldObservationOutcome,
   ): ObservationResultPart => {
     const failed = outcome.state === "error" || outcome.state === "cancelled"
-    const value = sanitizeUrlsInText(outcome.output)
+    const value = compactHeldSubagentOutput(toolName, outcome)
     const meta: AcpJsonObject = {
       ...snapshot(state, value !== ""),
       ...(outcome.childSessionIDs.length === 0 ? {} : { childSessionIDs: [...outcome.childSessionIDs] }),
@@ -350,11 +320,8 @@ export const createNativeObservations = (options: ObservationOptions) => {
     state.presentation = { kind: "settled" }
     settledCount += 1
     return {
-      type: "tool-result",
-      toolCallId: wireEmittedCallId(toolCallId),
-      toolName,
-      result: { type: failed ? "error" : "text", value },
-      isError: failed,
+      type: "tool-result", toolCallId: wireEmittedCallId(toolCallId), toolName,
+      result: { type: failed ? "error" : "text", value }, isError: failed,
       providerMetadata: { [options.profile.provider]: { [options.profile.observation.metaKey]: meta } },
     }
   }

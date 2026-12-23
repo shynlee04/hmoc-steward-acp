@@ -142,7 +142,7 @@ describe("decodeConfigOptionsResponse — boolean & grouped options", () => {
     expect(catalog.model?.currentValue).toBe("m-pro")
   })
 
-  test("rejects malformed groups, empty groups, nested groups, mixed entries, and cross-group duplicate values", () => {
+  test("rejects malformed groups, nested groups, mixed entries, and same-group duplicate values while accepting empty groups and deduplicating cross-group values", () => {
     expect(decodeConfigOptionsResponse({
       configOptions: [{ id: "m", type: "select", currentValue: "a", options: [{ group: "g1", name: "G1" }] }],
     }).kind).toBe("malformed")
@@ -153,7 +153,10 @@ describe("decodeConfigOptionsResponse — boolean & grouped options", () => {
 
     expect(decodeConfigOptionsResponse({
       configOptions: [{ id: "m", type: "select", currentValue: "a", options: [{ groupId: "g1", name: "G1", options: [] }] }],
-    }).kind).toBe("malformed")
+    })).toEqual({
+      kind: "options",
+      configOptions: [{ id: "m", name: "m", type: "select", currentValue: "a", options: [] }],
+    })
 
     expect(decodeConfigOptionsResponse({
       configOptions: [{ id: "m", type: "select", currentValue: "a", options: [{ groupId: "g1", options: [{ value: "a", name: "A" }] }] }],
@@ -171,6 +174,20 @@ describe("decodeConfigOptionsResponse — boolean & grouped options", () => {
         options: [
           { group: "g1", name: "G1", options: [{ value: "a", name: "A" }] },
           { group: "g2", name: "G2", options: [{ value: "a", name: "A duplicate" }] },
+        ],
+      }],
+    })).toEqual({
+      kind: "options",
+      configOptions: [{ id: "m", name: "m", type: "select", currentValue: "a", options: [{ value: "a", name: "A" }] }],
+    })
+
+    expect(decodeConfigOptionsResponse({
+      configOptions: [{
+        id: "m",
+        type: "select",
+        currentValue: "a",
+        options: [
+          { group: "g1", name: "G1", options: [{ value: "a", name: "A" }, { value: "a", name: "A same-group dup" }] },
         ],
       }],
     }).kind).toBe("malformed")

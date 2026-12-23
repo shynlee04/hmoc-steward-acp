@@ -1,207 +1,221 @@
-import {
-  decodeConfigOptionsResponse,
-  executeConfirmedConfigWrite,
-  findCatalogFacet,
-  type ForeignSessionCatalog,
-} from "../../acp-session-core"
-import {
-  isModeMatching,
-  isPlanAgentScope,
-  isPrimaryExecuteAgent,
-  modeCandidateList,
-  withVendorPlanModeCoverage,
-} from "../../core/mode-policy"
-import {
-  evaluateAskingCoverageSupport,
-  INTERACTIVE_ASK_CLASSES,
-  withAskingModeCoverage,
-  withBridgeSubagentCoverage,
-  type NativeForeignCoverage,
-  type NativeScopePolicy,
-} from "../../core/permission-policy"
+import { configFrameOrder, type ConfigOption } from "../../acp"
+import { isCleanNonModeConfigOptionsAck } from "../../acp-legacy-writes"
+import { decodeConfigOptionsResponse, executeConfirmedConfigWrite, findCatalogFacet, hasAmbiguousDuplicateConfigOption, validateDecodedTargetOption, type ForeignSessionCatalog } from "../../acp-session-core"
+import { evaluateVendorPlanModeStage, isModeMatching, isPlanAgentScope, isPrimaryExecuteAgent, modeCandidateList, modesMatch, withVendorPlanModeCoverage, type AdmittedPermissionModeSelection } from "../../core/mode-policy"
+import { evaluateAskingCoverageSupport, INTERACTIVE_ASK_CLASSES, withAskingModeCoverage, withBridgeSubagentCoverage, withDenyOnlyModeCoverage, type NativeForeignCoverage, type NativeScopePolicy, type NativeSessionParentage } from "../../core/permission-policy"
 import { assertDelegatedMode, resolveProfileMode, type HarnessProfile } from "../../harness-profile"
 import { recordCatalogObservation } from "./catalog-evidence"
-import { type ModeObservationSource, emptySessionCatalog, adoptWriteResponse, noteModeObservation } from "./catalog-state"
+import { type ModeObservationSource, emptySessionCatalog, adoptWriteResponse, invalidatePermissionValue, noteModeObservation, wasAppliedOnReceipt } from "./catalog-state"
 import { type RuntimeServingSession, terminalForeignFailure } from "./engine-session"
 import { journal } from "./journal"
 import { mapGet, mapHas, mapSet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
-export interface PermissionsFacetAssertion {
-  readonly id: string
-  readonly value: string
-}
+interface PermissionsFacetAssertion { readonly id: string; readonly value: string }
+
+const follows = (later: number | undefined, earlier: number | undefined): boolean =>
+  later !== undefined && earlier !== undefined && later > earlier
 
 interface BypassAssertionTarget {
   readonly restoreFromPlan: boolean
+  readonly restoringBaseline: boolean
   readonly targetAssertedMode: string
   readonly targetModeCandidates: readonly string[] | undefined
 }
 
+type BaselineModeProfile = Pick<
+  HarnessProfile,
+  "planMode" | "planModes" | "delegatedMode" | "delegatedModes" | "askingMode" | "askingModes" | "permissionMetadata"
+>
+
+export const nonExecuteBaselineCandidates = (profile: BaselineModeProfile): readonly string[] => {
+  const meta = profile.permissionMetadata
+  const delegated = modeCandidateList(profile.delegatedMode, profile.delegatedModes)
+  const askingOnly = modeCandidateList(
+    meta?.askingPosture.kind === "mode" ? meta.askingPosture.askingMode : profile.askingMode,
+    meta?.askingPosture.kind === "mode" ? meta.askingPosture.askingModes : profile.askingModes,
+  ).filter((mode) => !isModeMatching(mode, delegated))
+  return modeCandidateList(profile.planMode, [
+    ...(profile.planModes ?? []),
+    ...(meta?.readOnlyQaModes ?? []),
+    ...(meta?.askingPosture.kind === "none" ? (meta.askingPosture.readOnlyQa?.modes ?? []) : []),
+    ...askingOnly,
+  ])
+}
+
 export const resolveBypassAssertionTarget = (input: {
   readonly freshTrajectory: boolean
+  readonly parentage: Exclude<NativeSessionParentage, { kind: "unknown" }>["kind"]
   readonly priorScopePolicy: NativeScopePolicy | undefined
   readonly priorBaselineModeId: string | undefined
   readonly currentAgent: string | undefined
-  readonly profile: Pick<HarnessProfile, "planMode" | "planModes" | "delegatedMode" | "delegatedModes">
+  readonly liveCurrentModeId?: string
+  readonly profile: BaselineModeProfile
   readonly harnessOwnedPolicy: boolean
-  readonly assertedMode: string
-  readonly modeCandidates?: readonly string[]
-  readonly derivedRegime?: "delegated" | "asking" | "plan"
+  readonly permissionSelection: AdmittedPermissionModeSelection
   readonly modeDerivation?: { readonly edit: "allow" | "ask" | "deny" }
 }): BypassAssertionTarget => {
-  const restoreFromPlan =
-    !input.freshTrajectory &&
-    isPlanAgentScope(input.priorScopePolicy) &&
-    input.currentAgent !== undefined &&
-    isPrimaryExecuteAgent(input.currentAgent)
+  const { permissionSelection: selection } = input
   const planCandidates = modeCandidateList(input.profile.planMode, input.profile.planModes)
+  const nonExecuteCandidates = nonExecuteBaselineCandidates(input.profile)
+  const liveInPlanMode = input.liveCurrentModeId !== undefined && isModeMatching(input.liveCurrentModeId, planCandidates)
+  const priorWasPlan = isPlanAgentScope(input.priorScopePolicy)
+  const priorExecuteBaseline =
+    input.priorBaselineModeId !== undefined && !isModeMatching(input.priorBaselineModeId, nonExecuteCandidates)
+  const restoreFromPlan =
+    input.parentage === "root" &&
+    input.currentAgent !== undefined &&
+    isPrimaryExecuteAgent(input.currentAgent) &&
+    ((!input.freshTrajectory && priorWasPlan) || (liveInPlanMode && (priorWasPlan || priorExecuteBaseline)))
   const delegatedCandidates = modeCandidateList(input.profile.delegatedMode, input.profile.delegatedModes)
-  const restoreBaseline =
-    input.priorBaselineModeId !== undefined && !isModeMatching(input.priorBaselineModeId, planCandidates)
-      ? input.priorBaselineModeId
-      : undefined
+  const restoreBaseline = !input.freshTrajectory && priorExecuteBaseline ? input.priorBaselineModeId : undefined
   const restoringBaseline =
     restoreFromPlan &&
+    selection.kind === "delegated" &&
     (input.harnessOwnedPolicy ||
-      (input.derivedRegime !== "asking" &&
-        (input.modeDerivation !== undefined
-          ? input.modeDerivation.edit === "allow"
-          : isModeMatching(input.assertedMode, delegatedCandidates))))
+      (input.modeDerivation !== undefined
+        ? input.modeDerivation.edit === "allow"
+        : isModeMatching(selection.mode, delegatedCandidates)))
   return {
     restoreFromPlan,
-    targetAssertedMode: restoringBaseline
-      ? (restoreBaseline ?? input.profile.delegatedMode)
-      : input.assertedMode,
+    restoringBaseline,
+    targetAssertedMode: restoringBaseline ? (restoreBaseline ?? input.profile.delegatedMode) : selection.mode,
     targetModeCandidates: restoringBaseline
       ? (restoreBaseline !== undefined ? [restoreBaseline] : delegatedCandidates)
-      : input.modeCandidates,
+      : selection.modeCandidates,
   }
 }
 
 const livePermissionsFacetOf = (
   catalog: ForeignSessionCatalog | undefined,
   profile: HarnessProfile,
-): { readonly optionId: string; readonly currentValue?: string; readonly values: readonly string[] } | undefined => {
+): { readonly optionId: string; readonly type?: string; readonly currentValue?: string; readonly values: readonly string[] } | undefined => {
   if (catalog === undefined) return undefined
   if (catalog.permissions !== undefined) return catalog.permissions
   const raw = findCatalogFacet(catalog.rawConfigOptions, "permissions", profile)
   if (raw === undefined) return undefined
   return {
     optionId: raw.id,
+    ...(raw.type === undefined ? {} : { type: raw.type }),
     ...(raw.currentValue === undefined ? {} : { currentValue: raw.currentValue }),
     values: (raw.options ?? []).map((opt) => opt.value),
   }
 }
 
-export const verifyLiveAskingPosture = (
+export const verifyLivePermissionPosture = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
-  input: {
-    readonly derivedRegime?: "delegated" | "asking" | "plan"
-    readonly assertedMode?: string
-    readonly permissionsFacet?: PermissionsFacetAssertion
-  },
+  input: { readonly selection: AdmittedPermissionModeSelection },
   accountId?: string,
   scoped = accountId !== undefined,
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string; readonly detail: string } => {
-  if (input.derivedRegime !== "asking") return { ok: true }
+  const { selection } = input
+  if (selection.kind === "delegated") return { ok: true }
+  const profile = runtime.options.profile
+  const metadata = profile.permissionMetadata
   const catalog = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)
-  const availableModeIds = catalog?.mode?.availableModeIds ?? []
-  const facet = input.permissionsFacet
+  const availableModeIds = catalog?.mode?.availableModeIds
+  if (selection.kind === "plan") {
+    const planMode = metadata?.planMode ?? profile.planMode
+    const planModes = metadata?.planModes ?? profile.planModes
+    const stage2 = evaluateVendorPlanModeStage({
+      harness: profile.id,
+      ...(planMode === undefined ? {} : { planMode }),
+      ...(planModes === undefined ? {} : { planModes }),
+      permissionMediationAvailable: runtime.fsCapable && runtime.options.permissionBridge !== undefined,
+      availableModeIds: availableModeIds ?? [],
+    })
+    return stage2.kind === "admitted" ? { ok: true } : { ok: false, reason: stage2.reason, detail: stage2.detail }
+  }
+  if (selection.kind === "read-only-mode") {
+    const matched = availableModeIds !== undefined
+      ? resolveProfileMode(availableModeIds, selection.mode, selection.modeCandidates)
+      : undefined
+    return matched !== undefined
+      ? { ok: true }
+      : {
+          ok: false,
+          reason: "asking-mode-unadvertised",
+          detail: `${profile.id} live session does not advertise ${selection.mode} mode for read-only Q&A (asking-mode-unadvertised)`,
+        }
+  }
+  const facet = selection.permissionsFacet
   if (facet !== undefined) {
-    const liveFacet = livePermissionsFacetOf(catalog, runtime.options.profile)
+    const liveFacet = livePermissionsFacetOf(catalog, profile)
     if (liveFacet === undefined || liveFacet.optionId !== facet.id || !liveFacet.values.includes(facet.value)) {
       return {
         ok: false,
         reason: "asking-permissions-facet-unadvertised",
-        detail:
-          `${runtime.options.profile.id} live session omits required permissions facet ` +
-          `${facet.id}=${facet.value} needed for host-mediated ask coverage`,
+        detail: `${profile.id} live session omits required permissions facet ${facet.id}=${facet.value} needed for host-mediated ask coverage`,
       }
     }
   }
-  const mode = input.assertedMode ?? runtime.options.profile.askingMode ?? runtime.options.profile.delegatedMode
+  const mode = availableModeIds !== undefined && availableModeIds.length > 0
+    ? (resolveProfileMode(availableModeIds, selection.mode, selection.modeCandidates) ?? selection.mode)
+    : selection.mode
   const support = evaluateAskingCoverageSupport({
-    harness: runtime.options.profile.id,
+    harness: profile.id,
+    metadata,
     mode,
     permissionMediationAvailable: true,
-    availableModeIds,
+    ...(availableModeIds === undefined && facet === undefined ? {} : { availableModeIds: availableModeIds ?? [] }),
     ...(facet === undefined ? {} : { permissionsFacetValue: facet.value }),
   })
-  if (support.kind !== "supported") {
-    return {
-      ok: false,
-      reason: support.reason,
-      detail:
-        support.reason === "asking-mode-unadvertised"
-          ? `${runtime.options.profile.id} live session does not advertise ${mode} mode (${support.reason})`
-          : `${runtime.options.profile.id} live session cannot satisfy asking posture (${support.reason})`,
-    }
-  }
-  return { ok: true }
+  return support.kind === "supported"
+    ? { ok: true }
+    : {
+        ok: false,
+        reason: support.reason,
+        detail: support.reason === "asking-mode-unadvertised"
+          ? `${profile.id} live session does not advertise ${mode} mode (${support.reason})`
+          : `${profile.id} live session cannot satisfy asking posture (${support.reason})`,
+      }
 }
 
 export const buildScopedCoverage = (
   runtime: ProviderRuntime,
   input: {
-    readonly planTarget: boolean
-    readonly regime: "delegated" | "asking" | "plan"
-    readonly mode: string
+    readonly selection: AdmittedPermissionModeSelection
     readonly availableModes: readonly string[] | undefined
     readonly liveCatalog: ForeignSessionCatalog | undefined
-    readonly permissionsFacet: PermissionsFacetAssertion | undefined
     readonly autoBridgeReady: boolean
     readonly grantEnabled: boolean
   },
 ) => (coverage: NativeForeignCoverage | undefined): NativeForeignCoverage | undefined => {
+  const { selection } = input
+  const profile = runtime.options.profile
+  const metadata = profile.permissionMetadata
   const permissionMediationAvailable = runtime.options.permissionBridge !== undefined
-  const withPlan = input.planTarget
-    ? withVendorPlanModeCoverage(coverage, {
-        harness: runtime.options.profile.id,
-        planMode: runtime.options.profile.planMode,
-        ...(runtime.options.profile.planModes === undefined ? {} : { planModes: runtime.options.profile.planModes }),
-        permissionMediationAvailable: runtime.fsCapable && permissionMediationAvailable,
-        ...(input.availableModes === undefined ? {} : { availableModeIds: input.availableModes }),
-      })
+  const withPlan = selection.kind === "plan"
+    ? withVendorPlanModeCoverage(coverage, { harness: profile.id, verdict: selection.planVerdict })
     : coverage
-  // Pre-spawn there is no live catalog to read modes from, so profile
-  // candidates stand in provisionally; verifyLiveAskingPosture re-checks
-  // against the real advertised modes after session/new. The provisional
-  // flag keeps that evidence honest instead of claiming live verification.
+  // Pre-spawn candidates stay provisional until verifyLivePermissionPosture runs after session/new.
+  const resolvedMode = input.availableModes?.length
+    ? (resolveProfileMode(input.availableModes, selection.mode, selection.modeCandidates) ?? selection.mode)
+    : selection.mode
   const stageAvailableModes =
-    input.availableModes ??
-    (input.regime === "asking" ? modeCandidateList(input.mode, runtime.options.profile.askingModes) : undefined)
-  const provisionalModes = input.availableModes === undefined && input.regime === "asking"
+    input.availableModes ?? (selection.kind === "asking" ? modeCandidateList(resolvedMode, profile.askingModes) : undefined)
+  const permissionsFacet = selection.kind === "asking" ? selection.permissionsFacet : undefined
   const stagePermissionsFacet = (() => {
-    if (input.permissionsFacet === undefined) return undefined
-    if (input.liveCatalog === undefined) return input.permissionsFacet
-    const live = livePermissionsFacetOf(input.liveCatalog, runtime.options.profile)
-    if (
-      live === undefined ||
-      live.optionId !== input.permissionsFacet.id ||
-      !live.values.includes(input.permissionsFacet.value)
-    ) {
-      return undefined
-    }
-    return input.permissionsFacet
+    if (permissionsFacet === undefined) return undefined
+    if (input.liveCatalog === undefined) return permissionsFacet
+    const live = livePermissionsFacetOf(input.liveCatalog, profile)
+    return live !== undefined && live.optionId === permissionsFacet.id && live.values.includes(permissionsFacet.value)
+      ? permissionsFacet
+      : undefined
   })()
-  return withAskingModeCoverage(
+  const withAsking = withAskingModeCoverage(
     withBridgeSubagentCoverage(withPlan, {
       bridgeOptionEnabled:
-        runtime.options.bridge === true ||
-        runtime.options.bridge === "same-provider" ||
-        input.autoBridgeReady,
+        runtime.options.bridge === true || runtime.options.bridge === "same-provider" || input.autoBridgeReady,
       grantEnabled: input.grantEnabled,
     }),
-    input.regime === "asking"
+    selection.kind === "asking"
       ? {
-          harness: runtime.options.profile.id,
-          mode: input.mode,
-          // No-bridge drivers keep the intentionally narrow edit-only
-          // channel (foreign asks still settle through the driver bridge);
-          // the evaluator's mediation gate stays at its default here.
-          provisional: provisionalModes,
+          harness: profile.id,
+          metadata,
+          mode: resolvedMode,
+          provisional: input.availableModes === undefined,
           actions: permissionMediationAvailable ? INTERACTIVE_ASK_CLASSES : ["edit"],
           denyInterception: false,
           ...(stageAvailableModes === undefined ? {} : { availableModeIds: stageAvailableModes }),
@@ -209,21 +223,20 @@ export const buildScopedCoverage = (
         }
       : undefined,
   )
+  return withDenyOnlyModeCoverage(withAsking, {
+    harness: profile.id,
+    selection,
+    ...(metadata === undefined ? {} : { metadata }),
+  })
 }
 
-// Effective delegated mode policy and its provenance, derived from the
-// attachment's evidence: an observed current bypass value or a still-valid
-// acknowledged switch. Undefined means policy is not established. This is
-// the journal's `policy_provenance` vocabulary.
+// Effective delegated mode policy and provenance (journal `policy_provenance`).
 type BypassPolicyProvenance =
   | { readonly kind: "observed"; readonly source: ModeObservationSource }
   | { readonly kind: "acknowledged"; readonly via: "session/set_mode" }
   | { readonly kind: "harness-owned" }
 
-// The driver-side read of the shared catalog + provenance: an observed
-// current bypass value, or a still-valid `session/set_mode` acknowledgment
-// riding the current observation. Undefined means policy is not
-// established and the caller must prove it on the wire.
+// Observed current mode or valid `session/set_mode` ack; undefined requires wire proof.
 const bypassEvidence = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
@@ -235,28 +248,17 @@ const bypassEvidence = (
   if (entry?.mode === undefined) return undefined
   const prov = mapGet(runtime.modeProvenance, foreignSessionID, accountId, scoped)
   if (prov?.acknowledged !== undefined && prov.acknowledgedMode !== undefined) {
-    return prov.acknowledgedMode === delegatedMode ? { kind: "acknowledged", via: prov.acknowledged } : undefined
+    return modesMatch(prov.acknowledgedMode, delegatedMode) ? { kind: "acknowledged", via: prov.acknowledged } : undefined
   }
-  if (entry.mode.currentModeId === delegatedMode) {
-    // Mode evidence always pairs a provenance note; the fallback cannot
-    // fire under the pairing invariant and stays the honest weakest claim.
+  if (entry.mode.currentModeId !== undefined && modesMatch(entry.mode.currentModeId, delegatedMode)) {
+  // Observed mode values are authoritative; fallback is only the weakest pairing.
     return { kind: "observed", source: prov?.source ?? "session/load" }
   }
   return undefined
 }
 
-// Delegated-mode policy proof (ADR-009): the shared confirmed-write
-// executor drives the write — `session/set_mode` for modes-sourced
-// catalogs, `session/set_config_option` for facet-sourced ones, with the
-// proven unsupported-method fallback between them — then confirms bypass
-// from the relearned catalog or the standard-ack. A tagged mode report
-// that lands around the write stays the authoritative post-write state:
-// it must itself report the delegated mode, else the policy fails.
-// Decision 155: a Harness-owned admission (exact artifact qualification,
-// no explicit restriction) writes no mode at all and reports the honest
-// provenance instead of inventing observed/acknowledged evidence. The
-// serving-identity gate is evaluated separately before every foreign touch;
-// this flag carries that verdict for the current engine.
+// Confirmed-write executor handles session/set_mode and set_config_option with
+// unsupported-method fallback; harness-owned admissions skip mode writes.
 export const assertBypass = async (
   runtime: ProviderRuntime,
   session: Pick<RuntimeServingSession, "provenance" | "setConfigOption">,
@@ -268,6 +270,7 @@ export const assertBypass = async (
     readonly forceModeRestore?: boolean
     readonly modeCandidates?: readonly string[]
     readonly permissionsFacet?: PermissionsFacetAssertion
+    readonly onConfirmed?: (verify: () => void, confirmedMode: string) => void
     readonly accountId?: string
     readonly scoped?: boolean
   },
@@ -276,56 +279,57 @@ export const assertBypass = async (
   const accountId = options?.accountId
   const facet = options?.permissionsFacet
   if (harnessOwned && options?.forceModeRestore !== true && facet === undefined) return { kind: "harness-owned" }
+  let lastResponse: unknown
   const sendConfig = async (
     sessionId: string,
     configId: string,
-    value: string,
+    value: string | boolean,
     route: "mode" | "option",
   ): Promise<unknown> => {
-    let observed: unknown
+    lastResponse = undefined
     await session.setConfigOption(
       hostSessionId,
-      { sessionId, configId, type: "id", value },
-      { route, observe: (response) => { observed = response } },
+      typeof value === "boolean"
+        ? { sessionId, configId, type: "boolean", value }
+        : { sessionId, configId, type: "id", value },
+      { route, observe: (response) => { lastResponse = response } },
     )
-    return observed
+    return lastResponse
   }
   const assertPermissionsFacet = async (): Promise<void> => {
     if (facet === undefined) return
-    const live = livePermissionsFacetOf(mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped), runtime.options.profile)
+    const before = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped)
+    const live = livePermissionsFacetOf(before, runtime.options.profile)
     if (live === undefined || live.optionId !== facet.id || !live.values.includes(facet.value)) {
       throw new Error(`foreign session does not advertise permissions option ${facet.id}=${facet.value}`)
     }
     if (live.currentValue === facet.value) return
-    const observed = await sendConfig(foreignSessionID, live.optionId, facet.value, "option")
-    const decoded = decodeConfigOptionsResponse(observed)
-    if (decoded.kind === "malformed") {
-      throw new Error(`permissions option ${facet.id} write returned malformed configOptions: ${decoded.detail}`)
-    }
+    const wireValue: string | boolean =
+      live.type === "boolean" && (facet.value === "true" || facet.value === "false") ? facet.value === "true" : facet.value
+    const priorMode = mapGet(runtime.modeProvenance, foreignSessionID, accountId, effectiveScoped)
+    const observed = await sendConfig(foreignSessionID, live.optionId, wireValue, "option")
+    const decoded = decodeConfigOptionsResponse(observed, { mode: "resilient" })
+    if (decoded.kind === "malformed") throw new Error(`permissions option ${facet.id} write returned malformed configOptions: ${decoded.detail}`)
     if (decoded.kind === "options") {
-      adoptWriteResponse(runtime, foreignSessionID, decoded.configOptions, accountId, effectiveScoped)
-      recordCatalogObservation(
-        runtime,
-        "session/set_config_option",
-        session,
-        foreignSessionID,
-        mapGet(runtime.foreignToChild, foreignSessionID, accountId, effectiveScoped),
-        { configOptions: decoded.configOptions },
-        new Date().toISOString(),
-        accountId,
-        effectiveScoped,
-      )
-      const after = livePermissionsFacetOf(mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped), runtime.options.profile)
-      if (after?.currentValue !== facet.value) {
-        throw new Error(`permissions option ${facet.id} reported "${after?.currentValue ?? "unknown"}" after writing "${facet.value}"`)
+      const target = validateDecodedTargetOption(observed, decoded, facet.id)
+      if (!target.ok || target.option.currentValue !== facet.value) {
+        throw new Error(`permissions option ${facet.id} write did not confirm "${facet.value}" (${target.ok ? `observed "${target.option.currentValue ?? "unknown"}"` : target.detail})`)
       }
+      if (wasAppliedOnReceipt(observed)) return
+      const latestOptions = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped)?.rawConfigOptions
+      if (latestOptions === undefined) throw new Error(`permissions option ${facet.id} lost its attachment`)
+      const mode = mapGet(runtime.modeProvenance, foreignSessionID, accountId, effectiveScoped)
+      const replyOrder = configFrameOrder(observed)
+      if (mode?.source === "current_mode_update" && mode.observation !== priorMode?.observation &&
+        !follows(replyOrder, mode.frameOrder)) return
+      if (latestOptions !== before?.rawConfigOptions && !follows(replyOrder, configFrameOrder(latestOptions))) return
+      adoptWriteResponse(runtime, foreignSessionID, decoded.configOptions, accountId, effectiveScoped)
+      recordCatalogObservation(runtime, "session/set_config_option", session, foreignSessionID, mapGet(runtime.foreignToChild, foreignSessionID, accountId, effectiveScoped), { configOptions: decoded.configOptions }, new Date().toISOString(), accountId, effectiveScoped)
       return
     }
     const latest = livePermissionsFacetOf(mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped), runtime.options.profile)
-    if (latest?.currentValue !== facet.value) {
-      throw new Error(
-        `permissions option ${facet.id} write "${facet.value}" was not confirmed on the wire (observed "${latest?.currentValue ?? "unknown"}")`,
-      )
+    if (latest?.optionId !== facet.id || latest.currentValue !== facet.value) {
+      throw new Error(`permissions option ${facet.id} write "${facet.value}" was not confirmed on the wire (observed "${latest?.currentValue ?? "unknown"}")`)
     }
   }
   try {
@@ -333,26 +337,61 @@ export const assertBypass = async (
     const availableModes = entry?.mode?.availableModeIds ?? []
     const resolvedMode = resolveProfileMode(availableModes, delegatedMode, options?.modeCandidates)
     const targetMode = resolvedMode ?? delegatedMode
-    // The mode catalog must exist AND advertise the delegated mode before
-    // any write — the same visible refusal, sourced from the profile.
+    // Mode catalog must advertise the target mode before any write.
     assertDelegatedMode(runtime.options.profile, availableModes, targetMode)
-    const existing = bypassEvidence(runtime, foreignSessionID, targetMode, accountId, effectiveScoped)
-    if (existing !== undefined) {
-      await assertPermissionsFacet()
-      return existing
+    const confirmedPosture = (): BypassPolicyProvenance => {
+      const latest = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped)
+      const evidence = bypassEvidence(runtime, foreignSessionID, targetMode, accountId, effectiveScoped)
+      if (evidence === undefined || !latest?.mode?.availableModeIds.some((id) => modesMatch(id, targetMode))) {
+        throw new Error(`foreign session no longer confirms mode ${targetMode}`)
+      }
+      if (facet === undefined) return evidence
+      const current = livePermissionsFacetOf(latest, runtime.options.profile)
+      if (current?.optionId !== facet.id || current.currentValue !== facet.value || !current.values.includes(facet.value)) {
+        throw new Error(`permissions option ${facet.id}=${facet.value} no longer confirmed for mode ${targetMode}`)
+      }
+      return evidence
     }
+    const confirmPosture = async (): Promise<BypassPolicyProvenance> => {
+      if (facet !== undefined) await assertPermissionsFacet()
+      const evidence = confirmedPosture()
+      const modes = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped)?.mode?.availableModeIds ?? []
+      const confirmedMode = modes.find((id) => id.trim() === targetMode) ?? modes.find((id) => modesMatch(id, targetMode)) ?? targetMode
+      options?.onConfirmed?.(confirmedPosture, confirmedMode)
+      return evidence
+    }
+    const existing = bypassEvidence(runtime, foreignSessionID, targetMode, accountId, effectiveScoped)
+    if (existing !== undefined) return await confirmPosture()
     const provenanceBefore = mapGet(runtime.modeProvenance, foreignSessionID, accountId, effectiveScoped)
     const inputCatalog = entry ?? emptySessionCatalog()
+    const unconfirmed = invalidatePermissionValue(inputCatalog)
+    if (unconfirmed !== inputCatalog) {
+      mapSet(runtime.sessionCatalogs, foreignSessionID, unconfirmed, accountId, effectiveScoped)
+    }
     const writeCatalog =
       provenanceBefore?.acknowledged !== undefined &&
       provenanceBefore.acknowledgedMode !== undefined &&
       inputCatalog.mode !== undefined &&
-      inputCatalog.mode.currentModeId !== provenanceBefore.acknowledgedMode
+      (inputCatalog.mode.currentModeId === undefined ||
+        !modesMatch(inputCatalog.mode.currentModeId, provenanceBefore.acknowledgedMode))
         ? { ...inputCatalog, mode: { ...inputCatalog.mode, currentModeId: provenanceBefore.acknowledgedMode } }
         : inputCatalog
+    let setModeNonModeOptions: readonly ConfigOption[] | undefined
     const outcome = await executeConfirmedConfigWrite({
       engine: {
-        setMode: (sessionId, modeId) => sendConfig(sessionId, "mode", modeId, "mode"),
+        setMode: async (sessionId, modeId) => {
+          setModeNonModeOptions = undefined
+          const response = await sendConfig(sessionId, "mode", modeId, "mode")
+          const decoded = decodeConfigOptionsResponse(response, { mode: "resilient" })
+          if (decoded.kind === "options" && hasAmbiguousDuplicateConfigOption(decoded)) {
+            throw new Error("session/set_mode returned ambiguous duplicate configOptions")
+          }
+          if (isCleanNonModeConfigOptionsAck(response, decoded, writeCatalog.mode?.optionId ?? "mode", runtime.options.profile)) {
+            setModeNonModeOptions = decoded.configOptions
+            return {}
+          }
+          return response
+        },
         setConfigOption: (sessionId, configId, value) => sendConfig(sessionId, configId, value, "option"),
       },
       sessionId: foreignSessionID,
@@ -360,16 +399,11 @@ export const assertBypass = async (
       catalog: writeCatalog,
       desired: {},
       requireBypass: { bypassModeIds: [targetMode] },
-      // A dropped catalog means the attachment was recycled or re-bound —
-      // this write's session is stale.
+      // Dropped catalog means the attachment was recycled or re-bound.
       isCurrent: () => mapHas(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped),
     })
     if (outcome.kind === "unconfirmed") {
-      // An rpc-failure outcome carries the original typed error — rethrow
-      // it so the catch below applies the same terminal-verbatim /
-      // wrap-the-rest contract the pre-shared-executor path had: foreign
-      // fields (code/wireMessage/failureClass) survive on the surfaced
-      // error instead of being flattened into a string (ND-22).
+      // Rethrow typed rpc cause so foreign error metadata survives (ND-22).
       if (outcome.cause !== undefined) throw outcome.cause
       throw new Error(
         `${outcome.detail} (stage ${outcome.stage}, ${outcome.reason}` +
@@ -381,73 +415,64 @@ export const assertBypass = async (
     if (outcome.kind !== "confirmed") {
       throw new Error(`delegated mode ${targetMode} write reported ${outcome.kind} — the attachment moved during the policy write`)
     }
-    // A tagged mode report around the write is the authoritative
-    // post-write state and must itself confirm bypass (a load landing
-    // mid-write is the attach window, not a tagged change).
+    // Tagged post-write mode reports override the write response (ignore mid-write load).
     const provenanceAfter = mapGet(runtime.modeProvenance, foreignSessionID, accountId, effectiveScoped)
-    const latestMode = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped)?.mode
-    if (
-      provenanceAfter !== undefined &&
+    const latest = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped)
+    if (latest === undefined) throw new Error(`mode ${targetMode} lost its attachment`)
+    const latestMode = latest.mode
+    const notifiedDuringWrite = latest.rawConfigOptions !== inputCatalog.rawConfigOptions
+    const replyOrder = configFrameOrder(lastResponse)
+    const optionsOrder = configFrameOrder(latest.rawConfigOptions)
+    const modeOrder = provenanceAfter?.source === "current_mode_update" ? provenanceAfter.frameOrder : optionsOrder
+    const newerObservation = provenanceAfter !== undefined &&
       provenanceAfter.observation !== provenanceBefore?.observation &&
-      provenanceAfter.source !== "session/load"
-    ) {
-      if (latestMode?.currentModeId !== targetMode) {
+      provenanceAfter.source !== "session/load" &&
+      !follows(replyOrder, modeOrder)
+    const appliedOnReceipt = wasAppliedOnReceipt(lastResponse)
+    const responseObservedMode = appliedOnReceipt && outcome.bypass?.evidence === "observed"
+    if (newerObservation || responseObservedMode) {
+      if (latestMode?.currentModeId === undefined || !modesMatch(latestMode.currentModeId, targetMode)) {
         throw new Error(`foreign session reported mode '${latestMode?.currentModeId ?? "unknown"}' after the ${targetMode} write`)
       }
-      await assertPermissionsFacet()
-      return { kind: "observed", source: provenanceAfter.source }
+      return await confirmPosture()
     }
-    // Adopt the write response's complete-catalog relearn — the same
-    // full-replacement carrier as `adoptWriteResponse`: facets it omitted
-    // were removed on the wire, never resurrected (MH-28 P-2). A
-    // modes-only acknowledgment run relearned nothing (same catalog
-    // reference).
-    if (outcome.catalog !== writeCatalog) {
-      const notifiedDuringWrite =
-        mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped)?.rawConfigOptions !==
-        inputCatalog.rawConfigOptions
-      adoptWriteResponse(runtime, foreignSessionID, outcome.catalog.rawConfigOptions, accountId, effectiveScoped)
-      if (!notifiedDuringWrite) {
-        recordCatalogObservation(
-          runtime,
-          "session/set_config_option",
-          session,
-          foreignSessionID,
-          mapGet(runtime.foreignToChild, foreignSessionID, accountId, effectiveScoped),
-          { configOptions: outcome.catalog.rawConfigOptions },
-          new Date().toISOString(),
-          accountId,
-          effectiveScoped,
-        )
+    // An empty mode ack updates the mode view but carries no new permission evidence.
+    const appliedOptions = outcome.catalog.rawConfigOptions !== writeCatalog.rawConfigOptions
+      ? outcome.catalog.rawConfigOptions
+      : !appliedOnReceipt ? setModeNonModeOptions : undefined
+    if (appliedOptions !== undefined) {
+      if (notifiedDuringWrite && !follows(replyOrder, optionsOrder)) {
+        throw new Error(`mode ${targetMode} confirmation superseded by new options${facet === undefined ? "" : ` for ${facet.id}`}`)
       }
+      adoptWriteResponse(runtime, foreignSessionID, appliedOptions, accountId, effectiveScoped)
+      recordCatalogObservation(
+        runtime,
+        "session/set_config_option",
+        session,
+        foreignSessionID,
+        mapGet(runtime.foreignToChild, foreignSessionID, accountId, effectiveScoped),
+        { configOptions: appliedOptions },
+        new Date().toISOString(),
+        accountId,
+        effectiveScoped,
+      )
+    } else if (!appliedOnReceipt && notifiedDuringWrite && !follows(optionsOrder, replyOrder)) {
+      mapSet(runtime.sessionCatalogs, foreignSessionID, invalidatePermissionValue(latest), accountId, effectiveScoped)
     }
-    await assertPermissionsFacet()
     if (outcome.bypass?.evidence === "observed") {
       // The confirming observation arrived on the write's own response.
       const source = outcome.appliedWrites.find((write) => write.role === "mode")?.method ?? "session/set_config_option"
       noteModeObservation(runtime, foreignSessionID, source, accountId, effectiveScoped)
-      return { kind: "observed", source }
+      return await confirmPosture()
     }
     // Successful standard acknowledgment (possibly `{}`): the switch is
     // proven; the observed values stay exactly as last reported.
     if (provenanceAfter !== undefined) {
-      mapSet(
-        runtime.modeProvenance,
-        foreignSessionID,
-        { ...provenanceAfter, acknowledged: "session/set_mode", acknowledgedMode: targetMode },
-        accountId,
-        effectiveScoped,
-      )
+      mapSet(runtime.modeProvenance, foreignSessionID, { ...provenanceAfter, acknowledged: "session/set_mode", acknowledgedMode: targetMode }, accountId, effectiveScoped)
     } else {
-      mapSet(
-        runtime.modeProvenance,
-        foreignSessionID,
-        { source: "session/set_mode", observation: ++runtime.modeObservationSeq, acknowledged: "session/set_mode", acknowledgedMode: targetMode },
-        accountId,
-        effectiveScoped,
-      )
+      mapSet(runtime.modeProvenance, foreignSessionID, { source: "session/set_mode", observation: ++runtime.modeObservationSeq, acknowledged: "session/set_mode", acknowledgedMode: targetMode }, accountId, effectiveScoped)
     }
-    return { kind: "acknowledged", via: "session/set_mode" }
+    return await confirmPosture()
   } catch (error) {
     const message = `native delegation: ${delegatedMode} policy failed for foreign session ${foreignSessionID}: ${error instanceof Error ? error.message : String(error)}`
     journal(runtime, {

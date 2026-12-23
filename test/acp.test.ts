@@ -1553,6 +1553,7 @@ rl.on("line", (line) => {
     expect(defaultInit?.params?.clientCapabilities).toEqual({
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
+      session: { configOptions: { boolean: {} } },
     })
 
     const requestedWithoutCallbacks = await spawnScriptedFsAgent({
@@ -1562,6 +1563,7 @@ rl.on("line", (line) => {
     expect(requestedInit?.params?.clientCapabilities).toEqual({
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
+      session: { configOptions: { boolean: {} } },
     })
 
     const callbacksWithoutRequest = await spawnScriptedFsAgent({
@@ -1574,6 +1576,7 @@ rl.on("line", (line) => {
     expect(callbackOnlyInit?.params?.clientCapabilities).toEqual({
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
+      session: { configOptions: { boolean: {} } },
     })
 
     const readOnlyEnabled = await spawnScriptedFsAgent({
@@ -1587,6 +1590,7 @@ rl.on("line", (line) => {
     expect(readOnlyInit?.params?.clientCapabilities).toEqual({
       fs: { readTextFile: true, writeTextFile: false },
       terminal: false,
+      session: { configOptions: { boolean: {} } },
     })
 
     const runtimeWithExtraTerminal: AcpClientCapabilities = JSON.parse(
@@ -1603,6 +1607,7 @@ rl.on("line", (line) => {
     expect(bothInit?.params?.clientCapabilities).toEqual({
       fs: { readTextFile: true, writeTextFile: true },
       terminal: false,
+      session: { configOptions: { boolean: {} } },
     })
 
     const portInput: EngineSpawnInput = {
@@ -2161,12 +2166,12 @@ describe("MH-49: permission-outcome boundary validation", () => {
     const logDefault = logPath()
     const a1 = await spawnFake(logDefault, {})
     expect(a1.clientCapabilities).toEqual({ fs: { readTextFile: false, writeTextFile: false } })
-    expect(readCaps(logDefault)).toEqual({ fs: { readTextFile: false, writeTextFile: false }, terminal: false })
+    expect(readCaps(logDefault)).toEqual({ fs: { readTextFile: false, writeTextFile: false }, terminal: false, session: { configOptions: { boolean: {} } } })
 
     const logPlanNoHandler = logPath()
     const a2 = await spawnFake(logPlanNoHandler, { clientCapabilities: { plan: true } })
     expect(a2.clientCapabilities).toEqual({ fs: { readTextFile: false, writeTextFile: false } })
-    expect(readCaps(logPlanNoHandler)).toEqual({ fs: { readTextFile: false, writeTextFile: false }, terminal: false })
+    expect(readCaps(logPlanNoHandler)).toEqual({ fs: { readTextFile: false, writeTextFile: false }, terminal: false, session: { configOptions: { boolean: {} } } })
 
     const logPlanWired = logPath()
     const a3 = await spawnFake(logPlanWired, {
@@ -2174,7 +2179,7 @@ describe("MH-49: permission-outcome boundary validation", () => {
       events: { onUpdate: () => {} },
     })
     expect(a3.clientCapabilities).toEqual({ fs: { readTextFile: false, writeTextFile: false }, plan: true })
-    expect(readCaps(logPlanWired)).toEqual({ fs: { readTextFile: false, writeTextFile: false }, terminal: false, plan: {} })
+    expect(readCaps(logPlanWired)).toEqual({ fs: { readTextFile: false, writeTextFile: false }, terminal: false, session: { configOptions: { boolean: {} } }, plan: {} })
   })
 
   test("stripLoaderEnv removes interpreter and dynamic-linker injection variables while preserving safe env", () => {

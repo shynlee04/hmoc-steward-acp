@@ -12,9 +12,48 @@ import {
   type NewSessionResult,
   type ReadTextFileParams,
   type SessionMode,
+  type SessionUpdate,
   type ToolBlock,
   type WriteTextFileParams,
 } from "./acp-types"
+
+// A session reply can be followed by updates before the driver owns the ID.
+// The symbol survives the v1 observation spread, but never goes on the wire.
+const attachment = Symbol("pending session catalog")
+type PendingCatalog = { readonly [attachment]: () => readonly SessionUpdate[] }
+const hasPendingCatalog = (result: object): result is PendingCatalog =>
+  attachment in result && typeof result[attachment] === "function"
+export const takeCatalogUpdates = (result: object): readonly SessionUpdate[] =>
+  hasPendingCatalog(result) ? result[attachment]() : []
+
+export class AttachmentFrames {
+  private readonly pending = new Map<string, SessionUpdate[]>()
+
+  begin(sessionId: string): PendingCatalog {
+    const updates: SessionUpdate[] = []
+    // Standalone clients can discard results. Evicted or superseded replies
+    // cannot become authoritative later.
+    if (this.pending.size >= 128 && !this.pending.has(sessionId)) {
+      const oldest = this.pending.keys().next()
+      if (!oldest.done) this.pending.delete(oldest.value)
+    }
+    this.pending.set(sessionId, updates)
+    return {
+      [attachment]: () => {
+        if (this.pending.get(sessionId) !== updates) throw new Error("session catalog attachment expired")
+        this.pending.delete(sessionId)
+        return updates
+      },
+    }
+  }
+
+  observe(sessionId: string, update: SessionUpdate): void {
+    const updates = this.pending.get(sessionId)
+    if (updates === undefined) return
+    if (updates.length >= 64) this.pending.delete(sessionId)
+    else updates.push(update)
+  }
+}
 
 // ── MH-25 final subprocess env boundary ─────────────────────────────────
 // Secrets are scrubbed ONCE at the final subprocess boundary — the env
@@ -254,6 +293,29 @@ export const scrubStderrTail = (text: string): string => {
 }
 
 
+const validByteSize = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined
+
+const MAX_AUDIO_MIME_TYPE_CHARS = 80
+const decodeAudioMimeType = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]/g, "").trim()
+  if (cleaned === "") return undefined
+  return cleaned.slice(0, MAX_AUDIO_MIME_TYPE_CHARS)
+}
+
+const BASE64_COMPACT_RE = /^[A-Za-z0-9+/_-]+={0,2}$/
+
+const base64DecodedByteLength = (raw: string): number | undefined => {
+  const compact = raw.replace(/\s+/g, "")
+  if (compact.length === 0 || compact.length % 4 === 1 || !BASE64_COMPACT_RE.test(compact)) {
+    return undefined
+  }
+  const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0
+  if (padding > 0 && compact.length % 4 !== 0) return undefined
+  return Math.floor((compact.length * 3) / 4) - padding
+}
+
 const decodeContentBlock = (candidate: Readonly<Record<string, unknown>>): ToolBlock | undefined => {
   if (candidate.type === "text" && typeof candidate.text === "string") {
     return { type: "text", text: candidate.text }
@@ -264,13 +326,29 @@ const decodeContentBlock = (candidate: Readonly<Record<string, unknown>>): ToolB
     const uri = nonBlankString(src.uri)
     const name = nonBlankString(src.name) ?? nonBlankString(candidate.name) ?? nonBlankString(src.title)
     const mimeType = nonBlankString(src.mimeType)
+    const description = nonBlankString(src.description) ?? nonBlankString(candidate.description)
     const text = asString(src.text)
-    if (uri === undefined && name === undefined && text === undefined) return undefined
+    const blob = asString(src.blob)
+    const sizeBytes =
+      validByteSize(src.size) ??
+      validByteSize(candidate.size) ??
+      (blob !== undefined ? base64DecodedByteLength(blob) : undefined)
+    if (
+      uri === undefined &&
+      name === undefined &&
+      description === undefined &&
+      text === undefined &&
+      sizeBytes === undefined
+    ) {
+      return undefined
+    }
     return {
       type: "resource",
       ...(uri === undefined ? {} : { uri }),
       ...(name === undefined ? {} : { name }),
       ...(mimeType === undefined ? {} : { mimeType }),
+      ...(description === undefined ? {} : { description }),
+      ...(sizeBytes === undefined ? {} : { sizeBytes }),
       ...(text === undefined ? {} : { text }),
     }
   }
@@ -278,12 +356,18 @@ const decodeContentBlock = (candidate: Readonly<Record<string, unknown>>): ToolB
     const uri = nonBlankString(candidate.uri)
     const name = nonBlankString(candidate.name) ?? nonBlankString(candidate.title)
     const mimeType = nonBlankString(candidate.mimeType)
-    if (uri === undefined && name === undefined) return undefined
+    const description = nonBlankString(candidate.description)
+    const sizeBytes = validByteSize(candidate.size)
+    if (uri === undefined && name === undefined && description === undefined && sizeBytes === undefined) {
+      return undefined
+    }
     return {
       type: "resource",
       ...(uri === undefined ? {} : { uri }),
       ...(name === undefined ? {} : { name }),
       ...(mimeType === undefined ? {} : { mimeType }),
+      ...(description === undefined ? {} : { description }),
+      ...(sizeBytes === undefined ? {} : { sizeBytes }),
     }
   }
   if (candidate.type === "image") {
@@ -296,6 +380,18 @@ const decodeContentBlock = (candidate: Readonly<Record<string, unknown>>): ToolB
       type: "image",
       ...(mimeType === undefined ? {} : { mimeType }),
       ...(uri === undefined ? {} : { uri }),
+      ...(dataBytes === undefined ? {} : { dataBytes }),
+    }
+  }
+  if (candidate.type === "audio") {
+    const mimeType = decodeAudioMimeType(candidate.mimeType)
+    const data = asString(candidate.data)
+    const dataBytes =
+      data !== undefined ? (base64DecodedByteLength(data) ?? (data.length > 0 ? data.length : undefined)) : undefined
+    if (mimeType === undefined && dataBytes === undefined) return undefined
+    return {
+      type: "audio",
+      ...(mimeType === undefined ? {} : { mimeType }),
       ...(dataBytes === undefined ? {} : { dataBytes }),
     }
   }
@@ -480,6 +576,8 @@ const serializeToolBlock = (block: ToolBlock): AcpJsonObject => {
         ...(block.uri === undefined ? {} : { uri: block.uri }),
         ...(block.name === undefined ? {} : { name: block.name }),
         ...(block.mimeType === undefined ? {} : { mimeType: block.mimeType }),
+        ...(block.description === undefined ? {} : { description: block.description }),
+        ...(block.sizeBytes === undefined ? {} : { sizeBytes: block.sizeBytes }),
         ...(block.text === undefined ? {} : { text: block.text }),
       }
     case "image":
@@ -487,6 +585,12 @@ const serializeToolBlock = (block: ToolBlock): AcpJsonObject => {
         type: "image",
         ...(block.mimeType === undefined ? {} : { mimeType: block.mimeType }),
         ...(block.uri === undefined ? {} : { uri: block.uri }),
+        ...(block.dataBytes === undefined ? {} : { dataBytes: block.dataBytes }),
+      }
+    case "audio":
+      return {
+        type: "audio",
+        ...(block.mimeType === undefined ? {} : { mimeType: block.mimeType }),
         ...(block.dataBytes === undefined ? {} : { dataBytes: block.dataBytes }),
       }
     case "terminal":

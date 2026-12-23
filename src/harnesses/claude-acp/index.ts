@@ -6,5 +6,3 @@ export const claudeAcpAdapter: HarnessAdapter = defineHarnessAdapter({
   displayName: claudeAcpProfile.dialect.displayName,
   wireProtocol: 1,
 })
-
-export { openClaudeAcpSession } from "./session"

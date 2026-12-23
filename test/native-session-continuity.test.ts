@@ -45,9 +45,8 @@ const newDir = (): string => {
 
 const logPath = (): string => join(newDir(), "wire.ndjson")
 
-// The pinned Antigravity catalog advertises the delegated `default` mode; the
-// fake's generic default does not. Supply the measured fixture so a switch
-// exercises real mode admission instead of a synthetic bypass.
+// Supply the pinned Antigravity catalog fixture so switches exercise the
+// measured Antigravity models and mode options rather than generic fake defaults.
 const agyCatalogFile = (): string => {
   const path = join(newDir(), "agy-catalog.json")
   writeFileSync(path, JSON.stringify(AGY_CATALOG))
@@ -197,7 +196,6 @@ const makeDriver = (
       dialect: options.dialect,
       env: {
         FAKE_ACP_LOG: options.log,
-        FAKE_ACP_NATIVE_POLICY: "1",
         ...(profile === devinProfile ? { FAKE_ACP_INITIAL_MODE: "accept-edits" } : {}),
         ...(options.env ?? {}),
       },
@@ -659,6 +657,39 @@ describe("session continuity: harness switch", () => {
     expect(sentMethods(log)).toEqual([])
     expect(bindingAt(store)).toMatchObject({ harness: "devin", foreignSessionID: DEVIN_FOREIGN, turn: 1 })
     expect(store.data.get(`pending-switch/${CHILD}`)).toEqual(stalePendingCandidate)
+  })
+
+  test("harness takeover preserves a leftover pending candidate once without double-journaling", async () => {
+    const log = logPath()
+    const store = memoryStore()
+    const journal: Record<string, unknown>[] = []
+    seedSwitchHistory(store)
+    store.data.set(`pending-switch/${CHILD}`, stalePendingCandidate)
+    const sim = simulatedNativeIds("antigravity")
+    const driver = makeDriver(store, {
+      log,
+      profile: antigravityProfile,
+      dialect: "antigravity",
+      env: { FAKE_ACP_CONFIG: agyCatalogFile() },
+      journal: (entry) => journal.push(entry),
+    })
+
+    const prompt = [userMsg("old task"), assistantMsg("old answer"), userMsg("new task")]
+    const parts = await collect(
+      (await driver.doStream(callOptions(sim, "antigravity", prompt, { ids: ["msg_old", "msg_old_answer", "msg_new"], history: switchHistory }))).stream,
+    )
+
+    expect(errorText(parts)).toBe("")
+    expect(partTypes(parts).at(-1)).toBe("finish")
+    expect(store.data.get(`${SWITCHED_OUT_PREFIX}${CHILD}/pending-devin/${stalePendingCandidate.foreignSessionID}`)).toEqual(stalePendingCandidate)
+    expect(journal.filter((entry) => entry["event"] === "pending-switch-preserved")).toEqual([
+      expect.objectContaining({
+        event: "pending-switch-preserved",
+        session: CHILD,
+        reason: "foreign-harness-switch",
+        harness: "devin",
+      }),
+    ])
   })
 
   test("switching back starts another fresh trajectory, never the preserved foreign session", async () => {

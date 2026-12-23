@@ -46,14 +46,6 @@ export const authStatusTone = (
   return "warning"
 }
 
-export const versionBadgeLabel = (
-  summary: Pick<ProviderSummaryView, "version" | "binaryPath" | "detectedBinaryPath">,
-): string => {
-  if (summary.version !== null) return `v${summary.version}`
-  if (!hasConfiguredOrDetectedBinary(summary)) return "not installed"
-  return "custom"
-}
-
 export const formatBridgeModeLabel = (mode: ProviderBridgeMode): string =>
   mode === true
     ? "cross-provider"

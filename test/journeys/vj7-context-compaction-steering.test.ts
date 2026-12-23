@@ -576,7 +576,10 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
     expect(sentPrompts).toHaveLength(promptsBeforeSwitchCompact)
     expect(switchCompactEvent.messages[1]).toEqual({
       role: "assistant",
-      content: [{ type: "text", text: "kept assistant text" }],
+      content: [
+        { type: "text", text: "kept assistant text" },
+        { type: "text", text: "[Prior tool activity: antigravity-observation(a.ts)]" },
+      ],
     })
     expect(switchCompactEvent.result?.metadata).toEqual({
       source: "native-delegation",

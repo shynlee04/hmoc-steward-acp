@@ -10,6 +10,7 @@ import {
   validateFileUriToPath,
   type CrossOsEnv,
 } from "../cross-os-platform"
+import { STEWARD_DATA_IDS } from "../core/permission-anchors"
 import { scopeWildcardMatch } from "../core/permission-policy"
 import { RUNTIME_PROFILES } from "../harness-profile"
 import type { BridgeCatalog, BridgePermissionRule, BridgeToolRow } from "../opencode/bridge/request"
@@ -40,13 +41,18 @@ const normalizeLexical = (value: string): string => {
 
 const HOST_PLATFORM = resolveCrossOsEnv().platform
 
-const tryRealpathWithTail = (candidate: string, platform: string): string | undefined => {
-  if (platform !== HOST_PLATFORM) return undefined
+const tryRealpathWithTail = (
+  candidate: string,
+  platform: string,
+  realpathOf?: (target: string) => string,
+): string | undefined => {
+  if (realpathOf === undefined && platform !== HOST_PLATFORM) return undefined
+  const resolveReal = realpathOf ?? realpathSync
   const p = pathFor(platform)
   let cur = p.resolve(candidate)
   for (const tail: string[] = []; ;) {
     try {
-      const resolved = realpathSync(cur)
+      const resolved = resolveReal(cur)
       return normalizeLexical(tail.length === 0 ? resolved : p.join(resolved, ...tail))
     } catch {
       const parent = p.dirname(cur)
@@ -72,11 +78,11 @@ interface SensitiveAnchors { readonly dataRoots: readonly string[]; readonly exa
 
 const PROTECTED_HOME_EXACT_TAILS = [".claude.json", ".netrc", ".git-credentials", ".npmrc", ".vault-token", ".pypirc", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml", ".config/gcloud/credentials.db", ".config/gcloud/application_default_credentials.json", ".azure/accessTokens.json", ".azure/msal_token_cache.json"] as const
 const XDG_EXACT_TAILS = ["gh/hosts.yml", "gcloud/credentials.db", "gcloud/application_default_credentials.json"] as const
-const DATA_SUBTREE_TAILS = ["log", "tool-output", "shell", "snapshot", "hivemind-steward-oc-devin/accounts"] as const
-const HOME_SUBTREE_TAILS = ["Library/Application Support/opencode", "Library/Application Support/hivemind-steward-oc-devin", ".ssh", ".aws", ".gnupg", ".devin", ".config/devin", ".antigravity", ".config/antigravity", ".gemini", ".claude", ".config/claude", ".cursor", ".config/cursor", ".grok", ".config/grok", ".copilot", ".config/copilot", ".config/github-copilot", ".codex", ".config/codex"] as const
+const DATA_SUBTREE_TAILS = ["log", "tool-output", "shell", "snapshot", ...STEWARD_DATA_IDS] as const
+const HOME_SUBTREE_TAILS = ["Library/Application Support/opencode", ...STEWARD_DATA_IDS.map(id => `Library/Application Support/${id}`), ".ssh", ".aws", ".gnupg", ".devin", ".config/devin", ".antigravity", ".config/antigravity", ".gemini", ".claude", ".config/claude", ".cursor", ".config/cursor", ".grok", ".config/grok", ".copilot", ".config/copilot", ".config/github-copilot", ".codex", ".config/codex"] as const
 const XDG_SUBTREE_TAILS = ["devin", "antigravity", "claude", "cursor", "grok", "copilot", "github-copilot", "codex"] as const
 
-const sensitiveReferenceAnchors = (osEnv: CrossOsEnv): SensitiveAnchors => {
+const sensitiveReferenceAnchors = (osEnv: CrossOsEnv, realpathOf?: (target: string) => string): SensitiveAnchors => {
   // Anchors fold through the host-match identity: win32 `Wildcard.match`
   // runs "si", so a differently-cased spelling of a protected store is the
   // same store to the host. POSIX keeps case-exact identity (MH-45).
@@ -87,26 +93,45 @@ const sensitiveReferenceAnchors = (osEnv: CrossOsEnv): SensitiveAnchors => {
   const addForRoots = (d: string, c: string, h: string, xc: string): void => {
     dataRoots.add(d)
     const db = `${d}/opencode.db`
-    exact.add(`${d}/auth.json`).add(db).add(`${db}-wal`).add(`${db}-shm`).add(`${db}-journal`).add(`${d}/hivemind-steward-oc-devin/provider-secrets.json`)
+    exact.add(`${d}/auth.json`).add(db).add(`${db}-wal`).add(`${db}-shm`).add(`${db}-journal`)
     for (const tail of PROTECTED_HOME_EXACT_TAILS) exact.add(`${h}/${tail}`)
     for (const tail of XDG_EXACT_TAILS) exact.add(`${xc}/${tail}`)
     subtrees.add(c)
     for (const tail of DATA_SUBTREE_TAILS) subtrees.add(`${d}/${tail}`)
-    for (const tail of HOME_SUBTREE_TAILS) subtrees.add(`${h}/${tail}`)
+    for (const tail of HOME_SUBTREE_TAILS) subtrees.add(fold(`${h}/${tail}`))
     for (const tail of XDG_SUBTREE_TAILS) subtrees.add(`${xc}/${tail}`)
   }
   const data = fold(dirs.data), config = fold(dirs.config), home = fold(dirs.home), xdgConfig = fold(p.dirname(dirs.config))
   addForRoots(data, config, home, xdgConfig)
-  const [realData, realConfig, realHome] = [dirs.data, dirs.config, dirs.home].map((d) => tryRealpathWithTail(d, osEnv.platform))
+  const [realData, realConfig, realHome] = [dirs.data, dirs.config, dirs.home].map((d) => tryRealpathWithTail(d, osEnv.platform, realpathOf))
   if (realData !== undefined || realConfig !== undefined || realHome !== undefined) {
     const rd = fold(realData ?? data), rc = fold(realConfig ?? config), rh = fold(realHome ?? home), rxc = fold(p.dirname(realConfig ?? dirs.config))
     if (rd !== data || rc !== config || rh !== home || rxc !== xdgConfig) addForRoots(rd, rc, rh, rxc)
   }
-  const appDataRaw = isWindowsPlatform(osEnv.platform) ? envVar(osEnv.env, "APPDATA", osEnv.platform) : undefined
-  if (appDataRaw !== undefined && appDataRaw !== "") {
-    const appData = fold(appDataRaw)
-    exact.add(`${appData}/hivemind-steward-oc-devin/provider-secrets.json`)
-    subtrees.add(`${appData}/opencode`).add(`${appData}/hivemind-steward-oc-devin`)
+  if (isWindowsPlatform(osEnv.platform)) {
+    const addWinAppData = (rawRoot: string): void => {
+      const resolved = tryRealpathWithTail(rawRoot, osEnv.platform, realpathOf)
+      const candidates = resolved !== undefined && fold(resolved) !== fold(rawRoot)
+        ? [fold(rawRoot), fold(resolved)]
+        : [fold(rawRoot)]
+      for (const appData of candidates) {
+        const oc = `${appData}/opencode`
+        dataRoots.add(oc)
+        const db = `${oc}/opencode.db`
+        exact.add(`${oc}/auth.json`).add(db).add(`${db}-wal`).add(`${db}-shm`).add(`${db}-journal`)
+          .add(`${oc}/opencode.json`).add(`${oc}/opencode.jsonc`)
+        for (const tail of DATA_SUBTREE_TAILS) subtrees.add(`${oc}/${tail}`)
+        for (const id of STEWARD_DATA_IDS) subtrees.add(`${appData}/${id}`)
+      }
+    }
+    const rawHomes = realHome !== undefined && fold(realHome) !== home ? [dirs.home, realHome] : [dirs.home]
+    for (const h of rawHomes) {
+      for (const tail of ["Roaming", "Local"]) addWinAppData(p.join(h, "AppData", tail))
+    }
+    for (const key of ["APPDATA", "LOCALAPPDATA"]) {
+      const value = envVar(osEnv.env, key, osEnv.platform)
+      if (value) addWinAppData(value)
+    }
   }
   return { dataRoots: [...dataRoots], exact, subtrees: [...subtrees] }
 }
@@ -125,11 +150,16 @@ const isProtectedReference = (path: string, anchors: SensitiveAnchors, platform:
 // an escape vector and contributes nothing. Rows without a resolved `path`
 // (e.g. repository-typed references the host has not materialized) are
 // skipped, not poisoned — the remaining roots stay usable facts.
-const referenceResources = (rows: readonly unknown[], cwd: string, osEnv: CrossOsEnv): string[] => {
-  const anchors = sensitiveReferenceAnchors(osEnv)
+const referenceResources = (
+  rows: readonly unknown[],
+  cwd: string,
+  osEnv: CrossOsEnv,
+  realpathOf?: (target: string) => string,
+): string[] => {
+  const anchors = sensitiveReferenceAnchors(osEnv, realpathOf)
   const p = pathFor(osEnv.platform)
   const root = normalizeLexical(cwd)
-  const realRoot = tryRealpathWithTail(cwd, osEnv.platform) ?? root
+  const realRoot = tryRealpathWithTail(cwd, osEnv.platform, realpathOf) ?? root
   const resources: string[] = []
   for (const row of rows) {
     if (!isPlainRecord(row) || typeof row.path !== "string") continue
@@ -138,7 +168,7 @@ const referenceResources = (rows: readonly unknown[], cwd: string, osEnv: CrossO
     const path = normalizeLexical(decoded)
     if (path === "" || path.split("/").includes("..")) continue
     const diskCandidate = isAbsolutePathToken(decoded, osEnv.platform) ? decoded : p.resolve(cwd, decoded)
-    const realTarget = tryRealpathWithTail(diskCandidate, osEnv.platform)
+    const realTarget = tryRealpathWithTail(diskCandidate, osEnv.platform, realpathOf)
     if (isProtectedReference(path, anchors, osEnv.platform) || (realTarget !== undefined && isProtectedReference(realTarget, anchors, osEnv.platform))) continue
     if (path === root && (realTarget === undefined || realTarget === realRoot)) { resources.push("."); continue }
     if (path.startsWith(`${root}/`)) {
@@ -190,7 +220,12 @@ export interface BridgeCatalogHost {
 // `osEnv` injects the platform identity the sensitive-anchor filter and
 // grant containment compare under; production keeps the real host env.
 export const bridgeCatalogPort =
-  (ctx: BridgeCatalogHost, osEnv: CrossOsEnv = resolveCrossOsEnv(), profiles = RUNTIME_PROFILES) =>
+  (
+    ctx: BridgeCatalogHost,
+    osEnv: CrossOsEnv = resolveCrossOsEnv(),
+    profiles = RUNTIME_PROFILES,
+    realpathOf?: (target: string) => string,
+  ) =>
     async (sessionID: string): Promise<BridgeCatalog> => {
       // The SESSION row names the project every scoped read runs under. The
       // plugin's own location is the install scope and may be a different
@@ -274,7 +309,7 @@ export const bridgeCatalogPort =
         ...bridgeToolSurface({ registry, agents, session: sessionRow }),
         ...(sessionDirectory === undefined || references === undefined
           ? {}
-          : { references: referenceResources(references, sessionDirectory, osEnv) }),
+          : { references: referenceResources(references, sessionDirectory, osEnv, realpathOf) }),
         ...(parentSessionRules === undefined ? {} : { parentSessionRules }),
       }
     }

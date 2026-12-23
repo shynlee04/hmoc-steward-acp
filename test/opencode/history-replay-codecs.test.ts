@@ -49,7 +49,7 @@ const splitDelivery = (text: string): {
 }
 
 describe("R2 history, replay & catch-up codecs", () => {
-  test("sanitizeContextReplay drops assistant messages whose content becomes empty after stripping providerExecuted pairs (TRAP-1)", () => {
+  test("sanitizeContextReplay replaces stripped providerExecuted pairs with readable plain-text summaries and zero raw tool parts (TRAP-1 / ADR-20A)", () => {
     const executedCall = ToolCallPart.make({
       id: "call_1",
       name: "read",
@@ -74,10 +74,15 @@ describe("R2 history, replay & catch-up codecs", () => {
     const event = replayEvent("google", [userMsg, emptiedAssistant, mixedAssistant])
 
     sanitizeContextReplay(event)
-    expect(event.messages).toHaveLength(2)
+    expect(event.messages).toHaveLength(3)
     expect(event.messages[0]?.id).toBe("msg_u1")
-    expect(event.messages[1]?.id).toBe("msg_a2")
-    expect(event.messages[1]?.content).toEqual([{ type: "text", text: "kept text" }])
+    expect(event.messages[1]?.id).toBe("msg_a1")
+    expect(event.messages[1]?.content).toEqual([{ type: "text", text: "[Prior tool activity: read(README.md) -> ok]" }])
+    expect(event.messages[2]?.id).toBe("msg_a2")
+    expect(event.messages[2]?.content).toEqual([
+      { type: "text", text: "kept text" },
+      { type: "text", text: "[Prior tool activity: read(README.md) -> ok]" },
+    ])
 
     // Strictly idempotent and identical through sanitizeCompactionReplay.
     const snapshot = JSON.stringify(event.messages)
@@ -89,7 +94,10 @@ describe("R2 history, replay & catch-up codecs", () => {
       result: { summary: "compacted" },
     }
     sanitizeCompactionReplay(compactionEvent)
-    expect(compactionEvent.messages.map((m) => m.id)).toEqual(["msg_u1"])
+    expect(compactionEvent.messages.map((m) => m.id)).toEqual(["msg_u1", "msg_a1"])
+    expect(compactionEvent.messages[1]?.content).toEqual([
+      { type: "text", text: "[Prior tool activity: read(README.md) -> ok]" },
+    ])
   })
 
   test("projectHistory serializes empty tool outputs, file outputs, errors, and interrupted tools totally without poisoning (BUG-11)", () => {

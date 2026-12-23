@@ -744,7 +744,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     let releasePrompt2: (() => void) | undefined
     let promptReady2 = false
     const driver2 = createNativeDelegationDriver({
-      profile: devinProfile,
+      profile: claudeAcpProfile,
       cwd,
       storage: memoryStore(),
       sessionParentage: rootParentage,
@@ -764,10 +764,10 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           alive: true,
           newSession: async () => ({
             sessionId: "foreign-vj9-ask",
-            modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "default", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
           }),
           loadSession: async () => ({
-            modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "default", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
           }),
           prompt: async () => {
             promptReady2 = true
@@ -789,7 +789,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     })
     drivers.push(driver2)
 
-    const running2 = await driver2.doStream(primaryCall(devinProfile, "ses_vj9_ask", [userMsg("commands")], "interactive"))
+    const running2 = await driver2.doStream(primaryCall(claudeAcpProfile, "ses_vj9_ask", [userMsg("commands")], "interactive"))
     const settled2 = collectStream(running2.stream)
     for (let i = 0; i < 100 && !promptReady2; i += 1) await Bun.sleep(5)
     expect(promptReady2).toBe(true)
@@ -914,7 +914,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     }
 
     const driver = createNativeDelegationDriver({
-      profile: devinProfile,
+      profile: claudeAcpProfile,
       cwd,
       storage: store,
       sessionParentage: rootParentage,
@@ -943,10 +943,10 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           alive: true,
           newSession: async () => ({
             sessionId: "foreign-vj9-parent",
-            modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "default", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
           }),
           loadSession: async () => ({
-            modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "default", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
           }),
           prompt: async (sid, text) => {
             prompts += 1
@@ -982,10 +982,10 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     drivers.push(driver)
 
     // 1. Bind parent session and spawn a Mode-B child ask that outlives parent turn settlement.
-    const parentIds = simulatedNativeIds(devinProfile.provider)
+    const parentIds = simulatedNativeIds(claudeAcpProfile.provider)
     const bindMsg = userMsg("bind")
     const boundRes = await collectStream(
-      (await driver.doStream(primaryCall(devinProfile, "ses_vj9_parent", [bindMsg], "reviewer", parentIds))).stream,
+      (await driver.doStream(primaryCall(claudeAcpProfile, "ses_vj9_parent", [bindMsg], "reviewer", parentIds))).stream,
     )
     expect(boundRes.error).toBeUndefined()
 
@@ -1022,7 +1022,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     expect(pendingAskCards).toHaveLength(1)
     const childCard = pendingAskCards[0]!
     expect(childCard.sessionID.startsWith("ses_fsub")).toBe(true)
-    expect(childCard.agent).toBe(devinProfile.internalAgent)
+    expect(childCard.agent).toBe(claudeAcpProfile.internalAgent)
 
     // Parent turn settles normally while Mode-B child ask is still waiting for human reply.
     releaseParentPrompt?.()
@@ -1052,7 +1052,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     expect(synced.kind).toBe("synced")
     expect(warmRuntime?.actingAgents.get("ses_vj9_parent")).toBe("plan-reviewer")
 
-    // Bootstrapped ses_fsub* child asks stay under devinProfile.internalAgent after compaction while parent actingAgents holds "plan-reviewer".
+    // Bootstrapped ses_fsub* child asks stay under claudeAcpProfile.internalAgent after compaction while parent actingAgents holds "plan-reviewer".
     const cardsBeforePostCompactAsk = pendingAskCards.length
     const postCompactAskPromise = events!.onPermission!({
       sessionId: "foreign-vj9-child-1",
@@ -1063,8 +1063,8 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     expect(pendingAskCards.length).toBe(cardsBeforePostCompactAsk + 1)
     const postCompactCard = pendingAskCards.at(-1)!
     expect(postCompactCard.sessionID.startsWith("ses_fsub")).toBe(true)
-    expect(postCompactCard.agent).toBe(devinProfile.internalAgent)
-    expect(roleScopeAgents.at(-1)).toBe(devinProfile.internalAgent)
+    expect(postCompactCard.agent).toBe(claudeAcpProfile.internalAgent)
+    expect(roleScopeAgents.at(-1)).toBe(claudeAcpProfile.internalAgent)
     driver.hostPermissionReply({ sessionID: postCompactCard.sessionID, requestID: postCompactCard.id, reply: "once" })
     expect(await postCompactAskPromise).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
 
@@ -1137,7 +1137,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
 
     let askOnlySpawns = 0
     const askOnlyDriver = createNativeDelegationDriver({
-      profile: devinProfile,
+      profile: claudeAcpProfile,
       cwd,
       storage: memoryStore(),
       sessionParentage: rootParentage,
@@ -1174,10 +1174,10 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           alive: true,
           newSession: async () => ({
             sessionId: `foreign-askonly-${askOnlySpawns}`,
-            modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "default", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
           }),
           loadSession: async () => ({
-            modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "default", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
           }),
           prompt: async () => ({ stopReason: "end_turn", text: "interactive ok", thoughts: "" }),
           cancel: async () => {},
@@ -1190,7 +1190,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     drivers.push(askOnlyDriver)
 
     const refusedExplore = await collectStream(
-      (await askOnlyDriver.doStream(primaryCall(devinProfile, "ses_vj9_explore_denied", [userMsg("scan files")], "explore"))).stream,
+      (await askOnlyDriver.doStream(primaryCall(claudeAcpProfile, "ses_vj9_explore_denied", [userMsg("scan files")], "explore"))).stream,
     )
     expect(refusedExplore.error).toBeDefined()
     expect(String(refusedExplore.error?.error)).toContain('role "explore"')
@@ -1198,14 +1198,14 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     expect(askOnlySpawns).toBe(0)
 
     const admittedInteractive = await collectStream(
-      (await askOnlyDriver.doStream(primaryCall(devinProfile, "ses_vj9_interactive_ask", [userMsg("check status")], "interactive"))).stream,
+      (await askOnlyDriver.doStream(primaryCall(claudeAcpProfile, "ses_vj9_interactive_ask", [userMsg("check status")], "interactive"))).stream,
     )
     expect(admittedInteractive.error).toBeUndefined()
     expect(askOnlySpawns).toBe(1)
 
     let coveredExploreSpawns = 0
     const coveredExploreDriver = createNativeDelegationDriver({
-      profile: devinProfile,
+      profile: claudeAcpProfile,
       cwd,
       storage: memoryStore(),
       sessionParentage: rootParentage,
@@ -1235,10 +1235,10 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           alive: true,
           newSession: async () => ({
             sessionId: "foreign-explore-covered",
-            modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "default", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
           }),
           loadSession: async () => ({
-            modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "default", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
           }),
           prompt: async () => ({ stopReason: "end_turn", text: "explore ok", thoughts: "" }),
           cancel: async () => {},
@@ -1251,7 +1251,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     drivers.push(coveredExploreDriver)
 
     const admittedExplore = await collectStream(
-      (await coveredExploreDriver.doStream(primaryCall(devinProfile, "ses_vj9_explore_ok", [userMsg("scan files")], "explore"))).stream,
+      (await coveredExploreDriver.doStream(primaryCall(claudeAcpProfile, "ses_vj9_explore_ok", [userMsg("scan files")], "explore"))).stream,
     )
     expect(admittedExplore.error).toBeUndefined()
     expect(coveredExploreSpawns).toBe(1)
@@ -1273,7 +1273,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
       let spawns = 0
       const modes: string[] = []
       const driver = createNativeDelegationDriver({
-        profile: devinProfile,
+        profile: claudeAcpProfile,
         cwd,
         storage: memoryStore(),
         sessionParentage: rootParentage,
@@ -1297,10 +1297,10 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
             alive: true,
             newSession: async () => ({
               sessionId: `foreign-${opts.sessionID}`,
-              modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+              modes: { currentModeId: "acceptEdits", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
             }),
             loadSession: async () => ({
-              modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+              modes: { currentModeId: "acceptEdits", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
             }),
             prompt: async () => ({ stopReason: "end_turn", text: "mixed ok", thoughts: "" }),
             cancel: async () => {},
@@ -1315,7 +1315,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
       })
       drivers.push(driver)
       const outcome = await collectStream(
-        (await driver.doStream(primaryCall(devinProfile, opts.sessionID, [userMsg("check mixed classes")], "mixed"))).stream,
+        (await driver.doStream(primaryCall(claudeAcpProfile, opts.sessionID, [userMsg("check mixed classes")], "mixed"))).stream,
       )
       return { outcome, spawns, modes }
     }
@@ -1355,7 +1355,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     })
     expect(mixedFull.outcome.error).toBeUndefined()
     expect(mixedFull.spawns).toBe(1)
-    expect(mixedFull.modes).toContain("normal")
+    expect(mixedFull.modes).toContain("default")
 
     // 2. Root model-switch (`switchCause === "model"`) resets governingIntent + frozen state cleanly on the next turn/admission.
     const switchStore = memoryStore()
@@ -1373,7 +1373,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     }
     const makeSwitchDriver = (): NativeDelegationDriver => {
       const drv = createNativeDelegationDriver({
-        profile: devinProfile,
+        profile: claudeAcpProfile,
         cwd,
         storage: switchStore,
         sessionParentage: rootParentage,
@@ -1388,8 +1388,8 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
             return {
               sessionId: `foreign-vj9-sw-${seq}`,
               modes: {
-                currentModeId: seq === 1 ? "accept-edits" : "normal",
-                availableModes: [{ id: "accept-edits" }, { id: "normal" }],
+                currentModeId: "acceptEdits",
+                availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }],
               },
               configOptions: [
                 {
@@ -1407,7 +1407,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
             }
           },
           loadSession: async () => ({
-            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "acceptEdits", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
           }),
           prompt: async () => ({ stopReason: "end_turn", text: "switch ok", thoughts: "" }),
           cancel: async () => {},
@@ -1438,12 +1438,12 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     }
     const switchDriver = makeSwitchDriver()
 
-    const swIds = simulatedNativeIds(devinProfile.provider)
+    const swIds = simulatedNativeIds(claudeAcpProfile.provider)
     const swTurn1Msg = userMsg("start under careful")
     const swTurn1 = await collectStream(
       (
         await switchDriver.doStream({
-          ...primaryCall(devinProfile, "ses_vj9_root_sw", [swTurn1Msg], "careful", swIds),
+          ...primaryCall(claudeAcpProfile, "ses_vj9_root_sw", [swTurn1Msg], "careful", swIds),
           headers: {
             "x-opencode-session-id": "ses_vj9_root_sw",
             [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2",
@@ -1453,7 +1453,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
       ).stream,
     )
     expect(swTurn1.error).toBeUndefined()
-    expect(switchModes).toContain("normal")
+    expect(switchModes).toContain("default")
 
     let beforeForeignSessionID = ""
     let firstConsumedId = ""
@@ -1482,7 +1482,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     }
     const swTurn2Call: LanguageModelV3CallOptions = {
       ...primaryCall(
-        devinProfile,
+        claudeAcpProfile,
         "ses_vj9_root_sw",
         [swTurn1Msg, { role: "assistant", content: [{ type: "text", text: "switch ok" }] }, userMsg("broaden on model switch")],
         "build",
@@ -1494,7 +1494,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
         [NATIVE_DELEGATION_KIND_HEADER]: "primary",
       },
     }
-    const rawProviderOpts = swTurn2Call.providerOptions?.[devinProfile.provider]
+    const rawProviderOpts = swTurn2Call.providerOptions?.[claudeAcpProfile.provider]
     const rawStamp = isRecord(rawProviderOpts) ? rawProviderOpts[NATIVE_CONSUMED_KEY] : undefined
     if (isRecord(rawStamp)) {
       Reflect.set(rawStamp, "evidence", "verified")
@@ -1505,7 +1505,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     }
     const swTurn2 = await collectStream((await switchDriver2.doStream(swTurn2Call)).stream)
     expect(swTurn2.error).toBeUndefined()
-    expect(switchModes.slice(modesBeforeSwitch)).toEqual(["accept-edits"])
+    expect(switchModes.slice(modesBeforeSwitch)).toEqual(["default"])
     const afterSwitchDoc = readSessionBindingDocument(switchStore.data.get("root-bindings/ses_vj9_root_sw"))
     expect(afterSwitchDoc.kind).toBe("ok")
     if (afterSwitchDoc.kind === "ok" && isOwnedTrajectoryBinding(afterSwitchDoc.binding)) {
@@ -1527,7 +1527,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     ): NativeDelegationDriver => {
       let seq = 0
       const drv = createNativeDelegationDriver({
-        profile: devinProfile,
+        profile: claudeAcpProfile,
         cwd,
         storage,
         sessionParentage: parentage,
@@ -1539,7 +1539,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           alive: true,
           newSession: async () => ({
             sessionId: `foreign-vj9-boundary-${++seq}`,
-            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "acceptEdits", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
             configOptions: [
               {
                 id: "model",
@@ -1555,7 +1555,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
             ],
           }),
           loadSession: async () => ({
-            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "acceptEdits", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
           }),
           prompt: async () => ({ stopReason: "end_turn", text: "ok", thoughts: "" }),
           cancel: async () => {},
@@ -1600,14 +1600,14 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     const rootCmpRole: { current: NativeRoleScope } = { current: restrictedRole("careful") }
     const rootCmpDriver = makeBoundaryDriver(rootParentage, rootCmpRole, rootCmpStore)
     const rootCmpTurn1 = await collectStream(
-      (await rootCmpDriver.doStream(primaryCall(devinProfile, "ses_vj9_root_cmp", [userMsg("before compact")], "careful"))).stream,
+      (await rootCmpDriver.doStream(primaryCall(claudeAcpProfile, "ses_vj9_root_cmp", [userMsg("before compact")], "careful"))).stream,
     )
     expect(rootCmpTurn1.error).toBeUndefined()
 
     rootCmpRole.current = broadBuildRole
     const rootCmpPrompt: LanguageModelV3Message[] = [userMsg("after compact")]
     const rootCmpStamp = {
-      ...simulatedNativeIds(devinProfile.provider).stamp(rootCmpPrompt, {
+      ...simulatedNativeIds(claudeAcpProfile.provider).stamp(rootCmpPrompt, {
         ids: ["msg_vj9_root_cmp_after"],
         role: { agent: "build", system: "" },
       }),
@@ -1619,14 +1619,14 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     const rootCmpTurn2 = await collectStream(
       (
         await rootCmpDriver.doStream({
-          ...primaryCall(devinProfile, "ses_vj9_root_cmp", rootCmpPrompt, "build"),
+          ...primaryCall(claudeAcpProfile, "ses_vj9_root_cmp", rootCmpPrompt, "build"),
           headers: {
             "x-opencode-session-id": "ses_vj9_root_cmp",
             [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2",
             [NATIVE_DELEGATION_KIND_HEADER]: "primary",
           },
           providerOptions: {
-            [devinProfile.provider]: {
+            [claudeAcpProfile.provider]: {
               [NATIVE_CONSUMED_KEY]: rootCmpStamp,
             },
           },
@@ -1647,12 +1647,12 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     const childSwStore = memoryStore()
     const childSwRole: { current: NativeRoleScope } = { current: restrictedRole("careful-child") }
     const childSwDriver = makeBoundaryDriver(verifiedChildParentage("ses_vj9_parent_sw"), childSwRole, childSwStore)
-    const childSwIds = simulatedNativeIds(devinProfile.provider)
+    const childSwIds = simulatedNativeIds(claudeAcpProfile.provider)
     const childSwU1 = userMsg("child turn 1")
     const childSwTurn1 = await collectStream(
       (
         await childSwDriver.doStream({
-          ...primaryCall(devinProfile, "ses_vj9_child_sw", [childSwU1], "careful-child", childSwIds, "ses_vj9_parent_sw"),
+          ...primaryCall(claudeAcpProfile, "ses_vj9_child_sw", [childSwU1], "careful-child", childSwIds, "ses_vj9_parent_sw"),
           headers: {
             "x-opencode-session-id": "ses_vj9_child_sw",
             "x-opencode-parent-session-id": "ses_vj9_parent_sw",
@@ -1669,7 +1669,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
       (
         await childSwDriver.doStream({
           ...primaryCall(
-            devinProfile,
+            claudeAcpProfile,
             "ses_vj9_child_sw",
             [childSwU1, { role: "assistant", content: [{ type: "text", text: "ok" }] }, userMsg("child broaden on model switch")],
             "build",
@@ -1694,11 +1694,11 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
       (
         await childCmpDriver.doStream(
           primaryCall(
-            devinProfile,
+            claudeAcpProfile,
             "ses_vj9_child_cmp",
             [userMsg("child before compact")],
             "careful-child",
-            simulatedNativeIds(devinProfile.provider),
+            simulatedNativeIds(claudeAcpProfile.provider),
             "ses_vj9_parent_cmp",
           ),
         )
@@ -1709,7 +1709,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
     childCmpRole.current = broadBuildRole
     const childCmpPrompt: LanguageModelV3Message[] = [userMsg("child after compact")]
     const childCmpStamp = {
-      ...simulatedNativeIds(devinProfile.provider).stamp(childCmpPrompt, {
+      ...simulatedNativeIds(claudeAcpProfile.provider).stamp(childCmpPrompt, {
         ids: ["msg_vj9_child_cmp_after"],
         role: { agent: "build", system: "" },
       }),
@@ -1722,11 +1722,11 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
       (
         await childCmpDriver.doStream({
           ...primaryCall(
-            devinProfile,
+            claudeAcpProfile,
             "ses_vj9_child_cmp",
             childCmpPrompt,
             "build",
-            simulatedNativeIds(devinProfile.provider),
+            simulatedNativeIds(claudeAcpProfile.provider),
             "ses_vj9_parent_cmp",
           ),
           headers: {
@@ -1736,7 +1736,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
             [NATIVE_DELEGATION_KIND_HEADER]: "primary",
           },
           providerOptions: {
-            [devinProfile.provider]: {
+            [claudeAcpProfile.provider]: {
               [NATIVE_CONSUMED_KEY]: childCmpStamp,
             },
           },

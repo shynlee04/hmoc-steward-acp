@@ -93,7 +93,7 @@ const makeHarnessSession = (input: {
     newSession: async () => { input.onNewSession?.(); return { sessionId: nextId(), modes, configOptions: input.configOptions.map(toCanonicalOption) } },
     loadSession: async (sessionId) => { input.onLoadSession?.(sessionId); return { sessionId, modes, configOptions: input.configOptions.map(toCanonicalOption) } },
     prompt: async (sessionId) => { input.onPrompt?.(sessionId); return { stopReason: "end_turn" as const, text: "ok", thoughts: "" } },
-    setConfigOption: async (_sid, configId, value) => (input.setConfigOption === undefined ? {} : input.setConfigOption(configId, value)),
+    setConfigOption: async (_sid, configId, value) => (input.setConfigOption === undefined ? {} : input.setConfigOption(configId, String(value))),
     setMode: async () => ({}),
     cancel: async () => {},
     close: async () => input.onClose?.(),
@@ -261,7 +261,7 @@ describe("ADR-15D default-CLI runtime isolation", () => {
       bound,
       childSessionID: "ses_bound_default",
       scope: { kind: "resolved", agent: "build", rules: [], complete: true },
-      assertedMode: "accept-edits",
+      permissionSelection: { kind: "delegated", mode: "accept-edits", modeCandidates: ["accept-edits"], regime: "delegated" },
       scopedCoverage: (coverage) => coverage,
       cursor: { prior: bound },
     })

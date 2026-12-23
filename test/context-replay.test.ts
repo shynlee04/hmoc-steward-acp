@@ -39,6 +39,10 @@ const eventFor = (providerID: string, messages: Message[]): SessionContext =>
 
 const types = (message: Message): string[] => message.content.map((part) => part.type)
 const ids = (message: Message): string[] => message.content.map((part) => (part as { id?: string }).id ?? "")
+const textOf = (part: Part | undefined): string =>
+  part !== undefined && (part.type === "text" || part.type === "reasoning") && typeof part.text === "string"
+    ? part.text
+    : ""
 
 // Compact persisted observation shape (post-MH-50): bodies project to name +
 // char-count descriptors under providerMetadata[<provider>][<metaKey>] —
@@ -110,7 +114,8 @@ describe("sanitizeContextReplay", () => {
     const event = eventFor("opencode-go", messages)
     sanitizeContextReplay(event)
     const survivors = event.messages[1]!
-    expect(types(survivors)).toEqual(["text", "reasoning"])
+    expect(types(survivors)).toEqual(["text", "reasoning", "text"])
+    expect(textOf(survivors.content[2])).toContain("[Prior tool activity:")
     // Marked non-carrier hosted pair survives; local call + tool message stay.
     expect(types(event.messages[2]!)).toEqual(["tool-call", "tool-result"])
     expect(event.messages[3]!.content).toHaveLength(1)
@@ -129,18 +134,22 @@ describe("sanitizeContextReplay", () => {
     expect(event.messages[1]!.content).toHaveLength(2)
   })
 
-  test("a carrier-marked pair is stripped when the destination is a different provider", () => {
+  test("a carrier-marked pair is stripped when the destination is a different provider and replaced by a readable text summary", () => {
     const event = eventFor("opencode-go", [assistant([call("x#a", "devin-native"), result("x#a", "devin-native")])])
     sanitizeContextReplay(event)
-    expect(event.messages).toHaveLength(0)
+    expect(event.messages).toHaveLength(1)
+    expect(types(event.messages[0]!)).toEqual(["text"])
+    expect(textOf(event.messages[0]!.content[0])).toContain("[Prior tool activity:")
   })
 
-  test("a carrier-marked pair is stripped at a different carrier destination", () => {
+  test("a carrier-marked pair is stripped at a different carrier destination and replaced by a readable text summary", () => {
     const event = eventFor("antigravity-native", [
       assistant([call("x#a", "devin-native"), result("x#a", "devin-native")]),
     ])
     sanitizeContextReplay(event)
-    expect(event.messages).toHaveLength(0)
+    expect(event.messages).toHaveLength(1)
+    expect(types(event.messages[0]!)).toEqual(["text"])
+    expect(textOf(event.messages[0]!.content[0])).toContain("[Prior tool activity:")
   })
 
   test("a marked non-carrier pair is never touched", () => {
@@ -154,8 +163,12 @@ describe("sanitizeContextReplay", () => {
       assistant([{ type: "text", text: "before" } as Part, call("o#1"), result("o#1"), call("lone#2"), { type: "text", text: "after" } as Part]),
     ])
     sanitizeContextReplay(event)
-    expect(ids(event.messages[0]!)).toEqual(["", ""])
-    expect(event.messages[0]!.content.map((p) => (p as { text?: string }).text ?? p.type)).toEqual(["before", "after"])
+    expect(types(event.messages[0]!)).toEqual(["text", "text", "text"])
+    expect(ids(event.messages[0]!)).toEqual(["", "", ""])
+    const texts = event.messages[0]!.content.map((p) => textOf(p) || p.type)
+    expect(texts[0]).toBe("before")
+    expect(texts[1]).toBe("after")
+    expect(texts[2]).toContain("[Prior tool activity:")
   })
 
   test("idempotent across repeated passes", () => {
@@ -165,7 +178,7 @@ describe("sanitizeContextReplay", () => {
     sanitizeContextReplay(event)
     sanitizeContextReplay(event)
     expect(event.messages[0]!.content).toHaveLength(once)
-    expect(types(event.messages[0]!)).toEqual(["text"])
+    expect(types(event.messages[0]!)).toEqual(["text", "text"])
   })
 
   test("never throws on malformed events", () => {
@@ -226,7 +239,8 @@ describe("sanitizeContextReplay", () => {
         ]),
       ])
       sanitizeContextReplay(event)
-      expect(types(event.messages[0]!)).toEqual(["text"])
+      expect(types(event.messages[0]!)).toEqual(["text", "text"])
+      expect(textOf(event.messages[0]!.content[1])).toContain("[Prior tool activity:")
     }
     // Unsettled results duplicate provenance siblings beside the metaKey; the
     // provider key still owns the verdict.
@@ -247,7 +261,9 @@ describe("sanitizeContextReplay", () => {
       assistant([observationCall("u#9", unsettledMeta), observationResult("u#9", unsettledMeta)]),
     ])
     sanitizeContextReplay(foreign)
-    expect(foreign.messages).toHaveLength(0)
+    expect(foreign.messages).toHaveLength(1)
+    expect(types(foreign.messages[0]!)).toEqual(["text"])
+    expect(textOf(foreign.messages[0]!.content[0])).not.toContain("foreign-1")
     const own = eventFor("devin-native", [
       assistant([observationCall("u#9", unsettledMeta), observationResult("u#9", unsettledMeta)]),
     ])
@@ -306,7 +322,9 @@ describe("registerContextReplay", () => {
     for (const row of captured) {
       const event = eventFor("opencode-go", [assistant([call("a#1"), result("a#1")])])
       expect(() => row.callback(event)).not.toThrow()
-      expect(event.messages).toHaveLength(0)
+      expect(event.messages).toHaveLength(1)
+      expect(types(event.messages[0]!)).toEqual(["text"])
+      expect(textOf(event.messages[0]!.content[0])).toContain("[Prior tool activity:")
     }
   })
 })

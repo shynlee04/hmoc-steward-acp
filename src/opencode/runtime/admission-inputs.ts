@@ -8,6 +8,7 @@ import type { SwitchVerdict } from "../native-switch"
 import type { NativeSessionParentage } from "../../core/permission-policy"
 import { operatorInstructionsSection } from "../../operator-instructions"
 import type { NativeCreationPolicy, SessionBinding, SessionBindingRead } from "../provider-types"
+import type { TrajectorySwitchCause } from "./admission-switch"
 import { switchedOutKeyFor, readSessionBindingDocument } from "./binding-format"
 import { isBridgeEnabled } from "./bridge-grants"
 import { bridgePendingFor } from "./bridge-turn"
@@ -77,7 +78,7 @@ export const appendSeedBridgeResults = (
 
 export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   readonly bound: SessionBinding | undefined
-  readonly switchCause: "harness" | "account-switch" | "model" | "compaction" | "mode" | "role-tightened" | undefined
+  readonly switchCause: TrajectorySwitchCause | undefined
   readonly foreignResume: boolean
   readonly stampRead: Extract<ReturnType<typeof readConsumedStamp>, { kind: "ok" }>
   readonly call: LanguageModelV3CallOptions
@@ -101,6 +102,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
       prompt: promptProjection(call.prompt),
       priorCursor: bound?.consumedInputs ?? [],
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
+      ...(ownedBound?.replayableCancelledInputs === undefined ? {} : { replayableCancelledInputs: ownedBound.replayableCancelledInputs }),
       requireHistory: bound !== undefined,
       escapeSlashCommands,
       roleDeliveredViaSessionMeta: runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined,
@@ -112,6 +114,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
       prompt: promptProjection(call.prompt),
       delivered: bound?.consumedInputs ?? [],
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
+      ...(ownedBound?.replayableCancelledInputs === undefined ? {} : { replayableCancelledInputs: ownedBound.replayableCancelledInputs }),
       catchUp: ownedBound?.catchUpRows ?? [],
       ...(ownedBound?.roleDelivery === undefined ? {} : { roleDelivery: ownedBound.roleDelivery }),
       // SET-14: a bound trajectory re-delivers its frozen operator
@@ -162,7 +165,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   // switch by name when the copy cannot be guaranteed. This eager copy
   // also covers the later promotion write, which skips a row this driver
   // already preserved.
-  if ((switchCause === "harness" || switchCause === "account-switch") && bound !== undefined) {
+  if ((switchCause === "harness" || switchCause === "account-switch" || switchCause === "tainted-session") && bound !== undefined) {
     const preserveKey = switchedOutKeyFor(childSessionID, bound.harness, bound.foreignSessionID)
     let previous: SessionBindingRead
     try {
@@ -183,16 +186,20 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
       })
       const switchDesc = switchCause === "account-switch"
         ? `account switch ${ownedBound?.accountId ?? "default"} -> ${input.activeAuthAccountId ?? "default"}`
-        : `harness switch ${bound.harness} -> ${runtime.options.profile.id}`
+        : switchCause === "tainted-session"
+          ? `tainted session rotation ${bound.foreignSessionID}`
+          : `harness switch ${bound.harness} -> ${runtime.options.profile.id}`
       return stoppedError(
         new Error(`native delegation: ${switchDesc} cannot preserve ${preserveKey} — refused before any foreign effects (${detail})`),
       )
     }
     runtime.preservedCanonicalSwitches.add(preserveKey)
-    journal(runtime, {
-      event: "switch", outcome: "preserved", session: childSessionID,
-      replacedHarness: bound.harness, harness: runtime.options.profile.id, key: preserveKey,
-    })
+    journal(runtime, switchCause === "tainted-session"
+      ? { event: "tainted-session-rotated", session: childSessionID, foreignSession: bound.foreignSessionID, preserveKey }
+      : {
+          event: "switch", outcome: "preserved", session: childSessionID,
+          replacedHarness: bound.harness, harness: runtime.options.profile.id, key: preserveKey,
+        })
   }
   const switchNote = switchCause === "harness" && bound !== undefined
     ? `[switched] harness ${bound.harness} -> ${runtime.options.profile.id}; new trajectory started, prior trajectory preserved`
@@ -232,7 +239,10 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   // selections mediate like the verified claim below (the claim wins
   // over the unverified header), and `consume` removes exactly those
   // rows once the sent marker commits the folded prompt.
-  const deliveredIds = new Set(plan.consumedInputs.filter((id) => !(bound?.consumedInputs ?? []).includes(id)))
+  const deliveredIds = new Set([
+    ...plan.consumedInputs.filter((id) => !(bound?.consumedInputs ?? []).includes(id)),
+    ...(plan.replayedInputs ?? []),
+  ])
   const served = runtime.options.servedCalls?.(
     childSessionID,
     stampRead.stamp.rows
@@ -246,6 +256,9 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
 
 export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
   readonly freshTrajectory: boolean
+  readonly systemPromptViaTopLevel?: boolean
+  readonly deferSeedBudget?: boolean
+  readonly prefetchedCreationPolicy?: { readonly policy?: NativeCreationPolicy; readonly error?: unknown }
   readonly bound: SessionBinding | undefined
   readonly activeAuthAccountId?: string
   readonly key?: string
@@ -264,8 +277,8 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
 }) => {
   const { freshTrajectory, bound, childSessionID, requestTag, parentage, explicitModel, stampRead, call, switchVerdict, requestedModel, release } = input
   let { plan, text } = input
-  let prefetchedCreationPolicy: { readonly policy?: NativeCreationPolicy; readonly error?: unknown } | undefined
-  if (freshTrajectory && runtime.options.creationPolicy !== undefined) {
+  let prefetchedCreationPolicy = input.prefetchedCreationPolicy
+  if (prefetchedCreationPolicy === undefined && freshTrajectory && runtime.options.creationPolicy !== undefined) {
     // A bound child's fresh trajectory (switch verdict or
     // foreignResume) reaches this consume with no planted claim —
     // the context hook only plants for unbound checkpoints. The
@@ -328,15 +341,19 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
   // freezes HERE — the creation policy's own frozen fold — and lands
   // on the admitted row before any send, so a later bound turn either
   // replays the same frozen bytes once (lost marker) or none (marked).
-  // When the dialect delivers systemPrompt via session/new `_meta`, omit
-  // duplicating the operator section in Turn 1 user prompt `text`.
+  // When creation delivers the systemPrompt (dialect `_meta` or the
+  // advertised top-level field), omit duplicating operator text in Turn 1.
   const promptRows = promptProjection(call.prompt)
   const baselineSystem = promptRows[0]?.role === "system" ? promptRows[0].text : ""
   const roleParts = [baselineSystem, ...stampRead.stamp.role.updates].filter((part) => part.trim() !== "")
   const roleSystemText = roleParts.length > 0 ? roleParts.join("\n\n") : undefined
   const operatorSection = freshTrajectory ? operatorInstructionsSection(prefetchedCreationPolicy?.policy?.instructions) : undefined
-  const deliversOperatorViaSessionMeta =
-    operatorSection !== undefined && runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined
+  if (input.deferSeedBudget === true && freshTrajectory) {
+    return { kind: "ready" as const, prefetchedCreationPolicy, operatorSection, roleSystemText, plan, text }
+  }
+  const deliversViaSession =
+    runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined || input.systemPromptViaTopLevel === true
+  const deliversOperatorViaSessionMeta = operatorSection !== undefined && deliversViaSession
 
   // NBR-06 + ADR-18B protected-tail seed budgeting: resolve any explicit
   // verified bound before finalizing the seed or bound catch-up payload so
@@ -367,7 +384,7 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
   const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
   const preserved = new Set(input.preservedBridgeCalls ?? plan.bridgeCalls ?? [])
   const preservedList = [...preserved]
-  if (freshTrajectory && (inlineOperator !== undefined || (seedBound !== undefined && plan.text.length > targetBudgetChars))) {
+  if (freshTrajectory && (input.systemPromptViaTopLevel === true || inlineOperator !== undefined || (seedBound !== undefined && plan.text.length > targetBudgetChars))) {
     const reservedTailChars = input.key === undefined
       ? 0
       : collectSeedBridgeResults(runtime, {
@@ -381,9 +398,10 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
       prompt: promptRows,
       priorCursor: bound?.consumedInputs ?? [],
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
+      ...(ownedBound?.replayableCancelledInputs === undefined ? {} : { replayableCancelledInputs: ownedBound.replayableCancelledInputs }),
       requireHistory: bound !== undefined,
       ...(inlineOperator === undefined ? {} : { operator: inlineOperator }),
-      roleDeliveredViaSessionMeta: runtime.options.profile.dialect.sessionSystemPromptMeta !== undefined,
+      roleDeliveredViaSessionMeta: deliversViaSession,
       escapeSlashCommands: runtime.options.profile.dialect.escapeSlashCommands === true,
       ...(seedBound === undefined ? {} : { seedBound }),
       ...(reservedTailChars > 0 ? { reservedTailChars } : {}),
@@ -400,6 +418,11 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
         : replanned
       plan = seededPlan
       text = seededPlan.text
+    } else if (input.systemPromptViaTopLevel === true) {
+      release()
+      if (replanned.kind === "idle") return stoppedIdle(runtime, childSessionID, replanned.reason)
+      journal(runtime, { event: "paused", reason: replanned.reason, session: childSessionID })
+      return stoppedError(new Error(`native delegation: ${replanned.reason} — paused with no foreign effects`))
     }
   } else if (!freshTrajectory && (plan.catchUpRows ?? []).length > 0 && seedBound !== undefined && plan.text.length > targetBudgetChars) {
     const replanned = planDelivery({
@@ -407,6 +430,7 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
       prompt: promptRows,
       delivered: bound?.consumedInputs ?? [],
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
+      ...(ownedBound?.replayableCancelledInputs === undefined ? {} : { replayableCancelledInputs: ownedBound.replayableCancelledInputs }),
       catchUp: ownedBound?.catchUpRows ?? [],
       ...(ownedBound?.roleDelivery === undefined ? {} : { roleDelivery: ownedBound.roleDelivery }),
       ...(ownedBound?.operator === undefined ? {} : { operator: ownedBound.operator }),

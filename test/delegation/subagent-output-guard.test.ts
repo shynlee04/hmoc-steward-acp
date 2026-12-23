@@ -25,16 +25,21 @@ const withTempHost = () => {
   }
 }
 
-describe("M4 R4.1: awaitForegroundChild output and error extraction (BUG-14)", () => {
-  test("extracts trailing assistant text parts after the latest user message on builtin subagent foreground calls", async () => {
+describe("M4 R4.1 + ADR-021: wake-first async launch and settled subagent output/error extraction (BUG-14)", () => {
+  test("executeSubagent launches async immediately even on legacy background=false, and cancelSubagents extracts trailing assistant text without interrupting settled children", async () => {
     const { dir, host, cleanup } = withTempHost()
     try {
       const childID = "ses_fg_text_1"
+      let waitCalled = false
+      const interrupts: string[] = []
       Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => {
-        if (sessionID === childID) return { id: childID, agent: "general", outcome: "succeeded" }
+        if (sessionID === childID) return { id: childID, parentID: "ses_parent_1", agent: "general", outcome: "succeeded" }
         return { id: sessionID, agent: "build", location: { directory: dir } }
       })
-      Reflect.set(host.context.session, "wait", async () => {})
+      Reflect.set(host.context.session, "wait", async () => { waitCalled = true })
+      Reflect.set(host.context.session, "interrupt", async ({ sessionID }: { readonly sessionID: string }) => {
+        interrupts.push(sessionID)
+      })
       Reflect.set(host.context.session, "context", async () => [
         { id: "msg_u1", type: "user", text: "first turn" },
         {
@@ -69,7 +74,7 @@ describe("M4 R4.1: awaitForegroundChild output and error extraction (BUG-14)", (
       ])
 
       const port = createOpenCodeSubagentPort(host.context)
-      const result = await port.executeSubagent(
+      const launch = await port.executeSubagent(
         {
           parentSessionID: "ses_parent_1",
           agent: "general",
@@ -79,20 +84,28 @@ describe("M4 R4.1: awaitForegroundChild output and error extraction (BUG-14)", (
         },
         new AbortController().signal,
       )
+      expect(launch).toEqual({ sessionID: childID, status: "running", output: "running" })
+      expect(waitCalled).toBe(false)
 
-      expect(result).toEqual({
+      const cancelled = await port.cancelSubagents?.({
+        parentSessionID: "ses_parent_1",
+        sessionIDs: [childID],
+      })
+      expect(interrupts).toEqual([])
+      expect(cancelled?.status).toBe("completed")
+      expect(cancelled?.children[0]).toMatchObject({
         sessionID: childID,
         status: "completed",
         output: "Step one findings.\n\nFinal concise answer.",
       })
-      expect(result.output).not.toContain("stale turn 1 answer")
-      expect(result.output).not.toContain("Subagent completed (sessionID:")
+      expect(cancelled?.children[0]?.output).not.toContain("stale turn 1 answer")
+      expect(cancelled?.children[0]?.output).not.toContain("Subagent completed (sessionID:")
     } finally {
       cleanup()
     }
   })
 
-  test("extracts settled assistant text on executeViaSessionFallback and returns NO_TEXT when empty", async () => {
+  test("executeViaSessionFallback returns async running immediately and cancelSubagents returns NO_TEXT for empty completed children", async () => {
     const { dir, host, cleanup } = withTempHost()
     try {
       let contextRows: readonly unknown[] = [
@@ -108,25 +121,34 @@ describe("M4 R4.1: awaitForegroundChild output and error extraction (BUG-14)", (
         if (sessionID === "ses_parent_fb") {
           return { id: sessionID, agent: "build", location: { directory: dir } }
         }
-        return { id: sessionID, agent: "general", outcome: "succeeded" }
+        return { id: sessionID, parentID: "ses_parent_fb", agent: "general", outcome: "succeeded" }
       })
       Reflect.set(host.context.session, "create", async () => ({ id: "ses_fb_out_1" }))
       Reflect.set(host.context.session, "prompt", async () => {})
-      Reflect.set(host.context.session, "wait", async () => {})
       Reflect.set(host.context.session, "context", async () => contextRows)
 
       const port = createOpenCodeSubagentPort(host.context)
-      const withText = await port.executeSubagent(
+      const launched = await port.executeSubagent(
         {
           parentSessionID: "ses_parent_fb",
           agent: "general",
-          description: "Fallback fg",
+          description: "Fallback async",
           prompt: "Do work",
           background: false,
         },
         new AbortController().signal,
       )
-      expect(withText).toEqual({
+      expect(launched).toEqual({
+        sessionID: "ses_fb_out_1",
+        status: "running",
+        output: "running:ses_fb_out_1",
+      })
+
+      const withText = await port.cancelSubagents?.({
+        parentSessionID: "ses_parent_fb",
+        sessionIDs: ["ses_fb_out_1"],
+      })
+      expect(withText?.children[0]).toMatchObject({
         sessionID: "ses_fb_out_1",
         status: "completed",
         output: "Fallback settled output.",
@@ -137,17 +159,11 @@ describe("M4 R4.1: awaitForegroundChild output and error extraction (BUG-14)", (
         { id: "msg_a2", type: "assistant", content: [{ type: "text", text: "" }] },
         { id: "msg_idle2", type: "idle", outcome: "succeeded" },
       ]
-      const emptyText = await port.executeSubagent(
-        {
-          parentSessionID: "ses_parent_fb",
-          agent: "general",
-          description: "Fallback empty",
-          prompt: "Do silent work",
-          background: false,
-        },
-        new AbortController().signal,
-      )
-      expect(emptyText).toEqual({
+      const emptyText = await port.cancelSubagents?.({
+        parentSessionID: "ses_parent_fb",
+        sessionIDs: ["ses_fb_out_1"],
+      })
+      expect(emptyText?.children[0]).toMatchObject({
         sessionID: "ses_fb_out_1",
         status: "completed",
         output: "Subagent completed without a text response.",
@@ -157,33 +173,19 @@ describe("M4 R4.1: awaitForegroundChild output and error extraction (BUG-14)", (
     }
   })
 
-  test("surfaces Idle and Assistant .error messages cleanly instead of silent completion", async () => {
+  test("cancelSubagents surfaces Idle and Assistant .error messages cleanly instead of silent completion", async () => {
     const { dir, host, cleanup } = withTempHost()
     try {
       const childID = "ses_fg_err_1"
       let sessionOutcome: "succeeded" | "failed" = "failed"
       let contextRows: readonly unknown[] = []
       Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => {
-        if (sessionID === childID) return { id: childID, agent: "general", outcome: sessionOutcome }
+        if (sessionID === childID) return { id: childID, parentID: "ses_parent_err", agent: "general", outcome: sessionOutcome }
         return { id: sessionID, agent: "build", location: { directory: dir } }
       })
-      Reflect.set(host.context.session, "wait", async () => {})
       Reflect.set(host.context.session, "context", async () => contextRows)
-      Reflect.set(host.context.tool, "list", async () => [
-        {
-          id: "subagent",
-          execute: async () => ({ output: { status: "running", sessionID: childID, output: "running" } }),
-        },
-      ])
 
       const port = createOpenCodeSubagentPort(host.context)
-      const callInput = {
-        parentSessionID: "ses_parent_err",
-        agent: "general",
-        description: "Fail",
-        prompt: "Trigger error",
-        background: false,
-      } as const
 
       // Case 1: outcome="failed" with Idle.error
       sessionOutcome = "failed"
@@ -191,9 +193,13 @@ describe("M4 R4.1: awaitForegroundChild output and error extraction (BUG-14)", (
         { id: "msg_u1", type: "user", text: "go" },
         { id: "msg_idle1", type: "idle", outcome: "failed", error: { type: "APIError", message: "Upstream 503 overloaded" } },
       ]
-      const failedIdle = await port.executeSubagent(callInput, new AbortController().signal)
-      expect(failedIdle.status).toBe("error")
-      expect(failedIdle.output).toContain("Upstream 503 overloaded")
+      const failedIdle = await port.cancelSubagents?.({
+        parentSessionID: "ses_parent_err",
+        sessionIDs: [childID],
+      })
+      expect(failedIdle?.status).toBe("error")
+      expect(failedIdle?.children[0]?.status).toBe("error")
+      expect(failedIdle?.children[0]?.output).toContain("Upstream 503 overloaded")
 
       // Case 2: Assistant.error present even if session row reads succeeded
       sessionOutcome = "succeeded"
@@ -206,9 +212,13 @@ describe("M4 R4.1: awaitForegroundChild output and error extraction (BUG-14)", (
           error: { type: "ProviderError", message: "Token limit exceeded" },
         },
       ]
-      const failedAssistant = await port.executeSubagent(callInput, new AbortController().signal)
-      expect(failedAssistant.status).toBe("error")
-      expect(failedAssistant.output).toContain("Token limit exceeded")
+      const failedAssistant = await port.cancelSubagents?.({
+        parentSessionID: "ses_parent_err",
+        sessionIDs: [childID],
+      })
+      expect(failedAssistant?.status).toBe("error")
+      expect(failedAssistant?.children[0]?.status).toBe("error")
+      expect(failedAssistant?.children[0]?.output).toContain("Token limit exceeded")
     } finally {
       cleanup()
     }

@@ -5,7 +5,7 @@ import { join } from "node:path"
 import type { LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { readArtifactIdentity, realPathOf } from "../src/cross-os-platform"
 import { antigravityProfile } from "../src/harness-antigravity"
-import { antigravityAdapter, openAntigravitySession } from "../src/harnesses/antigravity"
+import { antigravityAdapter } from "../src/harnesses/antigravity"
 import { canonicalSessionOpenerFor, createNativeDelegationDriver, type NativeDelegationDriver } from "../src/opencode/plugin"
 import {
   BINDING_PREFIX,
@@ -26,6 +26,15 @@ const PARENT = "ses_agy_parent0000000000001"
 const cwd = import.meta.dir
 const FAKE_LAUNCHED = realPathOf(FAKE_BIN)
 const FAKE_STAMP = { path: FAKE_LAUNCHED, version: "1.4.0", identity: readArtifactIdentity(FAKE_LAUNCHED) }
+
+const openAntigravity = (
+  input: Parameters<NativePrepareEngine>[0],
+  prepare: NativePrepareEngine,
+) => {
+  const opener = canonicalSessionOpenerFor("antigravity", prepare)
+  if (opener === undefined) throw new Error("missing antigravity session opener")
+  return opener(input)
+}
 
 const dirs: string[] = []
 const drivers: NativeDelegationDriver[] = []
@@ -126,7 +135,7 @@ const agyConfig = (model: string, thinking: string) => [
 ]
 
 const unexpectedLegacySpawn = () => {
-  throw new Error("expected openAntigravitySession canonical path")
+  throw new Error("expected canonical antigravity session opener path")
 }
 
 describe("Antigravity canonical session cutover (Phase 3B)", () => {
@@ -144,7 +153,7 @@ describe("Antigravity canonical session cutover (Phase 3B)", () => {
 
     const store = memoryStore()
     const prepareEngine = prepareFake({
-      env: { FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_CONFIG: cfgPath, FAKE_ACP_LOG: logPath },
+      env: { FAKE_ACP_CONFIG: cfgPath, FAKE_ACP_LOG: logPath },
     })
     const driver = createNativeDelegationDriver({
       profile: antigravityProfile,
@@ -179,7 +188,7 @@ describe("Antigravity canonical session cutover (Phase 3B)", () => {
     }
   })
 
-  test("thinking_level effort facet selection and session/load continuation work through openAntigravitySession", async () => {
+  test("thinking_level effort facet selection and session/load continuation work through the antigravity session opener", async () => {
     const dir = scratchDir()
     const logPath = join(dir, "wire.ndjson")
     const initialCfg = join(dir, "initial.json")
@@ -190,7 +199,7 @@ describe("Antigravity canonical session cutover (Phase 3B)", () => {
     const store = memoryStore()
     const makeDriver = (configFile: string) => {
       const prepareEngine = prepareFake({
-        env: { FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_CONFIG: configFile, FAKE_ACP_LOG: logPath },
+        env: { FAKE_ACP_CONFIG: configFile, FAKE_ACP_LOG: logPath },
       })
       const driver = createNativeDelegationDriver({
         profile: antigravityProfile,
@@ -295,7 +304,7 @@ describe("Antigravity canonical session cutover (Phase 3B)", () => {
     ]))
 
     const prepareEngine = prepareFake({
-      env: { FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_CONFIG: cfgPath, FAKE_ACP_LOG: logPath },
+      env: { FAKE_ACP_CONFIG: cfgPath, FAKE_ACP_LOG: logPath },
     })
     const driver = createNativeDelegationDriver({
       profile: antigravityProfile,
@@ -327,7 +336,7 @@ describe("Antigravity canonical session cutover (Phase 3B)", () => {
     const dir = scratchDir()
     const logPath = join(dir, "wire.ndjson")
     let spawns = 0
-    const basePrepare = prepareFake({ env: { FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_LOG: logPath } })
+    const basePrepare = prepareFake({ env: { FAKE_ACP_LOG: logPath } })
     const prepareEngine: NativePrepareEngine = (input) => {
       const prepared = basePrepare(input)
       return {
@@ -386,7 +395,7 @@ describe("Antigravity canonical session cutover (Phase 3B)", () => {
       { direction: "recv", msg: { jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } } },
     ].map((frame) => JSON.stringify(frame)).join("\n")}\n`)
 
-    const prepareEngine = prepareFake({ env: { FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_REPLAY: replayPath } })
+    const prepareEngine = prepareFake({ env: { FAKE_ACP_REPLAY: replayPath } })
     const driver = createNativeDelegationDriver({
       profile: antigravityProfile,
       cwd,
@@ -418,7 +427,7 @@ describe("Antigravity canonical session cutover (Phase 3B)", () => {
 
   test("cancelling a live Antigravity canonical session settles cancelled", async () => {
     const live = Promise.withResolvers<void>()
-    const session = await openAntigravitySession({
+    const session = await openAntigravity({
       cwd,
       events: {
         onUpdate: (_, update) => {

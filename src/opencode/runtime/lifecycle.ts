@@ -1,13 +1,17 @@
+import { clearClaimedPostAbortWake, clearRuntimeAbortState, clearSessionAbortState, markForeignSessionTainted } from "./admission-abort"
 import { PENDING_SWITCH_PREFIX } from "./binding-format"
 import { clearSessionCatalogs, dropSessionCatalog } from "./catalog-state"
+import type { EnginePoolSlot } from "./engine-pool"
 import { evictForeignBinding } from "./foreign-subagents"
 import { journal } from "./journal"
 import { cancelSessionMcpBridgeInFlight, closeAllMcpBridges, closeSessionMcpBridge } from "./mcp-bridge-session"
 import { driverCloseDetail, turnCancelledDetail } from "./permission-outcomes"
 import { cancelTurnPermissions, clearTurnSettledAsks, settleRequest } from "./permission-requests"
 import { releaseFsWaiters } from "./permissions-fs"
-import { accountKeyOf, mapDelete, mapGet } from "./runtime-account-maps"
+import { accountKeyOf, mapDelete } from "./runtime-account-maps"
+import { hasActiveSlotWork } from "./slot-liveness"
 import type { ProviderRuntime } from "./state"
+import { clearTurnSinks } from "./turn-sinks"
 
 const SESSION_CANCEL_SETTLE_MS = 5_000
 
@@ -42,41 +46,84 @@ const awaitBounded = async (work: Promise<unknown>, deadlineMs: number): Promise
   }
 }
 
+export type RuntimeSlotEvictionReason = "auth" | "stale" | "cancel-timeout"
+
+export const evictRuntimeSlot = async (
+  runtime: ProviderRuntime,
+  slot: EnginePoolSlot,
+  reason: RuntimeSlotEvictionReason,
+): Promise<void> => {
+  await runtime.enginePool.evictSlot(slot, {
+    knownAuthEpoch: runtime.knownAuthEpoch,
+    environmentEpoch: runtime.environmentEpoch,
+    onBeforeClose: async (evicted, foreignIds, noLiveSlotsRemaining) => {
+      for (const fid of foreignIds) {
+        runtime.toolBridges.deleteFor(evicted.accountKey, fid)
+        dropSessionCatalog(runtime, fid, evicted.accountKey, true)
+        const child = runtime.foreignToChild.getFor(evicted.accountKey, fid)
+        if (child !== undefined) {
+          await closeSessionMcpBridge(runtime, child)
+          await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${child}`)
+        }
+      }
+      if (noLiveSlotsRemaining) {
+        runtime.toolBridges.clear()
+        clearSessionCatalogs(runtime)
+        if (reason === "cancel-timeout" || isDriverIdleForAuthRecycle(runtime)) {
+          await closeAllMcpBridges(runtime)
+        }
+      }
+    },
+    onCloseError: (cause: unknown) => {
+      journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
+    },
+  })
+}
+
 const recycleUnresponsiveTransport = async (
   runtime: ProviderRuntime,
   fallbackClose?: () => Promise<void>,
   foreignSessionID?: string,
   accountId?: string,
   scoped = accountId !== undefined,
+  childSessionID?: string,
+  hostSessionId?: string,
 ): Promise<void> => {
   const poolKey = scoped ? accountKeyOf(accountId) : undefined
   const targetSlot = foreignSessionID === undefined
     ? runtime.enginePool.currentSlot()
     : runtime.enginePool.slotForForeign(foreignSessionID, poolKey) ?? (scoped ? runtime.enginePool.peekSlot(accountId) : undefined) ?? runtime.enginePool.currentSlot()
   if (targetSlot !== undefined && targetSlot.session !== undefined) {
-    await runtime.enginePool.evictSlot(targetSlot, {
-      knownAuthEpoch: runtime.knownAuthEpoch,
-      environmentEpoch: runtime.environmentEpoch,
-      onBeforeClose: async (_slot, foreignIds, noLiveSlotsRemaining) => {
-        for (const fid of foreignIds) {
-          runtime.toolBridges.deleteFor(targetSlot.accountKey, fid)
-          dropSessionCatalog(runtime, fid, targetSlot.accountKey, true)
-          const child = runtime.foreignToChild.getFor(targetSlot.accountKey, fid)
-          if (child !== undefined) {
-            await closeSessionMcpBridge(runtime, child)
-            await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${child}`)
-          }
-        }
-        if (noLiveSlotsRemaining) {
-          runtime.toolBridges.clear()
-          clearSessionCatalogs(runtime)
-          await closeAllMcpBridges(runtime)
-        }
-      },
-      onCloseError: (cause: unknown) => {
-        journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
-      },
-    })
+    // ADR-20A / ADR-21B: when healthy siblings remain active on the shared (cwd, accountId)
+    // slot, isolate ONLY the timed-out session and defer slot recycle until idle.
+    if (
+      foreignSessionID !== undefined &&
+      childSessionID !== undefined &&
+      hasActiveSlotWork(runtime, targetSlot, { foreignSessionID, childSessionID })
+    ) {
+      runtime.enginePool.detachForeign(foreignSessionID, targetSlot.accountKey)
+      runtime.enginePool.unbindHost(hostSessionId ?? childSessionID, foreignSessionID, targetSlot.accountKey)
+      runtime.toolBridges.deleteFor(targetSlot.accountKey, foreignSessionID)
+      dropSessionCatalog(runtime, foreignSessionID, targetSlot.accountKey, true)
+      const evicted = evictForeignBinding(runtime, foreignSessionID, childSessionID, targetSlot.accountKey, true)
+      if (evicted !== undefined) await evicted
+      await closeSessionMcpBridge(runtime, childSessionID)
+      await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${childSessionID}`)
+      markForeignSessionTainted(runtime, {
+        childSessionID,
+        foreignSessionID,
+        accountKey: targetSlot.accountKey,
+      })
+      runtime.enginePool.markAccountPendingRecycle(targetSlot.accountId)
+      journal(runtime, {
+        event: "session-cancel-timeout-isolated",
+        session: childSessionID,
+        foreignSession: foreignSessionID,
+        deferredSlotRecycle: true,
+      })
+      return
+    }
+    await evictRuntimeSlot(runtime, targetSlot, "cancel-timeout")
     return
   }
   if (fallbackClose !== undefined) {
@@ -169,6 +216,7 @@ export const forgetSession = async (runtime: ProviderRuntime, sessionID: string)
   const settle = runtime.settlingTurns.get(sessionID)
   if (settle !== undefined) await awaitBounded(settle, deadlineMs)
   evictSessionMaps(runtime, sessionID)
+  clearSessionAbortState(runtime, sessionID)
   settleIdle(runtime)
 }
 
@@ -211,39 +259,46 @@ export const settleBoundedCancel = async (
     deadlineMs,
   })
   input.disarmForeignTurn()
-  // ADR-15A: a cancel that outlived the settle deadline still releases the
-  // session's in-flight foreground MCP calls before the transport recycles.
+  // ADR-15A / ADR-021: a cancel that outlived the settle deadline still releases
+  // any in-flight pre-response MCP bridge RPCs before the transport recycles.
   cancelSessionMcpBridgeInFlight(runtime, input.hostSessionId, input.childSessionID)
   const accountId = runtime.childAccountIds.get(input.childSessionID)
   const scoped = runtime.childAccountIds.has(input.childSessionID)
   cancelTurnPermissions(runtime, input.foreignSessionID, input.childSessionID, input.turnId)
   clearTurnSettledAsks(runtime, input.foreignSessionID, input.turnId, accountId, scoped)
-  if (mapGet(runtime.sinks, input.foreignSessionID, accountId, scoped) === input.emit) {
-    mapDelete(runtime.sinks, input.foreignSessionID, accountId, scoped)
-    mapDelete(runtime.turnAcceptance, input.foreignSessionID, accountId, scoped)
-  }
-  if (mapGet(runtime.noteCollectors, input.foreignSessionID, accountId, scoped) === input.collectOutcomeNote) {
-    mapDelete(runtime.noteCollectors, input.foreignSessionID, accountId, scoped)
-  }
   mapDelete(runtime.turnFrontierIds, `${input.foreignSessionID}:${input.turnNumber}`, accountId, scoped)
-  const activeLease = mapGet(runtime.activeOwnershipTurns, input.foreignSessionID, accountId, scoped)
-  if (activeLease !== undefined && (activeLease.signal === undefined || activeLease.signal === input.claimSignal)) {
-    mapDelete(runtime.activeOwnershipTurns, input.foreignSessionID, accountId, scoped)
-    runtime.ownershipRegistry.endTurn(activeLease.childSessionID, runtime.options.profile.id, activeLease.turnId)
-  }
+  clearTurnSinks(
+    runtime,
+    input.foreignSessionID,
+    input.emit,
+    input.collectOutcomeNote,
+    (lease) => lease.signal === undefined || lease.signal === input.claimSignal,
+    accountId,
+    scoped,
+  )
   const currentClaim = runtime.inFlight.get(input.childSessionID)
   if (currentClaim?.signal === input.claimSignal) {
     if (currentClaim.turnId !== undefined) {
       runtime.ownershipRegistry.endTurn(input.childSessionID, runtime.options.profile.id, currentClaim.turnId)
     }
     runtime.inFlight.delete(input.childSessionID)
+    runtime.admissionAccountIds.delete(input.childSessionID)
   }
+  clearClaimedPostAbortWake(runtime, input.childSessionID, input.claimSignal)
   if (runtime.settlingTurns.get(input.childSessionID) === input.settled) {
     runtime.settlingTurns.delete(input.childSessionID)
   }
   input.markSettled()
   try { input.streamState.controller?.close() } catch {}
-  await recycleUnresponsiveTransport(runtime, input.closeSession, input.foreignSessionID, accountId, scoped)
+  await recycleUnresponsiveTransport(
+    runtime,
+    input.closeSession,
+    input.foreignSessionID,
+    accountId,
+    scoped,
+    input.childSessionID,
+    input.hostSessionId,
+  )
   settleIdle(runtime)
 }
 
@@ -255,7 +310,7 @@ export const isDriverIdleForAuthRecycle = (runtime: ProviderRuntime): boolean =>
   runtime.fsGateWaiters.size === 0 &&
   !runtime.permissionRouter.hasPending() &&
   runtime.options.permissionBridge?.hasPending?.() !== true &&
-  ![...runtime.mcpBridges.values()].some((bridge) => bridge.hasActiveForegroundCalls?.() === true)
+  !runtime.enginePool.liveSlots().some((slot) => hasActiveSlotWork(runtime, slot))
 
 export const settleIdle = (runtime: ProviderRuntime): void => {
   if (runtime.closeStarted || !isDriverIdleForAuthRecycle(runtime)) return
@@ -266,9 +321,10 @@ export const settleIdle = (runtime: ProviderRuntime): void => {
 export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
   if (runtime.closePromise !== undefined) return runtime.closePromise
   runtime.closeStarted = true
-  // ADR-19D: release eviction listener on every close path (`retire`, `settleIdle`,
+  // ADR-19D: release ownership listeners on every close path (`retire`, `settleIdle`,
   // `close`) so process-scoped ownership registries never leak retired runtimes.
   runtime.unregisterOwnershipEviction()
+  runtime.unregisterBackgroundClear()
   // Publish non-admission and settle open asks / cancel streams synchronously before any await.
   runtime.permissionRouter.disposeAll()
   for (const [key, pending] of [...runtime.pendingByRequest.entries()]) settleRequest(runtime, key, "reject", driverCloseDetail(runtime, pending.toolCall))
@@ -368,6 +424,7 @@ export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
       runtime.compactionLocks.clear()
       runtime.steeringChildren.clear()
       runtime.steerQueues.clear()
+      clearRuntimeAbortState(runtime)
       await runtime.enginePool.closeAll({
         onCloseError: (cause: unknown) => {
           journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })

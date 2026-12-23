@@ -7,7 +7,7 @@ import { createToolBridge, guardHarnessHost, HostCallbackRefused } from "../../c
 import { translateV1SessionUpdate } from "../../protocol/v1-translator"
 import type { NativeDelegationEvents } from "../provider-types"
 import { recordCatalogObservation } from "./catalog-evidence"
-import { learnConfigUpdate, emptySessionCatalog, noteModeObservation } from "./catalog-state"
+import { adoptWriteResponse, learnCatalogUpdate, learnConfigUpdate } from "./catalog-state"
 import { claimSubagentDelta, handleCopilotSessionEvent } from "./copilot-events"
 import { releaseHostCard } from "./permission-outcomes"
 import { bridgePermission } from "./permission-requests"
@@ -152,6 +152,16 @@ export const buildEngineEvents = (
         if (token !== undefined) bridge.unstage?.(token)
       }
     },
+    onConfigResponse: (sessionId, options, response) => {
+      if (!mapHas(runtime.sessionCatalogs, sessionId, accountId, scoped)) return
+      adoptWriteResponse(runtime, sessionId, options, accountId, scoped, response)
+      recordCatalogObservation(
+        runtime, "session/set_config_option",
+        runtime.enginePool.slotForForeign(sessionId, poolAccountKey)?.session ?? runtime.session,
+        sessionId, mapGet(runtime.foreignToChild, sessionId, accountId, scoped),
+        { configOptions: options }, new Date().toISOString(), accountId, scoped,
+      )
+    },
     onUpdate: (sessionId, update, meta) => {
       const subRoute = mapGet(runtime.subagentSessionToParent, sessionId, accountId, scoped)
       const routedSessionId = subRoute?.parentForeignSessionId ?? sessionId
@@ -177,6 +187,9 @@ export const buildEngineEvents = (
         !mapHas(runtime.foreignToChild, routedSessionId, accountId, scoped) &&
         !mapHas(runtime.sinks, routedSessionId, accountId, scoped)
       ) {
+        if (subRoute === undefined && mapHas(runtime.sessionCatalogs, sessionId, accountId, scoped)) {
+          learnCatalogUpdate(runtime, sessionId, update, accountId, scoped)
+        }
         return
       }
       let bridge = mapGet(runtime.toolBridges, sessionId, accountId, scoped)
@@ -278,27 +291,8 @@ export const buildEngineEvents = (
             accountId,
             scoped,
           )
-        }
-        if (effectiveUpdate.sessionUpdate === "current_mode_update" && typeof effectiveUpdate.currentModeId === "string") {
-          const catalog = mapGet(runtime.sessionCatalogs, sessionId, accountId, scoped)
-          mapSet(
-            runtime.sessionCatalogs,
-            sessionId,
-            {
-              ...(catalog ?? emptySessionCatalog()),
-              // A new observation: the facet's shape carries forward; an
-              // acknowledgment of the previous observation does not.
-              mode: {
-                source: catalog?.mode?.source ?? "configOptions",
-                ...(catalog?.mode?.optionId === undefined ? {} : { optionId: catalog.mode.optionId }),
-                availableModeIds: catalog?.mode?.availableModeIds ?? [],
-                currentModeId: effectiveUpdate.currentModeId,
-              },
-            },
-            accountId,
-            scoped,
-          )
-          noteModeObservation(runtime, sessionId, "current_mode_update", accountId, scoped)
+        } else if (effectiveUpdate.sessionUpdate === "current_mode_update") {
+          learnCatalogUpdate(runtime, sessionId, effectiveUpdate, accountId, scoped)
         }
       }
       const sink = mapGet(runtime.sinks, routedSessionId, accountId, scoped)

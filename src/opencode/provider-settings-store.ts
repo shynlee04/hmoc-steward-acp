@@ -16,7 +16,21 @@ import {
   validateEnvKey,
 } from "./provider-secret-keys"
 import { createScopedLockPool } from "../core/scoped-lock"
+import {
+  buildOverrideFingerprintTarget,
+  parseOverrideDocumentSlice,
+  resolveStoredProviderOverride,
+  updateProviderOverrideDocument,
+} from "../core/config-precedence"
+import type {
+  DeclarativeProviderOverride,
+  EffectiveProviderOverride,
+  ProviderConfigField,
+  ProviderFingerprintTable,
+  ProviderProjectFingerprintTable,
+} from "../core/config-precedence"
 import { reservedHarnessIdsFromProfiles } from "../harness-profile"
+import { PLUGIN_ID } from "../process-ownership"
 import { isPlainRecord } from "../protocol/plain-record"
 import type {
   ProviderBridgeMode,
@@ -60,6 +74,8 @@ export type ProviderSettingsDocument = {
   readonly overrides: Readonly<Record<string, ProviderOverrideRecord>>
   readonly customProviders: readonly CustomProviderRecord[]
   readonly env: readonly StoredEnvMetaRecord[]
+  readonly declarativeFingerprints?: ProviderFingerprintTable
+  readonly projectDeclarativeFingerprints?: ProviderProjectFingerprintTable
 }
 
 export interface ProviderSettingsStorage {
@@ -79,9 +95,6 @@ const providerSettingsStorageKey = (scope: ProviderScope, platform?: string): st
     ? PROVIDER_SETTINGS_GLOBAL_KEY
     : `${PROVIDER_SETTINGS_PROJECT_PREFIX}${scopeHash(scope.directory, platform)}`
 
-const parseBridgeMode = (v: unknown): ProviderBridgeMode | undefined =>
-  typeof v === "boolean" || v === "same-provider" || v === "same-provider-auto" ? v : undefined
-
 const parseEnvScope = (v: unknown): ProviderEnvScope | undefined => {
   if (!isPlainRecord(v)) return undefined
   if (v.kind === "shared-global") return { kind: "shared-global" }
@@ -89,20 +102,6 @@ const parseEnvScope = (v: unknown): ProviderEnvScope | undefined => {
     return { kind: "harness", harnessId: v.harnessId }
   }
   return undefined
-}
-
-const parseOverride = (v: unknown): ProviderOverrideRecord | undefined => {
-  if (!isPlainRecord(v)) return undefined
-  const enabled = typeof v.enabled === "boolean" ? v.enabled : undefined
-  const binaryPath = v.binaryPath === null ? null : typeof v.binaryPath === "string" ? v.binaryPath : undefined
-  const bridgeMode = parseBridgeMode(v.bridgeMode)
-  const runtimeVariant = v.runtimeVariant === "cli" || v.runtimeVariant === "language-server" ? v.runtimeVariant : undefined
-  return {
-    ...(enabled === undefined ? {} : { enabled }),
-    ...(binaryPath === undefined ? {} : { binaryPath }),
-    ...(bridgeMode === undefined ? {} : { bridgeMode }),
-    ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
-  }
 }
 
 const parseCustomProvider = (v: unknown): CustomProviderRecord | undefined => {
@@ -133,29 +132,14 @@ const emptyDoc = (): ProviderSettingsDocument => ({ v: 1, overrides: {}, customP
 
 const parseProviderSettingsDocument = (raw: unknown): ProviderSettingsDocument => {
   if (!isPlainRecord(raw) || raw.v !== 1) return emptyDoc()
-  const overrides: Record<string, ProviderOverrideRecord> = {}
-  if (isPlainRecord(raw.overrides)) {
-    for (const [k, entry] of Object.entries(raw.overrides)) {
-      if (k === "__proto__" || k === "constructor" || k === "prototype") continue
-      const parsed = parseOverride(entry)
-      if (parsed !== undefined) overrides[k] = parsed
-    }
-  }
-  const customProviders: CustomProviderRecord[] = []
-  if (Array.isArray(raw.customProviders)) {
-    for (const entry of raw.customProviders) {
-      const parsed = parseCustomProvider(entry)
-      if (parsed !== undefined) customProviders.push(parsed)
-    }
-  }
-  const env: StoredEnvMetaRecord[] = []
-  if (Array.isArray(raw.env)) {
-    for (const entry of raw.env) {
-      const parsed = parseStoredEnvMeta(entry)
-      if (parsed !== undefined) env.push(parsed)
-    }
-  }
-  return { v: 1, overrides, customProviders, env }
+  const slice = parseOverrideDocumentSlice(raw)
+  const customProviders = Array.isArray(raw.customProviders)
+    ? raw.customProviders.flatMap((entry) => { const p = parseCustomProvider(entry); return p === undefined ? [] : [p] })
+    : []
+  const env = Array.isArray(raw.env)
+    ? raw.env.flatMap((entry) => { const p = parseStoredEnvMeta(entry); return p === undefined ? [] : [p] })
+    : []
+  return { v: 1, ...slice, customProviders, env }
 }
 
 const fileSecretQueues = new Map<string, Promise<unknown>>()
@@ -168,7 +152,7 @@ export const createFileSecretStore = (
   osEnv: CrossOsEnv = resolveCrossOsEnv(),
 ): SecretStore => {
   const p = pathFor(osEnv.platform)
-  const filePath = explicitPath ?? p.join(resolveOsDirs(osEnv).data, "hivemind-steward-oc-devin", "provider-secrets.json")
+  const filePath = explicitPath ?? p.join(resolveOsDirs(osEnv).data, PLUGIN_ID, "provider-secrets.json")
 
   const readMap = async (): Promise<Record<string, string>> => {
     if (!isHostPlatformFs(osEnv.platform)) return {}
@@ -237,6 +221,7 @@ const deriveCustomHarnessId = (raw: string): string => {
 export interface ProviderSettingsStore {
   readScope(scope: ProviderScope): Promise<ProviderSettingsDocument>
   getEffectiveOverride(scope: ProviderScope, harnessId: string): Promise<ProviderOverrideRecord>
+  getEffectiveOverrideDetail(scope: ProviderScope, harnessId: string): Promise<EffectiveProviderOverride>
   setEnabled(scope: ProviderScope, harnessId: string, enabled: boolean): Promise<ProviderOverrideRecord>
   setBinaryPath(scope: ProviderScope, harnessId: string, binaryPath: string | null): Promise<ProviderOverrideRecord>
   setBridgeMode(scope: ProviderScope, harnessId: string, bridgeMode: ProviderBridgeMode): Promise<ProviderOverrideRecord>
@@ -271,15 +256,22 @@ export const createProviderSettingsStore = (deps: {
   readonly activeProjectDirectory?: string
   readonly knownHarnessIds?: readonly string[]
   readonly reservedHarnessIds?: ReadonlySet<string>
+  readonly declarativeFor?: (harnessId: string, scope?: ProviderScope) => DeclarativeProviderOverride
 }): ProviderSettingsStore => {
   const osEnv = deps.osEnv ?? resolveCrossOsEnv()
   const secrets = deps.secretStore ?? createFileSecretStore(undefined, osEnv)
+  const declarativeFor = deps.declarativeFor ?? (() => ({}))
   const cachedOverrides = new Map<string, ProviderOverrideRecord>()
   const cachedEnvs = new Map<string, Record<string, string>>()
   let cachedSharedGlobalEnv: Record<string, string> = {}
   let boundProjectDir: string | undefined = deps.activeProjectDirectory
   const activeScope = (): ProviderScope =>
     boundProjectDir === undefined ? { kind: "global" } : { kind: "project", directory: boundProjectDir }
+  const projectKeyOf = (directory: string): string => scopeHash(directory, osEnv.platform)
+  const activeProjectKey = (): string | undefined =>
+    boundProjectDir === undefined ? undefined : projectKeyOf(boundProjectDir)
+  const isActiveProjectScope = (scope: ProviderScope): boolean =>
+    scope.kind === "project" && boundProjectDir !== undefined && projectKeyOf(scope.directory) === activeProjectKey()
 
   const readDoc = async (scope: ProviderScope): Promise<ProviderSettingsDocument> => {
     const key = providerSettingsStorageKey(scope, osEnv.platform)
@@ -298,13 +290,23 @@ export const createProviderSettingsStore = (deps: {
     })
   }
 
-  const mergeOverride = async (scope: ProviderScope, harnessId: string): Promise<ProviderOverrideRecord> => {
+  const resolveConfig = async (scope: ProviderScope, harnessId: string): Promise<EffectiveProviderOverride> => {
     const globalDoc = await readDoc({ kind: "global" })
-    const g = globalDoc.overrides[harnessId] ?? {}
-    if (scope.kind === "global") return g
-    const projectDoc = await readDoc(scope)
-    return { ...g, ...(projectDoc.overrides[harnessId] ?? {}) }
+    const projectDoc = scope.kind === "project" ? await readDoc(scope) : undefined
+    const declarative = isActiveProjectScope(scope) ? declarativeFor(harnessId, scope) : undefined
+    const projectScopeKey = scope.kind === "project" ? projectKeyOf(scope.directory) : undefined
+    return resolveStoredProviderOverride({
+      scope: scope.kind,
+      harnessId,
+      globalDoc,
+      ...(declarative === undefined ? {} : { declarative }),
+      ...(projectDoc === undefined ? {} : { projectDoc }),
+      ...(projectScopeKey === undefined ? {} : { projectScopeKey }),
+    })
   }
+
+  const mergeOverride = async (scope: ProviderScope, harnessId: string): Promise<ProviderOverrideRecord> =>
+    (await resolveConfig(scope, harnessId)).override
 
   const resolveEnvMap = async (harnessId: string | undefined, projectDirectory?: string): Promise<Record<string, string>> => {
     const scopes: ProviderScope[] =
@@ -339,12 +341,21 @@ export const createProviderSettingsStore = (deps: {
   const setOverrideField = async (
     scope: ProviderScope,
     harnessId: string,
+    field: ProviderConfigField,
     mutateEntry: (cur: ProviderOverrideRecord) => ProviderOverrideRecord,
   ): Promise<ProviderOverrideRecord> => {
-    await updateDoc(scope, (doc) => ({
-      ...doc,
-      overrides: { ...doc.overrides, [harnessId]: mutateEntry(doc.overrides[harnessId] ?? {}) },
-    }))
+    const target = buildOverrideFingerprintTarget({
+      scope,
+      field,
+      activeProjectKey: activeProjectKey(),
+      activeScopeMatch: isActiveProjectScope(scope),
+      activeDeclarative: () =>
+        boundProjectDir === undefined ? {} : declarativeFor(harnessId, { kind: "project", directory: boundProjectDir }),
+    })
+    await updateDoc(scope, (doc) => {
+      const { declarativeFingerprints: _prior, projectDeclarativeFingerprints: _priorProjects, ...rest } = doc
+      return { ...rest, ...updateProviderOverrideDocument(doc, harnessId, field, target, {}, mutateEntry) }
+    })
     await syncCacheFor(harnessId)
     return mergeOverride(scope, harnessId)
   }
@@ -360,11 +371,12 @@ export const createProviderSettingsStore = (deps: {
   return {
     readScope: readDoc,
     getEffectiveOverride: mergeOverride,
-    setEnabled: (scope, harnessId, enabled) => setOverrideField(scope, harnessId, (cur) => ({ ...cur, enabled })),
-    setBinaryPath: (scope, harnessId, binaryPath) => setOverrideField(scope, harnessId, (cur) => ({ ...cur, binaryPath })),
-    setBridgeMode: (scope, harnessId, bridgeMode) => setOverrideField(scope, harnessId, (cur) => ({ ...cur, bridgeMode })),
+    getEffectiveOverrideDetail: resolveConfig,
+    setEnabled: (scope, harnessId, enabled) => setOverrideField(scope, harnessId, "enabled", (cur) => ({ ...cur, enabled })),
+    setBinaryPath: (scope, harnessId, binaryPath) => setOverrideField(scope, harnessId, "binaryPath", (cur) => ({ ...cur, binaryPath })),
+    setBridgeMode: (scope, harnessId, bridgeMode) => setOverrideField(scope, harnessId, "bridgeMode", (cur) => ({ ...cur, bridgeMode })),
     setRuntimeVariant: (scope, harnessId, runtimeVariant) =>
-      setOverrideField(scope, harnessId, (cur) => {
+      setOverrideField(scope, harnessId, "runtimeVariant", (cur) => {
         if (runtimeVariant !== null) return { ...cur, runtimeVariant }
         const { runtimeVariant: _, ...rest } = cur
         return rest

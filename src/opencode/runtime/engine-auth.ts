@@ -1,43 +1,17 @@
 import { AcpError } from "../../acp"
 import { catalogEvidenceLocks } from "../../core/scoped-lock"
 import { accountAuthStatusOf, readAuthState, recordAuthState, setAccountAuthStatus } from "../harness-auth-state"
-import { PENDING_SWITCH_PREFIX } from "./binding-format"
-import { clearSessionCatalogs, dropSessionCatalog } from "./catalog-state"
 import { isSlotBusy } from "./engine-policy"
 import { journal } from "./journal"
-import { isDriverIdleForAuthRecycle } from "./lifecycle"
-import { closeAllMcpBridges, closeSessionMcpBridge } from "./mcp-bridge-session"
+import { evictRuntimeSlot } from "./lifecycle"
 import type { ProviderRuntime } from "./state"
 
 export const recycleIdleDriverEngine = async (runtime: ProviderRuntime): Promise<void> => {
-  const driverIdle = isDriverIdleForAuthRecycle(runtime)
   for (const slot of runtime.enginePool.liveSlots()) {
     if (slot.session === undefined) continue
     if (!slot.pendingAuthRecycle && slot.boundAuthEpoch >= runtime.knownAuthEpoch && slot.boundEnvironmentEpoch >= runtime.environmentEpoch) continue
-    if (!driverIdle && isSlotBusy(runtime, slot)) continue
-    await runtime.enginePool.evictSlot(slot, {
-      knownAuthEpoch: runtime.knownAuthEpoch,
-      environmentEpoch: runtime.environmentEpoch,
-      onBeforeClose: async (_evicted, foreignIds, noLiveSlotsRemaining) => {
-        for (const fid of foreignIds) {
-          runtime.toolBridges.deleteFor(slot.accountKey, fid)
-          dropSessionCatalog(runtime, fid, slot.accountKey, true)
-          const child = runtime.foreignToChild.getFor(slot.accountKey, fid)
-          if (child !== undefined) {
-            await closeSessionMcpBridge(runtime, child)
-            await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${child}`)
-          }
-        }
-        if (noLiveSlotsRemaining) {
-          runtime.toolBridges.clear()
-          clearSessionCatalogs(runtime)
-          if (driverIdle) await closeAllMcpBridges(runtime)
-        }
-      },
-      onCloseError: (cause: unknown) => {
-        journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
-      },
-    })
+    if (isSlotBusy(runtime, slot)) continue
+    await evictRuntimeSlot(runtime, slot, "auth")
   }
 }
 
@@ -88,6 +62,35 @@ const reportAuthStateWriteFailure = (runtime: ProviderRuntime, state: "signed-in
     if (runtime.options.bridgeJournal === undefined) console.error(`[native delegation] ${JSON.stringify(entry)}`)
     else journal(runtime, entry)
   } catch { console.error(`[native delegation] ${JSON.stringify(entry)}`) }
+}
+
+export const rejectSessionAuth = async (
+  runtime: ProviderRuntime,
+  accountId: string | undefined,
+): Promise<Error> => {
+  const { profile, storage } = runtime.options
+  const error = new Error(`${profile.id} session is unauthenticated. ${profile.copy.signIn}`)
+  runtime.enginePool.markAccountPendingRecycle(accountId)
+  const minEpoch = runtime.knownAuthEpoch + 1
+  let epoch: number | undefined
+  try {
+    if (accountId !== undefined) {
+      epoch = (await setAccountAuthStatus(storage, profile.id, accountId, "auth-failed", { minEpoch }))?.authEpoch
+      await Promise.resolve(runtime.options.onAccountAuthStatus?.(profile.id, accountId, {
+        status: "needs_auth", message: error.message,
+      })).catch(() => {})
+    } else if (profile.pluginSignIn) {
+      epoch = (await recordAuthState(storage, profile.id, "signed-out", minEpoch)).authEpoch
+    }
+  } catch (storageError) {
+    reportAuthStateWriteFailure(runtime, "signed-out", storageError)
+  }
+  await runtime.evidenceQueue
+  if (epoch !== undefined && epoch > runtime.knownAuthEpoch) {
+    runtime.knownAuthEpoch = epoch
+    await notifyAuthEpochAdvance(runtime, epoch)
+  }
+  return error
 }
 
 export const markAccountAuthVerified = async (

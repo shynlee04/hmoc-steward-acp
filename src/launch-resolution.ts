@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs"
+import { asPlainRecord } from "./protocol/plain-record"
 import {
   envVar,
   executableCandidates,
@@ -207,10 +209,16 @@ export const rethrowLaunchError = (target: string, cause: unknown, env: NodeJS.P
 
 export type AcpBinarySource = "options" | "doc" | "env" | "managed" | "path" | "home" | "default"
 
+export interface BundledCliIdentity {
+  readonly package: string
+  readonly version: string
+}
+
 export interface AcpBinaryProvenance {
   readonly path: string | null
   readonly version: string | null
   readonly source: AcpBinarySource
+  readonly bundledCli?: readonly BundledCliIdentity[]
   // The resolved artifact's frozen identity (realpath + digests + declared
   // dependencies) when the launch resolution could read it — scope-stamp
   // evidence that a same-version byte change can never impersonate.
@@ -257,6 +265,9 @@ export interface LaunchSpec {
   // declared version can certify a direct local install for client-fs
   // takeover; absent means no package proof is available for this Harness.
   readonly acpPackage?: string
+  // Declared bundled CLI package names beside `acpPackage`; only these
+  // manifests are read, and only when their declared name matches.
+  readonly bundledCliPackages?: readonly string[]
   readonly defaultCommand?: string
   readonly commands?: readonly string[]
   readonly variantCommand?: (runtimeVariant: "cli" | "language-server" | undefined) => string | undefined
@@ -319,6 +330,7 @@ export type LaunchOutcome =
     readonly package?: string
     readonly acpBinarySource?: AcpBinarySource
     readonly acpBinaryVersion?: string | null
+    readonly bundledCli?: readonly BundledCliIdentity[]
     readonly resolvedViaFallbackCommand?: boolean
     readonly resolvedViaPackageRunner?: boolean
   }
@@ -578,6 +590,10 @@ export const resolveLaunch = (
     // default-variant version (CLI vs language-server share one runner).
     const pkg = packageSpecFromArgv(finalArgv)
     const pkgVersion = pkg === undefined ? undefined : packageVersionFromSpec(pkg)
+    const installedPackage =
+      spec.acpPackage !== undefined && pkg === undefined && acpBinarySource !== "managed"
+        ? detectInstalledPackageVersion(executable, spec.acpPackage, spec.bundledCliPackages, ctx, target?.io)
+        : undefined
     return {
       source: first.source,
       outcome: {
@@ -595,7 +611,8 @@ export const resolveLaunch = (
           ? pkgVersion
           : acpBinarySource === "managed"
             ? spec.acpVersionForTarget?.(ctx.platform, ctx.arch) ?? spec.acpVersion ?? null
-            : null,
+            : installedPackage?.version ?? null,
+        ...(installedPackage?.bundledCli === undefined ? {} : { bundledCli: installedPackage.bundledCli }),
         ...(resolvedViaFallbackCommand ? { resolvedViaFallbackCommand: true } : {}),
         ...(resolvedViaPackageRunner ? { resolvedViaPackageRunner: true } : {}),
       },
@@ -615,6 +632,75 @@ export const resolveLaunch = (
     },
     ...(cause === undefined ? {} : { cause }),
   }
+}
+
+const readPackageBytes = (file: string, io: PlatformIo | undefined): Uint8Array | undefined => {
+  try {
+    if (io !== undefined) return io.readFile === undefined ? undefined : io.readFile(file)
+    return readFileSync(file)
+  } catch {
+    return undefined
+  }
+}
+
+const readPackageJson = (file: string, io: PlatformIo | undefined): Readonly<Record<string, unknown>> | undefined => {
+  const bytes = readPackageBytes(file, io)
+  if (bytes === undefined) return undefined
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes))
+    return asPlainRecord(parsed)
+  } catch {
+    return undefined
+  }
+}
+
+const packageVersionField = (record: Readonly<Record<string, unknown>>): string | undefined => {
+  const version = record["version"]
+  return typeof version === "string" && version.trim() !== "" ? version.trim() : undefined
+}
+
+const readBundledPackageIdentities = (
+  packageDir: string,
+  declaredPackages: readonly string[],
+  p: ReturnType<typeof pathFor>,
+  io: PlatformIo | undefined,
+): readonly BundledCliIdentity[] => {
+  const bundled: BundledCliIdentity[] = []
+  for (const expectedName of declaredPackages) {
+    const manifest = readPackageJson(p.join(packageDir, "node_modules", ...expectedName.split("/"), "package.json"), io)
+    if (manifest?.["name"] !== expectedName) continue
+    const version = packageVersionField(manifest)
+    if (version === undefined) continue
+    bundled.push({ package: expectedName, version })
+  }
+  return bundled
+}
+
+// Detection-not-declaration: only profiles that declare `launch.acpPackage`
+// may read installed package metadata. The executable is the canonical path
+// resolved from the probe, so a later realpath race never throws here.
+const detectInstalledPackageVersion = (
+  executable: string,
+  acpPackage: string,
+  bundledCliPackages: readonly string[] | undefined,
+  ctx: CrossOsEnv,
+  io: PlatformIo | undefined,
+): { readonly version: string; readonly bundledCli?: readonly BundledCliIdentity[] } | undefined => {
+  const p = pathFor(ctx.platform)
+  let dir = p.dirname(executable)
+  for (let depth = 0; depth < 16; depth += 1) {
+    const manifest = readPackageJson(p.join(dir, "package.json"), io)
+    if (manifest?.["name"] === acpPackage) {
+      const version = packageVersionField(manifest)
+      if (version === undefined) return undefined
+      const bundledCli = readBundledPackageIdentities(dir, bundledCliPackages ?? [], p, io)
+      return { version, ...(bundledCli.length === 0 ? {} : { bundledCli }) }
+    }
+    const parent = p.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return undefined
 }
 
 // The frozen identity read: an artifact that vanished or went unreadable
@@ -691,7 +777,7 @@ export const resolveDetectedBinaryPath = (
 export const resolveAcpProvenance = (
   spec: LaunchSpec,
   outcome: LaunchOutcome,
-): Pick<AcpBinaryProvenance, "path" | "version" | "identity" | "package"> => {
+): Pick<AcpBinaryProvenance, "path" | "version" | "identity" | "package" | "bundledCli"> => {
   const resolvedPath = outcome.kind === "resolved" ? outcome.executable : null
   const identity = outcome.kind === "resolved" ? outcome.identity : undefined
   const identityField = identity === undefined ? {} : { identity }
@@ -699,5 +785,6 @@ export const resolveAcpProvenance = (
   const packageField = pkg === undefined ? {} : { package: pkg }
   const carriedVersion = outcome.kind === "resolved" ? outcome.acpBinaryVersion : undefined
   const version = carriedVersion !== undefined ? carriedVersion : null
-  return { path: resolvedPath, version, ...identityField, ...packageField }
+  const bundledCli = outcome.kind === "resolved" ? outcome.bundledCli : undefined
+  return { path: resolvedPath, version, ...identityField, ...packageField, ...(bundledCli === undefined ? {} : { bundledCli }) }
 }

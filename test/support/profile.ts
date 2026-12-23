@@ -36,7 +36,7 @@ export const syntheticHostedProfile = (overrides: { id?: string; name?: string }
     copy: {
       signIn: `${id} auth login`,
       install: `install the ${name} CLI or set FIXTURE_BIN`,
-      providerName: `${name} (native delegation)`,
+      providerName: name,
       modelName: `${name} delegate`,
       agentDescription: `${name} agent`,
     },
@@ -116,7 +116,7 @@ export const syntheticThirdProfile = (): HarnessProfile => ({
   copy: {
     signIn: "fixture auth login",
     install: "install the Fixture ACP server or set FIXTURE_ACP_BIN",
-    providerName: "Fixture (native delegation)",
+    providerName: "Fixture",
     modelName: "Fixture delegate (foreign session default)",
     agentDescription:
       "Delegate a task to Fixture: runs it in a native Fixture ACP session (the foreign session's own default model) and streams the result back as this child session.",

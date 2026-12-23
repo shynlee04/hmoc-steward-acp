@@ -245,6 +245,25 @@ export const classifyScopeRoleTransition = (
   return "same"
 }
 
+const flagsForTightenedClass = (
+  rules: readonly NativePermissionRule[],
+  klass: string,
+  platform?: string,
+): ClassRestrictionFlags => {
+  const intent = rules.filter((rule) => rule.provenance !== "host-availability")
+  let hasDeny = false
+  let hasAsk = false
+  intent.forEach((rule, index) => {
+    if (rule.effect === "allow") return
+    if (rule.action !== klass && rule.action !== "*") return
+    const rest = intent.slice(index + 1)
+    if (rest.some((later) => later.effect === "allow" && isCoveredByRule(klass, rule.resource, later, platform))) return
+    if (rule.effect === "deny") hasDeny = true
+    else hasAsk = true
+  })
+  return hasDeny || hasAsk ? { hasDeny, hasAsk } : { hasDeny: false, hasAsk: true }
+}
+
 export const evaluateFrozenContinuationScope = (input: {
   readonly frozen: NativeScopePolicy
   readonly fresh: NativeScopePolicy
@@ -257,31 +276,56 @@ export const evaluateFrozenContinuationScope = (input: {
   readonly parentage?: "child" | "root" | "unknown"
 }): ChildScopeNarrowingDecision => {
   const { frozen, fresh, freshAgent, freshRestricted, coverage, delegatedMode, harness, floor, parentage } = input
-  const isChildRoleTransition =
+  const isBoundChildResolved =
     parentage === "child" &&
     frozen.posture === "resolved" &&
-    fresh.posture === "resolved" &&
-    frozen.agent !== fresh.agent
+    fresh.posture === "resolved"
+  const isChildRoleTransition = isBoundChildResolved && frozen.agent !== fresh.agent
   const widened = tightenedScopeClasses(frozen, fresh, floor)
-  const loosened = isChildRoleTransition ? tightenedScopeClasses(fresh, frozen, floor) : []
+  const loosened = isBoundChildResolved ? tightenedScopeClasses(fresh, frozen, floor) : []
 
-  if (isChildRoleTransition && loosened.length > 0) {
+  // Bound child trajectories never broaden: cross-agent broadening always refuses
+  // fail-closed, and same-agent mixed tighten+broaden refuses rather than rotating
+  // into `fresh` (which would drop `frozen`'s loosened restrictions). Pure same-agent
+  // loosening (`widened.length === 0`) falls through to hold `policy: frozen` verbatim
+  // as the ceiling (ND-57 / REQ-NDEL-06).
+  if (isBoundChildResolved && loosened.length > 0 && (isChildRoleTransition || widened.length > 0)) {
     return {
       kind: "refuse",
       agent: freshAgent,
       reason: "role-broadened",
       denied: [...loosened],
       uncovered: [...loosened],
-      message:
-        `native delegation: child role transition "${frozen.agent}" -> "${freshAgent}" broadens ` +
-        `restrictions [${loosened.join(", ")}] on a bound trajectory — refused fail-closed before any foreign work`,
+      message: isChildRoleTransition
+        ? `native delegation: child role transition "${frozen.agent}" -> "${freshAgent}" broadens ` +
+          `restrictions [${loosened.join(", ")}] on a bound trajectory — refused fail-closed before any foreign work`
+        : `native delegation: child role "${freshAgent}" broadens ` +
+          `restrictions [${loosened.join(", ")}] on a bound trajectory — refused fail-closed before any foreign work`,
     }
   }
 
   if (widened.length > 0) {
-    if (isChildRoleTransition) {
-      const uncovered = uncoveredRestrictions(freshRestricted, coverage)
-      if (uncovered.length > 0) {
+    // Narrow resource-level restrictions on floor-allowed classes (e.g. `read: *.env -> ask`
+    // or `edit: src/* -> deny`) are excluded from `freshRestricted`, yet appear in `widened`.
+    // Require pre-action coverage for BOTH `freshRestricted` and every tightened class so
+    // uncovered narrow tightenings stay fail-closed.
+    const requiredForRotation = new Map<string, RestrictionEntry>(freshRestricted)
+    for (const klass of widened) {
+      const explicit = fresh.posture === "resolved" ? flagsForTightenedClass(fresh.rules, klass, floor.platform) : undefined
+      const prev = requiredForRotation.get(klass)
+      if (explicit !== undefined) {
+        const prevFlags = prev === undefined ? { hasDeny: false, hasAsk: false } : toFlags(prev)
+        requiredForRotation.set(klass, {
+          hasDeny: prevFlags.hasDeny || explicit.hasDeny,
+          hasAsk: prevFlags.hasAsk || explicit.hasAsk,
+        })
+      } else if (prev === undefined) {
+        requiredForRotation.set(klass, { hasDeny: false, hasAsk: true })
+      }
+    }
+    const uncovered = uncoveredRestrictions(requiredForRotation, coverage)
+    if (uncovered.length > 0) {
+      if (isChildRoleTransition) {
         return {
           kind: "refuse",
           agent: freshAgent,
@@ -294,24 +338,26 @@ export const evaluateFrozenContinuationScope = (input: {
             `refused before continuing or rotating; ${delegatedMode} stays unasserted. Evidence gap: ${describeScopeCoverage(coverage)}`,
         }
       }
-      const channels = coveredChannelIds(freshRestricted, coverage)
+      const actor = parentage === "child" ? "child" : "session"
       return {
-        kind: "rotate-for-tightened-role",
-        policy: { ...fresh, ...(channels.length === 0 ? {} : { coverage: channels }) },
-        newlyRestricted: [...widened],
+        kind: "refuse",
+        agent: freshAgent,
+        reason: "role-tightened",
+        denied: [...widened],
+        uncovered,
+        message:
+          `native delegation: role "${freshAgent}" tightened before continuation — newly restricted action classes ` +
+          `[${widened.join(", ")}] exceed this ${actor}'s frozen bound policy [${frozen.denied.join(", ") || "none"}], ` +
+          `and classes [${uncovered.join(", ")}] lack pre-action coverage on ${harness} — ` +
+          `refused without cancelling or resetting the bound trajectory; ${delegatedMode} stays unasserted. ` +
+          `Evidence gap: ${describeScopeCoverage(coverage)}`,
       }
     }
+    const channels = coveredChannelIds(requiredForRotation, coverage)
     return {
-      kind: "refuse",
-      agent: freshAgent,
-      reason: "role-tightened",
-      denied: [...widened],
-      uncovered: [...widened],
-      message:
-        `native delegation: role "${freshAgent}" tightened before continuation — newly restricted action classes ` +
-        `[${widened.join(", ")}] exceed this child's frozen bound policy [${frozen.denied.join(", ") || "none"}] — ` +
-        `refused without cancelling or resetting the bound trajectory; the narrowed intent applies only at a ` +
-        `proven same-identity new admission, ${delegatedMode} stays unasserted`,
+      kind: "rotate-for-tightened-role",
+      policy: { ...fresh, ...(channels.length === 0 ? {} : { coverage: channels }) },
+      newlyRestricted: [...widened],
     }
   }
 

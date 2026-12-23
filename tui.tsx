@@ -5,7 +5,7 @@ import { createProvidersTuiState, type ProvidersTuiState } from "./src/tui/provi
 export const STEWARD_ACP_TUI_COMMAND_ID = "steward.acp.harnesses"
 
 export default Plugin.define({
-  id: "hivemind-steward-oc-devin",
+  id: "hmoc-steward-acp",
   setup: (ctx: Plugin.Context) => {
     if (typeof ctx?.keymap?.layer !== "function" || typeof ctx?.ui?.dialog?.show !== "function") {
       console.warn("[hmoc-steward-acp] TUI setup skipped: host context missing keymap.layer or ui.dialog.show")

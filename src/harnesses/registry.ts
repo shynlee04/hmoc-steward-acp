@@ -1,46 +1,71 @@
 import type { DetachedSubagentWatcherFactory } from "../core/detached-subagent-watcher"
 import type { HarnessAdapter } from "../core/harness-contract"
 import type { EngineLaunchInput, PreparedEngineLaunch } from "../engine-launch"
-import { RUNTIME_PROFILES } from "../harness-profile"
-import { antigravityAdapter, openAntigravitySession } from "./antigravity"
+import {
+  ACTIVE_HARNESS_IDS,
+  REGISTERED_PROFILE_BY_ID,
+  type ActiveHarnessId,
+  type HarnessProfile,
+} from "../harness-profile"
+import { antigravityAdapter } from "./antigravity"
 import { createAntigravityChildWatcher } from "./antigravity/child-work"
-import { claudeAcpAdapter, openClaudeAcpSession } from "./claude-acp"
-import { cursorAdapter, openCursorSession } from "./cursor"
-import { devinAdapter, openDevinSession } from "./devin"
-import { githubCopilotAdapter, openGithubCopilotSession } from "./github-copilot"
-import type { V1CanonicalSession } from "./v1-session"
-
-export { RUNTIME_PROFILES }
+import { claudeAcpAdapter } from "./claude-acp"
+import { cursorAdapter } from "./cursor"
+import { devinAdapter } from "./devin"
+import { githubCopilotAdapter } from "./github-copilot"
+import { openV1HarnessSession, type V1CanonicalSession } from "./v1-session"
 
 export type NativePrepareEngine = (input: EngineLaunchInput) => PreparedEngineLaunch
 
-export type CanonicalSessionOpener = (
+type CanonicalSessionOpener = (
   input: EngineLaunchInput,
   prepare: NativePrepareEngine,
   prepared?: PreparedEngineLaunch,
 ) => Promise<V1CanonicalSession>
 
-export const CANONICAL_HARNESS_ADAPTERS: readonly HarnessAdapter[] = Object.freeze([
-  devinAdapter,
-  antigravityAdapter,
-  claudeAcpAdapter,
-  cursorAdapter,
-  githubCopilotAdapter,
-])
+const CANONICAL_ADAPTER_BY_ID: Readonly<Record<ActiveHarnessId, HarnessAdapter>> = Object.freeze({
+  devin: devinAdapter,
+  antigravity: antigravityAdapter,
+  "claude-acp": claudeAcpAdapter,
+  cursor: cursorAdapter,
+  "github-copilot": githubCopilotAdapter,
+})
 
-export const SESSION_OPENERS: Readonly<Record<string, CanonicalSessionOpener>> = {
-  [devinAdapter.id]: openDevinSession,
-  [antigravityAdapter.id]: openAntigravitySession,
-  [claudeAcpAdapter.id]: openClaudeAcpSession,
-  [cursorAdapter.id]: openCursorSession,
-  [githubCopilotAdapter.id]: openGithubCopilotSession,
+const validatedAdapter = (id: ActiveHarnessId): HarnessAdapter => {
+  const adapter = CANONICAL_ADAPTER_BY_ID[id]
+  if (adapter.id !== id) {
+    throw new Error(`harness adapter identity mismatch for ${id}: got ${adapter.id}`)
+  }
+  return adapter
 }
+
+export const CANONICAL_HARNESS_ADAPTERS: readonly HarnessAdapter[] = Object.freeze(
+  ACTIVE_HARNESS_IDS.map((id) => validatedAdapter(id)),
+)
+
+const createV1SessionOpener = (profile: HarnessProfile, displayName: string): CanonicalSessionOpener =>
+  (input, prepare, prepared) =>
+    openV1HarnessSession(
+      displayName,
+      input,
+      prepare,
+      prepared,
+      profile.dialect.sessionSystemPromptMeta,
+      profile.dialect.sessionMcpMeta,
+    )
+
+const OPENERS_BY_ID: ReadonlyMap<string, CanonicalSessionOpener> = new Map(
+  ACTIVE_HARNESS_IDS.map((id) => [
+    id,
+    createV1SessionOpener(REGISTERED_PROFILE_BY_ID[id], CANONICAL_ADAPTER_BY_ID[id].displayName),
+  ]),
+)
 
 export const canonicalSessionOpenerFor = (
   harnessId: string,
   prepare: NativePrepareEngine,
 ): ((input: EngineLaunchInput, prepared?: PreparedEngineLaunch) => Promise<V1CanonicalSession>) | undefined => {
-  const opener = SESSION_OPENERS[harnessId]
+  const opener = OPENERS_BY_ID.get(harnessId)
   return opener === undefined ? undefined : (input, prepared) => opener(input, prepare, prepared)
 }
 

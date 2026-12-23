@@ -271,7 +271,6 @@ const makeDriver = (
     scenario: options.scenario,
     env: {
       FAKE_ACP_LOG: options.log,
-      FAKE_ACP_NATIVE_POLICY: "1",
       ...(options.config === undefined ? {} : { FAKE_ACP_CONFIG: options.config }),
       ...(options.env ?? {}),
     },
@@ -474,7 +473,7 @@ describe("MH-02 antigravity harness", () => {
     const pathApi = pathFor(platformCtx.platform)
     const hostRow = antigravityPlatform(platformCtx.platform, platformCtx.arch)
     if (hostRow?.members !== undefined) {
-      expect(antigravityProfile.launch.managedInstall).toContain(pathApi.join("opencode", "hivemind-steward-oc-devin", "antigravity-acp", "1.4.3"))
+      expect(antigravityProfile.launch.managedInstall).toContain(pathApi.join("opencode", "hmoc-steward-acp", "antigravity-acp", "1.4.3"))
       expect(antigravityProfile.launch.managedInstall?.endsWith(cmdName)).toBe(true)
     } else {
       // Archive-only targets (Linux 1.5.2) intentionally refuse launch-ready managed fallback.
@@ -485,7 +484,7 @@ describe("MH-02 antigravity harness", () => {
       antigravityProfile.launch.managedInstall,
       resolveCrossOsEnv({ platform: "darwin", arch: "arm64", homedir: "/u", env: { HOME: "/u" } }),
     )
-    expect(darwinManaged).toContain(pathFor("darwin").join("opencode", "hivemind-steward-oc-devin", "antigravity-acp", "1.4.3"))
+    expect(darwinManaged).toContain(pathFor("darwin").join("opencode", "hmoc-steward-acp", "antigravity-acp", "1.4.3"))
     expect(darwinManaged?.endsWith("agy_acp_server.par")).toBe(true)
     for (const target of SUPPORTED_TARGETS) {
       const targetPlatform = platformOfTarget(target)!
@@ -573,7 +572,7 @@ describe("MH-02 antigravity harness", () => {
     const agyConfig = catalogFile()
     const baseAgySpawn = fakeEngineSpawn({
       dialect: "antigravity",
-      env: { FAKE_ACP_LOG: agyLog, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_CONFIG: agyConfig },
+      env: { FAKE_ACP_LOG: agyLog, FAKE_ACP_CONFIG: agyConfig },
     })
     let agySpawns = 0
     let agyCloses = 0
@@ -652,7 +651,7 @@ describe("MH-02 antigravity harness", () => {
     const devinStamped = simulatedNativeIds("devin")
     const baseDevinSpawn = fakeEngineSpawn({
       dialect: "devin",
-      env: { FAKE_ACP_LOG: devinLog, FAKE_ACP_NATIVE_POLICY: "1" },
+      env: { FAKE_ACP_LOG: devinLog },
     })
     let devinSpawns = 0
     let devinCloses = 0
@@ -1377,7 +1376,6 @@ describe("MH-02 antigravity harness", () => {
       dialect: "antigravity",
       env: {
         FAKE_ACP_LOG: log,
-        FAKE_ACP_NATIVE_POLICY: "1",
         FAKE_ACP_CONFIG: config,
       },
     })
@@ -1754,8 +1752,8 @@ describe("MH-02 antigravity harness", () => {
       ["agy-view-1", "read", { type: "text", value: "10: line\n" }],
       ["agy-create-1", "write", { type: "text", value: "created file" }],
       ["agy-write-1", "write", { type: "text", value: "wrote file" }],
-      ["agy-edit-1", "edit", { type: "text", value: "" }],
-      ["agy-replace-1", "edit", { type: "text", value: "" }],
+      ["agy-edit-1", "edit", { type: "text", value: "Edited /repo/src/acp.ts" }],
+      ["agy-replace-1", "edit", { type: "text", value: "Edited /repo/src/lane.ts" }],
       ["agy-edit-incomplete", "antigravity-observation", { type: "text", value: "missing replacement operands" }],
     ])
 
@@ -2587,7 +2585,7 @@ describe("MH-02 antigravity harness", () => {
     const log2 = logPath()
     const baseSpawn = fakeEngineSpawn({
       dialect: "antigravity",
-      env: { FAKE_ACP_LOG: log2, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_CONFIG: cfg },
+      env: { FAKE_ACP_LOG: log2, FAKE_ACP_CONFIG: cfg },
     })
     let spawns = 0
     let closes = 0
@@ -2757,7 +2755,6 @@ describe("Antigravity cold attach and pre-action coverage", () => {
         FAKE_ACP_CONFIG: config,
         FAKE_ACP_DIALECT: "antigravity",
         FAKE_ACP_INITIAL_MODE: antigravityProfile.delegatedMode,
-        FAKE_ACP_NATIVE_POLICY: "1",
       }
       const driver = createNativeDelegationDriver({
         sessionParentage: verifiedChildParentage(),
@@ -3341,7 +3338,7 @@ describe("Antigravity cold attach and pre-action coverage", () => {
         : `if [ "$1" = "acp" ]; then echo "unexpected acp subcommand for PAR" >&2; exit 2; fi\n`
       writeFileSync(
         target,
-        `#!/bin/sh\n${checkArg}export FAKE_ACP_DIALECT=antigravity\nexport FAKE_ACP_LOG=${JSON.stringify(wireLog)}\nexport FAKE_ACP_CONFIG=${JSON.stringify(config)}\nexport FAKE_ACP_NATIVE_POLICY=1\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_BIN)} "$@"\n`,
+        `#!/bin/sh\n${checkArg}export FAKE_ACP_DIALECT=antigravity\nexport FAKE_ACP_LOG=${JSON.stringify(wireLog)}\nexport FAKE_ACP_CONFIG=${JSON.stringify(config)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_BIN)} "$@"\n`,
       )
       chmodSync(target, 0o755)
     }
@@ -3490,7 +3487,7 @@ describe("Antigravity cold attach and pre-action coverage", () => {
         : `if [ "$1" = "acp" ]; then echo "unexpected acp subcommand for PAR" >&2; exit 2; fi\n`
       writeFileSync(
         target,
-        `#!/bin/sh\n${checkArg}export FAKE_ACP_DIALECT=antigravity\nexport FAKE_ACP_LOG=${JSON.stringify(wireLog)}\nexport FAKE_ACP_CONFIG=${JSON.stringify(config)}\nexport FAKE_ACP_NATIVE_POLICY=1\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_BIN)} "$@"\n`,
+        `#!/bin/sh\n${checkArg}export FAKE_ACP_DIALECT=antigravity\nexport FAKE_ACP_LOG=${JSON.stringify(wireLog)}\nexport FAKE_ACP_CONFIG=${JSON.stringify(config)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_BIN)} "$@"\n`,
       )
       chmodSync(target, 0o755)
     }
@@ -3697,7 +3694,7 @@ describe("Antigravity cold attach and pre-action coverage", () => {
         : `if [ "$1" = "acp" ]; then echo "unexpected acp subcommand for PAR" >&2; exit 2; fi\n`
       writeFileSync(
         target,
-        `#!/bin/sh\n${checkArg}export FAKE_ACP_DIALECT=antigravity\nexport FAKE_ACP_LOG=${JSON.stringify(wireLog)}\nexport FAKE_ACP_CONFIG=${JSON.stringify(config)}\nexport FAKE_ACP_NATIVE_POLICY=1\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_BIN)} "$@"\n`,
+        `#!/bin/sh\n${checkArg}export FAKE_ACP_DIALECT=antigravity\nexport FAKE_ACP_LOG=${JSON.stringify(wireLog)}\nexport FAKE_ACP_CONFIG=${JSON.stringify(config)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_BIN)} "$@"\n`,
       )
       chmodSync(target, 0o755)
     }
@@ -3788,7 +3785,7 @@ describe("Antigravity cold attach and pre-action coverage", () => {
         : ""
       writeFileSync(
         target,
-        `#!/bin/sh\n${checkArg}${recoveryEnv}export FAKE_ACP_DIALECT=antigravity\nexport FAKE_ACP_LOG=${JSON.stringify(wireLog)}\nexport FAKE_ACP_CONFIG=${JSON.stringify(config)}\nexport FAKE_ACP_NATIVE_POLICY=1\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_BIN)} "$@"\n`,
+        `#!/bin/sh\n${checkArg}${recoveryEnv}export FAKE_ACP_DIALECT=antigravity\nexport FAKE_ACP_LOG=${JSON.stringify(wireLog)}\nexport FAKE_ACP_CONFIG=${JSON.stringify(config)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_BIN)} "$@"\n`,
       )
       chmodSync(target, 0o755)
     }
@@ -3873,7 +3870,7 @@ describe("Antigravity cold attach and pre-action coverage", () => {
 
     writeFileSync(
       cortexBin,
-      `#!/bin/sh\nif [ "$1" != "acp" ]; then echo "expected acp subcommand, got '$1'" >&2; exit 2; fi\nexport FAKE_ACP_DIALECT=antigravity\nexport FAKE_ACP_LOG=${JSON.stringify(wireLog)}\nexport FAKE_ACP_CONFIG=${JSON.stringify(config)}\nexport FAKE_ACP_NATIVE_POLICY=1\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_BIN)} "$@"\n`,
+      `#!/bin/sh\nif [ "$1" != "acp" ]; then echo "expected acp subcommand, got '$1'" >&2; exit 2; fi\nexport FAKE_ACP_DIALECT=antigravity\nexport FAKE_ACP_LOG=${JSON.stringify(wireLog)}\nexport FAKE_ACP_CONFIG=${JSON.stringify(config)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE_BIN)} "$@"\n`,
     )
     chmodSync(cortexBin, 0o755)
     symlinkSync(cortexBin, agySymlink)

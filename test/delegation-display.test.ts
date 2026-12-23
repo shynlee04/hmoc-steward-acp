@@ -80,7 +80,7 @@ const open = async (
     cwd: dir,
     storage: { get: async (key) => records.get(key), set: async (key, value) => { records.set(key, value) }, remove: async (key) => { records.delete(key) } },
     spawnEngine: fakeEngineSpawn({ scenario: "observations", dialect: options.dialect ?? "devin", env: {
-      FAKE_ACP_LOG: wire, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits",
+      FAKE_ACP_LOG: wire, FAKE_ACP_INITIAL_MODE: "accept-edits",
       FAKE_ACP_OBSERVATIONS: script, FAKE_ACP_OBSERVATIONS_RELEASE: release,
       ...(catalog === undefined ? {} : { FAKE_ACP_CONFIG: catalog }),
     } }),
@@ -254,7 +254,7 @@ test("edit-observation-path-diff — single-file single-hunk diff stays on nativ
   expect(results(session.parts)).toHaveLength(1)
   expect(results(session.parts)[0]).toMatchObject({
     toolName: "edit",
-    result: { type: "text", value: "" },
+    result: { type: "text", value: "Edited /foreign/a.ts" },
     providerMetadata: {
       "devin": {
         devin: { foreignToolName: "edit", status: "completed",

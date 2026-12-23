@@ -34,8 +34,7 @@ const fixture = (scenario: "retry" | "observations", overrides: Partial<NativeDe
       remove: async (key) => { records.delete(key) },
     },
     spawnEngine: fakeEngineSpawn({ scenario, requestTimeoutMs: 500, env: {
-      FAKE_ACP_LOG: wire, FAKE_ACP_RETRY_FAILURES: "8", FAKE_ACP_OBSERVATIONS: updates,
-      FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits",
+      FAKE_ACP_LOG: wire, FAKE_ACP_RETRY_FAILURES: "8", FAKE_ACP_OBSERVATIONS: updates, FAKE_ACP_INITIAL_MODE: "accept-edits",
     } }),
     // Scripted-fake contract only: retry scenario rejects before execution.
     // Observed acceptance must still override this deliberately narrow proof.
@@ -208,8 +207,7 @@ test("ND-23 cards-only: admission and prompt retries retain diagnostics/attempts
   const f = fixture("observations", { spawnEngine: async (input) => {
     if (++spawns === 1) throw new Error("local admission unavailable")
     const base = await fakeEngineSpawn({ scenario: "observations", env: {
-      FAKE_ACP_LOG: join(input.cwd, "wire.ndjson"), FAKE_ACP_OBSERVATIONS: join(input.cwd, "updates.json"),
-      FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits",
+      FAKE_ACP_LOG: join(input.cwd, "wire.ndjson"), FAKE_ACP_OBSERVATIONS: join(input.cwd, "updates.json"), FAKE_ACP_INITIAL_MODE: "accept-edits",
     } })(input)
     const prompt = base.prompt.bind(base)
     base.prompt = async (sid, content, signal) => {
@@ -282,8 +280,7 @@ for (const source of ["foreign", "local"] as const) {
       : Object.assign(new Error("actual local transport failure"), { code: "ECONNRESET", data: { socket: "controlled foreign boundary", retained: [1, false, null] } })
     const f = fixture("observations", { spawnEngine: async (input) => {
       const base = await fakeEngineSpawn({ scenario: "observations", env: {
-        FAKE_ACP_LOG: join(input.cwd, "wire.ndjson"), FAKE_ACP_OBSERVATIONS: join(input.cwd, "updates.json"),
-        FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits",
+        FAKE_ACP_LOG: join(input.cwd, "wire.ndjson"), FAKE_ACP_OBSERVATIONS: join(input.cwd, "updates.json"), FAKE_ACP_INITIAL_MODE: "accept-edits",
       } })(input)
       const prompt = base.prompt.bind(base)
       base.prompt = async (sid, content, signal) => { await prompt(sid, content, signal); throw failure }

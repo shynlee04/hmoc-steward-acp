@@ -37,7 +37,7 @@ import type { NativeFsAssertInput } from "../src/opencode/native-fs"
 import { FOREIGN_ASK_TOKEN_META, createForeignPermissionMediator } from "../src/opencode/foreign-permission"
 import type { ForeignPermissionEvaluation, ForeignPermissionMediator } from "../src/opencode/foreign-permission"
 import type { HarnessProfile } from "../src/harness-profile"
-import { devinProfile } from "../src/harness-profile"
+import { claudeAcpProfile, devinProfile } from "../src/harness-profile"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { claudeFixtureProfile, cursorFixtureProfile } from "./support/profile"
 import { FAKE_BIN } from "./support/engine"
@@ -1337,7 +1337,7 @@ describe("MH-27 permission provenance: host-availability vs effective intent (pl
     rules.map((rule) => ({ ...rule, provenance }))
 
   const HARNESSES = [
-    { profile: devinProfile, agent: "devin-delegate" },
+    { profile: claudeAcpProfile, agent: "claude-acp-delegate" },
     { profile: antigravityProfile, agent: "antigravity-delegate" },
   ] as const
 
@@ -1759,7 +1759,7 @@ describe("MH-27 permission provenance: host-availability vs effective intent (pl
       }
     })
 
-    test(`${profile.id} (${profile.delegatedMode}): S2 — same-class resource tightening on continuation ('edit docs/*' -> +'edit src/*') refuses without touching frozen binding or sending a prompt`, async () => {
+    test(`${profile.id} (${profile.delegatedMode}): S2 — same-class resource tightening on continuation ('edit docs/*' -> +'edit src/*') rotates cleanly when covered and refuses fail-closed when uncovered (ADR-20A)`, async () => {
       const fsCoverage: NativeForeignCoverage = {
         channels: [{ id: "fs", actions: ["read", "edit"], evidence: "test stub: fs/read_text_file+fs/write_text_file takeover with host-owned ask mediation", askMediation: "host-owned" }],
       }
@@ -1772,43 +1772,111 @@ describe("MH-27 permission provenance: host-availability vs effective intent (pl
         [...HOST_AGENT_DEFAULT, { action: "edit", resource: "docs/*", effect: "deny" }, HOST_BROWSER_DENY],
         [{ action: "edit", resource: "src/*", effect: "deny" }],
       )
+      const uncoveredTightenedRules = mergeEffectivePermissionRules(
+        [...HOST_AGENT_DEFAULT, { action: "edit", resource: "docs/*", effect: "deny" }, HOST_BROWSER_DENY],
+        [{ action: "shell", resource: "*", effect: "deny" }],
+      )
       expect(scopeRuleEffect(initialRules, "edit", "src/secret")).toBe("allow")
       expect(scopeRuleEffect(tightenedRules, "edit", "src/secret")).toBe("deny")
 
       const store = memoryStore()
       const calls: string[] = []
-      let tighten = false
+      const journals: Record<string, unknown>[] = []
+      let mode: "initial" | "uncovered" | "covered" = "initial"
+      let sessionSeq = 0
       const { driver } = makeBridgeDriver({
         store,
         profile,
-        spawnEngine: (captured) => stubSpawn(captured, FOREIGN, profile.delegatedMode, calls),
-        roleScope: async () => ({ kind: "resolved", agent, rules: tighten ? tightenedRules : initialRules }),
+        journal: (entry) => journals.push(entry),
+        spawnEngine: (captured) => async (input) => {
+          captured.events = input.events
+          return {
+            alive: true,
+            newSession: async () => {
+              calls.push("session/new")
+              return {
+                sessionId: `${FOREIGN}-${++sessionSeq}`,
+                modes: { currentModeId: profile.delegatedMode, availableModes: [{ id: profile.delegatedMode }] },
+              }
+            },
+            loadSession: async () => {
+              calls.push("session/load")
+              return { modes: { currentModeId: profile.delegatedMode, availableModes: [{ id: profile.delegatedMode }] } }
+            },
+            prompt: async (sessionId) => {
+              calls.push(`session/prompt:${sessionId}`)
+              return { stopReason: "end_turn", text: "", thoughts: "" }
+            },
+            cancel: async () => {},
+            setMode: async () => ({}),
+            setConfigOption: async () => ({}),
+            close: async () => {},
+          }
+        },
+        roleScope: async () => ({
+          kind: "resolved",
+          agent,
+          rules: mode === "initial" ? initialRules : mode === "uncovered" ? uncoveredTightenedRules : tightenedRules,
+        }),
         foreignCoverage: fsCoverage,
       })
 
-      const first = await collectParts(await driver.doStream(scopedCall(profile, [userMsg("edit the docs")], agent)))
-      expect(first.error).toBeUndefined()
-      expect(first.parts.at(-1)?.type).toBe("finish")
-      expect(calls).toEqual(["session/new", `session/prompt:${FOREIGN}`])
-      const firstBinding = JSON.stringify(store.data.get(`bindings/${CHILD}`) ?? null)
-
-      tighten = true
-      const second = await collectParts(
+      const first = await collectParts(
         await driver.doStream(
           callOptions(
             profile,
             { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
-            [userMsg("now edit src too")],
-            { role: { agent, system: "", updates: [] }, ids: ["msg_sim_s2_tighten"] },
+            [userMsg("edit the docs")],
+            { role: { agent, system: "", updates: [] }, ids: ["msg_sim_s2_1"] },
           ),
         ),
       )
-      expect(second.parts.at(-1)?.type).toBe("error")
-      const message = second.error?.error instanceof Error ? second.error.error.message : String(second.error?.error)
-      expect(message).toContain("tighten")
-      expect(message).toContain("edit")
-      expect(calls).toEqual(["session/new", `session/prompt:${FOREIGN}`])
+      expect(first.error).toBeUndefined()
+      expect(first.parts.at(-1)?.type).toBe("finish")
+      expect(calls).toEqual(["session/new", `session/prompt:${FOREIGN}-1`])
+      const firstBinding = JSON.stringify(store.data.get(`bindings/${CHILD}`) ?? null)
+
+      // Uncovered tightening (shell: deny) refuses fail-closed without touching the frozen binding.
+      mode = "uncovered"
+      const refused = await collectParts(
+        await driver.doStream(
+          callOptions(
+            profile,
+            { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
+            [userMsg("now run shell")],
+            { role: { agent, system: "", updates: [] }, ids: ["msg_sim_s2_uncovered"] },
+          ),
+        ),
+      )
+      expect(refused.parts.at(-1)?.type).toBe("error")
+      const refusedMsg = refused.error?.error instanceof Error ? refused.error.error.message : String(refused.error?.error)
+      expect(refusedMsg).toContain("tighten")
+      expect(refusedMsg).toContain("shell")
+      expect(calls).toEqual(["session/new", `session/prompt:${FOREIGN}-1`])
       expect(JSON.stringify(store.data.get(`bindings/${CHILD}`) ?? null)).toBe(firstBinding)
+
+      // Covered same-class tightening ('edit docs/*' -> +'edit src/*') rotates cleanly to a fresh session.
+      mode = "covered"
+      const rotateCall = callOptions(
+        profile,
+        { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
+        [userMsg("edit the docs"), { role: "assistant", content: [{ type: "text", text: "done" }] }, userMsg("now edit src too")],
+        { role: { agent, system: "", updates: [] }, ids: ["msg_sim_s2_1", "msg_sim_s2_a1", "msg_sim_s2_tighten"], evidence: "verified" },
+      )
+      const providerBucket = rotateCall.providerOptions?.[profile.provider]
+      const rawStamp = providerBucket !== undefined && typeof providerBucket === "object" ? Reflect.get(providerBucket, "nd-consumed") : undefined
+      if (rawStamp !== null && typeof rawStamp === "object") {
+        Reflect.set(rawStamp, "history", [
+          { id: "msg_sim_s2_1", kind: "user", text: "edit the docs" },
+          { id: "msg_sim_s2_a1", kind: "assistant", text: "done" },
+          { id: "msg_sim_s2_tighten", kind: "user", text: "now edit src too" },
+        ])
+      }
+      const rotated = await collectParts(await driver.doStream(rotateCall))
+      expect(rotated.error).toBeUndefined()
+      expect(rotated.parts.at(-1)?.type).toBe("finish")
+      expect(calls).toEqual(["session/new", `session/prompt:${FOREIGN}-1`, "session/new", `session/prompt:${FOREIGN}-2`])
+      expect(journals.some((entry) => entry.event === "role-tightened-rotate")).toBe(true)
     })
 
     test(`${profile.id} (${profile.delegatedMode}): S2 controls — unchanged or widened continuation admits under the frozen policy while broadened resource or new-class deny refuses`, async () => {
@@ -1864,10 +1932,23 @@ describe("MH-27 permission provenance: host-availability vs effective intent (pl
         harness: profile.id,
         delegatedMode: profile.delegatedMode,
       })
-      expect(broadenedResource.kind).toBe("refuse")
-      if (broadenedResource.kind === "refuse") {
-        expect(broadenedResource.reason).toBe("role-tightened")
-        expect(broadenedResource.uncovered).toEqual(["edit"])
+      expect(broadenedResource.kind).toBe("rotate-for-tightened-role")
+      if (broadenedResource.kind === "rotate-for-tightened-role") {
+        expect(broadenedResource.newlyRestricted).toEqual(["edit"])
+      }
+
+      const uncoveredBroadenedResource = decideScopeAdmission({
+        floor: TEST_FLOOR,
+        scope: { kind: "resolved", agent, rules: [allow, { action: "edit", resource: "*", effect: "deny" }] },
+        frozen,
+        coverage: undefined,
+        harness: profile.id,
+        delegatedMode: profile.delegatedMode,
+      })
+      expect(uncoveredBroadenedResource.kind).toBe("refuse")
+      if (uncoveredBroadenedResource.kind === "refuse") {
+        expect(uncoveredBroadenedResource.reason).toBe("role-tightened")
+        expect(uncoveredBroadenedResource.uncovered).toEqual(["edit"])
       }
 
       const newClass = decideScopeAdmission({
@@ -2053,7 +2134,7 @@ describe("MH-27 mergeEffectivePermissionRules: effective-rule merge and provenan
 // coverage, never admitting on not-tightening alone.
 describe("mh27-ask-intent: armed-ask verdicts and continuation coverage", () => {
   const HARNESSES = [
-    { profile: devinProfile, agent: "devin-delegate" },
+    { profile: claudeAcpProfile, agent: "claude-acp-delegate" },
     { profile: antigravityProfile, agent: "antigravity-delegate" },
   ] as const
 
@@ -2331,6 +2412,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       | {
           readonly fs?: { readonly readTextFile?: boolean; readonly writeTextFile?: boolean }
           readonly terminal?: boolean
+          readonly session?: { readonly configOptions?: { readonly boolean?: Record<string, never> } }
           readonly plan?: Record<string, never>
           readonly _meta?: Readonly<Record<string, unknown>>
         }
@@ -2350,7 +2432,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       harness: profile.id,
       acpBinary: {
         path: canonical,
-        version: profile.launch.acpVersion ?? null,
+        version: null,
         identity: readArtifactIdentity(canonical, []),
       },
       readTextFile: true,
@@ -2409,6 +2491,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       expect(readInitCapabilities(unrestrictedLog)).toEqual({
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        session: { configOptions: { boolean: {} } },
         plan: {},
         ...(profile.id === "devin" ? { _meta: { [DEVIN_WIRE.meta.subagentSupport]: true } } : {}),
       })
@@ -2450,7 +2533,9 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
         ),
       )
       expect(restricted.parts.at(-1)?.type).toBe("error")
-      expect(String(restricted.error?.error)).toContain("fs:false")
+      expect(String(restricted.error?.error)).toContain(
+        profile.id === "devin" ? "devin-acp-lacks-edit-asking-mode" : "fs:false",
+      )
       // Prepared launch decision ran before scope admission: zero ACP initialize,
       // session/new, session/load, session/set_mode or session/prompt frames.
       expect(readWireFrames(restrictedLog)).toEqual([])
@@ -2496,13 +2581,19 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
           ),
         ),
       )
+      if (profile.id === "devin") {
+        expect(String(admitted.error?.error)).toContain("devin-acp-lacks-edit-asking-mode")
+        expect(readWireFrames(askingLog)).toEqual([])
+        expect(store3.data.has(`bindings/${CHILD}`)).toBe(false)
+        continue
+      }
       expect(admitted.error).toBeUndefined()
       expect(admitted.parts.at(-1)?.type).toBe("finish")
       expect(readInitCapabilities(askingLog)).toEqual({
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
+        session: { configOptions: { boolean: {} } },
         plan: {},
-        ...(profile.id === "devin" ? { _meta: { [DEVIN_WIRE.meta.subagentSupport]: true } } : {}),
       })
       expect(countWireMethod(askingLog, "in", "session/new")).toBe(1)
       expect(countWireMethod(askingLog, "in", "session/prompt")).toBe(1)
@@ -2514,7 +2605,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const dir = realPathOf(externalDir("nbr08-evidenced-cwd-"))
     const ext = realPathOf(externalDir("nbr08-evidenced-ext-"))
     const log = join(dir, "wire.ndjson")
-    const env = { ...process.env, FAKE_ACP_LOG: log, FAKE_ACP_DIALECT: "devin", FAKE_ACP_INITIAL_MODE: "normal" }
+    const env = { ...process.env, FAKE_ACP_LOG: log, FAKE_ACP_DIALECT: "antigravity", FAKE_ACP_INITIAL_MODE: "default" }
 
     const insideFile = join(dir, "notes.txt")
     writeFileSync(insideFile, "alpha\nbeta\ngamma\ndelta\n")
@@ -2527,15 +2618,15 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
 
     const asserts: NativeFsAssertInput[] = []
     const store = memoryStore()
-    const evidence = evidenceForFakeBin(devinProfile)
+    const evidence = evidenceForFakeBin(antigravityProfile)
 
     const driver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
-      profile: devinProfile,
+      profile: antigravityProfile,
       cwd: dir,
       storage: store,
-      spawnEngine: spawnProfileEngine(devinProfile, FAKE_BIN, env),
-      prepareEngine: prepareProfileEngine(devinProfile, FAKE_BIN, env),
+      spawnEngine: spawnProfileEngine(antigravityProfile, FAKE_BIN, env),
+      prepareEngine: prepareProfileEngine(antigravityProfile, FAKE_BIN, env),
       fsTakeoverEvidence: evidence,
       assertPermission: async (input: NativeFsAssertInput) => {
         asserts.push(input)
@@ -2581,7 +2672,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const res = await collectStream(
       await driver.doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [userMsg(`ND-FS-OP:${JSON.stringify(promptSpec)}`)],
           { role: { agent: "scoped-fs-agent", system: "", updates: [] } },
@@ -2593,8 +2684,8 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     expect(readInitCapabilities(log)).toEqual({
       fs: { readTextFile: true, writeTextFile: true },
       terminal: false,
+      session: { configOptions: { boolean: {} } },
       plan: {},
-      _meta: { [DEVIN_WIRE.meta.subagentSupport]: true },
     })
     expect(res.text).toContain("ND-FS-OK(read): beta\ngamma")
     expect(res.text).toContain("ND-FS-OK(read): NBR08_NEVER_LOADED_INTO_PROCESS_ENV=secret-value-123\n")
@@ -2624,11 +2715,11 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const shellLog = join(dir, "shell-refused.ndjson")
     const shellDriver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
-      profile: devinProfile,
+      profile: antigravityProfile,
       cwd: dir,
       storage: memoryStore(),
-      spawnEngine: spawnProfileEngine(devinProfile, FAKE_BIN, { ...env, FAKE_ACP_LOG: shellLog }),
-      prepareEngine: prepareProfileEngine(devinProfile, FAKE_BIN, { ...env, FAKE_ACP_LOG: shellLog }),
+      spawnEngine: spawnProfileEngine(antigravityProfile, FAKE_BIN, { ...env, FAKE_ACP_LOG: shellLog }),
+      prepareEngine: prepareProfileEngine(antigravityProfile, FAKE_BIN, { ...env, FAKE_ACP_LOG: shellLog }),
       fsTakeoverEvidence: evidence,
       assertPermission: async () => {},
       roleScope: async (): Promise<NativeRoleScope> => ({
@@ -2644,7 +2735,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const shellDenied = await collectStream(
       await shellDriver.doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [userMsg("shell restricted")],
           { role: { agent: "shell-restricted", system: "", updates: [] } },
@@ -2660,7 +2751,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const dir = externalDir("nbr08-symlink-cwd-")
     const ext = externalDir("nbr08-symlink-ext-")
     const log = join(dir, "wire.ndjson")
-    const env = { ...process.env, FAKE_ACP_LOG: log, FAKE_ACP_DIALECT: "devin", FAKE_ACP_INITIAL_MODE: "normal" }
+    const env = { ...process.env, FAKE_ACP_LOG: log, FAKE_ACP_DIALECT: "antigravity", FAKE_ACP_INITIAL_MODE: "default" }
 
     const outsideSecret = join(ext, "secret.txt")
     writeFileSync(outsideSecret, "canonical-secret-payload")
@@ -2674,12 +2765,12 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     let blockCanonicalExternal = true
     const driver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
-      profile: devinProfile,
+      profile: antigravityProfile,
       cwd: dir,
       storage: memoryStore(),
-      spawnEngine: spawnProfileEngine(devinProfile, FAKE_BIN, env),
-      prepareEngine: prepareProfileEngine(devinProfile, FAKE_BIN, env),
-      fsTakeoverEvidence: evidenceForFakeBin(devinProfile),
+      spawnEngine: spawnProfileEngine(antigravityProfile, FAKE_BIN, env),
+      prepareEngine: prepareProfileEngine(antigravityProfile, FAKE_BIN, env),
+      fsTakeoverEvidence: evidenceForFakeBin(antigravityProfile),
       assertPermission: async (input: NativeFsAssertInput) => {
         asserts.push(input)
         if (blockCanonicalExternal && input.action === "external_directory") {
@@ -2710,7 +2801,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const first = await collectStream(
       await driver.doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [userMsg(`ND-FS-OP:${JSON.stringify({ op: "read", path: symlinkInside })}`)],
           { role: { agent: "symlink-agent", system: "", updates: [] } },
@@ -2731,7 +2822,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const danglingBlocked = await collectStream(
       await driver.doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [userMsg(`ND-FS-OP:${JSON.stringify({ op: "write", path: danglingSymlinkInside, content: "blocked-dangling-write" })}`)],
           { role: { agent: "symlink-agent", system: "", updates: [] }, ids: ["msg_symlink_dangling_blocked"] },
@@ -2751,7 +2842,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const second = await collectStream(
       await driver.doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [
             userMsg(
@@ -2783,7 +2874,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
   test("Tool.Error (Permission.BlockedError / Permission.CorrectedError) and plain Permission.DeclinedError both reject only that single fs/* call without aborting the turn", async () => {
     const dir = externalDir("nbr08-errors-cwd-")
     const log = join(dir, "wire.ndjson")
-    const env = { ...process.env, FAKE_ACP_LOG: log, FAKE_ACP_DIALECT: "devin", FAKE_ACP_INITIAL_MODE: "normal" }
+    const env = { ...process.env, FAKE_ACP_LOG: log, FAKE_ACP_DIALECT: "antigravity", FAKE_ACP_INITIAL_MODE: "default" }
 
     const forbiddenFile = join(dir, "forbidden.txt")
     const allowedFile = join(dir, "allowed.txt")
@@ -2792,12 +2883,12 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
 
     const driver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
-      profile: devinProfile,
+      profile: antigravityProfile,
       cwd: dir,
       storage: memoryStore(),
-      spawnEngine: spawnProfileEngine(devinProfile, FAKE_BIN, env),
-      prepareEngine: prepareProfileEngine(devinProfile, FAKE_BIN, env),
-      fsTakeoverEvidence: evidenceForFakeBin(devinProfile),
+      spawnEngine: spawnProfileEngine(antigravityProfile, FAKE_BIN, env),
+      prepareEngine: prepareProfileEngine(antigravityProfile, FAKE_BIN, env),
+      fsTakeoverEvidence: evidenceForFakeBin(antigravityProfile),
       assertPermission: async (input: NativeFsAssertInput) => {
         if (input.resources[0] === "forbidden.txt") {
           const err = new Error("User feedback: do not write forbidden.txt, read allowed.txt instead") as Error & {
@@ -2839,7 +2930,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const turn1 = await collectStream(
       await driver.doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [userMsg(`ND-FS-OP:${JSON.stringify(turn1Spec)}`)],
           { role: { agent: "feedback-agent", system: "", updates: [] } },
@@ -2866,7 +2957,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const turn2 = await collectStream(
       await driver.doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [userMsg(`ND-FS-OP:${JSON.stringify(turn2Spec)}`)],
           { role: { agent: "feedback-agent", system: "", updates: [] }, ids: ["msg_decline_turn_2"] },
@@ -2986,7 +3077,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
   test("live engine reuse derives coverage from engine.acpBinaryProvenance + engine.clientCapabilities until authEpoch recycle replaces the engine, and M1 coalesced spawn onto a narrower engine refuses before session/new", async () => {
     const dir = externalDir("nbr08-live-reuse-")
     const log = join(dir, "wire.ndjson")
-    const env = { ...process.env, FAKE_ACP_LOG: log, FAKE_ACP_DIALECT: "devin" }
+    const env = { ...process.env, FAKE_ACP_LOG: log, FAKE_ACP_DIALECT: "antigravity", FAKE_ACP_INITIAL_MODE: "default" }
     const store = memoryStore()
 
     // Copy FAKE_BIN to two distinct paths: `unevidencedBin` and `evidencedBin`.
@@ -3006,13 +3097,13 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
 
     const driver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
-      profile: devinProfile,
+      profile: antigravityProfile,
       cwd: dir,
       storage: store,
-      spawnEngine: spawnProfileEngine(devinProfile, () => ({ optionBin: activeBin }), env),
-      prepareEngine: prepareProfileEngine(devinProfile, () => ({ optionBin: activeBin }), env),
+      spawnEngine: spawnProfileEngine(antigravityProfile, () => ({ optionBin: activeBin }), env),
+      prepareEngine: prepareProfileEngine(antigravityProfile, () => ({ optionBin: activeBin }), env),
       // Evidence matches ONLY `evidencedBin`, NOT `unevidencedBin`.
-      fsTakeoverEvidence: evidenceForFakeBin(devinProfile, evidencedBin),
+      fsTakeoverEvidence: evidenceForFakeBin(antigravityProfile, evidencedBin),
       assertPermission: async () => {},
       roleScope: async (): Promise<NativeRoleScope> => currentRole,
     })
@@ -3023,7 +3114,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const first = await collectStream(
       await driver.doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [userMsg("start unevidenced engine")],
           { role: { agent: "build", system: "", updates: [] } },
@@ -3034,8 +3125,8 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     expect(readInitCapabilities(log)).toEqual({
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
+      session: { configOptions: { boolean: {} } },
       plan: {},
-      _meta: { [DEVIN_WIRE.meta.subagentSupport]: true },
     })
 
     // 2. Retarget `activeBin = evidencedBin` while the unevidenced engine is STILL ALIVE,
@@ -3055,7 +3146,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const refusedOnLive = await collectStream(
       await driver.doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": child2, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [userMsg("attempt scoped read on unevidenced live engine")],
           { role: { agent: "scoped-read", system: "", updates: [] } },
@@ -3072,7 +3163,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const admittedAfterRecycle = await collectStream(
       await driver.doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": child2, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [userMsg("scoped read after engine recycle")],
           { role: { agent: "scoped-read", system: "", updates: [] } },
@@ -3085,8 +3176,8 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     expect(inits[1]?.msg?.params?.clientCapabilities).toEqual({
       fs: { readTextFile: true, writeTextFile: true },
       terminal: false,
+      session: { configOptions: { boolean: {} } },
       plan: {},
-      _meta: { [DEVIN_WIRE.meta.subagentSupport]: true },
     })
 
     // 4. M1: Concurrent admission coalescing onto a narrower spawned engine:
@@ -3096,17 +3187,17 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     // `engineStarting` inside `ensureEngine`. When Child A's unevidenced engine resolves (`fs: false`),
     // Child B MUST re-verify the actual serving engine's coverage and refuse BEFORE `session/new`!
     const coalesceLog = join(dir, "coalesce.ndjson")
-    const coalesceEnv = { ...process.env, FAKE_ACP_LOG: coalesceLog, FAKE_ACP_DIALECT: "devin" }
-    const realPrepare = prepareProfileEngine(devinProfile, () => ({ optionBin: activeBin }), coalesceEnv)
+    const coalesceEnv = { ...process.env, FAKE_ACP_LOG: coalesceLog, FAKE_ACP_DIALECT: "antigravity", FAKE_ACP_INITIAL_MODE: "default" }
+    const realPrepare = prepareProfileEngine(antigravityProfile, () => ({ optionBin: activeBin }), coalesceEnv)
     let holdFirstSpawn = true
     let releaseFirstSpawn!: () => void
     let firstSpawnEntered = false
     const coalescedDriver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
-      profile: devinProfile,
+      profile: antigravityProfile,
       cwd: dir,
       storage: memoryStore(),
-      spawnEngine: spawnProfileEngine(devinProfile, () => ({ optionBin: activeBin }), coalesceEnv),
+      spawnEngine: spawnProfileEngine(antigravityProfile, () => ({ optionBin: activeBin }), coalesceEnv),
       prepareEngine: (input) => {
         const prepared = realPrepare(input)
         if (!holdFirstSpawn) return prepared
@@ -3122,7 +3213,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
           },
         }
       },
-      fsTakeoverEvidence: evidenceForFakeBin(devinProfile, evidencedBin),
+      fsTakeoverEvidence: evidenceForFakeBin(antigravityProfile, evidencedBin),
       assertPermission: async () => {},
       roleScope: async ({ agentID }): Promise<NativeRoleScope> =>
         agentID === "build"
@@ -3148,7 +3239,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const streamAPromise = coalescedDriver
       .doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": childA, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [userMsg("child A unrestricted")],
           { role: { agent: "build", system: "", updates: [] } },
@@ -3163,7 +3254,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const streamBPromise = coalescedDriver
       .doStream(
         callOptions(
-          devinProfile,
+          antigravityProfile,
           { "x-opencode-session-id": childB, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
           [userMsg("child B scoped-read coalesced onto Child A engine")],
           { role: { agent: "scoped-read", system: "", updates: [] } },
@@ -3287,7 +3378,7 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
     const { driver } = makeBridgeDriver({
       store: memoryStore(),
       bridge,
-      roleScope: async () => ({ kind: "resolved", agent: devinProfile.internalAgent, rules: DEFAULT_AGENT_ROW }),
+      roleScope: async () => ({ kind: "resolved", agent: devinProfile.internalAgent, rules: mergeEffectivePermissionRules(DEFAULT_AGENT_ROW) }),
     })
     await bindChild(driver)
     expect(bridge.calls).toHaveLength(0)
@@ -3469,6 +3560,7 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
     const bridge = hostPipelineBridge({ mediator })
     const { driver, captured } = makeBridgeDriver({
       store: memoryStore(),
+      profile: claudeAcpProfile,
       bridge,
       roleScope: async () => ({ kind: "resolved", agent: "build", rules: editAskRules }),
       spawnEngine: (spawnCaptured) => async (input) => {
@@ -3478,10 +3570,10 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
           alive: true,
           newSession: async () => ({
             sessionId: FOREIGN,
-            modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }, { id: "normal" }] },
+            modes: { currentModeId: "default", availableModes: [{ id: "default" }] },
           }),
           loadSession: async () => ({
-            modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode }, { id: "normal" }] },
+            modes: { currentModeId: "default", availableModes: [{ id: "default" }] },
           }),
           prompt: () => new Promise((resolve) => { releasePrompt = resolve }),
           cancel: async () => { releasePrompt?.({ stopReason: "cancelled", text: "", thoughts: "" }) },
@@ -3493,7 +3585,7 @@ describe("MH-45: the host ruleset decides every foreign ask (REQ-HARN-29)", () =
     })
     const liveStream = await driver.doStream(
       callOptions(
-        devinProfile,
+        claudeAcpProfile,
         { "x-opencode-session-id": CHILD, "x-opencode-parent-session-id": PARENT, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
         [userMsg("bind me")],
       ),
@@ -4439,7 +4531,7 @@ describe("permission-gates: host subagent coverage rides the minted bridge grant
   // One simulator per describe so a continuation prompt earns a genuinely
   // new `msg_sim_*` — the per-call helper's fresh instance would restamp
   // `msg_sim_0`, already consumed, and the turn dedups before admission.
-  const sim = simulatedNativeIds(devinProfile.provider)
+  const sim = simulatedNativeIds(claudeAcpProfile.provider)
   const rootCall = (sessionID: string, text = "scoped root run"): LanguageModelV3CallOptions => ({
     prompt: [userMsg(text)],
     headers: { "x-opencode-session-id": sessionID, [NATIVE_DELEGATION_KIND_HEADER]: "primary" },
@@ -4464,7 +4556,7 @@ describe("permission-gates: host subagent coverage rides the minted bridge grant
     const store = memoryStore()
     let recordAtPrompt: unknown
     const spawnEngine = (captured: { events?: AcpEvents }): SpawnEngine => async (input) => {
-      const engine = await stubSpawn(captured, FOREIGN, devinProfile.delegatedMode, calls)(input)
+      const engine = await stubSpawn(captured, FOREIGN, claudeAcpProfile.delegatedMode, calls)(input)
       return {
         ...engine,
         prompt: async (sessionId: string, content: Parameters<HarnessEngine["prompt"]>[1]) => {
@@ -4474,7 +4566,7 @@ describe("permission-gates: host subagent coverage rides the minted bridge grant
       }
     }
     const { driver } = makeBridgeDriver({
-      store, root: true, bridgeEnabled: true, spawnEngine, roleScope: async () => scopedSubagentAsk,
+      store, root: true, bridgeEnabled: true, profile: claudeAcpProfile, spawnEngine, roleScope: async () => scopedSubagentAsk,
     })
     const parts = await collect((await driver.doStream(rootCall(ROOT))).stream)
     expect(parts.at(-1)?.type).toBe("finish")
@@ -4495,16 +4587,16 @@ describe("permission-gates: host subagent coverage rides the minted bridge grant
   test("disabling bridge on a grant-bearing binding fails closed — config off means no channel, same scope uncovered", async () => {
     const store = memoryStore()
     const enabled = makeBridgeDriver({
-      store, root: true, bridgeEnabled: true, roleScope: async () => scopedSubagentAsk,
-      spawnEngine: (captured) => stubSpawn(captured, FOREIGN, devinProfile.delegatedMode),
+      store, root: true, bridgeEnabled: true, profile: claudeAcpProfile, roleScope: async () => scopedSubagentAsk,
+      spawnEngine: (captured) => stubSpawn(captured, FOREIGN, claudeAcpProfile.delegatedMode),
     })
     await collect((await enabled.driver.doStream(rootCall(ROOT))).stream)
     expect((store.data.get(`root-bindings/${ROOT}`) as { bridge?: { enabled?: boolean } })?.bridge?.enabled).toBe(true)
 
     const calls: string[] = []
     const disabled = makeBridgeDriver({
-      store, root: true, bridgeEnabled: false,
-      spawnEngine: (captured) => stubSpawn(captured, FOREIGN, devinProfile.delegatedMode, calls),
+      store, root: true, bridgeEnabled: false, profile: claudeAcpProfile,
+      spawnEngine: (captured) => stubSpawn(captured, FOREIGN, claudeAcpProfile.delegatedMode, calls),
       roleScope: async () => scopedSubagentAsk,
     })
     const parts = await collect((await disabled.driver.doStream(rootCall(ROOT, "scoped root continuation"))).stream)
@@ -4519,16 +4611,16 @@ describe("permission-gates: host subagent coverage rides the minted bridge grant
   test("a grantless bound record stays refused when the role narrows — the flag alone mints no coverage", async () => {
     const store = memoryStore()
     const plain = makeBridgeDriver({
-      store, root: true, roleScope: async () => unrestrictedScope,
-      spawnEngine: (captured) => stubSpawn(captured, FOREIGN, devinProfile.delegatedMode),
+      store, root: true, profile: claudeAcpProfile, roleScope: async () => unrestrictedScope,
+      spawnEngine: (captured) => stubSpawn(captured, FOREIGN, claudeAcpProfile.delegatedMode),
     })
     await collect((await plain.driver.doStream(rootCall(ROOT))).stream)
     expect((store.data.get(`root-bindings/${ROOT}`) as { bridge?: unknown })?.bridge).toBeUndefined()
 
     const calls: string[] = []
     const narrowed = makeBridgeDriver({
-      store, root: true, bridgeEnabled: true,
-      spawnEngine: (captured) => stubSpawn(captured, FOREIGN, devinProfile.delegatedMode, calls),
+      store, root: true, bridgeEnabled: true, profile: claudeAcpProfile,
+      spawnEngine: (captured) => stubSpawn(captured, FOREIGN, claudeAcpProfile.delegatedMode, calls),
       roleScope: async () => scopedSubagentAsk,
     })
     const parts = await collect((await narrowed.driver.doStream(rootCall(ROOT, "scoped root narrowed turn"))).stream)
@@ -4553,8 +4645,8 @@ describe("permission-gates: host subagent coverage rides the minted bridge grant
     }
     const calls: string[] = []
     const { driver } = makeBridgeDriver({
-      store: memoryStore(), root: true, bridgeEnabled: true,
-      spawnEngine: (captured) => stubSpawn(captured, FOREIGN, devinProfile.delegatedMode, calls),
+      store: memoryStore(), root: true, bridgeEnabled: true, profile: claudeAcpProfile,
+      spawnEngine: (captured) => stubSpawn(captured, FOREIGN, claudeAcpProfile.delegatedMode, calls),
       roleScope: async () => scopedWithVendorAsk,
     })
     const parts = await collect((await driver.doStream(rootCall(ROOT))).stream)
@@ -5142,12 +5234,13 @@ describe("permission-gates: harness-owned policy admission (decision 155)", () =
     const calls: string[] = []
     const { driver } = makeBridgeDriver({
       store: memoryStore(),
-      harnessPolicyEvidence: qualified("a".repeat(64)),
+      profile: claudeAcpProfile,
+      harnessPolicyEvidence: { ...qualified("a".repeat(64)), harness: claudeAcpProfile.id },
       spawnEngine: (captured) =>
-        stubSpawn(captured, FOREIGN, devinProfile.delegatedMode, calls, [devinProfile.delegatedMode, devinProfile.askingMode!], stamp("a".repeat(64)), "yolo"),
+        stubSpawn(captured, FOREIGN, claudeAcpProfile.delegatedMode, calls, [claudeAcpProfile.delegatedMode, claudeAcpProfile.askingMode ?? "default"], stamp("a".repeat(64)), "plan"),
       roleScope: async (): Promise<NativeRoleScope> => ({
         kind: "resolved",
-        agent: "devin-delegate",
+        agent: claudeAcpProfile.internalAgent,
         rules: [
           { action: "*", resource: "*", effect: "allow" },
           { action: "edit", resource: "*", effect: "ask" },
@@ -5158,9 +5251,9 @@ describe("permission-gates: harness-owned policy admission (decision 155)", () =
         notes: [],
       },
     })
-    await bindChild(driver)
-    expect(calls).toContain(`session/set_mode:${devinProfile.askingMode}`)
-    expect(calls).not.toContain(`session/set_mode:${devinProfile.delegatedMode}`)
+    await bindChild(driver, claudeAcpProfile)
+    expect(calls).toContain(`session/set_mode:${claudeAcpProfile.askingMode}`)
+    expect(calls).not.toContain("session/set_mode:plan")
   })
 
   test("a pinned trajectory refuses a different serving artifact before load or prompt", async () => {
@@ -5264,13 +5357,13 @@ describe("permission-gates: harness-owned policy admission (decision 155)", () =
     {
       name: "explicit shell: deny refuses ambiguous sent-not-acknowledged reconcile before any spawn or session/load",
       scopePolicy: undefined,
-      roleScope: { kind: "resolved" as const, agent: "restricted-agent", rules: [{ action: "shell", resource: "*", effect: "deny" as const }] },
+      roleScope: { kind: "resolved" as const, agent: "restricted-agent", rules: [{ action: "*", resource: "*", effect: "allow" as const }, { action: "shell", resource: "*", effect: "deny" as const }] },
       expectedReason: "scoped-role-uncovered",
     },
     {
       name: "tightened frozen scope ceiling refuses ambiguous sent-not-acknowledged reconcile before any spawn or session/load",
-      scopePolicy: { posture: "resolved" as const, agent: "scoped-agent", rules: [{ action: "shell", resource: "*", effect: "allow" as const }], denied: [], complete: true, coverage: [] },
-      roleScope: { kind: "resolved" as const, agent: "scoped-agent", rules: [{ action: "shell", resource: "*", effect: "deny" as const }] },
+      scopePolicy: { posture: "resolved" as const, agent: "scoped-agent", rules: [{ action: "*", resource: "*", effect: "allow" as const }, { action: "shell", resource: "*", effect: "allow" as const }], denied: [], complete: true, coverage: [] },
+      roleScope: { kind: "resolved" as const, agent: "scoped-agent", rules: [{ action: "*", resource: "*", effect: "allow" as const }, { action: "shell", resource: "*", effect: "deny" as const }] },
       expectedReason: "role-tightened",
     },
     {

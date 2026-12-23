@@ -1,5 +1,9 @@
 import { Model, Plugin, Provider } from "@opencode/plugin"
+import { isUnsupportedOptionalHookError, redactDiagnosticText } from "../core/conflict-diagnostics.mjs"
+import { resolveCrossOsEnv, resolveHome } from "../cross-os-platform"
+import { isForkNoticeRow } from "../opencode/native-inputs"
 import { asPlainRecord, isPlainRecord } from "../protocol/plain-record"
+import { collectDirectChildLineageIndex } from "./child-lineage-index"
 import {
   createNativeDelegationDriver,
   isForeignSubagentReplaySeedPrompt,
@@ -193,6 +197,7 @@ const registerNativeDelegateAgent = (profile: HarnessProfile, pluginId: string, 
       agent.model = { ...harnessRef(profile) }
       agent.mode = "subagent"
       agent.description = profile.copy.agentDescription
+      ;(agent.permissions ??= []).push({ action: "question", resource: "*", effect: "ask" })
     })
   }
 
@@ -394,6 +399,185 @@ export interface NativeRegistrationDeps {
   readonly registerPromptHook?: boolean
   readonly registerForkHook?: boolean
   readonly forkParents?: Map<string, string>
+}
+
+type SharedStepHookEntry = {
+  refCount: number
+  readonly ready: Promise<{ dispose(): Promise<void> } | undefined>
+}
+
+const sharedStepHooks = new WeakMap<object, SharedStepHookEntry>()
+const unsupportedStepHookSurfaces = new WeakSet<object>()
+
+const isLineageMarkerForBarrier = (row: unknown, barrierID: string): boolean => {
+  const rec = asPlainRecord(row)
+  if (rec === undefined) return false
+  const meta = asPlainRecord(rec["metadata"])
+  return (
+    meta?.["source"] === "native-delegation" &&
+    meta["kind"] === "subagent-lineage-index" &&
+    meta["barrierID"] === barrierID
+  )
+}
+
+const findUnseenLineageBarrier = (
+  infos: readonly unknown[],
+): { readonly barrierID: string; readonly isForkNotice: boolean } | undefined => {
+  let latestIndex = -1
+  let latestBarrierID: string | undefined
+  let latestIsForkNotice = false
+  let latestAlreadyCovered = false
+  for (let i = 0; i < infos.length; i += 1) {
+    const rec = asPlainRecord(infos[i])
+    const id = typeof rec?.["id"] === "string" && rec["id"].length > 0 ? rec["id"] : undefined
+    if (rec === undefined || id === undefined) continue
+    if (rec["type"] === "compaction" && rec["status"] === "completed") {
+      const summary = typeof rec["summary"] === "string" ? rec["summary"] : ""
+      const meta = asPlainRecord(rec["metadata"])
+      latestIndex = i
+      latestBarrierID = id
+      latestIsForkNotice = false
+      latestAlreadyCovered =
+        summary.includes("<subagent-lineage-index>") || meta?.["subagentLineage"] !== undefined
+      continue
+    }
+    if (rec["type"] === "synthetic" && isForkNoticeRow(rec)) {
+      latestIndex = i
+      latestBarrierID = id
+      latestIsForkNotice = true
+      latestAlreadyCovered = false
+    }
+  }
+  if (latestIndex === -1 || latestBarrierID === undefined || latestAlreadyCovered) return undefined
+  for (let i = latestIndex + 1; i < infos.length; i += 1) {
+    const rec = asPlainRecord(infos[i])
+    if (rec?.["type"] === "synthetic" && isLineageMarkerForBarrier(rec, latestBarrierID)) {
+      return undefined
+    }
+  }
+  return { barrierID: latestBarrierID, isForkNotice: latestIsForkNotice }
+}
+
+const buildExperimentalStepLineageHook = (ctx: PluginContext) => async (rawEvent: unknown): Promise<void> => {
+  const event = asPlainRecord(rawEvent)
+  const sessionID = typeof event?.["sessionID"] === "string" && event["sessionID"].length > 0 ? event["sessionID"] : undefined
+  const messages = event?.["messages"]
+  if (sessionID === undefined || !Array.isArray(messages)) return
+  const lookup = ctx.session.context
+  if (typeof lookup !== "function") return
+  const infos = await lookup({ sessionID }).catch(() => undefined)
+  if (!Array.isArray(infos) || infos.length === 0) return
+  const barrier = findUnseenLineageBarrier(infos)
+  if (barrier === undefined) return
+  if (messages.some((entry) => isLineageMarkerForBarrier(entry, barrier.barrierID))) return
+  let lineage = await collectDirectChildLineageIndex(ctx.session, sessionID)
+  if (lineage === undefined && barrier.isForkNotice) {
+    const sessionRow = await safeReadSession(ctx.session, sessionID)
+    const forkRec = asPlainRecord(sessionRow?.["fork"])
+    const forkParentID = typeof forkRec?.["sessionID"] === "string" && forkRec["sessionID"].length > 0
+      ? forkRec["sessionID"]
+      : undefined
+    if (forkParentID !== undefined && forkParentID !== sessionID) {
+      lineage = await collectDirectChildLineageIndex(ctx.session, forkParentID)
+    }
+  }
+  if (lineage === undefined) return
+  messages.push({
+    text: lineage.text,
+    description: "Subagent lineage index",
+    metadata: {
+      source: "native-delegation",
+      kind: "subagent-lineage-index",
+      barrierID: barrier.barrierID,
+    },
+  })
+}
+
+const registerOptionalExperimentalStepHook = async (
+  ctx: PluginContext,
+  pluginId: string,
+  bridgeJournal?: (entry: Record<string, unknown>) => void,
+): Promise<{ dispose(): Promise<void> } | undefined> => {
+  const sessionSurface: unknown = ctx.session
+  if (sessionSurface === null || typeof sessionSurface !== "object") return undefined
+  if (unsupportedStepHookSurfaces.has(sessionSurface)) return undefined
+  const hookMethod: unknown = Reflect.get(sessionSurface, "hook")
+  if (typeof hookMethod !== "function") return undefined
+
+  let entry = sharedStepHooks.get(sessionSurface)
+  if (entry === undefined) {
+    const callback = buildExperimentalStepLineageHook(ctx)
+    const ready = (async (): Promise<{ dispose(): Promise<void> } | undefined> => {
+      try {
+        const registered: unknown = await Promise.resolve(
+          Reflect.apply(hookMethod, sessionSurface, ["experimental.step", callback]),
+        )
+        const disposeFn = isPlainRecord(registered) ? registered["dispose"] : undefined
+        if (typeof disposeFn === "function") {
+          return {
+            dispose: async () => {
+              await Promise.resolve(Reflect.apply(disposeFn, registered, []))
+            },
+          }
+        }
+        return { dispose: async () => {} }
+      } catch (error) {
+        if (!isUnsupportedOptionalHookError(error)) {
+          sharedStepHooks.delete(sessionSurface)
+          throw error
+        }
+        unsupportedStepHookSurfaces.add(sessionSurface)
+        sharedStepHooks.delete(sessionSurface)
+        const osEnv = resolveCrossOsEnv()
+        const redactOpts = { homeDir: resolveHome(osEnv), env: osEnv.env, platform: osEnv.platform }
+        const message = redactDiagnosticText(
+          error instanceof Error ? error.message : String(error),
+          redactOpts,
+        ).slice(0, 240)
+        console.warn(`[${pluginId}] optional session.hook("experimental.step") unavailable — continuing without step lineage injection (${message})`)
+        bridgeJournal?.({
+          event: "optional-hook-absent",
+          hook: "session.experimental.step",
+          message,
+        })
+        return undefined
+      }
+    })()
+    entry = { refCount: 0, ready }
+    sharedStepHooks.set(sessionSurface, entry)
+  }
+
+  entry.refCount += 1
+  const currentEntry = entry
+  let underlying: { dispose(): Promise<void> } | undefined
+  try {
+    underlying = await currentEntry.ready
+  } catch (error) {
+    currentEntry.refCount = Math.max(0, currentEntry.refCount - 1)
+    if (currentEntry.refCount === 0 && sharedStepHooks.get(sessionSurface) === currentEntry) {
+      sharedStepHooks.delete(sessionSurface)
+    }
+    throw error
+  }
+  if (underlying === undefined) {
+    currentEntry.refCount = Math.max(0, currentEntry.refCount - 1)
+    if (currentEntry.refCount === 0 && sharedStepHooks.get(sessionSurface) === currentEntry) {
+      sharedStepHooks.delete(sessionSurface)
+    }
+    return undefined
+  }
+  let disposed = false
+  return {
+    dispose: async () => {
+      if (disposed) return
+      disposed = true
+      currentEntry.refCount = Math.max(0, currentEntry.refCount - 1)
+      if (currentEntry.refCount === 0 && sharedStepHooks.get(sessionSurface) === currentEntry) {
+        sharedStepHooks.delete(sessionSurface)
+        await underlying.dispose()
+      }
+    },
+  }
 }
 
 export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): Promise<HarnessRegistration> => {
@@ -651,6 +835,12 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
       await track(ctx.session.hook("retry", (event) => { event.decision = { retry: false } }, { providerID: profile.provider })),
       await track(ctx.session.hook("context", buildSessionContextHook({ ctx, pluginId, profile, cell, driver, selectionObserver }), { providerID: profile.provider })),
       await track(ctx.session.hook("compaction", buildSessionCompactionHook({ ctx, pluginId, profile, cell, driver }), { providerID: profile.provider })),
+      ...(await (async () => {
+        const stepDisposable = await registerOptionalExperimentalStepHook(ctx, pluginId, deps.bridgeJournal)
+        if (stepDisposable === undefined) return []
+        acquired.push(stepDisposable)
+        return [stepDisposable]
+      })()),
       ...(deps.registerPromptHook === false ? [] : [await track(ctx.session.hook("prompt", (event) => handleChildSteerPrompt(ctx, event, [{ profile, cell, driver }], deps.ownershipRegistry)))]),
       ...(deps.registerForkHook === false ? [] : [await track(ctx.session.hook("fork", (event) => { if (typeof event?.sessionID === "string" && event.sessionID.length > 0) deps.forkParents?.delete(event.sessionID) }))]),
       ...(deps.registerSubagentHook === false ? [] : [await track(ctx.tool.hook("execute.before", (event) => {

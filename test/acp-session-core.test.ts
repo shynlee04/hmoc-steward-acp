@@ -25,6 +25,7 @@ import {
   normalizeWorkspaceIdentity,
   parseCatalogEvidence,
   projectCatalogToProviderModels,
+  providerCatalogPublicationInput,
   unchangedContextLimitObservation,
   resolveModelSelection,
   resolveSessionEffortChoices,
@@ -39,6 +40,7 @@ import {
 import { platformOfTarget, SUPPORTED_TARGETS } from "../src/cross-os-platform"
 import { devinProfile, REGISTERED_PROFILES } from "../src/harness-profile"
 import { antigravityProfile } from "../src/harness-antigravity"
+import { createCatalogPublisher, type CatalogPublishScope } from "../src/delegation/catalog-publish"
 import { claudeFixtureProfile } from "./support/profile"
 import { DEVIN_WIRE } from "./support/dialect-fixtures"
 
@@ -1709,7 +1711,7 @@ describe("catalog evidence (moved from native-delegation)", () => {
       scope: typeof scopeA,
       foreignSessionID: string,
       observedAt: string,
-      facets: { readonly model?: { current: string; choices: readonly string[] }; readonly thinking?: { current: string; choices: readonly string[] } },
+      facets: { readonly model?: { current: string; choices: readonly string[] }; readonly thinking?: { current?: string; choices: readonly string[] } },
     ) => ({
       source: "session/new" as const,
       observedAt,
@@ -1719,7 +1721,9 @@ describe("catalog evidence (moved from native-delegation)", () => {
       authEpoch: scope.authEpoch,
       cwd: scope.cwd,
       ...(facets.model === undefined ? {} : { model: { current: facets.model.current, choices: [...facets.model.choices] } }),
-      ...(facets.thinking === undefined ? {} : { thinking: { current: facets.thinking.current, choices: [...facets.thinking.choices] } }),
+      ...(facets.thinking === undefined
+        ? {}
+        : { thinking: { ...(facets.thinking.current === undefined ? {} : { current: facets.thinking.current }), choices: [...facets.thinking.choices] } }),
     })
 
     test("A→B→A: the reader filters the tail by each row's own scope — B's fresher rows never land as A's evidence", () => {
@@ -1819,7 +1823,7 @@ describe("catalog evidence (moved from native-delegation)", () => {
       ).toBe(true)
     })
 
-    test("complete observations replace superseded same-model effort choices, withdraw omitted thinking, and withdraw omitted model facet (MH-24 F3)", () => {
+    test("complete observations replace superseded same-model effort choices, preserve witnessed variants on unobserved thinking, withdraw explicit empty thinking, and withdraw omitted model facet (MH-24 F3 / H-3)", () => {
       const sameModelNarrowed = {
         ...doc(),
         models: ["m", "other"],
@@ -1847,8 +1851,9 @@ describe("catalog evidence (moved from native-delegation)", () => {
       expect(narrowedProjected.models["m"]?.variants).toEqual([{ id: "high" }])
       expect(narrowedProjected.models["other"]?.availableEffortVariants).toEqual(["max"])
 
-      // Later complete observation for `m` omits `thinking` while `doc.thinking` still carries stale top-level values.
-      const thinkingWithdrawn = {
+      // Later complete observation for `m` omits `thinking` while `doc.thinking` still carries stale top-level values:
+      // scope hint reflects the omitted facet, while provider projection preserves `m`'s previously witnessed efforts (H-3).
+      const thinkingOmitted = {
         ...sameModelNarrowed,
         updates: [
           ...sameModelNarrowed.updates,
@@ -1857,12 +1862,33 @@ describe("catalog evidence (moved from native-delegation)", () => {
           }),
         ],
       }
-      const hintNoThinking = evaluateCatalogEvidenceScope(thinkingWithdrawn, scopeA)
+      const hintNoThinking = evaluateCatalogEvidenceScope(thinkingOmitted, scopeA)
       expect(hintNoThinking.status).toBe("fresh")
       expect(hintNoThinking.models).toEqual(["m", "other"])
       expect(hintNoThinking.thinking).toBeUndefined()
       expect(hintNoThinking.currentThinking).toBeUndefined()
-      const withdrawnProjected = projectCatalogToProviderModels(devinProfile, "workspace-observation", thinkingWithdrawn)
+      const omittedProjected = projectCatalogToProviderModels(devinProfile, "workspace-observation", thinkingOmitted)
+      expect(omittedProjected.catalogSustainable).toBe(true)
+      expect(omittedProjected.models["m"]?.availableEffortVariants).toEqual(["high"])
+      expect(omittedProjected.models["m"]?.variants).toEqual([{ id: "high" }])
+      expect(omittedProjected.models["other"]?.availableEffortVariants).toEqual(["max"])
+
+      // Explicit empty thinking facet (`choices: []`) withdraws `m`'s variants while preserving siblings.
+      const thinkingExplicitlyWithdrawn = {
+        ...sameModelNarrowed,
+        updates: [
+          ...sameModelNarrowed.updates,
+          row(scopeA, "fs-1", "2026-10-16T03:30:00.000Z", {
+            model: { current: "m", choices: ["m", "other"] },
+            thinking: { choices: [] },
+          }),
+        ],
+      }
+      const withdrawnProjected = projectCatalogToProviderModels(
+        devinProfile,
+        "workspace-observation",
+        thinkingExplicitlyWithdrawn,
+      )
       expect(withdrawnProjected.catalogSustainable).toBe(true)
       expect(withdrawnProjected.models["m"]?.availableEffortVariants).toEqual([])
       expect(withdrawnProjected.models["m"]?.variants).toEqual([])
@@ -3520,5 +3546,350 @@ describe("classifyRowScope (MH-32)", () => {
     expect(mixedProjected.models["gemini-4-neon"]?.availableEffortVariants).toEqual(["low", "medium", "high", "xhigh"])
     expect(mixedProjected.models["gemini-4-hydrogen"]?.availableEffortVariants).toEqual(["low", "high"])
     expect(mixedProjected.models["gemini-pro-orchestrator"]?.variants).toEqual([])
+  })
+
+  test("H-3: unobserved thinking on a complete row never wipes previously witnessed variants; explicit empty thinking still clears", () => {
+    const scope = {
+      harness: "antigravity",
+      acpBinary: { path: "/bin/agy", version: "1.6.1" as string | null },
+      authEpoch: 22,
+      accountId: "acct_1",
+      cwd: "/repo",
+    }
+    const advertised = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-pro-orchestrator"]
+    const vendorCatalog = {
+      availableModelIds: [
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh",
+        "gemini-pro-orchestrator",
+      ],
+    }
+    const witnessedRow = {
+      source: "session/new" as const,
+      observedAt: "2026-12-20T11:10:00.000Z",
+      foreignSessionID: "agy-h3-1",
+      ...scope,
+      model: { choices: advertised, current: "gemini-4-neon" },
+      thinking: { choices: ["low", "medium", "high", "xhigh"], current: "xhigh" },
+      vendorCatalog,
+    }
+    const unobservedThinkingRow = {
+      source: "session/load" as const,
+      observedAt: "2026-12-20T11:19:20.000Z",
+      foreignSessionID: "agy-h3-2",
+      ...scope,
+      model: { choices: advertised, current: "gemini-4-neon" },
+    }
+    const effortlessModelRow = {
+      source: "session/set_config_option" as const,
+      observedAt: "2026-12-20T11:19:25.000Z",
+      foreignSessionID: "agy-h3-2",
+      ...scope,
+      model: { choices: advertised, current: "gemini-pro-orchestrator" },
+    }
+    const parsed = parseCatalogEvidence({
+      v: 1,
+      ...scope,
+      observedAt: "2026-12-20T11:19:25.000Z",
+      models: advertised,
+      updates: [witnessedRow, unobservedThinkingRow, effortlessModelRow],
+    })
+    expect(parsed).toBeDefined()
+
+    const projected = projectCatalogToProviderModels(antigravityProfile, "provider-catalog", parsed)
+    expect(projected.models["gemini-4-neon"]?.availableEffortVariants).toEqual(["low", "medium", "high", "xhigh"])
+    expect(projected.models["gemini-4-neon"]?.variants).toEqual([
+      { id: "low" },
+      { id: "medium" },
+      { id: "high" },
+      { id: "xhigh" },
+    ])
+    expect(projected.models["gemini-4-hydrogen"]?.availableEffortVariants).toEqual(["low", "medium", "high", "xhigh"])
+    expect(projected.models["gemini-pro-orchestrator"]?.variants).toEqual([])
+    expect(foldDirectPerModelEfforts(parsed!.updates).get("gemini-4-neon")).toEqual(["low", "medium", "high", "xhigh"])
+    expect(foldDirectPerModelEfforts(parsed!.updates).get("gemini-pro-orchestrator")).toEqual([])
+
+    const explicitlyCleared = parseCatalogEvidence({
+      v: 1,
+      ...scope,
+      observedAt: "2026-12-20T11:20:00.000Z",
+      models: advertised,
+      updates: [
+        witnessedRow,
+        {
+          source: "session/load" as const,
+          observedAt: "2026-12-20T11:20:00.000Z",
+          foreignSessionID: "agy-h3-3",
+          ...scope,
+          model: { choices: advertised, current: "gemini-4-neon" },
+          thinking: { choices: [] },
+        },
+      ],
+    })
+    const clearedProjected = projectCatalogToProviderModels(antigravityProfile, "provider-catalog", explicitlyCleared)
+    expect(clearedProjected.models["gemini-4-neon"]?.variants).toEqual([])
+    expect(foldDirectPerModelEfforts(explicitlyCleared!.updates).get("gemini-4-neon")).toEqual([])
+  })
+
+  test("H-3: stale-scope restamp and publisher reloads carry over same-binary LKG variants without resurrecting dropped models or leaking across binaries", async () => {
+    const binV1 = { path: "/bin/agy", version: "1.6.1" as string | null }
+    const binV2 = { path: "/bin/agy", version: "1.7.0" as string | null }
+    const advertised = ["gemini-4-neon", "gemini-4-carbon", "gemini-pro-orchestrator"]
+    const priorEpochDoc = parseCatalogEvidence({
+      v: 1,
+      harness: "antigravity",
+      acpBinary: binV1,
+      authEpoch: 21,
+      accountId: "acct_1",
+      cwd: "/repo",
+      observedAt: "2026-12-20T11:10:00.000Z",
+      models: advertised,
+      updates: [
+        {
+          source: "session/new",
+          observedAt: "2026-12-20T11:10:00.000Z",
+          foreignSessionID: "agy-e21-1",
+          harness: "antigravity",
+          acpBinary: binV1,
+          authEpoch: 21,
+          accountId: "acct_1",
+          cwd: "/repo",
+          model: { choices: advertised, current: "gemini-4-neon" },
+          thinking: { choices: ["low", "medium", "high", "xhigh"], current: "xhigh" },
+          vendorCatalog: {
+            availableModelIds: [
+              "gemini-4-neon-low",
+              "gemini-4-neon-medium",
+              "gemini-4-neon-high",
+              "gemini-4-neon-xhigh",
+              "gemini-4-carbon-low",
+              "gemini-4-carbon-medium",
+              "gemini-4-carbon-high",
+              "gemini-pro-orchestrator",
+            ],
+          },
+        },
+        // New authEpoch/account row advertises gemini-4-neon while current is effortless orchestrator.
+        {
+          source: "session/new",
+          observedAt: "2026-12-20T11:19:30.000Z",
+          foreignSessionID: "agy-e22-1",
+          harness: "antigravity",
+          acpBinary: binV1,
+          authEpoch: 22,
+          accountId: "acct_2",
+          cwd: "/repo",
+          model: { choices: ["gemini-4-neon", "gemini-pro-orchestrator"], current: "gemini-pro-orchestrator" },
+        },
+      ],
+    })
+    expect(priorEpochDoc).toBeDefined()
+
+    // Direct providerCatalogPublicationInput restamp to authEpoch 22 / acct_2:
+    // gemini-4-neon is advertised in scope 22 and inherits same-binary LKG xhigh variants;
+    // unadvertised gemini-4-carbon is never resurrected; effortless orchestrator stays [].
+    const liveScope22: CatalogPublishScope = {
+      harness: "antigravity",
+      acpBinary: binV1,
+      authEpoch: 22,
+      accountId: "acct_2",
+      cwd: "/repo",
+    }
+    const publication = providerCatalogPublicationInput(priorEpochDoc, liveScope22)
+    const restamped = projectCatalogToProviderModels(antigravityProfile, "provider-catalog", publication?.evidence)
+    expect(restamped.models["gemini-4-neon"]?.availableEffortVariants).toEqual(["low", "medium", "high", "xhigh"])
+    expect(restamped.models["gemini-4-carbon"]).toBeUndefined()
+    expect(restamped.models["gemini-pro-orchestrator"]?.variants).toEqual([])
+
+    // Publisher reload cycle: seed with xhigh -> noisy truncated doc omitting thinking ->
+    // LKG preserves xhigh -> explicit empty thinking clears -> binary change / invalidate("environment") resets LKG.
+    let currentScope: CatalogPublishScope = {
+      harness: "antigravity",
+      acpBinary: binV1,
+      authEpoch: 21,
+      accountId: "acct_1",
+      cwd: "/repo",
+    }
+    const publisher = createCatalogPublisher({
+      profile: antigravityProfile,
+      catalog: {
+        seed: parseCatalogEvidence({
+          v: 1,
+          harness: "antigravity",
+          acpBinary: binV1,
+          authEpoch: 21,
+          accountId: "acct_1",
+          cwd: "/repo",
+          observedAt: "2026-12-20T11:10:00.000Z",
+          models: advertised,
+          updates: [priorEpochDoc!.updates[0]!],
+        }),
+        scope: () => currentScope,
+      },
+      provider: () => undefined,
+      journalDrift: () => {},
+    })
+    const initialNeon = publisher.inventory().find((m) => String(m.id) === "gemini-4-neon")
+    expect(initialNeon?.variants.map((v) => String(v.id))).toEqual(["low", "medium", "high", "xhigh"])
+
+    // Truncated observation in the same scope loses prior witness rows and omits thinking.
+    await publisher.observe({
+      v: 1,
+      harness: "antigravity",
+      acpBinary: binV1,
+      authEpoch: 21,
+      accountId: "acct_1",
+      cwd: "/repo",
+      observedAt: "2026-12-20T11:19:30.000Z",
+      models: ["gemini-4-neon", "gemini-pro-orchestrator"],
+      updates: [
+        {
+          source: "session/new",
+          observedAt: "2026-12-20T11:19:30.000Z",
+          foreignSessionID: "agy-noisy-9",
+          harness: "antigravity",
+          acpBinary: binV1,
+          authEpoch: 21,
+          accountId: "acct_1",
+          cwd: "/repo",
+          model: { choices: ["gemini-4-neon", "gemini-pro-orchestrator"], current: "gemini-4-neon" },
+        },
+      ],
+    })
+    const afterNoisyReload = publisher.inventory().find((m) => String(m.id) === "gemini-4-neon")
+    expect(afterNoisyReload?.variants.map((v) => String(v.id))).toEqual(["low", "medium", "high", "xhigh"])
+
+    // Explicit empty thinking clears LKG immediately.
+    await publisher.observe({
+      v: 1,
+      harness: "antigravity",
+      acpBinary: binV1,
+      authEpoch: 21,
+      accountId: "acct_1",
+      cwd: "/repo",
+      observedAt: "2026-12-20T11:20:00.000Z",
+      models: ["gemini-4-neon"],
+      updates: [
+        {
+          source: "session/load",
+          observedAt: "2026-12-20T11:20:00.000Z",
+          foreignSessionID: "agy-clear-1",
+          harness: "antigravity",
+          acpBinary: binV1,
+          authEpoch: 21,
+          accountId: "acct_1",
+          cwd: "/repo",
+          model: { choices: ["gemini-4-neon"], current: "gemini-4-neon" },
+          thinking: { choices: [] },
+        },
+      ],
+    })
+    expect(publisher.inventory().find((m) => String(m.id) === "gemini-4-neon")?.variants).toEqual([])
+
+    // Re-seed xhigh, then switch binary: LKG must NOT leak across binaries.
+    await publisher.observe(parseCatalogEvidence({
+      v: 1,
+      harness: "antigravity",
+      acpBinary: binV1,
+      authEpoch: 21,
+      accountId: "acct_1",
+      cwd: "/repo",
+      observedAt: "2026-12-20T11:21:00.000Z",
+      models: ["gemini-4-neon"],
+      updates: [priorEpochDoc!.updates[0]!],
+    })!)
+    expect(publisher.inventory().find((m) => String(m.id) === "gemini-4-neon")?.variants.map((v) => String(v.id))).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ])
+    currentScope = { ...currentScope, acpBinary: binV2 }
+    await publisher.observe({
+      v: 1,
+      harness: "antigravity",
+      acpBinary: binV2,
+      authEpoch: 21,
+      accountId: "acct_1",
+      cwd: "/repo",
+      observedAt: "2026-12-20T11:22:00.000Z",
+      models: ["gemini-4-neon"],
+      updates: [
+        {
+          source: "session/new",
+          observedAt: "2026-12-20T11:22:00.000Z",
+          foreignSessionID: "agy-v2-1",
+          harness: "antigravity",
+          acpBinary: binV2,
+          authEpoch: 21,
+          accountId: "acct_1",
+          cwd: "/repo",
+          model: { choices: ["gemini-4-neon"], current: "gemini-4-neon" },
+        },
+      ],
+    })
+    expect(publisher.inventory().find((m) => String(m.id) === "gemini-4-neon")?.variants).toEqual([])
+
+    // Observe-before-inventory race: seed has xhigh, noisy doc arrives before first inventory().
+    const observeFirstPublisher = createCatalogPublisher({
+      profile: antigravityProfile,
+      catalog: {
+        seed: parseCatalogEvidence({
+          v: 1,
+          harness: "antigravity",
+          acpBinary: binV1,
+          authEpoch: 21,
+          accountId: "acct_1",
+          cwd: "/repo",
+          observedAt: "2026-12-20T11:10:00.000Z",
+          models: advertised,
+          updates: [priorEpochDoc!.updates[0]!],
+        }),
+        scope: () => ({
+          harness: "antigravity",
+          acpBinary: binV1,
+          authEpoch: 21,
+          accountId: "acct_1",
+          cwd: "/repo",
+        }),
+      },
+      provider: () => undefined,
+      journalDrift: () => {},
+    })
+    await observeFirstPublisher.observe({
+      v: 1,
+      harness: "antigravity",
+      acpBinary: binV1,
+      authEpoch: 21,
+      accountId: "acct_1",
+      cwd: "/repo",
+      observedAt: "2026-12-20T11:19:30.000Z",
+      models: ["gemini-4-neon"],
+      updates: [
+        {
+          source: "session/new",
+          observedAt: "2026-12-20T11:19:30.000Z",
+          foreignSessionID: "agy-noisy-first",
+          harness: "antigravity",
+          acpBinary: binV1,
+          authEpoch: 21,
+          accountId: "acct_1",
+          cwd: "/repo",
+          model: { choices: ["gemini-4-neon"], current: "gemini-4-neon" },
+        },
+      ],
+    })
+    expect(observeFirstPublisher.inventory().find((m) => String(m.id) === "gemini-4-neon")?.variants.map((v) => String(v.id))).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ])
   })
 })

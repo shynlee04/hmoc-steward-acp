@@ -1,6 +1,10 @@
-import type { Acp, AcpJsonObject, InitializeResult, LoadSessionResult, McpServerEntry, PromptContent, PromptOutcome } from "../acp"
-import { asRecord } from "../acp-types"
-import type { HarnessSession, ObservedSessionClient } from "../core/harness-session"
+import type { Acp, AcpJsonObject, AcpSystemPromptInput, ConfigOption, InitializeResult, LoadSessionResult, McpServerEntry, NewSessionResult, PromptContent, PromptOutcome } from "../acp"
+import { readLegacyWriteAck } from "../acp-legacy-writes"
+import { decodeConfigOptionsResponse, hasAmbiguousDuplicateConfigOption } from "../acp-session-catalog"
+import { asRecord, systemPromptCapabilityOf } from "../acp-types"
+import type { WireDialect } from "../wire-dialect-core"
+import { sessionCallMeta } from "./v1-session-meta"
+import type { ConfigWriteContext, HarnessSession, ObservedSessionClient } from "../core/harness-session"
 import type { EngineLaunchInput, PreparedEngineLaunch } from "../engine-launch"
 import type { HarnessEngine } from "../engine-port"
 import type { CanonicalConfigOption, CanonicalTurnSettlement } from "../protocol/canonical"
@@ -19,28 +23,107 @@ import { V2TransportError } from "../protocol/transport-error"
 export type V1SessionInput = {
   readonly mcpServers?: readonly McpServerEntry[]
   readonly systemPrompt?: string
+  readonly systemPromptMode?: "append" | "override"
   readonly meta?: AcpJsonObject
   readonly preferResume?: boolean
+  readonly forkFromSessionId?: string
+  readonly signal?: AbortSignal
 }
 
-const hasResumeCapability = (container: unknown): boolean => {
+export type V1ConfigWriteContext = ConfigWriteContext & {
+  readonly signal?: AbortSignal
+}
+
+type SignalCapableV1Engine = Omit<HarnessEngine, "newSession" | "loadSession" | "setMode" | "setModel" | "setConfigOption"> & {
+  readonly initialized?: InitializeResult
+  readonly newSession: (
+    cwd: string,
+    mcpServers?: ReadonlyArray<McpServerEntry>,
+    meta?: AcpJsonObject,
+    signal?: AbortSignal,
+    systemPrompt?: AcpSystemPromptInput,
+  ) => Promise<NewSessionResult>
+  readonly loadSession: (
+    sessionId: string,
+    cwd: string,
+    mcpServers?: ReadonlyArray<McpServerEntry>,
+    meta?: AcpJsonObject,
+    signal?: AbortSignal,
+    systemPrompt?: AcpSystemPromptInput,
+  ) => Promise<LoadSessionResult>
+  readonly resumeSession?: (
+    sessionId: string,
+    cwd: string,
+    mcpServers?: ReadonlyArray<McpServerEntry>,
+    meta?: AcpJsonObject,
+    signal?: AbortSignal,
+    systemPrompt?: AcpSystemPromptInput,
+  ) => Promise<LoadSessionResult>
+  readonly forkSession?: (
+    sessionId: string,
+    cwd: string,
+    mcpServers?: ReadonlyArray<McpServerEntry>,
+    meta?: AcpJsonObject,
+    signal?: AbortSignal,
+    systemPrompt?: AcpSystemPromptInput,
+  ) => Promise<NewSessionResult>
+  setMode(sessionId: string, modeId: string, signal?: AbortSignal): Promise<unknown>
+  setModel?(sessionId: string, modelId: string, signal?: AbortSignal): Promise<unknown>
+  setConfigOption(sessionId: string, configId: string, value: string | boolean, signal?: AbortSignal): Promise<unknown>
+  readonly setBooleanConfigOption?: (sessionId: string, configId: string, value: boolean, signal?: AbortSignal) => Promise<unknown>
+}
+
+const hasSessionCapability = (container: unknown, key: "resume" | "fork"): boolean => {
   const rec = asRecord(container)
   if (rec === undefined || Array.isArray(container)) return false
-  const resume = rec.resume
-  return resume === true || (asRecord(resume) !== undefined && !Array.isArray(resume))
+  const capability = rec[key]
+  return capability === true || (asRecord(capability) !== undefined && !Array.isArray(capability))
 }
 
 export const advertisesResumeSession = (initialized: InitializeResult | undefined): boolean => {
   const caps = asRecord(initialized?.agentCapabilities)
   if (caps === undefined) return false
-  return hasResumeCapability(caps.session) || hasResumeCapability(caps.sessionCapabilities)
+  return hasSessionCapability(caps.session, "resume") || hasSessionCapability(caps.sessionCapabilities, "resume")
+}
+
+export const advertisesForkSession = (initialized: InitializeResult | undefined): boolean => {
+  const caps = asRecord(initialized?.agentCapabilities)
+  if (caps === undefined) return false
+  return hasSessionCapability(caps.session, "fork") || hasSessionCapability(caps.sessionCapabilities, "fork")
+}
+
+export const systemPromptModeFor = (initialized: InitializeResult | undefined): "append" | "override" | undefined => {
+  const capability = systemPromptCapabilityOf(initialized?.agentCapabilities)
+  if (!capability.append) return undefined
+  return capability.override ? "override" : "append"
 }
 
 export type V1TurnObservation = Omit<PromptOutcome, "stopReason"> & {
   readonly rawStopReason?: string
 }
 
-export type V1CanonicalClient = ObservedSessionClient<V1SessionInput, LoadSessionResult, V1TurnObservation> & {
+export type V1CanonicalClient = Omit<
+  ObservedSessionClient<V1SessionInput, LoadSessionResult, V1TurnObservation>,
+  "setConfigOption"
+> & {
+  readonly setConfigOption: (
+    request: Parameters<ObservedSessionClient<V1SessionInput, LoadSessionResult, V1TurnObservation>["setConfigOption"]>[0],
+    context?: V1ConfigWriteContext,
+  ) => ReturnType<ObservedSessionClient<V1SessionInput, LoadSessionResult, V1TurnObservation>["setConfigOption"]>
+  readonly forkSession?: (
+    request: {
+      readonly sessionId: string
+      readonly cwd: string
+      readonly mcpServers?: readonly McpServerEntry[]
+      readonly systemPrompt?: string
+      readonly systemPromptMode?: "append" | "override"
+    },
+    input?: V1SessionInput,
+  ) => Promise<{
+    readonly sessionId: string
+    readonly observation: LoadSessionResult
+    readonly configOptions?: readonly CanonicalConfigOption[]
+  }>
   readonly compactSession?: (sessionId: string, signal?: AbortSignal) => Promise<unknown>
   readonly clearToolCallFacts?: (sessionId: string) => void
 }
@@ -98,63 +181,135 @@ const settlementOf = ({ stopReason, ...observation }: PromptOutcome): V1Settleme
   }
 }
 
-const mergeSessionMeta = (
-  base: AcpJsonObject | undefined,
-  override: AcpJsonObject | undefined,
-): AcpJsonObject | undefined => {
-  if (base === undefined) return override
-  if (override === undefined) return base
-  return { ...base, ...override }
-}
-
-const sessionCallMeta = (
-  systemPrompt: string | undefined,
-  explicitMeta: AcpJsonObject | undefined,
-  systemPromptMeta: ((prompt: string) => AcpJsonObject) | undefined,
-): AcpJsonObject | undefined => {
-  const promptMeta = systemPrompt !== undefined && systemPrompt.length > 0 && systemPromptMeta !== undefined
-    ? systemPromptMeta(systemPrompt)
-    : undefined
-  return mergeSessionMeta(promptMeta, explicitMeta)
-}
-
 export const createV1CanonicalClient = (
-  engine: HarnessEngine & {
-    readonly resumeSession?: HarnessEngine["loadSession"]
-    readonly setBooleanConfigOption?: (sessionId: string, configId: string, value: boolean) => Promise<unknown>
-  },
+  engine: SignalCapableV1Engine,
   harnessLabel: string,
   systemPromptMeta?: (systemPrompt: string) => AcpJsonObject,
+  sessionMcpMeta?: WireDialect["sessionMcpMeta"],
 ): V1CanonicalClient => {
   const flights = new Map<string, Flight>()
+  const delegatesLegacyModelWrites = engine.handlesLegacyModelWrites === true
+  const legacyModelSessions = new Map<string, { readonly model: ConfigOption; readonly others: ReadonlyArray<ConfigOption> }>()
   let closing = false
   let closePromise: Promise<void> | undefined
+  const topLevelSystemPrompt = (
+    text: string | undefined,
+    mode: "append" | "override" | undefined,
+  ): AcpSystemPromptInput | undefined => {
+    if (!text || systemPromptMeta !== undefined) return undefined
+    const caps = systemPromptCapabilityOf(engine.initialized?.agentCapabilities)
+    const chosen = mode ?? "append"
+    if (chosen === "override") {
+      if (!caps.append) throw new V2TransportError({ kind: "unsupported-method" })
+      if (!caps.override) throw new V2TransportError({ kind: "invalid-params" })
+    } else if (!caps.append) {
+      return undefined
+    }
+    return { mode: chosen, content: [{ type: "text", text }] }
+  }
   const assertOpen = (): void => {
     if (closing || !engine.alive) throw new V2TransportError({ kind: "connection-closed" })
   }
   const compact = engine.compact
   const clearFacts = engine.clearToolCallFacts
+  const fork = engine.forkSession
+  const recordLegacyModels = (sessionId: string, observation: LoadSessionResult): void => {
+    if (delegatesLegacyModelWrites) return
+    const options = observation.configOptions
+    if (observation.legacyModelFacet === true && options !== undefined) {
+      const model = options.find((opt) => opt.id === "model" || opt.category === "model")
+      if (model !== undefined) {
+        legacyModelSessions.set(sessionId, { model, others: options.filter((opt) => opt !== model) })
+        return
+      }
+    }
+    // A new attachment without model evidence supersedes stale local state.
+    legacyModelSessions.delete(sessionId)
+  }
+  const refreshLegacyModels = (sessionId: string, response: unknown): void => {
+    if (legacyModelSessions.get(sessionId) === undefined) return
+    const decoded = decodeConfigOptionsResponse(response, { mode: "resilient" })
+    if (decoded.kind !== "options" || hasAmbiguousDuplicateConfigOption(decoded)) return
+    if (decoded.configOptions.some((option) => option.id === "model" || option.category === "model")) {
+      legacyModelSessions.delete(sessionId)
+      return
+    }
+    const legacy = legacyModelSessions.get(sessionId)
+    if (legacy !== undefined) {
+      legacyModelSessions.set(sessionId, { model: legacy.model, others: decoded.configOptions })
+    }
+  }
+
+  const invokeFork = async (
+    sessionId: string,
+    cwd: string,
+    mcpServers: readonly McpServerEntry[] | undefined,
+    meta: AcpJsonObject | undefined,
+    signal: AbortSignal | undefined,
+    systemPrompt: AcpSystemPromptInput | undefined,
+  ): Promise<{
+    readonly sessionId: string
+    readonly observation: LoadSessionResult
+    readonly configOptions?: readonly CanonicalConfigOption[]
+  }> => {
+    if (typeof fork !== "function") throw new V2TransportError({ kind: "unsupported-method" })
+    const { sessionId: forkedId, ...observation } = await fork.call(engine, sessionId, cwd, mcpServers, meta, signal, systemPrompt)
+    recordLegacyModels(forkedId, observation)
+    const configOptions = configOptionsOf(observation)
+    return { sessionId: forkedId, observation, ...(configOptions === undefined ? {} : { configOptions }) }
+  }
 
   return {
     newSession: async (request, input) => {
       assertOpen()
+      input?.signal?.throwIfAborted()
       if (request.additionalDirectories?.length) throw new V2TransportError({ kind: "invalid-params" })
       const mcpServers = input?.mcpServers ?? request.mcpServers
-      const meta = sessionCallMeta(input?.systemPrompt ?? request.systemPrompt, input?.meta, systemPromptMeta)
-      const { sessionId, ...observation } = await engine.newSession(request.cwd, mcpServers, meta)
+      const promptText = input?.systemPrompt ?? request.systemPrompt
+      const meta = sessionCallMeta(promptText, mcpServers, input?.meta, systemPromptMeta, sessionMcpMeta)
+      const topLevelPrompt = topLevelSystemPrompt(promptText, input?.systemPromptMode)
+      if (input?.forkFromSessionId !== undefined) {
+        return invokeFork(input.forkFromSessionId, request.cwd, mcpServers, meta, input.signal, topLevelPrompt)
+      }
+      const { sessionId, ...observation } = await engine.newSession(request.cwd, mcpServers, meta, input?.signal, topLevelPrompt)
+      recordLegacyModels(sessionId, observation)
       const configOptions = configOptionsOf(observation)
       return { sessionId, observation, ...(configOptions === undefined ? {} : { configOptions }) }
     },
+    ...(typeof fork === "function"
+      ? {
+          forkSession: async (request, input) => {
+            assertOpen()
+            input?.signal?.throwIfAborted()
+            const mcpServers = input?.mcpServers ?? request.mcpServers
+            const promptText = input?.systemPrompt ?? request.systemPrompt
+            const meta = sessionCallMeta(promptText, mcpServers, input?.meta, systemPromptMeta, sessionMcpMeta)
+            return invokeFork(
+              request.sessionId,
+              request.cwd,
+              mcpServers,
+              meta,
+              input?.signal,
+              topLevelSystemPrompt(promptText, input?.systemPromptMode ?? request.systemPromptMode),
+            )
+          },
+        }
+      : {}),
     resumeSession: async (request, input) => {
       assertOpen()
+      input?.signal?.throwIfAborted()
       if (request.additionalDirectories?.length) throw new V2TransportError({ kind: "invalid-params" })
       const { params } = v1LoadSessionRequest(request)
       const mcpServers = input?.mcpServers ?? (params.mcpServers.length > 0 ? params.mcpServers : undefined)
-      const meta = sessionCallMeta(input?.systemPrompt ?? params.systemPrompt, input?.meta, systemPromptMeta)
+      const promptText = input?.systemPrompt ?? params.systemPrompt
+      const meta = sessionCallMeta(promptText, mcpServers, input?.meta, systemPromptMeta, sessionMcpMeta)
+      const topLevelPrompt = topLevelSystemPrompt(promptText, input?.systemPromptMode)
+      legacyModelSessions.delete(params.sessionId)
       const observation =
         input?.preferResume === true && engine.resumeSession !== undefined
-          ? await engine.resumeSession(params.sessionId, params.cwd, mcpServers, meta)
-          : await engine.loadSession(params.sessionId, params.cwd, mcpServers, meta)
+          ? await engine.resumeSession(params.sessionId, params.cwd, mcpServers, meta, input?.signal, topLevelPrompt)
+          : await engine.loadSession(params.sessionId, params.cwd, mcpServers, meta, input?.signal, topLevelPrompt)
+      recordLegacyModels(params.sessionId, observation)
       const configOptions = configOptionsOf(observation)
       return { observation, ...(configOptions === undefined ? {} : { configOptions }) }
     },
@@ -165,17 +320,30 @@ export const createV1CanonicalClient = (
       if (flights.get(sessionId)?.pending) throw new Error(`${harnessLabel} session ${sessionId} already has a prompt in flight`)
       const state = { pending: true, claimed: false }
       let trackedFlight: Flight
-      // Abort must evict synchronously: a peer that ignores session/cancel
-      // would otherwise wedge the flight until its prompt promise settles.
+      // Mark pending=false synchronously so a peer that ignores session/cancel
+      // cannot block a subsequent prompt on the same session, while letting an
+      // in-flight prompt()->settleTurn() caller on the current microtask turn
+      // still claim `flight.result` and enforce SESSION_CANCEL_SETTLE_MS.
+      let evictTimer: ReturnType<typeof setTimeout> | undefined
       const onAbort = (): void => {
         if (!state.pending) return
         state.pending = false
-        if (flights.get(sessionId) === trackedFlight) flights.delete(sessionId)
+        evictTimer = setTimeout(() => {
+          evictTimer = undefined
+          if (!state.claimed && flights.get(sessionId) === trackedFlight) flights.delete(sessionId)
+        }, 0)
+        if (typeof evictTimer === "object" && evictTimer !== null && "unref" in evictTimer && typeof evictTimer.unref === "function") {
+          evictTimer.unref()
+        }
       }
       const result = engine.prompt(sessionId, enginePrompt(prompt), signal)
         .then(settlementOf)
         .finally(() => {
           signal?.removeEventListener("abort", onAbort)
+          if (evictTimer !== undefined) {
+            clearTimeout(evictTimer)
+            evictTimer = undefined
+          }
           state.pending = false
           if ((state.claimed || signal?.aborted === true) && flights.get(sessionId) === trackedFlight) {
             flights.delete(sessionId)
@@ -212,14 +380,49 @@ export const createV1CanonicalClient = (
     cancelSession: (sessionId) => engine.cancel(sessionId),
     setConfigOption: async (request, context) => {
       assertOpen()
+      const rawSignal = context === undefined ? undefined : Reflect.get(context, "signal")
+      const signal = rawSignal instanceof AbortSignal ? rawSignal : undefined
+      signal?.throwIfAborted()
       const write = v1ConfigWrite(request)
-      const response = request.type === "boolean"
-        ? engine.setBooleanConfigOption !== undefined
-          ? await engine.setBooleanConfigOption(request.sessionId, request.configId, request.value)
-          : await engine.setConfigOption(request.sessionId, request.configId, request.value ? "true" : "false")
-        : write.method === "session/set_mode" && context?.route !== "option"
-          ? await engine.setMode(write.params.sessionId, write.params.modeId)
-          : await engine.setConfigOption(request.sessionId, request.configId, request.value)
+      let response: unknown
+      const legacyModel =
+        !delegatesLegacyModelWrites && request.type === "id" && request.configId === "model"
+          ? legacyModelSessions.get(request.sessionId)
+          : undefined
+      if (request.type === "id" && legacyModel !== undefined && typeof engine.setModel === "function") {
+        const raw = await engine.setModel(request.sessionId, request.value, signal)
+        let ack: { readonly options?: ReadonlyArray<ConfigOption> }
+        try {
+          ack = readLegacyWriteAck(raw, "session/set_model", harnessLabel)
+        } catch {
+          throw new V2TransportError({ kind: "protocol-error" })
+        }
+        const updatedModel: ConfigOption = { ...legacyModel.model, currentValue: request.value }
+        if (ack.options !== undefined) {
+          if (ack.options.some((option) => option.id === "model" || option.category === "model")) {
+            legacyModelSessions.delete(request.sessionId)
+            response = raw
+          } else {
+            legacyModelSessions.set(request.sessionId, { model: updatedModel, others: ack.options })
+            const rawRec = asRecord(raw)
+            response = rawRec === undefined
+              ? { configOptions: [updatedModel, ...ack.options] }
+              : { ...rawRec, configOptions: [updatedModel, ...ack.options] }
+          }
+        } else {
+          legacyModelSessions.set(request.sessionId, { model: updatedModel, others: legacyModel.others })
+          response = { configOptions: [updatedModel, ...legacyModel.others] }
+        }
+      } else {
+        response = request.type === "boolean"
+          ? engine.setBooleanConfigOption !== undefined
+            ? await engine.setBooleanConfigOption(request.sessionId, request.configId, request.value, signal)
+            : await engine.setConfigOption(request.sessionId, request.configId, request.value, signal)
+          : write.method === "session/set_mode" && context?.route !== "option"
+            ? await engine.setMode(write.params.sessionId, write.params.modeId, signal)
+            : await engine.setConfigOption(request.sessionId, request.configId, request.value, signal)
+        refreshLegacyModels(request.sessionId, response)
+      }
       context?.observe?.(response)
       return typeof response === "object" && response !== null && "configOptions" in response
         ? v1ConfigOptionsToCanonical(response.configOptions).options
@@ -237,13 +440,10 @@ export const createV1CanonicalClient = (
           },
         }
       : {}),
-    ...(typeof clearFacts === "function"
-      ? {
-          clearToolCallFacts: (sessionId: string) => {
-            clearFacts.call(engine, sessionId)
-          },
-        }
-      : {}),
+    clearToolCallFacts: (sessionId: string) => {
+      legacyModelSessions.delete(sessionId)
+      clearFacts?.call(engine, sessionId)
+    },
     close: () => {
       closing = true
       closePromise ??= (async () => {
@@ -255,6 +455,7 @@ export const createV1CanonicalClient = (
           throw cause
         } finally {
           flights.clear()
+          legacyModelSessions.clear()
         }
       })()
       return closePromise
@@ -264,10 +465,11 @@ export const createV1CanonicalClient = (
 
 export const wrapV1HarnessEngine = (
   harnessLabel: string,
-  engine: HarnessEngine & Partial<Pick<Acp, "acpBinaryProvenance" | "clientCapabilities" | "initialized" | "resumeSession" | "setBooleanConfigOption">>,
+  engine: SignalCapableV1Engine & Partial<Pick<Acp, "acpBinaryProvenance" | "clientCapabilities" | "initialized">>,
   systemPromptMeta?: (systemPrompt: string) => AcpJsonObject,
+  sessionMcpMeta?: WireDialect["sessionMcpMeta"],
 ): V1CanonicalSession => {
-  const client = createV1CanonicalClient(engine, harnessLabel, systemPromptMeta)
+  const client = createV1CanonicalClient(engine, harnessLabel, systemPromptMeta, sessionMcpMeta)
   return {
     client,
     get alive() { return engine.alive },
@@ -286,4 +488,6 @@ export const openV1HarnessSession = async (
   prepare: (input: EngineLaunchInput) => PreparedEngineLaunch,
   prepared?: PreparedEngineLaunch,
   systemPromptMeta?: (systemPrompt: string) => AcpJsonObject,
-): Promise<V1CanonicalSession> => wrapV1HarnessEngine(harnessLabel, await (prepared ?? prepare(input)).spawn(), systemPromptMeta)
+  sessionMcpMeta?: WireDialect["sessionMcpMeta"],
+): Promise<V1CanonicalSession> =>
+  wrapV1HarnessEngine(harnessLabel, await (prepared ?? prepare(input)).spawn(), systemPromptMeta, sessionMcpMeta)

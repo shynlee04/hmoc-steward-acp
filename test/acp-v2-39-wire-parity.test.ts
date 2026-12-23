@@ -307,7 +307,6 @@ describe("ACP-V2-39: 5-harness wire parity, permission gating, zero-prompt disco
         FAKE_ACP_SCENARIO: "permissions",
         FAKE_ACP_DIALECT: profile.id,
         FAKE_ACP_CONFIG: cfgPath,
-        FAKE_ACP_NATIVE_POLICY: "1",
         FAKE_ACP_LOG: wireLog,
         FAKE_ACP_EFFECT: effectFile,
         FAKE_ACP_DISABLE_BRIDGE_AUTO: "1",

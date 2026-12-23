@@ -1,11 +1,11 @@
 ---
 name: hmoc-steward-acp-onboarding
-description: Install, verify, configure, and troubleshoot hmoc-steward-acp@0.8.1 in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
+description: Install, verify, configure, and troubleshoot hmoc-steward-acp@0.9.0 in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
 ---
 
 # hmoc-steward-acp onboarding
 
-Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp@0.8.1` inside OpenCode V2 across macOS, Linux, WSL, and Windows.
+Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp@0.9.0` inside OpenCode V2 across macOS, Linux, WSL, and Windows.
 
 ## 1. Check prerequisites first (read-only)
 
@@ -22,6 +22,10 @@ npx hmoc-steward-acp --diagnostics
 npx hmoc-steward-acp --diagnostics --json
 ```
 
+Inside an active OpenCode session where the plugin is loaded, two strictly read-only, zero-mutation diagnostic surfaces are also available (zero file/config writes, zero login spawns, zero external prompts):
+- **`hmoc_steward_doctor` tool:** Preferred when you need the full secret- and home-path-redacted JSON report immediately (pass `{}` for all active harnesses or `{ "harness": "<id>" }` for one).
+- **`/acp-doctor [harness]` command:** Emits a bounded, redacted one-line summary (`description`) and queues the full redacted Markdown report into synthetic session context with `resume: false`. It does **not** automatically wake the model and does not guarantee immediate display of the full report—the host UI may show only the one-line summary, and the full synthetic text is delayed until the next turn. Run `hmoc_steward_doctor` or `npx hmoc-steward-acp --diagnostics` whenever you need the full report right away.
+
 Interpret `--check` exit codes accurately:
 - `0`: OpenCode V2 (`>=2.1.4 <3`) and at least one active Harness executable resolved.
 - `1`: `opencode` is missing from `PATH` (and `~/.opencode/bin/opencode`) or is not a supported V2 release (V1 and V3 are unsupported). Ask the user to install or upgrade OpenCode V2 before continuing.
@@ -34,7 +38,7 @@ Ask the user whether they want a global or project-local installation:
 
 - **Global OpenCode install (recommended):**
   ```bash
-  opencode plugin add hmoc-steward-acp@0.8.1
+  opencode plugin add hmoc-steward-acp@0.9.0
   ```
   Or wire `~/.config/opencode/opencode.json` with the installer:
   ```bash
@@ -85,6 +89,7 @@ Only add `options.harnesses.<id>` when the user needs an explicit binary overrid
 
 Option rules:
 - Active keys inside `harnesses.<id>`: `bin`, `bridge` (`boolean | "same-provider" | "same-provider-auto"`, default `true`), and `runtimeVariant` (`"cli" | "language-server"` for `github-copilot`).
+- Top-level `granularDenyPolicy`: `"explicit-only"` (default: plain rejections are not auto-persisted) or `"persist-plain-reject"`. Declarative `opencode.json(c)` options take per-field precedence over UI-saved KV overrides.
 - `harnesses.claude` (maps to `harnesses["claude-acp"]`), `harnesses["grok-build"]`, and `harnesses.grok` (map to `harnesses.cursor`) emit a deprecation warning and map to their canonical IDs.
 - `harnesses.<id>.models` and unknown future non-retired keys log a warning and are ignored.
 - Known credential-shaped keys, retired keys (such as permission-bypass or model/thinking keys), and conflicting alias binary overrides refuse plugin load by name.
@@ -94,7 +99,7 @@ Option rules:
 After wiring `opencode.json`, instruct the user to reload OpenCode configuration (`opencode reload` or **Reload configuration**) and verify:
 
 - **TUI:** Run `/acp-harnesses` (aliases `/harnesses` and `/acp`).
-- **Desktop GUI:** Open **Settings** > **ACP Harnesses**.
+- **Desktop GUI:** Open **Settings** > **ACP Harnesses** (Psychoscript GUI requires OpenCode `>= 2.6.0`; server and TUI support `>=2.1.4 <3`).
 - **Sign-in per Harness:**
   - `devin`: `devin auth login` or `WINDSURF_API_KEY`
   - `antigravity`: `agy` sign-in, ACP `authenticate`, `GEMINI_API_KEY`, or `/connect`
@@ -106,11 +111,14 @@ If the user is testing with the free `opencode/big-pickle` model, warn them expl
 
 ## 5. Troubleshoot common issues
 
-- **Provider lists only `nd-delegate`:** If labeled **Auto / Account default** (such as Free GitHub Copilot `1.0.125`), the account is signed in and ready to use. Otherwise verify vendor sign-in, verify the executable resolves, and confirm `HMOC_STEWARD_STARTUP_DISCOVERY` is not `off`.
+- **Provider lists only `nd-delegate`:** When live concrete models are published, `nd-delegate` is deprecated from pickers while remaining resolvable for explicit refs. If labeled **Auto / Account default** (such as Free GitHub Copilot accounts), the account is signed in and ready to use. Otherwise verify vendor sign-in, verify the executable resolves, and confirm `HMOC_STEWARD_STARTUP_DISCOVERY` is not `off`.
+- **Upgrading from `<= 0.8.1`:** Plugin ID is now unified on `hmoc-steward-acp`. On-disk data (`provider-secrets.json`, `accounts/`, `antigravity-acp/`, `owned-processes/`) copies once automatically (missing files only, legacy directory left intact). Declarative `opencode.json(c)` options and `/connect` accounts carry over automatically; KV-only state (pre-`0.9.0` session bindings, cached catalogs, UI-only `/acp-harnesses` overrides, saved granular denies, and Steward-local KV account index entries) starts fresh under `hmoc-steward-acp`.
+- **`google-ai-plan` vs Antigravity ACP (`antigravity/*`):** OpenCode's built-in `google-ai-plan` provider is a separate zero-plugin Google AI Ultra option for Gemini models (run `/models` after `/connect` for its current list), while Steward's `antigravity/*` routes through your local Antigravity CLI or ACP server and publishes only the models that server advertises. Data-use and opt-out terms differ by provider and account type (consumer vs business, Workspace, or Google Cloud); check [Google AI Ultra vs Antigravity](https://github.com/shynlee04/hmoc-steward-acp/blob/main/docs/support.md#google-ai-ultra-vs-antigravity), [OpenCode Providers](https://opencode.ai/docs/providers/#google), the [official Antigravity CLI README](https://github.com/google-antigravity/antigravity-cli/blob/main/README.md), and [Antigravity CLI Terms of Service & Data Use](https://github.com/google-antigravity/antigravity-cli/blob/main/README.md#terms-of-service--data-use) ([Legal & Privacy Links](https://github.com/google-antigravity/antigravity-cli/blob/main/README.md#legal--privacy-links)) before choosing.
+- **Canonical troubleshooting and doctor reference:** Link users to [Quick troubleshooting](https://github.com/shynlee04/hmoc-steward-acp/blob/main/docs/support.md#quick-troubleshooting) and [Diagnostics and doctor](https://github.com/shynlee04/hmoc-steward-acp/blob/main/docs/support.md#diagnostics-and-doctor) for full redacted diagnostics and recovery steps.
 - **`provider-collision` error:** Another plugin already registered that provider ID in the workspace. Only the colliding Harness is skipped while the other Harnesses stay active; disable the conflicting plugin or run `npx hmoc-steward-acp --diagnostics`.
 - **Permissions and `Allow always`:** OpenCode rules govern all foreign asks (including subagent approvals). Choosing **Allow always** saves exact single shell commands (no wildcards) and web origins (`https://host/*`) per project in OpenCode when OpenCode's save policy allows it.
 - **Explicit `bin` or env override fails:** Fix or remove the invalid override (`DEVIN_BIN`, `AGY_ACP_BIN`, `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `CURSOR_AGENT_BIN` / `GROK_AGENT_BIN`, `COPILOT_ACP_BIN`, or `harnesses.<id>.bin`), because explicit overrides never fall back.
-- **Disable without uninstalling:** Add the frozen plugin ID removal selector to `opencode.json`:
+- **Disable without uninstalling:** Add the plugin ID removal selector to `opencode.json` (the legacy alias `"-hivemind-steward-oc-devin"` remains supported with a deprecation warning):
   ```json
-  { "plugins": ["-hivemind-steward-oc-devin"] }
+  { "plugins": ["-hmoc-steward-acp"] }
   ```

@@ -10,21 +10,27 @@ import { createProductionUpdatePort } from "../src/delegation/provider-rpc"
 import { prepareProfileEngine } from "../src/engine-launch"
 import type { HarnessEngine } from "../src/engine-port"
 import {
+  RUNTIME_PROFILES,
   canonicalHarnessOptionId,
   claudeAcpProfile,
   cursorProfile,
   defaultRuntimeVariantFor,
-  deriveAskingPosture,
   githubCopilotProfile,
   isProprietaryClosedCli,
   supportsOpenSourceUpdate,
   type HarnessProfile,
 } from "../src/harness-profile"
 import {
+  authKindForHarness,
+  harnessUiDescriptor,
+  signInMethodTitleFor,
+  supportsFromSourceUi,
+} from "../src/harness-ui-descriptors"
+import { selectPermissionMode } from "../src/core/mode-policy"
+import {
   CANONICAL_HARNESS_ADAPTERS,
-  RUNTIME_PROFILES,
-  SESSION_OPENERS,
   canonicalSessionOpenerFor,
+  detachedChildWatcherFor,
 } from "../src/harnesses/registry"
 import { claudeAcpAdapter } from "../src/harnesses/claude-acp"
 import { cursorAdapter } from "../src/harnesses/cursor"
@@ -47,7 +53,7 @@ import {
   resolveOptionsRuntimeVariant,
 } from "../src/project-options"
 import { claudeAcpDialect, copilotDialect, cursorDialect } from "../src/wire-dialect"
-import { FAKE_BIN } from "./support/engine"
+import { FAKE_BIN, fakeEngineSpawn } from "./support/engine"
 import { simulatedNativeIds } from "./support/native-inputs"
 import { rootParentage } from "./support/parentage"
 import { hostStorage } from "./support/plugin-host"
@@ -98,24 +104,80 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
       "github-copilot",
     ])
     for (const profile of RUNTIME_PROFILES) {
-      expect(SESSION_OPENERS[profile.id]).toBeFunction()
       expect(canonicalSessionOpenerFor(profile.id, () => {
         throw new Error("unused")
       })).toBeFunction()
     }
     expect(RUNTIME_PROFILES.some((p) => p.id.includes("freebuff"))).toBe(false)
     expect(CANONICAL_HARNESS_ADAPTERS.some((a) => a.id.includes("freebuff"))).toBe(false)
-    expect(SESSION_OPENERS["freebuff"]).toBeUndefined()
+    expect(canonicalSessionOpenerFor("freebuff", () => {
+      throw new Error("unused")
+    })).toBeUndefined()
+  })
+
+  test("registry and UI descriptor lookup helpers reject inherited Object.prototype keys", () => {
+    const unusedPrepare = () => {
+      throw new Error("unused")
+    }
+    const watcherContext = {
+      accountDirFor: () => undefined,
+      extraArgsFor: () => undefined,
+    }
+    for (const key of ["toString", "constructor", "__proto__", "valueOf", "hasOwnProperty"]) {
+      expect(canonicalSessionOpenerFor(key, unusedPrepare)).toBeUndefined()
+      expect(detachedChildWatcherFor(key, watcherContext)).toBeUndefined()
+      const descriptor = harnessUiDescriptor(key)
+      expect(typeof descriptor).toBe("object")
+      expect(descriptor.harnessId).toBe(key)
+      expect(descriptor.glyph).toBe("▸")
+      expect(descriptor.defaultAuthKind).toBe("external")
+      expect(descriptor.defaultAuthMethod).toBe("external")
+      expect(descriptor.showFromSourceOption).toBe(false)
+      expect(descriptor.signInMethodTitle).toBe("Vendor CLI session")
+      expect(supportsFromSourceUi(key)).toBe(false)
+      expect(authKindForHarness(key, true)).toBe("oauth-browser")
+      expect(authKindForHarness(key, false)).toBe("external")
+      expect(signInMethodTitleFor({ harnessId: key, authKind: "oauth-browser" })).toBe("Vendor CLI OAuth")
+      expect(signInMethodTitleFor({ harnessId: key, authKind: "api-key" })).toBe("Harness API key")
+      expect(signInMethodTitleFor({ harnessId: key, authKind: "external" })).toBe("Vendor CLI session")
+      expect(signInMethodTitleFor({ harnessId: key, authKind: "oauth-personal" })).toBe("Vendor CLI session")
+    }
+  })
+
+  test('canonicalSessionOpenerFor("cursor", ...) uses cursorAdapter.displayName (Cursor / Grok Build)', async () => {
+    const cursorOpener = canonicalSessionOpenerFor("cursor", () => {
+      throw new Error("unused")
+    })
+    expect(cursorOpener).toBeFunction()
+    if (cursorOpener === undefined) throw new Error("missing cursor session opener")
+    const cwd = makeTempDir("cursor-label-")
+    const input = { cwd, events: {} }
+    const session = await cursorOpener(
+      input,
+      {
+        acpBinaryProvenance: { path: FAKE_BIN, version: null },
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        foreignCoverage: { channels: [], notes: [] },
+        spawn: () => fakeEngineSpawn({ dialect: "cursor" })(input),
+      },
+    )
+    try {
+      await expect(session.client.settleTurn("sess_cursor_label")).rejects.toThrow(
+        "Cursor / Grok Build session sess_cursor_label has no dispatched prompt to settle",
+      )
+    } finally {
+      await session.close()
+    }
   })
 
   test("claude-acp: pinned manifest, harnesses.claude & CLAUDE_CODE_ACP migration, Agent/Task correlation, cwd list scope, and compaction_update", async () => {
     const profile = RUNTIME_PROFILES.find((p) => p.id === "claude-acp")!
     expect(profile).toBe(claudeAcpProfile)
     expect(claudeAcpAdapter.id).toBe("claude-acp")
-    expect(profile.launch.acpVersion).toBe("0.117.1")
-    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.117.1"])
-    expect(profile.launch.argv("bunx")).toEqual(["bunx", "@agentclientprotocol/claude-agent-acp@0.117.1"])
-    expect(profile.copy.install).toContain("@agentclientprotocol/claude-agent-acp@0.117.1")
+    expect(profile.launch.acpVersion).toBe("0.118.1")
+    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.118.1"])
+    expect(profile.launch.argv("bunx")).toEqual(["bunx", "@agentclientprotocol/claude-agent-acp@0.118.1"])
+    expect(profile.copy.install).toContain("@agentclientprotocol/claude-agent-acp@0.118.1")
 
     // Legacy harnesses.claude option migrates to harnesses["claude-acp"] with deprecation warning,
     // and canonical harnesses["claude-acp"] wins regardless of object key order.
@@ -246,10 +308,23 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     expect(profile.askingMode).toBeUndefined()
     expect(profile.thinkingFacet).toBeUndefined()
     const postureFor = (edit: "allow" | "ask" | "deny") =>
-      deriveAskingPosture({ edit, askClasses: edit === "ask" ? ["edit"] : [], permissionMediationAvailable: true, profile })
-    expect(postureFor("allow")).toMatchObject({ kind: "mode", mode: "agent", regime: "delegated" })
-    expect(postureFor("deny")).toMatchObject({ kind: "mode", mode: "agent", regime: "delegated" })
-    expect(postureFor("ask")).toMatchObject({ kind: "mode", mode: "agent", regime: "asking" })
+      selectPermissionMode({
+        harness: profile.id,
+        metadata: profile.permissionMetadata,
+        delegatedMode: profile.delegatedMode,
+        delegatedModes: profile.delegatedModes,
+        planMode: profile.planMode,
+        planModes: profile.planModes,
+        intent: { posture: "resolved", agent: "build" },
+        admittedRestrictions: edit === "allow" ? new Map() : new Map([["edit", { hasDeny: edit === "deny", hasAsk: edit === "ask" }]]),
+        explicitRestrictions: edit === "allow" ? new Map() : new Map([["edit", { hasDeny: edit === "deny", hasAsk: edit === "ask" }]]),
+        editRule: edit,
+        permissionMediationAvailable: true,
+        planCapacityAvailable: true,
+      })
+    expect(postureFor("allow")).toMatchObject({ kind: "delegated", mode: "agent", regime: "delegated" })
+    expect(postureFor("deny")).toMatchObject({ kind: "delegated", mode: "agent", regime: "delegated" })
+    expect(postureFor("ask")).toMatchObject({ kind: "asking", mode: "agent", regime: "asking" })
 
     // Verified local binary resolves with sha256 artifact identity stamp.
     const dir = makeTempDir("cursor-bin-")
@@ -272,21 +347,21 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     const profile = RUNTIME_PROFILES.find((p) => p.id === "github-copilot")!
     expect(profile).toBe(githubCopilotProfile)
     expect(githubCopilotAdapter.id).toBe("github-copilot")
-    expect(profile.launch.acpVersion).toBe("1.0.125")
-    expect(profile.copy.install).toContain("@github/copilot@1.0.125")
-    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@github/copilot@1.0.125", "--acp"])
+    expect(profile.launch.acpVersion).toBe("1.0.129")
+    expect(profile.copy.install).toContain("@github/copilot@1.0.129")
+    expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@github/copilot@1.0.129", "--acp"])
     expect(profile.launch.variantCommand?.("cli")).toBe("copilot")
     expect(profile.launch.variantCommand?.("language-server")).toBe("copilot-language-server")
     expect(profile.launch.variantArgv?.("npx", "cli")).toEqual([
       "npx",
       "-y",
-      "@github/copilot@1.0.125",
+      "@github/copilot@1.0.129",
       "--acp",
     ])
     expect(profile.launch.variantArgv?.("npx", "language-server")).toEqual([
       "npx",
       "-y",
-      "@github/copilot-language-server@1.580.1",
+      "@github/copilot-language-server@1.582.0",
       "--acp",
     ])
     expect(profile.launch.homeFallback?.map((entry) => entry.relPath)).toEqual([
@@ -353,7 +428,7 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     expect(devinDialect.id).toBe("devin")
   })
 
-  test("supply-chain domain helpers and pinned v0.117.1 archives live in harness-profile", () => {
+  test("supply-chain domain helpers and pinned v0.118.1 archives live in harness-profile", () => {
     expect(canonicalHarnessOptionId("claude")).toBe("claude-acp")
     expect(canonicalHarnessOptionId("devin")).toBe("devin")
     expect(isProprietaryClosedCli("devin")).toBe(true)
@@ -382,7 +457,7 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
       "linux-x86_64-musl",
     ])
     for (const target of Object.values(archives ?? {})) {
-      expect(target.archive).toContain("/v0.117.1/")
+      expect(target.archive).toContain("/v0.118.1/")
       expect(target.sha256).toMatch(/^[0-9a-f]{64}$/)
     }
     expect(cursorProfile.supplyChain?.autoDownloadAllowed).toBe(false)
@@ -538,8 +613,8 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
       const finish = parts.find((p): p is Extract<LanguageModelV3StreamPart, { type: "finish" }> => p.type === "finish")
       expect(finish).toBeDefined()
       if (harnessId === "cursor") {
-        // ACP-V2-46: cumulative `usage_update.used` is context occupancy, not per-turn inputTokens.total.
-        expect(finish?.usage.inputTokens.total).toBeUndefined()
+        expect(finish?.usage.inputTokens.total).toBe(31700)
+        expect(finish?.usage.inputTokens.noCache).toBe(31700)
       } else {
         expect(finish?.usage.inputTokens.total).toBe(31638)
         expect(finish?.usage.outputTokens.total).toBe(40)

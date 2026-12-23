@@ -15,6 +15,9 @@ import type {
 
 export interface HarnessEngine {
   readonly alive: boolean
+  // Set when the engine itself owns legacy `models`-only model-write routing
+  // (e.g. Acp) so the v1 bridge never keeps a second legacy map.
+  readonly handlesLegacyModelWrites?: boolean
   newSession(cwd: string, mcpServers?: ReadonlyArray<McpServerEntry>, meta?: AcpJsonObject): Promise<NewSessionResult>
   loadSession(
     sessionId: string,
@@ -25,7 +28,8 @@ export interface HarnessEngine {
   prompt(sessionId: string, content: string | PromptContent[], signal?: AbortSignal): Promise<PromptOutcome>
   cancel(sessionId: string): Promise<void>
   setMode(sessionId: string, modeId: string): Promise<unknown>
-  setConfigOption(sessionId: string, configId: string, value: string): Promise<unknown>
+  setModel?(sessionId: string, modelId: string): Promise<unknown>
+  setConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<unknown>
   compact?(
     sessionId: string,
     options?: {

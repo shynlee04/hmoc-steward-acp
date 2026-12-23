@@ -1,6 +1,8 @@
 import type { HarnessProfile } from "./harness-profile"
 import type { SessionVendorCatalog } from "./wire-dialect"
 import {
+  catalogBinaryStampEqual,
+  catalogBinaryStampMatchesOneWay,
   catalogEvidenceRowInScope,
   catalogScopeJoinsCwd,
   evaluateCatalogEvidenceScope,
@@ -8,6 +10,7 @@ import {
   isCompleteCatalogObservationRow,
   parseCatalogEvidence,
   resolveCatalogContextLimit,
+  type CatalogBinaryStamp,
   type CatalogEvidence,
   type CatalogEvidenceObservation,
   type CatalogEvidenceScopeExpectation,
@@ -134,6 +137,29 @@ export const providerCatalogPublicationInput = (
   return { expected, evidence }
 }
 
+export interface ProviderCatalogLastKnownGood {
+  readonly evidence: CatalogEvidence
+  readonly acpBinary: CatalogBinaryStamp
+  readonly accountId?: string
+}
+
+export const lkgProviderCatalogEvidence = (
+  lkg: ProviderCatalogLastKnownGood | undefined,
+  scope: (CatalogScopeIdentity & { readonly cwd: string }) | undefined,
+): CatalogEvidence | undefined => {
+  if (lkg === undefined || scope === undefined || scope.acpBinary.path === null) return undefined
+  if (lkg.evidence.harness !== scope.harness) return undefined
+  const scopeBinary: CatalogBinaryStamp = {
+    path: scope.acpBinary.path,
+    version: scope.acpBinary.version,
+    ...(scope.acpBinary.identity === undefined ? {} : { identity: scope.acpBinary.identity }),
+    ...(scope.acpBinary.package === undefined ? {} : { package: scope.acpBinary.package }),
+  }
+  if (!catalogBinaryStampMatchesOneWay(lkg.acpBinary, scopeBinary)) return undefined
+  if ((lkg.accountId ?? "default") !== (scope.accountId ?? "default")) return undefined
+  return lkg.evidence
+}
+
 export interface ProjectedProviderModel {
   readonly id: string
   readonly providerID: string
@@ -159,6 +185,10 @@ export interface ProjectCatalogToProviderModelsResult {
   // model's effort evidence rides `variants`/`availableEffortVariants`.
   readonly models: Record<string, ProjectedProviderModel>
   readonly catalogSustainable: boolean
+  readonly sessionAuthRejected: boolean
+  // Models whose thinking facet was explicitly withdrawn (`thinking: { choices: [] }`)
+  // in the active scope so callers maintaining LKG effort caches drop them cleanly.
+  readonly explicitlyWithdrawnEfforts?: ReadonlyArray<string>
 }
 
 type PerModelEffortProfile = Pick<HarnessProfile, "id" | "effortVocabulary" | "dialect">
@@ -265,21 +295,43 @@ const deriveVendorEfforts = (
   return new Map([...derived].map(([modelId, efforts]) => [modelId, new Set(efforts)]))
 }
 
-const applyDirectEffortRow = (direct: Map<string, Set<string>>, row: CatalogEvidenceObservation): void => {
+const applyDirectEffortRow = (
+  direct: Map<string, Set<string>>,
+  row: CatalogEvidenceObservation,
+  explicitlyWithdrawn?: Set<string>,
+  knownGoodEfforts?: ReadonlyMap<string, ReadonlyArray<string>>,
+): void => {
   const complete = isCompleteCatalogObservationRow(row)
   const currentModel = row.model?.current
   if (currentModel === undefined) return
   if (row.thinking === undefined) {
-    if (complete) direct.set(currentModel, new Set())
+    if (complete) {
+      const existing = direct.get(currentModel)
+      // An unobserved `thinking` field on a complete row never wipes a model's
+      // previously witnessed non-empty effort set; only an explicit empty facet
+      // (`thinking: { choices: [] }`) or a model never witnessed with thinking
+      // records an effortless `[]` entry.
+      const hasKnownGood = (knownGoodEfforts?.get(currentModel)?.length ?? 0) > 0
+      if ((existing === undefined || existing.size === 0) && !hasKnownGood) {
+        direct.set(currentModel, new Set())
+      }
+    }
     return
   }
   const observedEfforts = new Set(observedEffortChoices(row))
   if (complete) {
     direct.set(currentModel, observedEfforts)
+    if (explicitlyWithdrawn !== undefined) {
+      if (observedEfforts.size === 0) explicitlyWithdrawn.add(currentModel)
+      else explicitlyWithdrawn.delete(currentModel)
+    }
   } else {
     const existing = direct.get(currentModel) ?? new Set<string>()
     for (const effort of observedEfforts) existing.add(effort)
     direct.set(currentModel, existing)
+    if (explicitlyWithdrawn !== undefined && observedEfforts.size > 0) {
+      explicitlyWithdrawn.delete(currentModel)
+    }
   }
 }
 
@@ -291,17 +343,24 @@ export const foldDirectPerModelEfforts = (
   return new Map([...direct].map(([modelId, efforts]) => [modelId, [...efforts]]))
 }
 
+interface FoldedPerModelEfforts {
+  readonly efforts: Map<string, ReadonlyArray<string>>
+  readonly explicitlyWithdrawn: ReadonlySet<string>
+}
+
 const foldPerModelEffortEvidence = (
   profile: PerModelEffortProfile,
   scopedRows: readonly CatalogEvidenceObservation[],
   catalogMetadata: CatalogMetadata | undefined,
-): Map<string, ReadonlyArray<string>> => {
+  knownGoodEfforts?: ReadonlyMap<string, ReadonlyArray<string>>,
+): FoldedPerModelEfforts => {
   const metadataByModel = new Map<string, ReadonlyArray<string>>()
   for (const row of catalogMetadata?.rows ?? []) {
     if (row.efforts !== undefined && row.efforts.length > 0) metadataByModel.set(row.key, [...row.efforts])
   }
   const directByModel = new Map<string, Set<string>>()
   const vendorByModel = new Map<string, Set<string>>()
+  const explicitlyWithdrawn = new Set<string>()
   for (const row of scopedRows) {
     const derived = deriveVendorEfforts(profile, row)
     const complete = isCompleteCatalogObservationRow(row)
@@ -311,13 +370,19 @@ const foldPerModelEffortEvidence = (
       // direct per-model observations proved on earlier turns.
       vendorByModel.clear()
       for (const [modelId, efforts] of derived) vendorByModel.set(modelId, efforts)
-      applyDirectEffortRow(directByModel, row)
+      applyDirectEffortRow(directByModel, row, explicitlyWithdrawn, knownGoodEfforts)
       continue
     }
     if (complete && vendorByModel.size > 0) {
       const explainedByEffortlessCurrent = currentModel !== undefined && !vendorByModel.has(currentModel)
+      const explicitEmptyThinking = row.thinking !== undefined && observedEffortChoices(row).length === 0
+      const unobservedOnWitnessed =
+        row.thinking === undefined &&
+        currentModel !== undefined &&
+        ((directByModel.get(currentModel)?.size ?? 0) > 0 || (knownGoodEfforts?.get(currentModel)?.length ?? 0) > 0)
       const effortDisappeared =
-        (row.thinking === undefined || observedEffortChoices(row).length === 0) && !explainedByEffortlessCurrent
+        (explicitEmptyThinking || (row.thinking === undefined && !unobservedOnWitnessed)) &&
+        !explainedByEffortlessCurrent
       if (row.vendorCatalog !== undefined || row.model === undefined || effortDisappeared) {
         vendorByModel.clear()
       } else {
@@ -327,10 +392,15 @@ const foldPerModelEffortEvidence = (
         }
       }
     }
-    applyDirectEffortRow(directByModel, row)
+    applyDirectEffortRow(directByModel, row, explicitlyWithdrawn, knownGoodEfforts)
   }
   const merged = new Map<string, ReadonlyArray<string>>()
-  const allKeys = new Set<string>([...metadataByModel.keys(), ...vendorByModel.keys(), ...directByModel.keys()])
+  const allKeys = new Set<string>([
+    ...metadataByModel.keys(),
+    ...vendorByModel.keys(),
+    ...directByModel.keys(),
+    ...(knownGoodEfforts?.keys() ?? []),
+  ])
   for (const modelId of allKeys) {
     const direct = directByModel.get(modelId)
     if (direct !== undefined) {
@@ -343,9 +413,16 @@ const foldPerModelEffortEvidence = (
       continue
     }
     const meta = metadataByModel.get(modelId)
-    if (meta !== undefined && meta.length > 0) merged.set(modelId, meta)
+    if (meta !== undefined && meta.length > 0) {
+      merged.set(modelId, meta)
+      continue
+    }
+    const lkg = knownGoodEfforts?.get(modelId)
+    if (!explicitlyWithdrawn.has(modelId) && lkg !== undefined && lkg.length > 0) {
+      merged.set(modelId, [...lkg])
+    }
   }
-  return merged
+  return { efforts: merged, explicitlyWithdrawn }
 }
 
 /**
@@ -371,6 +448,7 @@ export const projectCatalogToProviderModels = (
   options?: {
     readonly sentinelModelId?: string
     readonly operatorContextLimits?: Readonly<Record<string, number>>
+    readonly lastKnownGoodEfforts?: ReadonlyMap<string, ReadonlyArray<string>>
   },
 ): ProjectCatalogToProviderModelsResult => {
   const sentinelModelId = options?.sentinelModelId ?? profile.sentinelModel
@@ -444,6 +522,16 @@ export const projectCatalogToProviderModels = (
       : "status" in catalogEvidence
         ? catalogEvidence.status === "fresh" && catalogEvidence.sessionAuthVerified === true
         : (freshest.sessionAuthVerified ?? (hasCompleteRow ? false : catalogEvidence.sessionAuthVerified === true))
+  const sessionAuthRejected: boolean =
+    catalogEvidence === undefined
+      ? false
+      : "status" in catalogEvidence
+        ? catalogEvidence.status === "fresh" && catalogEvidence.sessionAuthVerified === false
+        : freshest.sessionAuthVerified === false ||
+          (freshest.sessionAuthVerified === undefined && !hasCompleteRow && catalogEvidence.sessionAuthVerified === false)
+  if (sessionAuthRejected) {
+    return { providerId, sentinelModelId, models, catalogSustainable: false, sessionAuthRejected: true }
+  }
   const thinkingAdvertised: readonly string[] | undefined =
     catalogEvidence === undefined
       ? undefined
@@ -475,9 +563,9 @@ export const projectCatalogToProviderModels = (
   if (effectiveModels.length === 0) {
     if (sessionAuthVerified) {
       models[sentinelModelId] = { ...sentinel, name: "Auto / Account default" }
-      return { providerId, sentinelModelId, models, catalogSustainable: true }
+      return { providerId, sentinelModelId, models, catalogSustainable: true, sessionAuthRejected: false }
     }
-    return { providerId, sentinelModelId, models, catalogSustainable: false }
+    return { providerId, sentinelModelId, models, catalogSustainable: false, sessionAuthRejected: false }
   }
   const sustainability = verifyHarnessCatalogSustainability({
     harness: profile.id,
@@ -497,16 +585,50 @@ export const projectCatalogToProviderModels = (
     },
   })
   if (!sustainability.sustainable) {
-    return { providerId, sentinelModelId, models, catalogSustainable: false }
+    return { providerId, sentinelModelId, models, catalogSustainable: false, sessionAuthRejected: false }
   }
 
   // Standard co-observation binds efforts only to the row's current model.
   // A proved Antigravity vendor carrier is stronger: it replaces the whole
   // per-model map, while later silent complete carriers preserve only
-  // advertised, standard-compatible entries.
-  const effortByModel = catalogEvidence !== undefined && !("status" in catalogEvidence) && profile.thinkingFacet !== false
-    ? foldPerModelEffortEvidence(profile, scopedRows, catalogMetadata)
-    : new Map<string, ReadonlyArray<string>>()
+  // advertised, standard-compatible entries. Under `provider-catalog`, stamped
+  // same-`(harness, acpBinary)` rows from prior epochs/accounts seed LKG
+  // carryover for advertised models whose thinking facet was not yet re-observed
+  // after a reload or stale-scope restamp.
+  let foldedEfforts: FoldedPerModelEfforts = {
+    efforts: new Map<string, ReadonlyArray<string>>(),
+    explicitlyWithdrawn: new Set<string>(),
+  }
+  if (catalogEvidence !== undefined && !("status" in catalogEvidence) && profile.thinkingFacet !== false) {
+    const combinedLkg = new Map<string, ReadonlyArray<string>>()
+    for (const [modelId, efforts] of options?.lastKnownGoodEfforts ?? []) {
+      if (efforts.length > 0) combinedLkg.set(modelId, [...efforts])
+    }
+    if (kind === "provider-catalog" && catalogEvidence.acpBinary !== undefined) {
+      const targetBinary = catalogEvidence.acpBinary
+      const sameBinaryRows = catalogEvidence.updates.filter(
+        (row) =>
+          row.harness === catalogEvidence.harness &&
+          row.acpBinary !== undefined &&
+          catalogBinaryStampEqual(row.acpBinary, targetBinary) &&
+          row.authEpoch !== undefined,
+      )
+      if (sameBinaryRows.length > scopedRows.length) {
+        const priorFold = foldPerModelEffortEvidence(profile, sameBinaryRows, undefined)
+        for (const withdrawn of priorFold.explicitlyWithdrawn) combinedLkg.delete(withdrawn)
+        for (const [modelId, efforts] of priorFold.efforts) {
+          if (efforts.length > 0) combinedLkg.set(modelId, efforts)
+        }
+      }
+    }
+    foldedEfforts = foldPerModelEffortEvidence(
+      profile,
+      scopedRows,
+      catalogMetadata,
+      combinedLkg.size > 0 ? combinedLkg : undefined,
+    )
+  }
+  const effortByModel = foldedEfforts.efforts
 
   // The human label for an observed row. A catalog-provided label always
   // wins; an unlabeled clean `<stem>-<tier>` carrier row derives its
@@ -587,7 +709,16 @@ export const projectCatalogToProviderModels = (
       }
     }
   }
-  return { providerId, sentinelModelId, models, catalogSustainable: true }
+  return {
+    providerId,
+    sentinelModelId,
+    models,
+    catalogSustainable: true,
+    sessionAuthRejected: false,
+    ...(foldedEfforts.explicitlyWithdrawn.size === 0
+      ? {}
+      : { explicitlyWithdrawnEfforts: [...foldedEfforts.explicitlyWithdrawn] }),
+  }
 }
 
 // --- Model selection resolution (MH-58, REQ-HARN-26) --------------------------

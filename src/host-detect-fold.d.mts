@@ -19,7 +19,22 @@ export type VersionDisagreement =
   | "detected-testedBaseline"
   | "declared-testedBaseline"
 
-export type VersionVerdict = "consistent" | "mismatch" | "unverified"
+export type VersionVerdict = "consistent" | "newer" | "mismatch" | "unverified"
+
+export interface OpenCodeHostVersionBounds {
+  readonly minVersion?: string
+  readonly maxMajorExclusive?: number
+}
+
+export interface OpenCodeHostVersionVerdict {
+  readonly detected: string | null
+  readonly supported: boolean
+  readonly status: "supported" | "unsupported"
+  readonly verdict: "consistent" | "newer" | "mismatch"
+  readonly range: string
+  readonly testedBaseline: string
+  readonly warning?: string
+}
 
 // A documented per-artifact version surface: an argv probe to run, or a
 // named reason no probe exists.
@@ -53,8 +68,12 @@ export interface HarnessAcpResolution {
   readonly envOverrideAliases?: readonly string[]
   readonly optionBin: string | null
   readonly defaultCommand: string | null
+  readonly acpSubcommand?: readonly string[]
+  readonly installPackage?: string
   readonly variantCommand?: string
+  readonly variantInstallPackage?: string
   readonly defaultRuntimeVariant?: "cli" | "language-server"
+  readonly signInLabel?: string
   readonly fallbackCommands?: readonly string[]
   readonly commands?: readonly string[]
   readonly configAliases?: readonly string[]
@@ -74,3 +93,10 @@ export function verdictOf(fields: {
   readonly declared: string | null
   readonly testedBaseline: string | null
 }): { readonly verdict: VersionVerdict; readonly disagreement?: readonly VersionDisagreement[] }
+
+export function classifyOpenCodeHostVersion(
+  raw: string,
+  bounds?: OpenCodeHostVersionBounds,
+): OpenCodeHostVersionVerdict
+
+export function formatMissingHarnessHint(harnessId: string, platform?: string, cmdLabel?: string): string

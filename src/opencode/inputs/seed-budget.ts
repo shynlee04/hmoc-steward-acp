@@ -1,6 +1,8 @@
 import { nativeDelivery, type NativeDeliveryRow, type SeedBudgetTrimSummary } from "./pairing"
 
 export const DEFAULT_FALLBACK_SEED_CHAR_BUDGET = 120_000
+const MAX_SCALED_SEED_CHAR_BUDGET = 400_000
+const CONTEXT_TOKEN_TO_SEED_CHAR_RATIO = 0.4
 
 const SEED_OMISSION_MARKER = "[... earlier transcript/tool output omitted to preserve latest prompt ...]"
 const TOOL_OUTPUT_TRIM_THRESHOLD = 512
@@ -13,6 +15,7 @@ export interface SeedContextBound {
 }
 
 export interface SeedBudgetInput {
+  readonly goalReminder?: string
   readonly head: readonly string[]
   readonly transcript: readonly NativeDeliveryRow[]
   readonly pending: readonly NativeDeliveryRow[]
@@ -38,7 +41,12 @@ export const resolveSeedCharBudget = (seedBound?: SeedContextBound): number => {
   if (seedBound === undefined || !Number.isFinite(seedBound.tokens) || seedBound.tokens <= 0) {
     return DEFAULT_FALLBACK_SEED_CHAR_BUDGET
   }
-  return Math.min(Math.floor(seedBound.tokens * 4), DEFAULT_FALLBACK_SEED_CHAR_BUDGET)
+  const modelChars = Math.floor(seedBound.tokens * 4)
+  const proportionalCap = Math.min(
+    MAX_SCALED_SEED_CHAR_BUDGET,
+    Math.max(DEFAULT_FALLBACK_SEED_CHAR_BUDGET, Math.floor(seedBound.tokens * CONTEXT_TOKEN_TO_SEED_CHAR_RATIO)),
+  )
+  return Math.min(modelChars, proportionalCap)
 }
 
 const trimOversizedToolBody = (body: string): { readonly text: string; readonly trimmed: boolean } => {
@@ -118,11 +126,12 @@ const partitionProtectedTail = (
 }
 
 export const applySeedBudget = (input: SeedBudgetInput): SeedBudgetResult => {
-  const render = (rows: readonly NativeDeliveryRow[]): string => {
+  const render = (rows: readonly NativeDeliveryRow[], goalReminder?: string): string => {
     const includeTranscript = !(input.omitEmptyTranscript === true && rows.length === 0)
     return [
       ...input.head,
       nativeDelivery({
+        ...(goalReminder === undefined ? {} : { goalReminder }),
         ...(includeTranscript ? { transcript: rows } : {}),
         pending: input.pending,
         ...(input.latest === undefined ? {} : { latest: input.latest }),
@@ -132,6 +141,10 @@ export const applySeedBudget = (input: SeedBudgetInput): SeedBudgetResult => {
     ].join("\n\n")
   }
 
+  if (input.goalReminder !== undefined) {
+    const reminded = render(input.transcript, input.goalReminder)
+    if (reminded.length <= input.maxChars) return { text: reminded, transcript: input.transcript }
+  }
   const fullText = render(input.transcript)
   if (fullText.length <= input.maxChars) {
     return { text: fullText, transcript: input.transcript }

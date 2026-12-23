@@ -3,13 +3,12 @@ import { asRecord } from "../../acp-session-catalog"
 import type { NativeForeignCoverage } from "../../core/permission-policy"
 import { resolveLiveEngineFsCoverage } from "../../engine-launch"
 import { startSessionMcpBridge } from "../mcp-bridge/server"
+import { OPENCODE_SUBAGENT_CANCEL_TOOL_NAME } from "../mcp-bridge/subagent-cancel-tool"
 import { OPENCODE_SUBAGENT_TOOL_NAME } from "../mcp-bridge/subagent-tool"
-import { OPENCODE_SUBAGENT_WAIT_TOOL_NAME } from "../mcp-bridge/subagent-wait-tool"
 import type { CanonicalHarnessSession, SessionMcpBridge } from "../provider-types"
 import { PENDING_SWITCH_PREFIX } from "./binding-format"
 import { bridgeContinuationNow, bridgeDepthAllowed, hasSameProviderCustomAgents, isBridgeEnabled } from "./bridge-grants"
 import { resolveAdmissionCoverage } from "./engine-policy"
-import { settleIdle } from "./lifecycle"
 import { resolveFsTakeoverEvidence, type ProviderRuntime } from "./state"
 
 const sessionAcceptsHttpMcp = (
@@ -112,11 +111,11 @@ const resolveBridgeForeignCoverage = (
   return runtime.options.foreignCoverage ?? { channels: [] }
 }
 
-// ADR-19B: return Steward's active per-session loopback bridge server name(s)
+// ADR-19B / ADR-021: return Steward's active per-session loopback bridge server name(s)
 // ONLY while the bridge is live-enabled and ONLY when the raw `mcpServer` and
-// `mcpTool` match Steward's exact bridge server and exposed tools
-// (`opencode_subagent`, `opencode_subagent_wait`) — preventing punctuation
-// normalization collisions on colliding ambient MCP servers.
+// `mcpTool` match Steward's exact bridge server and currently advertised tools
+// (`opencode_subagent`, plus `opencode_subagent_cancel` only when cancelSubagents is wired) —
+// keeping retired `opencode_subagent_wait` and colliding ambient MCP servers fail-closed.
 export const activeSessionMcpBridgeNames = (
   runtime: ProviderRuntime,
   sessionKeys: readonly (string | undefined)[],
@@ -124,7 +123,11 @@ export const activeSessionMcpBridgeNames = (
   mcpTool: string | undefined,
 ): readonly string[] => {
   if (!isBridgeEnabled(runtime.options.bridge)) return []
-  if (mcpTool !== OPENCODE_SUBAGENT_TOOL_NAME && mcpTool !== OPENCODE_SUBAGENT_WAIT_TOOL_NAME) {
+  const cancelExposed = runtime.options.subagentPort?.cancelSubagents !== undefined
+  const allowedTool =
+    mcpTool === OPENCODE_SUBAGENT_TOOL_NAME ||
+    (cancelExposed && mcpTool === OPENCODE_SUBAGENT_CANCEL_TOOL_NAME)
+  if (!allowedTool) {
     return []
   }
   const names = new Set<string>()
@@ -192,26 +195,20 @@ export const openRuntimeSessionMcpBridge = async (
   if (isClosedOrDeleted(runtime, input.parentSessionID, input.bridgeKey)) {
     return {}
   }
-  const mcpBridgeBudget = runtime.options.profile.mcpBridge
-  const bridge = await startSessionMcpBridge(
-    {
-      parentSessionID: input.parentSessionID,
-      cwd: runtime.options.cwd,
-      platform: runtime.crossOsEnv.platform,
-      harnessProviderID: runtime.options.profile.provider,
-      internalAgent: runtime.options.profile.internalAgent,
-      subagentPort: port,
-      resolveBridge: () => runtime.options.bridge,
-      readContinuation: (sessionID) => bridgeContinuationNow(runtime, sessionID),
-      checkDepthAllowed: (sessionID) => bridgeDepthAllowed(runtime, sessionID),
-      foreignCoverage: resolveBridgeForeignCoverage(runtime, session, input.accountId),
-      ...(mcpBridgeBudget?.waitSliceMs === undefined ? {} : { waitSliceMs: mcpBridgeBudget.waitSliceMs }),
-      ...(mcpBridgeBudget?.waitCeilingMs === undefined ? {} : { waitCeilingMs: mcpBridgeBudget.waitCeilingMs }),
-    },
-    {
-      onForegroundSettled: () => settleIdle(runtime),
-    },
-  )
+  const toolMeta = runtime.options.profile.mcpBridge?.toolMeta
+  const bridge = await startSessionMcpBridge({
+    parentSessionID: input.parentSessionID,
+    cwd: runtime.options.cwd,
+    platform: runtime.crossOsEnv.platform,
+    harnessProviderID: runtime.options.profile.provider,
+    internalAgent: runtime.options.profile.internalAgent,
+    subagentPort: port,
+    resolveBridge: () => runtime.options.bridge,
+    readContinuation: (sessionID) => bridgeContinuationNow(runtime, sessionID),
+    checkDepthAllowed: (sessionID) => bridgeDepthAllowed(runtime, sessionID),
+    foreignCoverage: resolveBridgeForeignCoverage(runtime, session, input.accountId),
+    ...(toolMeta === undefined ? {} : { toolMeta }),
+  })
   if (isClosedOrDeleted(runtime, input.parentSessionID, input.bridgeKey)) {
     await bridge.close().catch(() => {})
     return {}

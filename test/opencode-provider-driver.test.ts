@@ -10,7 +10,7 @@ import type { EngineLaunchInput, PreparedEngineLaunch } from "../src/engine-laun
 import type { HarnessEngine } from "../src/engine-port"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { createV1CanonicalClient } from "../src/harnesses/v1-session"
-import { devinProfile } from "../src/harness-profile"
+import { claudeAcpProfile, devinProfile } from "../src/harness-profile"
 import { NATIVE_CONSUMED_KEY } from "../src/opencode/native-inputs"
 import {
   admitOpenCodeHost,
@@ -137,11 +137,11 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
     expect(canonicalSessionOpenerFor("unknown", prepareEngine)).toBeUndefined()
   })
 
-  test("unrestricted Devin turn runs through openDevinSession with zero set_mode frames and pins harnessPolicy", async () => {
+  test("unrestricted Devin turn runs through canonical Devin session opener with zero set_mode frames and pins harnessPolicy", async () => {
     const dir = scratchDir()
     const logPath = join(dir, "wire.ndjson")
     const store = memoryStore()
-    const prepareEngine = prepareFake({ env: { FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits", FAKE_ACP_LOG: logPath } })
+    const prepareEngine = prepareFake({ env: { FAKE_ACP_INITIAL_MODE: "accept-edits", FAKE_ACP_LOG: logPath } })
     const openSession = canonicalSessionOpenerFor("devin", prepareEngine)
     const driver = createNativeDelegationDriver({
       profile: devinProfile,
@@ -180,7 +180,7 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
     const dir = scratchDir()
     const logPath = join(dir, "wire.ndjson")
     let spawns = 0
-    const basePrepare = prepareFake({ env: { FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_LOG: logPath } })
+    const basePrepare = prepareFake({ env: { FAKE_ACP_LOG: logPath } })
     const prepareEngine: NativePrepareEngine = (input) => {
       const prepared = basePrepare(input)
       return {
@@ -226,20 +226,23 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
     expect(() => readWire(corrupt)).toThrow(/malformed wire evidence/)
   })
 
-  test("explicit edit: ask writes askingMode 'normal' via canonical setConfigOption", async () => {
+  test("explicit edit: ask writes claude-acp askingMode 'default' via canonical config write", async () => {
     const dir = scratchDir()
     const logPath = join(dir, "wire.ndjson")
     const cfgPath = join(dir, "config.json")
     writeFileSync(cfgPath, JSON.stringify([
       {
         id: "mode",
-        name: "Session Mode",
+        name: "Mode",
         category: "mode",
         type: "select",
-        currentValue: "accept-edits",
+        currentValue: "acceptEdits",
         options: [
-          { value: "accept-edits", name: "Accept Edits" },
-          { value: "normal", name: "Normal" },
+          { value: "default", name: "Manual" },
+          { value: "acceptEdits", name: "Accept edits" },
+          { value: "plan", name: "Plan" },
+          { value: "auto", name: "Auto" },
+          { value: "bypassPermissions", name: "Bypass permissions" },
         ],
       },
       {
@@ -247,12 +250,53 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
         name: "Model",
         category: "model",
         type: "select",
-        currentValue: "swe-2-high",
-        options: [{ value: "swe-2-high", name: "SWE-2" }],
+        currentValue: "default",
+        options: [{ value: "default", name: "Default" }],
       },
     ]))
     const prepareEngine = prepareFake(
-      { env: { FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_CONFIG: cfgPath, FAKE_ACP_LOG: logPath } },
+      { env: { FAKE_ACP_NO_MODES: "1", FAKE_ACP_CONFIG: cfgPath, FAKE_ACP_LOG: logPath } },
+      [{ id: "client-fs", actions: ["edit"], askMediation: "host-owned", evidence: "fs/write_text_file" }],
+    )
+    const driver = createNativeDelegationDriver({
+      profile: claudeAcpProfile,
+      cwd,
+      storage: memoryStore(),
+      foreignCoverage: {
+        channels: [{ id: "client-fs", actions: ["edit"], askMediation: "host-owned", evidence: "fs/write_text_file" }],
+        notes: [],
+      },
+      spawnEngine: (input) => prepareEngine(input).spawn(),
+      roleScope: async () => ({
+        kind: "resolved",
+        agent: "claude-acp-delegate",
+        rules: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "edit", resource: "*", effect: "ask" },
+        ],
+      }),
+      sessionParentage: verifiedChildParentage(PARENT),
+    })
+    drivers.push(driver)
+
+    const stamp = simulatedNativeIds("claude-acp")
+    const prompt = [userMsg("ask edit turn")]
+    const result = await driver.doStream(stamp.call({ prompt, headers: headersFor(CHILD) }))
+    const parts = await collect(result.stream)
+    expect(parts.some((part) => part.type === "error")).toBe(false)
+    const modeWrites = sentParams(logPath, "session/set_config_option").filter((params) => params["configId"] === "mode")
+    const modeSwitches = sentParams(logPath, "session/set_mode").map((params) => params["modeId"])
+    expect({ configWrites: modeWrites.map((params) => params["value"]), modeSwitches }).toEqual({
+      configWrites: ["default"],
+      modeSwitches: [],
+    })
+  })
+
+  test("explicit edit: ask on Devin refuses fail-closed before any mode write or prompt", async () => {
+    const dir = scratchDir()
+    const logPath = join(dir, "wire.ndjson")
+    const prepareEngine = prepareFake(
+      { env: { FAKE_ACP_LOG: logPath } },
       [{ id: "client-fs", actions: ["edit"], askMediation: "host-owned", evidence: "fs/write_text_file" }],
     )
     const driver = createNativeDelegationDriver({
@@ -263,7 +307,6 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
         channels: [{ id: "client-fs", actions: ["edit"], askMediation: "host-owned", evidence: "fs/write_text_file" }],
         notes: [],
       },
-      openSession: canonicalSessionOpenerFor("devin", prepareEngine),
       spawnEngine: (input) => prepareEngine(input).spawn(),
       roleScope: async () => ({
         kind: "resolved",
@@ -278,14 +321,15 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
     drivers.push(driver)
 
     const stamp = simulatedNativeIds("devin")
-    const prompt = [userMsg("ask edit turn")]
-    const result = await driver.doStream(stamp.call({ prompt, headers: headersFor(CHILD) }))
+    const result = await driver.doStream(stamp.call({ prompt: [userMsg("ask edit turn")], headers: headersFor(CHILD) }))
     const parts = await collect(result.stream)
-    expect(parts.some((part) => part.type === "error")).toBe(false)
-    expect(sentParams(logPath, "session/set_mode").map((params) => params["modeId"])).toEqual(["normal"])
+    const errors = parts.flatMap((part) => (part.type === "error" ? [part.error instanceof Error ? part.error.message : String(part.error)] : []))
+    expect(errors.join("\n")).toContain("devin-acp-lacks-edit-asking-mode")
+    expect(errors.join("\n")).toContain("accept-edits, smart, plan, or read-only ask")
+    expect(existsSync(logPath)).toBe(false)
   })
 
-  test("model and effort selection plus session/load continuation work through openDevinSession", async () => {
+  test("model and effort selection plus session/load continuation work through canonical Devin session opener", async () => {
     const dir = scratchDir()
     const logPath = join(dir, "wire.ndjson")
     const persistedCfg = join(dir, "persisted-config.json")
@@ -331,7 +375,6 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
     const makeDriver = (configFile?: string) => {
       const prepareEngine = prepareFake({
         env: {
-          FAKE_ACP_NATIVE_POLICY: "1",
           FAKE_ACP_LOG: logPath,
           ...(configFile === undefined ? {} : { FAKE_ACP_CONFIG: configFile }),
         },

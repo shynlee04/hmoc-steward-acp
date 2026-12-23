@@ -324,7 +324,7 @@ const makePackageBin = (opts: { readonly version?: string; readonly fileRel?: st
   chmodSync(binPath, 0o755)
   writeFileSync(join(root, "package.json"), JSON.stringify({
     name: "@agentclientprotocol/claude-agent-acp",
-    version: opts.version ?? "0.117.1",
+    version: opts.version ?? "0.118.1",
     bin: { "claude-agent-acp": opts.binRel ?? fileRel },
   }))
   return realPathOf(binPath)
@@ -345,7 +345,7 @@ describe("ACP-V2-44: claude-acp client-fs certification requires genuine package
 
     const versionOnly = makeBin("my-claude-bin")
     expect(
-      buildProductionFsTakeoverEvidence(claudeAcpProfile, provenanceFor(versionOnly, { version: "0.117.1" }), true),
+      buildProductionFsTakeoverEvidence(claudeAcpProfile, provenanceFor(versionOnly, { version: "0.118.1" }), true),
     ).toBeUndefined()
 
     const genuine = makePackageBin()
@@ -370,7 +370,7 @@ describe("ACP-V2-44: claude-acp client-fs certification requires genuine package
     expect(
       buildProductionFsTakeoverEvidence(
         claudeAcpProfile,
-        provenanceFor(packaged, { version: "0.117.1", package: "@agentclientprotocol/claude-agent-acp@0.117.1" }),
+        provenanceFor(packaged, { version: "0.118.1", package: "@agentclientprotocol/claude-agent-acp@0.118.1" }),
         true,
       ),
     ).toMatchObject({ harness: "claude-acp" })
@@ -379,7 +379,7 @@ describe("ACP-V2-44: claude-acp client-fs certification requires genuine package
     expect(
       buildProductionFsTakeoverEvidence(
         claudeAcpProfile,
-        provenanceFor(wrongScope, { version: "0.117.1", package: "@evil/claude-agent-acp@0.117.1" }),
+        provenanceFor(wrongScope, { version: "0.118.1", package: "@evil/claude-agent-acp@0.118.1" }),
         true,
       ),
     ).toBeUndefined()
@@ -388,7 +388,7 @@ describe("ACP-V2-44: claude-acp client-fs certification requires genuine package
     expect(
       buildProductionFsTakeoverEvidence(
         claudeAcpProfile,
-        provenanceFor(prerelease, { version: "0.117.1-beta.1", package: "@agentclientprotocol/claude-agent-acp@0.117.1-beta.1" }),
+        provenanceFor(prerelease, { version: "0.118.1-beta.1", package: "@agentclientprotocol/claude-agent-acp@0.118.1-beta.1" }),
         true,
       ),
     ).toBeUndefined()
@@ -409,9 +409,14 @@ describe("ACP-V2-44: profile and dialect structural hygiene", () => {
 
     const config = await import("../src/core/harness-permission-config")
     expect(typeof config.permissionModesFor).toBe("function")
-    expect(config.permissionModesFor("antigravity")).toEqual({
+    expect(antigravityProfile.permissionMetadata).toBeDefined()
+    expect(config.permissionModesFor(antigravityProfile.permissionMetadata!)).toEqual({
+      permissionMetadata: antigravityProfile.permissionMetadata!,
+      delegatedMode: "default",
       delegatedModes: ["default"],
+      planMode: "plan",
       planModes: ["plan"],
+      askingMode: "default",
       askingModes: ["default"],
     })
   })

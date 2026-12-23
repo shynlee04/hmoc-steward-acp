@@ -55,9 +55,11 @@ export const detectForeignCompactionCapability = (
   const client: CompactCapableClient | undefined = slotSession?.client
   const caps = asPlainRecord(slotSession?.capabilities?.initialized?.agentCapabilities)
   const sessionCaps = caps !== undefined ? asPlainRecord(caps["sessionCapabilities"]) : undefined
+  const sessionObj = caps !== undefined ? asPlainRecord(caps["session"]) : undefined
   const nativeAdvertised =
     caps?.["compaction"] === true || isPlainRecord(caps?.["compaction"]) ||
-    sessionCaps?.["compaction"] === true || isPlainRecord(sessionCaps?.["compaction"])
+    sessionCaps?.["compaction"] === true || isPlainRecord(sessionCaps?.["compaction"]) ||
+    sessionObj?.["compaction"] === true || isPlainRecord(sessionObj?.["compaction"])
   if (nativeAdvertised && typeof client?.compactSession === "function") return { kind: "acp-native" }
   if (mapHas(runtime.foreignCommands, foreignSessionID, accountId, scoped)) {
     const compact = (mapGet(runtime.foreignCommands, foreignSessionID, accountId, scoped) ?? []).find(
@@ -455,11 +457,14 @@ export const runSyncedCompaction = async (
         }
         const usage = projectTurnUsage(meta, undefined, update)
         cost = decodeUsageCost(usage.raw?.cost)
-        tokens = {
-          input: usage.inputTokens.noCache ?? usage.inputTokens.total ?? 0,
-          output: usage.outputTokens.text ?? 0,
-          reasoning: usage.outputTokens.reasoning ?? 0,
-          cache: { read: usage.inputTokens.cacheRead ?? 0, write: usage.inputTokens.cacheWrite ?? 0 },
+        const { inputTokens: inp, outputTokens: out } = usage
+        if ([inp.noCache, inp.total, inp.cacheRead, inp.cacheWrite, out.total, out.text, out.reasoning].some((n) => n !== undefined)) {
+          tokens = {
+            input: inp.noCache ?? inp.total ?? 0,
+            output: out.text ?? out.total ?? 0,
+            reasoning: out.reasoning ?? 0,
+            cache: { read: inp.cacheRead ?? 0, write: inp.cacheWrite ?? 0 },
+          }
         }
       }
       journal(runtime, { event: "compaction-synced", session: input.sessionID, foreignSession: foreignSessionID, capability: capability.kind })

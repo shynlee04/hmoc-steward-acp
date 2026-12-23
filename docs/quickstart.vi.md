@@ -1,13 +1,13 @@
 # Hướng dẫn bắt đầu nhanh (Quickstart)
 
 > [!NOTE]
-> English is canonical ([quickstart.md](./quickstart.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.8.1`.
+> English is canonical ([quickstart.md](./quickstart.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.9.0`.
 
 Hướng dẫn này đưa bạn từ bản cài OpenCode V2 đến lượt chạy đầu tiên với `hmoc-steward-acp`: kiểm tra điều kiện tiên quyết, cài plugin, chọn model dưới `devin`, `antigravity`, `claude-acp`, `cursor`, hoặc `github-copilot-acp`, và giao tác vụ đầu tiên.
 
 ## 1. Kiểm tra điều kiện tiên quyết theo từng Harness
 
-Bạn cần OpenCode V2 trên `PATH` (hoặc `~/.opencode/bin/opencode`) trong khoảng `@opencode/plugin` `>=2.1.4 <3` (baseline `2.5.1`). OpenCode V1 không thể nạp plugin này. Chạy `npx hmoc-steward-acp --check` để kiểm tra OpenCode V2 và các tệp thực thi Harness mà không ghi thay đổi nào, hoặc chạy `npx hmoc-steward-acp --diagnostics` để xem báo cáo môi trường đã ẩn bí mật.
+Bạn cần OpenCode V2 trên `PATH` (hoặc `~/.opencode/bin/opencode`) trong khoảng `@opencode/plugin` `>=2.1.4 <3` (baseline đã kiểm chứng `2.6.7`; plugin Desktop/Web GUI Psychoscript yêu cầu OpenCode `>= 2.6.0`). OpenCode V1 không thể nạp plugin này. Chạy `npx hmoc-steward-acp --check` để kiểm tra OpenCode V2 và các tệp thực thi Harness mà không ghi thay đổi nào, hoặc chạy `npx hmoc-steward-acp --diagnostics` để xem báo cáo môi trường đã ẩn bí mật.
 
 Bạn có thể sử dụng bất kỳ tập con nào trong năm Harness hoạt động trên macOS, Linux, WSL và Windows:
 
@@ -15,9 +15,9 @@ Bạn có thể sử dụng bất kỳ tập con nào trong năm Harness hoạt 
 |---|---|---|---|
 | **Devin** | `devin` | `harnesses.devin.bin`, `DEVIN_BIN`, rồi `devin` trên `PATH` hoặc vị trí cài chuẩn (`devin acp`) | `devin auth login` hoặc `WINDSURF_API_KEY` theo Harness |
 | **Antigravity** | `antigravity` | `AGY_ACP_BIN`, `harnesses.antigravity.bin`, `agy` trên `PATH` hoặc vị trí chuẩn (`agy acp`), rồi bản dự phòng `agy_acp_server.par` (macOS) hoặc `agy_acp_server.exe` (Windows) `1.4.3` đã kiểm chứng khi thiếu `agy` (trên Linux không tự dự phòng bản quản lý; hãy cài `agy` hoặc đặt `AGY_ACP_BIN` / `harnesses.antigravity.bin`) | Đăng nhập Antigravity CLI, ACP `authenticate`, `GEMINI_API_KEY`, hoặc `/connect` |
-| **Claude Agent ACP** | `claude-acp` | `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `harnesses["claude-acp"].bin`, `claude-agent-acp` trên `PATH` hoặc `~/.local/bin/claude-agent-acp`, hoặc `npx -y @agentclientprotocol/claude-agent-acp@0.117.1` | `claude auth login` hoặc `ANTHROPIC_API_KEY` theo Harness |
+| **Claude Agent ACP** | `claude-acp` | `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `harnesses["claude-acp"].bin`, `claude-agent-acp` trên `PATH` hoặc `~/.local/bin/claude-agent-acp`, hoặc `npx -y @agentclientprotocol/claude-agent-acp@0.118.1` | `claude auth login` hoặc `ANTHROPIC_API_KEY` theo Harness |
 | **Cursor / Grok Build** | `cursor` | `CURSOR_AGENT_BIN` / `GROK_AGENT_BIN`, `harnesses.cursor.bin` (alias `harnesses["grok-build"]` / `harnesses.grok`), rồi `cursor-agent`, `agent`, `grok`, hoặc `~/.grok/bin/agent-host` cục bộ (`2026.12.10` / Grok Build `2.x`, không tự tải gói chưa kiểm chứng) | `grok login`, `cursor-agent login`, hoặc `XAI_API_KEY` / `CURSOR_API_KEY` theo Harness |
-| **GitHub Copilot** | `github-copilot-acp` | `COPILOT_ACP_BIN`, `harnesses["github-copilot"].bin`, rồi `copilot --acp` cục bộ hoặc `npx` ghim phiên bản (`@github/copilot@1.0.125`, hoặc `@github/copilot-language-server@1.580.1` với `runtimeVariant: "language-server"`) | GitHub Copilot OAuth hoặc `COPILOT_GITHUB_TOKEN` / `GITHUB_TOKEN` theo Harness |
+| **GitHub Copilot** | `github-copilot-acp` | `COPILOT_ACP_BIN`, `harnesses["github-copilot"].bin`, rồi `copilot --acp` cục bộ hoặc `npx` ghim phiên bản (`@github/copilot@1.0.129`, hoặc `@github/copilot-language-server@1.582.0` với `runtimeVariant: "language-server"`) | GitHub Copilot OAuth hoặc `COPILOT_GITHUB_TOKEN` / `GITHUB_TOKEN` theo Harness |
 
 Ba quy tắc phân giải tệp thực thi:
 
@@ -25,12 +25,14 @@ Ba quy tắc phân giải tệp thực thi:
 - Trên macOS và Windows, `agy acp` luôn được ưu tiên hơn bản dự phòng `1.4.3` `agy_acp_server.{par,exe}` khi có `agy`.
 - Ghi đè tường minh phải trỏ tới tệp thực thi hợp lệ; nếu không phân giải được, plugin dừng với thông báo lỗi rõ ràng thay vì tự chuyển sang ứng viên khác.
 
+> **Chọn nhanh `google-ai-plan` tích hợp và `antigravity/*` của Steward:** Nếu bạn có gói Google AI Ultra hợp lệ, chỉ cần model Gemini và chấp nhận [Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services) của Google, bạn có thể dùng trực tiếp provider thử nghiệm `google-ai-plan` tích hợp trong OpenCode mà không cần cài plugin (xem [OpenCode Providers](https://opencode.ai/docs/providers/#google)). Cài `antigravity/*` của Steward khi bạn muốn chạy qua Antigravity CLI hoặc máy chủ ACP cục bộ và dùng danh mục model mà máy chủ đó quảng bá; tài khoản cá nhân của Antigravity CLI cho phép thu thập dữ liệu Interactions trừ khi bạn tắt trong cài đặt, còn điều khoản doanh nghiệp, Workspace và GCP áp dụng riêng. Xem bảng so sánh đầy đủ và tài liệu gốc tại [Google AI Ultra và Antigravity](./support.vi.md#google-ai-ultra-và-antigravity).
+
 ## 2. Cài đặt hmoc-steward-acp
 
-Tài liệu cho `0.8.1`. Cài đặt plugin toàn cục qua OpenCode:
+Tài liệu cho `0.9.0`. Cài đặt plugin toàn cục qua OpenCode:
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.8.1
+opencode plugin add hmoc-steward-acp@0.9.0
 ```
 
 Hoặc chạy trình cài đặt đi kèm để kiểm tra OpenCode V2 cùng các Harness, xuất chẩn đoán đã ẩn bí mật và tự động cấu hình `opencode.json`:
@@ -43,7 +45,7 @@ npx hmoc-steward-acp --diagnostics   # báo cáo môi trường & tương thích
 npx hmoc-steward-acp --force         # ghi opencode.json ngay cả khi chưa cài CLI Harness nào
 ```
 
-Để cài thủ công cho riêng một dự án, thêm `"hmoc-steward-acp@0.8.1"` vào mảng `plugins` trong `<repo>/opencode.json`. Giữ nguyên các plugin sẵn có và thay thế mục cũ khi nâng cấp thay vì thêm bản trùng.
+Để cài thủ công cho riêng một dự án, thêm `"hmoc-steward-acp@0.9.0"` vào mảng `plugins` trong `<repo>/opencode.json`. Giữ nguyên các plugin sẵn có và thay thế mục cũ khi nâng cấp thay vì thêm bản trùng.
 
 ## 3. Chạy thử lần đầu với model miễn phí opencode/big-pickle
 
@@ -59,7 +61,7 @@ Khi nạp plugin và trước lượt prompt đầu tiên, `hmoc-steward-acp` ch
 1. Mở model picker trong OpenCode TUI hoặc Desktop GUI.
 2. Chọn `devin`, `antigravity`, `claude-acp`, `cursor`, hoặc `github-copilot-acp`, rồi chọn một model bên dưới (ví dụ `devin/swe-2-high`, `antigravity/<model>`, `claude-acp/<model>`, `cursor/<model>`, hoặc `github-copilot-acp/<model>`).
 3. Khi model quảng bá biến thể effort, chọn biến thể phù hợp như `devin/swe-2-high#max`.
-4. Để phiên ngoại lai tự chọn model mặc định, chọn `nd-delegate` (hiển thị **Auto / Account default** với các tài khoản đã xác thực không liệt kê model như GitHub Copilot miễn phí, và **Foreign-default route** khi chưa có danh mục được lưu đệm).
+4. Khi chưa có danh mục lưu đệm, chọn `nd-delegate` (**Foreign-default route**; khi đã khám phá được model cụ thể, `nd-delegate` được đánh dấu ngừng khuyến nghị khỏi picker nhưng vẫn phân giải được khi chỉ định trực tiếp). Với các tài khoản đã xác thực không liệt kê model cụ thể như GitHub Copilot miễn phí `1.0.129`, `nd-delegate` giữ hoạt động với nhãn **Auto / Account default**.
 
 Đặt `HMOC_STEWARD_STARTUP_DISCOVERY=off` để bỏ qua phép dò khởi động cho một tiến trình.
 
@@ -109,8 +111,9 @@ Khi tệp thực thi nằm ngoài `PATH`, hoặc khi bạn muốn chỉnh cầu 
 - `harnesses.<id>.bin` đặt đường dẫn hoặc tên lệnh thực thi tường minh.
 - `harnesses.<id>.bridge` nhận `boolean | "same-provider" | "same-provider-auto"` (mặc định `true`, cho phép gọi ngược `subagent` xuyên provider).
 - `harnesses.<id>.runtimeVariant` chọn `"cli"` hoặc `"language-server"` cho `github-copilot`.
+- Khóa cấp cao nhất `granularDenyPolicy` nhận `"explicit-only"` (mặc định: không tự lưu khi từ chối thường) hoặc `"persist-plain-reject"`. Tùy chọn khai báo trong `opencode.json(c)` ưu tiên theo từng trường hơn các ghi đè trên giao diện.
 
-Bạn cũng có thể kiểm tra và chỉnh đường dẫn, tài khoản và biến môi trường trực quan qua `/acp-harnesses` trong TUI hoặc **Settings** > **ACP Harnesses** trong Desktop GUI. Bên trong `harnesses.<id>`, các khóa hoạt động là `bin`, `bridge` và `runtimeVariant`; `harnesses.claude` (ánh xạ sang `harnesses["claude-acp"]`), `harnesses["grok-build"]` và `harnesses.grok` (ánh xạ sang `harnesses.cursor`) phát cảnh báo ngừng khuyến nghị và ánh xạ về ID chuẩn, `models` và khóa mới chưa ngừng hỗ trợ chỉ ghi cảnh báo rồi bỏ qua, còn các khóa có dạng thông tin xác thực đã biết cùng các khóa đã ngừng hỗ trợ (như khóa bỏ qua quyền hoặc khóa chọn model/thinking) đều làm từ chối nạp plugin kèm tên khóa.
+Bạn cũng có thể kiểm tra và chỉnh đường dẫn, tài khoản và biến môi trường trực quan qua `/acp-harnesses` trong TUI hoặc **Settings** > **ACP Harnesses** trong Desktop GUI (yêu cầu OpenCode `>= 2.6.0`). Bên trong `harnesses.<id>`, các khóa hoạt động là `bin`, `bridge` và `runtimeVariant`; `harnesses.claude` (ánh xạ sang `harnesses["claude-acp"]`), `harnesses["grok-build"]` và `harnesses.grok` (ánh xạ sang `harnesses.cursor`) phát cảnh báo ngừng khuyến nghị và ánh xạ về ID chuẩn, `models` và khóa mới chưa ngừng hỗ trợ chỉ ghi cảnh báo rồi bỏ qua, còn các khóa có dạng thông tin xác thực đã biết cùng các khóa đã ngừng hỗ trợ (như khóa bỏ qua quyền hoặc khóa chọn model/thinking) đều làm từ chối nạp plugin kèm tên khóa.
 
 ## 7. Tài liệu liên quan
 

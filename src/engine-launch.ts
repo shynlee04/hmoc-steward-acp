@@ -15,6 +15,7 @@ import {
   selectLaunchCandidate,
   verifyManagedLaunchTarget,
   type AcpBinaryProvenance,
+  type BundledCliIdentity,
   type ConfiguredLaunch,
   type ExecutableTarget,
   type LaunchOutcome,
@@ -24,6 +25,7 @@ import {
 import {
   isWindowsPlatform,
   mergeExplicitHarnessEnv,
+  pathFor,
   probeLinuxCaBundle,
   readArtifactIdentity,
   realPathOf,
@@ -31,6 +33,7 @@ import {
   resolveCrossOsEnv,
   verifyArtifactIdentity,
   verifyExecutableFile,
+  workspaceIdentity,
   type CrossOsEnv,
   type PlatformIo,
 } from "./cross-os-platform"
@@ -71,62 +74,153 @@ export interface FsTakeoverProfileView {
   }
 }
 
-const strictStableVersion = (raw: string): readonly [number, number, number] | undefined => {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(raw.trim())
-  return match === null ? undefined : [Number(match[1]), Number(match[2]), Number(match[3])]
+interface ParsedFloorVersion {
+  readonly major: number
+  readonly minor: number
+  readonly patch: number
+  readonly prerelease: readonly string[] | null
+}
+
+const PRERELEASE_ID_RE = /^[0-9A-Za-z-]+$/
+const DIGITS_ONLY_RE = /^\d+$/
+const BUILD_META_SUFFIX_RE = /\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/
+const SEMVER_WITH_PRERELEASE_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
+
+const parseSemverWithPrerelease = (raw: string): ParsedFloorVersion | undefined => {
+  const trimmed = raw.trim()
+  if (trimmed === "") return undefined
+  const withoutBuild = trimmed.replace(BUILD_META_SUFFIX_RE, "")
+  if (withoutBuild.includes("+")) return undefined
+  const match = SEMVER_WITH_PRERELEASE_RE.exec(withoutBuild)
+  if (match === null) return undefined
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return undefined
+  let prerelease: readonly string[] | null = null
+  if (match[4] !== undefined) {
+    const parts = match[4].split(".")
+    if (parts.some((part) => part === "" || !PRERELEASE_ID_RE.test(part))) return undefined
+    prerelease = parts
+  }
+  return { major, minor, patch, prerelease }
+}
+
+const comparePrereleaseIdentifiers = (left: readonly string[], right: readonly string[]): number => {
+  const len = Math.min(left.length, right.length)
+  for (let i = 0; i < len; i += 1) {
+    const a = left[i]!
+    const b = right[i]!
+    if (a === b) continue
+    const aNum = DIGITS_ONLY_RE.test(a)
+    const bNum = DIGITS_ONLY_RE.test(b)
+    if (aNum && bNum) {
+      const aBig = BigInt(a)
+      const bBig = BigInt(b)
+      if (aBig !== bBig) return aBig > bBig ? 1 : -1
+      continue
+    }
+    if (aNum) return -1
+    if (bNum) return 1
+    return a > b ? 1 : -1
+  }
+  return left.length === right.length ? 0 : left.length > right.length ? 1 : -1
+}
+
+const compareParsedFloorVersion = (left: ParsedFloorVersion, right: ParsedFloorVersion): number => {
+  if (left.major !== right.major) return left.major - right.major
+  if (left.minor !== right.minor) return left.minor - right.minor
+  if (left.patch !== right.patch) return left.patch - right.patch
+  if (left.prerelease === null && right.prerelease === null) return 0
+  if (left.prerelease === null) return 1
+  if (right.prerelease === null) return -1
+  return comparePrereleaseIdentifiers(left.prerelease, right.prerelease)
 }
 
 const versionAtLeastFloor = (declared: string, floor: string | undefined): boolean => {
   if (floor === undefined) return false
-  const actual = strictStableVersion(declared)
-  const minimum = strictStableVersion(floor)
+  const actual = parseSemverWithPrerelease(declared)
+  const minimum = parseSemverWithPrerelease(floor)
   if (actual === undefined || minimum === undefined) return false
-  for (let index = 0; index < 3; index += 1) {
-    const left = actual[index] ?? 0
-    const right = minimum[index] ?? 0
-    if (left !== right) return left > right
-  }
-  return true
+  return compareParsedFloorVersion(actual, minimum) >= 0
 }
 
-const normalizeManifestRelPath = (raw: string): string => raw.trim().replace(/^\.\//, "").replaceAll("\\", "/")
+const normalizeManifestRelPath = (raw: string): string | undefined => {
+  const trimmed = raw.trim().replaceAll("\\", "/")
+  if (trimmed === "" || trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) return undefined
+  const stripped = trimmed.replace(/^(?:\.\/)+/, "")
+  if (stripped === "") return undefined
+  const segments = stripped.split("/").filter((seg) => seg !== "" && seg !== ".")
+  if (segments.length === 0 || segments.some((seg) => seg === "..")) return undefined
+  return segments.join("/")
+}
 
-// A direct local install qualifies only when its realpath lives inside the
-// exact pinned package and that package's manifest names the same package,
-// carries a strict stable version at or above the floor, and points its bin
-// entry at this very file. A renamed wrapper or a same-leaf different-scope
-// package has no such manifest binding and fails closed.
+const readManifestJson = (manifestPath: string, io: PlatformIo | undefined): Record<string, unknown> | undefined => {
+  try {
+    let rawText: string
+    if (io !== undefined) {
+      if (io.readFile === undefined) return undefined
+      rawText = new TextDecoder().decode(io.readFile(manifestPath))
+    } else {
+      if (!existsSync(manifestPath)) return undefined
+      rawText = readFileSync(manifestPath, "utf8")
+    }
+    return asPlainRecord(JSON.parse(rawText))
+  } catch {
+    return undefined
+  }
+}
+
+const foldIdentityForPlatform = (value: string, platform: string): string => {
+  const norm = workspaceIdentity(value, platform)
+  return isWindowsPlatform(platform) ? norm.toLowerCase() : norm
+}
+
+// A direct local install qualifies only when its symlink-resolved realpath
+// lives inside the exact pinned package and that package's manifest names the
+// same package, carries a valid version (including prereleases strictly above
+// floor) at or above the floor, and points its bin entry at this very file.
+// Renamed wrappers, wrong-scope packages, below-floor prereleases, and path
+// traversal bin targets fail closed.
 const manifestBindsExecutable = (
-  executablePath: string,
+  resolvedExecutable: string,
   expectedPackage: string,
   floor: string,
+  ctx: CrossOsEnv,
+  io: PlatformIo | undefined,
 ): boolean => {
-  const normalizedPath = executablePath.replaceAll("\\", "/")
-  const drive = /^[A-Za-z]:/.test(normalizedPath) ? normalizedPath.slice(0, 2) : undefined
-  const prefix = drive !== undefined ? `${drive}/` : normalizedPath.startsWith("/") ? "/" : ""
-  const segments = (drive === undefined ? normalizedPath : normalizedPath.slice(2)).split("/").filter((segment) => segment !== "")
-  for (let start = segments.length - 2; start >= 0; start -= 1) {
-    if (`${segments[start]}/${segments[start + 1]}` !== expectedPackage) continue
-    const relative = segments.slice(start + 2).join("/")
-    if (relative === "") continue
-    const rootSegments = segments.slice(0, start + 2)
-    const manifestPath = `${prefix}${rootSegments.join("/")}/package.json`
-    if (!existsSync(manifestPath)) continue
-    let manifest: Record<string, unknown>
-    try {
-      const parsed = asPlainRecord(JSON.parse(readFileSync(manifestPath, "utf8")))
-      if (parsed === undefined) continue
-      manifest = parsed
-    } catch {
-      continue
+  const p = pathFor(ctx.platform)
+  const win = isWindowsPlatform(ctx.platform)
+  let dir = p.dirname(resolvedExecutable)
+  for (let depth = 0; depth < 16; depth += 1) {
+    const rawRel = p.relative(dir, resolvedExecutable).replaceAll("\\", "/")
+    const relative = normalizeManifestRelPath(rawRel)
+    if (relative !== undefined && !relative.split("/").includes("node_modules")) {
+      const manifest = readManifestJson(p.join(dir, "package.json"), io)
+      if (
+        manifest !== undefined &&
+        manifest["name"] === expectedPackage &&
+        typeof manifest["version"] === "string" &&
+        versionAtLeastFloor(manifest["version"], floor)
+      ) {
+        const bin = manifest["bin"]
+        const binTargets = typeof bin === "string"
+          ? [bin]
+          : bin !== null && typeof bin === "object" && !Array.isArray(bin)
+            ? Object.values(bin).filter((value): value is string => typeof value === "string")
+            : []
+        const relCmp = win ? relative.toLowerCase() : relative
+        const matched = binTargets.some((target) => {
+          const normalized = normalizeManifestRelPath(target)
+          if (normalized === undefined) return false
+          return (win ? normalized.toLowerCase() : normalized) === relCmp
+        })
+        if (matched) return true
+      }
     }
-    if (manifest["name"] !== expectedPackage) continue
-    if (typeof manifest["version"] !== "string" || !versionAtLeastFloor(manifest["version"], floor)) continue
-    const bin = manifest["bin"]
-    const binTargets = typeof bin === "string" ? [bin] : bin !== null && typeof bin === "object" && !Array.isArray(bin)
-      ? Object.values(bin).filter((value): value is string => typeof value === "string")
-      : []
-    if (binTargets.some((target) => normalizeManifestRelPath(target) === relative)) return true
+    const parent = p.dirname(dir)
+    if (parent === dir) break
+    dir = parent
   }
   return false
 }
@@ -134,28 +228,34 @@ const manifestBindsExecutable = (
 // Genuine-proof gate for client-fs takeover: a frozen artifact identity or
 // a canonical-looking basename certifies nothing about which binary is
 // running. Certification requires a digest-verified managed source, an
-// exact pinned package spec at a strict stable version at or above the
-// floor, or a realpath bound to that package's manifest bin + version. A
-// declared version alone never qualifies.
-const hasGenuineFsBinaryProof = (profile: FsTakeoverProfileView, provenance: AcpBinaryProvenance): boolean => {
+// exact pinned package spec at a valid version at or above the floor, or a
+// symlink-resolved realpath bound to that package's manifest bin + version.
+const hasGenuineFsBinaryProof = (
+  profile: FsTakeoverProfileView,
+  provenance: AcpBinaryProvenance,
+  resolvedExecutable: string,
+  ctx: CrossOsEnv,
+  io: PlatformIo | undefined,
+): boolean => {
   const floor = profile.launch?.acpVersion
   if (provenance.version !== null && !versionAtLeastFloor(provenance.version, floor)) return false
   if (provenance.package !== undefined) {
     const expectedPackage = profile.launch?.acpPackage
     if (expectedPackage === undefined || floor === undefined) return false
-    const match = /^(@[^/@]+\/[^@/]+)@([^@/]+)$/.exec(provenance.package.trim())
+    const match = /^((?:@[^/@]+\/)?[^@/]+)@([^@/]+)$/.exec(provenance.package.trim())
     return match !== null && match[1] === expectedPackage && versionAtLeastFloor(match[2] ?? "", floor)
   }
   if (provenance.source === "managed") return true
   const expectedPackage = profile.launch?.acpPackage
-  if (expectedPackage === undefined || floor === undefined || provenance.path === null) return false
-  return manifestBindsExecutable(provenance.path, expectedPackage, floor)
+  if (expectedPackage === undefined || floor === undefined) return false
+  return manifestBindsExecutable(resolvedExecutable, expectedPackage, floor, ctx, io)
 }
 
 export const buildProductionFsTakeoverEvidence = (
   profile: FsTakeoverProfileView,
   provenance: AcpBinaryProvenance | undefined,
   hostAdmitted: boolean,
+  osTarget?: ExecutableTarget & { readonly env?: NodeJS.ProcessEnv },
 ): EngineFsTakeoverEvidence | undefined => {
   const qualification = profile.clientFsTakeover
   if (
@@ -164,15 +264,38 @@ export const buildProductionFsTakeoverEvidence = (
     provenance === undefined ||
     provenance.path === null ||
     provenance.identity === undefined ||
-    provenance.packageRunnerFallback === true ||
-    !hasGenuineFsBinaryProof(profile, provenance)
+    provenance.packageRunnerFallback === true
   ) {
+    return undefined
+  }
+  const ctx = resolveCrossOsEnv({
+    platform: osTarget?.platform,
+    arch: osTarget?.arch,
+    homedir: osTarget?.homedir,
+    ...(osTarget?.env === undefined ? {} : { env: osTarget.env }),
+  })
+  let resolvedExecutable: string
+  try {
+    resolvedExecutable = realPathOf(provenance.path, ctx, osTarget?.io)
+  } catch {
+    return undefined
+  }
+  if (
+    foldIdentityForPlatform(resolvedExecutable, ctx.platform) !==
+    foldIdentityForPlatform(provenance.identity.realpath, ctx.platform)
+  ) {
+    return undefined
+  }
+  if (!verifyExecutableFile(resolvedExecutable, ctx, osTarget?.io).ok) {
+    return undefined
+  }
+  if (!hasGenuineFsBinaryProof(profile, provenance, resolvedExecutable, ctx, osTarget?.io)) {
     return undefined
   }
   return {
     harness: profile.id,
     acpBinary: {
-      path: provenance.path,
+      path: resolvedExecutable,
       version: provenance.version,
       identity: provenance.identity,
       ...(provenance.package === undefined ? {} : { package: provenance.package }),
@@ -210,7 +333,9 @@ export interface EngineLaunchInput extends EngineSpawnInput {
 }
 
 export interface PreparedEngineLaunch {
-  readonly acpBinaryProvenance: CatalogBinaryStamp
+  readonly acpBinaryProvenance: CatalogBinaryStamp & {
+    readonly bundledCli?: readonly BundledCliIdentity[]
+  }
   readonly clientCapabilities: {
     readonly fs: {
       readonly readTextFile: boolean
@@ -239,17 +364,31 @@ export const resolveLaunchCommandProcessor = (
   return resolveCommandProcessor(ctx, io)
 }
 
-function rewordLaunchError(view: EngineLaunchView, error: unknown): never {
+function rewordLaunchError(
+  view: EngineLaunchView,
+  error: unknown,
+  launchCtx?: CrossOsEnv,
+  launchEnv?: Readonly<Record<string, string>>,
+): never {
   const hasCustomInstallCopy =
     view.launch.defaultCommand === undefined ||
     view.launch.managedInstall !== undefined ||
     view.launch.managedInstallFor !== undefined
   if (error instanceof LaunchResolutionError && (error.reason === "missing" || error.reason === "non-executable") && hasCustomInstallCopy) {
+    const linuxManagedAbsent =
+      launchCtx?.platform === "linux" &&
+      view.launch.managedInstallFor !== undefined &&
+      view.launch.managedInstallFor(launchEnv ?? {}, view.launch.managedInstall, launchCtx) === undefined
+    const cmd = view.launch.defaultCommand ?? view.id
+    const acpEntry = launchCtx !== undefined ? view.launch.argv(cmd, undefined, launchCtx.platform).join(" ") : cmd
+    const guidance = linuxManagedAbsent
+      ? `${view.copy.install} (Linux has no per-member managed fallback; install \`${acpEntry}\` on PATH or set ${view.launch.envOverride} / harnesses.${view.id}.bin)`
+      : view.copy.install
     throw new LaunchResolutionError(
       error.data.command,
       error.data.failures,
       error.cause,
-      `LOCAL ${view.id} startup: ${JSON.stringify(error.data.command)} is ${error.reason}; checked ${error.data.checkedLocations.join(", ")}. ${view.copy.install}`,
+      `LOCAL ${view.id} startup: ${JSON.stringify(error.data.command)} is ${error.reason}; checked ${error.data.checkedLocations.join(", ")}. ${guidance}`,
     )
   }
   throw error
@@ -259,6 +398,7 @@ function resolveEffectiveFsDecision(
   view: Pick<EngineLaunchView, "id">,
   provenance: CatalogBinaryStamp,
   input: Pick<EngineLaunchInput, "events" | "hostPermissionAssertAvailable" | "fsTakeoverEvidence" | "clientCapabilities">,
+  platform?: string,
 ): {
   readonly clientCapabilities: {
     readonly fs: {
@@ -272,11 +412,15 @@ function resolveEffectiveFsDecision(
 } {
   const evidence = input.fsTakeoverEvidence
   const hasHostAssert = input.hostPermissionAssertAvailable === true
+  const normalizePath = (value: string): string => {
+    const norm = workspaceIdentity(value, platform)
+    return isWindowsPlatform(platform) ? norm.toLowerCase() : norm
+  }
   const stampMatches =
     evidence !== undefined &&
     evidence.harness === view.id &&
     evidence.acpBinary.identity !== undefined &&
-    catalogBinaryStampEqual(evidence.acpBinary, provenance) &&
+    catalogBinaryStampEqual(evidence.acpBinary, provenance, normalizePath) &&
     evidence.evidence.trim() !== ""
 
   const requestedRead = input.clientCapabilities?.fs?.readTextFile !== false
@@ -618,6 +762,7 @@ export const prepareProfileEngine = (
           : (frozen !== undefined && managedVerified
             ? (view.launch.acpVersionForTarget?.(launchCtx.platform, launchCtx.arch) ?? view.launch.acpVersion ?? null)
             : undefined)
+      const bundledCli = resolved.outcome.bundledCli
       const launch: Extract<LaunchOutcome, { readonly kind: "resolved" }> = {
         kind: "resolved",
         executable: launched,
@@ -626,20 +771,22 @@ export const prepareProfileEngine = (
         ...(resolved.outcome.package === undefined ? {} : { package: resolved.outcome.package }),
         ...(acpBinarySource === undefined ? {} : { acpBinarySource }),
         ...(acpBinaryVersion === undefined ? {} : { acpBinaryVersion }),
+        ...(bundledCli === undefined ? {} : { bundledCli }),
       }
       const provenance = resolveAcpProvenance(view.launch, launch)
-      const acpBinaryProvenance: CatalogBinaryStamp = Object.freeze({
+      const acpBinaryProvenance: PreparedEngineLaunch["acpBinaryProvenance"] = Object.freeze({
         path: launched,
         version: provenance.version,
         identity,
         ...(provenance.package === undefined ? {} : { package: provenance.package }),
+        ...(provenance.bundledCli === undefined ? {} : { bundledCli: provenance.bundledCli }),
       })
       const commandProcessor = resolveLaunchCommandProcessor(launched, launch.argv[0], launchCtx, input.osTarget?.io)
       const preparedArgv = Object.freeze([
         ...launch.argv,
         ...(input.extraArgs ?? []),
       ])
-      const decision = resolveEffectiveFsDecision(view, acpBinaryProvenance, input)
+      const decision = resolveEffectiveFsDecision(view, acpBinaryProvenance, input, launchCtx.platform)
 
       return Object.freeze({
         acpBinaryProvenance,
@@ -677,12 +824,12 @@ export const prepareProfileEngine = (
               ...(input.requestTimeoutMs === undefined ? {} : { requestTimeoutMs: input.requestTimeoutMs }),
             })
           } catch (error) {
-            return rewordLaunchError(view, error)
+            return rewordLaunchError(view, error, launchCtx, launchEnv)
           }
         },
       })
     } catch (error) {
-      return rewordLaunchError(view, error)
+      return rewordLaunchError(view, error, launchCtx, launchEnv)
     }
   }
 }

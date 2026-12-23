@@ -333,6 +333,15 @@ export function classifyDiagnosticFault(input) {
   }
 }
 
+const OPENCODE_VERDICTS = new Set(["consistent", "newer", "mismatch", "unverified"])
+const opencodeVerdictFor = (opencode) => {
+  if (typeof opencode?.verdict === "string" && OPENCODE_VERDICTS.has(opencode.verdict)) return opencode.verdict
+  if (opencode?.status === "missing") return "unverified"
+  if (opencode?.status === "unsupported") return "mismatch"
+  if (opencode?.status === "supported") return "consistent"
+  return "unverified"
+}
+
 export function buildRedactedDiagnosticsReport(input, redactOptions) {
   const effectiveRedact = {
     homeDir: redactOptions?.homeDir,
@@ -376,12 +385,13 @@ export function buildRedactedDiagnosticsReport(input, redactOptions) {
     )
   }
 
+  const opencode = input.opencode === undefined ? undefined : { ...input.opencode, verdict: opencodeVerdictFor(input.opencode) }
   return redactDiagnosticValue(
     {
       schemaVersion: 1,
       package: input.package,
       host: input.host,
-      opencode: input.opencode,
+      opencode,
       harnesses: input.harnesses ?? [],
       ...(input.configError === undefined ? {} : { configError: input.configError }),
       ...(input.invalidClaims === undefined || input.invalidClaims.length === 0 ? {} : { invalidClaims: input.invalidClaims }),
@@ -406,7 +416,7 @@ export function formatRedactedDiagnosticsMarkdown(report, redactOptions) {
     `- **Package:** ${report.package?.name ?? "hmoc-steward-acp"}@${report.package?.version ?? "unknown"}`,
     `- **Host:** ${report.host?.platform ?? "unknown"}/${report.host?.arch ?? "unknown"} (target: ${report.host?.target ?? "unknown"}, wsl: ${String(report.host?.isWsl === true)})`,
     `- **Runtimes:** node ${report.host?.nodeVersion ?? "unknown"}${report.host?.bunVersion ? `, bun ${report.host.bunVersion}` : ""}`,
-    `- **OpenCode CLI:** status=${report.opencode?.status ?? "unknown"} version=${report.opencode?.detected ?? "null"} range=${report.opencode?.range ?? ">=2.1.4 <3"} path=${report.opencode?.resolved ?? "null"}`,
+    `- **OpenCode CLI:** status=${report.opencode?.status ?? "unknown"} verdict=${opencodeVerdictFor(report.opencode)} version=${report.opencode?.detected ?? "null"} range=${report.opencode?.range ?? ">=2.1.4 <3"} path=${report.opencode?.resolved ?? "null"}`,
     `- **OpenCode Desktop:** ${desktopLine}`,
     "",
     "## Harnesses",

@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node:fs"
 import { dirname, join, normalize, relative } from "node:path"
 import ts from "typescript"
+import { identityPin } from "./support/identity-pin"
 import { PUBLIC_EXCLUDED_SUBTREE_PATHS } from "./support/public-manifest-contract"
 
 // MH-28/P-7+S-2: the boundary detector is a tested unit, not just a scan.
@@ -95,13 +97,13 @@ describe("architecture-boundaries detector controls", () => {
 })
 
 describe("architecture-boundaries protocol tier", () => {
-  test("src/protocol reaches no core, delegation, harnesses or opencode source", () => {
+  test("src/protocol reaches no core, delegation, harnesses, opencode or wire-dialect source", () => {
     const protocolFiles = collectSourceFiles(join(process.cwd(), "src", "protocol"))
     expect(protocolFiles.length).toBeGreaterThan(0)
     const violations: Array<{ file: string; line: string }> = []
     for (const file of protocolFiles) {
       const content = readFileSync(file, "utf8")
-      for (const boundary of ["core", "delegation", "harnesses", "opencode"]) {
+      for (const boundary of ["core", "delegation", "harnesses", "opencode", "wire-dialect"]) {
         for (const line of importBoundaryViolations(content, boundary)) violations.push({ file, line })
       }
     }
@@ -154,7 +156,7 @@ describe("architecture-boundaries real tree", () => {
 const REPO_ROOT = join(import.meta.dirname, "..")
 const IS_PRIVATE_CHECKOUT = existsSync(join(REPO_ROOT, ".publicignore"))
 const PUBLIC_EXCLUDED_SUBTREE_SET = new Set<string>(PUBLIC_EXCLUDED_SUBTREE_PATHS)
-const PRODUCTION_ROOT_ENTRIES = ["index.ts", "tui.tsx", "src/gui.tsx", "native-delegate-provider.mjs"] as const
+const PRODUCTION_ROOT_ENTRIES = ["index.ts", "tui.tsx", "native-delegate-provider.mjs"] as const
 const PRODUCTION_ROOT_ENTRY_SET = new Set<string>(PRODUCTION_ROOT_ENTRIES)
 
 const isProductionPath = (rel: string): boolean =>
@@ -172,8 +174,8 @@ const DEAD_EXPORT_PUBLIC_ALLOWLIST = new Set<string>([
   "src/opencode/inputs/wire-text.ts#FOLDED_INPUT_ID",
 ])
 
-// Strictly zero-growth, self-pruning repo-wide allowlists covering all active `src/**/*.{ts,tsx,mjs}`
-// (excluding `src/gui.tsx` composition root). Every entry MUST remain present in the un-allowlisted
+// Strictly zero-growth, self-pruning repo-wide allowlists covering all active `src/**/*.{ts,tsx,mjs}`.
+// Every entry MUST remain present in the un-allowlisted
 // dead set; deleting or wiring up any entry requires removing its allowlist line immediately.
 const PUBLIC_CONTRACT_ALLOWLIST = new Set<string>([
   "src/acp-frames.ts#parseAcpJson",
@@ -190,16 +192,12 @@ const PUBLIC_CONTRACT_ALLOWLIST = new Set<string>([
   "src/core/conflict-diagnostics.mjs#buildCompatConflictIssueUrl",
   "src/core/conflict-diagnostics.mjs#buildRedactedDiagnosticsReport",
   "src/core/conflict-diagnostics.mjs#formatRedactedDiagnosticsMarkdown",
-  "src/core/conflict-diagnostics.mjs#redactDiagnosticValue",
   "src/core/harness-contract.ts#HarnessContractError",
   "src/core/harness-permission-config.ts#isRejectedAskingMode",
   "src/core/permission-anchors.ts#STOCK_DEFAULT_HOST_ENV_TRIPLET",
   "src/core/permission-anchors.ts#isStockDefaultHostEnvRule",
-  "src/core/mode-policy.ts#ACP_SESSION_MODE_URI_PREFIX",
-  "src/core/mode-policy.ts#modesMatch",
   "src/core/permission-action.ts#extractPatchPaths",
   "src/core/permission-action.ts#validateAndNormalizePathOperand",
-  "src/core/permission-coverage.ts#explicitClassRestrictionFlags",
   "src/core/permission-coverage.ts#explicitRestrictedActionClasses",
   "src/core/permission-coverage.ts#restrictedActionClasses",
   "src/core/permission-coverage.ts#restrictedClassFlags",
@@ -222,12 +220,7 @@ const PUBLIC_CONTRACT_ALLOWLIST = new Set<string>([
   "src/harness-antigravity.ts#antigravityPlatform",
   "src/harness-antigravity.ts#resolveAntigravityBinaryName",
   "src/harnesses/antigravity/child-disk.ts#MAX_TRANSCRIPT_CHUNK_BYTES",
-  "src/harnesses/registry.ts#RUNTIME_PROFILES",
-  "src/harnesses/registry.ts#SESSION_OPENERS",
   "src/harnesses/v1-session.ts#createV1CanonicalClient",
-  "src/host-compatibility.ts#HOST_MAX_MAJOR_EXCLUSIVE",
-  "src/host-compatibility.ts#HOST_MIN_VERSION",
-  "src/host-compatibility.ts#HOST_VERSION_RANGE",
   "src/host-compatibility.ts#REQUIRED_SERVER_CONTRACTS",
   "src/opencode/bridge/directive.ts#BRIDGE_CAPABILITY_SCHEMAS",
   "src/opencode/bridge/directive.ts#BRIDGE_DIRECTIVE_MAX_BYTES",
@@ -316,6 +309,34 @@ const PROTOCOL_PREVIEW_ONLY_CONSUMER_EXPORTS = new Set<string>([
   "src/protocol/canonical.ts#preserveUnknownSessionUpdate",
   "src/protocol/permission.ts#validatePermissionOutcome",
 ])
+
+// Frozen identity pins of sorted allowlist entries: additions, equal-count
+// substitutions, and removals fail until a reviewed change updates both the
+// allowlist and its pinned count plus sha256.
+const FROZEN_DEAD_EXPORT_PUBLIC_ALLOWLIST_PIN = {
+  count: 3,
+  sha256: "f1f37a4dc56071576e71e70ead2e6eaf3af6e5cf8b3e3ff5c97dd1efb77becd3",
+} as const
+
+const FROZEN_PUBLIC_CONTRACT_ALLOWLIST_PIN = {
+  count: 62,
+  sha256: "7feecbcb2382e8857451cdf7cbe66ca5433e1544415f0cdc2bc168b7a339b73a",
+} as const
+
+const FROZEN_LEGACY_BUILD_COMPAT_ALLOWLIST_PIN = {
+  count: 19,
+  sha256: "6abf551c7ab8fbf5971d3bc614fc5c2f1edefbbd6dc972f3f11f1faddc5f371a",
+} as const
+
+const FROZEN_PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST_PIN = {
+  count: 23,
+  sha256: "53c61bbf24dd999b9c3e009ae69cd87ea62ffb5b808ef05eb72c88379147335a",
+} as const
+
+const FROZEN_PROTOCOL_PREVIEW_ONLY_CONSUMER_EXPORTS_PIN = {
+  count: 5,
+  sha256: "4e4df9bb0bf2eb78a3921c74a5f560ca0e535c780b403a8d255f9d64efbd0b42",
+} as const
 
 const staleAllowlistEntries = (
   unallowlistedDead: readonly string[],
@@ -559,12 +580,16 @@ describe("CS-REF-02 / CS-ARCH-02 dead and test-only value export guard", () => {
       "src/opencode/foreign-subagent-replay.ts",
     ]
     expect(findDeadValueExports(prodFiles, targets, DEAD_EXPORT_PUBLIC_ALLOWLIST)).toEqual([])
+    expect(
+      identityPin(DEAD_EXPORT_PUBLIC_ALLOWLIST),
+      "dead export public seam allowlist sorted identity",
+    ).toEqual(FROZEN_DEAD_EXPORT_PUBLIC_ALLOWLIST_PIN)
   })
 
   test("repo-wide CS-REF-02 guard: zero unallowlisted dead value exports across all active src/**/*.{ts,tsx,mjs} and zero stale allowlist entries", () => {
     const prodFiles = loadProductionFiles(REPO_ROOT)
     const allTargets = [...prodFiles.keys()]
-      .filter((rel) => rel.startsWith("src/") && rel !== "src/gui.tsx")
+      .filter((rel) => rel.startsWith("src/"))
       .sort()
     expect(allTargets.length).toBeGreaterThanOrEqual(200)
     expect(ALL_SRC_DEAD_EXPORT_ALLOWLIST.size).toBe(
@@ -572,6 +597,22 @@ describe("CS-REF-02 / CS-ARCH-02 dead and test-only value export guard", () => {
         LEGACY_BUILD_COMPAT_ALLOWLIST.size +
         PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST.size,
     )
+    expect(
+      identityPin(PUBLIC_CONTRACT_ALLOWLIST),
+      "public contract allowlist sorted identity",
+    ).toEqual(FROZEN_PUBLIC_CONTRACT_ALLOWLIST_PIN)
+    expect(
+      identityPin(LEGACY_BUILD_COMPAT_ALLOWLIST),
+      "legacy build compat allowlist sorted identity",
+    ).toEqual(FROZEN_LEGACY_BUILD_COMPAT_ALLOWLIST_PIN)
+    expect(
+      identityPin(PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST),
+      "protocol phase4 conformance allowlist sorted identity",
+    ).toEqual(FROZEN_PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST_PIN)
+    expect(
+      identityPin(PROTOCOL_PREVIEW_ONLY_CONSUMER_EXPORTS),
+      "protocol preview-only consumer export sorted identity",
+    ).toEqual(FROZEN_PROTOCOL_PREVIEW_ONLY_CONSUMER_EXPORTS_PIN)
     const activeAllowlist = IS_PRIVATE_CHECKOUT
       ? ALL_SRC_DEAD_EXPORT_ALLOWLIST
       : new Set([
@@ -584,6 +625,40 @@ describe("CS-REF-02 / CS-ARCH-02 dead and test-only value export guard", () => {
     const unallowlistedDead = findDeadValueExports(prodFiles, allTargets)
     expect(staleAllowlistEntries(unallowlistedDead, activeAllowlist)).toEqual([])
     expect(findDeadValueExports(prodFiles, allTargets, activeAllowlist)).toEqual([])
+  })
+
+  test("frozen identity pins reject additions, equal-count substitutions, and un-narrowed removals while sorted exact and narrowed pins pass", () => {
+    const frozen = identityPin([
+      "src/core/sample.ts#betaException",
+      "src/core/sample.ts#alphaException",
+    ])
+    expect(frozen.count, "frozen pin counts distinct sorted identities").toBe(2)
+    expect(
+      identityPin(["src/core/sample.ts#alphaException", "src/core/sample.ts#betaException"]),
+      "entry order does not change the sorted identity pin",
+    ).toEqual(frozen)
+
+    const added = identityPin([
+      "src/core/sample.ts#alphaException",
+      "src/core/sample.ts#betaException",
+      "src/core/sample.ts#gammaException",
+    ])
+    expect(added, "added exception must not match the frozen pin").not.toEqual(frozen)
+
+    const substituted = identityPin([
+      "src/core/sample.ts#alphaException",
+      "src/core/sample.ts#replacementException",
+    ])
+    expect(substituted.count, "equal-count substitution keeps the baseline count").toBe(frozen.count)
+    expect(substituted, "equal-count substitution must not match the frozen pin").not.toEqual(frozen)
+
+    const removed = identityPin(["src/core/sample.ts#alphaException"])
+    expect(removed.count, "removal narrows the count").toBeLessThan(frozen.count)
+    expect(removed, "removal must not match the un-narrowed frozen pin").not.toEqual(frozen)
+    expect(removed, "explicitly narrowed pin accepts the removal").toEqual({
+      count: 1,
+      sha256: "b9ee940bb7e04673424dad6d732a62085e4d112f336e17ee38145ef9baa27bf4",
+    })
   })
 
   test("planted stale allowlist entries fail the self-pruning control while live allowlisted entries pass", () => {
@@ -700,5 +775,142 @@ describe("CS-REF-02 / CS-ARCH-02 dead and test-only value export guard", () => {
       ],
     ])
     expect(findDeadValueExports(cleanProd, ["src/opencode/foreign-subagent-replay.ts"])).toEqual([])
+  })
+})
+
+const ACP_SESSION_SOURCES = [{
+  file: "src/protocol/mcp-bridge-types.ts",
+  revision: "34bc2c22794e5af191b1c860ec1b55c7a54b2748",
+  sha256: "fc7324e1349309928dde6063a390895eeb9141e0920c8869159fbd138014d356",
+  marker: "CanonicalMcpHeader",
+}, {
+  file: "src/protocol/plain-record.ts",
+  revision: "34bc2c22794e5af191b1c860ec1b55c7a54b2748",
+  sha256: "418f63f011f7fd08247e44f655116b6751a4bf65567d79edbb0bb2ec944949e5",
+  marker: "isPlainRecord",
+}, {
+  file: "src/protocol/transport-error.ts",
+  revision: "34bc2c22794e5af191b1c860ec1b55c7a54b2748",
+  sha256: "4644bf2c2f763255fe92acff08a05ede7c8c1997d47f3902c649be3dfc3ba374",
+  marker: "V2TransportError",
+}] as const
+
+type CheckoutLineEnding =
+  | { readonly kind: "lf"; readonly text: string }
+  | { readonly kind: "crlf"; readonly text: string }
+  | { readonly kind: "rejected"; readonly reason: "mixed-line-endings" | "stray-cr" }
+
+const normalizeCheckoutLineEndings = (source: string): CheckoutLineEnding => {
+  if (!source.includes("\r")) return { kind: "lf", text: source }
+  const withoutCrlf = source.replaceAll("\r\n", "")
+  if (withoutCrlf.includes("\r")) return { kind: "rejected", reason: "stray-cr" }
+  if (withoutCrlf.includes("\n")) return { kind: "rejected", reason: "mixed-line-endings" }
+  return { kind: "crlf", text: source.replaceAll("\r\n", "\n") }
+}
+
+const sourceSha256 = (source: string): string =>
+  createHash("sha256").update(source, "utf8").digest("hex")
+
+const acpSessionSourceViolations = (
+  source: string,
+  expectedSha256: string,
+): string[] => {
+  const normalized = normalizeCheckoutLineEndings(source)
+  if (normalized.kind === "rejected") return [normalized.reason]
+  return sourceSha256(normalized.text) === expectedSha256 ? [] : ["digest-mismatch"]
+}
+
+const importSpecifiersOf = (source: string): string[] => {
+  const file = ts.createSourceFile("mcp-bridge-types.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const specifiers: string[] = []
+  const add = (node: ts.Node | undefined): void => {
+    if (node === undefined) return
+    specifiers.push(ts.isStringLiteralLike(node) ? node.text : `<computed:${node.getText(file)}>`)
+  }
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node)) add(node.moduleSpecifier)
+    else if (ts.isExportDeclaration(node)) add(node.moduleSpecifier ?? undefined)
+    else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) add(node.argument.literal)
+    else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) add(node.moduleReference.expression)
+    else if (ts.isCallExpression(node) && node.arguments.length > 0) {
+      const isDynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword
+      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === "require"
+      if (isDynamicImport || isRequire) add(node.arguments[0])
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(file)
+  return specifiers
+}
+
+describe("architecture-boundaries ACP session source leaf", () => {
+  test("pins each independently adopted ACP source", () => {
+    expect(ACP_SESSION_SOURCES.map(pin => pin.file)).toEqual(["src/protocol/mcp-bridge-types.ts", "src/protocol/plain-record.ts", "src/protocol/transport-error.ts"])
+  })
+
+  for (const { file, revision, sha256, marker } of ACP_SESSION_SOURCES) test(`pins ${file} at ${revision} without imports or drift`, () => {
+    const path = join(REPO_ROOT, file)
+    expect(lstatSync(path).isFile()).toBe(true)
+    const local = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(path))
+    const violations = (source: string) => acpSessionSourceViolations(source, sha256)
+    expect(violations(local)).toEqual([])
+    expect(importSpecifiersOf(local)).toEqual([])
+
+    const normalized = normalizeCheckoutLineEndings(local)
+    if (normalized.kind === "rejected") throw new Error(`local ACP session source rejected: ${normalized.reason}`)
+    const uniformCrlf = normalized.text.replaceAll("\n", "\r\n")
+    expect(uniformCrlf).toContain("\r\n")
+    expect(violations(uniformCrlf)).toEqual([])
+    expect(violations(normalized.text.replace("\n", "\r\n"))).toEqual(["mixed-line-endings"])
+    expect(violations("export const leaf = 1\r")).toEqual(["stray-cr"])
+    expect(violations(`${normalized.text} `)).toEqual(["digest-mismatch"])
+
+    const drifted = normalized.text.replace(marker, `${marker.slice(0, -1)}X`)
+    expect(drifted).not.toBe(normalized.text)
+    expect(importSpecifiersOf(drifted)).toEqual([])
+    expect(violations(drifted)).toEqual(["digest-mismatch"])
+  })
+
+  test("rejects static and computed dependencies in the ACP session leaf", () => {
+    const validFixture = [
+      "export interface LeafShape { readonly value: string }",
+      "const buildLeaf = (value: string): LeafShape => ({ value })",
+      "export default buildLeaf",
+      "export { buildLeaf }",
+      `const quoted = 'import("./not-an-import")'`,
+      "const templated = `require('./not-an-import')`",
+      `// import { commented } from "./commented"`,
+      `/* require("./commented-require") */`,
+    ].join("\n")
+    expect(importSpecifiersOf(validFixture)).toEqual([])
+
+    const planted = [
+      'import { plain } from "./plain"',
+      'import type { Typed } from "./typed"',
+      'import "./side-effect"',
+      'export { plain } from "./plain"',
+      'export * from "./barrel"',
+      'export type { Typed } from "./typed"',
+      'const dynamic = await import("./dynamic")',
+      'const required = require("./required")',
+      "const computedImport = await import(path)",
+      "const computedRequire = require(path)",
+      'type Imported = import("./type-query").Imported',
+      'import equal = require("./equals")',
+    ].join("\n")
+    expect(importSpecifiersOf(planted).sort()).toEqual([
+      "./barrel",
+      "./dynamic",
+      "./equals",
+      "./plain",
+      "./plain",
+      "./required",
+      "./side-effect",
+      "./type-query",
+      "./typed",
+      "./typed",
+      "<computed:path>",
+      "<computed:path>",
+    ])
   })
 })

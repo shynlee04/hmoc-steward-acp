@@ -124,7 +124,6 @@ describe("VJ-4 continuity, compaction and cross-Harness switch", () => {
         antigravity: {
           FAKE_ACP_CONFIG: agy.config,
           FAKE_ACP_MODEL_THINKING: AGY_1_4_3_MODEL_THINKING,
-          FAKE_ACP_NATIVE_POLICY: "1",
         },
       },
     })
@@ -208,7 +207,6 @@ describe("VJ-4 continuity, compaction and cross-Harness switch", () => {
         antigravity: {
           FAKE_ACP_CONFIG: agy.config,
           FAKE_ACP_MODEL_THINKING: AGY_1_4_3_MODEL_THINKING,
-          FAKE_ACP_NATIVE_POLICY: "1",
         },
       },
     })
@@ -305,7 +303,6 @@ describe("VJ-4 continuity, compaction and cross-Harness switch", () => {
           options: [{ value: "medium", name: "Medium" }, { value: "high", name: "High" }],
         },
       }),
-      FAKE_ACP_NATIVE_POLICY: "1",
     }
     const first = await bootJourney({ harnesses: { antigravity: agyEnv } })
     boots.push(first)
@@ -384,7 +381,6 @@ describe("VJ-4 continuity, compaction and cross-Harness switch", () => {
         antigravity: {
           FAKE_ACP_CONFIG: agy.config,
           FAKE_ACP_MODEL_THINKING: AGY_1_4_3_MODEL_THINKING,
-          FAKE_ACP_NATIVE_POLICY: "1",
         },
       },
     })

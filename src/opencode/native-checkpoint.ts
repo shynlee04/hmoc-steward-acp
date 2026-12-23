@@ -81,20 +81,20 @@ export const nativeCheckpointSummary = (binding: CheckpointBinding): string => {
 }
 
 // ---------------------------------------------------------------------------
-// ND-36 portable context fold (REQ-NDEL-23, ADR-009).
+// ND-36 portable context fold (REQ-NDEL-23, ADR-009, amended by ADR-020).
 //
-// The deterministic local compaction: the hook hands this composer the same
-// lowered `Message[]` the host's own summarize path would send to a model —
-// one user-role `<conversation-checkpoint>` row for the prior completed
-// barrier when one leads the window, then the post-barrier rows. The result
-// is a durable verbatim transcript of the whole window (prior fold
-// transcripts re-supplied verbatim first, then this window's rows) plus a
-// bounded goal-preserving summary. Nothing foreign-side, nothing secret,
-// nothing the window does not carry — and a row the serializer cannot
-// represent makes the WHOLE fold degenerate rather than silently dropping.
+// Deterministic local compaction over the host-lowered `Message[]` window:
+// carries forward only the prior barrier's compact summary (<= 4,096 chars,
+// never verbatim `priorTranscript` re-nesting), bounds tool payloads at
+// 2,000 chars, and caps total transcript bytes at 128 KiB with explicit
+// middle-row omission markers preserving earliest goal + newest tail.
+// An unrepresentable row still degenerates the whole fold rather than
+// silently dropping content.
 // ---------------------------------------------------------------------------
 
 const FOLD_SUMMARY_LIMIT = 4096
+const FOLD_TOOL_OUTPUT_CAP = 2000
+const FOLD_TRANSCRIPT_MAX_BYTES = 128 * 1024
 const FOLD_GOAL_LIMIT = 1200
 const FOLD_PROGRESS_LIMIT = 800
 const FOLD_ROW_LIMIT = 400
@@ -106,9 +106,12 @@ export interface FoldPrior {
   // well-formed checkpoint blob is also classified as the barrier row —
   // that is the shape the host lowers, never a partial-content match.
   readonly checkpointID?: string
-  // The prior barrier's own `metadata.transcript` when non-empty — present
-  // only for a fold barrier; legacy/host barriers carry none.
+  // Non-empty only for a prior Steward fold barrier so `<recent-context>` is
+  // stripped rather than re-expanded; never concatenated verbatim (ADR-20A).
   readonly transcript?: string
+  // The prior barrier's compact summary carried forward when not already
+  // lowered into `messages` as a `<conversation-checkpoint>` row.
+  readonly summary?: string
 }
 
 export type FoldVerdict =
@@ -153,6 +156,9 @@ export const isFoldCheckpointRow = (message: unknown): boolean => {
   return record?.role === "user" && checkpointText(record.content) !== undefined
 }
 
+const capText = (text: string, limit: number): string =>
+  text.length <= limit ? text : `${text.slice(0, limit)}…[+${text.length - limit} chars truncated]`
+
 // One settled tool-result union member → text; "invalid" is a malformed part,
 // which the row propagates as unrepresentable.
 const toolResultText = (part: Record<string, unknown>): string | "invalid" => {
@@ -163,9 +169,10 @@ const toolResultText = (part: Record<string, unknown>): string | "invalid" => {
   const label = `[tool ${name} (${id})]`
   const decoded = decodeToolOutput(result, "checkpoint")
   if (decoded === undefined) return "invalid"
-  if (decoded.kind === "error") return `${label} error: ${decoded.text}`
-  if (decoded.kind === "denied") return `${label} denied: ${decoded.text}`
-  return `${label} result: ${decoded.text}`
+  const text = capText(decoded.text, FOLD_TOOL_OUTPUT_CAP)
+  if (decoded.kind === "error") return `${label} error: ${text}`
+  if (decoded.kind === "denied") return `${label} denied: ${text}`
+  return `${label} result: ${text}`
 }
 
 const toolCallText = (part: Record<string, unknown>): string | "invalid" => {
@@ -173,7 +180,7 @@ const toolCallText = (part: Record<string, unknown>): string | "invalid" => {
   const id = typeof part.id === "string" && part.id !== "" ? part.id : undefined
   if (name === undefined || id === undefined) return "invalid"
   const input = safeJson(part.input ?? {})
-  return input === undefined ? "invalid" : `[tool ${name} (${id})] input: ${input}`
+  return input === undefined ? "invalid" : `[tool ${name} (${id})] input: ${capText(input, FOLD_TOOL_OUTPUT_CAP)}`
 }
 
 // The exact span the host's withRecentText injects — removed only when the
@@ -194,6 +201,7 @@ interface SerializedRow {
   readonly head: string
   readonly body: string
   readonly foldable: boolean
+  readonly isCompaction?: boolean
   // First-class conversation content for the summary census.
   readonly userText?: string
   readonly assistantText?: string
@@ -220,9 +228,11 @@ const serializeRow = (message: unknown, prior: FoldPrior | undefined): Serialize
     (id !== undefined && id === prior?.checkpointID && allTextContent(content))
   )) {
     const wholeText = checkpoint ?? joinTextParts(content) ?? ""
-    const kept = prior?.transcript === undefined || prior.transcript === "" ? wholeText : stripRecentContext(wholeText)
+    const isPriorFold = (prior?.transcript !== undefined && prior.transcript !== "") ||
+      (prior?.summary !== undefined && prior.summary !== "")
+    const kept = isPriorFold ? capText(stripRecentContext(wholeText), FOLD_SUMMARY_LIMIT) : wholeText
     if (kept === "") return undefined
-    return { head: rowHead("compaction", id), body: kept, foldable: true }
+    return { head: rowHead("compaction", id), body: kept, foldable: true, isCompaction: true }
   }
   if (role === "user") {
     if (typeof content === "string") {
@@ -320,6 +330,98 @@ const serializeRow = (message: unknown, prior: FoldPrior | undefined): Serialize
   return undefined
 }
 
+const utf8Bytes = (text: string): number => Buffer.byteLength(text, "utf8")
+
+const truncateUtf8 = (text: string, maxBytes: number): string => {
+  if (maxBytes <= 0) return ""
+  if (utf8Bytes(text) <= maxBytes) return text
+  const suffix = "…[truncated]"
+  const bodyBudget = Math.max(0, maxBytes - utf8Bytes(suffix))
+  if (bodyBudget === 0) return utf8Bytes(suffix) <= maxBytes ? suffix : ""
+  let lo = 0
+  let hi = text.length
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1
+    const safeEnd = mid < text.length && text.charCodeAt(mid - 1) >= 0xd800 && text.charCodeAt(mid - 1) <= 0xdbff ? mid - 1 : mid
+    if (utf8Bytes(text.slice(0, safeEnd)) <= bodyBudget) lo = mid
+    else hi = mid - 1
+  }
+  const end = lo > 0 && lo < text.length && text.charCodeAt(lo - 1) >= 0xd800 && text.charCodeAt(lo - 1) <= 0xdbff ? lo - 1 : lo
+  return `${text.slice(0, end)}${suffix}`
+}
+
+const formatBlock = (row: SerializedRow): string => `${row.head}\n${row.body}`
+
+// ADR-20A bounded linear fold: carry forward only the prior barrier's compact
+// summary (never verbatim `priorTranscript`), drop oldest middle rows with an
+// explicit omission marker when over 128 KiB, and preserve goal + newest tail.
+const assembleBoundedTranscript = (
+  header: string,
+  rows: readonly SerializedRow[],
+  priorSummary: string | undefined,
+): string => {
+  const blocks: readonly SerializedRow[] =
+    priorSummary !== undefined && priorSummary !== "" && !rows.some((row) => row.isCompaction)
+      ? [{ head: "### compaction <prior-summary>", body: capText(priorSummary, FOLD_SUMMARY_LIMIT), foldable: true, isCompaction: true }, ...rows]
+      : rows
+  const full = [header, ...blocks.map(formatBlock)].join("\n\n")
+  if (utf8Bytes(full) <= FOLD_TRANSCRIPT_MAX_BYTES) return full
+
+  const pinned = new Set<number>()
+  const firstCompaction = blocks.findIndex((row) => row.isCompaction)
+  if (firstCompaction !== -1) pinned.add(firstCompaction)
+  const firstUser = blocks.findIndex((row) => row.userText !== undefined)
+  if (firstUser !== -1) pinned.add(firstUser)
+
+  const headBlocks = blocks.filter((_, idx) => pinned.has(idx))
+  const restBlocks = blocks.filter((_, idx) => !pinned.has(idx))
+
+  const headerText = truncateUtf8(header, Math.min(2048, FOLD_TRANSCRIPT_MAX_BYTES))
+  let remaining = FOLD_TRANSCRIPT_MAX_BYTES - utf8Bytes(headerText)
+
+  const headBudget = restBlocks.length > 0 ? Math.floor(remaining * 0.35) : remaining
+  const headSections: string[] = []
+  let headUsed = 0
+  for (let i = 0; i < headBlocks.length; i += 1) {
+    const raw = formatBlock(headBlocks[i]!)
+    const slotsLeft = headBlocks.length - i
+    const budgetForSlot = Math.max(0, Math.floor((headBudget - headUsed) / slotsLeft) - 2)
+    const section = utf8Bytes(raw) <= budgetForSlot ? raw : truncateUtf8(raw, budgetForSlot)
+    if (section !== "") {
+      headSections.push(section)
+      headUsed += 2 + utf8Bytes(section)
+    }
+  }
+  remaining = Math.max(0, remaining - headUsed)
+
+  const tailReversed: string[] = []
+  let tailUsed = 0
+  for (let i = restBlocks.length - 1; i >= 0; i -= 1) {
+    const section = formatBlock(restBlocks[i]!)
+    const sectionBytes = 2 + utf8Bytes(section)
+    const markerBytes = i > 0 ? 2 + utf8Bytes(`[...${i} older rows omitted]`) : 0
+    if (tailUsed + sectionBytes + markerBytes > remaining) break
+    tailReversed.push(section)
+    tailUsed += sectionBytes
+  }
+  if (restBlocks.length > 0 && tailReversed.length === 0) {
+    const omitted = restBlocks.length - 1
+    const markerBytes = omitted > 0 ? 2 + utf8Bytes(`[...${omitted} older rows omitted]`) : 0
+    const newest = truncateUtf8(formatBlock(restBlocks[restBlocks.length - 1]!), Math.max(0, remaining - 2 - markerBytes))
+    if (newest !== "") tailReversed.push(newest)
+  }
+
+  const tailSections = tailReversed.reverse()
+  const omittedCount = restBlocks.length - tailSections.length
+  const assembled = [
+    headerText,
+    ...headSections,
+    ...(omittedCount > 0 ? [`[...${omittedCount} older rows omitted]`] : []),
+    ...tailSections,
+  ].join("\n\n")
+  return utf8Bytes(assembled) <= FOLD_TRANSCRIPT_MAX_BYTES ? assembled : truncateUtf8(assembled, FOLD_TRANSCRIPT_MAX_BYTES)
+}
+
 // The visible native window → {bounded summary, durable transcript}, or a
 // labelled degenerate verdict. `messages` is the lowered wire form the host
 // itself assembled — the fold consumes it verbatim, never re-reads durable
@@ -345,9 +447,11 @@ export const foldWindow = (input: {
   if (!rows.some((row) => row.foldable)) {
     return { kind: "degenerate", reason: rows.length === 0 ? "the window carries no rows" : "the window carries no foldable conversation rows (tool-identity or empty text only)" }
   }
-  const window = [`## native context fold — ${input.kind} · ${harnessLabel(input.harness)} · ${input.sessionID}`, ...rows.map((row) => `${row.head}\n${row.body}`)].join("\n\n")
-  const priorTranscript = input.prior?.transcript
-  const transcript = priorTranscript === undefined || priorTranscript === "" ? window : `${priorTranscript}\n\n${window}`
+  const transcript = assembleBoundedTranscript(
+    `## native context fold — ${input.kind} · ${harnessLabel(input.harness)} · ${input.sessionID}`,
+    rows,
+    input.prior?.summary,
+  )
 
   const users = rows.flatMap((row) => row.userText === undefined ? [] : [row.userText])
   const assistant = [...rows].reverse().find((row) => row.assistantText !== undefined)?.assistantText

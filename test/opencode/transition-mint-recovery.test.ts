@@ -108,8 +108,9 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
             }),
             loadSession: async () => ({}),
             setConfigOption: async (_sid, configId, value) => {
-              setConfigs.push({ optionId: configId, value })
-              if (configId === "thinking_level") currentThinking = value
+              const textValue = String(value)
+              setConfigs.push({ optionId: configId, value: textValue })
+              if (configId === "thinking_level") currentThinking = textValue
               return {
                 configOptions: [
                   {
@@ -1787,9 +1788,10 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
             }),
             loadSession: async () => ({}),
             setConfigOption: async (_sid, configId, value) => {
-              writes.push({ configId, value })
-              if (configId === "model") currentModel = value
-              if (configId === "thought_level") currentThinking = value
+              const textValue = String(value)
+              writes.push({ configId, value: textValue })
+              if (configId === "model") currentModel = textValue
+              if (configId === "thought_level") currentThinking = textValue
               return { configOptions: catalogFor(currentModel, currentThinking) }
             },
             prompt: async (sid) => {
@@ -2121,7 +2123,7 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
       bound: undefined,
       childSessionID: "ses_restore_missing",
       scope: { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] },
-      assertedMode: antigravityProfile.delegatedMode,
+      permissionSelection: { kind: "delegated", mode: antigravityProfile.delegatedMode, modeCandidates: [antigravityProfile.delegatedMode], regime: "delegated" },
       scopedCoverage: (coverage) => coverage,
       cursor: cursorMissing,
     })
@@ -2154,7 +2156,7 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
       bound: driftedBound,
       childSessionID: "ses_restore_drifted",
       scope: { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] },
-      assertedMode: antigravityProfile.delegatedMode,
+      permissionSelection: { kind: "delegated", mode: antigravityProfile.delegatedMode, modeCandidates: [antigravityProfile.delegatedMode], regime: "delegated" },
       scopedCoverage: (coverage) => coverage,
       cursor: { prior: driftedBound },
     })
@@ -2203,7 +2205,7 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
             }),
             loadSession: async () => ({}),
             setConfigOption: async (_sid, _id, value) => {
-              currentModel = value
+              currentModel = String(value)
               return { configOptions: catalog(currentModel) }
             },
             prompt: async (sid) => {
@@ -2323,7 +2325,7 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               if (id === "model" && value === "gemini-4-carbon") {
                 throw new Error("cannot restore carbon")
               }
-              if (id === "model") model = value
+              if (id === "model") model = String(value)
               return { configOptions: opts(model, thinking) }
             },
             prompt: async () => ({ text: "ok", thoughts: "", stopReason: "end_turn" }),
@@ -2429,7 +2431,7 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
             }),
             loadSession: async () => ({}),
             setConfigOption: async (_sid, id, value) => {
-              if (id === "thinking_level") thinking = value
+              if (id === "thinking_level") thinking = String(value)
               return { configOptions: opts(thinking) }
             },
             prompt: async (sid) => {
@@ -2642,8 +2644,9 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
               configOptions: opts(model),
             }),
             setConfigOption: async (_sid, id, value) => {
-              writes.push({ id, value })
-              if (id === "model") model = value
+              const textValue = String(value)
+              writes.push({ id, value: textValue })
+              if (id === "model") model = textValue
               return { configOptions: opts(model) }
             },
             prompt: async (sid) => {

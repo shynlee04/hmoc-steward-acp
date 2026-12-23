@@ -29,6 +29,7 @@ import {
   withVendorPlanModeCoverage,
 } from "../src/core/mode-policy"
 import { isHostPlatformFs, isStrictPathDescendant, isWindowsPlatform, normalizePlatformRoot, resolveCrossOsEnv } from "../src/cross-os-platform"
+import { INTERACTIVE_ASK_CLASSES, isRejectedAskingMode } from "../src/core/harness-permission-config"
 import { createAccountLaunchCache } from "../src/delegation/account-launch-cache"
 import { createCatalogPublisher } from "../src/delegation/catalog-publish"
 import { createPostAuthDiscoveryScheduler, type PostAuthDiscoveryRegistrations } from "../src/delegation/post-auth-discovery"
@@ -108,23 +109,23 @@ describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins
   })
 
   test("upstream ACP pins advance in lockstep across profiles and host-detect-fold", () => {
-    expect(claudeAcpProfile.launch.acpVersion).toBe("0.117.1")
+    expect(claudeAcpProfile.launch.acpVersion).toBe("0.118.1")
     expect(cursorProfile.launch.acpVersion).toBe("2026.12.10")
-    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.125")
+    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.129")
     expect(githubCopilotProfile.launch.variantArgv?.("npx", "language-server", "npx")).toEqual([
       "npx",
       "-y",
-      "@github/copilot-language-server@1.580.1",
+      "@github/copilot-language-server@1.582.0",
       "--acp",
     ])
-    expect(claudeAcpProfile.supplyChain?.pinnedArchives?.["darwin-aarch64"]?.archive).toContain("/v0.117.1/")
+    expect(claudeAcpProfile.supplyChain?.pinnedArchives?.["darwin-aarch64"]?.archive).toContain("/v0.118.1/")
     expect(claudeAcpProfile.supplyChain?.pinnedArchives?.["darwin-aarch64"]?.sha256).toBe(
-      "58480d5aa55e941d2c75f8a7109e86c03fa25538b4cbc9e5639894b48c6f2ce0",
+      "70b58429c886114e06c808ae7f3fa5367999920d2859eceaff6321aa431cabf0",
     )
 
-    expect(DECLARED_ACP_VERSIONS["claude-acp"]).toBe("0.117.1")
+    expect(DECLARED_ACP_VERSIONS["claude-acp"]).toBe("0.118.1")
     expect(DECLARED_ACP_VERSIONS.cursor).toBe("2026.12.10")
-    expect(DECLARED_ACP_VERSIONS["github-copilot"]).toBe("1.0.125")
+    expect(DECLARED_ACP_VERSIONS["github-copilot"]).toBe("1.0.129")
     expect(HARNESS_ACP_RESOLUTION.cursor?.envOverrideAliases).toEqual(["GROK_AGENT_BIN"])
     expect(HARNESS_ACP_RESOLUTION.cursor?.commands).toEqual(["cursor-agent", "agent", "grok"])
     expect(HARNESS_ACP_RESOLUTION.cursor?.configAliases).toEqual(["grok-build", "grok"])
@@ -196,7 +197,8 @@ describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins
     const copilotUi = harnessUiDescriptor("github-copilot")
     expect(copilotUi.runtimeVariantLabels?.options.map((opt) => opt.value)).toEqual(["cli", "language-server"])
     expect(copilotUi.runtimeVariantLabels?.description.length).toBeGreaterThan(0)
-    expect(devinProfile.askingMode).toBe("normal")
+    expect(devinProfile.askingMode).toBeUndefined()
+    expect(devinProfile.askingModes).toBeUndefined()
   })
 })
 
@@ -262,11 +264,54 @@ describe("ACP-V2-14 Pillar 2: Universal ACP mode-URI matching, permissions facet
     expect(claudeAcpProfile.delegatedModes).toEqual(["default", "auto"])
     expect(claudeAcpProfile.askingModes).toEqual(["default"])
     expect(claudeAcpProfile.planModes).toEqual(["plan"])
-    expect(devinProfile.askingModes).toEqual(["normal"])
-    expect(devinProfile.askingModes).not.toContain("ask")
+    expect(devinProfile.askingModes).toBeUndefined()
+    expect(devinProfile.permissionMetadata?.readOnlyQaModes).toEqual([])
+    expect(devinProfile.permissionMetadata?.askingPosture).toEqual({
+      kind: "none",
+      reason: "devin-acp-lacks-edit-asking-mode",
+      readOnlyQa: {
+        modes: ["ask"],
+        coveredDenyClasses: ["edit", "shell"],
+        requiresLiveModeVerification: true,
+      },
+    })
     // Cursor asking posture is metadata-sourced (default-interactive);
     // the profile carries no askingModes shadow.
     expect(cursorProfile.askingModes).toBeUndefined()
+    expect(cursorProfile.permissionMetadata?.readOnlyQaModes).toEqual(["ask"])
+    expect(githubCopilotProfile.askingModes).toBeUndefined()
+    expect(githubCopilotProfile.permissionMetadata?.askingPosture).toEqual({
+      kind: "permissions-facet",
+      facet: { id: "allow_all", askingValue: "off" },
+      coveredAskClasses: INTERACTIVE_ASK_CLASSES,
+    })
+
+    // Slice 2: reversed advertised order, candidate precedence, bare/official URI equivalence,
+    // unrelated #agent rejection, and rejection of BOTH Q&A sets.
+    expect(resolveAdvertisedMode([COPILOT_PLAN_URI, "default", "agent", COPILOT_AGENT_URI], githubCopilotProfile.delegatedModes)).toBe(COPILOT_AGENT_URI)
+    expect(resolveAdvertisedMode(["default", "agent"], githubCopilotProfile.delegatedModes)).toBe("agent")
+    expect(resolveAdvertisedMode(["agent", COPILOT_AGENT_URI], githubCopilotProfile.delegatedModes)).toBe(COPILOT_AGENT_URI)
+    expect(resolveAdvertisedMode(["https://evil.example/modes#agent"], githubCopilotProfile.delegatedModes)).toBeUndefined()
+    expect(resolveAdvertisedMode(["plan", COPILOT_PLAN_URI], githubCopilotProfile.planModes)).toBe(COPILOT_PLAN_URI)
+    expect(resolveAdvertisedMode(["https://evil.example/modes#agent", "default"], githubCopilotProfile.delegatedModes)).toBe("default")
+    expect(isRejectedAskingMode("ask", cursorProfile.permissionMetadata)).toBe(true)
+    expect(isRejectedAskingMode("ask", devinProfile.permissionMetadata)).toBe(true)
+    expect(
+      isRejectedAskingMode("qa-only", {
+        ...devinProfile.permissionMetadata!,
+        askingPosture: {
+          kind: "none",
+          reason: "devin-acp-lacks-edit-asking-mode",
+          readOnlyQa: { modes: ["qa-only"], coveredDenyClasses: ["edit", "shell"], requiresLiveModeVerification: true },
+        },
+      }),
+    ).toBe(true)
+    expect(
+      isRejectedAskingMode("cursor-qa", {
+        ...cursorProfile.permissionMetadata!,
+        readOnlyQaModes: ["cursor-qa"],
+      }),
+    ).toBe(true)
   })
 
   test("decodes category:'permissions' (allow_all) in acp-session-catalog and persists it in CatalogEvidenceObservation", () => {
@@ -1708,6 +1753,163 @@ rl.on("line", (line) => {
     expect(existsSync(join(accountsRoot, "cursor", acct.accountId))).toBe(true)
   })
 
+  test("H2: manual login probe and api-key auth reject explicit unauthenticated auth/status_update while preserving blank-ID failure, unknown/absent fallback, cleanup, and secret-free errors", async () => {
+    const dir = scratchDir("acp-v2-14-h2-probe-auth-")
+    const configFile = join(dir, "probe-config.json")
+    const eventsFile = join(dir, "probe-events.json")
+    const peerBin = join(dir, "grok")
+    writeFileSync(
+      peerBin,
+      `#!${process.execPath}
+import { readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const config = JSON.parse(readFileSync(${JSON.stringify(configFile)}, "utf8"));
+const events = {
+  methods: [],
+  closed: false,
+  xaiApiKey: process.env.XAI_API_KEY ?? null,
+  cursorApiKey: process.env.CURSOR_API_KEY ?? null,
+};
+const flush = () => writeFileSync(${JSON.stringify(eventsFile)}, JSON.stringify(events));
+flush();
+const finish = () => {
+  if (events.closed) return;
+  events.closed = true;
+  flush();
+  process.exit(0);
+};
+process.on("SIGTERM", finish);
+const rl = createInterface({ input: process.stdin });
+rl.on("close", finish);
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  events.methods.push(msg.method);
+  flush();
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } } }) + "\\n");
+    if (config.authState !== null) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "auth/status_update", params: { state: config.authState } }) + "\\n");
+    }
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: config.sessionId } }) + "\\n");
+  } else if (msg.method === "session/close") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+  }
+});
+`,
+    )
+    chmodSync(peerBin, 0o755)
+    const ambientSecret = testToken("ambient-h2-", "-secret")
+    const osEnv = resolveCrossOsEnv({
+      platform: process.platform,
+      arch: process.arch,
+      homedir: dir,
+      env: { PATH: process.env.PATH ?? "", XAI_API_KEY: ambientSecret },
+    })
+    const setConfig = (authState: string | null, sessionId: string): void => {
+      writeFileSync(configFile, JSON.stringify({ authState, sessionId }))
+    }
+    const readEvents = (): { readonly methods: readonly string[]; readonly closed: boolean; readonly xaiApiKey: string | null; readonly cursorApiKey: string | null } => {
+      const parsed: unknown = JSON.parse(readFileSync(eventsFile, "utf8"))
+      return {
+        methods: isRecord(parsed) && Array.isArray(parsed.methods) ? parsed.methods.filter((entry): entry is string => typeof entry === "string") : [],
+        closed: isRecord(parsed) && parsed.closed === true,
+        xaiApiKey: isRecord(parsed) && typeof parsed.xaiApiKey === "string" ? parsed.xaiApiKey : null,
+        cursorApiKey: isRecord(parsed) && typeof parsed.cursorApiKey === "string" ? parsed.cursorApiKey : null,
+      }
+    }
+    const rejectionOf = async (promise: Promise<unknown>): Promise<Error> => {
+      try {
+        await promise
+      } catch (error) {
+        return error instanceof Error ? error : new Error(String(error))
+      }
+      throw new Error("expected rejection")
+    }
+    const probe = (authState: string | null, sessionId: string): Promise<void> => {
+      setConfig(authState, sessionId)
+      return probeManualAccountAuth({
+        profile: cursorProfile,
+        resolvedBin: peerBin,
+        cwd: dir,
+        osEnv,
+        baseEnv: { PATH: process.env.PATH ?? "", XAI_API_KEY: ambientSecret },
+        settingsEnv: {},
+        oauthBinaryKind: "vendor-cli",
+        timeoutMs: 5_000,
+      })
+    }
+
+    const unauthenticatedError = await rejectionOf(probe("unauthenticated", "grok-h2-unauth"))
+    expect(unauthenticatedError.message).toContain("sign-in verification failed")
+    expect(unauthenticatedError.message).toContain("unauthenticated")
+    expect(unauthenticatedError.message).not.toContain(ambientSecret)
+    const unauthenticatedEvents = readEvents()
+    expect(unauthenticatedEvents.methods).toEqual(["initialize", "session/new", "session/close"])
+    expect(unauthenticatedEvents.closed).toBe(true)
+
+    await probe("authenticated", "grok-h2-auth")
+    expect(readEvents().methods).toEqual(["initialize", "session/new", "session/close"])
+    await probe("unknown", "grok-h2-unknown")
+    await probe(null, "grok-h2-absent")
+
+    const blankError = await rejectionOf(probe("authenticated", "   "))
+    expect(blankError.message).toContain("sign-in verification failed")
+    expect(blankError.message).toContain("sessionId")
+    expect(blankError.message).not.toContain(ambientSecret)
+    const blankEvents = readEvents()
+    expect(blankEvents.methods).not.toContain("session/close")
+    expect(blankEvents.closed).toBe(true)
+
+    const storage = hostStorage()
+    const secretWrites: Array<{ readonly key: string; readonly value: string }> = []
+    const settingsStore = createProviderSettingsStore({
+      storage,
+      osEnv,
+      secretStore: {
+        get: async () => undefined,
+        set: async (key, value) => {
+          secretWrites.push({ key, value })
+        },
+        remove: async () => {},
+      },
+    })
+    const oauth = createOAuthIntegrationController({
+      profiles: [cursorProfile],
+      storage,
+      settingsStore,
+      cwd: dir,
+      accountsRoot: join(dir, "accounts"),
+      osEnv,
+      baseEnv: { PATH: process.env.PATH ?? "", XAI_API_KEY: ambientSecret },
+      resolveBinary: () => peerBin,
+      onAuthChanged: async () => {},
+    })
+    activeCleanups.push(() => oauth.dispose())
+
+    const apiKey = testToken("sk-h2-api-key-", "secret")
+    setConfig("unauthenticated", "grok-h2-api-key-unauth")
+    const apiKeyError = await rejectionOf(oauth.start({ harnessId: "cursor", methodId: "api-key", apiKey, label: "H2 Unverified" }))
+    expect(apiKeyError.message).toContain("sign-in verification failed")
+    expect(apiKeyError.message).toContain("unauthenticated")
+    expect(apiKeyError.message).not.toContain(apiKey)
+    expect(apiKeyError.message).not.toContain(ambientSecret)
+    expect(await readAuthState(storage, "cursor")).toBeUndefined()
+    expect(secretWrites).toEqual([])
+    const apiKeyEvents = readEvents()
+    expect(apiKeyEvents.methods).toEqual(["initialize", "session/new", "session/close"])
+    expect(apiKeyEvents.closed).toBe(true)
+    expect(apiKeyEvents.xaiApiKey).toBe(apiKey)
+    expect(apiKeyEvents.cursorApiKey).toBe(apiKey)
+
+    setConfig("authenticated", "grok-h2-api-key-auth")
+    const started = await oauth.start({ harnessId: "cursor", methodId: "api-key", apiKey, label: "H2 Verified" })
+    expect(started.status).toBe("signed-in")
+    expect(started.mode).toBe("key")
+    expect(secretWrites.some((entry) => entry.value === apiKey)).toBe(true)
+    expect((await readAuthState(storage, "cursor"))?.state).toBe("signed-in")
+  }, 30_000)
+
   test("B-2: probeManualAccountAuth resolves symlinked npx -> npx-cli.js (with fallbackCommands & runtimeVariant) and symlinked agy -> custom-launcher via resolveLaunch", async () => {
     const dir = scratchDir("acp-v2-14-b2-symlink-probe-")
     const binDir = join(dir, "bin")
@@ -1752,7 +1954,7 @@ rl.on("line", (line) => {
       env: { PATH: binDir, HOME: dir },
     })
 
-    // 1. claude-acp with resolvedBin:null discovers fallbackCommands:["npx"] symlinked -> npx-cli.js and preserves ["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"].
+    // 1. claude-acp with resolvedBin:null discovers fallbackCommands:["npx"] symlinked -> npx-cli.js and preserves ["-y", "@agentclientprotocol/claude-agent-acp@0.118.1"].
     await probeManualAccountAuth({
       profile: claudeAcpProfile,
       resolvedBin: null,
@@ -1764,7 +1966,7 @@ rl.on("line", (line) => {
     })
     expect(JSON.parse(readFileSync(npxArgvFile, "utf8"))).toEqual([
       "-y",
-      "@agentclientprotocol/claude-agent-acp@0.117.1",
+      "@agentclientprotocol/claude-agent-acp@0.118.1",
     ])
 
     // 2. github-copilot with symlinked npxLink and runtimeVariant:"language-server" preserves variantArgv.
@@ -1780,7 +1982,7 @@ rl.on("line", (line) => {
     })
     expect(JSON.parse(readFileSync(npxArgvFile, "utf8"))).toEqual([
       "-y",
-      "@github/copilot-language-server@1.580.1",
+      "@github/copilot-language-server@1.582.0",
       "--acp",
     ])
 

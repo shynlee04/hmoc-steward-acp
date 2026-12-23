@@ -13,6 +13,7 @@ import {
   type NativePermissionRule,
 } from "../src/core/permission-policy"
 import {
+  claudeAcpProfile,
   devinProfile,
   githubCopilotProfile,
   type HarnessProfile,
@@ -403,7 +404,7 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
   test("buildScopedCoverage labels pre-spawn asking evidence provisional and narrows unmediated coverage to edit-only", async () => {
     const cwd = tempWorkspace("acp-v2-16-liveverify-")
     const withBridge = createNativeDelegationDriver({
-      profile: devinProfile,
+      profile: claudeAcpProfile,
       cwd,
       storage: memoryStore(),
       sessionParentage: rootParentage,
@@ -419,11 +420,13 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
     expect(runtime).toBeDefined()
     if (runtime === undefined) return
     const baseInput = {
-      planTarget: false,
-      regime: "asking" as const,
-      mode: "normal",
+      selection: {
+        kind: "asking" as const,
+        mode: "default",
+        modeCandidates: ["default"],
+        regime: "asking" as const,
+      },
       liveCatalog: undefined,
-      permissionsFacet: undefined,
       autoBridgeReady: false,
       grantEnabled: false,
     }
@@ -435,13 +438,13 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
     const provisionalChannel = unverified?.channels.find((c) => c.id === "asking-mode")
     expect(provisionalChannel).toBeDefined()
     expect(provisionalChannel?.evidence).toContain("provisional")
-    const verified = buildScopedCoverage(runtime, { ...baseInput, availableModes: ["normal", "plan"] })(undefined)
+    const verified = buildScopedCoverage(runtime, { ...baseInput, availableModes: ["default", "plan"] })(undefined)
     const verifiedChannel = verified?.channels.find((c) => c.id === "asking-mode")
     expect(verifiedChannel).toBeDefined()
     expect(verifiedChannel?.evidence).not.toContain("provisional")
 
     const withoutBridge = createNativeDelegationDriver({
-      profile: devinProfile,
+      profile: claudeAcpProfile,
       cwd,
       storage: memoryStore(),
       sessionParentage: rootParentage,
@@ -455,7 +458,7 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
     if (bareRuntime === undefined) return
     // Without a host bridge the channel narrows to edit-only degraded
     // coverage (foreign asks still settle through the driver bridge).
-    const unmediated = buildScopedCoverage(bareRuntime, { ...baseInput, availableModes: ["normal", "plan"] })(undefined)
+    const unmediated = buildScopedCoverage(bareRuntime, { ...baseInput, availableModes: ["default", "plan"] })(undefined)
     const unmediatedAsking = unmediated?.channels.find((c) => c.id === "asking-mode")
     expect(unmediatedAsking?.actions).toEqual(["edit"])
   })
@@ -675,10 +678,10 @@ describe("ACP-V2-16 Slice 1: production ForeignPermissionMediator wiring and ver
             alive: true,
             newSession: async () => ({
               sessionId: "foreign-aa-only",
-              modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+              modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "ask" }, { id: "plan" }, { id: "bypass" }] },
             }),
             loadSession: async () => ({
-              modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+              modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "ask" }, { id: "plan" }, { id: "bypass" }] },
             }),
             prompt: async () => {
               promptStarted = true
@@ -826,7 +829,7 @@ describe("ACP-V2-16 Slice 2: asking posture, Copilot allow_all=off, URI mode mat
         },
         setConfigOption: async (_sid, configId, value) => {
           calls.push(`session/set_config_option:${configId}=${value}`)
-          if (configId === "allow_all") allowAll = value
+          if (configId === "allow_all") allowAll = String(value)
           return { configOptions: makeConfigOptions() }
         },
         close: async () => {},
@@ -924,10 +927,10 @@ describe("ACP-V2-16 Slice 2: asking posture, Copilot allow_all=off, URI mode mat
         alive: true,
         newSession: async () => ({
           sessionId: "foreign-gates-16",
-          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "ask" }, { id: "plan" }, { id: "bypass" }] },
         }),
         loadSession: async () => ({
-          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "ask" }, { id: "plan" }, { id: "bypass" }] },
         }),
         prompt: async () => {
           prompts += 1
@@ -1042,6 +1045,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
 
   const createModeBHarness = (opts: {
     readonly cwd: string
+    readonly profile?: HarnessProfile
     readonly crossOsEnv?: ReturnType<typeof resolveCrossOsEnv>
     readonly createChild?: (input: Parameters<NativeForeignChildrenPort["create"]>[0]) => ReturnType<NativeForeignChildrenPort["create"]>
     readonly roleScope?: ((input: { readonly sessionID: string; readonly agentID: string }) => Promise<NativeRoleScope>) | null
@@ -1071,14 +1075,17 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
     const spawnEngine: SpawnEngine = async (input) => {
       events = input.events
       let prompts = 0
+      const sessionModes = opts.profile?.id === "claude-acp"
+        ? { currentModeId: "acceptEdits", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] }
+        : { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "ask" }, { id: "plan" }, { id: "bypass" }] }
       return {
         alive: true,
         newSession: async () => ({
           sessionId: "foreign-root-sub",
-          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+          modes: sessionModes,
         }),
         loadSession: async () => ({
-          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+          modes: sessionModes,
         }),
         prompt: async () => {
           prompts += 1
@@ -1093,8 +1100,9 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
         close: async () => { releasePrompt?.() },
       }
     }
+    const activeProfile = opts.profile ?? devinProfile
     const driver = createNativeDelegationDriver({
-      profile: devinProfile,
+      profile: activeProfile,
       cwd: opts.cwd,
       crossOsEnv: opts.crossOsEnv,
       storage: memoryStore(),
@@ -1110,7 +1118,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
         ? {}
         : {
             roleScope: opts.roleScope ?? (async ({ agentID }) =>
-              agentID === "build" || agentID === devinProfile.internalAgent
+              agentID === "build" || agentID === activeProfile.internalAgent
                 ? { kind: "resolved", agent: agentID, rules: [{ action: "*", resource: "*", effect: "allow" }] }
                 : { kind: "unknown", agent: agentID, reason: `unknown OpenCode agent "${agentID}"` }),
           }),
@@ -1119,11 +1127,11 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
 
     const startActiveTurn = async (abortSignal?: AbortSignal, agent = "build") => {
       const first = await collectStream(
-        (await driver.doStream(primaryCall(devinProfile, "ses_root_sub", [userMsg("bind")], agent))).stream,
+        (await driver.doStream(primaryCall(activeProfile, "ses_root_sub", [userMsg("bind")], agent))).stream,
       )
       expect(first.error).toBeUndefined()
       const callOpts = primaryCall(
-        devinProfile,
+        activeProfile,
         "ses_root_sub",
         [userMsg("bind"), { role: "assistant", content: [] }, userMsg("spawn subagent")],
         agent,
@@ -1228,17 +1236,19 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
   test("bootstrapped Mode-B subagent prioritizes internalAgent over broader parentActing so child shell deny/ask rules are enforced", async () => {
     const runBootstrappedCase = async (cfg: {
       readonly label: string
+      readonly profile?: HarnessProfile
       readonly parentAgent: string
       readonly parentRules: readonly NativePermissionRule[]
       readonly childAgentRules: readonly NativePermissionRule[] | undefined
       readonly replyOnce?: boolean
     }) => {
       const cwd = tempWorkspace(`acp-v2-16-boot-child-${cfg.label}-`)
+      const activeProfile = cfg.profile ?? devinProfile
       const mediator = createForeignPermissionMediator({ cwd, platform: "linux" })
       const sessions = new Map<string, { readonly agent?: string; readonly permissions: readonly NativePermissionRule[] }>()
       const agentCatalog = new Map<string, readonly NativePermissionRule[]>([
         [cfg.parentAgent, cfg.parentRules],
-        ...(cfg.childAgentRules === undefined ? [] : [[devinProfile.internalAgent, cfg.childAgentRules] as const]),
+        ...(cfg.childAgentRules === undefined ? [] : [[activeProfile.internalAgent, cfg.childAgentRules] as const]),
       ])
       const scopeCalls: Array<{ readonly sessionID: string; readonly agentID: string }> = []
       const askCalls: Array<{
@@ -1282,6 +1292,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
       }
       const h = createModeBHarness({
         cwd,
+        profile: activeProfile,
         bridge,
         createChild: async (input) => {
           const narrowed = narrowChildSessionPermissions({
@@ -1365,6 +1376,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
 
     const unestablishedFallback = await runBootstrappedCase({
       label: "unest-child",
+      profile: claudeAcpProfile,
       parentAgent: "reviewer",
       parentRules: [
         { action: "*", resource: "*", effect: "allow" },
@@ -1378,7 +1390,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
     expect(unestablishedFallback.askCalls[0]?.sessionID.startsWith("ses_fsub")).toBe(true)
     expect(unestablishedFallback.askCalls[0]?.agent).toBe("reviewer")
     expect(unestablishedFallback.askCalls[0]?.evaluatedEffect).toBe("ask")
-    expect(unestablishedFallback.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent, "reviewer"])
+    expect(unestablishedFallback.scopeCalls.map((c) => c.agentID)).toEqual([claudeAcpProfile.internalAgent, "reviewer"])
   })
 
   test("Mode-B subagent ask falls back to parent session only when bootstrap fails", async () => {
@@ -1494,10 +1506,10 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
           alive: true,
           newSession: async () => ({
             sessionId: "foreign-deny-root",
-            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "ask" }, { id: "plan" }, { id: "bypass" }] },
           }),
           loadSession: async () => ({
-            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+            modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "ask" }, { id: "plan" }, { id: "bypass" }] },
           }),
           prompt: async () => {
             prompts += 1
@@ -1775,6 +1787,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
     const narrowParentAskCalls: Array<{ readonly id: string; readonly sessionID: string; readonly agent?: string; readonly save?: readonly string[] }> = []
     const narrowParentHarness = createModeBHarness({
       cwd: narrowParentDir,
+      profile: claudeAcpProfile,
       foreignCoverage: {
         channels: [{ id: "client-fs", actions: ["edit"], evidence: "host client-fs deny" }],
       },
@@ -1797,8 +1810,8 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
             ],
           }
         }
-        if (agentID === devinProfile.internalAgent) {
-          return { kind: "resolved", agent: devinProfile.internalAgent, rules: [{ action: "*", resource: "*", effect: "allow" }] }
+        if (agentID === claudeAcpProfile.internalAgent) {
+          return { kind: "resolved", agent: claudeAcpProfile.internalAgent, rules: [{ action: "*", resource: "*", effect: "allow" }] }
         }
         return { kind: "unestablished" }
       },
@@ -1821,7 +1834,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
     for (let i = 0; i < 100 && narrowParentAskCalls.length === 0; i += 1) await Bun.sleep(5)
     expect(narrowParentAskCalls).toHaveLength(1)
     expect(narrowParentAskCalls[0]?.sessionID).toBe("ses_root_sub")
-    expect(narrowParentAskCalls[0]?.agent).toBe(devinProfile.internalAgent)
+    expect(narrowParentAskCalls[0]?.agent).toBe(claudeAcpProfile.internalAgent)
     expect(narrowParentAskCalls[0]?.save).toBeUndefined()
     narrowParentHarness.driver.hostPermissionReply({ sessionID: "ses_root_sub", requestID: narrowParentAskCalls[0]!.id, reply: "once" })
     expect(await shellAskPromise).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
@@ -2012,6 +2025,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
     }
     const c2Harness = createModeBHarness({
       cwd: c2Dir,
+      profile: claudeAcpProfile,
       foreignCoverage: {
         channels: [{ id: "client-fs", actions: ["edit"], evidence: "host client-fs deny" }],
       },
@@ -2029,8 +2043,8 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
             ],
           }
         }
-        if (agentID === devinProfile.internalAgent) {
-          return { kind: "resolved", agent: devinProfile.internalAgent, rules: [{ action: "*", resource: "*", effect: "allow" }] }
+        if (agentID === claudeAcpProfile.internalAgent) {
+          return { kind: "resolved", agent: claudeAcpProfile.internalAgent, rules: [{ action: "*", resource: "*", effect: "allow" }] }
         }
         return { kind: "unestablished" }
       },
@@ -2245,10 +2259,10 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
         alive: true,
         newSession: async () => ({
           sessionId: "foreign-compact-1",
-          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "ask" }, { id: "plan" }, { id: "bypass" }] },
         }),
         loadSession: async () => ({
-          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "ask" }, { id: "plan" }, { id: "bypass" }] },
         }),
         prompt: async (sid, text) => {
           if (text === "/compact") {
@@ -2311,7 +2325,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
         alive: true,
         newSession: async () => ({
           sessionId: `foreign-sw-${++sessionSeq}`,
-          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+          modes: { currentModeId: "acceptEdits", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
           configOptions: [{
             id: "model",
             name: "Model",
@@ -2324,7 +2338,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
           }],
         }),
         loadSession: async () => ({
-          modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits" }, { id: "normal" }] },
+          modes: { currentModeId: "acceptEdits", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
         }),
         prompt: async () => ({ stopReason: "end_turn", text: "ok", thoughts: "" }),
         cancel: async () => {},
@@ -2344,7 +2358,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
         close: async () => {},
       })
       const driver = createNativeDelegationDriver({
-        profile: devinProfile,
+        profile: claudeAcpProfile,
         cwd,
         storage: memoryStore(),
         sessionParentage: parentage,
@@ -2372,7 +2386,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     const rootDriver = makeDriver(rootParentage, rootRole)
     const rootFirst = await collectStream(
       (await rootDriver.doStream({
-        ...primaryCall(devinProfile, "ses_root_sw", [userMsg("turn 1")], "careful"),
+        ...primaryCall(claudeAcpProfile, "ses_root_sw", [userMsg("turn 1")], "careful"),
         headers: {
           "x-opencode-session-id": "ses_root_sw",
           "x-opencode-model-id": "swe-2",
@@ -2390,7 +2404,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     const rootModelSwitch = await collectStream(
       (await rootDriver.doStream({
         ...primaryCall(
-          devinProfile,
+          claudeAcpProfile,
           "ses_root_sw",
           [userMsg("turn 1"), { role: "assistant", content: [{ type: "text", text: "ok" }] }, userMsg("turn 2")],
           "build",
@@ -2418,7 +2432,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     const childDriver = makeDriver(verifiedChildParentage("ses_parent_sw"), childRole)
     const childFirst = await collectStream(
       (await childDriver.doStream({
-        ...primaryCall(devinProfile, "ses_child_sw", [userMsg("turn 1")], "careful-child", "ses_parent_sw"),
+        ...primaryCall(claudeAcpProfile, "ses_child_sw", [userMsg("turn 1")], "careful-child", "ses_parent_sw"),
         headers: {
           "x-opencode-session-id": "ses_child_sw",
           "x-opencode-parent-session-id": "ses_parent_sw",
@@ -2437,7 +2451,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     const childModelSwitch = await collectStream(
       (await childDriver.doStream({
         ...primaryCall(
-          devinProfile,
+          claudeAcpProfile,
           "ses_child_sw",
           [userMsg("turn 1"), { role: "assistant", content: [{ type: "text", text: "ok" }] }, userMsg("turn 2")],
           "build",
@@ -2468,7 +2482,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     }
     const rootCompactionDriver = makeDriver(rootParentage, rootCompactionRole)
     const rootPreCompaction = await collectStream(
-      (await rootCompactionDriver.doStream(primaryCall(devinProfile, "ses_root_cmp", [userMsg("turn 1")], "careful"))).stream,
+      (await rootCompactionDriver.doStream(primaryCall(claudeAcpProfile, "ses_root_cmp", [userMsg("turn 1")], "careful"))).stream,
     )
     expect(rootPreCompaction.error).toBeUndefined()
 
@@ -2479,7 +2493,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     }
     const rootCmpPrompt: LanguageModelV3Message[] = [userMsg("after compact")]
     const rootCmpStamp = {
-      ...simulatedNativeIds(devinProfile.provider).stamp(rootCmpPrompt, {
+      ...simulatedNativeIds(claudeAcpProfile.provider).stamp(rootCmpPrompt, {
         ids: ["msg_after_root_1"],
         role: { agent: "build", system: "" },
       }),
@@ -2490,14 +2504,14 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     }
     const rootPostCompaction = await collectStream(
       (await rootCompactionDriver.doStream({
-        ...primaryCall(devinProfile, "ses_root_cmp", rootCmpPrompt, "build"),
+        ...primaryCall(claudeAcpProfile, "ses_root_cmp", rootCmpPrompt, "build"),
         headers: {
           "x-opencode-session-id": "ses_root_cmp",
           "x-opencode-model-id": "swe-2",
           [NATIVE_DELEGATION_KIND_HEADER]: "primary",
         },
         providerOptions: {
-          [devinProfile.provider]: {
+          [claudeAcpProfile.provider]: {
             [NATIVE_CONSUMED_KEY]: rootCmpStamp,
           },
         },
@@ -2518,7 +2532,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     const childCompactionDriver = makeDriver(verifiedChildParentage("ses_parent_cmp"), childCompactionRole)
     const childPreCompaction = await collectStream(
       (await childCompactionDriver.doStream(
-        primaryCall(devinProfile, "ses_child_cmp", [userMsg("turn 1")], "careful-child", "ses_parent_cmp"),
+        primaryCall(claudeAcpProfile, "ses_child_cmp", [userMsg("turn 1")], "careful-child", "ses_parent_cmp"),
       )).stream,
     )
     expect(childPreCompaction.error).toBeUndefined()
@@ -2530,7 +2544,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     }
     const childCmpPrompt: LanguageModelV3Message[] = [userMsg("after compact")]
     const childCmpStamp = {
-      ...simulatedNativeIds(devinProfile.provider).stamp(childCmpPrompt, {
+      ...simulatedNativeIds(claudeAcpProfile.provider).stamp(childCmpPrompt, {
         ids: ["msg_after_child_1"],
         role: { agent: "build", system: "" },
       }),
@@ -2541,7 +2555,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     }
     const childPostCompaction = await collectStream(
       (await childCompactionDriver.doStream({
-        ...primaryCall(devinProfile, "ses_child_cmp", childCmpPrompt, "build", "ses_parent_cmp"),
+        ...primaryCall(claudeAcpProfile, "ses_child_cmp", childCmpPrompt, "build", "ses_parent_cmp"),
         headers: {
           "x-opencode-session-id": "ses_child_cmp",
           "x-opencode-parent-session-id": "ses_parent_cmp",
@@ -2549,7 +2563,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
           [NATIVE_DELEGATION_KIND_HEADER]: "primary",
         },
         providerOptions: {
-          [devinProfile.provider]: {
+          [claudeAcpProfile.provider]: {
             [NATIVE_CONSUMED_KEY]: childCmpStamp,
           },
         },
@@ -2642,26 +2656,20 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
   })
 
   test("MCP HTTP tools/call keeps application/json responses 100% pure JSON and emits SSE : keepalive only when Accept: text/event-stream is negotiated", async () => {
-    const bridge = await startSessionMcpBridge(
-      {
-        parentSessionID: "ses_mcp_keepalive",
-        harnessProviderID: "devin",
-        internalAgent: "devin-delegate",
-        resolveBridge: () => true,
-        checkDepthAllowed: async () => ({ allowed: true }),
-        subagentPort: {
-          listAgents: async () => [{ id: "reviewer", mode: "subagent", hidden: false }],
-          executeSubagent: async () => {
-            await Bun.sleep(60)
-            return { sessionID: "ses_child_mcp", status: "completed", output: "mcp-done" }
-          },
-        },
+    const bridge = await startSessionMcpBridge({
+      parentSessionID: "ses_mcp_keepalive",
+      harnessProviderID: "devin",
+      internalAgent: "devin-delegate",
+      resolveBridge: () => true,
+      checkDepthAllowed: async () => ({ allowed: true }),
+      subagentPort: {
+        listAgents: async () => [{ id: "reviewer", mode: "subagent", hidden: false }],
+        executeSubagent: async () => ({ sessionID: "ses_child_mcp", status: "running", output: "mcp-done" }),
       },
-      { sseKeepaliveMs: 15 },
-    )
+    })
     disposers.push(() => bridge.close())
 
-    // 1. application/json -> 100% pure JSON (no ": keepalive" bytes corrupting JSON body!).
+    // 1. application/json -> 100% pure JSON.
     const jsonRes = await fetch(bridge.url, {
       method: "POST",
       headers: {
@@ -2683,7 +2691,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     const jsonParsed: unknown = JSON.parse(jsonRaw)
     expect(typeof jsonParsed).toBe("object")
 
-    // 2. Accept: text/event-stream -> emits SSE ": keepalive\n\n" during wait and finishes with event: message JSON-RPC payload.
+    // 2. Accept: text/event-stream -> responds with text/event-stream; charset=utf-8 and event: message JSON-RPC payload via writeSseJson.
     const sseRes = await fetch(bridge.url, {
       method: "POST",
       headers: {
@@ -2699,15 +2707,16 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
       }),
     })
     expect(sseRes.status).toBe(200)
-    expect(sseRes.headers.get("content-type")).toContain("text/event-stream")
+    expect(sseRes.headers.get("content-type")).toBe("text/event-stream; charset=utf-8")
     const sseRaw = await sseRes.text()
-    expect(sseRaw).toContain(": keepalive\n\n")
+    expect(sseRaw).not.toContain(": keepalive")
     expect(sseRaw).toContain("event: message\n")
     const dataLine = sseRaw.split("\n").find((line) => line.startsWith("data: "))
     expect(dataLine).toBeDefined()
     const ssePayload: unknown = JSON.parse((dataLine ?? "").slice("data: ".length))
     expect(typeof ssePayload === "object" && ssePayload !== null && Reflect.get(ssePayload, "id") === 2).toBe(true)
 
+    // 3. Accept: application/json, text/event-stream -> wake-first calls negotiate immediate application/json without keepalive frames.
     for (const version of ["2025-03-26", "2025-06-18"]) {
       const combined = await fetch(bridge.url, {
         method: "POST",
@@ -2724,10 +2733,10 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
           params: { name: "opencode_subagent", arguments: { agent: "reviewer", prompt: "hi", background: false } },
         }),
       })
-      expect(combined.headers.get("content-type")).toContain("text/event-stream")
+      expect(combined.headers.get("content-type")).toContain("application/json")
       const body = await combined.text()
-      expect(body).toContain(": keepalive\n\n")
-      expect(body).toContain('event: message\ndata: {"jsonrpc":"2.0","id":3,"result":')
+      expect(body).not.toContain(": keepalive")
+      expect(body).toContain('{"jsonrpc":"2.0","id":3,"result":')
       expect(body).toContain("mcp-done")
     }
   })
@@ -2753,7 +2762,11 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     const request = async (method: string, params?: object) => {
       const response = await fetch(bridge.url, {
         method: "POST",
-        headers: { authorization: `Bearer ${bridge.token}`, accept: "application/json" },
+        headers: {
+          authorization: `Bearer ${bridge.token}`,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
       })
       expect(response.status).toBe(200)
@@ -2781,7 +2794,8 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
   ]
 
   test("[B-1] plan -> build restores confirmed baselineModeId when non-asking AND stays in asking mode (normal / allow_all=off) when edit:allow + shell:ask", async () => {
-    // 1. Devin non-asking plan -> build restores confirmed baselineModeId ("smart"), never shadowed by delegatedModes ("accept-edits").
+    // 1. Devin non-asking plan -> build restores confirmed baselineModeId ("smart"), never shadowed by delegatedModes ("accept-edits"),
+    //    while any prompted ask class fails closed with devin-acp-lacks-edit-asking-mode and zero fabricated normal writes.
     const devinDir = tempWorkspace("acp-v2-16-b1-devin-")
     const devinModes: string[] = []
     let devinCurrentMode = "smart"
@@ -2793,6 +2807,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         { action: "edit", resource: "*", effect: "deny" },
       ],
     }
+    const realDevinModes = [{ id: "accept-edits" }, { id: "smart" }, { id: "ask" }, { id: "plan" }, { id: "bypass" }]
     const devinDriver = createNativeDelegationDriver({
       profile: devinProfile,
       cwd: devinDir,
@@ -2806,16 +2821,10 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         alive: true,
         newSession: async () => ({
           sessionId: "foreign-b1-devin",
-          modes: {
-            currentModeId: devinCurrentMode,
-            availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "normal" }, { id: "plan" }],
-          },
+          modes: { currentModeId: devinCurrentMode, availableModes: realDevinModes },
         }),
         loadSession: async () => ({
-          modes: {
-            currentModeId: devinCurrentMode,
-            availableModes: [{ id: "accept-edits" }, { id: "smart" }, { id: "normal" }, { id: "plan" }],
-          },
+          modes: { currentModeId: devinCurrentMode, availableModes: realDevinModes },
         }),
         prompt: async () => ({ stopReason: "end_turn", text: "ok", thoughts: "" }),
         cancel: async () => {},
@@ -2837,7 +2846,22 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
     expect(t1.error).toBeUndefined()
     expect(devinModes).toEqual(["plan"])
 
-    // 1a. Switch plan -> build with edit:allow + shell:ask -> MUST assert "normal" (asking mode), NOT restore "smart"!
+    // 1a. Switch plan -> build unrestricted -> MUST restore confirmed baselineModeId ("smart"), NOT "accept-edits"!
+    devinModes.length = 0
+    devinRole = {
+      kind: "resolved",
+      agent: "build",
+      rules: [{ action: "*", resource: "*", effect: "allow" }],
+    }
+    const t2Msgs: LanguageModelV3Message[] = [m1, { role: "assistant", content: [{ type: "text", text: "ok" }] }, userMsg("Build freely")]
+    const t2 = await collectStream(
+      (await devinDriver.doStream(primaryCall(devinProfile, "ses_b1_devin", t2Msgs, "build"))).stream,
+    )
+    expect(t2.error).toBeUndefined()
+    expect(devinModes).toEqual(["smart"])
+    expect(devinCurrentMode).toBe("smart")
+
+    // 1b. Shell ask on Devin refuses honestly and writes no fabricated normal mode.
     devinModes.length = 0
     devinRole = {
       kind: "resolved",
@@ -2847,17 +2871,20 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         { action: "shell", resource: "*", effect: "ask" },
       ],
     }
-    const t2Msgs: LanguageModelV3Message[] = [m1, { role: "assistant", content: [{ type: "text", text: "ok" }] }, userMsg("Build with shell ask")]
-    const t2 = await collectStream(
-      (await devinDriver.doStream(primaryCall(devinProfile, "ses_b1_devin", t2Msgs, "build"))).stream,
+    const t3Msgs: LanguageModelV3Message[] = [...t2Msgs, { role: "assistant", content: [{ type: "text", text: "ok" }] }, userMsg("Build with shell ask")]
+    const t3 = await collectStream(
+      (await devinDriver.doStream(primaryCall(devinProfile, "ses_b1_devin", t3Msgs, "build"))).stream,
     )
-    expect(t2.error).toBeUndefined()
-    expect(devinModes).toEqual(["normal"])
-    expect(devinCurrentMode).toBe("normal")
+    expect(String(t3.error?.error ?? "")).toContain("devin-acp-lacks-edit-asking-mode")
+    expect(devinModes).toEqual([])
+    expect(devinCurrentMode).toBe("smart")
 
-    // 1b. Switch back to plan, then to unrestricted build -> MUST restore confirmed baselineModeId ("smart"), NOT "accept-edits"!
-    devinModes.length = 0
-    devinRole = {
+    // 1c. Claude-acp positive asking posture: plan -> build under edit:allow + shell:ask preserves asking mode "default"
+    //     instead of restoring the confirmed baselineModeId.
+    const claudeDir = tempWorkspace("acp-v2-16-b1-claude-")
+    const claudeModes: string[] = []
+    let claudeCurrentMode = "acceptEdits"
+    let claudeRole: NativeRoleScope = {
       kind: "resolved",
       agent: "plan",
       rules: [
@@ -2865,26 +2892,58 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         { action: "edit", resource: "*", effect: "deny" },
       ],
     }
-    const t3Msgs: LanguageModelV3Message[] = [...t2Msgs, { role: "assistant", content: [{ type: "text", text: "ok" }] }, userMsg("Back to plan")]
-    const t3 = await collectStream(
-      (await devinDriver.doStream(primaryCall(devinProfile, "ses_b1_devin", t3Msgs, "plan"))).stream,
+    const claudeSessionModes = [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }]
+    const claudeDriver = createNativeDelegationDriver({
+      profile: claudeAcpProfile,
+      cwd: claudeDir,
+      storage: memoryStore(),
+      sessionParentage: rootParentage,
+      permissionBridge: {
+        ask: async (input) => ({ kind: "decided", id: input.id, effect: "allow", reply: "once", source: "user" }),
+      },
+      roleScope: async () => claudeRole,
+      spawnEngine: async () => ({
+        alive: true,
+        newSession: async () => ({
+          sessionId: "foreign-b1-claude",
+          modes: { currentModeId: claudeCurrentMode, availableModes: claudeSessionModes },
+        }),
+        loadSession: async () => ({
+          modes: { currentModeId: claudeCurrentMode, availableModes: claudeSessionModes },
+        }),
+        prompt: async () => ({ stopReason: "end_turn", text: "ok", thoughts: "" }),
+        cancel: async () => {},
+        setMode: async (_sid, modeId) => {
+          claudeModes.push(modeId)
+          claudeCurrentMode = modeId
+          return {}
+        },
+        setConfigOption: async () => ({}),
+        close: async () => {},
+      }),
+    })
+    drivers.push(claudeDriver)
+    const cm = userMsg("Start in plan on claude")
+    const c1 = await collectStream(
+      (await claudeDriver.doStream(primaryCall(claudeAcpProfile, "ses_b1_claude", [cm], "plan"))).stream,
     )
-    expect(t3.error).toBeUndefined()
-    expect(devinModes).toEqual(["plan"])
-
-    devinModes.length = 0
-    devinRole = {
+    expect(c1.error).toBeUndefined()
+    claudeModes.length = 0
+    claudeRole = {
       kind: "resolved",
       agent: "build",
-      rules: [{ action: "*", resource: "*", effect: "allow" }],
+      rules: [
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "shell", resource: "*", effect: "ask" },
+      ],
     }
-    const t4Msgs: LanguageModelV3Message[] = [...t3Msgs, { role: "assistant", content: [{ type: "text", text: "ok" }] }, userMsg("Build freely")]
-    const t4 = await collectStream(
-      (await devinDriver.doStream(primaryCall(devinProfile, "ses_b1_devin", t4Msgs, "build"))).stream,
+    const claudeMessages: LanguageModelV3Message[] = [cm, { role: "assistant", content: [{ type: "text", text: "ok" }] }, userMsg("Build with shell ask")]
+    const c2 = await collectStream(
+      (await claudeDriver.doStream(primaryCall(claudeAcpProfile, "ses_b1_claude", claudeMessages, "build"))).stream,
     )
-    expect(t4.error).toBeUndefined()
-    expect(devinModes).toEqual(["smart"])
-    expect(devinCurrentMode).toBe("smart")
+    expect(c2.error).toBeUndefined()
+    expect(claudeModes).toEqual(["default"])
+    expect(claudeCurrentMode).toBe("default")
 
     // 2. Copilot plan -> build with edit:allow + shell:ask restores agent mode AND asserts allow_all=off before prompt.
     const copDir = tempWorkspace("acp-v2-16-b1-cop-")
@@ -2945,7 +3004,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         },
         setConfigOption: async (_sid, configId, value) => {
           copCalls.push(`session/set_config_option:${configId}=${value}`)
-          if (configId === "allow_all") copAllowAll = value
+          if (configId === "allow_all") copAllowAll = String(value)
           return { configOptions: copConfig() }
         },
         close: async () => {},
@@ -3006,7 +3065,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         prompt: async () => {},
       }
       const driver = createNativeDelegationDriver({
-        profile: devinProfile,
+        profile: claudeAcpProfile,
         cwd,
         storage: memoryStore(),
         sessionParentage: rootParentage,
@@ -3029,10 +3088,10 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
             alive: true,
             newSession: async () => ({
               sessionId: "foreign-b2-root",
-              modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }, { id: "plan" }] },
+              modes: { currentModeId: "acceptEdits", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
             }),
             loadSession: async () => ({
-              modes: { currentModeId: "normal", availableModes: [{ id: "accept-edits" }, { id: "normal" }, { id: "plan" }] },
+              modes: { currentModeId: "acceptEdits", availableModes: [{ id: "acceptEdits" }, { id: "default" }, { id: "plan" }] },
             }),
             prompt: async () => {
               prompts += 1
@@ -3051,12 +3110,12 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
       drivers.push(driver)
 
       const first = await collectStream(
-        (await driver.doStream(primaryCall(devinProfile, "ses_b2_parent", [userMsg("bind")], cfg.parentAgent))).stream,
+        (await driver.doStream(primaryCall(claudeAcpProfile, "ses_b2_parent", [userMsg("bind")], cfg.parentAgent))).stream,
       )
       expect(first.error).toBeUndefined()
       const active = await driver.doStream(
         primaryCall(
-          devinProfile,
+          claudeAcpProfile,
           "ses_b2_parent",
           [userMsg("bind"), { role: "assistant", content: [] }, userMsg("work")],
           cfg.parentAgent,
@@ -3107,9 +3166,9 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
               ],
             },
     })
-    expect(bootEsc.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent])
+    expect(bootEsc.scopeCalls.map((c) => c.agentID)).toEqual([claudeAcpProfile.internalAgent])
     expect(bootEsc.askCalls).toHaveLength(1)
-    expect(bootEsc.askCalls[0]?.agent).toBe(devinProfile.internalAgent)
+    expect(bootEsc.askCalls[0]?.agent).toBe(claudeAcpProfile.internalAgent)
     expect(bootEsc.askCalls[0]?.sessionID.startsWith("ses_fsub")).toBe(true)
 
     // 2. Restricted parent ("reviewer") + foreign subagent claiming agentId "build" on bootstrapped === false -> reads parent + verified internalAgent, NEVER escalates to "build"!
@@ -3129,9 +3188,9 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
               ],
             },
     })
-    expect(fallbackEsc.scopeCalls.map((c) => c.agentID)).toEqual(["reviewer", devinProfile.internalAgent])
+    expect(fallbackEsc.scopeCalls.map((c) => c.agentID)).toEqual(["reviewer", claudeAcpProfile.internalAgent])
     expect(fallbackEsc.askCalls).toHaveLength(1)
-    expect(fallbackEsc.askCalls[0]?.agent).toBe(devinProfile.internalAgent)
+    expect(fallbackEsc.askCalls[0]?.agent).toBe(claudeAcpProfile.internalAgent)
     expect(fallbackEsc.askCalls[0]?.sessionID).toBe("ses_b2_parent")
 
     // 3. Absent parentActing on bootstrapped === false -> fails closed immediately (never falls through to internalAgent or route.agentId)!
@@ -3163,8 +3222,8 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
       bootstrapFails: false,
       roleScope: async ({ sessionID, agentID }) => {
         if (sessionID.startsWith("ses_fsub")) failNow = true
-        if (failNow && agentID === devinProfile.internalAgent) {
-          return { kind: "unknown", agent: devinProfile.internalAgent, reason: "host sqlite read error" }
+        if (failNow && agentID === claudeAcpProfile.internalAgent) {
+          return { kind: "unknown", agent: claudeAcpProfile.internalAgent, reason: "host sqlite read error" }
         }
         return { kind: "resolved", agent: agentID, rules: [{ action: "*", resource: "*", effect: "allow" }] }
       },
@@ -3175,7 +3234,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
       message: expect.any(String),
     })
     expect(hostErr.askCalls).toHaveLength(0)
-    expect(hostErr.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent])
+    expect(hostErr.scopeCalls.map((c) => c.agentID)).toEqual([claudeAcpProfile.internalAgent])
     expect(hostErr.journalEvents.some((e) => e.event === "refuse" && e.reason === "unknown-agent-context")).toBe(true)
 
     // 4b. Unestablished internalAgent + real host read error (`unknown`) on parentActing -> fails closed immediately!
@@ -3186,7 +3245,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
       bootstrapFails: false,
       roleScope: async ({ sessionID, agentID }) => {
         if (sessionID.startsWith("ses_fsub")) failParentNow = true
-        if (failParentNow && agentID === devinProfile.internalAgent) {
+        if (failParentNow && agentID === claudeAcpProfile.internalAgent) {
           return { kind: "unestablished" }
         }
         if (failParentNow && agentID === "reviewer") {
@@ -3201,7 +3260,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
       message: expect.any(String),
     })
     expect(parentHostErr.askCalls).toHaveLength(0)
-    expect(parentHostErr.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent, "reviewer"])
+    expect(parentHostErr.scopeCalls.map((c) => c.agentID)).toEqual([claudeAcpProfile.internalAgent, "reviewer"])
 
     // 5. Bootstrapped child with unestablished internalAgent (matching childHasAgent: false) falls back cleanly to parentActing (never foreign route.agentId).
     let unestablishNow = false
@@ -3211,14 +3270,14 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
       bootstrapFails: false,
       roleScope: async ({ sessionID, agentID }) => {
         if (sessionID.startsWith("ses_fsub")) unestablishNow = true
-        if (unestablishNow && agentID === devinProfile.internalAgent) {
+        if (unestablishNow && agentID === claudeAcpProfile.internalAgent) {
           return { kind: "unestablished" }
         }
         return { kind: "resolved", agent: agentID, rules: [{ action: "*", resource: "*", effect: "allow" }] }
       },
     })
     expect(fallbackToParent.outcome).toEqual({ outcome: "selected", optionId: "perm-allow-once" })
-    expect(fallbackToParent.scopeCalls.map((c) => c.agentID)).toEqual([devinProfile.internalAgent, "reviewer"])
+    expect(fallbackToParent.scopeCalls.map((c) => c.agentID)).toEqual([claudeAcpProfile.internalAgent, "reviewer"])
     expect(fallbackToParent.askCalls).toHaveLength(1)
     expect(fallbackToParent.askCalls[0]?.agent).toBe("reviewer")
     expect(fallbackToParent.askCalls[0]?.sessionID.startsWith("ses_fsub")).toBe(true)
@@ -3230,7 +3289,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
       dropParentActing: true,
       bootstrapFails: false,
       roleScope: async ({ agentID }) => {
-        if (agentID === devinProfile.internalAgent) return { kind: "unestablished" }
+        if (agentID === claudeAcpProfile.internalAgent) return { kind: "unestablished" }
         return { kind: "resolved", agent: agentID, rules: [{ action: "*", resource: "*", effect: "allow" }] }
       },
     })
@@ -4047,7 +4106,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
     ])
   })
 
-  test("mid-turn replacement attached during setConfigOption (quota failover) still runs verifyLiveAskingPosture and assertBypass before session/prompt", async () => {
+  test("mid-turn replacement attached during setConfigOption (quota failover) still runs verifyLivePermissionPosture and assertBypass before session/prompt", async () => {
     const runFailoverReplaceCase = async (mode: "confirm" | "omitted-facet" | "unconfirmed-empty") => {
       const cwd = tempWorkspace(`acp-v2-16-qfo-replace-${mode}-`)
       const copilotWithFailover: HarnessProfile = {
@@ -4163,7 +4222,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
             setConfigOption: async (_sid, configId, value) => {
               engine2Calls.push(`session/set_config_option:${configId}=${value}`)
               if (configId === "model") {
-                engine2Model = value
+                engine2Model = String(value)
                 return { configOptions: makeOptions(engine2Model, mode === "omitted-facet" ? undefined : engine2AllowAll) }
               }
               if (mode === "unconfirmed-empty") return {}
@@ -4220,29 +4279,26 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
     ])
   })
 
-  test("[m-1] MCP HTTP SSE keepalive timer clears cleanly on early client disconnect without cancelling the child", async () => {
+  test("[m-1] MCP HTTP early client disconnect does not abort an in-flight handler signal, while bridge.close() aborts it cleanly", async () => {
     let sawCancel = false
-    let sawDetach = false
+    let enteredHandler = false
     let releaseHandler: (() => void) | undefined
-    const bridge = await startSessionMcpBridge(
-      {
-        parentSessionID: "ses_mcp_m1_close",
-        harnessProviderID: "devin",
-        internalAgent: "devin-delegate",
-        resolveBridge: () => true,
-        checkDepthAllowed: async () => ({ allowed: true }),
-        subagentPort: {
-          listAgents: async () => [{ id: "reviewer", mode: "subagent", hidden: false }],
-          executeSubagent: async (_args, signal, waitOptions) => {
-            signal.addEventListener("abort", () => { sawCancel = true }, { once: true })
-            waitOptions?.detachSignal?.addEventListener("abort", () => { sawDetach = true }, { once: true })
-            await new Promise<void>((resolve) => { releaseHandler = resolve })
-            return { sessionID: "ses_child_m1", status: "completed", output: "done" }
-          },
+    const bridge = await startSessionMcpBridge({
+      parentSessionID: "ses_mcp_m1_close",
+      harnessProviderID: "devin",
+      internalAgent: "devin-delegate",
+      resolveBridge: () => true,
+      checkDepthAllowed: async () => ({ allowed: true }),
+      subagentPort: {
+        listAgents: async () => [{ id: "reviewer", mode: "subagent", hidden: false }],
+        executeSubagent: async (_args, signal) => {
+          enteredHandler = true
+          signal.addEventListener("abort", () => { sawCancel = true }, { once: true })
+          await new Promise<void>((resolve) => { releaseHandler = resolve })
+          return { sessionID: "ses_child_m1", status: "running", output: "done" }
         },
       },
-      { sseKeepaliveMs: 10 },
-    )
+    })
     disposers.push(() => bridge.close())
 
     const clientAbort = new AbortController()
@@ -4260,22 +4316,15 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         method: "tools/call",
         params: { name: "opencode_subagent", arguments: { agent: "reviewer", prompt: "hi", background: false } },
       }),
-    })
-    // Wait for headers + at least one keepalive, then abort client socket while handler is still pending.
-    const res = await fetchPromise
-    expect(res.status).toBe(200)
-    const reader = res.body?.getReader()
-    expect(reader).toBeDefined()
-    await reader!.read()
-    await reader!.cancel()
+    }).catch(() => undefined)
+    for (let i = 0; i < 100 && !enteredHandler; i += 1) await Bun.sleep(10)
+    expect(enteredHandler).toBe(true)
     clientAbort.abort()
-    for (let i = 0; i < 100 && !sawDetach; i += 1) await Bun.sleep(10)
-    expect(sawDetach).toBe(true)
-    expect(sawCancel).toBe(false)
-    // Wait past several keepalive intervals while handler is still unresolved to ensure cleared timer does not throw.
+    await fetchPromise
     await Bun.sleep(40)
-    releaseHandler?.()
+    expect(sawCancel).toBe(false)
     await bridge.close()
+    releaseHandler?.()
     expect(sawCancel).toBe(true)
   })
 

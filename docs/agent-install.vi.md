@@ -1,9 +1,9 @@
 # Hướng dẫn cài đặt nhờ trợ lý AI
 
 > [!NOTE]
-> English is canonical ([agent-install.md](./agent-install.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.8.1`.
+> English is canonical ([agent-install.md](./agent-install.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.9.0`.
 
-Dùng hướng dẫn này khi bạn muốn trợ lý lập trình AI—hoặc một câu lệnh dán nhanh trong OpenCode—kiểm tra điều kiện tiên quyết, cài `hmoc-steward-acp`, cấu hình `opencode.json` và xác minh các Harness một cách an toàn. Tài liệu cho `0.8.1`.
+Dùng hướng dẫn này khi bạn muốn trợ lý lập trình AI—hoặc một câu lệnh dán nhanh trong OpenCode—kiểm tra điều kiện tiên quyết, cài `hmoc-steward-acp`, cấu hình `opencode.json` và xác minh các Harness một cách an toàn. Tài liệu cho `0.9.0`.
 
 ## 1. Cách A: Nạp skill cài đặt tự động
 
@@ -14,11 +14,11 @@ Nếu trợ lý của bạn hỗ trợ `SKILL.md`, hãy chép [skills/hmoc-stewa
 Nếu bạn mở phiên trợ lý mới mà chưa nạp tệp skill, hãy dán nguyên văn prompt sau:
 
 ```text
-Giúp tôi cài đặt và kiểm tra hmoc-steward-acp@0.8.1 cho OpenCode V2 bằng đúng các lệnh và cờ đã xác minh:
-1. Chạy `npx hmoc-steward-acp --check` trước (chỉ đọc) và tóm tắt phiên bản OpenCode V2 cùng trạng thái năm Harness (`devin`, `antigravity`, `claude-acp`, `cursor` / Grok Build, `github-copilot`). Nếu có xung đột tương thích, chạy thêm `npx hmoc-steward-acp --diagnostics` để xuất báo cáo đã ẩn bí mật.
-2. Hỏi tôi muốn cài toàn cục (`opencode plugin add hmoc-steward-acp@0.8.1` hoặc `npx hmoc-steward-acp`) hay theo dự án (`npx hmoc-steward-acp --project .`), và chỉ truyền `--force` nếu tôi xác nhận ghi cấu hình trước khi cài CLI Harness.
-3. Tuyệt đối không ghi API key, token hay các khóa đã ngừng hỗ trợ (như khóa bỏ qua quyền hoặc khóa chọn model/thinking) vào `opencode.json`. Bên trong `plugins[].options.harnesses.<id>`, các khóa hoạt động là `bin`, `bridge` (`boolean | "same-provider" | "same-provider-auto"`), và `runtimeVariant` (`"cli" | "language-server"`).
-4. Sau khi cấu hình xong, nhắc tôi nạp lại cấu hình OpenCode và mở `/acp-harnesses` (TUI) hoặc Settings > ACP Harnesses (Desktop GUI) để kiểm tra đăng nhập và danh sách model (kể cả Auto / Account default trên GitHub Copilot miễn phí).
+Giúp tôi cài đặt và kiểm tra hmoc-steward-acp@0.9.0 cho OpenCode V2 bằng đúng các lệnh và cờ đã xác minh:
+1. Chạy `npx hmoc-steward-acp --check` trước (chỉ đọc) và tóm tắt phiên bản OpenCode V2 cùng trạng thái năm Harness (`devin`, `antigravity`, `claude-acp`, `cursor` / Grok Build, `github-copilot`). Nếu có xung đột tương thích, chạy thêm `npx hmoc-steward-acp --diagnostics` để xuất báo cáo đã ẩn bí mật (hoặc dùng `hmoc_steward_doctor` / `/acp-doctor` khi plugin đã nạp trong OpenCode).
+2. Hỏi tôi muốn cài toàn cục (`opencode plugin add hmoc-steward-acp@0.9.0` hoặc `npx hmoc-steward-acp`) hay theo dự án (`npx hmoc-steward-acp --project .`), và chỉ truyền `--force` nếu tôi xác nhận ghi cấu hình trước khi cài CLI Harness.
+3. Tuyệt đối không ghi API key, token hay các khóa đã ngừng hỗ trợ (như khóa bỏ qua quyền hoặc khóa chọn model/thinking) vào `opencode.json`. Bên trong `plugins[].options.harnesses.<id>`, các khóa hoạt động là `bin`, `bridge` (`boolean | "same-provider" | "same-provider-auto"`), và `runtimeVariant` (`"cli" | "language-server"`); khóa cấp cao nhất `granularDenyPolicy` nhận `"explicit-only"` (mặc định) hoặc `"persist-plain-reject"`.
+4. Sau khi cấu hình xong, nhắc tôi nạp lại cấu hình OpenCode và mở `/acp-harnesses` (TUI) hoặc Settings > ACP Harnesses (Desktop GUI, yêu cầu OpenCode >= 2.6.0) để kiểm tra đăng nhập và danh sách model (kể cả Auto / Account default trên GitHub Copilot miễn phí).
 ```
 
 ## 3. Tham chiếu lệnh cài đặt và tùy chọn hợp lệ
@@ -28,7 +28,7 @@ Trợ lý chỉ nên sử dụng đúng các lệnh và cờ đã xác minh dư�
 ```bash
 npx hmoc-steward-acp --check         # kiểm tra chỉ đọc cho OpenCode V2 và các tệp thực thi Harness
 npx hmoc-steward-acp --diagnostics   # báo cáo môi trường & xung đột đã ẩn bí mật (tùy chọn --json)
-opencode plugin add hmoc-steward-acp@0.8.1
+opencode plugin add hmoc-steward-acp@0.9.0
 npx hmoc-steward-acp                 # kiểm tra điều kiện và ghi opencode.json toàn cục
 npx hmoc-steward-acp --project .     # ghi <dir>/opencode.json cho dự án hiện tại
 npx hmoc-steward-acp --force         # ghi opencode.json ngay cả khi chưa phát hiện CLI Harness nào

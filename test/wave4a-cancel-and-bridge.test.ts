@@ -15,7 +15,6 @@ import {
   NATIVE_DELEGATION_KIND_HEADER,
   NATIVE_DELEGATION_MODEL_HEADER,
   type NativeDelegationStore,
-  type OpenCodeSubagentCallResult,
   type OpenCodeSubagentPort,
   type OpenHarnessSession,
 } from "../src/opencode/provider-adapter"
@@ -188,15 +187,12 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
 
     const subagentPort: OpenCodeSubagentPort = {
       listAgents: async () => [{ id: "general", mode: "subagent", providerID: "openai", modelID: "gpt-6.2-sol" }],
-      executeSubagent: async (input, signal) => {
+      executeSubagent: async (_input, signal) => {
         inFlightCalls += 1
-        if (input.background === false) {
-          foregroundCalls += 1
-          if (foregroundCalls === 1) {
-            fgEntered.resolve()
-            return hangingForeground(signal)
-          }
-          return { sessionID: "ses_foreground_settled", status: "completed", output: "done" }
+        foregroundCalls += 1
+        if (foregroundCalls === 1) {
+          fgEntered.resolve()
+          return hangingForeground(signal)
         }
         return { sessionID: "ses_mcp_bg", status: "running", output: "running:ses_mcp_bg" }
       },
@@ -301,7 +297,6 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
       11,
     )
     await fgEntered.promise
-    expect(driver.hasActiveForegroundSubagents?.(parentSessionID)).toBe(true)
     expect(inFlightCalls).toBe(1)
 
     abort.abort(new Error("esc-batch-abort"))
@@ -349,12 +344,9 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
 
     const subagentPort: OpenCodeSubagentPort = {
       listAgents: async () => [{ id: "general", mode: "subagent", providerID: "openai", modelID: "gpt-6.2-sol" }],
-      executeSubagent: async (input, signal) => {
-        if (input.background === false) {
-          fgEntered.resolve()
-          return hangingForeground(signal)
-        }
-        return { sessionID: "ses_mcp_bg", status: "running", output: "running:ses_mcp_bg" }
+      executeSubagent: async (_input, signal) => {
+        fgEntered.resolve()
+        return hangingForeground(signal)
       },
     }
 
@@ -497,7 +489,6 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
       31,
     )
     await entered.promise
-    expect(bridge.hasActiveForegroundCalls?.()).toBe(true)
 
     bridge.cancelInFlight?.(new Error("esc-batch-abort"))
     // A second pass is a no-op: an aborted controller is not re-aborted.
@@ -507,7 +498,6 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
     expect(settled.status).toBe(200)
     expect(rpcResultText(settled.body)).toContain("esc-batch-abort")
     expect(signals[0]?.aborted).toBe(true)
-    expect(bridge.hasActiveForegroundCalls?.()).toBe(false)
 
     const listed = await postMcpJsonRpc(bridge.url, "tools/list", {}, bridge.token, 32)
     expect(listed.status).toBe(200)
@@ -519,6 +509,7 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
     const hostEntered = deferred<void>()
     const childEntered = deferred<void>()
     const otherEntered = deferred<void>()
+    const capturedSignals = new Map<string, AbortSignal>()
     const runtime = new ProviderRuntime({
       profile: devinProfile,
       cwd,
@@ -530,6 +521,7 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
       subagentPort: {
         listAgents: async () => [{ id: "general", mode: "subagent", providerID: "openai", modelID: "gpt-6.2-sol" }],
         executeSubagent: async (input, signal) => {
+          capturedSignals.set(input.prompt, signal)
           if (input.prompt === "host") {
             hostEntered.resolve()
             return hangingForeground(signal)
@@ -579,9 +571,9 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
     cancelSessionMcpBridgeInFlight(runtime, "ses_wave4a_host", "ses_wave4a_child", new Error("esc-batch-abort"))
     expect((await hostCall).status).toBe(200)
     expect((await childCall).status).toBe(200)
-    expect(host.hasActiveForegroundCalls?.()).toBe(false)
-    expect(child.hasActiveForegroundCalls?.()).toBe(false)
-    expect(other.hasActiveForegroundCalls?.()).toBe(true)
+    expect(capturedSignals.get("host")?.aborted).toBe(true)
+    expect(capturedSignals.get("child")?.aborted).toBe(true)
+    expect(capturedSignals.get("other")?.aborted).toBe(false)
 
     // Unknown keys are a no-op and a second pass over cancelled bridges is safe.
     cancelSessionMcpBridgeInFlight(runtime, "ses_missing_host", "ses_missing_child")
@@ -589,44 +581,34 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
 
     other.cancelInFlight?.(new Error("esc-batch-abort"))
     expect((await otherCall).status).toBe(200)
-    expect(other.hasActiveForegroundCalls?.()).toBe(false)
+    expect(capturedSignals.get("other")?.aborted).toBe(true)
   })
 
-  test("a foreground builtin subagent call settles from the child it launched, and Esc cancels it without waiting", async () => {
+  test("wake-first builtin subagent always passes background=true and returns running without waiting, while cancelSubagents interrupts running children", async () => {
     const cwd = scratchDir()
     const host = pluginHostDouble({ storage: hostStorage(), directory: cwd })
-    const launched = deferred<string>()
     const interrupts: string[] = []
     let observedToolInput: unknown
-
-    Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => ({
-      id: sessionID,
-      agent: "build",
-      ...(sessionID === "ses_foreground_child" ? { outcome: "succeeded" } : {}),
-    }))
     let waitCalls = 0
-    const cancelWaitEntered = deferred<void>()
-    Reflect.set(
-      host.context.session,
-      "wait",
-      async (
-        { sessionID }: { readonly sessionID: string },
-        options?: { readonly signal?: AbortSignal },
-      ) => {
-        waitCalls += 1
-        if (waitCalls === 1) {
-          launched.resolve(sessionID)
-          return
+    let childRunning = true
+
+    Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => {
+      if (sessionID === "ses_foreground_child") {
+        return {
+          id: sessionID,
+          parentID: "ses_wave4a_parent",
+          agent: "general",
+          ...(childRunning ? { time: { created: Date.now() - 1_000, busy: Date.now() } } : { outcome: "interrupted", time: { created: Date.now() - 1_000, idle: Date.now() } }),
         }
-        cancelWaitEntered.resolve()
-        await new Promise<void>((resolve) => {
-          if (options?.signal?.aborted === true) return resolve()
-          options?.signal?.addEventListener("abort", () => resolve(), { once: true })
-        })
-      },
-    )
+      }
+      return { id: sessionID, agent: "build" }
+    })
+    Reflect.set(host.context.session, "wait", async () => {
+      waitCalls += 1
+    })
     Reflect.set(host.context.session, "interrupt", async ({ sessionID }: { readonly sessionID: string }) => {
       interrupts.push(sessionID)
+      childRunning = false
     })
     Reflect.set(
       host.context.tool,
@@ -643,23 +625,22 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
     )
 
     const port = createOpenCodeSubagentPort(host.context)
-    const foreground = await port.executeSubagent(
+    const legacyCall = await port.executeSubagent(
       {
         parentSessionID: "ses_wave4a_parent",
         agent: "general",
-        description: "foreground",
+        description: "legacy fg",
         prompt: "finish the child",
         background: false,
       },
       new AbortController().signal,
     )
-    const waitedFor = await launched.promise
-    expect(waitedFor).toBe("ses_foreground_child")
-    expect(isRecord(observedToolInput) ? observedToolInput["background"] : undefined).toBe(false)
-    expect(foreground).toEqual({
+    expect(waitCalls).toBe(0)
+    expect(isRecord(observedToolInput) ? observedToolInput["background"] : undefined).toBe(true)
+    expect(legacyCall).toEqual({
       sessionID: "ses_foreground_child",
-      status: "completed",
-      output: "Subagent completed without a text response.",
+      status: "running",
+      output: "running",
     })
 
     const background = await port.executeSubagent(
@@ -674,36 +655,27 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
     )
     expect(background.status).toBe("running")
 
-    const esc = new AbortController()
-    const cancelledPromise = port.executeSubagent(
-      {
-        parentSessionID: "ses_wave4a_parent",
-        agent: "general",
-        description: "foreground",
-        prompt: "cancel me",
-        background: false,
-      },
-      esc.signal,
-    )
-    await cancelWaitEntered.promise
-    esc.abort(new Error("esc-cancel"))
-    const cancelled = await cancelledPromise
-    expect(cancelled.status).toBe("error")
-    expect(cancelled.output).toBe("Subagent cancelled (sessionID: ses_foreground_child)")
+    const cancelled = await port.cancelSubagents?.({
+      parentSessionID: "ses_wave4a_parent",
+      sessionIDs: ["ses_foreground_child"],
+    })
     expect(interrupts).toEqual(["ses_foreground_child"])
+    expect(cancelled?.status).toBe("cancelled")
+    expect(cancelled?.children[0]?.status).toBe("interrupted")
   })
 
-  test("a live abort while session.wait is pending forwards the signal, interrupts the child, and settles cancelled", async () => {
+  test("cancelSubagents aborts its settle-poll wait signal cleanly when the caller cancels mid-settle", async () => {
     const cwd = scratchDir()
     const host = pluginHostDouble({ storage: hostStorage(), directory: cwd })
     const waitEntered = deferred<void>()
     const interrupts: string[] = []
     let forwardedSignal: AbortSignal | undefined
-    let executions = 0
 
     Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => ({
       id: sessionID,
+      parentID: sessionID === "ses_wave4a_parent" ? undefined : "ses_wave4a_parent",
       agent: "build",
+      time: { created: Date.now() - 1_000, busy: Date.now() },
     }))
     Reflect.set(
       host.context.session,
@@ -723,29 +695,13 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
     Reflect.set(host.context.session, "interrupt", async ({ sessionID }: { readonly sessionID: string }) => {
       interrupts.push(sessionID)
     })
-    Reflect.set(
-      host.context.tool,
-      "list",
-      async (): Promise<readonly unknown[]> => [
-        {
-          name: "subagent",
-          execute: async () => {
-            executions += 1
-            return { output: { status: "running", sessionID: "ses_mid_wait_child", output: "running" } }
-          },
-        },
-      ],
-    )
 
     const port = createOpenCodeSubagentPort(host.context)
     const abort = new AbortController()
-    const pending = port.executeSubagent(
+    const pending = port.cancelSubagents?.(
       {
         parentSessionID: "ses_wave4a_parent",
-        agent: "general",
-        description: "foreground",
-        prompt: "wait in the child",
-        background: false,
+        sessionIDs: ["ses_mid_wait_child"],
       },
       abort.signal,
     )
@@ -753,13 +709,11 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
     expect(forwardedSignal?.aborted).toBe(false)
     abort.abort(new Error("esc-mid-wait"))
 
-    expect(await pending).toEqual({
-      sessionID: "ses_mid_wait_child",
-      status: "error",
-      output: "Subagent cancelled (sessionID: ses_mid_wait_child)",
-    })
+    const settled = await pending
+    expect(forwardedSignal?.aborted).toBe(true)
     expect(interrupts).toEqual(["ses_mid_wait_child"])
-    expect(executions).toBe(1)
+    expect(settled?.status).toBe("running")
+    expect(settled?.children[0]?.output).toContain("Cancellation requested")
   })
 
   test("a pre-aborted delegation signal refuses before the builtin subagent tool runs", async () => {
@@ -797,79 +751,58 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
     expect(executions).toBe(0)
   })
 
-  test("foreground builtin outcomes map from the OpenCode 2.4.5 child row and fail closed when unreadable", async () => {
+  test("cancelSubagents maps settled child outcomes (succeeded, failed, interrupted) without interrupting terminal children and refuses missing lineage", async () => {
     const cwd = scratchDir()
     const run = async (options: {
       readonly row: Record<string, unknown> | undefined | "throw"
-      readonly sessionGet?: boolean
-      readonly waitThrows?: boolean
     }) => {
       const host = pluginHostDouble({ storage: hostStorage(), directory: cwd })
-      if (options.sessionGet !== false) {
-        Reflect.set(host.context.session, "get", async () => {
-          if (options.row === "throw") throw new Error("session.get exploded")
-          return options.row
-        })
-      } else {
-        Reflect.deleteProperty(host.context.session, "get")
-      }
-      Reflect.set(host.context.session, "wait", async () => {
-        if (options.waitThrows === true) throw new Error("session.wait exploded")
-        return {}
+      const interrupts: string[] = []
+      Reflect.set(host.context.session, "get", async () => {
+        if (options.row === "throw") throw new Error("session.get exploded")
+        return options.row
       })
-      Reflect.set(
-        host.context.tool,
-        "list",
-        async (): Promise<readonly unknown[]> => [
-          {
-            name: "subagent",
-            execute: async () => ({ output: { status: "running", sessionID: "ses_outcome_child", output: "running" } }),
-          },
-        ],
-      )
-      return createOpenCodeSubagentPort(host.context).executeSubagent(
-        {
-          parentSessionID: "ses_wave4a_parent",
-          agent: "general",
-          description: "foreground",
-          prompt: "finish",
-          background: false,
-        },
-        new AbortController().signal,
-      )
+      Reflect.set(host.context.session, "interrupt", async ({ sessionID }: { readonly sessionID: string }) => {
+        interrupts.push(sessionID)
+      })
+      const port = createOpenCodeSubagentPort(host.context)
+      const res = await port.cancelSubagents?.({
+        parentSessionID: "ses_wave4a_parent",
+        sessionIDs: ["ses_outcome_child"],
+      })
+      return { res, interrupts }
     }
 
-    expect(await run({ row: { id: "ses_outcome_child", agent: "build", outcome: "succeeded" } })).toEqual({
+    const ok = await run({ row: { id: "ses_outcome_child", parentID: "ses_wave4a_parent", agent: "build", outcome: "succeeded" } })
+    expect(ok.interrupts).toEqual([])
+    expect(ok.res?.status).toBe("completed")
+    expect(ok.res?.children[0]).toMatchObject({
       sessionID: "ses_outcome_child",
       status: "completed",
       output: "Subagent completed without a text response.",
     })
-    expect(await run({ row: { id: "ses_outcome_child", outcome: "failed" } })).toEqual({
+
+    const failed = await run({ row: { id: "ses_outcome_child", parentID: "ses_wave4a_parent", outcome: "failed" } })
+    expect(failed.interrupts).toEqual([])
+    expect(failed.res?.status).toBe("error")
+    expect(failed.res?.children[0]).toMatchObject({
       sessionID: "ses_outcome_child",
       status: "error",
       output: "Subagent failed (sessionID: ses_outcome_child)",
     })
-    expect(await run({ row: { id: "ses_outcome_child", outcome: "interrupted" } })).toEqual({
+
+    const interrupted = await run({ row: { id: "ses_outcome_child", parentID: "ses_wave4a_parent", outcome: "interrupted" } })
+    expect(interrupted.interrupts).toEqual([])
+    expect(interrupted.res?.status).toBe("cancelled")
+    expect(interrupted.res?.children[0]).toMatchObject({
       sessionID: "ses_outcome_child",
-      status: "error",
+      status: "interrupted",
       output: "Subagent cancelled (sessionID: ses_outcome_child)",
     })
-    const unreadable: OpenCodeSubagentCallResult = {
-      sessionID: "ses_outcome_child",
-      status: "error",
-      output: "Subagent outcome unreadable after wait (sessionID: ses_outcome_child)",
-    }
-    expect(await run({ row: undefined })).toEqual(unreadable)
-    expect(await run({ row: { id: "ses_outcome_child", agent: "build" } })).toEqual(unreadable)
-    expect(await run({ row: "throw" })).toEqual(unreadable)
-    await expect(run({ row: { id: "ses_outcome_child", outcome: "succeeded" }, waitThrows: true })).rejects.toThrow(
-      "session.wait exploded",
-    )
-    expect(await run({ row: undefined, sessionGet: false })).toEqual({
-      sessionID: "ses_outcome_child",
-      status: "completed",
-      output: "Subagent completed without a text response.",
-    })
+
+    await expect(run({ row: undefined })).rejects.toThrow("continuation-lineage-mismatch")
+    await expect(run({ row: { id: "ses_outcome_child", agent: "build" } })).rejects.toThrow("continuation-lineage-mismatch")
+    await expect(run({ row: "throw" })).rejects.toThrow("continuation-lineage-mismatch")
   })
 
   test("a stop preempt batches foreground calls before the wire cancel, while a steer preempt only releases them at bridge close", async () => {
@@ -882,12 +815,9 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
       let capturedEndpoint: { readonly url: string; readonly token: string } | undefined
       const subagentPort: OpenCodeSubagentPort = {
         listAgents: async () => [{ id: "general", mode: "subagent", providerID: "openai", modelID: "gpt-6.2-sol" }],
-        executeSubagent: async (input, signal) => {
-          if (input.background === false) {
-            fgEntered.resolve()
-            return hangingForeground(signal)
-          }
-          return { sessionID: "ses_preempt_bg", status: "running", output: "running:ses_preempt_bg" }
+        executeSubagent: async (_input, signal) => {
+          fgEntered.resolve()
+          return hangingForeground(signal)
         },
       }
       const openSession: OpenHarnessSession = async () => {
@@ -1015,7 +945,6 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
       Bun.sleep(75).then(() => ({ kind: "pending" as const })),
     ])
     expect(whileSteering.kind).toBe("pending")
-    expect(steer.driver.hasActiveForegroundSubagents?.(steer.parentSessionID)).toBe(true)
 
     steer.turnHold.resolve()
     await steerPreempt
@@ -1052,12 +981,9 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
     let capturedEndpoint: { readonly url: string; readonly token: string } | undefined
     const subagentPort: OpenCodeSubagentPort = {
       listAgents: async () => [{ id: "general", mode: "subagent", providerID: "openai", modelID: "gpt-6.2-sol" }],
-      executeSubagent: async (input, signal) => {
-        if (input.background === false) {
-          fgEntered.resolve()
-          return hangingForeground(signal)
-        }
-        return { sessionID: "ses_deadline_bg", status: "running", output: "running:ses_deadline_bg" }
+      executeSubagent: async (_input, signal) => {
+        fgEntered.resolve()
+        return hangingForeground(signal)
       },
     }
     const openSession: OpenHarnessSession = async () => {

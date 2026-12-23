@@ -407,7 +407,7 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       expect(partText(parts)).toContain("parent done")
     })
 
-    test("active foreground opencode_subagent (background: false) downgrades steer to queue and skips preemption, while background opencode_subagent (background: true) and launch-acknowledged background ses_fsub* do NOT downgrade", async () => {
+    test("wake-first opencode_subagent (including legacy background: false) and launch-acknowledged background ses_fsub* do NOT downgrade steer to queue", async () => {
       const cwd = scratchDir("adr-15a-mcp-bg-")
       const store = memoryStore()
       let cancelCount = 0
@@ -417,8 +417,10 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       const turnHold = Promise.withResolvers<void>()
       const bgEntered = Promise.withResolvers<void>()
       const bgRelease = Promise.withResolvers<void>()
-      const fgEntered = Promise.withResolvers<void>()
-      const fgRelease = Promise.withResolvers<void>()
+      const legacyEntered = Promise.withResolvers<void>()
+      const legacyRelease = Promise.withResolvers<void>()
+      let launchCallCount = 0
+      const observedBackgrounds: Array<boolean | undefined> = []
       const foreignSid = "devin-mcp-fg-1"
 
       const subagentPort: OpenCodeSubagentPort = {
@@ -426,14 +428,16 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
           { id: "general", mode: "subagent", providerID: "openai", modelID: "gpt-6.2-sol", variant: "xhigh" },
         ],
         executeSubagent: async (input) => {
-          if (input.background === false) {
-            fgEntered.resolve()
-            await fgRelease.promise
-            return { sessionID: "ses_mcp_fg_child", status: "completed", output: "fg done" }
+          launchCallCount += 1
+          observedBackgrounds.push(input.background)
+          if (launchCallCount === 1) {
+            bgEntered.resolve()
+            await bgRelease.promise
+            return { sessionID: "ses_mcp_bg_child", status: "running", output: "running:ses_mcp_bg_child" }
           }
-          bgEntered.resolve()
-          await bgRelease.promise
-          return { sessionID: "ses_mcp_bg_child", status: "running", output: "running:ses_mcp_bg_child" }
+          legacyEntered.resolve()
+          await legacyRelease.promise
+          return { sessionID: "ses_mcp_legacy_child", status: "running", output: "running:ses_mcp_legacy_child" }
         },
       }
 
@@ -549,26 +553,25 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       bgRelease.resolve()
       expect((await bgRpc).status).toBe(200)
 
-      // 2. Foreground opencode_subagent (background: false) DOES downgrade steer to queue & skips preemption.
-      const fgRpc = postMcpJsonRpc(
+      // 2. Legacy background: false also launches asynchronously (background: true) and does NOT downgrade steer.
+      const legacyRpc = postMcpJsonRpc(
         capturedEndpoint!.url,
         "tools/call",
         {
           name: "opencode_subagent",
-          arguments: { agent: "general", description: "fg check", prompt: "wait in fg", background: false },
+          arguments: { agent: "general", description: "legacy check", prompt: "run async", background: false },
         },
         capturedEndpoint!.token,
         11,
       )
-      await fgEntered.promise
-      expect(driver.hasActiveForegroundSubagents?.(parentSessionID)).toBe(true)
-      const steerDuringFg: ChildSteerPromptEvent = { sessionID: parentSessionID, delivery: "steer" }
-      await handleChildSteerPrompt(host.context, steerDuringFg, [{ profile: devinProfile, cell, driver }])
-      expect(steerDuringFg.delivery).toBe("queue")
-      expect(await serializeChildSteer(driver, { childSessionID: parentSessionID })).toBe("skipped")
-      expect(cancelCount).toBe(0)
-      fgRelease.resolve()
-      expect((await fgRpc).status).toBe(200)
+      await legacyEntered.promise
+      expect(driver.hasActiveForegroundSubagents?.(parentSessionID)).toBe(false)
+      const steerDuringLegacy: ChildSteerPromptEvent = { sessionID: parentSessionID, delivery: "steer" }
+      await handleChildSteerPrompt(host.context, steerDuringLegacy, [{ profile: devinProfile, cell, driver }])
+      expect(steerDuringLegacy.delivery).toBe("steer")
+      legacyRelease.resolve()
+      expect((await legacyRpc).status).toBe(200)
+      expect(observedBackgrounds).toEqual([true, true])
       expect(driver.hasActiveForegroundSubagents?.(parentSessionID)).toBe(false)
 
       // 3. Launch-acknowledged background ses_fsub* does NOT downgrade steer and permits preemption.
@@ -1035,7 +1038,7 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       expect(partText(parts)).toContain("agy parent done")
     })
 
-    test("foreground opencode_subagent (background: false) during a pending-switch/ turn keeps hasActiveForegroundSubagents(sessionID) true", async () => {
+    test("wake-first opencode_subagent during a pending-switch/ turn launches asynchronously and keeps hasActiveForegroundSubagents(sessionID) false", async () => {
       const cwd = scratchDir("adr-15a-pending-switch-mcp-")
       const store = memoryStore()
       const switchSessionID = "ses_adr15a_pending_switch_mcp"
@@ -1189,13 +1192,12 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
         21,
       )
       await fgEntered.promise
-      expect(driver.hasActiveForegroundSubagents?.(switchSessionID)).toBe(true)
-      expect(cell.language.hasActiveForegroundSubagents?.(switchSessionID)).toBe(true)
+      expect(driver.hasActiveForegroundSubagents?.(switchSessionID)).toBe(false)
+      expect(cell.language.hasActiveForegroundSubagents?.(switchSessionID)).toBe(false)
 
-      const steerDuringSwitchFg: ChildSteerPromptEvent = { sessionID: switchSessionID, delivery: "steer" }
-      await handleChildSteerPrompt(host.context, steerDuringSwitchFg, [{ profile: devinProfile, cell, driver }])
-      expect(steerDuringSwitchFg.delivery).toBe("queue")
-      expect(await serializeChildSteer(driver, { childSessionID: switchSessionID })).toBe("skipped")
+      const steerDuringSwitchAsync: ChildSteerPromptEvent = { sessionID: switchSessionID, delivery: "steer" }
+      await handleChildSteerPrompt(host.context, steerDuringSwitchAsync, [{ profile: devinProfile, cell, driver }])
+      expect(steerDuringSwitchAsync.delivery).toBe("steer")
 
       fgRelease.resolve()
       expect((await fgRpc).status).toBe(200)
@@ -1239,10 +1241,10 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       expect(defaultBg.isError).not.toBe(true)
       expect(calls[0]).toMatchObject({ agent: "general", background: true })
 
-      // Honors explicit background=false.
-      const explicitFg = await handler({ agent: "general", prompt: "Wait", background: false }, sig)
-      expect(explicitFg.isError).not.toBe(true)
-      expect(calls[1]).toMatchObject({ agent: "general", background: false })
+      // Accepts legacy background=false as a compatibility no-op and always launches with background=true.
+      const legacyFalse = await handler({ agent: "general", prompt: "Wait", background: false }, sig)
+      expect(legacyFalse.isError).not.toBe(true)
+      expect(calls[1]).toMatchObject({ agent: "general", background: true })
 
       // Rejects blank "" / whitespace and malformed "gpt-5" model.
       for (const badModel of ["", "   ", "gpt-5", "/gpt-5", "openai/"]) {
@@ -1472,13 +1474,13 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       )
       expect(defaultBg).toEqual({ sessionID: "ses_bg_default", status: "running", output: "dispatched async" })
 
-      // 3. Explicit background=false without status resolves as completed.
-      nextToolResult = { output: "finished sync", metadata: { sessionID: "ses_fg_done" } }
-      const fgDone = await port.executeSubagent(
-        { parentSessionID: "ses_parent_bp", agent: "general", description: "Sync fg", prompt: "Do work", background: false },
+      // 3. Legacy background=false still launches asynchronously and resolves as running.
+      nextToolResult = { output: "dispatched async", metadata: { sessionID: "ses_fg_done" } }
+      const legacyDone = await port.executeSubagent(
+        { parentSessionID: "ses_parent_bp", agent: "general", description: "Legacy fg", prompt: "Do work", background: false },
         sig,
       )
-      expect(fgDone).toEqual({ sessionID: "ses_fg_done", status: "completed", output: "finished sync" })
+      expect(legacyDone).toEqual({ sessionID: "ses_fg_done", status: "running", output: "dispatched async" })
     })
 
     test("hivemind-bridge admit and translateDelegate enforce continuation-lineage-mismatch when continuation parentID differs from owning session", () => {
@@ -1592,13 +1594,10 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       expect(mismatchedHarness).toEqual({ kind: "refused", reason: "continuation-lineage-mismatch" })
     })
 
-    test("loopback MCP server tools/list dynamically advertises authorized Available subagents, tracks hasActiveForegroundCalls, and maps unexpected handler exceptions to JSON-RPC -32603", async () => {
+    test("loopback MCP server tools/list dynamically advertises authorized Available subagents, coerces legacy background=false to background=true, and maps unexpected handler exceptions to JSON-RPC -32603", async () => {
       let bridgeMode: boolean | "same-provider" = "same-provider"
       let shouldThrowInDepthCheck = false
-      const bgEntered = Promise.withResolvers<void>()
-      const bgRelease = Promise.withResolvers<void>()
-      const fgEntered = Promise.withResolvers<void>()
-      const fgRelease = Promise.withResolvers<void>()
+      const observedBackgrounds: Array<boolean | undefined> = []
 
       const bridge = await startSessionMcpBridge({
         parentSessionID: "ses_mcp_server_unit",
@@ -1612,14 +1611,8 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
         subagentPort: {
           listAgents: async () => sampleAgents,
           executeSubagent: async (input) => {
-            if (input.background === false) {
-              fgEntered.resolve()
-              await fgRelease.promise
-              return { sessionID: "ses_fg_1", status: "completed", output: "done" }
-            }
-            bgEntered.resolve()
-            await bgRelease.promise
-            return { sessionID: "ses_bg_1", status: "running", output: "running" }
+            observedBackgrounds.push(input.background)
+            return { sessionID: `ses_bg_${observedBackgrounds.length}`, status: "running", output: "running" }
           },
         },
       })
@@ -1651,34 +1644,27 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       expect(descAll).not.toContain("@build")
       expect(descAll).not.toContain("@compaction")
 
-      // 2. hasActiveForegroundCalls() stays false during background=true call and true during background=false call.
-      expect(bridge.hasActiveForegroundCalls?.()).toBe(false)
-      const bgCall = postMcpJsonRpc(
+      // 2. Both background=true and legacy background=false execute asynchronously with background=true.
+      const bgCall = await postMcpJsonRpc(
         bridge.url,
         "tools/call",
         { name: "opencode_subagent", arguments: { agent: "general", prompt: "bg", background: true } },
         bridge.token,
         3,
       )
-      await bgEntered.promise
-      expect(bridge.hasActiveForegroundCalls?.()).toBe(false)
-      bgRelease.resolve()
-      expect((await bgCall).status).toBe(200)
+      expect(bgCall.status).toBe(200)
 
-      const fgCall = postMcpJsonRpc(
+      const legacyCall = await postMcpJsonRpc(
         bridge.url,
         "tools/call",
         { name: "opencode_subagent", arguments: { agent: "general", prompt: "fg", background: false } },
         bridge.token,
         4,
       )
-      await fgEntered.promise
-      expect(bridge.hasActiveForegroundCalls?.()).toBe(true)
-      fgRelease.resolve()
-      expect((await fgCall).status).toBe(200)
-      expect(bridge.hasActiveForegroundCalls?.()).toBe(false)
+      expect(legacyCall.status).toBe(200)
+      expect(observedBackgrounds).toEqual([true, true])
 
-      // 3. Unexpected exception inside handler is caught and returned as JSON-RPC -32603, releasing foreground counter.
+      // 3. Unexpected exception inside handler is caught and returned as JSON-RPC -32603.
       shouldThrowInDepthCheck = true
       const errCall = await postMcpJsonRpc(
         bridge.url,
@@ -1693,7 +1679,6 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
         id: 5,
         error: { code: -32603, message: "Internal error: unexpected depth store crash" },
       })
-      expect(bridge.hasActiveForegroundCalls?.()).toBe(false)
     })
 
     test("openRuntimeSessionMcpBridge guards close/delete races and promoteSessionMcpBridge isolates switch promotion and deleted-session rollback", async () => {
@@ -1760,7 +1745,7 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       await promoteSessionMcpBridge(runtime, "pending-switch/ses_promote", "ses_promote")
       expect(runtime.mcpBridges.has("pending-switch/ses_promote")).toBe(false)
       expect(runtime.mcpBridges.get("ses_promote")).toBe(pendingOpen.bridge)
-      await expect(postMcpJsonRpc(canonicalOpen.bridge!.url, "ping", {}, canonicalOpen.bridge!.token)).rejects.toThrow()
+      expect((await postMcpJsonRpc(canonicalOpen.bridge!.url, "ping", {}, canonicalOpen.bridge!.token)).status).toBe(404)
       expect((await postMcpJsonRpc(pendingOpen.bridge!.url, "ping", {}, pendingOpen.bridge!.token)).status).toBe(200)
 
       // 3. Promoting onto a deleted target session closes the candidate instead of leaking it.
@@ -1772,7 +1757,7 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       runtime.deletedSessions.add("ses_target_del")
       await promoteSessionMcpBridge(runtime, "pending-switch/ses_target_del", "ses_target_del")
       expect(runtime.mcpBridges.has("ses_target_del")).toBe(false)
-      await expect(postMcpJsonRpc(rollbackCandidate.bridge!.url, "ping", {}, rollbackCandidate.bridge!.token)).rejects.toThrow()
+      expect((await postMcpJsonRpc(rollbackCandidate.bridge!.url, "ping", {}, rollbackCandidate.bridge!.token)).status).toBe(404)
 
       // 4. closeStarted race guard refuses new bridge opens cleanly.
       runtime.closeStarted = true
@@ -1891,7 +1876,7 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       }
       expect(createdSessions).toHaveLength(0)
 
-      // 2. Omitted model resolves from ctx.agent.get (preserving variant "max"); background=false awaits session.wait.
+      // 2. Omitted model resolves from ctx.agent.get (preserving variant "max"); wake-first fallback returns immediately without blocking on session.wait.
       denyPermission = false
       waitBehavior = "succeed"
       const createdRes = await port.executeSubagent(
@@ -1900,8 +1885,8 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       )
       expect(createdRes).toEqual({
         sessionID: "ses_fb_child_1",
-        status: "completed",
-        output: "Subagent completed without a text response.",
+        status: "running",
+        output: "running:ses_fb_child_1",
       })
       expect(createdSessions[0]?.["model"]).toEqual({
         providerID: "opencode-go",
@@ -1946,30 +1931,26 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
         { sessionID: "ses_fb_child_1", model: { providerID: "openai", id: "gpt-6.2-sol", variant: "high" } },
       ])
 
-      // 5. Foreground session.wait abort triggers ctx.session.interrupt and returns error/cancelled.
-      waitBehavior = "hang"
+      // 5. Pre-aborted signal refuses before prompting; wake-first launch never blocks on session.wait or triggers interrupt.
       const abortCtrl = new AbortController()
-      const fgAbortPromise = port.executeSubagent(
+      abortCtrl.abort()
+      const abortedRes = await port.executeSubagent(
         {
           parentSessionID: "ses_fb_parent",
           sessionID: "ses_fb_child_1",
           agent: "reviewer",
-          description: "Abortable wait",
-          prompt: "Wait forever",
+          description: "Pre-aborted launch",
+          prompt: "Never dispatched",
           background: false,
         },
         abortCtrl.signal,
       )
-      await waitEntered.promise
-      abortCtrl.abort()
-      const abortedRes = await fgAbortPromise
       expect(abortedRes).toEqual({
-        sessionID: "ses_fb_child_1",
         status: "error",
-        output: "Subagent cancelled (sessionID: ses_fb_child_1)",
+        output: "Delegation aborted before execution.",
       })
-      expect(interruptCalls).toEqual([{ sessionID: "ses_fb_child_1" }])
-      expect(promptCalls).toHaveLength(4)
+      expect(interruptCalls).toEqual([])
+      expect(promptCalls).toHaveLength(3)
       expect(promptCalls[0]).toEqual({ sessionID: "ses_fb_child_1", text: "Build it", delivery: "steer" })
       expect(promptCalls[2]).toEqual({ sessionID: "ses_fb_child_1", text: "Review it", delivery: "steer" })
     })

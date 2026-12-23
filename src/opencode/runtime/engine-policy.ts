@@ -1,9 +1,10 @@
 import { catalogBinaryStampEqual } from "../../acp-session-core"
-import { readArtifactIdentity, realPathOf, type ArtifactIdentity } from "../../cross-os-platform"
+import { isManagedCellarUpgradePath, readArtifactIdentity, realPathOf, type ArtifactIdentity } from "../../cross-os-platform"
 import {
   artifactPathIdentity,
   evaluateGovernedArtifactUpgrade,
   type GovernedArtifactRefusalVerdict,
+  type GovernedArtifactUpgradeVerdict,
 } from "../../core/artifact-upgrade"
 import {
   type ClassRestrictionFlags,
@@ -20,10 +21,9 @@ import { type PreparedEngineLaunch, markPinnedArtifactLaunch, resolveLiveEngineF
 import { packageSpecFromArgv, packageVersionFromSpec, replacePackageSpecInArgv } from "../../launch-resolution"
 import type { HarnessProfile } from "../../harness-profile"
 import type { CanonicalHarnessSession, NativeCreationLaunch, OwnedTrajectoryBinding } from "../provider-types"
-import { PENDING_SWITCH_PREFIX } from "./binding-format"
 import type { EnginePoolSlot } from "./engine-pool"
 import { journal } from "./journal"
-import { accountKeyOf, mapGet, mapHas } from "./runtime-account-maps"
+import { hasActiveSlotWork } from "./slot-liveness"
 import { resolveFsTakeoverEvidence, type ProviderRuntime } from "./state"
 
 // MH-27: the serving-engine recheck can refuse the same scope after engine
@@ -35,6 +35,12 @@ export type TrajectoryAdmissionRefusalReason =
   | "artifact-identity-drift"
   | "scope-refused"
   | "plan-mode-refused"
+
+export interface HarnessPolicyUpgradeReceipt {
+  readonly realpath: string
+  readonly fromSha256: string
+  readonly toSha256: string
+}
 
 export class TrajectoryAdmissionRefusal extends Error {
   readonly reason?: TrajectoryAdmissionRefusalReason
@@ -74,11 +80,14 @@ export const harnessPolicyEvidenceFor = (input: {
 export const sameArtifactIdentity = (
   left: ArtifactIdentity | undefined,
   right: ArtifactIdentity | undefined,
+  platform?: string,
 ): boolean => {
   if (left === undefined || right === undefined) return false
+  const normalizePath = platform === undefined ? undefined : (value: string) => artifactPathIdentity(value, platform)
   return catalogBinaryStampEqual(
     { path: left.realpath, version: null, identity: left },
     { path: right.realpath, version: null, identity: right },
+    normalizePath,
   )
 }
 
@@ -127,8 +136,8 @@ export const governedArtifactRefusalMessage = (
       const serving = verdict.servingVersion === undefined ? "no readable version" : `version "${verdict.servingVersion}"`
       return `native delegation: ${profileID} pinned artifact at "${pinPath}" has ${pinned} but the serving bytes report ${serving} — refusing unverified version change`
     }
-    case "major-version-bump":
-      return `native delegation: ${profileID} serving artifact version "${verdict.servingVersion}" is a major-version bump from pinned "${verdict.pinnedVersion}" — refusing cross-major upgrade`
+    case "major-upgrade-requires-requalify":
+      return `native delegation: ${profileID} serving artifact version "${verdict.servingVersion}" is a major-version bump from pinned "${verdict.pinnedVersion}" and requires fresh capability re-qualification — start a fresh session to requalify`
     case "same-version-hash-mismatch":
       return `native delegation: ${profileID} serving artifact bytes changed at "${pinPath}" while the version stays "${verdict.version}" — refusing unverified same-version change`
     case "pending-version-verification":
@@ -166,57 +175,104 @@ const safeReadArtifactIdentity = (
   }
 }
 
+const freshEvidenceVersion = (
+  runtime: ProviderRuntime,
+  artifact: ArtifactIdentity,
+  pkg: string | undefined,
+): string | undefined => {
+  const ev = resolveFsTakeoverEvidence(runtime)
+  const platform = runtime.crossOsEnv.platform
+  if (
+    ev === undefined ||
+    ev.harness !== runtime.options.profile.id ||
+    ev.evidence.trim() === "" ||
+    (ev.acpBinary.package ?? null) !== (pkg ?? null) ||
+    !sameArtifactIdentity(ev.acpBinary.identity, artifact, platform) ||
+    artifactPathIdentity(ev.acpBinary.path, platform) !== artifactPathIdentity(artifact.realpath, platform)
+  ) {
+    return undefined
+  }
+  const ver = typeof ev.acpBinary.version === "string" ? ev.acpBinary.version.trim() : ""
+  return ver.length > 0 ? ver : undefined
+}
+
+const checkPreSpawnUpgradeVerdict = (
+  runtime: ProviderRuntime,
+  pinPath: string,
+  verdict: GovernedArtifactUpgradeVerdict,
+): boolean => {
+  switch (verdict.kind) {
+    case "unchanged":
+      return false
+    case "same-path-upgrade":
+    case "managed-cellar-upgrade":
+    case "pending-version-verification":
+      return true
+    case "path-swap":
+    case "dependency-changed":
+    case "version-downgrade":
+    case "unverified-version-change":
+    case "major-upgrade-requires-requalify":
+    case "same-version-hash-mismatch":
+      return refuseArtifactDrift(runtime, pinPath, verdict)
+    default:
+      return assertNever(verdict)
+  }
+}
+
 export const resolvePinnedArtifactLaunch = (
   runtime: ProviderRuntime,
   pin: HarnessPolicyPin | undefined,
 ): NativeCreationLaunch | undefined => {
   if (pin === undefined || pin.harness !== runtime.options.profile.id) return undefined
   let artifact = pin.acpBinary
+  let artifactChanged = false
+  let resolvedLinkRealpath: string | undefined
   const spec = runtime.options.profile.launch
   const platform = runtime.crossOsEnv.platform
   if (runtime.options.prepareEngine !== undefined) {
-    const resolvedLinkRealpath = safeRealPathOf(pin.acpBinary.path)
-    if (
-      resolvedLinkRealpath !== undefined &&
-      artifactPathIdentity(resolvedLinkRealpath, platform) !== artifactPathIdentity(pin.acpBinary.realpath, platform)
-    ) {
+    const linkRealpath = safeRealPathOf(pin.acpBinary.path)
+    resolvedLinkRealpath = linkRealpath
+    const linkMoved =
+      linkRealpath !== undefined &&
+      artifactPathIdentity(linkRealpath, platform) !== artifactPathIdentity(pin.acpBinary.realpath, platform)
+    if (linkMoved && isManagedCellarUpgradePath(pin.acpBinary.realpath, linkRealpath, platform) === undefined) {
       journal(runtime, {
         event: "refused",
         reason: "artifact-identity-drift",
         harness: runtime.options.profile.id,
         expectedRealpath: pin.acpBinary.realpath,
-        actualRealpath: resolvedLinkRealpath,
+        actualRealpath: linkRealpath,
       })
       throw new TrajectoryAdmissionRefusal(
-        `native delegation: ${runtime.options.profile.id} pinned executable path "${pin.acpBinary.path}" resolved to "${resolvedLinkRealpath}" instead of "${pin.acpBinary.realpath}" — refusing path swap`,
+        `native delegation: ${runtime.options.profile.id} pinned executable path "${pin.acpBinary.path}" resolved to "${linkRealpath}" instead of "${pin.acpBinary.realpath}" — refusing path swap`,
         "artifact-identity-drift",
       )
     }
+    const diskTarget = linkMoved ? linkRealpath : pin.acpBinary.realpath
     const deps = pin.acpBinary.dependencies !== undefined && pin.acpBinary.dependencies.length > 0
-      ? (spec.artifactDependencies?.(pin.acpBinary.realpath) ?? [])
+      ? (spec.artifactDependencies?.(diskTarget) ?? [])
       : []
-    const diskIdentity = safeReadArtifactIdentity(pin.acpBinary.realpath, deps)
+    const diskIdentity = safeReadArtifactIdentity(diskTarget, deps)
+    if (linkMoved && diskIdentity === undefined) {
+      refuseArtifactDrift(runtime, pin.acpBinary.path, {
+        kind: "path-swap",
+        expectedRealpath: pin.acpBinary.realpath,
+        actualRealpath: linkRealpath,
+      })
+    }
     if (diskIdentity !== undefined) {
       const verdict = evaluateGovernedArtifactUpgrade({
         pinned: { ...pin.acpBinary, ...(pin.version === undefined ? {} : { version: pin.version }) },
         ...(resolvedLinkRealpath === undefined ? {} : { resolvedPathRealpath: resolvedLinkRealpath }),
-        serving: diskIdentity,
+        serving: { ...diskIdentity, path: pin.acpBinary.path },
         platform,
         stage: "pre-spawn",
       })
-      if (
-        verdict.kind !== "unchanged" &&
-        verdict.kind !== "same-path-upgrade" &&
-        verdict.kind !== "pending-version-verification"
-      ) {
-        refuseArtifactDrift(runtime, pin.acpBinary.path, verdict)
-      }
-      // Bytes changed under a pinned version (already verifiable, or still
-      // awaiting the handshake): launch the on-disk bytes so the engine is
-      // verified against what it will actually run, while the binding keeps
-      // its pinned digest/version for the post-handshake strict check.
-      if (verdict.kind === "same-path-upgrade" || verdict.kind === "pending-version-verification") {
+      if (checkPreSpawnUpgradeVerdict(runtime, pin.acpBinary.path, verdict)) {
+        // Launch the changed bytes/realpath without carrying stale pin.version.
         artifact = { ...diskIdentity, path: pin.acpBinary.path }
+        artifactChanged = true
       }
     }
   }
@@ -250,13 +306,33 @@ export const resolvePinnedArtifactLaunch = (
     }
   }
   const argv = pkg === undefined ? baseArgv : replacePackageSpecInArgv(baseArgv, pkg)
+  const bytesOrRealpathChanged =
+    artifactChanged ||
+    artifact.sha256 !== pin.acpBinary.sha256 ||
+    artifactPathIdentity(artifact.realpath, platform) !== artifactPathIdentity(pin.acpBinary.realpath, platform)
+  const acpBinaryVersion = bytesOrRealpathChanged
+    ? freshEvidenceVersion(runtime, artifact, pkg)
+    : pin.version
+  if (bytesOrRealpathChanged && acpBinaryVersion !== undefined) {
+    checkPreSpawnUpgradeVerdict(
+      runtime,
+      pin.acpBinary.path,
+      evaluateGovernedArtifactUpgrade({
+        pinned: { ...pin.acpBinary, ...(pin.version === undefined ? {} : { version: pin.version }) },
+        ...(resolvedLinkRealpath === undefined ? {} : { resolvedPathRealpath: resolvedLinkRealpath }),
+        serving: { ...artifact, version: acpBinaryVersion },
+        platform,
+        stage: "pre-spawn",
+      }),
+    )
+  }
   return markPinnedArtifactLaunch<NativeCreationLaunch>({
     kind: "resolved",
     executable: artifact.realpath,
     argv,
     identity: artifact,
     ...(pkg === undefined ? {} : { package: pkg }),
-    ...(pin.version === undefined ? {} : { acpBinaryVersion: pin.version }),
+    ...(acpBinaryVersion === undefined ? {} : { acpBinaryVersion }),
   })
 }
 
@@ -269,7 +345,7 @@ export const isPinnedEngineMismatch = (
   if (slot?.session === undefined) return false
   if (launch !== undefined && (slot.session.provenance?.package ?? null) !== (launch.package ?? null)) return true
   if (launch?.identity !== undefined) {
-    return !sameArtifactIdentity(slot.session.provenance?.identity, launch.identity)
+    return !sameArtifactIdentity(slot.session.provenance?.identity, launch.identity, runtime.crossOsEnv.platform)
   }
   return slot.sessionPinnedArtifact !== undefined
 }
@@ -278,62 +354,14 @@ export const isSlotBusy = (
   runtime: ProviderRuntime,
   slot: EnginePoolSlot,
   ignoreAdmittingChildSessionID?: string,
-): boolean => {
-  for (const [entryKey, foreignId] of runtime.activeForeignTurns.scopedEntries()) {
-    const ownerSlot = runtime.enginePool.slotForForeign(foreignId, entryKey)
-    if (
-      ownerSlot === slot ||
-      (ownerSlot === undefined &&
-        (entryKey !== undefined
-          ? entryKey === slot.accountKey
-          : mapHas(runtime.sessionAccountIds, foreignId)
-            ? mapGet(runtime.sessionAccountIds, foreignId) === slot.accountId
-            : runtime.enginePool.liveSlots().length <= 1))
-    ) {
-      return true
-    }
-  }
-  for (const pending of runtime.pendingByRequest.values()) {
-    const ownerSlot = runtime.enginePool.slotForForeign(
-      pending.foreignSessionID,
-      pending.scoped ? accountKeyOf(pending.accountId) : undefined,
-    )
-    if (
-      ownerSlot === slot ||
-      (ownerSlot === undefined &&
-        (pending.scoped
-          ? accountKeyOf(pending.accountId) === slot.accountKey
-          : mapGet(runtime.sessionAccountIds, pending.foreignSessionID) === slot.accountId))
-    ) {
-      return true
-    }
-  }
-  for (const [childId, claim] of runtime.inFlight.entries()) {
-    if (childId === ignoreAdmittingChildSessionID && claim.phase === "admission") continue
-    if (runtime.admissionAccountIds.has(childId)) {
-      if (runtime.admissionAccountIds.get(childId) === slot.accountId) return true
-    } else if (runtime.enginePool.liveSlots().length <= 1) {
-      return true
-    }
-  }
-  for (const fid of slot.attached) {
-    const child = runtime.foreignToChild.getFor(slot.accountKey, fid)
-    if (child === undefined) continue
-    if (
-      runtime.mcpBridges.get(child)?.hasActiveForegroundCalls?.() === true ||
-      runtime.mcpBridges.get(`${PENDING_SWITCH_PREFIX}${child}`)?.hasActiveForegroundCalls?.() === true
-    ) {
-      return true
-    }
-  }
-  if (
-    runtime.enginePool.liveSlots().length <= 1 &&
-    [...runtime.mcpBridges.values()].some((bridge) => bridge.hasActiveForegroundCalls?.() === true)
-  ) {
-    return true
-  }
-  return false
-}
+): boolean =>
+  hasActiveSlotWork(
+    runtime,
+    slot,
+    ignoreAdmittingChildSessionID === undefined
+      ? undefined
+      : { childSessionID: ignoreAdmittingChildSessionID },
+  )
 
 export const resolveAdmissionCoverage = (
   runtime: ProviderRuntime,

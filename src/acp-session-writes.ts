@@ -1,10 +1,12 @@
 import type { HarnessEngine } from "./engine-port"
 import type { HarnessProfile } from "./harness-profile"
+import { modesMatch } from "./core/mode-policy"
 import {
   acpErrorFacts,
   asRecord,
   decodeConfigOptionsResponse,
   mergeConfigOptionsIntoCatalog,
+  validateDecodedTargetOption,
   type CatalogSemanticRole,
   type EffortProfile,
   type ForeignSessionCatalog,
@@ -125,7 +127,7 @@ export const evaluateCatalogIntent = (input: EvaluateCatalogIntentInput): Catalo
       )
     }
     const current = catalog.mode.currentModeId
-    const currentIsBypass = current !== undefined && input.requireBypass.bypassModeIds.includes(current)
+    const currentIsBypass = current !== undefined && input.requireBypass.bypassModeIds.some((id) => modesMatch(current, id))
     if (targetMode === undefined && !currentIsBypass) {
       targetMode = input.requireBypass.bypassModeIds[0]
     }
@@ -134,7 +136,7 @@ export const evaluateCatalogIntent = (input: EvaluateCatalogIntentInput): Catalo
     if (catalog.mode === undefined) {
       return refuseIntent("unsupported-mode-facet", "mode", "session advertises no mode facet")
     }
-    if (!catalog.mode.availableModeIds.includes(targetMode)) {
+    if (!catalog.mode.availableModeIds.some((id) => modesMatch(id, targetMode!))) {
       return refuseIntent(
         "unadvertised-mode",
         "mode",
@@ -143,8 +145,8 @@ export const evaluateCatalogIntent = (input: EvaluateCatalogIntentInput): Catalo
         catalog.mode.availableModeIds,
       )
     }
-    const alreadyConfirmed = confirmed.mode === targetMode
-    if (!alreadyConfirmed && catalog.mode.currentModeId !== targetMode) {
+    const alreadyConfirmed = confirmed.mode !== undefined && modesMatch(confirmed.mode, targetMode)
+    if (!alreadyConfirmed && (catalog.mode.currentModeId === undefined || !modesMatch(catalog.mode.currentModeId, targetMode))) {
       writes.push({
         role: "mode",
         optionId: catalog.mode.optionId ?? "mode",
@@ -481,7 +483,7 @@ export const executeConfirmedConfigWrite = async (
     }
     const abortedAfterWrite = guard()
     if (abortedAfterWrite !== undefined) return { kind: abortedAfterWrite }
-    const decoded = decodeConfigOptionsResponse(raw)
+    const decoded = decodeConfigOptionsResponse(raw, { mode: "resilient" })
     if (decoded.kind === "malformed") {
       return failWrite(stage, "malformed-write-response", "mode", catalog, appliedWrites, `mode write returned a malformed catalog: ${decoded.detail}`, {
         optionId: modeWrite.optionId,
@@ -489,13 +491,24 @@ export const executeConfirmedConfigWrite = async (
       })
     }
     if (decoded.kind === "options") {
+      const target = validateDecodedTargetOption(raw, decoded, modeWrite.optionId)
+      if (!target.ok) {
+        return failWrite(stage, target.reason === "missing" ? "unconfirmed-write-ack" : "malformed-write-response", "mode", catalog, appliedWrites, target.detail, {
+          optionId: modeWrite.optionId,
+          requestedValue: modeWrite.targetValue,
+          availableValues: catalog.mode?.availableModeIds ?? [],
+        })
+      }
       catalog = mergeConfigOptionsIntoCatalog(catalog, decoded.configOptions, profile)
       relearned = true
       modeObservedOnWire = true
-      const observedMode = catalog.mode?.currentModeId
+      const observedMode = target.option.currentValue
       const acceptable =
-        observedMode === modeWrite.targetValue ||
-        (bypassIds !== undefined && observedMode !== undefined && bypassIds.includes(observedMode) && bypassIds.includes(modeWrite.targetValue))
+        (observedMode !== undefined && modesMatch(observedMode, modeWrite.targetValue)) ||
+        (bypassIds !== undefined &&
+          observedMode !== undefined &&
+          bypassIds.some((id) => modesMatch(observedMode, id)) &&
+          bypassIds.some((id) => modesMatch(modeWrite.targetValue, id)))
       if (!acceptable) {
         return failWrite(stage, "unconfirmed-write-ack", "mode", catalog, appliedWrites, `mode write reported ${JSON.stringify(observedMode)} after ${JSON.stringify(modeWrite.targetValue)}`, {
           optionId: modeWrite.optionId,
@@ -537,7 +550,7 @@ export const executeConfirmedConfigWrite = async (
         availableValues: catalog.mode?.availableModeIds ?? [],
       })
     }
-  } else if (desired.mode !== undefined && catalog.mode?.currentModeId === desired.mode) {
+  } else if (desired.mode !== undefined && catalog.mode?.currentModeId !== undefined && modesMatch(catalog.mode.currentModeId, desired.mode)) {
     confirmedApplied.mode = catalog.mode.currentModeId
   }
 
@@ -563,7 +576,7 @@ export const executeConfirmedConfigWrite = async (
     }
     const abortedAfterWrite = guard()
     if (abortedAfterWrite !== undefined) return { kind: abortedAfterWrite }
-    const decoded = decodeConfigOptionsResponse(raw)
+    const decoded = decodeConfigOptionsResponse(raw, { mode: "resilient" })
     if (decoded.kind === "malformed") {
       return failWrite(stage, "malformed-write-response", "model", catalog, appliedWrites, `model write returned a malformed catalog: ${decoded.detail}`, {
         optionId: modelWrite.optionId,
@@ -579,16 +592,24 @@ export const executeConfirmedConfigWrite = async (
         availableValues: catalog.model?.values ?? [],
       })
     }
+    const target = validateDecodedTargetOption(raw, decoded, modelWrite.optionId)
+    if (!target.ok) {
+      return failWrite(stage, target.reason === "missing" ? "unconfirmed-write-ack" : "malformed-write-response", "model", catalog, appliedWrites, target.detail, {
+        optionId: modelWrite.optionId,
+        requestedValue: modelWrite.targetValue,
+        availableValues: catalog.model?.values ?? [],
+      })
+    }
     catalog = mergeConfigOptionsIntoCatalog(catalog, decoded.configOptions, profile)
     relearned = true
     if (decoded.configOptions.some((o) => o.id === "mode" || o.category === "mode" || o.id === catalog.mode?.optionId)) {
       modeObservedOnWire = true
     }
-    if (catalog.model?.currentValue !== modelWrite.targetValue) {
-      return failWrite(stage, "unconfirmed-write-ack", "model", catalog, appliedWrites, `model write reported ${JSON.stringify(catalog.model?.currentValue)} after ${JSON.stringify(modelWrite.targetValue)}`, {
+    if (target.option.currentValue !== modelWrite.targetValue) {
+      return failWrite(stage, "unconfirmed-write-ack", "model", catalog, appliedWrites, `model write reported ${JSON.stringify(target.option.currentValue)} after ${JSON.stringify(modelWrite.targetValue)}`, {
         optionId: modelWrite.optionId,
         requestedValue: modelWrite.targetValue,
-        ...(catalog.model?.currentValue === undefined ? {} : { observedValue: catalog.model.currentValue }),
+        ...(target.option.currentValue === undefined ? {} : { observedValue: target.option.currentValue }),
         availableValues: catalog.model?.values ?? [],
       })
     }
@@ -655,7 +676,7 @@ export const executeConfirmedConfigWrite = async (
         }
         const abortedAfterWrite = guard()
         if (abortedAfterWrite !== undefined) return { kind: abortedAfterWrite }
-        const decoded = decodeConfigOptionsResponse(raw)
+        const decoded = decodeConfigOptionsResponse(raw, { mode: "resilient" })
         if (decoded.kind === "malformed") {
           return failWrite(stage, "malformed-write-response", "effort", catalog, appliedWrites, `effort write returned a malformed catalog: ${decoded.detail}`, {
             optionId,
@@ -669,16 +690,24 @@ export const executeConfirmedConfigWrite = async (
             availableValues: catalog.thinking.values,
           })
         }
+        const targetOption = validateDecodedTargetOption(raw, decoded, optionId)
+        if (!targetOption.ok) {
+          return failWrite(stage, targetOption.reason === "missing" ? "unconfirmed-write-ack" : "malformed-write-response", "effort", catalog, appliedWrites, targetOption.detail, {
+            optionId,
+            requestedValue: target,
+            availableValues: catalog.thinking.values,
+          })
+        }
         catalog = mergeConfigOptionsIntoCatalog(catalog, decoded.configOptions, profile)
         relearned = true
         if (decoded.configOptions.some((o) => o.id === "mode" || o.category === "mode" || o.id === catalog.mode?.optionId)) {
           modeObservedOnWire = true
         }
-        if (catalog.thinking?.currentValue !== target) {
-          return failWrite(stage, "unconfirmed-write-ack", "effort", catalog, appliedWrites, `effort write reported ${JSON.stringify(catalog.thinking?.currentValue)} after ${JSON.stringify(target)}`, {
+        if (targetOption.option.currentValue !== target) {
+          return failWrite(stage, "unconfirmed-write-ack", "effort", catalog, appliedWrites, `effort write reported ${JSON.stringify(targetOption.option.currentValue)} after ${JSON.stringify(target)}`, {
             optionId,
             requestedValue: target,
-            ...(catalog.thinking?.currentValue === undefined ? {} : { observedValue: catalog.thinking.currentValue }),
+            ...(targetOption.option.currentValue === undefined ? {} : { observedValue: targetOption.option.currentValue }),
             availableValues: catalog.thinking?.values ?? [],
           })
         }
@@ -707,7 +736,7 @@ export const executeConfirmedConfigWrite = async (
   const bypassViaAck = modeAcknowledged !== undefined && !modeObservedOnWire
   const effectiveBypassMode = bypassViaAck ? modeAcknowledged : catalog.mode?.currentModeId
   if (bypassIds !== undefined) {
-    if (effectiveBypassMode === undefined || !bypassIds.includes(effectiveBypassMode)) {
+    if (effectiveBypassMode === undefined || !bypassIds.some((id) => modesMatch(effectiveBypassMode, id))) {
       return failWrite(
         "bypass-confirmation",
         catalog.mode === undefined ? "missing-bypass-catalog" : "unconfirmed-bypass-mode",
@@ -723,7 +752,7 @@ export const executeConfirmedConfigWrite = async (
   const bypass: BypassEvidence | undefined =
     bypassIds === undefined
       ? undefined
-      : effectiveBypassMode !== undefined && bypassIds.includes(effectiveBypassMode)
+      : effectiveBypassMode !== undefined && bypassIds.some((id) => modesMatch(effectiveBypassMode, id))
         ? { ok: true, modeId: effectiveBypassMode, evidence: bypassViaAck ? "acknowledged" : "observed" }
         : { ok: false, reason: "unconfirmed-bypass-mode", availableModeIds: catalog.mode?.availableModeIds ?? [], ...(catalog.mode?.currentModeId === undefined ? {} : { currentModeId: catalog.mode.currentModeId }) }
 
@@ -737,25 +766,46 @@ export const executeConfirmedConfigWrite = async (
  * own currentValue in the response (absent = unconfirmed); the caller
  * decides what an unconfirmed/misconfirmed answer means.
  */
+const resolveConfigOptionWriteValue = (
+  catalog: ForeignSessionCatalog,
+  optionId: string,
+  value: string | boolean,
+): string | boolean => {
+  if (typeof value !== "boolean") return value
+  const live = catalog.rawConfigOptions.find((option) => option.id === optionId)
+  if (live?.type !== "select") return value
+  const values = new Set((live.options ?? []).map((choice) => choice.value))
+  if (values.has("on") || values.has("off")) return value ? "on" : "off"
+  if (values.has("true") || values.has("false")) return value ? "true" : "false"
+  return value ? "on" : "off"
+}
+
 export const executeConfigOptionWrite = async (args: {
-  readonly engine: Pick<HarnessEngine, "setConfigOption">
+  readonly engine: { setConfigOption(sessionId: string, configId: string, value: string | boolean): Promise<unknown> }
   readonly sessionId: string
   readonly catalog: ForeignSessionCatalog
   readonly optionId: string
-  readonly value: string
+  readonly value: string | boolean
   readonly profile?: EffortProfile
 }): Promise<
   | { readonly kind: "confirmed"; readonly catalog: ForeignSessionCatalog; readonly observed: string }
   | { readonly kind: "unconfirmed"; readonly catalog: ForeignSessionCatalog; readonly observed?: string }
   | { readonly kind: "malformed"; readonly catalog: ForeignSessionCatalog; readonly detail: string }
 > => {
-  const raw = await args.engine.setConfigOption(args.sessionId, args.optionId, args.value)
-  const decoded = decodeConfigOptionsResponse(raw)
+  const wireValue = resolveConfigOptionWriteValue(args.catalog, args.optionId, args.value)
+  const raw = await args.engine.setConfigOption(args.sessionId, args.optionId, wireValue)
+  const decoded = decodeConfigOptionsResponse(raw, { mode: "resilient" })
   if (decoded.kind === "malformed") return { kind: "malformed", catalog: args.catalog, detail: decoded.detail }
   if (decoded.kind !== "options") return { kind: "unconfirmed", catalog: args.catalog }
+  const target = validateDecodedTargetOption(raw, decoded, args.optionId)
+  if (!target.ok) {
+    return target.reason === "missing"
+      ? { kind: "unconfirmed", catalog: args.catalog }
+      : { kind: "malformed", catalog: args.catalog, detail: target.detail }
+  }
   const catalog = mergeConfigOptionsIntoCatalog(args.catalog, decoded.configOptions, args.profile)
-  const observed = decoded.configOptions.find((option) => option.id === args.optionId)?.currentValue
-  if (observed === undefined) return { kind: "unconfirmed", catalog }
+  const observed = target.option.currentValue
+  if (observed === undefined) return { kind: "unconfirmed", catalog: args.catalog }
   return { kind: "confirmed", catalog, observed }
 }
 

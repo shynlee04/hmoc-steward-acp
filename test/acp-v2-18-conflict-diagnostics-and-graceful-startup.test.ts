@@ -7,7 +7,6 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import plugin from "../index"
-import { buildGuiBundle } from "../scripts/build-npm"
 import { scanContent } from "../scripts/scan-secrets"
 import * as bridgeCatalogMod from "../src/delegation/bridge-catalog-port"
 import { registerContextReplay } from "../src/delegation/context-replay"
@@ -17,6 +16,7 @@ import { createNativeIntegrationBridge } from "../src/opencode/native-integratio
 import { createOAuthIntegrationController } from "../src/opencode/oauth-integration"
 import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
 import { createMemorySecretStore } from "./support/memory-secret-store"
+import { mountPsychoscriptGui, nodeText } from "./support/psychoscript-gui"
 import { parseSetupOptions, resolveOptionsBin, resolveOptionsBridgeMode } from "../src/project-options"
 import { resolveCrossOsEnv } from "../src/cross-os-platform"
 import { isPlainRecord } from "../src/protocol/plain-record"
@@ -927,7 +927,7 @@ describe("ACP-V2-18 graceful server startup: collision isolation and optional ho
     await expect(
       registerHarnessDelegation({
         ctx: unitHost.context,
-        pluginId: "hivemind-steward-oc-devin",
+        pluginId: "hmoc-steward-acp",
         profile: cursorProfile,
         spawnEngine: async () => {
           throw new Error("no live turn")
@@ -1026,79 +1026,24 @@ describe("ACP-V2-18 graceful server startup: collision isolation and optional ho
   }, LOCAL_BUILD_TIMEOUT_MS)
 })
 
-describe("ACP-V2-18 defensive GUI setup guards", () => {
-  const dirs: string[] = []
-  const chmodRestore: string[] = []
-  afterEach(() => {
-    for (const file of chmodRestore.splice(0)) {
-      try { chmodSync(file, 0o600) } catch {}
-    }
-    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
-  })
-
-  const loadGuiSetup = async (guiExports: Record<string, unknown>): Promise<(ctx: unknown) => unknown> => {
-    const outDir = mkdtempSync(join(tmpdir(), "acp-v2-18-gui-"))
-    dirs.push(outDir)
-    const rootDir = fileURLToPath(new URL("..", import.meta.url))
-    const bundlePath = await buildGuiBundle({ rootDir, outdir: outDir, naming: "gui-experimental.cjs" })
-    const source = readFileSync(bundlePath, "utf8")
-    const mod: { exports: unknown } = { exports: {} }
-    const fakeRequire = (id: string): unknown => {
-      if (id === "@opencode/plugin/gui") return guiExports
-      if (id === "@opencode/plugin/rpc") return { Rpc: { define: (def: Record<string, unknown>) => def } }
-      if (id === "solid-js") return {}
-      if (id === "solid-js/web") return { template: () => () => null, delegateEvents: () => {} }
-      throw new Error(`unexpected external in GUI test: ${id}`)
-    }
-    const wrapperPath = join(outDir, "load-gui.cjs")
-    writeFileSync(wrapperPath, `module.exports = function(exports, require, module) {\n${source}\n};\n`, "utf8")
-    const loadBundle: unknown = createRequire(wrapperPath)(wrapperPath)
-    if (typeof loadBundle !== "function") throw new Error("GUI bundle loader is not callable")
-    Reflect.apply(loadBundle, undefined, [mod.exports, fakeRequire, mod])
-    const exp = isPlainRecord(mod.exports) ? mod.exports : {}
-    const def = isPlainRecord(exp["default"]) ? exp["default"] : exp
-    const setup = Reflect.get(def, "setup")
-    if (typeof setup !== "function") throw new Error("GUI bundle setup is not callable")
-    return (ctx: unknown) => Reflect.apply(setup, def, [ctx])
-  }
-
-  test("guards missing ctx.add, missing optional SettingsPage/Style/Command exports, and missing ctx.layout.settings cleanly", async () => {
-    const added: Array<{ key: unknown; entry: unknown }> = []
-    const setupMissingSymbols = await loadGuiSetup({
-      Plugin: { define: (def: Record<string, unknown>) => def },
-    })
-    // Missing ctx / missing ctx.add must not throw.
-    expect(() => setupMissingSymbols(undefined)).not.toThrow()
-    expect(() => setupMissingSymbols({})).not.toThrow()
-    // Present ctx.add with undefined SettingsPage/Style/Command must not call ctx.add(undefined, ...).
-    expect(() =>
-      setupMissingSymbols({
-        add: (key: unknown, entry: unknown) => {
-          if (key === undefined) throw new Error("ctx.add called with undefined key")
-          added.push({ key, entry })
-        },
-      }),
-    ).not.toThrow()
-    expect(added).toEqual([])
-
-    // Present Command with non-callable layout.settings must not throw when run() executes.
-    const setupWithCommand = await loadGuiSetup({
-      Plugin: { define: (def: Record<string, unknown>) => def },
-      Command: { id: "command" },
-    })
-    const commands: Array<Record<string, unknown>> = []
-    setupWithCommand({
-      add: (_key: unknown, entry: unknown) => {
-        if (isPlainRecord(entry)) commands.push(entry)
-      },
-      layout: {},
-    })
-    expect(commands).toHaveLength(1)
-    const run = commands[0]?.["run"]
+describe("ACP-V2-18 defensive Psychoscript GUI setup guards", () => {
+  test("missing services, missing layout, and missing settings-page context degrade cleanly without throwing", async () => {
+    const plugin = mountPsychoscriptGui({ withServer: false })
+    expect(plugin.page["id"]).toBe("steward-acp-harnesses")
+    expect(plugin.command["id"]).toBe("acp-harnesses")
+    const root = plugin.render()
+    plugin.render("unknown-target")
+    await plugin.flush()
+    expect(nodeText(root)).toContain("ACP harness RPC is unavailable")
+    expect(plugin.rpcCalls).toEqual([])
+    const run = plugin.command["run"]
     expect(typeof run).toBe("function")
-    if (typeof run === "function") {
-      expect(() => Reflect.apply(run, undefined, [])).not.toThrow()
-    }
+    if (typeof run === "function") expect(() => Reflect.apply(run, undefined, [])).not.toThrow()
+    const opened: string[] = []
+    const withLayout = mountPsychoscriptGui({ layout: { OpenSettings: (pageId: string) => { opened.push(pageId) } } })
+    const openRun = withLayout.command["run"]
+    if (typeof openRun === "function") Reflect.apply(openRun, undefined, [])
+    expect(opened).toEqual(["steward-acp-harnesses"])
   }, LOCAL_BUILD_TIMEOUT_MS)
 })
 

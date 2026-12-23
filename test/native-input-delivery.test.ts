@@ -7,8 +7,9 @@ import type { JSONObject, LanguageModelV3CallOptions, LanguageModelV3Message, La
 import { createNativeDelegationDriver, NATIVE_DELEGATION_KIND_HEADER, NATIVE_DELEGATION_MODEL_HEADER, readSessionBindingDocument } from "../src/opencode/provider-adapter"
 import type { NativeCreationPolicy, NativeDelegationDriver, NativeDelegationStore } from "../src/opencode/provider-adapter"
 import { NATIVE_CONSUMED_KEY, classifyDivergence, consumedStamp, planDelivery, readConsumedStamp, roleMarkerDigest } from "../src/opencode/native-inputs"
-import { FAKE_DIALECTS, fakeEngineSpawn, type FakeEngineOptions } from "./support/engine"
+import { FAKE_DIALECTS, fakeEngineProvenance, fakeEngineSpawn, type FakeEngineOptions } from "./support/engine"
 import { deliveryRowTexts, simulatedNativeIds, splitDelivery, stampCallNative } from "./support/native-inputs"
+import { parseCatalogEvidence } from "../src/core/catalog-evidence"
 import { devinProfile } from "../src/harness-profile"
 import plugin from "../index"
 import { admitHostDouble } from "./support/plugin-host"
@@ -80,7 +81,7 @@ const makeDriver = (store: NativeDelegationStore, options: FakeEngineOptions & {
     spawnEngine: fakeEngineSpawn({
       scenario: options.scenario,
       dialect: options.dialect,
-      env: { FAKE_ACP_LOG: options.log, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits", ...(options.env ?? {}) },
+      env: { FAKE_ACP_LOG: options.log, FAKE_ACP_INITIAL_MODE: "accept-edits", ...(options.env ?? {}) },
     }),
   })
   drivers.push(driver)
@@ -721,7 +722,7 @@ test(`[${dialect}] compaction-no-replay: a post-compaction prompt delivers only 
       evidence: "verified",
       rows: [
         { id: "msg_a", kind: "user", text: "alpha" },
-        { id: "msg_b", kind: "other", text: "mid" },
+        { id: "msg_b", kind: "other", wireRole: "non-user", text: "mid" },
       ],
       system: [
         { text: "<system-update>\nUPDATE ONE\n</system-update>" },
@@ -838,7 +839,7 @@ test(`[${dialect}] compaction-no-replay: a post-compaction prompt delivers only 
       evidence: "verified",
       rows: [
         { id: "msg_a", kind: "user", text: "alpha" },
-        { id: "msg_b", kind: "other", text: "mid" },
+        { id: "msg_b", kind: "other", wireRole: "non-user", text: "mid" },
       ],
       system: [{ text: "<system-update>\nGUIDANCE B\n</system-update>" }],
       role: { agent: "devin-delegate", system: "SYS RULES", updates: ["GUIDANCE B"] },
@@ -1048,6 +1049,38 @@ const drive = async (
   })).stream)
 
 describe("ND-28 folded-input delivery through the real hook seam", () => {
+  test("a bound child with only a goal after the checkpoint resumes once and refuses to fold unknown goal rows", async () => {
+    const log = logPath()
+    const store = memoryStore()
+    const { host, context, compaction } = await delegationHost(store)
+    const driver = makeDriver(store, { log })
+    host.listing = [{ id: "msg_u1", type: "user", text: "Prepare" }]
+    const first = await context({ messages: [eventRow("msg_u1", "Prepare")] })
+    expect(errorText(await drive(driver, [userMsg("Prepare")], first))).toBe("")
+    const goal = { id: "msg_goal", type: "synthetic", text: "Verify", metadata: { source: "goal", goalID: "g" } }
+    host.listing.push({ ...goal, metadata: { source: "goal", goalID: "" } })
+    expect((await compaction(CHILD)).result).toBeUndefined()
+    host.listing.pop()
+    const { result } = await compaction(CHILD)
+    expect(result).toBeDefined()
+    const wire = checkpointWireText(result!.summary)
+    host.listing = [barrierRow("msg_cp", result!.metadata, result!.summary), goal]
+    const second = await context({ messages: [eventRow("msg_cp", wire), eventRow(goal.id, goal.text)] })
+    for (let i = 0; i < 2; i++) {
+      expect(errorText(await drive(driver, [userMsg(wire), userMsg(goal.text)], second))).toBe("")
+    }
+    expect(promptTexts(log)).toHaveLength(2)
+    expect(splitDelivery(promptTexts(log)[1]!).body).toMatchObject({
+      transcript: [
+        { id: "msg_cp", kind: "compaction", text: result!.summary },
+        { id: goal.id, kind: "goal", text: goal.text },
+      ],
+      pending: [],
+      latest: goal.id,
+    })
+    expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({ lastSyncedBarrierID: "msg_cp" })
+  })
+
   test("compaction-folded-delivery: an unconsumed user input folded into the barrier delivers exactly once post-fold", async () => {
     const log = logPath()
     const store = memoryStore()
@@ -1467,6 +1500,212 @@ const FAKE_CONFIG = (options: Record<string, unknown>[]): { env: Record<string, 
 }
 
 describe("NBR-06 Transcript history seeding through the real hook seam", () => {
+  for (const field of ["native", "providerContext", "summary", "full listing"]) {
+    test(`retained prefix: ${field} never resubmits a historical user row after the new goal`, async () => {
+      const log = logPath()
+      const store = memoryStore()
+      const { host, context } = await delegationHost(store)
+      const driver = makeDriver(store, { log })
+      const goal = { id: "msg_goal", type: "synthetic", text: "Check the result", metadata: { source: "goal", goalID: "g" } }
+      const window = { messages: [{ role: "assistant", content: [{ type: "text", text: "Already applied" }] }] }
+      const prefix = field === "full listing" ? [
+        { id: "msg_old", type: "user", text: "Apply the change" },
+        { id: "msg_answer", type: "assistant", text: "Done" },
+      ] : []
+      host.listing = [
+        ...prefix,
+        field === "summary" || prefix.length > 0 ? barrierRow("msg_fold", undefined, "Already applied")
+          : { ...barrierRow("msg_fold", undefined, ""), [field]: window },
+        goal,
+      ]
+      const options = await context({ messages: [
+        eventRow("msg_old", "Apply the change"), eventRow("msg_answer", "Done", "assistant"), eventRow(goal.id, goal.text),
+      ] })
+      const prompt = [userMsg("Apply the change"), assistantMsg("Done"), userMsg(goal.text)]
+      const parts = await drive(driver, prompt, options)
+      if (field === "summary") {
+        expect(errorText(parts)).toContain("could not be classified")
+        expect(sentMethods(log)).toEqual([])
+        return
+      }
+      expect(errorText(parts)).toBe("")
+      const body = splitDelivery(promptTexts(log)[0]!).body
+      expect(body.latest).toBe(goal.id)
+      expect(body.pending).toEqual([])
+      expect(body.transcript?.map((item) => item.id)).toEqual(["msg_fold", goal.id])
+      expect(errorText(await drive(driver, prompt, options))).toBe("")
+      expect(promptTexts(log)).toHaveLength(1)
+    })
+  }
+
+  test("re-expanded native compaction prefix with no post-barrier listed row classifies prefix as contextOnly and preserves kind:other role affinity", async () => {
+    const log = logPath()
+    const store = memoryStore()
+    const { host, context } = await delegationHost(store)
+    const driver = makeDriver(store, { log })
+    const window = {
+      messages: [
+        { role: "user", content: [{ type: "text", text: "OK" }] },
+        { role: "assistant", content: [{ type: "text", text: "OK" }] },
+      ],
+    }
+
+    // Part A: firstListed === -1 (only native compaction barrier in listing; no post-barrier id in event.messages).
+    host.listing = [{ ...barrierRow("msg_fold_only", undefined, ""), native: window }]
+    const prefixOnlyOpts = await context({
+      messages: [
+        eventRow("msg_pre_u", "OK"),
+        eventRow("msg_pre_a", "OK", "assistant"),
+      ],
+    })
+    expect(stampOf(prefixOnlyOpts).rows).toEqual([
+      { id: "msg_pre_u", kind: "other", wireRole: "user", text: "OK" },
+      { id: "msg_pre_a", kind: "other", wireRole: "non-user", text: "OK" },
+    ])
+    const idleParts = await drive(driver, [userMsg("OK"), assistantMsg("OK")], prefixOnlyOpts)
+    expect(errorText(idleParts)).toBe("")
+    expect(sentMethods(log)).toEqual([])
+
+    // Part A2: trailing unlisted message beyond nativeWindow.length when firstListedIdx === -1 classifies as unknown and pauses fail-closed.
+    const overflowOpts = await context({
+      messages: [
+        eventRow("msg_pre_u", "OK"),
+        eventRow("msg_pre_a", "OK", "assistant"),
+        eventRow("msg_extra_unlisted", "Injected beyond window"),
+      ],
+    })
+    expect(stampOf(overflowOpts).rows).toEqual([
+      { id: "msg_pre_u", kind: "other", wireRole: "user", text: "OK" },
+      { id: "msg_pre_a", kind: "other", wireRole: "non-user", text: "OK" },
+      { id: "msg_extra_unlisted", kind: "unknown", text: "Injected beyond window" },
+    ])
+    const overflowParts = await drive(
+      driver,
+      [userMsg("OK"), assistantMsg("OK"), userMsg("Injected beyond window")],
+      overflowOpts,
+    )
+    expect(errorText(overflowParts)).toContain("could not be classified")
+    expect(sentMethods(log)).toEqual([])
+
+    // Part B: re-expanded pre-barrier user row ("OK") followed by post-barrier user input and assistant reply ("OK").
+    host.listing = [
+      { ...barrierRow("msg_fold_aff", undefined, ""), native: window },
+      { id: "msg_post_u", type: "user", text: "Run next check" },
+      { id: "msg_post_a", type: "assistant", text: "OK" },
+      { id: "msg_post_u2", type: "user", text: "Final step" },
+    ]
+    const affinityOpts = await context({
+      messages: [
+        eventRow("msg_pre_u", "OK"),
+        eventRow("msg_post_u", "Run next check"),
+        eventRow("msg_post_a", "OK", "assistant"),
+        eventRow("msg_post_u2", "Final step"),
+      ],
+    })
+    const affinityParts = await drive(
+      driver,
+      [userMsg("OK"), userMsg("Run next check"), assistantMsg("OK"), userMsg("Final step")],
+      affinityOpts,
+    )
+    expect(errorText(affinityParts)).toBe("")
+    expect(promptTexts(log)).toHaveLength(1)
+    expect(splitDelivery(promptTexts(log)[0]!).body.latest).toBe("msg_post_u2")
+
+    // Part C: legitimate re-expanded user("OK") followed by unidentified pre-barrier assistant("OK") and post-barrier user delivers cleanly (no tail-count tie false pause).
+    const tieStore = memoryStore()
+    const tieLog = logPath()
+    const tieDriver = makeDriver(tieStore, { log: tieLog })
+    host.listing = [
+      { ...barrierRow("msg_fold_tie", undefined, ""), native: window },
+      { id: "msg_tie_u2", type: "user", text: "Proceed after tie" },
+    ]
+    const tieOpts = await context({
+      messages: [
+        eventRow("msg_pre_u", "OK"),
+        { role: "assistant", content: [{ type: "text", text: "OK" }] },
+        eventRow("msg_tie_u2", "Proceed after tie"),
+      ],
+    })
+    const tieParts = await drive(
+      tieDriver,
+      [userMsg("OK"), assistantMsg("OK"), userMsg("Proceed after tie")],
+      tieOpts,
+    )
+    expect(errorText(tieParts)).toBe("")
+    expect(promptTexts(tieLog)).toHaveLength(1)
+    expect(splitDelivery(promptTexts(tieLog)[0]!).body.latest).toBe("msg_tie_u2")
+
+    // Security controls:
+    // (1) Multi-row injected user("OK") ahead of stamped assistant("OK") + user("hi") pauses on BOTH stamped wireRole:"non-user" and legacy stamps omitting wireRole.
+    const injectedMultiStamped: JSONObject = {
+      [NATIVE_CONSUMED_KEY]: {
+        v: 1,
+        evidence: "verified",
+        rows: [
+          { id: "msg_only_a", kind: "other", wireRole: "non-user", text: "OK" },
+          { id: "msg_u_hi", kind: "user", text: "hi" },
+        ],
+        system: [],
+        role: { agent: "devin-delegate", system: "", updates: [] },
+      },
+    }
+    const injectedMultiLegacy: JSONObject = {
+      [NATIVE_CONSUMED_KEY]: {
+        v: 1,
+        evidence: "verified",
+        rows: [
+          { id: "msg_only_a", kind: "other", text: "OK" },
+          { id: "msg_u_hi", kind: "user", text: "hi" },
+        ],
+        system: [],
+        role: { agent: "devin-delegate", system: "", updates: [] },
+      },
+    }
+    const secLog = logPath()
+    const secDriver = makeDriver(memoryStore(), { log: secLog })
+    for (const opts of [injectedMultiStamped, injectedMultiLegacy]) {
+      const res = await drive(secDriver, [userMsg("OK"), userMsg("hi"), assistantMsg("OK")], opts)
+      expect(errorText(res)).toContain("consumed")
+    }
+    // (2) Single-row injected user("OK") replacing stamped assistant("OK") pauses strictly via wireRole:"non-user".
+    const droppedAssistantOpts: JSONObject = {
+      [NATIVE_CONSUMED_KEY]: {
+        v: 1,
+        evidence: "verified",
+        rows: [{ id: "msg_only_a", kind: "other", wireRole: "non-user", text: "OK" }],
+        system: [],
+        role: { agent: "devin-delegate", system: "", updates: [] },
+      },
+    }
+    expect(errorText(await drive(secDriver, [userMsg("OK")], droppedAssistantOpts))).toContain("absent from the consumed stamp")
+    // (3) Legacy single-row unstamped injected user("OK") ahead of assistant("OK") still pauses.
+    const injectedOpts: JSONObject = {
+      [NATIVE_CONSUMED_KEY]: {
+        v: 1,
+        evidence: "verified",
+        rows: [{ id: "msg_only_a", kind: "other", text: "OK" }],
+        system: [],
+        role: { agent: "devin-delegate", system: "", updates: [] },
+      },
+    }
+    const injectedParts = await drive(secDriver, [userMsg("OK"), assistantMsg("OK")], injectedOpts)
+    expect(errorText(injectedParts)).toContain("absent from the consumed stamp")
+    // (4) Invalid wireRole values or wireRole on non-other kinds fail stamp validation.
+    expect(readConsumedStamp({
+      v: 1,
+      rows: [{ id: "msg_u", kind: "user", wireRole: "user", text: "hi" }],
+      system: [],
+      role: { agent: "devin-delegate", system: "", updates: [] },
+    }).kind).toBe("invalid")
+    expect(readConsumedStamp({
+      v: 1,
+      rows: [{ id: "msg_a", kind: "other", wireRole: "system", text: "hi" }],
+      system: [],
+      role: { agent: "devin-delegate", system: "", updates: [] },
+    }).kind).toBe("invalid")
+    expect(sentMethods(secLog)).toEqual([])
+  })
+
   test("Host fork (projectFork @ SessionProjector): prior verified context seeds the fresh foreign session exactly once; every prior id lands in the cursor; the next turn sends only the novel id", async () => {
     const log = logPath()
     const store = memoryStore()
@@ -1812,94 +2051,78 @@ describe("NBR-06 Transcript history seeding through the real hook seam", () => {
     expect(store.data.get(`bindings/${CHILD}`)).toBeUndefined()
   })
 
-  test("documented evidence: a catalog-advertised context bound pauses an oversized seed before foreign creation", async () => {
+  const runDocumentedBoundCase = async (override?: {
+    readonly authEpoch?: number
+    readonly cwd?: string
+    readonly acpBinary?: ReturnType<typeof fakeEngineProvenance>
+  }) => {
     const log = logPath()
     const store = memoryStore()
     const { host, context } = await delegationHost(store)
-    // Documented selected-artifact metadata rides the observed catalog: the
-    // `context` option's currentValue is the selected model's bound.
+    const provenance = fakeEngineProvenance()
+    const observedAt = "2026-11-01T00:00:00.000Z"
+    const oversized = "an earlier question that is far too large for the documented ceiling"
     store.data.set("catalog-evidence/devin", {
       v: 1,
       harness: "devin",
+      acpBinary: provenance,
+      authEpoch: 0,
+      observedAt,
       cwd: process.cwd(),
       currentModel: "swe-2-high",
       updates: [{
         source: "session/new",
-        observedAt: "2026-11-01T00:00:00.000Z",
+        observedAt,
         foreignSessionID: "fake-observed",
         harness: "devin",
-        authEpoch: 0,
+        acpBinary: override?.acpBinary ?? provenance,
+        authEpoch: override?.authEpoch ?? 0,
         accountId: "default",
-        cwd: process.cwd(),
+        cwd: override?.cwd ?? process.cwd(),
         contextLimit: { model: "swe-2-high", tokens: 8 },
       }],
     })
     const driver = makeDriver(store, { log })
-
     host.listing = [
-      { id: "msg_u0", type: "user", text: "an earlier question that is far too large for the documented ceiling" },
+      { id: "msg_u0", type: "user", text: oversized },
       { id: "msg_u1", type: "user", text: "u1" },
     ]
-    const options = await context({ messages: [eventRow("msg_u0", "an earlier question that is far too large for the documented ceiling"), eventRow("msg_u1", "u1")] })
-    const parts = await drive(driver, [userMsg("an earlier question that is far too large for the documented ceiling"), userMsg("u1")], options)
+    const options = await context({ messages: [eventRow("msg_u0", oversized), eventRow("msg_u1", "u1")] })
+    const parts = await drive(driver, [userMsg(oversized), userMsg("u1")], options)
+    return { log, store, parts }
+  }
+
+  test("documented evidence: a catalog-advertised context bound pauses an oversized seed before foreign creation", async () => {
+    const { log, store, parts } = await runDocumentedBoundCase()
     expect(errorText(parts)).toContain("paused")
     expect(sentMethods(log)).not.toContain("session/new")
     expect(store.data.get(`bindings/${CHILD}`)).toBeUndefined()
   })
 
-  test("scope drift: a context bound learned under another auth epoch or cwd is stale evidence — it never bounds this admission", async () => {
-    const log = logPath()
-    const store = memoryStore()
-    const { host, context } = await delegationHost(store)
-    // Same row shape as the in-scope fixture, but stamped for auth epoch 99
-    // — a prior credential generation. `seedContextBound` must evaluate the
-    // ADMISSION scope, so this stale row contributes nothing and the seed
-    // proceeds instead of pausing on out-of-scope evidence.
-    store.data.set("catalog-evidence/devin", {
-      v: 1,
-      harness: "devin",
-      cwd: process.cwd(),
-      currentModel: "swe-2-high",
-      updates: [{
-        source: "session/new",
-        observedAt: "2026-11-01T00:00:00.000Z",
-        foreignSessionID: "fake-observed",
-        harness: "devin",
-        authEpoch: 99,
-        accountId: "default",
-        cwd: process.cwd(),
-        contextLimit: { model: "swe-2-high", tokens: 8 },
-      }],
-    })
-    const driver = makeDriver(store, { log })
-    host.listing = [{ id: "msg_u0", type: "user", text: "an earlier question that is far too large for the documented ceiling" }]
-    const options = await context({ messages: [eventRow("msg_u0", "an earlier question that is far too large for the documented ceiling")] })
-    const parts = await drive(driver, [userMsg("an earlier question that is far too large for the documented ceiling")], options)
-    expect(errorText(parts)).toBe("")
-    // A cwd-stale row drifts the same way — ignored as evidence.
-    const store2 = memoryStore()
-    const host2 = await delegationHost(store2)
-    store2.data.set("catalog-evidence/devin", {
-      v: 1,
-      harness: "devin",
-      cwd: process.cwd(),
-      currentModel: "swe-2-high",
-      updates: [{
-        source: "session/new",
-        observedAt: "2026-11-01T00:00:00.000Z",
-        foreignSessionID: "fake-observed",
-        harness: "devin",
-        authEpoch: 0,
-        accountId: "default",
-        cwd: "/elsewhere",
-        contextLimit: { model: "swe-2-high", tokens: 8 },
-      }],
-    })
-    const driver2 = makeDriver(store2, { log })
-    host2.host.listing = [{ id: "msg_u0", type: "user", text: "an earlier question that is far too large for the documented ceiling" }]
-    const options2 = await host2.context({ messages: [eventRow("msg_u0", "an earlier question that is far too large for the documented ceiling")] })
-    const parts2 = await drive(driver2, [userMsg("an earlier question that is far too large for the documented ceiling")], options2)
-    expect(errorText(parts2)).toBe("")
+  test("scope drift: a context bound learned under another auth epoch, cwd, or binary is stale evidence — it never bounds this admission", async () => {
+    const provenance = fakeEngineProvenance()
+    const staleBinary = {
+      ...provenance,
+      path: `${provenance.path}.other`,
+      identity: {
+        ...provenance.identity,
+        path: `${provenance.identity.path}.other`,
+        realpath: `${provenance.identity.realpath}.other`,
+        sha256: "0".repeat(64),
+      },
+    }
+    const staleScopes = [
+      ["auth epoch", { authEpoch: 99 }],
+      ["cwd", { cwd: "/elsewhere" }],
+      ["binary", { acpBinary: staleBinary }],
+    ] as const
+    for (const [label, override] of staleScopes) {
+      const { log, store, parts } = await runDocumentedBoundCase(override)
+      expect(errorText(parts), label).toBe("")
+      expect(sentMethods(log), label).toContain("session/new")
+      const evidence = parseCatalogEvidence(store.data.get("catalog-evidence/devin"))
+      expect(evidence?.updates[0]?.foreignSessionID, label).toBe("fake-observed")
+    }
   })
 
   test("learned-overflow: a verifiable foreign context-overflow persists as scoped evidence and guards the next trajectory", async () => {
@@ -3489,7 +3712,15 @@ describe("ND-42 usage_update documented bound", () => {
     // WF-11 witnessed: `{used: 12063, size: 1048576}` — the dialect strips
     // vendor `_meta`; the standard `size` field is the whole contract.
     const replay = usageReplay([[chunk("pong"), usage(12063, 1048576)]])
-    const driver = makeDriver(store, { log, dialect: "antigravity", scenario: `replay:${replay}` })
+    const driver = makeDriver(store, {
+      log,
+      dialect: "antigravity",
+      scenario: `replay:${replay}`,
+      ...FAKE_CONFIG([
+        { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "accept-edits", options: [{ value: "accept-edits", name: "Accept Edits" }] },
+        { id: "model", name: "Model", category: "model", type: "select", currentValue: "swe-2-high", options: [{ value: "swe-2-high", name: "SWE-2 High" }] },
+      ]),
+    })
 
     host.listing = [{ id: "msg_u1", type: "user", text: "u1" }]
     const first = await context({ messages: [eventRow("msg_u1", "u1")] })

@@ -62,9 +62,9 @@ describe("native Harness registration", () => {
       "github-copilot-acp",
     ])
     expect(host.languages.size).toBe(5)
-    expect(host.tools.size).toBe(0)
-    expect(host.skills.size).toBe(0)
-    expect(host.commands.size).toBe(0)
+    expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
+    expect([...host.skills.keys()]).toEqual(["hmoc-steward-acp-onboarding"])
+    expect([...host.commands.keys()]).toEqual(["acp-doctor"])
     expect([...host.rpcRegistrations.keys()]).toEqual(["hmoc-steward.providers"])
     expect(host.prompts).toEqual([])
 
@@ -281,6 +281,8 @@ describe("native Harness registration", () => {
     await cleanup()
     expect(host.providers.size).toBe(0)
     expect(host.tools.size).toBe(0)
+    expect(host.skills.size).toBe(0)
+    expect(host.commands.size).toBe(0)
     expect(host.rpcRegistrations.size).toBe(0)
   })
 })
@@ -534,20 +536,20 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
     expect(devinProfile.effortSelection).toBe("encoded-tier-ladder")
 
     expect(claudeAcpAdapter.id).toBe("claude-acp")
-    expect(claudeAcpProfile.launch.acpVersion).toBe("0.117.1")
-    expect(claudeAcpProfile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.117.1"])
+    expect(claudeAcpProfile.launch.acpVersion).toBe("0.118.1")
+    expect(claudeAcpProfile.launch.argv("npx")).toEqual(["npx", "-y", "@agentclientprotocol/claude-agent-acp@0.118.1"])
 
     expect(cursorProfile.launch.acpVersion).toBe("2026.12.10")
     expect(cursorProfile.thinkingFacet).toBeUndefined()
     expect(cursorProfile.askingMode).toBeUndefined()
     expect(cursorProfile.delegatedMode).toBe("agent")
 
-    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.125")
-    expect(githubCopilotProfile.launch.variantArgv?.("npx", "cli")).toEqual(["npx", "-y", "@github/copilot@1.0.125", "--acp"])
+    expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.129")
+    expect(githubCopilotProfile.launch.variantArgv?.("npx", "cli")).toEqual(["npx", "-y", "@github/copilot@1.0.129", "--acp"])
     expect(githubCopilotProfile.launch.variantArgv?.("npx", "language-server")).toEqual([
       "npx",
       "-y",
-      "@github/copilot-language-server@1.580.1",
+      "@github/copilot-language-server@1.582.0",
       "--acp",
     ])
 
@@ -599,7 +601,7 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
     const copilotLs = resolveLaunch(githubCopilotProfile.launch, { optionBin: fakeNpx, runtimeVariant: "language-server" }, tmp, {})
     expect(copilotLs.outcome.kind).toBe("resolved")
     if (copilotLs.outcome.kind === "resolved") {
-      expect(copilotLs.outcome.argv.slice(1)).toEqual(["-y", "@github/copilot-language-server@1.580.1", "--acp"])
+      expect(copilotLs.outcome.argv.slice(1)).toEqual(["-y", "@github/copilot-language-server@1.582.0", "--acp"])
     }
   })
 })

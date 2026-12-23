@@ -7,6 +7,7 @@ import {
   FORBIDDEN_PUBLIC_REPO_RE,
   PUBLIC_REPO_REQUIRED_DOCS,
   PUBLIC_REPO_REQUIRED_GITHUB,
+  PUBLIC_REPO_REQUIRED_GUI,
   PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES,
   PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL,
   PUBLIC_REPO_REQUIRED_ROOT,
@@ -263,7 +264,8 @@ function extractMarkdownLinks(sourceFile: string, markdown: string): MarkdownLin
 function isKeptInPublicRepo(relPath: string): boolean {
   if (FORBIDDEN_PUBLIC_REPO_RE.test(relPath)) return false
   if (PUBLIC_REPO_REQUIRED_ROOT.get(relPath) === "file") return true
-  if (relPath === "bin" || relPath === "src" || relPath === "test") return true
+  if (relPath === "bin" || relPath === "src" || relPath === "test" || relPath === "gui") return true
+  if (relPath.startsWith("gui/")) return PUBLIC_REPO_REQUIRED_GUI.get(relPath.slice("gui/".length)) === "file"
   if (relPath.startsWith("docs/")) return PUBLIC_REPO_REQUIRED_DOCS.has(relPath.slice(5))
   if (relPath.startsWith("scripts/")) return PUBLIC_REPO_REQUIRED_SCRIPTS.has(relPath.slice(8))
   if (relPath.startsWith(".github/workflows/")) {
@@ -626,8 +628,6 @@ describe("REL-04 essential user documentation language policy", () => {
       "npx hivemind-steward-oc-devin",
       "plugin add hivemind-steward-oc-devin",
       '["hivemind-steward-oc-devin"]',
-      '["-hmoc-steward-acp"]',
-      "-hmoc-steward-acp",
       "catalog/<harness>",
       "hivemind-hosted",
       "hosted-cli.md",
@@ -644,6 +644,8 @@ describe("REL-04 essential user documentation language policy", () => {
       "ADR-18",
       "ADR-019",
       "ADR-19",
+      "ADR-020",
+      "ADR-20",
       "REQ-REL-",
       "ACP-V2-",
       "STEWARD_PROVIDER_RPC",
@@ -681,8 +683,11 @@ describe("REL-04 essential user documentation language policy", () => {
         }
       }
     }
-    if (!readme.includes('"plugins": ["-hivemind-steward-oc-devin"]')) {
-      violations.push(`README.md missing frozen plugin-id disable selector "plugins": ["-hivemind-steward-oc-devin"]`)
+    if (!readme.includes('"plugins": ["-hmoc-steward-acp"]')) {
+      violations.push(`README.md missing canonical plugin-id disable selector "plugins": ["-hmoc-steward-acp"]`)
+    }
+    if (!readme.includes('"-hivemind-steward-oc-devin"')) {
+      violations.push(`README.md missing legacy disable alias notice "-hivemind-steward-oc-devin"`)
     }
     if (readme.includes("exit 2 if `devin`/`DEVIN_BIN` is absent")) {
       violations.push("README.md states exit 2 when devin/DEVIN_BIN alone is absent instead of when neither Harness resolves")
@@ -719,8 +724,12 @@ describe("REL-04 essential user documentation language policy", () => {
     )
     expect(
       readme,
-      "README.md disable directive must use the frozen plugin registration ID",
-    ).toContain('"plugins": ["-hivemind-steward-oc-devin"]')
+      "README.md disable directive must use the canonical plugin registration ID",
+    ).toContain('"plugins": ["-hmoc-steward-acp"]')
+    expect(
+      readme,
+      "README.md must document the supported legacy disable alias",
+    ).toContain('"-hivemind-steward-oc-devin"')
     expect(
       readme,
       "README.md installer exit 2 prerequisite must require at least one Harness, not Devin alone",
@@ -747,6 +756,7 @@ describe("REL-04 essential user documentation language policy", () => {
       "autoApprove",
       "devin-native",
       "antigravity-native",
+      "opencode_subagent_wait",
     ] as const
     for (const relDocPath of ALL_DOC_FILES) {
       const content = readFileSync(join(REPO_ROOT, relDocPath), "utf8")
@@ -794,7 +804,7 @@ describe("REL-04 essential user documentation language policy", () => {
     }
   })
 
-  test("docs-dynamic-version-parity: package.json, installer CLI, and all 12 shipped user docs share the exact same version pins", () => {
+  test("docs-dynamic-version-parity: package.json, installer CLI, gui/plugin.toml, and shipped user docs share the exact same version pins", () => {
     const semverFragment = "\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?"
     const semverRe = new RegExp(`^${semverFragment}$`)
     expect(PKG.version).toMatch(semverRe)
@@ -803,6 +813,11 @@ describe("REL-04 essential user documentation language policy", () => {
     const installerMatch = /^\s*const\s+VERSION\s*=\s*"([^"]+)"/m.exec(installerSrc)
     expect(installerMatch, "bin/hmoc-steward-acp.mjs must define const VERSION").not.toBeNull()
     expect(installerMatch?.[1]).toBe(PKG.version)
+
+    const guiManifestSrc = readFileSync(join(REPO_ROOT, "gui/plugin.toml"), "utf8")
+    const guiVersionMatch = /^\s*version\s*=\s*"([^"]+)"/m.exec(guiManifestSrc)
+    expect(guiVersionMatch, "gui/plugin.toml must define version").not.toBeNull()
+    expect(guiVersionMatch?.[1]).toBe(PKG.version)
 
     const docsRequiringInstallPin: ReadonlySet<string> = new Set([
       "README.md",

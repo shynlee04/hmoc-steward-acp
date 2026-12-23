@@ -261,7 +261,6 @@ describe("VJ-5 compatibility and truthful degradation", () => {
     const baseAgyEnv = {
       FAKE_ACP_CONFIG: configPath,
       FAKE_ACP_MODEL_THINKING: AGY_1_4_3_MODEL_THINKING,
-      FAKE_ACP_NATIVE_POLICY: "1",
     }
     const first = await bootJourney({
       harnesses: { antigravity: baseAgyEnv },

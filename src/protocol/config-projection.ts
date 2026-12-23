@@ -31,7 +31,8 @@ const decodeSelectOption = (value: unknown): CanonicalConfigSelectOption | undef
 }
 
 const decodeSelectOptions = (value: unknown): CanonicalConfigSelectOptions | undefined => {
-  if (!Array.isArray(value) || value.length === 0) return undefined
+  if (!Array.isArray(value)) return undefined
+  if (value.length === 0) return []
   const first = recordOf(value[0])
   if (first === undefined) return undefined
   if (first["group"] === undefined && first["groupId"] === undefined) {
@@ -49,7 +50,7 @@ const decodeSelectOptions = (value: unknown): CanonicalConfigSelectOptions | und
     if (group === undefined) return undefined
     const groupId = stringOf(group["groupId"]) ?? stringOf(group["group"])
     const name = stringOf(group["name"])
-    if (groupId === undefined || groupId.length === 0 || name === undefined || !Array.isArray(group["options"]) || group["options"].length === 0) {
+    if (groupId === undefined || groupId.length === 0 || name === undefined || !Array.isArray(group["options"])) {
       return undefined
     }
     const options: CanonicalConfigSelectOption[] = []

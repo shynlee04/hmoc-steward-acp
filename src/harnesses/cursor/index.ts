@@ -6,5 +6,3 @@ export const cursorAdapter: HarnessAdapter = defineHarnessAdapter({
   displayName: "Cursor / Grok Build",
   wireProtocol: 1,
 })
-
-export { openCursorSession } from "./session"

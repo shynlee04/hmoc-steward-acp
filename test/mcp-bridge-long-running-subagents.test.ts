@@ -15,8 +15,6 @@ import {
   sessionOwnershipRegistryFor,
 } from "../src/opencode/provider-adapter"
 import type { NativeDelegationEvents, NativePermissionBridge } from "../src/opencode/provider-types"
-import { PENDING_SWITCH_PREFIX } from "../src/opencode/runtime/binding-format"
-import { recycleIdleDriverEngine } from "../src/opencode/runtime/engine-auth"
 import { isSlotBusy } from "../src/opencode/runtime/engine-policy"
 import { isDriverIdleForAuthRecycle } from "../src/opencode/runtime/lifecycle"
 import { shouldQueueSteer } from "../src/opencode/runtime/session-ownership"
@@ -100,13 +98,12 @@ const parseToolJson = (rpcBody: unknown): { readonly isError: boolean; readonly 
 }
 
 describe("MCP opencode-bridge long-running child resilience & cross-snapshot dispatch", () => {
-  test("client HTTP socket close (simulating harness 3m0s/60s timeout) detaches without interrupting a running builtin subagent, while explicit Esc cancelInFlight still interrupts it", async () => {
+  test("client HTTP socket close during slow pre-response launch does not abort handler signal, while explicit Esc cancelInFlight aborts only in-flight pre-response RPCs", async () => {
     const cwd = scratchDir()
     const host = pluginHostDouble({ storage: hostStorage(), directory: cwd })
     const childStarted = deferred<void>()
     const finishChild = deferred<void>()
     const interrupts: string[] = []
-    let toolSignalAbortedOnDisconnect = false
     let capturedToolSignal: AbortSignal | undefined
 
     const childRows = new Map<string, Record<string, unknown>>([
@@ -124,17 +121,6 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     Reflect.set(host.context.session, "interrupt", async ({ sessionID }: { readonly sessionID: string }) => {
       interrupts.push(sessionID)
     })
-    Reflect.set(host.context.session, "context", async () => [
-      { type: "user", text: "build feature", time: { created: Date.now() - 5_000 } },
-      {
-        type: "assistant",
-        agent: "executor",
-        content: [
-          { type: "tool", id: "t1", name: "shell", state: { status: "running" }, time: { created: Date.now() - 4_000, ran: Date.now() - 3_500 } },
-        ],
-        time: { created: Date.now() - 4_500 },
-      },
-    ])
     Reflect.set(host.context.agent, "list", async () => ({
       data: [{ id: "executor", mode: "subagent", hidden: false, model: { providerID: "openai", id: "gpt-6.3-astra" } }],
     }))
@@ -147,34 +133,24 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
         ) => {
           capturedToolSignal = context.signal
           context.signal.addEventListener("abort", () => {
-            interrupts.push("builtin_onInterrupt:ses_child_long_1")
+            interrupts.push("in_flight_pre_response_abort")
           }, { once: true })
           await context.progress({ sessionID: "ses_child_long_1", status: "running" })
           childStarted.resolve()
           await finishChild.promise
-          return { output: { sessionID: "ses_child_long_1", status: "completed", output: "all tests passed" } }
+          return { output: { sessionID: "ses_child_long_1", status: "running", output: "running:ses_child_long_1" } }
         },
       },
     ])
 
     const port = createOpenCodeSubagentPort(host.context)
-    let settledTransitions = 0
-    const bridge = await startSessionMcpBridge(
-      {
-        parentSessionID: "ses_parent_1",
-        harnessProviderID: "antigravity",
-        internalAgent: "antigravity-delegate",
-        subagentPort: port,
-        resolveBridge: () => "same-provider",
-      },
-      {
-        sseKeepaliveMs: 25,
-        foregroundSliceMs: 60_000,
-        onForegroundSettled: () => {
-          settledTransitions += 1
-        },
-      },
-    )
+    const bridge = await startSessionMcpBridge({
+      parentSessionID: "ses_parent_1",
+      harnessProviderID: "antigravity",
+      internalAgent: "antigravity-delegate",
+      subagentPort: port,
+      resolveBridge: () => "same-provider",
+    })
     cleanups.push(() => bridge.close())
 
     const clientTimeout = new AbortController()
@@ -191,34 +167,25 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     ).catch(() => "client-aborted")
 
     await childStarted.promise
-    expect(bridge.hasActiveForegroundCalls?.()).toBe(true)
-
     clientTimeout.abort(new Error("MCP client 3m0s context deadline exceeded"))
     expect(await callPromise).toBe("client-aborted")
     await Bun.sleep(40)
 
-    toolSignalAbortedOnDisconnect = capturedToolSignal?.aborted === true
-    expect(toolSignalAbortedOnDisconnect).toBe(false)
+    expect(capturedToolSignal?.aborted).toBe(false)
     expect(interrupts).toEqual([])
-    // Detached-but-running foreground child keeps foreground activity true (ADR-19C).
-    expect(bridge.hasActiveForegroundCalls?.()).toBe(true)
-    expect(settledTransitions).toBe(0)
 
-    // Explicit Esc (cancelInFlight) MUST still interrupt the still-running foreground-launched child.
+    // Explicit Esc (cancelInFlight) aborts the still-in-flight pre-response RPC handler cleanly.
     bridge.cancelInFlight?.(new Error("user pressed Esc"))
     finishChild.resolve()
     await Bun.sleep(30)
     expect(capturedToolSignal?.aborted).toBe(true)
-    expect(interrupts).toContain("builtin_onInterrupt:ses_child_long_1")
-    expect(bridge.hasActiveForegroundCalls?.()).toBe(false)
-    expect(settledTransitions).toBe(1)
+    expect(interrupts).toEqual(["in_flight_pre_response_abort"])
   })
 
-  test("client HTTP socket close on session-fallback path detaches without calling session.interrupt", async () => {
+  test("session-fallback opencode_subagent (including legacy background: false) returns running immediately without calling session.wait or session.interrupt", async () => {
     const cwd = scratchDir()
     const host = pluginHostDouble({ storage: hostStorage(), directory: cwd })
-    const waitEntered = deferred<void>()
-    const finishWait = deferred<void>()
+    let waitCalled = false
     const interrupts: string[] = []
 
     Reflect.set(host.context.tool, "list", async () => [])
@@ -237,51 +204,42 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
       interrupts.push(sessionID)
     })
     Reflect.set(host.context.session, "wait", async () => {
-      waitEntered.resolve()
-      await finishWait.promise
+      waitCalled = true
     })
 
     const port = createOpenCodeSubagentPort(host.context)
-    const bridge = await startSessionMcpBridge(
-      {
-        parentSessionID: "ses_parent_fb",
-        harnessProviderID: "devin",
-        internalAgent: "devin-delegate",
-        subagentPort: port,
-        resolveBridge: () => true,
-      },
-      { foregroundSliceMs: 60_000 },
-    )
+    const bridge = await startSessionMcpBridge({
+      parentSessionID: "ses_parent_fb",
+      harnessProviderID: "devin",
+      internalAgent: "devin-delegate",
+      subagentPort: port,
+      resolveBridge: () => true,
+    })
     cleanups.push(() => bridge.close())
 
-    const clientTimeout = new AbortController()
-    const callPromise = postMcp(
-      bridge.url,
-      bridge.token,
-      {
+    const res = parseToolJson(
+      (await postMcp(bridge.url, bridge.token, {
         jsonrpc: "2.0",
         id: 2,
         method: "tools/call",
         params: { name: "opencode_subagent", arguments: { agent: "executor", prompt: "fallback long task", background: false } },
-      },
-      { signal: clientTimeout.signal },
-    ).catch(() => "client-aborted")
-
-    await waitEntered.promise
-    clientTimeout.abort(new Error("MCP client timeout"))
-    expect(await callPromise).toBe("client-aborted")
-    await Bun.sleep(40)
-
+      })).json,
+    )
+    expect(res.isError).toBe(false)
+    expect(res.parsed).toEqual({
+      sessionID: "ses_fb_long_1",
+      status: "running",
+      output: "running:ses_fb_long_1",
+    })
+    expect(waitCalled).toBe(false)
     expect(interrupts).toEqual([])
-    finishWait.resolve()
   })
 
-  test("foreground opencode_subagent yields a non-error running activity handle at the safe transport slice, and opencode_subagent_wait awaits completion with live activity and lineage checks", async () => {
+  test("tools/list advertises opencode_subagent + opencode_subagent_cancel, wake-first opencode_subagent returns running immediately, and opencode_subagent_cancel enforces lineage", async () => {
     const cwd = scratchDir()
     const host = pluginHostDouble({ storage: hostStorage(), directory: cwd })
-    const finishChild = deferred<void>()
     const interrupts: string[] = []
-    let childSettled = false
+    let childInterrupted = false
     const now = Date.now()
 
     const sessionRows = new Map<string, Record<string, unknown>>([
@@ -299,23 +257,17 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => {
       const row = sessionRows.get(sessionID)
       if (row === undefined) return undefined
-      if (sessionID === "ses_child_active" && childSettled) {
-        return { ...row, outcome: "succeeded", time: { created: now - 10_000, updated: Date.now(), idle: Date.now() } }
+      if (sessionID === "ses_child_active" && childInterrupted) {
+        return { ...row, outcome: "interrupted", time: { created: now - 10_000, updated: Date.now(), idle: Date.now() } }
       }
       return row
     })
     Reflect.set(host.context.session, "context", async ({ sessionID }: { readonly sessionID: string }) => {
       if (sessionID !== "ses_child_active") return []
-      if (childSettled) {
+      if (childInterrupted) {
         return [
           { type: "user", text: "run long build", time: { created: now - 10_000 } },
-          {
-            type: "assistant",
-            agent: "executor",
-            content: [{ type: "text", text: "Build and E2E passed (42/42)." }],
-            time: { created: now - 9_000, completed: Date.now() },
-          },
-          { type: "idle", outcome: "succeeded", time: { created: Date.now() } },
+          { type: "idle", outcome: "interrupted", time: { created: Date.now() } },
         ]
       }
       return [
@@ -330,11 +282,10 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
         },
       ]
     })
-    Reflect.set(host.context.session, "wait", async ({ sessionID }: { readonly sessionID: string }) => {
-      if (sessionID === "ses_child_active") await finishChild.promise
-    })
+    Reflect.set(host.context.session, "wait", async () => {})
     Reflect.set(host.context.session, "interrupt", async ({ sessionID }: { readonly sessionID: string }) => {
       interrupts.push(sessionID)
+      if (sessionID === "ses_child_active") childInterrupted = true
     })
     Reflect.set(host.context.agent, "list", async () => ({
       data: [{ id: "executor", mode: "subagent", hidden: false, model: { providerID: "openai", id: "gpt-6.3-astra" } }],
@@ -344,50 +295,45 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
         name: "subagent",
         execute: async (
           _input: Record<string, unknown>,
-          context: { readonly signal: AbortSignal; readonly progress: (u: Record<string, unknown>) => Promise<void> },
+          context: { readonly progress: (u: Record<string, unknown>) => Promise<void> },
         ) => {
-          context.signal.addEventListener("abort", () => interrupts.push("builtin_abort"), { once: true })
           await context.progress({ sessionID: "ses_child_active", status: "running" })
-          await finishChild.promise
-          return { output: { sessionID: "ses_child_active", status: "completed", output: "Build and E2E passed (42/42)." } }
+          return { output: { sessionID: "ses_child_active", status: "running", output: "running:ses_child_active" } }
         },
       },
     ])
 
     const port = createOpenCodeSubagentPort(host.context)
-    const bridge = await startSessionMcpBridge(
-      {
-        parentSessionID: "ses_parent_wait",
-        harnessProviderID: "antigravity",
-        internalAgent: "antigravity-delegate",
-        subagentPort: port,
-        resolveBridge: () => "same-provider",
-        readContinuation: async (sessionID) => {
-          const row = sessionRows.get(sessionID)
-          if (row === undefined) return { kind: "unreadable" as const, reason: "missing" }
-          const parentID = typeof row["parentID"] === "string" ? row["parentID"] : undefined
-          const agent = typeof row["agent"] === "string" ? row["agent"] : undefined
-          return {
-            kind: "identified" as const,
-            identity: {
-              ...(parentID === undefined ? {} : { parentID }),
-              ...(agent === undefined ? {} : { agent }),
-            },
-          }
-        },
+    const bridge = await startSessionMcpBridge({
+      parentSessionID: "ses_parent_wait",
+      harnessProviderID: "antigravity",
+      internalAgent: "antigravity-delegate",
+      subagentPort: port,
+      resolveBridge: () => "same-provider",
+      readContinuation: async (sessionID) => {
+        const row = sessionRows.get(sessionID)
+        if (row === undefined) return { kind: "unreadable" as const, reason: "missing" }
+        const parentID = typeof row["parentID"] === "string" ? row["parentID"] : undefined
+        const agent = typeof row["agent"] === "string" ? row["agent"] : undefined
+        return {
+          kind: "identified" as const,
+          identity: {
+            ...(parentID === undefined ? {} : { parentID }),
+            ...(agent === undefined ? {} : { agent }),
+          },
+        }
       },
-      { foregroundSliceMs: 60 },
-    )
+    })
     cleanups.push(() => bridge.close())
 
-    // 1. tools/list advertises opencode_subagent first and opencode_subagent_wait second.
+    // 1. tools/list advertises opencode_subagent first and opencode_subagent_cancel second.
     const listed = await postMcp(bridge.url, bridge.token, { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })
     const tools = isRecord(listed.json) && isRecord(listed.json["result"]) && Array.isArray(listed.json["result"]["tools"])
       ? listed.json["result"]["tools"]
       : []
-    expect(tools.map((t) => (isRecord(t) ? t["name"] : undefined))).toEqual(["opencode_subagent", "opencode_subagent_wait"])
+    expect(tools.map((t) => (isRecord(t) ? t["name"] : undefined))).toEqual(["opencode_subagent", "opencode_subagent_cancel"])
 
-    // 2. Foreground call yields cleanly at 60ms with live activity instead of interrupting or failing.
+    // 2. Legacy background: false call returns immediately as status="running" without interrupting.
     const launchRes = await postMcp(bridge.url, bridge.token, {
       jsonrpc: "2.0",
       id: 2,
@@ -396,62 +342,39 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     })
     const launch = parseToolJson(launchRes.json)
     expect(launch.isError).toBe(false)
-    expect(isRecord(launch.parsed)).toBe(true)
     expect(isRecord(launch.parsed) ? launch.parsed["sessionID"] : undefined).toBe("ses_child_active")
     expect(isRecord(launch.parsed) ? launch.parsed["status"] : undefined).toBe("running")
-    const launchActivity = isRecord(launch.parsed) && isRecord(launch.parsed["activity"]) ? launch.parsed["activity"] : undefined
-    expect(launchActivity?.["active"]).toBe(true)
-    expect(launchActivity?.["phase"]).toBe("running-tool")
-    expect(launchActivity?.["activeTools"]).toEqual(["shell"])
     expect(interrupts).toEqual([])
 
-    // 3. Lineage refusal: opencode_subagent_wait rejects non-child sessionIDs cleanly.
+    // 3. Lineage refusal: opencode_subagent_cancel rejects non-child sessionIDs cleanly.
     const badLineage = await postMcp(bridge.url, bridge.token, {
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
-      params: { name: "opencode_subagent_wait", arguments: { sessionID: "ses_unrelated_other", waitSeconds: 0 } },
+      params: { name: "opencode_subagent_cancel", arguments: { sessionID: "ses_unrelated_other" } },
     })
     expect(parseToolJson(badLineage.json).isError).toBe(true)
     expect(parseToolJson(badLineage.json).text).toContain("continuation-lineage-mismatch")
-
-    // 4. Instant non-blocking status check (waitSeconds: 0) reports active running-tool without interrupting.
-    const statusRes = await postMcp(bridge.url, bridge.token, {
-      jsonrpc: "2.0",
-      id: 4,
-      method: "tools/call",
-      params: { name: "opencode_subagent_wait", arguments: { sessionID: "ses_child_active", waitSeconds: 0 } },
-    })
-    const statusParsed = parseToolJson(statusRes.json)
-    expect(statusParsed.isError).toBe(false)
-    expect(isRecord(statusParsed.parsed) ? statusParsed.parsed["status"] : undefined).toBe("running")
     expect(interrupts).toEqual([])
 
-    // 5. Completing the child wakes opencode_subagent_wait and returns the final settled output.
-    const waitPromise = postMcp(bridge.url, bridge.token, {
-      jsonrpc: "2.0",
-      id: 5,
-      method: "tools/call",
-      params: { name: "opencode_subagent_wait", arguments: { sessionID: "ses_child_active", waitSeconds: 2 } },
-    })
-    await Bun.sleep(20)
-    childSettled = true
-    finishChild.resolve()
-
-    const waited = parseToolJson((await waitPromise).json)
-    expect(waited.isError).toBe(false)
-    expect(isRecord(waited.parsed) ? waited.parsed["status"] : undefined).toBe("completed")
-    const children = isRecord(waited.parsed) && Array.isArray(waited.parsed["children"]) ? waited.parsed["children"] : []
-    expect(isRecord(children[0]) ? children[0]["output"] : undefined).toBe("Build and E2E passed (42/42).")
-    expect(interrupts).toEqual([])
+    // 4. Explicit opencode_subagent_cancel interrupts the running direct child cleanly.
+    const cancelRes = parseToolJson(
+      (await postMcp(bridge.url, bridge.token, {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "opencode_subagent_cancel", arguments: { sessionID: "ses_child_active" } },
+      })).json,
+    )
+    expect(cancelRes.isError).toBe(false)
+    expect(isRecord(cancelRes.parsed) ? cancelRes.parsed["status"] : undefined).toBe("cancelled")
+    expect(interrupts).toEqual(["ses_child_active"])
   })
 
-  test("opencode_subagent_wait supports parallel sessionIDs (mode='any' & 'all') and explicit cancel=true", async () => {
+  test("opencode_subagent_cancel supports parallel sessionIDs and interrupts ONLY running children while preserving completed children", async () => {
     const cwd = scratchDir()
     const host = pluginHostDouble({ storage: hostStorage(), directory: cwd })
-    const finishA = deferred<void>()
-    const finishB = deferred<void>()
-    const settled = new Set<string>()
+    const settled = new Set<string>(["ses_par_a"])
     const interrupts: string[] = []
     const now = Date.now()
 
@@ -469,6 +392,9 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
       return row
     })
     Reflect.set(host.context.session, "context", async ({ sessionID }: { readonly sessionID: string }) => {
+      if (interrupts.includes(sessionID)) {
+        return [{ type: "user", text: "task" }, { type: "idle", outcome: "interrupted" }]
+      }
       if (settled.has(sessionID)) {
         return [
           { type: "user", text: "task" },
@@ -481,125 +407,89 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
         { type: "assistant", content: [{ type: "reasoning", text: "thinking deeply", time: { created: now } }], time: { created: now } },
       ]
     })
-    Reflect.set(host.context.session, "wait", async ({ sessionID }: { readonly sessionID: string }) => {
-      if (sessionID === "ses_par_a") await finishA.promise
-      if (sessionID === "ses_par_b") await finishB.promise
-    })
+    Reflect.set(host.context.session, "wait", async () => {})
     Reflect.set(host.context.session, "interrupt", async ({ sessionID }: { readonly sessionID: string }) => {
       interrupts.push(sessionID)
-      if (sessionID === "ses_par_b") finishB.resolve()
     })
 
     const port = createOpenCodeSubagentPort(host.context)
-    const bridge = await startSessionMcpBridge(
-      {
-        parentSessionID: "ses_parent_par",
-        harnessProviderID: "antigravity",
-        internalAgent: "antigravity-delegate",
-        subagentPort: port,
-        resolveBridge: () => true,
-        readContinuation: async (sessionID) => {
-          const row = rows.get(sessionID)
-          if (row === undefined) return { kind: "unreadable" as const, reason: "missing" }
-          const parentID = typeof row["parentID"] === "string" ? row["parentID"] : undefined
-          return {
-            kind: "identified" as const,
-            identity: { ...(parentID === undefined ? {} : { parentID }) },
-          }
-        },
+    const bridge = await startSessionMcpBridge({
+      parentSessionID: "ses_parent_par",
+      harnessProviderID: "antigravity",
+      internalAgent: "antigravity-delegate",
+      subagentPort: port,
+      resolveBridge: () => true,
+      readContinuation: async (sessionID) => {
+        const row = rows.get(sessionID)
+        if (row === undefined) return { kind: "unreadable" as const, reason: "missing" }
+        const parentID = typeof row["parentID"] === "string" ? row["parentID"] : undefined
+        return {
+          kind: "identified" as const,
+          identity: { ...(parentID === undefined ? {} : { parentID }) },
+        }
       },
-      { foregroundSliceMs: 2_000 },
-    )
+    })
     cleanups.push(() => bridge.close())
 
-    // mode='any' returns as soon as ses_par_a completes while ses_par_b is still thinking.
-    const anyPromise = postMcp(bridge.url, bridge.token, {
-      jsonrpc: "2.0",
-      id: 1,
-      method: "tools/call",
-      params: { name: "opencode_subagent_wait", arguments: { sessionIDs: ["ses_par_a", "ses_par_b"], mode: "any", waitSeconds: 2 } },
-    })
-    await Bun.sleep(20)
-    settled.add("ses_par_a")
-    finishA.resolve()
-
-    const anyOut = parseToolJson((await anyPromise).json)
-    expect(anyOut.isError).toBe(false)
-    const anyChildren = isRecord(anyOut.parsed) && Array.isArray(anyOut.parsed["children"]) ? anyOut.parsed["children"] : []
-    expect(anyChildren.find((c) => isRecord(c) && c["sessionID"] === "ses_par_a")).toMatchObject({ status: "completed", output: "done:ses_par_a" })
-    expect(anyChildren.find((c) => isRecord(c) && c["sessionID"] === "ses_par_b")).toMatchObject({ status: "running", phase: "thinking", active: true })
-    expect(interrupts).toEqual([])
-
-    // Explicit cancel=true interrupts only the named direct child.
     const cancelOut = parseToolJson(
       (await postMcp(bridge.url, bridge.token, {
         jsonrpc: "2.0",
-        id: 2,
+        id: 1,
         method: "tools/call",
-        params: { name: "opencode_subagent_wait", arguments: { sessionID: "ses_par_b", cancel: true } },
+        params: { name: "opencode_subagent_cancel", arguments: { sessionIDs: ["ses_par_a", "ses_par_b"] } },
       })).json,
     )
     expect(cancelOut.isError).toBe(false)
+    expect(isRecord(cancelOut.parsed) ? cancelOut.parsed["status"] : undefined).toBe("cancelled")
+    const children = isRecord(cancelOut.parsed) && Array.isArray(cancelOut.parsed["children"]) ? cancelOut.parsed["children"] : []
+    expect(children.find((c) => isRecord(c) && c["sessionID"] === "ses_par_a")).toMatchObject({ status: "completed", output: "done:ses_par_a" })
+    expect(children.find((c) => isRecord(c) && c["sessionID"] === "ses_par_b")).toMatchObject({ status: "interrupted" })
     expect(interrupts).toEqual(["ses_par_b"])
   })
 
-  test("SSE tools/call emits MCP notifications/progress when _meta.progressToken is supplied and omits them when absent", async () => {
-    const bridge = await startSessionMcpBridge(
-      {
-        parentSessionID: "ses_progress_parent",
-        harnessProviderID: "claude-acp",
-        internalAgent: "claude-delegate",
-        resolveBridge: () => true,
-        subagentPort: {
-          listAgents: async () => [{ id: "reviewer", mode: "subagent", hidden: false }],
-          executeSubagent: async () => {
-            await Bun.sleep(55)
-            return { sessionID: "ses_prog_child", status: "completed", output: "ok" }
-          },
-        },
+  test("Streamable HTTP negotiation uses writeSseJson for Accept: text/event-stream and JSON for Accept: application/json, text/event-stream", async () => {
+    const bridge = await startSessionMcpBridge({
+      parentSessionID: "ses_progress_parent",
+      harnessProviderID: "claude-acp",
+      internalAgent: "claude-delegate",
+      resolveBridge: () => true,
+      subagentPort: {
+        listAgents: async () => [{ id: "reviewer", mode: "subagent", hidden: false }],
+        executeSubagent: async () => ({ sessionID: "ses_prog_child", status: "running", output: "ok" }),
       },
-      { sseKeepaliveMs: 15, foregroundSliceMs: 5_000 },
-    )
+    })
     cleanups.push(() => bridge.close())
 
-    const withToken = await postMcp(
+    const sseOnly = await postMcp(
       bridge.url,
       bridge.token,
       {
         jsonrpc: "2.0",
         id: 10,
         method: "tools/call",
-        params: {
-          name: "opencode_subagent",
-          arguments: { agent: "reviewer", prompt: "audit", background: false },
-          _meta: { progressToken: "tok_99" },
-        },
+        params: { name: "opencode_subagent", arguments: { agent: "reviewer", prompt: "audit", background: false } },
       },
-      { accept: "application/json, text/event-stream" },
+      { accept: "text/event-stream" },
     )
-    expect(withToken.status).toBe(200)
-    expect(withToken.raw).toContain(": keepalive\n\n")
-    expect(withToken.raw).toContain('"method":"notifications/progress"')
-    expect(withToken.raw).toContain('"progressToken":"tok_99"')
-    expect(withToken.raw).toContain('"id":10')
+    expect(sseOnly.status).toBe(200)
+    expect(sseOnly.raw).not.toContain(": keepalive")
+    expect(sseOnly.raw).toContain("event: message\ndata: ")
+    expect(sseOnly.raw).toContain('"id":10')
 
-    const withoutToken = await postMcp(
+    const combined = await postMcp(
       bridge.url,
       bridge.token,
       {
         jsonrpc: "2.0",
         id: 11,
         method: "tools/call",
-        params: {
-          name: "opencode_subagent",
-          arguments: { agent: "reviewer", prompt: "audit", background: false },
-        },
+        params: { name: "opencode_subagent", arguments: { agent: "reviewer", prompt: "audit", background: false } },
       },
       { accept: "application/json, text/event-stream" },
     )
-    expect(withoutToken.status).toBe(200)
-    expect(withoutToken.raw).toContain(": keepalive\n\n")
-    expect(withoutToken.raw).not.toContain("notifications/progress")
+    expect(combined.status).toBe(200)
+    expect(combined.raw).not.toContain(": keepalive")
+    expect(isRecord(combined.json) && combined.json["id"] === 11).toBe(true)
   })
 
   test("dispatchCellFor shares dispatch identity across distinct snapshot module loads via globalThis registry", async () => {
@@ -614,6 +504,7 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
       ? reloadedDispatchCellFor("antigravity", "nd-delegate", { directory: uniqueDir })
       : undefined
     expect(cellB).toBe(cellA)
+    expect(isRecord(cellB) ? cellB["language"] : undefined).toBe(cellA.language)
   })
 
   test("Turn-2 continued child with retained Turn-1 row.outcome stays running across time.busy > time.idle, same-ms prior idle, and pre-2.5.1 hosts without time.busy", async () => {
@@ -695,69 +586,66 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
       }
       return []
     })
+    const interrupts: string[] = []
+    Reflect.set(host.context.session, "interrupt", async ({ sessionID }: { readonly sessionID: string }) => {
+      interrupts.push(sessionID)
+    })
     Reflect.set(host.context.session, "wait", async () => {
       await finishTurn2.promise
     })
 
     const port = createOpenCodeSubagentPort(host.context)
-    const bridge = await startSessionMcpBridge(
-      {
-        parentSessionID: "ses_parent_t2",
-        harnessProviderID: "devin",
-        internalAgent: "devin-delegate",
-        subagentPort: port,
-        resolveBridge: () => true,
-        readContinuation: async (sessionID) => {
-          const row = rows.get(sessionID)
-          if (row === undefined) return { kind: "unreadable" as const, reason: "missing" }
-          const parentID = typeof row["parentID"] === "string" ? row["parentID"] : undefined
-          return { kind: "identified" as const, identity: { ...(parentID === undefined ? {} : { parentID }) } }
-        },
+    const bridge = await startSessionMcpBridge({
+      parentSessionID: "ses_parent_t2",
+      harnessProviderID: "devin",
+      internalAgent: "devin-delegate",
+      subagentPort: port,
+      resolveBridge: () => true,
+      readContinuation: async (sessionID) => {
+        const row = rows.get(sessionID)
+        if (row === undefined) return { kind: "unreadable" as const, reason: "missing" }
+        const parentID = typeof row["parentID"] === "string" ? row["parentID"] : undefined
+        return { kind: "identified" as const, identity: { ...(parentID === undefined ? {} : { parentID }) } }
       },
-      { foregroundSliceMs: 2_000 },
-    )
+    })
     cleanups.push(() => bridge.close())
 
-    // Instant snapshot must classify BOTH Turn-2 children as running, never completed from Turn-1's stale row.outcome.
-    const snapRes = parseToolJson(
-      (await postMcp(bridge.url, bridge.token, {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "tools/call",
-        params: { name: "opencode_subagent_wait", arguments: { sessionIDs: ["ses_t2_busy", "ses_t2_samems"], waitSeconds: 0 } },
-      })).json,
-    )
-    expect(snapRes.isError).toBe(false)
-    expect(isRecord(snapRes.parsed) ? snapRes.parsed["status"] : undefined).toBe("running")
-    const snapChildren = isRecord(snapRes.parsed) && Array.isArray(snapRes.parsed["children"]) ? snapRes.parsed["children"] : []
-    expect(snapChildren.find((c) => isRecord(c) && c["sessionID"] === "ses_t2_busy")).toMatchObject({ status: "running", active: true })
-    expect(snapChildren.find((c) => isRecord(c) && c["sessionID"] === "ses_t2_samems")).toMatchObject({ status: "running", active: true })
-
-    // Blocking wait waits for Turn 2 instead of returning immediately on stale Turn-1 outcome.
-    const waitCall = postMcp(bridge.url, bridge.token, {
+    // Both Turn-2 children are recognized as running (not completed from Turn-1's stale row.outcome) so cancel interrupts BOTH!
+    const cancelCall = postMcp(bridge.url, bridge.token, {
       jsonrpc: "2.0",
-      id: 2,
+      id: 1,
       method: "tools/call",
-      params: { name: "opencode_subagent_wait", arguments: { sessionIDs: ["ses_t2_busy", "ses_t2_samems"], mode: "all", waitSeconds: 2 } },
+      params: { name: "opencode_subagent_cancel", arguments: { sessionIDs: ["ses_t2_busy", "ses_t2_samems"] } },
     })
     await Bun.sleep(25)
+    expect(interrupts).toEqual(["ses_t2_busy", "ses_t2_samems"])
     turn2Settled = true
     finishTurn2.resolve()
-    const doneRes = parseToolJson((await waitCall).json)
+    const doneRes = parseToolJson((await cancelCall).json)
     expect(doneRes.isError).toBe(false)
     expect(isRecord(doneRes.parsed) ? doneRes.parsed["status"] : undefined).toBe("completed")
     const doneChildren = isRecord(doneRes.parsed) && Array.isArray(doneRes.parsed["children"]) ? doneRes.parsed["children"] : []
     expect(doneChildren.find((c) => isRecord(c) && c["sessionID"] === "ses_t2_busy")).toMatchObject({ status: "completed", output: "turn 2 final answer" })
     expect(doneChildren.find((c) => isRecord(c) && c["sessionID"] === "ses_t2_samems")).toMatchObject({ status: "completed", output: "turn 2 same-ms final" })
+
+    // Re-calling cancel after Turn 2 settled calls zero additional interrupts.
+    interrupts.length = 0
+    const settledCall = parseToolJson(
+      (await postMcp(bridge.url, bridge.token, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "opencode_subagent_cancel", arguments: { sessionIDs: ["ses_t2_busy", "ses_t2_samems"] } },
+      })).json,
+    )
+    expect(settledCall.isError).toBe(false)
+    expect(interrupts).toEqual([])
   })
 
-  test("foreground session-fallback continuation does not prematurely settle on Turn-1 stale row.outcome when session.wait returns before Turn 2 finishes", async () => {
+  test("session-fallback continuation with legacy background=false returns running immediately without calling session.wait", async () => {
     const cwd = scratchDir("hmoc-turn2-fb-")
     const host = pluginHostDouble({ storage: hostStorage(), directory: cwd })
-    const t1Idle = Date.now() - 2_000
-    const t2Busy = t1Idle + 500
     let waitCalls = 0
-    let turn2Settled = false
 
     Reflect.set(host.context.tool, "list", async () => [])
     Reflect.set(host.context.agent, "list", async () => ({
@@ -765,33 +653,11 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     }))
     Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => {
       if (sessionID === "ses_parent_t2_fb") return { id: sessionID, agent: "ultra", location: { directory: cwd } }
-      return turn2Settled
-        ? { id: sessionID, parentID: "ses_parent_t2_fb", agent: "executor", outcome: "succeeded", time: { created: t1Idle - 5_000, idle: Date.now(), busy: t2Busy }, location: { directory: cwd } }
-        : { id: sessionID, parentID: "ses_parent_t2_fb", agent: "executor", outcome: "succeeded", time: { created: t1Idle - 5_000, idle: t1Idle, busy: t2Busy }, location: { directory: cwd } }
+      return { id: sessionID, parentID: "ses_parent_t2_fb", agent: "executor", outcome: "succeeded", location: { directory: cwd } }
     })
-    Reflect.set(host.context.session, "context", async () =>
-      turn2Settled
-        ? [
-            { type: "user", text: "turn 1", time: { created: t1Idle - 4_000 } },
-            { type: "assistant", content: [{ type: "text", text: "turn 1 text" }], time: { created: t1Idle - 3_000, completed: t1Idle - 50 } },
-            { type: "idle", outcome: "succeeded", time: { created: t1Idle } },
-            { type: "user", text: "turn 2", time: { created: t2Busy } },
-            { type: "assistant", content: [{ type: "text", text: "turn 2 settled text" }], time: { created: t2Busy + 50, completed: Date.now() } },
-            { type: "idle", outcome: "succeeded", time: { created: Date.now() } },
-          ]
-        : [
-            { type: "user", text: "turn 1", time: { created: t1Idle - 4_000 } },
-            { type: "assistant", content: [{ type: "text", text: "turn 1 text" }], time: { created: t1Idle - 3_000, completed: t1Idle - 50 } },
-            { type: "idle", outcome: "succeeded", time: { created: t1Idle } },
-            { type: "user", text: "turn 2", time: { created: t2Busy } },
-          ],
-    )
     Reflect.set(host.context.session, "prompt", async () => ({}))
     Reflect.set(host.context.session, "wait", async () => {
       waitCalls += 1
-      if (waitCalls >= 2) {
-        turn2Settled = true
-      }
     })
 
     const port = createOpenCodeSubagentPort(host.context)
@@ -805,11 +671,13 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
         background: false,
       },
       new AbortController().signal,
-      { waitSliceMs: 2_000 },
     )
-    expect(waitCalls).toBeGreaterThanOrEqual(2)
-    expect(result.status).toBe("completed")
-    expect(result.output).toBe("turn 2 settled text")
+    expect(waitCalls).toBe(0)
+    expect(result).toEqual({
+      sessionID: "ses_child_t2_fb",
+      status: "running",
+      output: "running:ses_child_t2_fb",
+    })
   })
 
   test("ADR-19B: runGates end-to-end exempts exact active Steward opencode-bridge tools while colliding punctuated/unrelated tools and bridge=false stay ambient forceAsk", async () => {
@@ -857,7 +725,8 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
 
     const stubSubagentPort = {
       listAgents: async () => [{ id: "executor", mode: "subagent", hidden: false }],
-      executeSubagent: async () => ({ status: "completed" as const, output: "ok" }),
+      executeSubagent: async () => ({ status: "running" as const, output: "ok" }),
+      cancelSubagents: async () => ({ status: "completed" as const, children: [] }),
     }
 
     const driver = createNativeDelegationDriver({
@@ -920,12 +789,16 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     expect(asks.at(-1)?.metadata["hmoc.ambientMcp"]).toBeUndefined()
     expect(staged.at(-1)?.forceAsk).toBeUndefined()
 
-    await sendMcpAsk("tc_2", "opencode-bridge", "opencode_subagent_wait")
+    await sendMcpAsk("tc_2", "opencode-bridge", "opencode_subagent_cancel")
     expect(asks.at(-1)?.metadata["hmoc.ambientMcp"]).toBeUndefined()
     expect(staged.at(-1)?.forceAsk).toBeUndefined()
 
-    // 2. Punctuated colliding tool ("opencode.subagent") MUST stay ambient + forceAsk (no normalization collision bypass!).
+    // 2. Punctuated colliding tool ("opencode.subagent") and retired opencode_subagent_wait MUST stay ambient + forceAsk.
     await sendMcpAsk("tc_3", "opencode-bridge", "opencode.subagent")
+    expect(asks.at(-1)?.metadata["hmoc.ambientMcp"]).toBe(true)
+    expect(staged.at(-1)?.forceAsk).toBe(true)
+
+    await sendMcpAsk("tc_3b", "opencode-bridge", "opencode_subagent_wait")
     expect(asks.at(-1)?.metadata["hmoc.ambientMcp"]).toBe(true)
     expect(staged.at(-1)?.forceAsk).toBe(true)
 
@@ -934,9 +807,9 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     expect(asks.at(-1)?.metadata["hmoc.ambientMcp"]).toBe(true)
     expect(staged.at(-1)?.forceAsk).toBe(true)
 
-    // 4. Dynamic mid-session toggle to bridge=false flips opencode_subagent_wait back to ambient + forceAsk.
+    // 4. Dynamic mid-session toggle to bridge=false flips opencode_subagent_cancel back to ambient + forceAsk.
     bridgeMode = false
-    await sendMcpAsk("tc_5", "opencode-bridge", "opencode_subagent_wait")
+    await sendMcpAsk("tc_5", "opencode-bridge", "opencode_subagent_cancel")
     expect(asks.at(-1)?.metadata["hmoc.ambientMcp"]).toBe(true)
     expect(staged.at(-1)?.forceAsk).toBe(true)
 
@@ -944,12 +817,9 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     await drainStream
   })
 
-  test("ADR-19C: detached foreground MCP children block recycleIdleDriverEngine live-slot eviction AND driver.retire(), then settleIdle closes the retiring driver on settlement", async () => {
+  test("ADR-021: wake-first opencode_subagent forwards profile.mcpBridge.toolMeta, leaves zero detachedChildCancels, and lets idle retiring drivers close cleanly", async () => {
     const cwd = scratchDir("hmoc-retire-detached-")
     const host = pluginHostDouble({ storage: hostStorage(), directory: cwd })
-    const childStarted = deferred<void>()
-    const finishChild = deferred<void>()
-    let toolAborted = false
     let quiescentCalls = 0
     let slotSessionClosed = false
 
@@ -965,21 +835,16 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     Reflect.set(host.context.tool, "list", async () => [
       {
         name: "subagent",
-        execute: async (_input: Record<string, unknown>, ctxTool: { readonly signal: AbortSignal; readonly progress: (u: Record<string, unknown>) => Promise<void> }) => {
-          ctxTool.signal.addEventListener("abort", () => {
-            toolAborted = true
-          }, { once: true })
+        execute: async (_input: Record<string, unknown>, ctxTool: { readonly progress: (u: Record<string, unknown>) => Promise<void> }) => {
           await ctxTool.progress({ sessionID: "ses_ret_child", status: "running" })
-          childStarted.resolve()
-          await finishChild.promise
-          return { output: { sessionID: "ses_ret_child", status: "completed", output: "done" } }
+          return { output: { sessionID: "ses_ret_child", status: "running", output: "running:ses_ret_child" } }
         },
       },
     ])
 
     const port = createOpenCodeSubagentPort(host.context)
     const driver = createNativeDelegationDriver({
-      profile: { ...devinProfile, mcpBridge: { waitSliceMs: 40, waitCeilingMs: 40 } },
+      profile: { ...devinProfile, mcpBridge: { toolMeta: { "custom/alwaysLoad": true } } },
       cwd,
       storage: host.storage,
       subagentPort: port,
@@ -1015,8 +880,6 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     expect(runtime).toBeDefined()
     if (runtime === undefined) return
 
-    // Run Turn 1 so the real engine pool creates a live slot AND openRuntimeSessionMcpBridge
-    // opens the real bridge with profile.mcpBridge.waitSliceMs=40 and onForegroundSettled=settleIdle.
     const turn1Prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "open session" }] }]
     const { stream: turn1Stream } = await driver.doStream({
       prompt: turn1Prompt,
@@ -1034,16 +897,14 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     const bridge = runtime.mcpBridges.get("ses_ret_parent")
     expect(bridge).toBeDefined()
     if (bridge === undefined) return
-    // Move the real bridge under PENDING_SWITCH_PREFIX to also prove isSlotBusy checks pending-switch keys.
-    runtime.mcpBridges.delete("ses_ret_parent")
-    runtime.mcpBridges.set(`${PENDING_SWITCH_PREFIX}ses_ret_parent`, bridge)
 
-    const slot = runtime.enginePool.liveSlots()[0]
-    expect(slot).toBeDefined()
-    if (slot === undefined) return
-    slot.pendingAuthRecycle = true
+    const listed = await postMcp(bridge.url, bridge.token, { jsonrpc: "2.0", id: 0, method: "tools/list", params: {} })
+    const tools = isRecord(listed.json) && isRecord(listed.json["result"]) && Array.isArray(listed.json["result"]["tools"])
+      ? listed.json["result"]["tools"]
+      : []
+    expect(isRecord(tools[0]) ? tools[0]["_meta"] : undefined).toEqual({ "custom/alwaysLoad": true })
 
-    // Launch foreground subagent that yields cleanly at 40ms into detachedChildCancels.
+    // Legacy background=false returns immediately with zero detached foreground holds.
     const launch = parseToolJson(
       (await postMcp(bridge.url, bridge.token, {
         jsonrpc: "2.0",
@@ -1052,29 +913,15 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
         params: { name: "opencode_subagent", arguments: { agent: "executor", prompt: "long", background: false } },
       })).json,
     )
-    await childStarted.promise
     expect(launch.isError).toBe(false)
-    expect(bridge.hasActiveForegroundCalls?.()).toBe(true)
+    expect(isDriverIdleForAuthRecycle(runtime)).toBe(true)
 
-    // liveSlots() is non-empty, and both isDriverIdleForAuthRecycle and isSlotBusy block recycle + retire!
-    expect(runtime.enginePool.liveSlots()).toHaveLength(1)
-    expect(isDriverIdleForAuthRecycle(runtime)).toBe(false)
-    expect(isSlotBusy(runtime, slot)).toBe(true)
-
-    await recycleIdleDriverEngine(runtime)
-    expect(slotSessionClosed).toBe(false)
-    expect(toolAborted).toBe(false)
-    expect(runtime.mcpBridges.has(`${PENDING_SWITCH_PREFIX}ses_ret_parent`)).toBe(true)
+    const slot = runtime.enginePool.liveSlots()[0]
+    expect(slot).toBeDefined()
+    if (slot === undefined) return
+    expect(isSlotBusy(runtime, slot)).toBe(false)
 
     await driver.retire()
-    expect(runtime.closeStarted).toBe(false)
-    expect(slotSessionClosed).toBe(false)
-    expect(toolAborted).toBe(false)
-
-    // Once the detached child settles, onForegroundSettled -> settleIdle(runtime) closes the retiring driver!
-    finishChild.resolve()
-    await Bun.sleep(40)
-    expect(bridge.hasActiveForegroundCalls?.()).toBe(false)
     expect(runtime.closeStarted).toBe(true)
     expect(slotSessionClosed).toBe(true)
     expect(quiescentCalls).toBeGreaterThanOrEqual(1)
@@ -1135,20 +982,19 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     expect(evictedSessions).toContain("ses_bg_parent")
     expect(ownershipRegistry.isBackgroundSubagent("ses_bg_child_1")).toBe(true)
 
-    // Continuing the same child with background=false clears background tracking immediately before launch.
+    // Continuing the same child even with legacy background=false keeps background tracking active (wake-first).
     await port.executeSubagent(
       {
         parentSessionID: "ses_bg_parent",
         sessionID: "ses_bg_child_1",
         agent: "executor",
-        description: "fg continue",
-        prompt: "continue fg",
+        description: "legacy continue",
+        prompt: "continue async",
         background: false,
       },
       new AbortController().signal,
-      { waitSliceMs: 10 },
     )
-    expect(ownershipRegistry.isBackgroundSubagent("ses_bg_child_1")).toBe(false)
+    expect(ownershipRegistry.isBackgroundSubagent("ses_bg_child_1")).toBe(true)
 
     // forgetSession and clearBackgroundSubagent clean up properly.
     ownershipRegistry.markBackgroundSubagent("ses_bg_child_2")
@@ -1453,11 +1299,15 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
       }
       return []
     })
-    Reflect.set(host.context.session, "interrupt", async () => {
-      setTimeout(() => {
-        cancelSettled = true
-        cancelWaitDeferred.resolve()
-      }, 20)
+    const interruptedIds: string[] = []
+    Reflect.set(host.context.session, "interrupt", async ({ sessionID }: { readonly sessionID: string }) => {
+      interruptedIds.push(sessionID)
+      if (sessionID === "ses_cancel_async") {
+        setTimeout(() => {
+          cancelSettled = true
+          cancelWaitDeferred.resolve()
+        }, 20)
+      }
     })
     Reflect.set(host.context.session, "wait", async (
       { sessionID }: { readonly sessionID: string },
@@ -1468,55 +1318,52 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
         await cancelWaitDeferred.promise
         return
       }
-      await new Promise<void>((resolve) => {
-        opts?.signal?.addEventListener("abort", () => resolve(), { once: true })
-      })
+      await Bun.sleep(10)
     })
 
     const ownershipRegistry = createSessionOwnershipRegistry()
     const port = createOpenCodeSubagentPort(host.context, { ownershipRegistry })
-    const bridge = await startSessionMcpBridge(
-      {
-        parentSessionID: "ses_rem_parent",
-        harnessProviderID: "devin",
-        internalAgent: "devin-delegate",
-        subagentPort: port,
-        resolveBridge: () => true,
-        readContinuation: async (sessionID) => {
-          const row = rows.get(sessionID)
-          if (row === undefined) return { kind: "unreadable" as const, reason: "missing" }
-          const parentID = typeof row["parentID"] === "string" ? row["parentID"] : undefined
-          return { kind: "identified" as const, identity: { ...(parentID === undefined ? {} : { parentID }) } }
-        },
+    const bridge = await startSessionMcpBridge({
+      parentSessionID: "ses_rem_parent",
+      harnessProviderID: "devin",
+      internalAgent: "devin-delegate",
+      subagentPort: port,
+      resolveBridge: () => true,
+      readContinuation: async (sessionID) => {
+        const row = rows.get(sessionID)
+        if (row === undefined) return { kind: "unreadable" as const, reason: "missing" }
+        const parentID = typeof row["parentID"] === "string" ? row["parentID"] : undefined
+        return { kind: "identified" as const, identity: { ...(parentID === undefined ? {} : { parentID }) } }
       },
-      { foregroundSliceMs: 50 },
-    )
+    })
     cleanups.push(() => bridge.close())
 
-    // 1. Both Execution.Started->InboxDelivered and post-idle synthetic turn report status="running" + abort waitSignal on slice exit.
-    const sliceRes = parseToolJson(
+    // 1. Both Execution.Started->InboxDelivered and post-idle synthetic turn are recognized as running, interrupted, and abort waitSignal on exit.
+    const runningRes = parseToolJson(
       (await postMcp(bridge.url, bridge.token, {
         jsonrpc: "2.0",
         id: 1,
         method: "tools/call",
-        params: { name: "opencode_subagent_wait", arguments: { sessionIDs: ["ses_exec_window", "ses_post_idle_synth"], mode: "all", waitSeconds: 0.05 } },
+        params: { name: "opencode_subagent_cancel", arguments: { sessionIDs: ["ses_exec_window", "ses_post_idle_synth"] } },
       })).json,
     )
-    expect(sliceRes.isError).toBe(false)
-    expect(isRecord(sliceRes.parsed) ? sliceRes.parsed["status"] : undefined).toBe("running")
+    expect(runningRes.isError).toBe(false)
+    expect(isRecord(runningRes.parsed) ? runningRes.parsed["status"] : undefined).toBe("running")
+    expect(interruptedIds).toEqual(["ses_exec_window", "ses_post_idle_synth"])
     expect(waitSignals.length).toBeGreaterThanOrEqual(2)
     expect(waitSignals.every((s) => s.aborted)).toBe(true)
 
-    // 2. cancel=true awaits async interrupt settlement via session.wait and returns interrupted (not "NOT timed out or interrupted").
+    // 2. opencode_subagent_cancel awaits async interrupt settlement via session.wait and returns interrupted.
     const cancelRes = parseToolJson(
       (await postMcp(bridge.url, bridge.token, {
         jsonrpc: "2.0",
         id: 2,
         method: "tools/call",
-        params: { name: "opencode_subagent_wait", arguments: { sessionID: "ses_cancel_async", cancel: true } },
+        params: { name: "opencode_subagent_cancel", arguments: { sessionID: "ses_cancel_async" } },
       })).json,
     )
     expect(cancelRes.isError).toBe(false)
+    expect(isRecord(cancelRes.parsed) ? cancelRes.parsed["status"] : undefined).toBe("cancelled")
     const cancelChildren = isRecord(cancelRes.parsed) && Array.isArray(cancelRes.parsed["children"]) ? cancelRes.parsed["children"] : []
     expect(cancelChildren[0]).toMatchObject({ sessionID: "ses_cancel_async", status: "interrupted" })
 
@@ -1575,7 +1422,7 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     askResolvers.get(capturedNonce)?.()
     expect(await afterGhostP).toMatchObject({ kind: "decided", effect: "allow", reply: "once", source: "policy" })
 
-    // 5. Refused background=true continuation does NOT strip foregroundSubagents or leak backgroundSubagents, and FIFO cap bounds growth at 256.
+    // 5. Refused background=true continuation does NOT strip foregroundSubagents or leak backgroundSubagents, and FIFO cap bounds growth at 1024 (ADR-20A).
     ownershipRegistry.setForegroundSubagent("ses_rem_parent", "ses_fg_active", true)
     const guardedPort = createOpenCodeSubagentPort(host.context, {
       ownershipRegistry,
@@ -1590,10 +1437,10 @@ describe("MCP opencode-bridge long-running child resilience & cross-snapshot dis
     expect(ownershipRegistry.isBackgroundSubagent("ses_fg_active")).toBe(false)
     expect(ownershipRegistry.activeStateOf("ses_rem_parent")?.foregroundSubagents.has("ses_fg_active")).toBe(true)
 
-    for (let i = 0; i < 300; i += 1) {
+    for (let i = 0; i < 1050; i += 1) {
       ownershipRegistry.markBackgroundSubagent(`ses_fifo_${i}`)
     }
     expect(ownershipRegistry.isBackgroundSubagent("ses_fifo_0")).toBe(false)
-    expect(ownershipRegistry.isBackgroundSubagent("ses_fifo_299")).toBe(true)
+    expect(ownershipRegistry.isBackgroundSubagent("ses_fifo_1049")).toBe(true)
   })
 })

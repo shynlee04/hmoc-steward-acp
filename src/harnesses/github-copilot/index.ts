@@ -6,5 +6,3 @@ export const githubCopilotAdapter: HarnessAdapter = defineHarnessAdapter({
   displayName: githubCopilotProfile.dialect.displayName,
   wireProtocol: 1,
 })
-
-export { openGithubCopilotSession } from "./session"

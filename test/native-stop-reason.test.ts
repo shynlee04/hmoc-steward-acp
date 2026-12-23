@@ -143,7 +143,7 @@ const makeDriver = (
     storage: store,
     spawnEngine: fakeEngineSpawn({
       ...(options.scenario === undefined ? {} : { scenario: options.scenario }),
-      env: { FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits", ...(options.env ?? {}) },
+      env: { FAKE_ACP_INITIAL_MODE: "accept-edits", ...(options.env ?? {}) },
     }),
     sessionParentage: verifiedChildParentage(PARENT),
   })

@@ -7,52 +7,43 @@
 //   npx hmoc-steward-acp --spec github:owner/repo --project .
 //
 // Exit codes: 0 ok · 1 opencode missing/not a supported v2 · 2 no usable Harness executable · 3 config error
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs"
 import path from "node:path"
 import { applyEdits, findNodeAtLocation, modify, parse, parseTree } from "jsonc-parser"
 // Cross-platform behavior comes from the shared plain-JS platform seam.
 import {
-  atomicRenameWithRetry, envVar, expandFallbackCandidates, expandHomePath, fileUriToPath, findExecutable,
-  hasPathSeparator, isAbsolutePathToken, isWindowsPlatform, isWslEnvironment, platformOfTarget,
+  envVar, expandFallbackCandidates, expandHomePath, fileUriToPath, findExecutable,
+  hasPathSeparator, isAbsolutePathToken, isWslEnvironment, platformOfTarget,
   probeExecutableFile, probeOpenCodeDesktop, resolveCrossOsEnv, resolveGlobalOpenCodeConfigDir, resolveHome,
   resolveManagedAcpBinaryPath, resolveManagedArtifactDir, resolveOsDirs, resolveSupportedTarget, versionSpawn,
 } from "../src/cross-os-platform.mjs"
 // Detection fold pure leaves come from the shared plain-JS fold, never a bin-local copy.
 import {
   ACP_VERSION_SURFACES, CLI_VERSION_SURFACES, DECLARED_ACP_VERSIONS, DECLARED_ACP_VERSIONS_BY_TARGET, HARNESS_ACP_RESOLUTION,
-  RUNTIME_HARNESS_IDS, TESTED_BASELINES, UNVERIFIED_SURFACE, declaredAcpVersionFor, parseVersionReport, verdictOf,
+  RUNTIME_HARNESS_IDS, TESTED_BASELINES, UNVERIFIED_SURFACE, classifyOpenCodeHostVersion, declaredAcpVersionFor,
+  formatMissingHarnessHint, parseVersionReport, verdictOf,
 } from "../src/host-detect-fold.mjs"
 import { formatDiagnosticsCliOutput, formatEditInvariantFailure } from "../src/core/conflict-diagnostics.mjs"
+import {
+  canonicalJson,
+  familyOfPluginSpec,
+  planInstallerPluginEntries,
+  resolveInstallerConfigPath,
+  writeInstallerConfigAtomically,
+} from "../src/installer-config-scope.mjs"
 
 const PKG = "hmoc-steward-acp"
-const VERSION = "0.8.1"
-// The package's @opencode/plugin and @opencode/theme peer interval. Update
-// these bounds with package.json, not independently.
-const HOST_MIN_VERSION = { major: 2, minor: 1, patch: 4 }
-const HOST_MAX_MAJOR_EXCLUSIVE = 3
-// Frozen internal plugin registration id (src/delegation/server.ts
-// PLUGIN_ID). Minus-prefixed plugin entries are remove directives matched
-// against this id by the host — they are never install-family specs and are
-// preserved byte-identical.
-const PLUGIN_ID = "hivemind-steward-oc-devin"
+const VERSION = "0.9.0"
+// Canonical plugin registration id (src/delegation/server.ts PLUGIN_ID).
+// Minus-prefixed plugin entries are remove directives matched against this id
+// by the host — they are never install-family specs and are preserved byte-identical.
+const PLUGIN_ID = "hmoc-steward-acp"
+// Legacy registration id: its data root stays readable as a pre-migration
+// managed-artifact fallback; the installer never writes or migrates there.
+const LEGACY_PLUGIN_ID = "hivemind-steward-oc-devin"
 const FMT = { formattingOptions: { tabSize: 2, insertSpaces: true } }
-const CONFIG_NAMES = ["opencode.json", "opencode.jsonc"]
 
-// The public package family this installer ships under. Old distribution
-// names upgrade to the requested new-family spec; anything else is left
-// byte-identical — no broad prefix matching against untrusted entries.
-const OLD_BASES = new Set([
-  "hivemind-steward-oc-devin",
-  "github:shynlee04/hivemind-steward-oc-devin",
-])
-const NEW_BASES = new Set(["hmoc-steward-acp", "github:shynlee04/hmoc-steward-acp"])
-
-const namePart = (target) => {
-  const s = target.startsWith("npm:") ? target.slice(4) : target
-  const i = s.indexOf("@")
-  return i <= 0 ? s : s.slice(0, i)
-}
-const family = (target) => (OLD_BASES.has(namePart(target)) ? "old" : NEW_BASES.has(namePart(target)) ? "new" : undefined)
+const family = familyOfPluginSpec
 
 const USAGE = `Usage: npx ${PKG} [--scope global|project] [--project [dir]] [--spec <spec>] [--check] [--diagnostics [--json]] [--force] [--version]`
 const HELP_LINES = [
@@ -118,42 +109,12 @@ const safeOnPath = (bin) => safeTry(() => findExecutable(bin, process.cwd(), hos
 const resolveExe = (v) =>
   v === "." || v === ".." ? (safeIsExeFile(path.resolve(v)) ? path.resolve(v) : undefined) : safeOnPath(v)
 
-// Canonical-JSON comparison for boundary validation — objects compare
-// key-sorted, arrays in order.
-const canon = (v) =>
-  JSON.stringify(v, (_k, val) =>
-    val !== null && typeof val === "object" && !Array.isArray(val)
-      ? Object.fromEntries(Object.keys(val).sort().map((k) => [k, val[k]]))
-      : val,
-  )
+const canon = canonicalJson
 
 // The guarded JSONC atomic write both write legs share: an exclusively
 // owned, uniquely named same-directory temp, then an atomic rename with
 // the original file mode preserved.
-const atomicConfigWrite = (file, updated) => {
-  const dir = path.dirname(file)
-  mkdirSync(dir, { recursive: true })
-  const mode = statSync(file, { throwIfNoEntry: false })?.mode
-  let tmp
-  for (let n = 0; n < 20 && tmp === undefined; n++) {
-    const candidate = path.join(dir, `${path.basename(file)}.${process.pid}.${n}.tmp`)
-    try {
-      writeFileSync(candidate, updated, { flag: "wx", mode: mode ?? 0o600 })
-      tmp = candidate
-    } catch (e) {
-      if (e?.code !== "EEXIST") throw e
-    }
-  }
-  if (tmp === undefined) fail(3, [`[${PKG}] cannot allocate a temporary file next to ${file}.`])
-  let renamed = false
-  try {
-    if (!isWindowsPlatform(hostCtx.platform) && mode !== undefined) chmodSync(tmp, mode & 0o777)
-    atomicRenameWithRetry(tmp, file, { ctx: hostCtx })
-    renamed = true
-  } finally {
-    if (!renamed) rmSync(tmp, { force: true })
-  }
-}
+const atomicConfigWrite = (file, updated) => writeInstallerConfigAtomically(file, updated, { hostCtx, fail, packageName: PKG })
 
 // Plugin entries land as a pure insertion over parseTree spans.
 // Only the new entry text and its separating comma are added.
@@ -298,38 +259,20 @@ if (!opencode && !cli.diagnostics) {
     `Install OpenCode v2 first, then re-run this installer.`,
   ])
 }
-// The installed v2 host reports a vendor-prefixed `opencode v2.1.4` (and may
-// carry semver prerelease/build tags or trailing status lines); anchor the
-// first non-empty line strictly so arbitrary prose carrying digits still fails
-// closed (FB041-BIN-1).
-const SEMVER_PRERELEASE = "(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
-const SEMVER_BUILD = "(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?"
-const HOST_VERSION_RE = new RegExp(`^(?:opencode[ \\t]+)?v?(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(${SEMVER_PRERELEASE})(${SEMVER_BUILD})$`)
-const parseHostVersion = (raw) => {
-  const line = String(raw ?? "").split(/\r?\n/).map((l) => l.trim()).find((l) => l !== "") ?? ""
-  const m = HOST_VERSION_RE.exec(line)
-  return m === null ? undefined : { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), prerelease: m[4] ? m[4].slice(1) : undefined, build: m[5] ? m[5].slice(1) : undefined }
-}
-const formatHostVersion = (v) => `${v.major}.${v.minor}.${v.patch}${v.prerelease ? `-${v.prerelease}` : ""}${v.build ? `+${v.build}` : ""}`
-const compareHostVersion = (a, b) => a.major - b.major || a.minor - b.minor || a.patch - b.patch
-// Enforce SemVer >= 2.1.4 and < 3.0.0-0 (rejects 2.1.4-beta.1 and 3.0.0-rc.1; admits 2.4.6-rc.1).
-const supportedHostVersion = (v) => {
-  if (v === undefined || v.major >= HOST_MAX_MAJOR_EXCLUSIVE) return false
-  const cmp = compareHostVersion(v, HOST_MIN_VERSION)
-  return cmp > 0 || (cmp === 0 && v.prerelease === undefined)
-}
-
 const ver = opencode ? await versionSpawn(opencode, ["--version"], { ctx: hostCtx }) : { ok: false, reason: "missing", stdout: "" }
-const reportedVersion = String(ver.stdout ?? "").trim()
-const hostVersion = ver.ok ? parseHostVersion(reportedVersion) : undefined
-if (!supportedHostVersion(hostVersion) && !cli.diagnostics) {
+const reportedVersion = ver.ok ? String(ver.stdout ?? "").trim() : ""
+const hostPosture = classifyOpenCodeHostVersion(reportedVersion)
+if (!hostPosture.supported && !cli.diagnostics) {
   const observation = ver.ok ? `reported "${reportedVersion}"` : `failed (${ver.reason})`
   fail(1, [
     `[${PKG}] opencode --version ${observation} — expected v2.1.4 or later v2.x (v3 is not supported).`,
     `Upgrade OpenCode to v2.1.4 or later within v2, then re-run this installer.`,
   ])
 }
-const hostVersionText = hostVersion !== undefined ? formatHostVersion(hostVersion) : null
+if (hostPosture.verdict === "newer" && !cli.diagnostics && hostPosture.warning !== undefined) {
+  console.error(`[${PKG}] warn: ${hostPosture.warning}`)
+}
+const hostVersionText = hostPosture.detected
 
 const spec = cli.spec ?? PKG
 if (cli.scope === "global" && cli.project) {
@@ -341,20 +284,15 @@ const scope =
     ? path.resolve(cli.projectDir !== undefined && cli.projectDir !== "" ? cli.projectDir : ".")
     : resolveGlobalOpenCodeConfigDir(hostCtx)
 
-const candidates = [
-  ...CONFIG_NAMES.map((n) => path.join(scope, n)),
-  ...CONFIG_NAMES.map((n) => path.join(scope, ".opencode", n)),
-]
-// An unreachable scope directory still resolves to the first candidate.
+// An unreachable scope directory still resolves to a new root opencode.json.
 // The wiring leg fails at its own write boundary.
-const configPath =
-  candidates.find((c) => {
-    try {
-      return statSync(c, { throwIfNoEntry: false })?.isFile() === true
-    } catch {
-      return false
-    }
-  }) ?? candidates[0]
+const configPath = resolveInstallerConfigPath(scope, (candidate) => {
+  try {
+    return statSync(candidate, { throwIfNoEntry: false })?.isFile() === true
+  } catch {
+    return false
+  }
+}, projectScope, hostCtx.platform)
 
 let configError
 let text = "{}"
@@ -532,9 +470,15 @@ const managedAgy = (() => {
     if (os === undefined || AGY_BINARY_NAME[os] === undefined) return undefined
     const agyVersion = (targetKey !== undefined && DECLARED_ACP_VERSIONS_BY_TARGET.antigravity?.[targetKey]) || AGY_ACP_VERSION
     const data = resolveOsDirs(hostCtx).data
-    const dir = resolveManagedArtifactDir(data, "hivemind-steward-oc-devin", "antigravity-acp", agyVersion, os)
-    const p = resolveManagedAcpBinaryPath(dir, AGY_BINARY_NAME[os])
-    return safeIsExeFile(p) ? p : undefined
+    const managedBinaryAt = (pluginId) => {
+      const dir = resolveManagedArtifactDir(data, pluginId, "antigravity-acp", agyVersion, os)
+      return resolveManagedAcpBinaryPath(dir, AGY_BINARY_NAME[os])
+    }
+    const canonical = managedBinaryAt(PLUGIN_ID)
+    if (safeIsExeFile(canonical)) return canonical
+    if (safeTry(() => lstatSync(canonical), undefined) !== undefined) return undefined
+    const legacy = managedBinaryAt(LEGACY_PLUGIN_ID)
+    return safeIsExeFile(legacy) ? legacy : undefined
   } catch {
     return undefined
   }
@@ -585,21 +529,27 @@ for (const id of RUNTIME_HARNESS_IDS) {
 const missing = RUNTIME_HARNESS_IDS.flatMap((id) => {
   if (resolvedHarness[id] !== undefined) return []
   const spec = HARNESS_ACP_RESOLUTION[id]
-  const envLabel = spec?.envOverride ?? `${id.toUpperCase()}_BIN`
   const cmdLabel = variantCommandFor(spec, id) ?? spec?.defaultCommand ?? (Array.isArray(spec?.commands) ? spec.commands[0] : undefined) ?? id
-  return [`${id} (no ${envLabel}, no \`${cmdLabel}\` on PATH, no ~/.local/bin/${cmdLabel}${spec?.managedInstall === true ? ", no managed install" : ""})`]
+  return [formatMissingHarnessHint(id, hostCtx.platform, cmdLabel)]
 })
 if (cli.diagnostics) {
   const harnesses = await Promise.all(
     RUNTIME_HARNESS_IDS.map(async (id) => ({ id, ...(await harnessPosture(id, resolvedHarness[id], managedHarness[id] === true)) })),
   )
-  const hostRange = `>=${HOST_MIN_VERSION.major}.${HOST_MIN_VERSION.minor}.${HOST_MIN_VERSION.patch} <${HOST_MAX_MAJOR_EXCLUSIVE}`
   console.log(
     formatDiagnosticsCliOutput(
       {
         package: { name: PKG, version: VERSION },
         host: { platform: hostCtx.platform, arch: hostCtx.arch, target: resolveSupportedTarget(hostCtx.platform, hostCtx.arch) ?? "unsupported", isWsl: isWslEnvironment(hostCtx), nodeVersion: process.versions.node, bunVersion: process.versions.bun ?? null },
-        opencode: { resolved: opencode ?? null, detected: hostVersionText ?? (reportedVersion.replace(/\s+/g, " ").slice(0, 120) || null), supported: supportedHostVersion(hostVersion), range: hostRange, status: !opencode ? "missing" : supportedHostVersion(hostVersion) ? "supported" : "unsupported", desktop: probeOpenCodeDesktop(hostCtx) },
+        opencode: {
+          resolved: opencode ?? null,
+          detected: hostVersionText ?? (reportedVersion.replace(/\s+/g, " ").slice(0, 120) || null),
+          supported: hostPosture.supported,
+          range: hostPosture.range,
+          status: !opencode ? "missing" : hostPosture.status,
+          verdict: !opencode ? "unverified" : hostPosture.verdict,
+          desktop: probeOpenCodeDesktop(hostCtx),
+        },
         harnesses,
         ...(configError === undefined ? {} : { configError }),
         ...(invalidClaims.length === 0 ? {} : { invalidClaims: invalidClaims.map((c) => `${c.label}=${String(c.bin)}`) }),
@@ -627,7 +577,7 @@ if (cli.check) {
   // second version-probe path.
   console.log(`[${PKG}] detection`)
   console.log(
-    `  terminal opencode: resolved=${opencode} detected=${hostVersionText} status=supported (within >=${HOST_MIN_VERSION.major}.${HOST_MIN_VERSION.minor}.${HOST_MIN_VERSION.patch} <${HOST_MAX_MAJOR_EXCLUSIVE})`,
+    `  terminal opencode: resolved=${opencode} detected=${hostVersionText} status=${hostPosture.status} verdict=${hostPosture.verdict} (within ${hostPosture.range}; tested=${hostPosture.testedBaseline})`,
   )
   const desktop = probeOpenCodeDesktop(hostCtx)
   if (desktop.status === "evidence") {
@@ -646,150 +596,21 @@ if (cli.check) {
   process.exit(0)
 }
 
-// Package-family upgrade planning. Entries are classified by the host's own
-// plugin semantics: a string adds (or removes with a leading `-`), an object
-// adds {package, options}. Only recognised family targets are rewritten;
-// everything else is preserved untouched.
-const specIsNew = family(spec) === "new"
-const plans = entries.map((entry, i) => {
-  if (typeof entry === "string") {
-    return entry.startsWith("-") && entry.length > 1
-      ? { i, entry, kind: "remove", target: entry.slice(1) }
-      : { i, entry, kind: "add-string", target: entry }
-  }
-  if (entry !== null && typeof entry === "object" && !Array.isArray(entry) && typeof entry.package === "string") {
-    return { i, entry, kind: "add-object", target: entry.package }
-  }
-  return { i, entry, kind: "other", target: undefined }
-})
-// Remove entries are plugin-ID/wildcard directives on this host — the
-// pinned OpenCode v2.0.21 supervisor matches `remove` targets against the
-// loaded plugin's exported id, not a package spec. They are never family
-// specs: no rewrite, no dedupe, bytes and order preserved.
-for (const p of plans) {
-  p.final = p.kind !== "remove" && specIsNew && p.target !== undefined && family(p.target) === "old" ? spec : p.target
-  p.finalFamily = p.kind === "remove" ? undefined : family(p.final ?? "")
-}
-
-// Every family add spec installs a package exporting the same frozen plugin
-// id. The host keys `packages` by spec string, so two DISTINCT family specs
-// in the result are two entries with the same id — the later one is marked
-// failed "Duplicate plugin ID". Refuse to introduce that: merging a pin or
-// a second source into the requested spec would be an unasked version
-// choice, so the conflict fails closed with the file untouched.
-if (specIsNew) {
-  const familyFinals = [
-    ...new Set(
-      plans
-        .filter((p) => (p.kind === "add-string" || p.kind === "add-object") && p.finalFamily !== undefined)
-        .map((p) => p.final),
-    ),
-  ]
-  if (familyFinals.length > 1) {
+const planned = planInstallerPluginEntries(entries, spec, PLUGIN_ID)
+if (!planned.ok) {
+  if (planned.kind === "multiple-specs") {
     fail(3, [
-      `[${PKG}] ${configPath} declares this plugin under multiple distinct specs: ${familyFinals.join(", ")}.`,
+      `[${PKG}] ${configPath} declares this plugin under multiple distinct specs: ${planned.specs.join(", ")}.`,
       `Each would load a second package with the same plugin id "${PLUGIN_ID}" (the host's "Duplicate plugin ID" failure).`,
       `Keep exactly one spec yourself, then re-run this installer. No changes were written.`,
     ])
   }
+  fail(3, [
+    `[${PKG}] multiple add entries for ${spec} carry different options — keeping any one would lose the other's settings.`,
+    `Merge them yourself, then re-run this installer. No changes were written.`,
+  ])
 }
-
-// Deep-equal for entry payloads besides `package` (options plus any custom
-// keys) so identical entries converge while divergent ones fail closed —
-const entryRest = (entry) => {
-  const { package: _omit, ...rest } = entry
-  return rest
-}
-const selMatch = (selector, id) =>
-  selector === "*" || (selector.endsWith(".*") ? id.startsWith(selector.slice(0, -1)) : selector === id)
-const isPatternTarget = (t) => t === "*" || t.endsWith(".*") || t.startsWith("opencode.")
-
-// Dedupe only the requested spec's own target, and only within one
-// barrier-free run: a `-` directive matching our plugin id (exact or
-// wildcard) makes a later add a deliberate re-enable — dropping it would
-// flip enabled to disabled. The host keys packages by spec string, so the
-// last same-target add wins the generation: earlier entries identical to
-// it, or bare strings subsumed by a trailing options object, are dead and
-// drop cleanly. Surviving objects with divergent options are a human
-// decision — fail closed untouched.
-const dropped = new Set()
-const barrierIdxs = plans.filter((p) => p.kind === "remove" && selMatch(p.target, PLUGIN_ID)).map((p) => p.i)
-const payloadOf = (p) => (p.kind === "add-string" ? "" : canon(entryRest(entries[p.i])))
-const specAdds = plans.filter((p) => (p.kind === "add-string" || p.kind === "add-object") && p.final === spec)
-const segments = new Map()
-for (const p of specAdds) {
-  const seg = barrierIdxs.filter((b) => b < p.i).length
-  if (!segments.has(seg)) segments.set(seg, [])
-  segments.get(seg).push(p)
-}
-for (const group of segments.values()) {
-  if (group.length < 2) continue
-  const firstOf = new Map()
-  const lastOf = new Map()
-  for (const p of group) {
-    const pl = payloadOf(p)
-    if (!firstOf.has(pl)) firstOf.set(pl, p)
-    lastOf.set(pl, p)
-  }
-  let survivors
-  if (lastOf.size === 1) {
-    // Identical adds: keep the first occurrence — position and comment
-    // stability, and identical payloads have no runtime winner.
-    survivors = [firstOf.values().next().value]
-  } else {
-    // Distinct payloads for one spec target: the host's target-keyed
-    // packages map makes the LAST add win the generation. Keep the last
-    // occurrence of each declared payload; a trailing options object
-    // subsumes bare strings (they carry no settings to lose), while
-    // divergent surviving objects are a human decision — fail closed.
-    survivors = group.filter((p) => lastOf.get(payloadOf(p)) === p)
-    const objectPayloads = new Set(survivors.filter((p) => p.kind === "add-object").map(payloadOf))
-    if (objectPayloads.size > 1) {
-      fail(3, [
-        `[${PKG}] multiple add entries for ${spec} carry different options — keeping any one would lose the other's settings.`,
-        `Merge them yourself, then re-run this installer. No changes were written.`,
-      ])
-    }
-    if (survivors[survivors.length - 1].kind === "add-object") {
-      survivors = survivors.filter((p) => p.kind === "add-object")
-    }
-  }
-  for (const p of group) if (!survivors.includes(p)) dropped.add(p.i)
-}
-
-// Replay the surviving ops in order under the host's real semantics
-// (pinned v2.0.21 supervisor resolve()): removes delete matching enabled
-// ids; an add whose target matches an already-loaded plugin id is an
-// id-select enabling it without a second load; `packages` is keyed by spec
-// string so a same-target re-add replaces the generation. If the config
-// ends with our id removed — a deliberate disable — no spec is appended,
-// under --force too.
-const packagesMap = new Map()
-const enabled = new Set()
-let removedUs = false
-for (const p of plans) {
-  if (dropped.has(p.i)) continue
-  if (p.kind === "remove") {
-    for (const id of [...enabled]) if (selMatch(p.target, id)) enabled.delete(id)
-    if (selMatch(p.target, PLUGIN_ID)) removedUs = true
-    continue
-  }
-  if (p.kind !== "add-string" && p.kind !== "add-object") continue
-  const matched = [...packagesMap.values()].filter((id) => selMatch(p.final, id))
-  if (matched.length > 0 || isPatternTarget(p.final)) {
-    for (const id of matched) enabled.add(id)
-    continue
-  }
-  const id = p.finalFamily !== undefined ? PLUGIN_ID : `foreign:${p.final}`
-  const previous = packagesMap.get(p.final)
-  if (previous !== undefined) enabled.delete(previous)
-  packagesMap.set(p.final, id)
-  enabled.add(id)
-}
-const covered = specIsNew
-  ? [...packagesMap.keys()].some((t) => family(t) === "new")
-  : packagesMap.has(spec)
-const blocked = !enabled.has(PLUGIN_ID) && removedUs && family(spec) !== undefined
+const { plans, dropped, covered, blocked } = planned
 
 // Surgical sequential edits against the evolving text: value transforms in
 // ascending index order (index-stable), then removals in descending order
@@ -960,13 +781,17 @@ if (cur !== text) {
 if (cur === text) {
   console.log(
     blocked
-      ? `[${PKG}] disabled by a -${PLUGIN_ID} selector in ${configPath}; leaving it disabled (remove the selector to enable).`
+      ? `[${PKG}] disabled by a disable selector in ${configPath}; remove -hmoc-steward-acp (or legacy -hivemind-steward-oc-devin) to enable.`
       : `[${PKG}] already configured in ${configPath}`,
   )
 } else {
   const updated = cur.endsWith("\n") ? cur : cur + "\n"
   atomicConfigWrite(configPath, updated)
-  console.log(`[${PKG}] configured "${spec}" in ${configPath}`)
+  console.log(
+    blocked
+      ? `[${PKG}] disabled by a disable selector in ${configPath}; remove -hmoc-steward-acp (or legacy -hivemind-steward-oc-devin) to enable.`
+      : `[${PKG}] configured "${spec}" in ${configPath}`,
+  )
 }
 
 console.log(`[${PKG}] next: activate with the "Reload configuration" action (location.reload) or \`opencode reload\` — the same host operation, no service restart for config writes (unwatched local dependencies may still need one).`)

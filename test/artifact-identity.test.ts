@@ -197,8 +197,8 @@ describe("MH-28 F6: managed artifact layout", () => {
   test("binary name is target-driven; managed dir/binary path compose from the data root", () => {
     expect(resolveAntigravityBinaryName("darwin")).toBe("agy_acp_server.par")
     expect(resolveAntigravityBinaryName("win32")).toBe("agy_acp_server.exe")
-    const dir = resolveManagedArtifactDir("/data/opencode", "hivemind-steward-oc-devin", "antigravity-acp", "1.4.0")
-    expect(dir).toBe(join("/data/opencode", "hivemind-steward-oc-devin", "antigravity-acp", "1.4.0"))
+    const dir = resolveManagedArtifactDir("/data/opencode", "hmoc-steward-acp", "antigravity-acp", "1.4.0")
+    expect(dir).toBe(join("/data/opencode", "hmoc-steward-acp", "antigravity-acp", "1.4.0"))
     expect(resolveManagedAcpBinaryPath(dir, resolveAntigravityBinaryName("darwin"))).toBe(join(dir, "agy_acp_server.par"))
     expect(resolveManagedAcpBinaryPath(dir, resolveAntigravityBinaryName("win32"))).toBe(join(dir, "agy_acp_server.exe"))
   })

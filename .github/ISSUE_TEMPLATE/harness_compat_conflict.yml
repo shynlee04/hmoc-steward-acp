@@ -48,7 +48,7 @@ body:
     attributes:
       label: OpenCode CLI / Desktop version
       description: Output of `opencode --version` or Desktop About version.
-      placeholder: "e.g. 2.5.1"
+      placeholder: "e.g. 2.6.7"
     validations:
       required: true
 
@@ -72,7 +72,7 @@ body:
     attributes:
       label: Harness CLI / ACP binary version
       description: Exact Harness CLI or ACP server version observed when the conflict occurred.
-      placeholder: "e.g. grok 2.0.15, copilot 1.0.125, claude-agent-acp 0.117.1, agy 1.5.30"
+      placeholder: "e.g. devin 3000.17.27, agy 1.6.3, copilot 1.0.129, claude-agent-acp 0.118.1, agent-host 2.0.25"
     validations:
       required: true
 

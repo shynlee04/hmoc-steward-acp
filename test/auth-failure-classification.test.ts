@@ -42,7 +42,7 @@ const CHILD = "ses_authchild000000000001"
 
 const dirs: string[] = []
 const drivers: NativeDelegationDriver[] = []
-const ENV_KEYS = ["FAKE_ACP_LOG", "FAKE_ACP_SCENARIO", "FAKE_ACP_REPLAY", "FAKE_ACP_NATIVE_POLICY", "FAKE_ACP_DIALECT", "AGY_ACP_BIN"] as const
+const ENV_KEYS = ["FAKE_ACP_LOG", "FAKE_ACP_SCENARIO", "FAKE_ACP_REPLAY", "FAKE_ACP_DIALECT", "AGY_ACP_BIN"] as const
 const savedEnv = new Map<string, string | undefined>()
 
 afterEach(async () => {
@@ -182,7 +182,6 @@ describe("CUR-04 verbatim signed-out errors — driver seam", () => {
     setEnv("FAKE_ACP_LOG", log)
     setEnv("FAKE_ACP_REPLAY", replay)
     setEnv("FAKE_ACP_SCENARIO", `replay:${replay}`)
-    setEnv("FAKE_ACP_NATIVE_POLICY", "1")
     const store = memoryStore()
     const driver = driverFor(devinProfile, store, log)
     const parts = await collect((await driver.doStream(driverCall(devinProfile, [userMsg("signed-out work")]))).stream)
@@ -218,7 +217,6 @@ describe("CUR-04 verbatim signed-out errors — driver seam", () => {
     setEnv("FAKE_ACP_LOG", log)
     setEnv("FAKE_ACP_REPLAY", replay)
     setEnv("FAKE_ACP_SCENARIO", `replay:${replay}`)
-    setEnv("FAKE_ACP_NATIVE_POLICY", "1")
     const store = memoryStore()
     const driver = driverFor(claudeFixtureProfile, store, log)
     const parts = await collect((await driver.doStream(driverCall(claudeFixtureProfile, [userMsg("signed-out work")]))).stream)
@@ -272,7 +270,6 @@ describe("E3 matrix — expired-session", () => {
     setEnv("FAKE_ACP_LOG", log)
     setEnv("FAKE_ACP_REPLAY", replay)
     setEnv("FAKE_ACP_SCENARIO", `replay:${replay}`)
-    setEnv("FAKE_ACP_NATIVE_POLICY", "1")
     const store = memoryStore()
     const driver = driverFor(devinProfile, store, log)
     const parts = await collect((await driver.doStream(driverCall(devinProfile, [userMsg("expired work")]))).stream)
@@ -303,7 +300,6 @@ describe("E3 matrix — expired-session", () => {
     setEnv("FAKE_ACP_LOG", log)
     setEnv("FAKE_ACP_REPLAY", replay)
     setEnv("FAKE_ACP_SCENARIO", `replay:${replay}`)
-    setEnv("FAKE_ACP_NATIVE_POLICY", "1")
     const externalDevin: HarnessProfile = { ...devinProfile, pluginSignIn: false }
     const store = memoryStore()
     const driver = driverFor(externalDevin, store, log)
@@ -337,7 +333,6 @@ describe("E3 matrix — expired-session", () => {
     setEnv("FAKE_ACP_LOG", log)
     setEnv("FAKE_ACP_REPLAY", replay)
     setEnv("FAKE_ACP_SCENARIO", `replay:${replay}`)
-    setEnv("FAKE_ACP_NATIVE_POLICY", "1")
     setEnv("FAKE_ACP_DIALECT", "antigravity")
     setEnv("AGY_ACP_BIN", FAKE_BIN)
     const store = memoryStore()
@@ -364,7 +359,6 @@ describe("E3 matrix — expired-session", () => {
     setEnv("FAKE_ACP_LOG", log)
     setEnv("FAKE_ACP_REPLAY", replay)
     setEnv("FAKE_ACP_SCENARIO", `replay:${replay}`)
-    setEnv("FAKE_ACP_NATIVE_POLICY", "1")
     const store = memoryStore()
     const driver = driverFor(cursorFixtureProfile, store, log)
     const parts = await collect((await driver.doStream(driverCall(cursorFixtureProfile, [userMsg("signed-out work")]))).stream)
@@ -416,7 +410,6 @@ describe("E3 matrix — expired-session", () => {
     setEnv("FAKE_ACP_LOG", log)
     setEnv("FAKE_ACP_REPLAY", replay)
     setEnv("FAKE_ACP_SCENARIO", `replay:${replay}`)
-    setEnv("FAKE_ACP_NATIVE_POLICY", "1")
     const store = memoryStore()
     const driver = driverFor(customProfile, store, log)
     const parts = await collect((await driver.doStream(driverCall(customProfile, [userMsg("expired work")]))).stream)

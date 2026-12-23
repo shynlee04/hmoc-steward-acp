@@ -1,0 +1,771 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { delimiter, join } from "node:path"
+import { isWindowsPlatform, resolveCrossOsEnv } from "../src/cross-os-platform"
+import {
+  parseOverrideDocumentSlice,
+  resolveStoredProviderOverride,
+  updateProviderOverrideDocument,
+  type DeclarativeProviderOverride,
+  type ProviderOverrideDocumentSlice,
+} from "../src/core/config-precedence"
+import { registerStewardProviderRpc } from "../src/delegation/provider-rpc"
+import { setupDelegation } from "../src/delegation/server"
+import { githubCopilotProfile } from "../src/harness-profile"
+import { createOAuthIntegrationController } from "../src/opencode/oauth-integration"
+import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
+import { STEWARD_PROVIDER_RPC } from "../src/protocol/provider-rpc"
+import { createMemorySecretStore } from "./support/memory-secret-store"
+import { hostStorage, pluginHostDouble } from "./support/plugin-host"
+
+const tempDirs: string[] = []
+const makeDir = (prefix: string): string => {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+
+const providerRows = (result: unknown): Array<Record<string, unknown>> => {
+  if (!isRecord(result) || !Array.isArray(result.providers)) return []
+  return result.providers.filter(isRecord)
+}
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+const projectScope = (directory: string) => ({ kind: "project", directory }) as const
+
+const newStore = (storage: ReturnType<typeof hostStorage>, directory: string, declarativeFor?: () => DeclarativeProviderOverride) => {
+  const osEnv = resolveCrossOsEnv({ env: { HOME: directory, XDG_DATA_HOME: directory }, homedir: directory })
+  return createProviderSettingsStore({
+    storage,
+    secretStore: createMemorySecretStore(),
+    osEnv,
+    activeProjectDirectory: directory,
+    ...(declarativeFor === undefined ? {} : { declarativeFor }),
+  })
+}
+
+describe("declarative provider precedence", () => {
+  test("live project KV edits apply immediately and a declarative edit supersedes only the edited field", async () => {
+    const dir = makeDir("precedence-fields-")
+    const storage = hostStorage()
+    let declarative: DeclarativeProviderOverride = {
+      binaryPath: "/decl/old-devin",
+      bridgeMode: false,
+      runtimeVariant: "cli",
+    }
+    const store = newStore(storage, dir, () => declarative)
+    const scope = projectScope(dir)
+
+    await store.setBinaryPath(scope, "devin", "/live/devin")
+    await store.setBridgeMode(scope, "devin", "same-provider")
+    await store.setEnabled(scope, "devin", false)
+    await store.setRuntimeVariant(scope, "devin", "language-server")
+
+    const before = await store.getEffectiveOverrideDetail(scope, "devin")
+    expect(before.override).toEqual({
+      enabled: false,
+      binaryPath: "/live/devin",
+      bridgeMode: "same-provider",
+      runtimeVariant: "language-server",
+    })
+    expect(before.sources).toEqual({
+      enabled: "project-kv",
+      binaryPath: "project-kv",
+      bridgeMode: "project-kv",
+      runtimeVariant: "project-kv",
+    })
+    expect(store.cachedBinaryPath("devin")).toBe("/live/devin")
+
+    declarative = { binaryPath: "/decl/new-devin", bridgeMode: false, runtimeVariant: "cli" }
+    const after = await store.getEffectiveOverrideDetail(scope, "devin")
+    expect(after.override).toEqual({
+      enabled: false,
+      binaryPath: "/decl/new-devin",
+      bridgeMode: "same-provider",
+      runtimeVariant: "language-server",
+    })
+    expect(after.sources).toEqual({
+      enabled: "project-kv",
+      binaryPath: "declarative",
+      bridgeMode: "project-kv",
+      runtimeVariant: "project-kv",
+    })
+    await store.refreshCache(dir)
+    expect(store.cachedBinaryPath("devin")).toBe("/decl/new-devin")
+
+    const restarted = newStore(storage, dir, () => declarative)
+    expect(await restarted.getEffectiveOverrideDetail(scope, "devin")).toEqual(after)
+
+    declarative = { binaryPath: "/decl/new-devin", bridgeMode: false, runtimeVariant: "language-server" }
+    const narrowed = await restarted.getEffectiveOverrideDetail(scope, "devin")
+    expect(narrowed.override.runtimeVariant).toBe("language-server")
+    expect(narrowed.sources.runtimeVariant).toBe("declarative")
+  })
+
+  test("legacy unstamped KV yields to an explicit declarative field and survives while omitted", async () => {
+    const dir = makeDir("precedence-legacy-")
+    const storage = hostStorage()
+    const scope = projectScope(dir)
+    const legacy = newStore(storage, dir)
+    await legacy.setBinaryPath(scope, "devin", "/legacy/devin")
+    await legacy.setBridgeMode(scope, "devin", false)
+    await legacy.setBinaryPath(scope, "devin", null)
+
+    const omitted = await newStore(storage, dir, () => ({})).getEffectiveOverrideDetail(scope, "devin")
+    expect(omitted.override).toEqual({ binaryPath: null, bridgeMode: false })
+    expect(omitted.sources.binaryPath).toBe("project-kv")
+    expect(omitted.sources.bridgeMode).toBe("project-kv")
+    expect(omitted.sources.enabled).toBe("default")
+    expect(omitted.sources.runtimeVariant).toBe("default")
+
+    const explicit = await newStore(storage, dir, () => ({ binaryPath: "/decl/devin" })).getEffectiveOverrideDetail(scope, "devin")
+    expect(explicit.override).toEqual({ binaryPath: "/decl/devin", bridgeMode: false })
+    expect(explicit.sources.binaryPath).toBe("declarative")
+    expect(explicit.sources.bridgeMode).toBe("project-kv")
+  })
+
+  test("project KV overrides global KV only in project scope and a stale project field falls back per field", async () => {
+    const dir = makeDir("precedence-scopes-")
+    const storage = hostStorage()
+    let declarative: DeclarativeProviderOverride = {}
+    const store = newStore(storage, dir, () => declarative)
+    const scope = projectScope(dir)
+
+    await store.setBridgeMode({ kind: "global" }, "devin", "same-provider")
+    await store.setRuntimeVariant({ kind: "global" }, "devin", "cli")
+    await store.setBridgeMode(scope, "devin", false)
+
+    const project = await store.getEffectiveOverrideDetail(scope, "devin")
+    expect(project.override).toEqual({ bridgeMode: false, runtimeVariant: "cli" })
+    expect(project.sources).toEqual({
+      enabled: "default",
+      binaryPath: "default",
+      bridgeMode: "project-kv",
+      runtimeVariant: "global-kv",
+    })
+
+    const global = await store.getEffectiveOverrideDetail({ kind: "global" }, "devin")
+    expect(global.override).toEqual({ bridgeMode: "same-provider", runtimeVariant: "cli" })
+    expect(global.sources).toEqual({
+      enabled: "default",
+      binaryPath: "default",
+      bridgeMode: "global-kv",
+      runtimeVariant: "global-kv",
+    })
+
+    declarative = { bridgeMode: true }
+    const changed = await store.getEffectiveOverrideDetail(scope, "devin")
+    expect(changed.override).toEqual({ bridgeMode: true, runtimeVariant: "cli" })
+    expect(changed.sources.bridgeMode).toBe("declarative")
+    expect(changed.sources.runtimeVariant).toBe("global-kv")
+  })
+
+  test("global KV writes are not dropped for projects omitting the option and yield to changed declarative values", async () => {
+    const dirA = makeDir("precedence-global-a-")
+    const dirB = makeDir("precedence-global-b-")
+    const storage = hostStorage()
+    const storeA = newStore(storage, dirA, () => ({ binaryPath: "/decl/devin", bridgeMode: false }))
+    await storeA.setBridgeMode({ kind: "global" }, "devin", "same-provider")
+    await storeA.setBinaryPath({ kind: "global" }, "devin", "/global/devin")
+    const globalDoc = await storeA.readScope({ kind: "global" })
+    expect(Object.values(globalDoc.projectDeclarativeFingerprints ?? {}).some((table) => table.devin?.bridgeMode !== undefined)).toBe(true)
+
+    const live = await storeA.getEffectiveOverrideDetail(projectScope(dirA), "devin")
+    expect(live.override.bridgeMode).toBe("same-provider")
+    expect(live.sources.bridgeMode).toBe("global-kv")
+
+    const storeB = newStore(storage, dirB, () => ({}))
+    const detail = await storeB.getEffectiveOverrideDetail(projectScope(dirB), "devin")
+    expect(detail.override).toEqual({ binaryPath: "/global/devin", bridgeMode: "same-provider" })
+    expect(detail.sources.binaryPath).toBe("global-kv")
+    expect(detail.sources.bridgeMode).toBe("global-kv")
+    const explicit = await newStore(storage, dirB, () => ({ bridgeMode: true })).getEffectiveOverrideDetail(projectScope(dirB), "devin")
+    expect(explicit.override).toEqual({ binaryPath: "/global/devin", bridgeMode: true })
+    expect(explicit.sources.binaryPath).toBe("global-kv")
+    expect(explicit.sources.bridgeMode).toBe("declarative")
+    const edited = await newStore(storage, dirA, () => ({ binaryPath: "/decl/devin", bridgeMode: true })).getEffectiveOverrideDetail(projectScope(dirA), "devin")
+    expect(edited.override.bridgeMode).toBe(true)
+    expect(edited.sources.bridgeMode).toBe("declarative")
+    expect(edited.override.binaryPath).toBe("/global/devin")
+    expect(edited.sources.binaryPath).toBe("global-kv")
+  })
+
+  test("declarative removal reverts a stamped KV override to default and clearing runtimeVariant removes its fingerprint", async () => {
+    const dir = makeDir("precedence-clear-")
+    const storage = hostStorage()
+    const scope = projectScope(dir)
+    let declarative: DeclarativeProviderOverride = { binaryPath: "/decl/devin", runtimeVariant: "cli" }
+    const store = newStore(storage, dir, () => declarative)
+    await store.setBinaryPath(scope, "devin", "/live/devin")
+    await store.setRuntimeVariant(scope, "devin", "language-server")
+    expect((await store.getEffectiveOverrideDetail(scope, "devin")).sources.binaryPath).toBe("project-kv")
+
+    await store.setRuntimeVariant(scope, "devin", null)
+    const cleared = await store.readScope(scope)
+    expect(cleared.declarativeFingerprints?.devin?.runtimeVariant).toBeUndefined()
+    expect(cleared.declarativeFingerprints?.devin?.binaryPath).toBeDefined()
+
+    declarative = { runtimeVariant: "language-server" }
+    const detail = await store.getEffectiveOverrideDetail(scope, "devin")
+    expect(detail.override).toEqual({ runtimeVariant: "language-server" })
+    expect(detail.sources).toEqual({
+      enabled: "default",
+      binaryPath: "default",
+      bridgeMode: "default",
+      runtimeVariant: "declarative",
+    })
+  })
+
+  test("cross-scope reads and writes never leak active-project declarative options into global or sibling projects", async () => {
+    const dirA = makeDir("precedence-leak-a-")
+    const dirB = makeDir("precedence-leak-b-")
+    const storage = hostStorage()
+    const storeA = newStore(storage, dirA, () => ({
+      binaryPath: "/decl/a/devin",
+      bridgeMode: false,
+      runtimeVariant: "language-server",
+    }))
+
+    const globalView = await storeA.getEffectiveOverrideDetail({ kind: "global" }, "devin")
+    expect(globalView.override).toEqual({})
+    expect(globalView.sources).toEqual({
+      enabled: "default",
+      binaryPath: "default",
+      bridgeMode: "default",
+      runtimeVariant: "default",
+    })
+
+    const siblingView = await storeA.getEffectiveOverrideDetail(projectScope(dirB), "devin")
+    expect(siblingView.override).toEqual({})
+    expect(siblingView.sources).toEqual({
+      enabled: "default",
+      binaryPath: "default",
+      bridgeMode: "default",
+      runtimeVariant: "default",
+    })
+
+    await storeA.setBinaryPath(projectScope(dirB), "devin", "/custom/b/devin")
+    await storeA.setBridgeMode(projectScope(dirB), "devin", "same-provider")
+    const dirBDoc = await storeA.readScope(projectScope(dirB))
+    expect(dirBDoc.declarativeFingerprints).toBeUndefined()
+
+    const storeB = newStore(storage, dirB, () => ({
+      binaryPath: "/decl/b/devin",
+      bridgeMode: false,
+      runtimeVariant: "cli",
+    }))
+    await storeB.setBinaryPath(projectScope(dirB), "devin", "/live/b/devin")
+    await storeB.setBridgeMode(projectScope(dirB), "devin", "same-provider")
+    const stampedDirB = await storeB.readScope(projectScope(dirB))
+    expect(stampedDirB.declarativeFingerprints?.devin?.binaryPath).toBeDefined()
+    expect(stampedDirB.declarativeFingerprints?.devin?.bridgeMode).toBeDefined()
+
+    const crossRead = await storeA.getEffectiveOverrideDetail(projectScope(dirB), "devin")
+    expect(crossRead.override).toEqual({
+      binaryPath: "/live/b/devin",
+      bridgeMode: "same-provider",
+    })
+    expect(crossRead.sources).toEqual({
+      enabled: "default",
+      binaryPath: "project-kv",
+      bridgeMode: "project-kv",
+      runtimeVariant: "default",
+    })
+  })
+
+  test("multi-project global KV edits record per-project fingerprints without thrashing sibling projects", async () => {
+    const dirA = makeDir("precedence-multi-a-")
+    const dirB = makeDir("precedence-multi-b-")
+    const dirC = makeDir("precedence-multi-c-")
+    const storage = hostStorage()
+    let declA: DeclarativeProviderOverride = { bridgeMode: false }
+    const declB: DeclarativeProviderOverride = { bridgeMode: "same-provider" }
+    const storeA = newStore(storage, dirA, () => declA)
+    const storeB = newStore(storage, dirB, () => declB)
+    const storeC = newStore(storage, dirC, () => ({}))
+
+    await storeA.setBridgeMode({ kind: "global" }, "devin", true)
+    expect(await storeA.getEffectiveOverrideDetail(projectScope(dirA), "devin")).toMatchObject({
+      override: { bridgeMode: true },
+      sources: { bridgeMode: "global-kv" },
+    })
+    expect(await storeA.getEffectiveOverrideDetail({ kind: "global" }, "devin")).toMatchObject({
+      override: { bridgeMode: true },
+      sources: { bridgeMode: "global-kv" },
+    })
+    expect(await storeC.getEffectiveOverrideDetail(projectScope(dirC), "devin")).toMatchObject({
+      override: { bridgeMode: true },
+      sources: { bridgeMode: "global-kv" },
+    })
+    expect(await storeB.getEffectiveOverrideDetail(projectScope(dirB), "devin")).toMatchObject({
+      override: { bridgeMode: "same-provider" },
+      sources: { bridgeMode: "declarative" },
+    })
+
+    await storeB.setBridgeMode({ kind: "global" }, "devin", "same-provider-auto")
+    expect(await storeB.getEffectiveOverrideDetail(projectScope(dirB), "devin")).toMatchObject({
+      override: { bridgeMode: "same-provider-auto" },
+      sources: { bridgeMode: "global-kv" },
+    })
+    expect(await storeA.getEffectiveOverrideDetail(projectScope(dirA), "devin")).toMatchObject({
+      override: { bridgeMode: "same-provider-auto" },
+      sources: { bridgeMode: "global-kv" },
+    })
+
+    declA = { bridgeMode: "same-provider" }
+    expect(await storeA.getEffectiveOverrideDetail(projectScope(dirA), "devin")).toMatchObject({
+      override: { bridgeMode: "same-provider" },
+      sources: { bridgeMode: "declarative" },
+    })
+    expect(await storeB.getEffectiveOverrideDetail(projectScope(dirB), "devin")).toMatchObject({
+      override: { bridgeMode: "same-provider-auto" },
+      sources: { bridgeMode: "global-kv" },
+    })
+    expect(await storeC.getEffectiveOverrideDetail(projectScope(dirC), "devin")).toMatchObject({
+      override: { bridgeMode: "same-provider-auto" },
+      sources: { bridgeMode: "global-kv" },
+    })
+
+    // Clearing a global KV field prunes its per-project fingerprints across all projects.
+    await storeA.setRuntimeVariant({ kind: "global" }, "devin", "cli")
+    await storeB.setRuntimeVariant({ kind: "global" }, "devin", "cli")
+    await storeA.setRuntimeVariant({ kind: "global" }, "devin", null)
+    const afterClear = await storeA.readScope({ kind: "global" })
+    expect(
+      Object.values(afterClear.projectDeclarativeFingerprints ?? {}).some((table) => table.devin?.runtimeVariant !== undefined),
+    ).toBe(false)
+  })
+
+  test("legacy scalar global declarativeFingerprints remain readable and yield on declarative change", async () => {
+    const dir = makeDir("precedence-legacy-global-")
+    const storage = hostStorage()
+    const decl: DeclarativeProviderOverride = { bridgeMode: false }
+    const store = newStore(storage, dir, () => decl)
+    await store.setBridgeMode({ kind: "global" }, "devin", true)
+    const modernDoc = await store.readScope({ kind: "global" })
+    const fp = Object.values(modernDoc.projectDeclarativeFingerprints ?? {})[0]?.devin?.bridgeMode
+    expect(typeof fp).toBe("string")
+    await storage.set("provider-settings/global", {
+      v: 1,
+      overrides: { devin: { bridgeMode: true } },
+      customProviders: [],
+      env: [],
+      declarativeFingerprints: { devin: { bridgeMode: fp } },
+    })
+    expect(await store.getEffectiveOverrideDetail(projectScope(dir), "devin")).toMatchObject({
+      override: { bridgeMode: true },
+      sources: { bridgeMode: "global-kv" },
+    })
+    const edited = newStore(storage, dir, () => ({ bridgeMode: "same-provider" }))
+    expect(await edited.getEffectiveOverrideDetail(projectScope(dir), "devin")).toMatchObject({
+      override: { bridgeMode: "same-provider" },
+      sources: { bridgeMode: "declarative" },
+    })
+  })
+
+  test("updateProviderOverrideDocument guards prototype keys without polluting Object.prototype", () => {
+    const initial = { overrides: {} }
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const updated = updateProviderOverrideDocument(
+        initial,
+        key,
+        "bridgeMode",
+        { kind: "project-doc", fingerprint: "fp" },
+        {},
+        (cur) => ({ ...cur, bridgeMode: false }),
+      )
+      expect(updated).toBe(initial)
+      expect(Object.hasOwn(updated.overrides, key)).toBe(false)
+      expect(Reflect.get(Object.prototype, "bridgeMode")).toBeUndefined()
+
+      const unsafeGlobal = updateProviderOverrideDocument(
+        initial,
+        "devin",
+        "bridgeMode",
+        { kind: "global-doc", projectKey: key, fingerprint: "fp" },
+        {},
+        (cur) => ({ ...cur, bridgeMode: false }),
+      )
+      expect(unsafeGlobal).toBe(initial)
+      expect(Object.hasOwn(unsafeGlobal.overrides, "devin")).toBe(false)
+      expect(Reflect.get(Object.prototype, "bridgeMode")).toBeUndefined()
+    }
+
+    const inheritedRaw: Record<string, unknown> = Object.create({
+      overrides: { devin: { enabled: false, binaryPath: "/proto/devin", bridgeMode: false, runtimeVariant: "cli" } },
+      declarativeFingerprints: { devin: { binaryPath: "proto-fp" } },
+      projectDeclarativeFingerprints: { projA: { devin: { binaryPath: "proto-fp" } } },
+    })
+    expect(parseOverrideDocumentSlice(inheritedRaw)).toEqual({ overrides: {} })
+
+    const inheritedOverrideEntry: Record<string, unknown> = Object.create({
+      enabled: false,
+      binaryPath: "/proto/devin",
+      bridgeMode: false,
+      runtimeVariant: "cli",
+    })
+    const inheritedFpEntry: Record<string, unknown> = Object.create({ binaryPath: "proto-fp" })
+    expect(
+      parseOverrideDocumentSlice({
+        overrides: { devin: inheritedOverrideEntry },
+        declarativeFingerprints: { devin: inheritedFpEntry },
+      }),
+    ).toEqual({ overrides: { devin: {} } })
+
+    const declFpMatch = resolveStoredProviderOverride({
+      scope: "project",
+      harnessId: "devin",
+      globalDoc: { overrides: {} },
+      projectDoc: {
+        overrides: { devin: { binaryPath: "/live/devin" } },
+        declarativeFingerprints: { devin: Object.create({ binaryPath: "should-not-match" }) },
+      },
+      declarative: { binaryPath: "/decl/devin" },
+    })
+    expect(declFpMatch.override.binaryPath).toBe("/decl/devin")
+    expect(declFpMatch.sources.binaryPath).toBe("declarative")
+
+    const inheritedDeclarative: DeclarativeProviderOverride = Object.create({ binaryPath: "/proto/decl" })
+    const inheritedDeclResult = resolveStoredProviderOverride({
+      scope: "project",
+      harnessId: "devin",
+      globalDoc: { overrides: {} },
+      declarative: inheritedDeclarative,
+    })
+    expect(inheritedDeclResult.override).toEqual({})
+    expect(inheritedDeclResult.sources.binaryPath).toBe("default")
+
+    const unsanitized: unknown = JSON.parse(
+      '{"overrides":{"__proto__":{"binaryPath":"/bad"},"devin":{"binaryPath":"/ok","runtimeVariant":"cli"}},"declarativeFingerprints":{"__proto__":{"binaryPath":"bad"},"devin":{"__proto__":"bad","binaryPath":"fp1"}},"projectDeclarativeFingerprints":{"__proto__":{"devin":{"binaryPath":"bad"}},"projA":{"__proto__":{"binaryPath":"bad"},"devin":{"__proto__":"bad","binaryPath":"fp1","runtimeVariant":"fp2"}}}}',
+    )
+    if (!isRecord(unsanitized)) throw new Error("expected object")
+    const parsedUnsanitized = parseOverrideDocumentSlice(unsanitized)
+    expect(Object.hasOwn(parsedUnsanitized.overrides, "__proto__")).toBe(false)
+    expect(Object.hasOwn(parsedUnsanitized.declarativeFingerprints ?? {}, "__proto__")).toBe(false)
+    expect(Object.hasOwn(parsedUnsanitized.declarativeFingerprints?.devin ?? {}, "__proto__")).toBe(false)
+    expect(Object.hasOwn(parsedUnsanitized.projectDeclarativeFingerprints ?? {}, "__proto__")).toBe(false)
+
+    const withOwnKey = <T>(base: Record<string, T>, key: string, value: T): Record<string, T> => {
+      Object.defineProperty(base, key, { value, enumerable: true, configurable: true, writable: true })
+      return base
+    }
+    const rawDoc: ProviderOverrideDocumentSlice = {
+      overrides: withOwnKey({ devin: { binaryPath: "/ok", runtimeVariant: "cli" as const } }, "__proto__", { binaryPath: "/bad" }),
+      declarativeFingerprints: withOwnKey(
+        { devin: withOwnKey({ binaryPath: "fp1" }, "__proto__", "bad") },
+        "__proto__",
+        { binaryPath: "bad" },
+      ),
+      projectDeclarativeFingerprints: withOwnKey(
+        {
+          projA: withOwnKey(
+            { devin: withOwnKey({ binaryPath: "fp1", runtimeVariant: "fp2" }, "__proto__", "bad") },
+            "__proto__",
+            { binaryPath: "bad" },
+          ),
+        },
+        "__proto__",
+        { devin: { binaryPath: "bad" } },
+      ),
+    }
+    const mutatedProject = updateProviderOverrideDocument(
+      rawDoc,
+      "devin",
+      "binaryPath",
+      { kind: "project-doc", fingerprint: "fp-next" },
+      {},
+      (cur) => ({ ...cur, binaryPath: "/updated" }),
+    )
+    expect(Object.hasOwn(mutatedProject.overrides, "__proto__")).toBe(false)
+    expect(Object.hasOwn(mutatedProject.declarativeFingerprints ?? {}, "__proto__")).toBe(false)
+    expect(Object.hasOwn(mutatedProject.declarativeFingerprints?.devin ?? {}, "__proto__")).toBe(false)
+
+    const clearedGlobal = updateProviderOverrideDocument(
+      rawDoc,
+      "devin",
+      "runtimeVariant",
+      { kind: "global-doc", projectKey: "projA", fingerprint: undefined },
+      {},
+      (cur) => {
+        const { runtimeVariant: _, ...rest } = cur
+        return rest
+      },
+    )
+    expect(Object.hasOwn(clearedGlobal.projectDeclarativeFingerprints ?? {}, "__proto__")).toBe(false)
+    expect(Object.hasOwn(clearedGlobal.projectDeclarativeFingerprints?.projA ?? {}, "__proto__")).toBe(false)
+    expect(Object.hasOwn(clearedGlobal.projectDeclarativeFingerprints?.projA?.devin ?? {}, "__proto__")).toBe(false)
+    expect(Reflect.get(Object.prototype, "binaryPath")).toBeUndefined()
+  })
+
+  test("declarative-only values surface as declarative without altering stored KV overrides", async () => {
+    const dir = makeDir("precedence-declarative-")
+    const storage = hostStorage()
+    const scope = projectScope(dir)
+    const store = newStore(storage, dir, () => ({ binaryPath: "/decl/devin", bridgeMode: false, runtimeVariant: "language-server" }))
+    const detail = await store.getEffectiveOverrideDetail(scope, "devin")
+    expect(detail.override).toEqual({
+      binaryPath: "/decl/devin",
+      bridgeMode: false,
+      runtimeVariant: "language-server",
+    })
+    expect(detail.sources).toEqual({
+      enabled: "default",
+      binaryPath: "declarative",
+      bridgeMode: "declarative",
+      runtimeVariant: "declarative",
+    })
+    expect((await store.readScope(scope)).overrides).toEqual({})
+  })
+})
+
+describe("server precedence integration", () => {
+  const invokeRpc = async (host: ReturnType<typeof pluginHostDouble>, method: keyof typeof STEWARD_PROVIDER_RPC.methods, input: unknown): Promise<unknown> => {
+    const spec = STEWARD_PROVIDER_RPC.methods[method]
+    const validatedInput = await spec.input["~standard"].validate(input)
+    if ("issues" in validatedInput && validatedInput.issues !== undefined) throw new Error(validatedInput.issues[0]?.message)
+    const reg = host.rpcRegistrations.get(STEWARD_PROVIDER_RPC.id)
+    const handler = reg?.handlers[method]
+    if (handler === undefined) throw new Error(`missing ${method}`)
+    const rawOutput = await handler("value" in validatedInput ? validatedInput.value : input, {
+      signal: new AbortController().signal,
+      error: (code: string, message: string) => { throw new Error(`${code}: ${message}`) },
+    })
+    const validatedOutput = await spec.output["~standard"].validate(rawOutput)
+    if ("issues" in validatedOutput && validatedOutput.issues !== undefined) throw new Error(validatedOutput.issues[0]?.message)
+    return "value" in validatedOutput ? validatedOutput.value : rawOutput
+  }
+
+  const isWin = isWindowsPlatform(resolveCrossOsEnv().platform)
+  const writeBin = (dir: string, name: string, version: string): string => {
+    const file = join(dir, isWin ? `${name}.cmd` : name)
+    writeFileSync(
+      file,
+      isWin
+        ? `@echo off\r\nif "%~1"=="--version" (\r\n  echo copilot ${version}\r\n  exit /b 0\r\n)\r\n`
+        : `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'copilot ${version}'; exit 0; fi\n`,
+    )
+    if (!isWin) chmodSync(file, 0o755)
+    return file
+  }
+
+  test("declarative bin supersedes legacy KV, live edits apply immediately, and other scopes do not leak project KV", async () => {
+    const dir = makeDir("precedence-server-")
+    const otherDir = makeDir("precedence-server-other-")
+    const oldBin = writeBin(dir, "copilot-old", "1.0.0")
+    const newBin = writeBin(dir, "copilot-new", "2.0.0")
+    const autoDir = join(dir, "auto-bin")
+    mkdirSync(autoDir, { recursive: true })
+    writeBin(autoDir, "copilot", "0.9.0")
+    writeBin(autoDir, "copilot-language-server", "0.9.0")
+    const storage = hostStorage()
+    const scope = projectScope(dir)
+    const legacy = newStore(storage, dir)
+    await legacy.setBinaryPath(scope, "github-copilot", oldBin)
+    await legacy.setRuntimeVariant(scope, "github-copilot", "language-server")
+
+    const host = pluginHostDouble({
+      storage,
+      directory: dir,
+      options: { harnesses: { "github-copilot": { bin: newBin, bridge: false } } },
+    })
+    const previousDiscovery = process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
+    const previousPath = process.env["PATH"]
+    process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = "0"
+    process.env["PATH"] = previousPath ? `${autoDir}${delimiter}${previousPath}` : autoDir
+    let dispose: (() => Promise<void>) | undefined
+    try {
+      dispose = await setupDelegation(host.context)
+      const list = async (query: unknown) => {
+        const result = await invokeRpc(host, "providers.list", query)
+        return providerRows(result).find(row => row.harnessId === "github-copilot")
+      }
+      const project = await list({ scope })
+      expect(project).toMatchObject({
+        binaryPath: null,
+        declarativeBinaryPath: newBin,
+        bridgeMode: false,
+        runtimeVariant: "language-server",
+        version: "2.0.0",
+        configSources: {
+          enabled: "default",
+          binaryPath: "declarative",
+          bridgeMode: "declarative",
+          runtimeVariant: "project-kv",
+        },
+      })
+      expect(String(project?.detectedBinaryPath ?? "")).toContain("copilot-language-server")
+      const global = await list({ scope: { kind: "global" } })
+      expect(global?.bridgeMode).toBe(true)
+      expect(global?.runtimeVariant).toBe("cli")
+      expect(global?.version).toBe("0.9.0")
+      expect(global?.declarativeBinaryPath).toBeUndefined()
+      expect(global?.configSources).toEqual({
+        enabled: "default",
+        binaryPath: "default",
+        bridgeMode: "default",
+        runtimeVariant: "default",
+      })
+      expect(String(global?.detectedBinaryPath ?? "")).not.toContain("copilot-language-server")
+      const other = await list({ scope: projectScope(otherDir) })
+      expect(other?.bridgeMode).toBe(true)
+      expect(other?.runtimeVariant).toBe("cli")
+      expect(other?.version).toBe("0.9.0")
+      expect(other?.declarativeBinaryPath).toBeUndefined()
+      expect(other?.configSources).toEqual({
+        enabled: "default",
+        binaryPath: "default",
+        bridgeMode: "default",
+        runtimeVariant: "default",
+      })
+      expect(String(other?.detectedBinaryPath ?? "")).not.toContain("copilot-language-server")
+
+      await invokeRpc(host, "providers.setBinaryPath", { scope, harnessId: "github-copilot", binaryPath: oldBin })
+      expect(await list({ scope })).toMatchObject({
+        binaryPath: oldBin,
+        version: "1.0.0",
+        configSources: { binaryPath: "project-kv" },
+      })
+      expect((await list({ scope }))?.declarativeBinaryPath).toBeUndefined()
+      await invokeRpc(host, "providers.setBinaryPath", { scope, harnessId: "github-copilot", binaryPath: null })
+      expect(await list({ scope })).toMatchObject({
+        binaryPath: null,
+        version: "0.9.0",
+        configSources: { binaryPath: "project-kv" },
+      })
+
+      await invokeRpc(host, "providers.setEnabled", { scope, harnessId: "github-copilot", enabled: false })
+      expect((await list({ scope }))?.enabled).toBe(false)
+      await invokeRpc(host, "providers.setEnabled", { scope, harnessId: "github-copilot", enabled: true })
+      expect((await list({ scope }))?.enabled).toBe(true)
+    } finally {
+      if (previousDiscovery === undefined) delete process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
+      else process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = previousDiscovery
+      if (previousPath === undefined) delete process.env["PATH"]
+      else process.env["PATH"] = previousPath
+      await dispose?.()
+    }
+  })
+
+  test("RPC summary exposes declarative source only through effective values", async () => {
+    const dir = makeDir("precedence-rpc-")
+    const bin = writeBin(dir, "copilot-bin", "3.0.0")
+    const storage = hostStorage()
+    const osEnv = resolveCrossOsEnv({ env: { HOME: dir, XDG_DATA_HOME: dir }, homedir: dir })
+    const settingsStore = newStore(storage, dir, () => ({ binaryPath: bin }))
+    const host = pluginHostDouble({ storage, directory: dir })
+    const oauth = createOAuthIntegrationController({
+      profiles: [githubCopilotProfile],
+      storage,
+      settingsStore,
+      cwd: dir,
+      accountsRoot: join(dir, "accounts"),
+      osEnv,
+      resolveBinary: () => bin,
+      onAuthChanged: async () => {},
+    })
+    const reg = await registerStewardProviderRpc({
+      rpc: host.context.rpc,
+      hostLabel: "precedence",
+      cwd: dir,
+      profiles: [githubCopilotProfile],
+      settingsStore,
+      oauth,
+      storage,
+      acpBinary: { "github-copilot": { path: bin, version: "3.0.0", source: "options" } },
+      resolveBinaryFor: () => ({ path: bin, version: "3.0.0", source: "options" }),
+      resolveDetectedFor: () => null,
+      resolveBridgeFor: (_profile, override) => override ?? true,
+      resolveRuntimeVariantFor: (_profile, override) => override,
+      onCatalogInvalidate: async () => {},
+      onProviderReload: async () => {},
+      osEnv,
+    })
+    try {
+      const result = await invokeRpc(host, "providers.list", { scope: projectScope(dir) })
+      const row = providerRows(result).find(entry => entry.harnessId === "github-copilot")
+      expect(row).toMatchObject({
+        binaryPath: null,
+        declarativeBinaryPath: bin,
+        version: "3.0.0",
+        configSources: {
+          enabled: "default",
+          binaryPath: "declarative",
+          bridgeMode: "default",
+          runtimeVariant: "default",
+        },
+      })
+    } finally {
+      await reg.dispose()
+      await oauth.dispose()
+    }
+  })
+
+  test("declarative binary probes its own version even when active acpBinary marks packageRunnerFallback and never leaks to siblings", async () => {
+    const dir = makeDir("precedence-decl-fallback-")
+    const otherDir = makeDir("precedence-decl-fallback-other-")
+    const declBin = writeBin(dir, "copilot-decl", "4.2.0")
+    const runnerBin = writeBin(dir, "copilot-runner", "9.9.9")
+    const storage = hostStorage()
+    const osEnv = resolveCrossOsEnv({ env: { HOME: dir, XDG_DATA_HOME: dir }, homedir: dir })
+    const settingsStore = newStore(storage, dir, () => ({ binaryPath: declBin }))
+    const host = pluginHostDouble({ storage, directory: dir })
+    const oauth = createOAuthIntegrationController({
+      profiles: [githubCopilotProfile],
+      storage,
+      settingsStore,
+      cwd: dir,
+      accountsRoot: join(dir, "accounts"),
+      osEnv,
+      resolveBinary: () => declBin,
+      onAuthChanged: async () => {},
+    })
+    const reg = await registerStewardProviderRpc({
+      rpc: host.context.rpc,
+      hostLabel: "fallback-check",
+      cwd: dir,
+      profiles: [githubCopilotProfile],
+      settingsStore,
+      oauth,
+      storage,
+      acpBinary: { "github-copilot": { path: runnerBin, version: null, source: "path", packageRunnerFallback: true } },
+      resolveBinaryFor: () => ({ path: runnerBin, version: null, source: "path", packageRunnerFallback: true }),
+      resolveDetectedFor: () => null,
+      resolveBridgeFor: (_profile, override) => override ?? true,
+      resolveRuntimeVariantFor: (_profile, override) => override,
+      onCatalogInvalidate: async () => {},
+      onProviderReload: async () => {},
+      osEnv,
+    })
+    try {
+      const projectResult = await invokeRpc(host, "providers.list", { scope: projectScope(dir) })
+      const projectRow = providerRows(projectResult).find(entry => entry.harnessId === "github-copilot")
+      expect(projectRow).toMatchObject({
+        binaryPath: null,
+        declarativeBinaryPath: declBin,
+        version: "4.2.0",
+        configSources: { binaryPath: "declarative" },
+      })
+
+      const globalResult = await invokeRpc(host, "providers.list", { scope: { kind: "global" } })
+      const globalRow = providerRows(globalResult).find(entry => entry.harnessId === "github-copilot")
+      expect(globalRow?.declarativeBinaryPath).toBeUndefined()
+      expect(globalRow?.version).toBeNull()
+      expect(globalRow).toMatchObject({ configSources: { binaryPath: "default" } })
+
+      const siblingResult = await invokeRpc(host, "providers.list", { scope: projectScope(otherDir) })
+      const siblingRow = providerRows(siblingResult).find(entry => entry.harnessId === "github-copilot")
+      expect(siblingRow?.declarativeBinaryPath).toBeUndefined()
+      expect(siblingRow?.version).toBeNull()
+    } finally {
+      await reg.dispose()
+      await oauth.dispose()
+    }
+  })
+})

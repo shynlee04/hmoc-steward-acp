@@ -9,6 +9,7 @@ import {
   type CrossOsEnv,
 } from "../cross-os-platform"
 import { REGISTERED_PROFILES, type HarnessProfile } from "../harness-profile"
+import { PLUGIN_ID } from "../process-ownership"
 import { boundedJournalMessage, isSafeAccountDirSegment, type AuthJournalSink } from "./harness-auth-state"
 
 export interface AccountDirFs {
@@ -51,7 +52,7 @@ export const createAccountDirOps = (deps: {
   const { osEnv, caller, bridgeJournal } = deps
   const p = pathFor(osEnv.platform)
   const defaultRoot = normalizePlatformRoot(
-    deps.accountsRoot ?? p.join(resolveOsDirs(osEnv).data, "hivemind-steward-oc-devin", "accounts"),
+    deps.accountsRoot ?? p.join(resolveOsDirs(osEnv).data, PLUGIN_ID, "accounts"),
     osEnv.platform,
   )
   const accountsRootFor = deps.accountsRootFor ?? ((harnessId: string): string => p.join(defaultRoot, harnessId))

@@ -54,8 +54,11 @@ const AGY_EFFORT_CATALOG = [
 
 const dirs: string[] = []
 const drivers: NativeDelegationDriver[] = []
+const initialVerbosePrelude = process.env.HMOC_VERBOSE_PRELUDE
 
 afterEach(async () => {
+  if (initialVerbosePrelude === undefined) delete process.env.HMOC_VERBOSE_PRELUDE
+  else process.env.HMOC_VERBOSE_PRELUDE = initialVerbosePrelude
   for (const driver of drivers.splice(0)) await driver.close()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
@@ -81,8 +84,14 @@ const open = async (
     readonly bridgeCatalog?: (sessionID: string) => Promise<BridgeCatalog>
     readonly firstFrameOnPrompt?: string
     readonly configCatalog?: unknown[]
+    readonly verbosePrelude?: boolean
   } = {},
 ) => {
+  // ADR-20A / ACP-V2-58: routine [model]/[effort] prelude banners moved to
+  // `journal` ("turn-prelude") + `response-metadata` by default; `HMOC_VERBOSE_PRELUDE=1`
+  // opts into inline receipt blocks tested by MH-48 / MH-63 topology checks.
+  if (opts.verbosePrelude === false) delete process.env.HMOC_VERBOSE_PRELUDE
+  else process.env.HMOC_VERBOSE_PRELUDE = "1"
   const profile = opts.profile ?? devinProfile
   const dialect = opts.dialect ?? "devin"
   const dir = mkdtempSync(join(tmpdir(), "nd-reasoning-"))
@@ -105,7 +114,6 @@ const open = async (
     dialect,
     env: {
       FAKE_ACP_LOG: wire,
-      FAKE_ACP_NATIVE_POLICY: "1",
       FAKE_ACP_INITIAL_MODE: "accept-edits",
       FAKE_ACP_OBSERVATIONS: script,
       FAKE_ACP_OBSERVATIONS_RELEASE: release,
@@ -349,6 +357,59 @@ const reasoning = (parts: LanguageModelV3StreamPart[]) =>
 const answer = (parts: LanguageModelV3StreamPart[]) => answerBlocks(parts).map((block) => block.text).join("")
 const thoughtReceipts = (journal: Record<string, unknown>[]) =>
   journal.filter((entry) => entry.event === "turn-thoughts")
+const preludeReceipts = (journal: Record<string, unknown>[]) =>
+  journal.filter((entry) => entry.event === "turn-prelude")
+
+test("ADR-20A: default clean prelude suppresses routine exact-match [model]/[effort] text banners while journaling turn-prelude and keeping misconfirmed warnings inline", async () => {
+  const exact = await open(
+    [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "quiet root answer" } }],
+    {
+      profile: devinProfile,
+      sessionParentage: rootParentage,
+      creationPolicy: { model: "adaptive", thinking: "high" },
+      verbosePrelude: false,
+    },
+  )
+  await exact.release()
+
+  expect(modelReceiptBlocks(exact.parts)).toEqual([])
+  expect(receiptBlocks(exact.parts)).toEqual([])
+  expect(observationBlocks(exact.parts)).toEqual([])
+  expect(answer(exact.parts)).toBe("quiet root answer")
+  expect(exact.parts.some((part) => part.type === "response-metadata" && part.modelId === "adaptive")).toBe(true)
+  expect(preludeReceipts(exact.journal)).toEqual([
+    expect.objectContaining({
+      event: "turn-prelude",
+      modelId: "adaptive",
+      verbose: false,
+      model: { requested: "adaptive", applied: "adaptive", appliedState: "confirmed" },
+      thinking: { requested: "high", applied: "high", appliedState: "confirmed" },
+    }),
+  ])
+
+  const misconfirmed = await open(
+    [{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "misconfirmed answer" } }],
+    {
+      profile: devinProfile,
+      sessionParentage: rootParentage,
+      creationPolicy: { model: "adaptive" },
+      env: { FAKE_ACP_SET_RESULT: "model:swe-2-high" },
+      verbosePrelude: false,
+    },
+  )
+  await misconfirmed.release()
+  const parts2 = await drive(misconfirmed.driver, devinProfile, [
+    { role: "user", content: [{ type: "text", text: "do the scoped work" }] },
+    { role: "assistant", content: [{ type: "text", text: "misconfirmed answer" }] },
+    { role: "user", content: [{ type: "text", text: "continue" }] },
+  ])
+  expect(modelReceiptBlocks(parts2)).toHaveLength(1)
+  expect(observationBlocks(parts2)).toEqual([])
+  expect(textTopology(parts2)).toEqual([
+    '[model] selection requested "adaptive"; resolved "adaptive" (exact); confirmed "swe-2-high" (misconfirmed)',
+    "misconfirmed answer",
+  ])
+})
 
 test("MH-48: confirmed effort emits one closed configuration receipt before the first thought or answer", async () => {
   const first = "Weighing the request. "

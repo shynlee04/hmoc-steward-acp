@@ -299,7 +299,6 @@ describe("VJ-6 cross-provider subagents, bridge defaults, and parent-model inher
         antigravity: {
           FAKE_ACP_CONFIG: configPath,
           FAKE_ACP_MODEL_THINKING: AGY_1_4_3_MODEL_THINKING,
-          FAKE_ACP_NATIVE_POLICY: "1",
           FAKE_ACP_INIT_CAPS: JSON.stringify({ loadSession: true, mcpCapabilities: { http: false } }),
           FAKE_ACP_BRIDGE_FIELDS: JSON.stringify({
             capability: "delegate",
@@ -383,7 +382,6 @@ describe("VJ-6 cross-provider subagents, bridge defaults, and parent-model inher
         antigravity: {
           FAKE_ACP_CONFIG: configPath,
           FAKE_ACP_MODEL_THINKING: AGY_1_4_3_MODEL_THINKING,
-          FAKE_ACP_NATIVE_POLICY: "1",
         },
       },
       subagent: async () => ({ content: "ok", output: { status: "completed", output: "ok" }, metadata: {} }),
@@ -410,7 +408,6 @@ describe("VJ-6 cross-provider subagents, bridge defaults, and parent-model inher
           antigravity: {
             FAKE_ACP_CONFIG: configPath,
             FAKE_ACP_MODEL_THINKING: AGY_1_4_3_MODEL_THINKING,
-            FAKE_ACP_NATIVE_POLICY: "1",
             FAKE_ACP_BRIDGE_FIELDS: JSON.stringify(bridgeTarget),
             FAKE_ACP_INIT_CAPS: JSON.stringify({ loadSession: true, mcpCapabilities: { http: false } }),
           },

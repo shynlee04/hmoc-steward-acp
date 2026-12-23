@@ -1,5 +1,6 @@
 import type { InputDisposition } from "../../core/native-binding"
-import { hostNoticeText, isDeliverableKind, type ConsumedRoleMarker, type ConsumedRow, type ConsumedStamp, type HistoryRow, type RoleDelivery } from "./wire-text"
+import { hostNoticeText, isForkNoticeRow } from "./synthetic-classify"
+import { isDeliverableKind, type ConsumedRoleMarker, type ConsumedRow, type ConsumedStamp, type HistoryRow, type RoleDelivery } from "./wire-text"
 
 export type { InputDisposition }
 import { roleInstructionBlock, roleMarkerDigest } from "./stamp"
@@ -43,8 +44,9 @@ const projectedNonInputIds = (
       .filter(
         (row) =>
           row.kind === "foreign-subagent" ||
-          ((row.kind === "user" || row.kind === "skill" || row.kind === "shell") &&
-            (nonDeliverable.has(row.id) || hostNoticeText(row.text))),
+          row.kind === "host-context" ||
+          (isDeliverableKind(row.kind) &&
+            (nonDeliverable.has(row.id) || hostNoticeText(row.text) || isForkNoticeRow({ id: row.id, text: row.text }))),
       )
       .map((row) => row.id),
   )
@@ -60,7 +62,8 @@ const isDeliverableHistoryRow = (
   isDeliverableKind(row.kind) &&
   row.text !== "" &&
   !nonDeliverableIds.has(row.id) &&
-  !hostNoticeText(row.text)
+  !hostNoticeText(row.text) &&
+  !isForkNoticeRow({ id: row.id, text: row.text })
 
 const hasUnansweredHistoryInput = (
   transcript: readonly NativeDeliveryRow[],
@@ -174,6 +177,7 @@ export const planDelivery = (input: {
   readonly prompt: readonly PromptRow[]
   readonly delivered: readonly string[]
   readonly dispositions?: Readonly<Record<string, InputDisposition>>
+  readonly replayableCancelledInputs?: readonly string[]
   readonly catchUp?: readonly string[]
   readonly roleDelivery?: RoleDelivery
   readonly operator?: { readonly text: string; readonly digest: string }
@@ -212,16 +216,66 @@ export const planDelivery = (input: {
     seen.add(row.id)
     fresh.push({ row, text: input.prompt[position]!.text })
   }
+  // ADR-21B: match pre-firstToken replayable cancelled inputs ONLY against live
+  // `stamp.rows` after `foldedDelivery` so compacted/folded rows never resurrect.
+  const deliveredSet = new Set(input.delivered)
+  const replayableSet = new Set(input.replayableCancelledInputs ?? [])
+  const replayedPending: { readonly row: ConsumedRow; readonly text: string }[] = []
+  const replayedTranscript: NativeDeliveryRow[] = []
+  const replayedIds: string[] = []
+  const hasNewerFrontier = folded.length > 0 || fresh.some((entry) => entry.text !== "")
+  if (replayableSet.size > 0) {
+    const matchedReplayable: { readonly row: ConsumedRow; readonly text: string }[] = []
+    for (const [index, row] of stamp.rows.entries()) {
+      const position = pairing.paired[index]!
+      if (
+        position === -1 ||
+        !isDeliverableKind(row.kind) ||
+        !replayableSet.has(row.id) ||
+        !deliveredSet.has(row.id) ||
+        catchUpIds.has(row.id)
+      ) {
+        continue
+      }
+      const rowText = input.prompt[position]!.text
+      if (rowText === "") continue
+      matchedReplayable.push({ row, text: rowText })
+    }
+    for (const [matchIndex, entry] of matchedReplayable.entries()) {
+      const { row, text: rowText } = entry
+      replayedIds.push(row.id)
+      const isLastReplayable = matchIndex === matchedReplayable.length - 1
+      if (row.kind === "synthetic" || (!hasNewerFrontier && isLastReplayable)) {
+        replayedPending.push(entry)
+      } else {
+        replayedTranscript.push({
+          id: row.id,
+          kind: row.kind,
+          text: `[cancelled before response] ${rowText}`,
+        })
+      }
+    }
+  }
   const digest = roleMarkerDigest(role)
   const roleChanged = input.roleDelivery?.digest !== digest
   const block = roleChanged && (role.system !== "" || role.updates.length > 0) ? roleInstructionBlock(role) : undefined
   const operator = input.operator !== undefined && input.operatorDelivery?.digest !== input.operator.digest ? input.operator : undefined
-  const pending: NativeDeliveryRow[] = [...folded.map(foldedRow), ...fresh.map((entry) => pendingRow(entry.row, entry.text))]
+  const transcript: NativeDeliveryRow[] = [...catchUpRows, ...replayedTranscript]
+  const pending: NativeDeliveryRow[] = [
+    ...folded.map(foldedRow),
+    ...replayedPending.map((entry) => pendingRow(entry.row, entry.text)),
+    ...fresh.map((entry) => pendingRow(entry.row, entry.text)),
+  ]
   const head = [
     ...(block === undefined ? [] : [block]),
     ...(operator === undefined ? [] : [operator.text]),
   ]
-  const deliversInputs = folded.length > 0 || fresh.some((entry) => entry.text !== "") || catchUpRows.some((row) => row.text !== "")
+  const deliversInputs =
+    folded.length > 0 ||
+    replayedPending.length > 0 ||
+    replayedTranscript.length > 0 ||
+    fresh.some((entry) => entry.text !== "") ||
+    catchUpRows.some((row) => row.text !== "")
   const continuations = (input.bridge?.results ?? []).filter(
     (carrier) =>
       input.bridge !== undefined && input.bridge.owned(carrier.toolName) && input.bridge.pending(carrier.callId),
@@ -238,10 +292,13 @@ export const planDelivery = (input: {
   const excluded = nonDeliverableIdsOf(stamp)
   const latest = fresh.length > 0
     ? fresh[fresh.length - 1]!.row.id
-    : [...catchUpRows].reverse().find((row) => isDeliverableHistoryRow(row, excluded))?.id
+    : replayedPending.length > 0
+      ? replayedPending[replayedPending.length - 1]!.row.id
+      : [...transcript].reverse().find((row) => isDeliverableHistoryRow(row, excluded))?.id
   const budgeted = applySeedBudget({
     head,
-    transcript: catchUpRows,
+    ...(pairing.goalReminder === undefined ? {} : { goalReminder: pairing.goalReminder }),
+    transcript,
     pending,
     ...(latest === undefined ? {} : { latest }),
     tail: continuations.map(bridgeResultBlock),
@@ -250,10 +307,17 @@ export const planDelivery = (input: {
     ...(input.seedBound === undefined ? { allowMarkerOmit: true } : {}),
     maxChars: resolveSeedCharBudget(input.seedBound),
   })
+  const consumedInputs = [...new Set([
+    ...input.delivered,
+    ...folded.map((entry) => entry.id),
+    ...replayedIds,
+    ...fresh.map((entry) => entry.row.id),
+  ])]
   return {
     kind: "deliver",
     text: budgeted.text,
-    consumedInputs: [...input.delivered, ...folded.map((entry) => entry.id), ...fresh.map((entry) => entry.row.id)],
+    consumedInputs,
+    ...(replayedIds.length === 0 ? {} : { replayedInputs: replayedIds }),
     roleDelivery: { agent: role.agent, digest },
     ...(divergence.kind !== "classified" || divergence.catchUpIds.length === 0 ? {} : { catchUpRows: divergence.catchUpIds }),
     ...(divergence.kind !== "classified" || divergence.latestBarrierId === undefined ? {} : { latestBarrierId: divergence.latestBarrierId }),
@@ -271,6 +335,7 @@ export const planSeed = (input: {
   readonly prompt: readonly PromptRow[]
   readonly priorCursor: readonly string[]
   readonly dispositions?: Readonly<Record<string, InputDisposition>>
+  readonly replayableCancelledInputs?: readonly string[]
   readonly requireHistory?: boolean
   readonly operator?: { readonly text: string; readonly digest: string }
   readonly roleDeliveredViaSessionMeta?: boolean
@@ -311,10 +376,13 @@ export const planSeed = (input: {
     }
     if (isDeliverableKind(row.kind)) wireById.set(row.id, input.prompt[position]!.text)
   }
+  const priorSet = new Set(input.priorCursor)
+  const replayableSet = new Set(input.replayableCancelledInputs ?? [])
+  const effectivePriorSet = new Set([...priorSet].filter((id) => !replayableSet.has(id)))
   const historyIds = new Set<string>(history.map((row) => row.id))
-  const owed = new Set<string>([...input.priorCursor, ...historyIds])
-  const folded = foldedDelivery(stamp, owed)
+  const folded = foldedDelivery(stamp, new Set<string>([...priorSet, ...historyIds]))
   if (!Array.isArray(folded)) return folded
+  const owed = new Set<string>([...effectivePriorSet, ...historyIds])
   const fresh: { readonly row: ConsumedRow; readonly text: string }[] = []
   for (const [index, row] of stamp.rows.entries()) {
     const position = pairing.paired[index]!
@@ -322,6 +390,11 @@ export const planSeed = (input: {
     owed.add(row.id)
     fresh.push({ row, text: input.prompt[position]!.text })
   }
+  const replayedIds = replayableSet.size === 0
+    ? []
+    : stamp.rows
+        .filter((row, index) => pairing.paired[index] !== -1 && isDeliverableKind(row.kind) && replayableSet.has(row.id) && priorSet.has(row.id))
+        .map((row) => row.id)
   const digest = roleMarkerDigest(role)
   const block = !input.roleDeliveredViaSessionMeta && (role.system !== "" || role.updates.length > 0)
     ? roleInstructionBlock(role)
@@ -334,19 +407,18 @@ export const planSeed = (input: {
     ...(block === undefined ? [] : [block]),
     ...(input.operator === undefined ? [] : [input.operator.text]),
   ]
-  const priorSet = new Set(input.priorCursor)
   const excluded = nonDeliverableIdsOf(stamp)
   const hasPendingInputs = folded.length > 0 || fresh.some((entry) => entry.text !== "")
   if (
     !hasPendingInputs &&
-    !hasUnansweredHistoryInput(transcript, priorSet, excluded) &&
+    !hasUnansweredHistoryInput(transcript, effectivePriorSet, excluded) &&
     hasTrailingForeignNotice(stamp.rows, pairing.paired)
   ) {
     return { kind: "idle", reason: "foreign-subagent-notice" }
   }
   const deliversInputs =
     hasPendingInputs ||
-    transcript.some((row) => isDeliverableHistoryRow(row, excluded) && !priorSet.has(row.id))
+    transcript.some((row) => isDeliverableHistoryRow(row, excluded) && !effectivePriorSet.has(row.id))
   if (head.length === 0 && !deliversInputs) {
     return { kind: "idle", reason: "empty-prompt" }
   }
@@ -362,6 +434,7 @@ export const planSeed = (input: {
   }
   const budgeted = applySeedBudget({
     head,
+    ...(pairing.goalReminder === undefined ? {} : { goalReminder: pairing.goalReminder }),
     transcript,
     pending,
     ...(latest === undefined ? {} : { latest }),
@@ -373,6 +446,7 @@ export const planSeed = (input: {
     kind: "deliver",
     text: budgeted.text,
     consumedInputs,
+    ...(replayedIds.length === 0 ? {} : { replayedInputs: replayedIds }),
     roleDelivery: { agent: role.agent, digest },
     ...(pairing.baselineDiverged ? { baselineDiverged: true } : {}),
     ...(input.operator === undefined ? {} : { operatorDelivery: Object.freeze({ digest: input.operator.digest }) }),

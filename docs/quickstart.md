@@ -6,7 +6,7 @@ This tutorial takes you from an OpenCode V2 installation to your first turn with
 
 ## 1. Check prerequisites per Harness
 
-You need OpenCode V2 on `PATH` (or `~/.opencode/bin/opencode`) matching the `@opencode/plugin` peer range `>=2.1.4 <3` (baseline `2.5.1`). OpenCode V1 hosts cannot load this plugin. Run `npx hmoc-steward-acp --check` to inspect OpenCode V2 and your available Harness executables without writing any configuration files, or `npx hmoc-steward-acp --diagnostics` for a redacted environment summary.
+You need OpenCode V2 on `PATH` (or `~/.opencode/bin/opencode`) matching the `@opencode/plugin` peer range `>=2.1.4 <3` (tested baseline `2.6.7`; the Psychoscript Desktop/Web GUI plugin requires OpenCode `>= 2.6.0`). OpenCode V1 hosts cannot load this plugin. Run `npx hmoc-steward-acp --check` to inspect OpenCode V2 and your available Harness executables without writing any configuration files, or `npx hmoc-steward-acp --diagnostics` for a redacted environment summary.
 
 You can use any subset of the five active Harnesses across macOS, Linux, WSL, and Windows:
 
@@ -14,9 +14,9 @@ You can use any subset of the five active Harnesses across macOS, Linux, WSL, an
 |---|---|---|---|
 | **Devin** | `devin` | `harnesses.devin.bin`, `DEVIN_BIN`, then `devin` on `PATH` or standard install locations (`devin acp`) | `devin auth login` or harness-scoped `WINDSURF_API_KEY` |
 | **Antigravity** | `antigravity` | `AGY_ACP_BIN`, `harnesses.antigravity.bin`, `agy` on `PATH` or standard home locations (`agy acp`), then verified managed `agy_acp_server.par` (macOS) or `agy_acp_server.exe` (Windows) `1.4.3` fallback when `agy` is absent (on Linux, automatic managed fallback is omitted; install `agy` or set `AGY_ACP_BIN` / `harnesses.antigravity.bin`) | Antigravity CLI login, ACP `authenticate`, `/connect`, or `GEMINI_API_KEY` |
-| **Claude Agent ACP** | `claude-acp` | `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `harnesses["claude-acp"].bin`, `claude-agent-acp` on `PATH` or `~/.local/bin/claude-agent-acp`, or pinned `npx -y @agentclientprotocol/claude-agent-acp@0.117.1` | `claude auth login` or harness-scoped `ANTHROPIC_API_KEY` |
+| **Claude Agent ACP** | `claude-acp` | `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `harnesses["claude-acp"].bin`, `claude-agent-acp` on `PATH` or `~/.local/bin/claude-agent-acp`, or pinned `npx -y @agentclientprotocol/claude-agent-acp@0.118.1` | `claude auth login` or harness-scoped `ANTHROPIC_API_KEY` |
 | **Cursor / Grok Build** | `cursor` | `CURSOR_AGENT_BIN` / `GROK_AGENT_BIN`, `harnesses.cursor.bin` (aliases `harnesses["grok-build"]`, `harnesses.grok`), then verified local `cursor-agent`, `agent`, `grok`, or `~/.grok/bin/agent-host` launched in ACP mode (`2026.12.10` / unified Grok Build, no unverified auto-download) | `grok login`, `cursor-agent login`, or harness-scoped `XAI_API_KEY` / `CURSOR_API_KEY` |
-| **GitHub Copilot** | `github-copilot-acp` | `COPILOT_ACP_BIN`, `harnesses["github-copilot"].bin`, then local `copilot --acp` or pinned `npx` (`@github/copilot@1.0.125`, or `@github/copilot-language-server@1.580.1` with `runtimeVariant: "language-server"`) | GitHub Copilot OAuth or harness-scoped `COPILOT_GITHUB_TOKEN` / `GITHUB_TOKEN` |
+| **GitHub Copilot** | `github-copilot-acp` | `COPILOT_ACP_BIN`, `harnesses["github-copilot"].bin`, then local `copilot --acp` or pinned `npx` (`@github/copilot@1.0.129`, or `@github/copilot-language-server@1.582.0` with `runtimeVariant: "language-server"`) | GitHub Copilot OAuth or harness-scoped `COPILOT_GITHUB_TOKEN` / `GITHUB_TOKEN` |
 
 Three rules govern executable detection:
 
@@ -24,12 +24,14 @@ Three rules govern executable detection:
 - On macOS and Windows, `agy acp` is preferred over the managed `1.4.3` `agy_acp_server.{par,exe}` fallback when `agy` is present.
 - Explicit binary overrides must point to an executable file; if an explicit override cannot resolve, the plugin stops with an error instead of silently falling back.
 
+> **Built-in `google-ai-plan` vs Steward `antigravity/*`:** If you have an eligible Google AI Ultra plan, only need Gemini models, and accept Google's [Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services), you can use OpenCode's native `google-ai-plan` pilot without installing a plugin (see [OpenCode Providers](https://opencode.ai/docs/providers/#google)). Use Steward's `antigravity/*` when you want to run through your local Antigravity CLI or ACP server and use the models it advertises; consumer Antigravity CLI accounts allow Interactions data collection unless opted out in settings, while business, Workspace, and GCP terms differ. See [Google AI Ultra vs Antigravity](./support.md#google-ai-ultra-vs-antigravity) for full details and primary links.
+
 ## 2. Install hmoc-steward-acp
 
-Documentation for `0.8.1`. Install the plugin globally through OpenCode:
+Documentation for `0.9.0`. Install the plugin globally through OpenCode:
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.8.1
+opencode plugin add hmoc-steward-acp@0.9.0
 ```
 
 Alternatively, run the shipped installer to check OpenCode V2 and Harness availability and wire `opencode.json` automatically:
@@ -42,7 +44,7 @@ npx hmoc-steward-acp --diagnostics   # redacted diagnostic report (add --json fo
 npx hmoc-steward-acp --force         # wire opencode.json even if no Harness CLI is installed yet
 ```
 
-For manual project-only installation, add `"hmoc-steward-acp@0.8.1"` to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older package entry instead of adding a duplicate.
+For manual project-only installation, add `"hmoc-steward-acp@0.9.0"` to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older package entry instead of adding a duplicate.
 
 ## 3. Run first turns with free opencode/big-pickle
 
@@ -58,7 +60,7 @@ At plugin load, before your first prompt, `hmoc-steward-acp` runs a bounded star
 1. Open the model picker in the OpenCode TUI or Desktop GUI.
 2. Select `devin`, `antigravity`, `claude-acp`, `cursor`, or `github-copilot-acp`, then pick a model (for example `devin/swe-2-high`, `antigravity/<model>`, `claude-acp/<model>`, `cursor/<model>`, or `github-copilot-acp/<model>`).
 3. When a model advertises effort choices, pick a variant such as `devin/swe-2-high#max`.
-4. To leave the concrete model choice to the foreign session, pick `nd-delegate` (the **Foreign-default route**). When an authenticated Free account—such as Free GitHub Copilot `1.0.125`—opens a valid session without listing explicit models, `nd-delegate` displays as **"Auto / Account default"**.
+4. To leave the concrete model choice to the foreign session when no live catalog is cached, pick `nd-delegate` (the **Foreign-default route**; when concrete models are discovered, `nd-delegate` is deprecated from pickers while remaining resolvable for explicit refs). When an authenticated Free account—such as Free GitHub Copilot `1.0.129`—opens a valid session without listing explicit models, `nd-delegate` stays active as **"Auto / Account default"**.
 
 Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip startup discovery for one process.
 
@@ -108,8 +110,9 @@ When a Harness binary sits outside `PATH`, or when you want to adjust callback b
 - `harnesses.<id>.bin` sets an explicit executable path or command.
 - `harnesses.<id>.bridge` accepts `boolean | "same-provider" | "same-provider-auto"` (default `true`, enabling cross-provider `subagent` callbacks).
 - `harnesses.<id>.runtimeVariant` selects `"cli"` or `"language-server"` for `github-copilot`.
+- Top-level `granularDenyPolicy` accepts `"explicit-only"` (default: plain rejections do not auto-persist) or `"persist-plain-reject"`. Declarative `opencode.json(c)` options take per-field precedence over UI-saved overrides.
 
-You can also inspect and edit overrides, accounts, and environment variables interactively through `/acp-harnesses` in the TUI or **Settings** > **ACP Harnesses** in the Desktop GUI. Inside `harnesses.<id>`, `bin`, `bridge`, and `runtimeVariant` are active options; `harnesses.claude` (maps to `harnesses["claude-acp"]`), `harnesses["grok-build"]`, and `harnesses.grok` (map to `harnesses.cursor`) emit a deprecation warning and map to their canonical IDs, `models` and unknown future keys log a warning and are ignored, and known credential-shaped keys alongside retired keys (such as permission-bypass or model/thinking keys) refuse plugin load by name.
+You can also inspect and edit overrides, accounts, and environment variables interactively through `/acp-harnesses` in the TUI or **Settings** > **ACP Harnesses** in the Desktop GUI (requires OpenCode `>= 2.6.0`). Inside `harnesses.<id>`, `bin`, `bridge`, and `runtimeVariant` are active options; `harnesses.claude` (maps to `harnesses["claude-acp"]`), `harnesses["grok-build"]`, and `harnesses.grok` (map to `harnesses.cursor`) emit a deprecation warning and map to their canonical IDs, `models` and unknown future keys log a warning and are ignored, and known credential-shaped keys alongside retired keys (such as permission-bypass or model/thinking keys) refuse plugin load by name.
 
 ## 7. Related guides
 

@@ -6,6 +6,7 @@ import { catalogEvidenceKey, parseCatalogEvidence } from "../acp-session-core"
 import {
   catalogEvidenceRowInScope,
   catalogMembershipExpectation,
+  freshestCatalogFacetEvidence,
   isCompleteCatalogObservationRow,
   normalizeWorkspaceIdentity,
 } from "../core/catalog-evidence"
@@ -130,7 +131,7 @@ export interface StewardProviderRpcDeps {
   readonly storage: { readonly get: (key: string) => Promise<unknown> }
   readonly acpBinary: Record<string, AcpBinaryProvenance>
   readonly resolveBinaryFor: (profile: HarnessProfile, explicitBin: string | null | undefined) => AcpBinaryProvenance
-  readonly resolveDetectedFor: (profile: HarnessProfile) => string | null
+  readonly resolveDetectedFor: (profile: HarnessProfile, runtimeVariant?: HarnessRuntimeVariant) => string | null
   readonly resolveBridgeFor: (profile: HarnessProfile, override?: ProviderBridgeMode) => ProviderBridgeMode
   readonly resolveRuntimeVariantFor?: (profile: HarnessProfile, override?: HarnessRuntimeVariant) => HarnessRuntimeVariant | undefined
   readonly onCatalogInvalidate: (harnessId: string, reason?: "environment") => Promise<void>
@@ -141,6 +142,48 @@ export interface StewardProviderRpcDeps {
   readonly launchEnv?: NodeJS.ProcessEnv
   readonly updatePort?: UpdatePort
   readonly granularDenyStore?: GranularDenyStore
+}
+
+export const hasLiveCatalogAuth = async (input: {
+  readonly storage: { readonly get: (key: string) => Promise<unknown> }
+  readonly osEnv: CrossOsEnv
+  readonly harnessId: string
+  readonly acpBinary: AcpBinaryProvenance | undefined
+  readonly authEpoch: number
+  readonly accountId?: string
+}): Promise<boolean> => {
+  const expectedPath = input.acpBinary?.path ?? null
+  if (expectedPath === null) return false
+  const raw = await input.storage.get(catalogEvidenceKey(input.harnessId)).catch(() => undefined)
+  const parsed = parseCatalogEvidence(raw)
+  if (parsed === undefined) return false
+  // Provider-catalog lens (same as post-auth promotion and catalog
+  // publication): live rows from any workspace prove auth here, not
+  // just rows stamped to this exact cwd.
+  const expectedScope = catalogMembershipExpectation({
+    kind: "provider-catalog",
+    harness: input.harnessId,
+    acpBinary: {
+      path: expectedPath,
+      version: input.acpBinary?.version ?? null,
+      ...(input.acpBinary?.identity === undefined ? {} : { identity: input.acpBinary.identity }),
+      ...(input.acpBinary?.package === undefined ? {} : { package: input.acpBinary.package }),
+    },
+    authEpoch: input.authEpoch,
+    accountId: input.accountId ?? "default",
+  })
+  const normalizeCwd = (dir: string): string => normalizeWorkspaceIdentity(dir, input.osEnv.platform)
+  const scopedUpdates = parsed.updates.filter((obs) =>
+    catalogEvidenceRowInScope(obs, expectedScope, normalizeCwd))
+  const latestComplete = scopedUpdates.findLast(isCompleteCatalogObservationRow)
+  if (latestComplete === undefined) return false
+  const freshest = freshestCatalogFacetEvidence(scopedUpdates)
+  if (freshest.sessionAuthVerified !== undefined) return freshest.sessionAuthVerified
+  return (
+    (latestComplete.model?.choices.length ?? 0) > 0 ||
+    latestComplete.model?.current !== undefined ||
+    (latestComplete.vendorCatalog?.availableModelIds.length ?? 0) > 0
+  )
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -384,12 +427,23 @@ export const registerStewardProviderRpc = async (
     }
   }
 
+  const sameNormalizedPath = (a: string | null | undefined, b: string | null | undefined): boolean =>
+    a !== null && a !== undefined && b !== null && b !== undefined &&
+    normalizeWorkspaceIdentity(a, osEnv.platform) === normalizeWorkspaceIdentity(b, osEnv.platform)
+
   const resolveEffectiveVersion = async (
     profile: HarnessProfile,
     effectiveBinPath: string | null,
     isPackageRunnerFallback: boolean,
   ): Promise<string | null> => {
-    const known = deps.acpBinary[profile.id]?.version ?? null
+    const provenance = deps.acpBinary[profile.id]
+    const known =
+      effectiveBinPath !== null &&
+      provenance !== undefined &&
+      provenance.version !== null &&
+      sameNormalizedPath(provenance.path, effectiveBinPath)
+        ? provenance.version
+        : null
     if (known !== null) return known
     if (effectiveBinPath === null || isPackageRunnerFallback) return null
     const cached = probedVersionCache.get(effectiveBinPath)
@@ -397,47 +451,6 @@ export const registerStewardProviderRpc = async (
     const detected = await probeBinaryVersionOnce(effectiveBinPath, osEnv, launchEnv, profile.dialect)
     probedVersionCache.set(effectiveBinPath, detected)
     return detected
-  }
-
-  const hasLiveCatalogAuth = async (input: {
-    readonly harnessId: string
-    readonly acpBinary: AcpBinaryProvenance | undefined
-    readonly authEpoch: number
-    readonly accountId?: string
-  }): Promise<boolean> => {
-    const expectedPath = input.acpBinary?.path ?? null
-    if (expectedPath === null) return false
-    const raw = await deps.storage.get(catalogEvidenceKey(input.harnessId)).catch(() => undefined)
-    const parsed = parseCatalogEvidence(raw)
-    if (parsed === undefined) return false
-    // Provider-catalog lens (same as post-auth promotion and catalog
-    // publication): live rows from any workspace prove auth here, not
-    // just rows stamped to this exact cwd.
-    const expectedScope = catalogMembershipExpectation({
-      kind: "provider-catalog",
-      harness: input.harnessId,
-      acpBinary: {
-        path: expectedPath,
-        version: input.acpBinary?.version ?? null,
-        ...(input.acpBinary?.identity === undefined ? {} : { identity: input.acpBinary.identity }),
-        ...(input.acpBinary?.package === undefined ? {} : { package: input.acpBinary.package }),
-      },
-      authEpoch: input.authEpoch,
-      accountId: input.accountId ?? "default",
-    })
-    const normalizeCwd = (dir: string): string => normalizeWorkspaceIdentity(dir, osEnv.platform)
-    for (let i = parsed.updates.length - 1; i >= 0; i -= 1) {
-      const obs = parsed.updates[i]!
-      if (!isCompleteCatalogObservationRow(obs)) continue
-      if (!catalogEvidenceRowInScope(obs, expectedScope, normalizeCwd)) continue
-      return (
-        (obs.model?.choices.length ?? 0) > 0 ||
-        obs.model?.current !== undefined ||
-        (obs.vendorCatalog?.availableModelIds.length ?? 0) > 0 ||
-        obs.sessionAuthVerified === true
-      )
-    }
-    return false
   }
 
   const emitChanged = async (
@@ -465,7 +478,8 @@ export const registerStewardProviderRpc = async (
   }
 
   const buildBuiltinSummary = async (scope: ProviderScope, profile: HarnessProfile): Promise<ProviderSummaryView> => {
-    const override = await deps.settingsStore.getEffectiveOverride(scope, profile.id)
+    const detail = await deps.settingsStore.getEffectiveOverrideDetail(scope, profile.id)
+    const override = detail.override
     const authDoc = await readAuthState(deps.storage, profile.id).catch(() => undefined)
     const accounts: ProviderAccountView[] = (authDoc?.accounts ?? []).map((entry) => ({
       accountId: entry.accountId,
@@ -475,11 +489,33 @@ export const registerStewardProviderRpc = async (
       recordedAt: entry.recordedAt,
       ...(entry.authStatus === undefined ? {} : { authStatus: entry.authStatus }),
     }))
-    const binaryPath = override.binaryPath ?? null
-    const detectedBinaryPath = deps.resolveDetectedFor(profile)
-    const effectiveBinPath = binaryPath ?? deps.acpBinary[profile.id]?.path ?? detectedBinaryPath
+    const binaryPath = detail.sources.binaryPath === "project-kv" || detail.sources.binaryPath === "global-kv"
+      ? override.binaryPath ?? null
+      : null
+    const declarativeBinaryPath = detail.sources.binaryPath === "declarative"
+      ? override.binaryPath ?? null
+      : null
+    const runtimeVariant = deps.resolveRuntimeVariantFor?.(profile, override.runtimeVariant)
+      ?? override.runtimeVariant
+      ?? defaultRuntimeVariantFor(profile.id)
+    const isActiveScope =
+      scope.kind === "project" &&
+      normalizeWorkspaceIdentity(scope.directory, osEnv.platform) === normalizeWorkspaceIdentity(deps.cwd, osEnv.platform)
+    const detectedBinaryPath = deps.resolveDetectedFor(profile, runtimeVariant)
+    const activeAcpPath = deps.acpBinary[profile.id]?.path ?? null
+    const effectiveBinPath = isActiveScope
+      ? (binaryPath ?? declarativeBinaryPath ?? activeAcpPath ?? detectedBinaryPath)
+      : (binaryPath ?? detectedBinaryPath)
+    const isPackageRunnerFallback =
+      isActiveScope &&
+      binaryPath === null &&
+      declarativeBinaryPath === null &&
+      sameNormalizedPath(effectiveBinPath, activeAcpPath) &&
+      deps.acpBinary[profile.id]?.packageRunnerFallback === true
     const catalogAuthenticated = authDoc === undefined && effectiveBinPath !== null
       ? await hasLiveCatalogAuth({
+          storage: deps.storage,
+          osEnv,
           harnessId: profile.id,
           acpBinary: deps.acpBinary[profile.id],
           authEpoch: deps.resolveAuthEpoch?.(profile.id) ?? 0,
@@ -494,11 +530,7 @@ export const registerStewardProviderRpc = async (
           : catalogAuthenticated
             ? "external"
             : "unknown"
-    const version = await resolveEffectiveVersion(
-      profile,
-      effectiveBinPath,
-      binaryPath === null && deps.acpBinary[profile.id]?.packageRunnerFallback === true,
-    )
+    const version = await resolveEffectiveVersion(profile, effectiveBinPath, isPackageRunnerFallback)
     const env = await deps.settingsStore.listEnvViews(scope, profile.id)
     const rawDiscovery = await deps.storage.get(catalogDiscoveryKey(profile.id)).catch(() => undefined)
     const parsedDiscovery = parseCatalogDiscoveryReceipt(rawDiscovery)
@@ -511,11 +543,7 @@ export const registerStewardProviderRpc = async (
           ...(parsedDiscovery.observedAt === undefined ? {} : { observedAt: parsedDiscovery.observedAt }),
           ...(discoveryDetail === undefined ? {} : { detail: discoveryDetail }),
         }
-    const runtimeVariant = deps.resolveRuntimeVariantFor?.(profile, override.runtimeVariant)
-      ?? override.runtimeVariant
-      ?? defaultRuntimeVariantFor(profile.id)
-    const cleanDisplayName =
-      profile.copy.providerName.replace(/\s*\(native delegation\)\s*$/i, "").trim() || profile.dialect.displayName
+    const cleanDisplayName = profile.copy.providerName.trim() || profile.dialect.displayName
     return {
       harnessId: profile.id,
       providerId: profile.provider,
@@ -523,8 +551,10 @@ export const registerStewardProviderRpc = async (
       version,
       enabled: override.enabled ?? true,
       binaryPath,
+      ...(declarativeBinaryPath === null ? {} : { declarativeBinaryPath }),
       detectedBinaryPath,
       bridgeMode: deps.resolveBridgeFor(profile, override.bridgeMode),
+      configSources: detail.sources,
       authKind: authKindForHarness(profile.id, profile.pluginSignIn),
       authStatus,
       accounts,
@@ -542,7 +572,8 @@ export const registerStewardProviderRpc = async (
     scope: ProviderScope,
     custom: CustomProviderRecord,
   ): Promise<ProviderSummaryView> => {
-    const override = await deps.settingsStore.getEffectiveOverride(scope, custom.harnessId)
+    const detail = await deps.settingsStore.getEffectiveOverrideDetail(scope, custom.harnessId)
+    const override = detail.override
     const env = await deps.settingsStore.listEnvViews(scope, custom.harnessId)
     return {
       harnessId: custom.harnessId,
@@ -553,6 +584,7 @@ export const registerStewardProviderRpc = async (
       binaryPath: override.binaryPath ?? (custom.source === "local" ? custom.agentIdOrCommand : null),
       detectedBinaryPath: null,
       bridgeMode: override.bridgeMode ?? true,
+      configSources: detail.sources,
       authKind: "external",
       authStatus: "unknown",
       accounts: [],

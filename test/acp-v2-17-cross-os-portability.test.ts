@@ -333,14 +333,14 @@ describe("ACP-V2-17 Slice 1: Windows .ps1 shims, windowsHide, taskkill race, Win
       runId: "run-win-store",
       report: () => {},
     })
-    expect(winOwnership.storeDir).toBe("C:\\Users\\dev\\.local\\share\\opencode\\hivemind-steward-oc-devin\\owned-processes")
+    expect(winOwnership.storeDir).toBe("C:\\Users\\dev\\.local\\share\\opencode\\hmoc-steward-acp\\owned-processes")
 
     const linuxOwnership = createProcessOwnership({
       ctx: ctxFor("linux-arm64", { HOME: "/home/dev" }),
       runId: "run-linux-store",
       report: () => {},
     })
-    expect(linuxOwnership.storeDir).toBe("/home/dev/.local/share/opencode/hivemind-steward-oc-devin/owned-processes")
+    expect(linuxOwnership.storeDir).toBe("/home/dev/.local/share/opencode/hmoc-steward-acp/owned-processes")
   }, BASELINE_TIMEOUT_MS)
 
   test("defaultVersionRunner passes windowsHide: true on child spawns", () => {
@@ -697,10 +697,13 @@ describe("ACP-V2-17 Slice 3: Installer portability (bin/hmoc-steward-acp.mjs)", 
     expect(aliasCheck.stdout).toContain(`cursor ${altBin}`)
   }, 15_000)
 
-  test("atomicConfigWrite uses atomicRenameWithRetry rather than raw renameSync", () => {
+  test("installer config writes use atomicRenameWithRetry via the shared helper rather than raw renameSync", () => {
     const src = readFileSync(INSTALLER_PATH, "utf8")
-    expect(src).toContain("atomicRenameWithRetry(")
+    const scope = readFileSync(join(REPO_ROOT, "src", "installer-config-scope.mjs"), "utf8")
+    expect(src).toContain("writeInstallerConfigAtomically(")
+    expect(scope).toContain("atomicRenameWithRetry(")
     expect(src).not.toMatch(/\brenameSync\b/)
+    expect(scope).not.toMatch(/\brenameSync\b/)
   }, BASELINE_TIMEOUT_MS)
 })
 

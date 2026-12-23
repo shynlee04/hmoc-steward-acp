@@ -1,4 +1,5 @@
-import type { ConfigOption, LoadSessionResult } from "../../acp"
+import { configFrameOrder, type ConfigOption, type LoadSessionResult, type SessionUpdate } from "../../acp"
+import { takeCatalogUpdates } from "../../acp-frames"
 import { type ForeignSessionCatalog, learnSessionCatalog, findCatalogFacet, mergeConfigOptionsIntoCatalog } from "../../acp-session-core"
 import { foreignClaimFromCatalog, type ContinuationDriftVerdict } from "../../continuation-provenance"
 import { journal } from "./journal"
@@ -39,11 +40,19 @@ export type ModeObservationSource =
 export interface ModeProvenance {
   readonly source: ModeObservationSource
   readonly observation: number
+  readonly frameOrder?: number
   readonly acknowledged?: "session/set_mode"
   readonly acknowledgedMode?: string
 }
 
 export const emptySessionCatalog = (): ForeignSessionCatalog => ({ rawConfigOptions: [], otherOptions: new Map() })
+
+// A mode-only change preserves the permission choices, not the previous mode's selected value.
+export const invalidatePermissionValue = (catalog: ForeignSessionCatalog): ForeignSessionCatalog => {
+  if (catalog.permissions?.currentValue === undefined) return catalog
+  const { currentValue: _previous, ...permissions } = catalog.permissions
+  return { ...catalog, permissions }
+}
 
 const noteForeignCurrent = (
   runtime: ProviderRuntime,
@@ -66,8 +75,12 @@ export const noteModeObservation = (
   source: ModeObservationSource,
   accountId?: string,
   scoped = accountId !== undefined,
+  frameOrder?: number,
 ): void => {
-  mapSet(runtime.modeProvenance, foreignSessionID, { source, observation: ++runtime.modeObservationSeq }, accountId, scoped)
+  mapSet(runtime.modeProvenance, foreignSessionID, {
+    source, observation: ++runtime.modeObservationSeq,
+    ...(frameOrder === undefined ? {} : { frameOrder }),
+  }, accountId, scoped)
 }
 
 // Catalog state and its provenance are one attachment's evidence — they
@@ -151,6 +164,10 @@ const mergeSessionEvidence = (
         ? { ...learned.mode, currentModeId: previous.mode.currentModeId }
         : learned.mode
   const vendorCatalog = learned.vendorCatalog ?? previous.vendorCatalog
+  const priorMode = previous.mode?.currentModeId
+  const inherited = silentOptions && priorMode !== undefined && mode?.currentModeId !== priorMode
+    ? invalidatePermissionValue(previous)
+    : previous
   return {
     rawConfigOptions: result.configOptions ?? previous.rawConfigOptions,
     ...(learned.rawModes === undefined
@@ -163,6 +180,9 @@ const mergeSessionEvidence = (
     ...(learned.thinking === undefined
       ? silentOptions && previous.thinking !== undefined ? { thinking: previous.thinking } : {}
       : { thinking: learned.thinking }),
+    ...(learned.permissions === undefined
+      ? silentOptions && inherited.permissions !== undefined ? { permissions: inherited.permissions } : {}
+      : { permissions: learned.permissions }),
     ...(vendorCatalog === undefined ? {} : { vendorCatalog }),
     otherOptions: silentOptions ? previous.otherOptions : learned.otherOptions,
   }
@@ -180,6 +200,7 @@ export const learnSession = (
   accountId?: string,
   scoped = accountId !== undefined,
 ): ForeignSessionCatalog => {
+  const updates = takeCatalogUpdates(result)
   const previous = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)
   const learned = learnSessionCatalog(
     { configOptions: result.configOptions, modes: result.modes, vendorCatalog: result.vendorCatalog },
@@ -195,14 +216,41 @@ export const learnSession = (
     // tagged observation either — provenance has nothing left to describe.
     mapDelete(runtime.modeProvenance, foreignSessionID, accountId, scoped)
   }
-  return merged
+  for (const update of updates) learnCatalogUpdate(runtime, foreignSessionID, update, accountId, scoped)
+  return mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped) ?? merged
 }
 
-// A `config_option_update` frame is a complete carrier like every other
-// `configOptions` list per ACP v1 ("the full set of configuration options
-// and their current values"): the frame replaces the catalog — facets it
-// omits were removed on the wire and drop out; independent `modes`
-// evidence survives. A frame without a list carries nothing to learn.
+// Each ACP v1 options list replaces every option-derived facet. A permissions-only
+// response cannot roll a newer current_mode_update back to the session/new snapshot.
+const learnOptions = (
+  runtime: ProviderRuntime,
+  foreignSessionID: string,
+  configOptions: readonly ConfigOption[],
+  source: "config_option_update" | "session/set_config_option",
+  accountId: string | undefined,
+  scoped: boolean,
+): void => {
+  const previous = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped) ?? emptySessionCatalog()
+  const learned = mergeConfigOptionsIntoCatalog(previous, configOptions, runtime.options.profile)
+  const currentModeId = previous.mode?.currentModeId
+  const observed = mapGet(runtime.modeProvenance, foreignSessionID, accountId, scoped)
+  const independent = learned.mode?.source === "modes" || observed?.source === "current_mode_update"
+  const merged: ForeignSessionCatalog = independent && learned.mode?.optionId === undefined && currentModeId !== undefined
+    ? { ...learned, mode: {
+        source: learned.mode?.source ?? "configOptions",
+        availableModeIds: learned.mode?.availableModeIds ?? [],
+        currentModeId,
+      } }
+    : learned
+  mapSet(runtime.sessionCatalogs, foreignSessionID, merged, accountId, scoped)
+  noteForeignCurrent(runtime, foreignSessionID, merged, accountId, scoped)
+  if (merged.mode?.optionId !== undefined) {
+    noteModeObservation(runtime, foreignSessionID, source, accountId, scoped)
+  } else if (merged.mode === undefined) {
+    mapDelete(runtime.modeProvenance, foreignSessionID, accountId, scoped)
+  }
+}
+
 export const learnConfigUpdate = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
@@ -210,52 +258,46 @@ export const learnConfigUpdate = (
   accountId?: string,
   scoped = accountId !== undefined,
 ): void => {
-  if (configOptions === undefined) return
-  const merged = mergeConfigOptionsIntoCatalog(
-    mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped) ?? emptySessionCatalog(),
-    configOptions,
-    runtime.options.profile,
-  )
-  mapSet(runtime.sessionCatalogs, foreignSessionID, merged, accountId, scoped)
-  noteForeignCurrent(runtime, foreignSessionID, merged, accountId, scoped)
-  if (findCatalogFacet(configOptions, "mode", runtime.options.profile) !== undefined) {
-    noteModeObservation(runtime, foreignSessionID, "config_option_update", accountId, scoped)
-  } else if (merged.mode === undefined) {
-    // The complete frame retired every mode source — the provenance
-    // record (and any ack riding it) has nothing left to describe.
-    mapDelete(runtime.modeProvenance, foreignSessionID, accountId, scoped)
-  }
-  // A surviving independent `modes` catalog keeps its own provenance.
+  if (configOptions !== undefined) learnOptions(runtime, foreignSessionID, configOptions, "config_option_update", accountId, scoped)
 }
 
-// A complete write response is a full catalog carrier (ACP v1): every
-// facet it reports relearns, and every facet it omits was removed on the
-// wire (MH-28 P-2). Observation order is the fence: the response
-// supersedes whatever arrived before it on the wire, and a tagged
-// `config_option_update` landing after it relearns on top through the
-// same complete-carrier path. Independent `modes` evidence persists only
-// while the response itself cannot retire it — a configOptions-only
-// removal of a config-sourced mode facet removes the mode evidence and
-// its provenance with it.
+export const learnCatalogUpdate = (
+  runtime: ProviderRuntime,
+  sessionId: string,
+  update: SessionUpdate,
+  accountId: string | undefined,
+  scoped: boolean,
+): void => {
+  if (update.sessionUpdate === "config_option_update") {
+    learnConfigUpdate(runtime, sessionId, update.configOptions, accountId, scoped)
+  } else if (update.sessionUpdate === "current_mode_update" && update.currentModeId !== undefined) {
+    const catalog = mapGet(runtime.sessionCatalogs, sessionId, accountId, scoped) ?? emptySessionCatalog()
+    const priorMode = mapGet(runtime.modeProvenance, sessionId, accountId, scoped)?.acknowledgedMode ?? catalog.mode?.currentModeId
+    mapSet(runtime.sessionCatalogs, sessionId, {
+      ...(priorMode === update.currentModeId ? catalog : invalidatePermissionValue(catalog)),
+      mode: {
+        source: catalog.mode?.source ?? "configOptions",
+        ...(catalog.mode?.optionId === undefined ? {} : { optionId: catalog.mode.optionId }),
+        availableModeIds: catalog.mode?.availableModeIds ?? [],
+        currentModeId: update.currentModeId,
+      },
+    }, accountId, scoped)
+    noteModeObservation(runtime, sessionId, "current_mode_update", accountId, scoped, configFrameOrder(update))
+  }
+}
+
+const appliedResponses = new WeakSet<object>()
+export const wasAppliedOnReceipt = (response: unknown): boolean =>
+  typeof response === "object" && response !== null && appliedResponses.has(response)
+
 export const adoptWriteResponse = (
   runtime: ProviderRuntime,
   foreignSessionID: string,
   responseOptions: ReadonlyArray<ConfigOption>,
   accountId?: string,
   scoped = accountId !== undefined,
+  response?: object,
 ): void => {
-  const merged = mergeConfigOptionsIntoCatalog(
-    mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped) ?? emptySessionCatalog(),
-    responseOptions,
-    runtime.options.profile,
-  )
-  mapSet(runtime.sessionCatalogs, foreignSessionID, merged, accountId, scoped)
-  noteForeignCurrent(runtime, foreignSessionID, merged, accountId, scoped)
-  if (findCatalogFacet(responseOptions, "mode", runtime.options.profile) !== undefined) {
-    noteModeObservation(runtime, foreignSessionID, "session/set_config_option", accountId, scoped)
-  } else if (merged.mode === undefined) {
-    // The complete response retired every mode source — the provenance
-    // record (and any ack riding it) has nothing left to describe.
-    mapDelete(runtime.modeProvenance, foreignSessionID, accountId, scoped)
-  }
+  if (response !== undefined) appliedResponses.add(response)
+  learnOptions(runtime, foreignSessionID, responseOptions, "session/set_config_option", accountId, scoped)
 }

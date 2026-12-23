@@ -20,6 +20,18 @@ export const asNumber = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined
 export const asBoolean = (value: unknown): boolean | undefined => (typeof value === "boolean" ? value : undefined)
 
+export type AcpAuthStatusState = "authenticated" | "unauthenticated" | "not_required" | "unknown"
+
+export interface AcpAuthStatusObservation {
+  readonly state: AcpAuthStatusState
+  readonly source: string
+}
+
+export interface ModelContextLimit {
+  readonly modelId: string
+  readonly tokens: number
+}
+
 export interface TerminalExit {
   readonly terminalId?: string
   readonly exitCode?: number
@@ -71,11 +83,17 @@ const tokenCount = (value: unknown): number | undefined =>
 
 export const decodeTokenUsage = (raw: unknown): TokenUsage => {
   const usage = asRecord(raw)
-  const inputTokens = tokenCount(usage?.inputTokens)
-  const outputTokens = tokenCount(usage?.outputTokens)
-  const cachedReadTokens = tokenCount(usage?.cachedReadTokens)
-  const cachedWriteTokens = tokenCount(usage?.cachedWriteTokens)
-  const reasoningTokens = tokenCount(usage?.reasoningTokens ?? usage?.thoughtTokens)
+  const inputTokens = tokenCount(usage?.inputTokens ?? usage?.input_tokens)
+  const outputTokens = tokenCount(usage?.outputTokens ?? usage?.output_tokens)
+  const cachedReadTokens = tokenCount(
+    usage?.cachedReadTokens ?? usage?.cached_read_tokens ?? usage?.cache_read_input_tokens,
+  )
+  const cachedWriteTokens = tokenCount(
+    usage?.cachedWriteTokens ?? usage?.cached_write_tokens ?? usage?.cache_creation_input_tokens,
+  )
+  const reasoningTokens = tokenCount(
+    usage?.reasoningTokens ?? usage?.thoughtTokens ?? usage?.reasoning_tokens ?? usage?.thought_tokens,
+  )
   return {
     ...(inputTokens === undefined ? {} : { inputTokens }),
     ...(outputTokens === undefined ? {} : { outputTokens }),
@@ -242,7 +260,9 @@ export interface WireDialect {
   readonly isClarificationInteractionRequest?: (req: DialectPermissionRequest) => boolean
   readonly updateMeta?: (update: unknown) => UpdateMeta
   readonly sessionVendorCatalog?: (result: Readonly<Record<string, unknown>>) => SessionVendorCatalogDecode
+  readonly sessionModelContextLimits?: (result: Readonly<Record<string, unknown>>) => readonly ModelContextLimit[] | undefined
   readonly notification?: (method: string, params: unknown) => WireObservation | undefined
+  readonly authStatusAliases?: readonly string[]
   readonly errorData?: (data: Readonly<Record<string, unknown>>) => ErrorRefinement
   // Dialect-owned full RPC error classification when quota or vendor errors arrive
   // in `error.message` without `error.data` (or across both `message` and `data`).
@@ -273,15 +293,18 @@ export interface WireDialect {
   // Cursor emits bare `kind: "edit"` tool calls without name/diff on initial
   // stream frames; defer synthetic observation until a diff or terminal frame lands.
   readonly deferNamelessEditObservation?: boolean
-  // Dialects backed by harnesses whose ACP mode refuses local `stdio` MCP entries
-  // (such as Copilot CLI) drop `stdio` while keeping `http`/`sse` entries.
-  readonly omitStdioMcpServers?: boolean
   // Dialects backed by harnesses (such as Antigravity 1.5+) that accept HTTP MCP
   // servers on session/new / load / resume without advertising mcpCapabilities.http.
   readonly acceptsUnadvertisedHttpMcp?: boolean
   readonly escapeSlashCommands?: boolean
   // Dialect-owned encoding of a canonical system prompt into session `_meta`.
   readonly sessionSystemPromptMeta?: (systemPrompt: string) => WireJsonObject
+  // Dialect-owned encoding of attached MCP server names into session `_meta`
+  // (for harnesses that lazy-load client MCP tools unless marked eager).
+  readonly sessionMcpMeta?: (mcpServers: readonly { readonly name: string }[]) => WireJsonObject | undefined
+  // True when the harness persists a cancelled prompt into foreign session
+  // history even when cancellation lands before the first token or side effect.
+  readonly persistsPreTokenCancelledPrompt?: boolean
 }
 
 // ── Foreign tool facts (MH-14, REQ-NDEL-14/15) ──────────────────────────
@@ -896,6 +919,47 @@ const STANDARD_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
   apply_patch: "patch",
   subagent: "subagent",
   task: "subagent",
+}
+
+export const decodeAuthStatusNotification = (
+  method: string,
+  params: unknown,
+  dialect?: Pick<WireDialect, "authStatusAliases">,
+): AcpAuthStatusObservation | undefined => {
+  if (method !== "auth/status_update" && !dialect?.authStatusAliases?.includes(method)) return undefined
+  const state = asString(asRecord(params)?.state)?.trim()
+  if (!state) return undefined
+  return {
+    state: state === "authenticated" || state === "unauthenticated" || state === "not_required" ? state : "unknown",
+    source: method,
+  }
+}
+
+const asPositiveSafeInt = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
+
+// Vendor metadata spelling for model context limits: per-model
+// `_meta.totalContextTokens`, with catalog-level `models._meta.totalContextTokens`
+// applying only to models listed in `availableModels`.
+export const decodeModelContextLimits = (
+  record: Readonly<Record<string, unknown>> | undefined,
+): readonly ModelContextLimit[] | undefined => {
+  const models = asRecord(record?.models)
+  if (models === undefined) return undefined
+  const catalogTokens = asPositiveSafeInt(asRecord(models._meta)?.totalContextTokens)
+  const available = Array.isArray(models.availableModels) ? models.availableModels : []
+  const limits: ModelContextLimit[] = []
+  const seen = new Set<string>()
+  for (const raw of available) {
+    const entry = asRecord(raw)
+    const modelId = asString(entry?.modelId)?.trim()
+    if (modelId === undefined || modelId === "" || seen.has(modelId)) continue
+    const tokens = asPositiveSafeInt(asRecord(entry?._meta)?.totalContextTokens) ?? catalogTokens
+    if (tokens === undefined) continue
+    seen.add(modelId)
+    limits.push({ modelId, tokens })
+  }
+  return limits.length > 0 ? limits : undefined
 }
 
 // The standard dialect: a harness whose wire carries no vendor keys. Its

@@ -87,6 +87,10 @@ export type CatalogEvidenceObservation = {
     readonly model: string
     readonly tokens: number
   }
+  readonly modelContextLimits?: readonly {
+    readonly model: string
+    readonly tokens: number
+  }[]
 }
 
 export type CatalogBinaryStamp = {
@@ -181,6 +185,8 @@ const CATALOG_METADATA_TOP_KEYS: ReadonlySet<string> = new Set([
 export interface ForeignOptionCatalog {
   readonly optionId: string
   readonly category?: string
+  readonly type?: string
+  readonly description?: string
   readonly currentValue?: string
   readonly values: ReadonlyArray<string>
   readonly options: ReadonlyArray<ConfigOptionChoice>
@@ -409,6 +415,19 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
       if (limitModel === undefined || typeof limit?.tokens !== "number" || !Number.isSafeInteger(limit.tokens) || limit.tokens <= 0) return undefined
       contextLimit = { model: limitModel, tokens: limit.tokens }
     }
+    let modelContextLimits: { readonly model: string; readonly tokens: number }[] | undefined
+    if (entry.modelContextLimits !== undefined) {
+      if (!Array.isArray(entry.modelContextLimits) || entry.modelContextLimits.length > 512) return undefined
+      if (source !== "session/new" && source !== "session/load") return undefined
+      const parsedLimits: { readonly model: string; readonly tokens: number }[] = []
+      for (const rawLimit of entry.modelContextLimits) {
+        const limit = asPlainRecord(rawLimit)
+        const limitModel = asNonEmptyString(limit?.model)
+        if (limitModel === undefined || typeof limit?.tokens !== "number" || !Number.isSafeInteger(limit.tokens) || limit.tokens <= 0) return undefined
+        parsedLimits.push({ model: limitModel, tokens: limit.tokens })
+      }
+      if (parsedLimits.length > 0) modelContextLimits = parsedLimits
+    }
     updates.push({
       source,
       observedAt: rowObservedAt,
@@ -425,6 +444,7 @@ export const parseCatalogEvidence = (raw: unknown): CatalogEvidence | undefined 
       ...(vendorCatalog === undefined ? {} : { vendorCatalog }),
       ...(typeof entry.sessionAuthVerified === "boolean" ? { sessionAuthVerified: entry.sessionAuthVerified } : {}),
       ...(contextLimit === undefined ? {} : { contextLimit }),
+      ...(modelContextLimits === undefined ? {} : { modelContextLimits }),
     })
   }
   return {
@@ -461,6 +481,20 @@ export const catalogBinaryStampEqual = (
 ): boolean =>
   normalizePath(a.path) === normalizePath(b.path) && (a.version ?? null) === (b.version ?? null) && sameArtifactIdentity(a.identity, b.identity, normalizePath) &&
   (a.package ?? null) === (b.package ?? null)
+
+export const catalogBinaryStampMatchesOneWay = (
+  stamped: CatalogBinaryStamp,
+  expected: CatalogBinaryStamp,
+  normalizePath: (path: string) => string = workspaceIdentity,
+): boolean =>
+  normalizePath(stamped.path) === normalizePath(expected.path) &&
+  (stamped.package ?? null) === (expected.package ?? null) &&
+  sameArtifactIdentity(stamped.identity, expected.identity, normalizePath) &&
+  ((stamped.version ?? null) === (expected.version ?? null) ||
+    (stamped.version === null &&
+      expected.version !== null &&
+      stamped.identity !== undefined &&
+      expected.identity !== undefined))
 
 // --- Scope membership and freshness -----------------------------------------
 
@@ -574,9 +608,14 @@ export const classifyRowScope = (
     if (expected.acpBinary.path === null || normalizeCwd(stamped.acpBinary.path) !== normalizeCwd(expected.acpBinary.path)) {
       mismatchedFields.push("acpBinary.path")
     }
-    if ((stamped.acpBinary.version ?? null) !== (expected.acpBinary.version ?? null)) {
-      mismatchedFields.push("acpBinary.version")
-    }
+    const versionMatches =
+      (stamped.acpBinary.version ?? null) === (expected.acpBinary.version ?? null) ||
+      (stamped.acpBinary.version === null &&
+        expected.acpBinary.version !== null &&
+        stamped.acpBinary.identity !== undefined &&
+        expected.acpBinary.identity !== undefined &&
+        sameArtifactIdentity(stamped.acpBinary.identity, expected.acpBinary.identity, normalizeCwd))
+    if (!versionMatches) mismatchedFields.push("acpBinary.version")
     if (!sameArtifactIdentity(stamped.acpBinary.identity, expected.acpBinary.identity, normalizeCwd)) {
       mismatchedFields.push("acpBinary.identity")
     }
@@ -672,9 +711,11 @@ export const isCompleteCatalogObservationRow = (
 ): boolean => COMPLETE_OBSERVATION_SOURCES.has(row.source)
 
 /**
- * Scans a chronological observation tail (oldest first) for the newest facet values
- * and `sessionAuthVerified`, stopping at the newest COMPLETE observation so an absent
- * facet on a complete catalog supersedes older rows rather than inheriting stale choices.
+ * Scans a chronological observation tail (oldest first) for the newest facet values,
+ * stopping at the newest COMPLETE observation so an absent facet on a complete
+ * catalog supersedes older rows rather than inheriting stale choices. Auth status
+ * is a session-setup fact: later config observations never erase it, explicit
+ * negatives stay negative, and the newest session observation stops older leaks.
  */
 export const freshestCatalogFacetEvidence = (
   updates: readonly CatalogEvidenceObservation[],
@@ -687,14 +728,21 @@ export const freshestCatalogFacetEvidence = (
   let model: CatalogFacetEvidence | undefined
   let thinking: CatalogFacetEvidence | undefined
   let permissions: CatalogFacetEvidence | undefined
-  let sessionAuthVerified: boolean | undefined
   for (let index = updates.length - 1; index >= 0; index--) {
     const row = updates[index]!
     model ??= row.model
     thinking ??= row.thinking
     permissions ??= row.permissions
-    sessionAuthVerified ??= row.sessionAuthVerified
     if (isCompleteCatalogObservationRow(row)) break
+  }
+  let sessionAuthVerified: boolean | undefined
+  for (let index = updates.length - 1; index >= 0; index--) {
+    const row = updates[index]!
+    if (row.sessionAuthVerified !== undefined) {
+      sessionAuthVerified = row.sessionAuthVerified
+      break
+    }
+    if (row.source === "session/new" || row.source === "session/load") break
   }
   return {
     ...(model === undefined ? {} : { model }),
@@ -876,6 +924,10 @@ export const resolveCatalogContextLimit = (input: {
   for (let index = input.scopedRows.length - 1; index >= 0; index -= 1) {
     const row = input.scopedRows[index]!
     if (matchesModel(row)) return { tokens: row.contextLimit.tokens, source: "documented" }
+    const observed = row.modelContextLimits?.find((limit) =>
+      Number.isFinite(limit.tokens) && limit.tokens > 0 &&
+      (acceptedModels === undefined || acceptedModels.has(limit.model)))
+    if (observed !== undefined) return { tokens: observed.tokens, source: "documented" }
   }
   return undefined
 }

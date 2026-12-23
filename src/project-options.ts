@@ -7,6 +7,7 @@ import {
 } from "./harness-profile"
 import type { HarnessOptionKeys, HarnessProfile } from "./harness-profile"
 import { classifyDiagnosticFault } from "./core/conflict-diagnostics.mjs"
+import { DEFAULT_GRANULAR_DENY_POLICY, type GranularDenyPolicy } from "./core/granular-deny-store"
 import { isPlainRecord } from "./protocol/plain-record"
 
 export type HarnessBridgeOption = boolean | "same-provider"
@@ -22,6 +23,7 @@ export interface HarnessOptionOverlay {
 
 export interface ParsedSetupOptions {
   readonly harnesses?: Readonly<Record<string, HarnessOptionOverlay>>
+  readonly granularDenyPolicy?: GranularDenyPolicy
   readonly otherKeys: readonly string[]
   readonly values: Readonly<Record<string, string>>
   readonly warnings: readonly string[]
@@ -179,11 +181,22 @@ export const parseSetupOptions = (
   const warnings: string[] = []
   const flatBinKeys = new Set(Object.values(scope.optionKeys).flatMap((keys) => keys.bin === undefined ? [] : [keys.bin]))
   for (const key of Object.keys(raw)) {
-    if (key === "harnesses" || flatBinKeys.has(key)) continue
+    if (key === "harnesses" || key === "granularDenyPolicy" || flatBinKeys.has(key)) continue
     if (isCredentialShapedOptionKey(key)) throw credentialOption(key)
     if (RETIRED_OPTION_KEYS.has(key) || key.startsWith("delegate_") || key.startsWith("harness_")) throw retiredOption(key)
     warnings.push(unknownOptionWarning(key))
   }
+  const rawGranularDenyPolicy = raw.granularDenyPolicy
+  if (
+    rawGranularDenyPolicy !== undefined &&
+    rawGranularDenyPolicy !== "explicit-only" &&
+    rawGranularDenyPolicy !== "persist-plain-reject"
+  ) {
+    throw new Error(
+      'hmoc-steward-acp plugin option granularDenyPolicy must be "explicit-only" or "persist-plain-reject"',
+    )
+  }
+  const granularDenyPolicy: GranularDenyPolicy | undefined = rawGranularDenyPolicy
   for (const binKey of flatBinKeys) {
     if (!Object.hasOwn(raw, binKey)) continue
     const flat = raw[binKey]
@@ -254,7 +267,8 @@ export const parseSetupOptions = (
   }
   return {
     ...(harnesses === undefined ? {} : { harnesses }),
-    otherKeys: Object.keys(raw).filter((key) => key !== "harnesses" && !flatBinKeys.has(key)).sort(),
+    ...(granularDenyPolicy === undefined ? {} : { granularDenyPolicy }),
+    otherKeys: Object.keys(raw).filter((key) => key !== "harnesses" && key !== "granularDenyPolicy" && !flatBinKeys.has(key)).sort(),
     values,
     warnings,
   }
@@ -315,3 +329,6 @@ export const resolveOptionsRuntimeVariant = (
   options.harnesses !== undefined && Object.hasOwn(options.harnesses, harnessId)
     ? options.harnesses[harnessId]?.runtimeVariant
     : undefined
+
+export const resolveOptionsGranularDenyPolicy = (options: ParsedSetupOptions): GranularDenyPolicy =>
+  options.granularDenyPolicy ?? DEFAULT_GRANULAR_DENY_POLICY

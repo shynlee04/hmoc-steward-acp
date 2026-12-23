@@ -22,7 +22,6 @@
 // FAKE_ACP_NO_MODES=1 (only the mode configOption advertises mode choices).
 // FAKE_ACP_INITIAL_MODE (initial mode for the built-in catalog only).
 // FAKE_ACP_MODE_RESULT (foreign-reported mode after an acknowledged write).
-// FAKE_ACP_NATIVE_POLICY=1 (truthful per-session mode catalogs for native policy).
 // FAKE_ACP_HOLD_MS (safety cap for a bare ND-HOLD prompt in the `jobs`
 // scenario; ND-HOLD-<ms> on the prompt text overrides per turn).
 // FAKE_ACP_AUTORUN_MS (auto-run arm on an ND-PERM-AUTORUN ask in the
@@ -50,11 +49,14 @@
 // wire dialect of emitted frames: antigravity strips every vendor key/notification
 // and answers with its own initialize identity; claude-acp, cursor, and
 // github-copilot emit representative initialize agentInfo and dialect-specific
-// tool/subagent/usage shapes; scenario scripts and catalogs stay unchanged).
+// tool/subagent/usage shapes; scenario scripts stay unchanged while non-devin
+// dialects default to GENERIC_DEFAULT_CONFIG unless FAKE_ACP_VARIANT or
+// FAKE_ACP_CONFIG supplies a catalog).
 // FAKE_ACP_NATIVE_COMPACT=1 (advertise native compaction capability in initialize
 // and handle session/compact by emitting compaction_summary_chunk +
 // compaction_update completed notifications).
 // FAKE_ACP_VARIANT (optional per-dialect behavioral variant:
+//   devin:          "devin-live" (3000.17.27 live-capture: [mode, model] only)
 //   github-copilot: "cli" | "language-server"
 //   antigravity:    "agy-cli" | "agy-par")
 // FAKE_ACP_AUTH_REQUIRED=1 (session/new answers the standard -32000
@@ -261,7 +263,7 @@ const noise = (text: string) => {
   process.stdout.write(text + "\n")
 }
 
-const DEFAULT_CONFIG = [
+const DEVIN_DEFAULT_CONFIG = [
   {
     id: "mode",
     name: "Session Mode",
@@ -303,7 +305,69 @@ const DEFAULT_CONFIG = [
   },
 ]
 
+const GENERIC_DEFAULT_CONFIG = [
+  {
+    id: "mode",
+    name: "Session Mode",
+    category: "mode",
+    type: "select",
+    currentValue: "default",
+    options: [
+      { value: "default", name: "Default" },
+      { value: "plan", name: "Plan" },
+    ],
+  },
+  {
+    id: "model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "default",
+    options: [{ value: "default", name: "Default" }],
+  },
+]
+
+const parseAuthParamsObject = (raw: string): Record<string, unknown> => {
+  const parsed: unknown = JSON.parse(raw)
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("FAKE_ACP_AUTH_PARAMS_JSON must be a JSON object")
+  }
+  const params: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(parsed)) params[key] = value
+  return params
+}
+
 const variantDefaultConfig = (): Record<string, unknown>[] => {
+  if (VARIANT === "devin-live") {
+    return [
+      {
+        id: "mode",
+        name: "Session Mode",
+        category: "mode",
+        type: "select",
+        currentValue: "accept-edits",
+        options: [
+          { value: "accept-edits", name: "Code", description: "Write and edit code", _meta: { "cognition.ai/icon": "code" } },
+          { value: "smart", name: "Smart", description: "Auto-approve actions the model judges safe", _meta: { "cognition.ai/icon": "sparkles" } },
+          { value: "ask", name: "Ask", description: "Answer questions without code changes", _meta: { "cognition.ai/icon": "message-circle" } },
+          { value: "plan", name: "Plan", description: "Plan changes before implementing", _meta: { "cognition.ai/icon": "file-text" } },
+          { value: "bypass", name: "Bypass Permissions", description: "Auto-approve all tool calls unless your organization's policy requires approval", _meta: { "cognition.ai/icon": "shield-off" } },
+        ],
+      },
+      {
+        id: "model",
+        name: "Model",
+        description: "AI model to use",
+        category: "model",
+        type: "select",
+        currentValue: "swe-2-flash-medium",
+        options: [
+          { value: "swe-2-flash-medium", name: "SWE-2 Flash Medium", _meta: { "cognition.ai/supportsImages": false } },
+          { value: "swe-1-6-slow", name: "SWE-1.6 Slow", _meta: { "cognition.ai/supportsImages": true } },
+        ],
+      },
+    ]
+  }
   if (IS_COPILOT_LS) {
     return [
       {
@@ -469,7 +533,8 @@ const variantDefaultConfig = (): Record<string, unknown>[] => {
       },
     ]
   }
-  return DEFAULT_CONFIG
+  if (DIALECT === "devin") return DEVIN_DEFAULT_CONFIG
+  return GENERIC_DEFAULT_CONFIG
 }
 
 const configPath = process.env.FAKE_ACP_CONFIG
@@ -497,10 +562,13 @@ if (!configPath && process.env.FAKE_ACP_INITIAL_MODE !== undefined) {
 const sessionConfigs = new Map<string, Record<string, unknown>[]>()
 const configFor = (sid: string): Record<string, unknown>[] => sessionConfigs.get(sid) ?? configOptions
 
+if (process.env.FAKE_ACP_NATIVE_POLICY !== undefined) {
+  throw new Error("FAKE_ACP_NATIVE_POLICY is obsolete: session config always owns advertised modes in test/fake-acp.ts")
+}
+
 const modesFor = (config: Record<string, unknown>[]) => {
   if (process.env.FAKE_ACP_NO_MODES === "1") return {}
-  const useSessionConfig = process.env.FAKE_ACP_NATIVE_POLICY === "1" || process.env.FAKE_ACP_INITIAL_MODE !== undefined
-  const mode = (useSessionConfig ? config : DEFAULT_CONFIG).find((option) => option.id === "mode")
+  const mode = config.find((option) => option.id === "mode")
   const choices = mode?.options as Array<{ value: string; name: string }> | undefined
   return {
     modes: {
@@ -512,9 +580,7 @@ const modesFor = (config: Record<string, unknown>[]) => {
 
 const reportConfig = (sid: string, config: Record<string, unknown>[]) => {
   update({ sessionUpdate: "config_option_update", configOptions: config }, sid)
-  const currentModeId = process.env.FAKE_ACP_NATIVE_POLICY === "1"
-    ? config.find((option) => option.id === "mode")?.currentValue
-    : "accept-edits"
+  const currentModeId = config.find((option) => option.id === "mode")?.currentValue
   if (typeof currentModeId === "string") update({ sessionUpdate: "current_mode_update", currentModeId }, sid)
 }
 
@@ -2334,10 +2400,10 @@ const agentInfoForDialect = (): Record<string, unknown> => {
   if (IS_AGY_CLI) return { name: "agy-acp", title: "Antigravity CLI", version: "1.5.26" }
   if (IS_AGY_PAR) return { name: "agy-acp-server", title: "Antigravity Managed Server", version: "1.4.3" }
   if (IS_ANTIGRAVITY) return { name: "antigravity-acp", title: "Antigravity", version: "0.0.0-agy" }
-  if (IS_CLAUDE_ACP) return { name: "claude-agent-acp", title: "Claude Agent ACP", version: "0.117.1" }
+  if (IS_CLAUDE_ACP) return { name: "claude-agent-acp", title: "Claude Agent ACP", version: "0.118.1" }
   if (IS_CURSOR) return { name: "cursor-agent-acp", title: "Cursor", version: "2026.12.10" }
-  if (IS_COPILOT_LS) return { name: "copilot-language-server", title: "GitHub Copilot Language Server", version: "1.580.1" }
-  if (IS_COPILOT) return { name: "github-copilot-acp", title: "GitHub Copilot", version: "1.0.125" }
+  if (IS_COPILOT_LS) return { name: "copilot-language-server", title: "GitHub Copilot Language Server", version: "1.582.0" }
+  if (IS_COPILOT) return { name: "github-copilot-acp", title: "GitHub Copilot", version: "1.0.129" }
   return { name: "fake-devin", title: "Fake Devin", version: "0.0.0-fake" }
 }
 
@@ -2428,6 +2494,14 @@ const onRequest = async (msg: Rpc) => {
     }
     case "session/new": {
       if (replayRounds && replayRound(method, id, params)) return
+      if (process.env.FAKE_ACP_AUTH_NOTIFY === "1") {
+        const authMethod = process.env.FAKE_ACP_AUTH_METHOD ?? "auth/status_update"
+        const rawAuthParams = process.env.FAKE_ACP_AUTH_PARAMS_JSON
+        const authParams: Record<string, unknown> = rawAuthParams === undefined
+          ? { state: process.env.FAKE_ACP_AUTH_STATE ?? "authenticated" }
+          : parseAuthParamsObject(rawAuthParams)
+        out({ jsonrpc: "2.0", method: authMethod, params: authParams })
+      }
       if (
         process.env.FAKE_ACP_AUTH_REQUIRED === "1" ||
         (IS_AGY_PAR && AGY_PAR_GEMINI_HOME !== undefined && AGY_PAR_GEMINI_HOME !== "" && existsSync(join(AGY_PAR_GEMINI_HOME, "auth-required"))) ||

@@ -276,7 +276,6 @@ describe("VJ-2 root config, effort rotation and native parts", () => {
         antigravity: {
           FAKE_ACP_CONFIG: configPath,
           FAKE_ACP_MODEL_THINKING: AGY_1_4_3_MODEL_THINKING,
-          FAKE_ACP_NATIVE_POLICY: "1",
           FAKE_ACP_SCENARIO: "rich",
         },
       },
@@ -344,7 +343,6 @@ describe("VJ-2 root config, effort rotation and native parts", () => {
           FAKE_ACP_CONFIG: configPath,
           FAKE_ACP_VENDOR_MODELS: JSON.stringify(agy1522VendorModels("gemini-pro-orchestrator-neon")),
           FAKE_ACP_MODEL_THINKING: agy1522ModelThinkingJson(),
-          FAKE_ACP_NATIVE_POLICY: "1",
           FAKE_ACP_SCENARIO: "rich",
         },
       },

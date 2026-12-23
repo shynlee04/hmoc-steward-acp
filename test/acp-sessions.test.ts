@@ -7,6 +7,7 @@ import { prepareProfileEngine } from "../src/engine-launch"
 import type { HarnessEngine } from "../src/engine-port"
 import { claudeAcpProfile, cursorProfile, devinProfile, githubCopilotProfile } from "../src/harness-profile"
 import { createV1CanonicalClient, wrapV1HarnessEngine } from "../src/harnesses/v1-session"
+import { V2TransportError } from "../src/protocol/transport-error"
 import { DEVIN_WIRE } from "./support/dialect-fixtures"
 import { FAKE_BIN } from "./support/engine"
 
@@ -67,6 +68,29 @@ afterEach(async () => {
 })
 
 describe("Acp session wire scaffold (REQ-PICK-01 wire half)", () => {
+  test("V2TransportError distinguishes unsupported directories from a closed v1 client before dispatch", async () => {
+    const cwd = tempDir()
+    const log = join(cwd, "wire.ndjson")
+    const client = createV1CanonicalClient(await spawnFake(log, { scenario: "sessions" }), "devin")
+    const request = { cwd, additionalDirectories: [join(cwd, "extra")] }
+    const refused = async (call: Promise<unknown>, kind: "invalid-params" | "connection-closed") => {
+      const error: unknown = await call.then(() => undefined, cause => cause)
+      expect(error).toBeInstanceOf(V2TransportError)
+      expect(error).toMatchObject({ failure: { kind }, message: `ACP v2 transport refused: ${kind}` })
+    }
+    try {
+      await refused(client.newSession(request), "invalid-params")
+      await refused(client.resumeSession({ ...request, sessionId: "prior" }), "invalid-params")
+    } finally {
+      await client.close()
+    }
+    await refused(client.newSession({ cwd }), "connection-closed")
+    await refused(client.resumeSession({ cwd, sessionId: "prior" }), "connection-closed")
+    const methods = sentFrames(log).map(frame => frame.msg?.method)
+    expect(methods).toContain("initialize")
+    expect(methods.filter(method => method?.startsWith("session/"))).toEqual([])
+  })
+
   test("session/load sends {sessionId, cwd, mcpServers:[]} and the replay arrives tagged to the request id before the response", async () => {
     const log = join(tempDir(), "wire.ndjson")
     const acp = await spawnFake(log, { scenario: "sessions" })

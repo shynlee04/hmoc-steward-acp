@@ -1,5 +1,137 @@
 # Changelog
 
+## 0.9.0 — 2026-12-24
+
+Minor release unifying the plugin registration ID (`hmoc-steward-acp`), aligning
+with OpenCode `v2.6.7` and Psychoscript Desktop GUI, switching the loopback
+subagent bridge to a wake-first pooled listener, adding strictly read-only
+in-session onboarding and diagnostics, and hardening session continuity,
+permissions, and cross-OS compatibility across all five active Harnesses.
+Prepared as a non-attested release candidate without Sigstore provenance; owner
+installed-host UAT and live proof remain pending.
+
+### Breaking Changes & Upgrade Notes
+
+- **Unified plugin registration ID (`hmoc-steward-acp`) and one-time OpenCode KV
+  namespace cutover:** Unified the plugin registration ID across server, TUI,
+  Desktop GUI (`gui/plugin.toml`), installer, and on-disk data directories
+  (`<dataDir>/hmoc-steward-acp/`). Legacy `"-hivemind-steward-oc-devin"` disable
+  selectors continue to disable the plugin with a deprecation warning, while
+  `"-hmoc-steward-acp"` is now canonical.
+  - **On-disk data migrates automatically (idempotent, copy-if-missing):** On
+    first startup, allowlisted regular files under
+    `<dataDir>/hivemind-steward-oc-devin/` (`provider-secrets.json`,
+    `accounts/`, `antigravity-acp/`, `owned-processes/`) are copied to
+    `<dataDir>/hmoc-steward-acp/` with private `0700`/`0600` modes, symlink
+    refusal, and a `.migrated-from-legacy-v1.json` receipt. The legacy
+    directory is left intact on disk, and both roots stay protected as
+    permission anchors.
+  - **OpenCode plugin KV storage starts fresh under the new plugin ID:**
+    Because OpenCode scopes plugin KV storage by plugin ID, declarative
+    `opencode.json` / `opencode.jsonc` options (which now take per-field
+    precedence over KV overrides) and OpenCode `/connect` accounts carry over
+    automatically. State stored solely in plugin KV resets cleanly under
+    `hmoc-steward-acp`: active pre-`0.9.0` session bindings start fresh
+    trajectories from OpenCode's transcript history, cached model catalogs
+    repopulate automatically on startup discovery, and UI-only `/acp-harnesses`
+    overrides, saved granular permission denies, and Steward-local KV account
+    index metadata start fresh (copied on-disk account directories and secrets
+    remain intact).
+- **Psychoscript Desktop GUI (`./gui-experimental`) requires OpenCode
+  `>= 2.6.0`:** Migrated `./gui-experimental` from the retired Electron Solid
+  bundle to Psychoscript `gui/plugin.toml` (`contract = "1.22"`, `gui/init.ts`,
+  `gui/tsconfig.json`). Server and TUI remain compatible across OpenCode V2
+  `>=2.1.4 <3`.
+- **Plain permission rejections no longer auto-persist by default:** Changed the
+  default `granularDenyPolicy` to `"explicit-only"` so declining a single prompt
+  no longer writes a permanent deny rule silently. Users who want plain
+  rejections persisted can opt in via
+  `"granularDenyPolicy": "persist-plain-reject"` in `opencode.json`.
+- **Retired `opencode_subagent_wait` MCP bridge tool:** Replaced synchronous
+  polling/wait calls on the loopback MCP bridge with wake-first async
+  `opencode_subagent` and explicit `opencode_subagent_cancel`.
+
+### Added
+
+- **Wake-first pooled loopback MCP bridge:** Consolidated per-session bridge
+  listeners onto a single shared `127.0.0.1` loopback HTTP server supporting
+  `50+` concurrent routes with per-route bearer tokens, loopback `Host`/`Origin`
+  and `application/json` checks, atomic direct-child lineage validation on
+  `opencode_subagent_cancel` (interrupting running children only), ACP-aware
+  subagent activity telemetry, profile-driven eager-load MCP metadata, and safe
+  hot-reload handler refresh and draining.
+- **Native read-only onboarding and diagnostics:** Registered optional,
+  zero-mutation in-session surfaces when supported by the host: the pre-loaded
+  `hmoc-steward-acp-onboarding` skill (`autoinvoke: false`), the
+  `hmoc_steward_doctor` tool (immediate redacted JSON report), and the
+  `/acp-doctor [harness]` command (bounded redacted summary plus `resume: false`
+  Markdown context), alongside CLI `npx hmoc-steward-acp --diagnostics`.
+- **Advertised ACP `session/fork`, usage reporting, and non-quadratic
+  compaction:** Added per-step context-fill usage reporting with truthful
+  `limit.{context,output}`, linear-time compaction folding with a direct-child
+  lineage index, double-Esc abort settlement with `AbortSignal` threading,
+  advertised ACP `session/fork` support with fork notices, readable
+  cross-provider tool replay, and redacted bounded resource/link observation
+  blocks.
+- **Honest Google AI Ultra (`google-ai-plan`) vs Antigravity ACP documentation
+  and zero-spend public CI hygiene:** Added factual bilingual comparison tables
+  linking primary OpenCode and Antigravity documentation, verified workflow
+  support anchors, and public nightly drift and issue-triage checks requiring
+  zero paid model spend.
+- **Incremental verification engine and release evidence hardening:** Added
+  `bun run verify --changed --resume` with Git-aware affected-check planning,
+  transitive import-graph selection, content-addressed receipts and
+  verification locks with explicit invalidation reasons, dependency alignment
+  checks, and single-pass `--release` verification. Added content-addressed
+  caches for dependency snapshots, publisher evidence, and scanner receipts, a
+  reusable verified-release validator with dry-run `--verified-dir` preview
+  reuse, and release manifests that bind toolchain versions and verifier,
+  candidate-input, and evidence digests.
+
+### Changed
+
+- **OpenCode `v2.6.7` and Harness baseline alignment:** Aligned development and
+  verification baselines to OpenCode `v2.6.7` (`@opencode/plugin@2.6.7`,
+  `@opentui/*@0.9.18`, `@agentclientprotocol/sdk@2.15.0`, Bun `1.5.0`), pinned
+  Devin `3000.17.27`, verified standalone `agy` `1.6.3` (with the managed
+  `agy_acp_server` `1.4.3` fallback unchanged), unified Cursor / Grok Build
+  `2026.12.10` (`agent-host` `2.0.25`),
+  `@agentclientprotocol/claude-agent-acp@0.118.1`, `@github/copilot@1.0.129`,
+  and `@github/copilot-language-server@1.582.0`, and refreshed cross-OS version
+  posture classification so strictly newer supported OpenCode V2 hosts warn and
+  proceed via capability-first admission.
+- **Cleaner model picker and declarative config precedence:** Removed legacy
+  picker suffixes, deprecated `nd-delegate` from pickers when live concrete
+  models are published while keeping sole **Auto / Account default** active,
+  and enforced per-field `opencode.json(c)` precedence over stale KV overrides
+  with fingerprint invalidation.
+- **Cross-Harness permission and upgrade hardening:** Consolidated declarative
+  five-Harness permission selection and live confirmation before prompting,
+  exempted active host-bridged `subagent` calls while failing closed on
+  unproven auto-bridge, preserved frozen child ceilings on same-agent pure
+  loosening while stopping mixed or cross-agent broadening, and requalified
+  governed artifact upgrades across continuation and fork while refusing swaps,
+  downgrades, and lost capabilities.
+
+### Fixed
+
+- **Continuity across compaction, `/goal` synthetics, cancellation, and
+  reloads:** Delivered verified `/goal` synthetic rows once across completed
+  compaction barriers and host restarts without resurrecting folded or
+  post-token cancelled inputs, stabilized Antigravity child continuation across
+  steering and shell settlement, and preserved live ACP session bindings and
+  eviction ownership across snapshot reloads and config writes.
+- **Proven mode restoration and replay isolation:** Restored session execution
+  mode only from proven state, retained fork and prior-mode evidence across
+  admission and retries, preserved inherited session boundaries during
+  continuation, and kept pre-aborted replays from consuming another turn's
+  lease.
+- **Fail-closed release verification and export integrity:** Hardened release
+  checks against skipped mandatory gates, failed or unbound evidence, verifier
+  drift, duplicate archive entries, non-hermetic receipt reuse, symlinked cache
+  paths, and hoisted or nested lockfile dependency drift, while preserving
+  executable Git file modes under restrictive export umasks.
+
 ## 0.8.1 — 2026-12-14
 
 Patch release eliminating false interruptions of long-running subagents across

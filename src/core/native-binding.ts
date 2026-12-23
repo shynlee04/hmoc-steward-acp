@@ -86,6 +86,9 @@ export type OwnedTrajectoryBindingDocument<Grant, ScopePolicy, HarnessPin> = {
   // Per-input settlement disposition (`completed | cancelled | compacted`) so
   // rewinding or editing a cancelled turn never trips false divergence pauses.
   readonly inputDispositions?: Readonly<Record<string, InputDisposition>>
+  // Pre-firstToken cancelled frontier inputs eligible for one-shot replay on
+  // dialects that do not persist unstarted cancelled prompts.
+  readonly replayableCancelledInputs?: readonly string[]
   // ND-55 (REQ-NDEL-24): durable ids already delivered once as read-only
   // catch-up `transcript` context. Absent decodes as empty.
   readonly catchUpRows?: readonly string[]
@@ -380,6 +383,11 @@ export const createSessionBindingReader = <Grant, ScopePolicy, HarnessPin, Forei
       decoded[inputId] = value
     }
     inputDispositions = decoded
+  }
+  let replayableCancelledInputs: readonly string[] | undefined
+  if (record.replayableCancelledInputs !== undefined) {
+    if (!nonEmptyTextArray(record.replayableCancelledInputs)) return { kind: "corrupt" }
+    replayableCancelledInputs = record.replayableCancelledInputs
   }
   let catchUpRows: readonly string[] | undefined
   if (record.catchUpRows !== undefined) {
@@ -679,6 +687,7 @@ export const createSessionBindingReader = <Grant, ScopePolicy, HarnessPin, Forei
     ...(sentText === undefined ? {} : { sentText }),
     ...(consumedInputs === undefined ? {} : { consumedInputs }),
     ...(inputDispositions === undefined ? {} : { inputDispositions }),
+    ...(replayableCancelledInputs === undefined ? {} : { replayableCancelledInputs }),
     ...(catchUpRows === undefined ? {} : { catchUpRows }),
     ...(roleDelivery === undefined ? {} : { roleDelivery }),
     ...(operator === undefined ? {} : { operator }),

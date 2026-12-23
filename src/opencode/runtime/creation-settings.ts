@@ -16,7 +16,7 @@ import { splitCompositeSelection } from "../../core/model-ref"
 import type { NativeCreationPolicy, OwnedTrajectoryBinding } from "../provider-types"
 import type { RuntimeServingSession } from "./engine-session"
 import { recordCatalogObservation } from "./catalog-evidence"
-import { emptySessionCatalog, adoptWriteResponse } from "./catalog-state"
+import { emptySessionCatalog, adoptWriteResponse, wasAppliedOnReceipt } from "./catalog-state"
 import { journal } from "./journal"
 import { mapGet, mapSet } from "./runtime-account-maps"
 import { type ProviderRuntime, recordModelDefaultEffort } from "./state"
@@ -82,18 +82,20 @@ export const initConfigWrite = async (
   hostSessionId: string,
   foreignSessionID: string,
   configId: string,
-  desired: string,
+  desired: string | boolean,
   accountId?: string,
   scoped = accountId !== undefined,
 ): Promise<string | undefined> => {
   const base = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped) ?? emptySessionCatalog()
+  let observed: unknown
   const result = await executeConfigOptionWrite({
     engine: {
       setConfigOption: async (sessionId, optionId, value) => {
-        let observed: unknown
         await session.setConfigOption(
           hostSessionId,
-          { sessionId, configId: optionId, type: "id", value },
+          typeof value === "boolean"
+            ? { sessionId, configId: optionId, type: "boolean", value }
+            : { sessionId, configId: optionId, type: "id", value },
           { route: "option", observe: (response) => { observed = response } },
         )
         return observed
@@ -109,6 +111,11 @@ export const initConfigWrite = async (
   // or thinking change here must reach the final policy revalidation
   // (ADR-009) and the thinking revalidation below. A non-catalog or
   // malformed response carries nothing to learn.
+  if (result.kind === "malformed") return undefined
+  if (wasAppliedOnReceipt(observed)) {
+    const current = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)
+    return current?.rawConfigOptions.find((option) => option.id === configId)?.currentValue
+  }
   if (result.catalog !== base) {
     const notifiedDuringWrite =
       mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, scoped)?.rawConfigOptions !== base.rawConfigOptions
@@ -127,7 +134,7 @@ export const initConfigWrite = async (
       )
     }
   }
-  return result.kind === "malformed" ? undefined : result.observed
+  return result.observed
 }
 
 // Creation admission applies one explicit `model[#effort]` selection or a

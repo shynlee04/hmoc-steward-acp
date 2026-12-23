@@ -439,7 +439,7 @@ describe("M4 R4.3: bridge-grants refresh, suppressInstructions & continuation pa
     // 3. Covered vs uncovered tightening on foreign harness child (ADR-016C):
     // asking-mode covers `edit`, so antigravity-delegate -> antigravity-edit-restricted is permitted;
     // asking-mode does NOT cover `shell: deny`, so antigravity-delegate -> antigravity-shell-restricted refuses.
-    const askingCoverage = withAskingModeCoverage({ channels: [] }, { harness: "antigravity", mode: "default" })
+    const askingCoverage = withAskingModeCoverage({ channels: [] }, { harness: "antigravity", metadata: antigravityProfile.permissionMetadata, mode: "default" })
     const coveredForeign = translateDelegate({
       grant,
       catalog,
@@ -605,7 +605,7 @@ describe("M4 R4.3: bridge-grants refresh, suppressInstructions & continuation pa
       expect(executed).toHaveLength(0)
 
       // With asking-mode coverage wired, covered foreign narrowing succeeds, while uncovered shell restriction still refuses.
-      const askingCoverage = withAskingModeCoverage({ channels: [] }, { harness: "antigravity", mode: "default" })
+      const askingCoverage = withAskingModeCoverage({ channels: [] }, { harness: "antigravity", metadata: antigravityProfile.permissionMetadata, mode: "default" })
       const handlerWithCoverage = createOpenCodeSubagentHandler({
         parentSessionID: "ses_parent_p2",
         harnessProviderID: "antigravity",
@@ -715,7 +715,7 @@ describe("M4 R4.3: bridge-grants refresh, suppressInstructions & continuation pa
     expect(disabledResp.isError).toBe(true)
     expect(disabledResp.content[0]?.text).toContain("disabled")
 
-    const askingCoverage = withAskingModeCoverage({ channels: [] }, { harness: "antigravity", mode: "default" })
+    const askingCoverage = withAskingModeCoverage({ channels: [] }, { harness: "antigravity", metadata: antigravityProfile.permissionMetadata, mode: "default" })
     const handlerCrossHarness = createOpenCodeSubagentHandler({
       parentSessionID: "ses_parent",
       harnessProviderID: "antigravity",

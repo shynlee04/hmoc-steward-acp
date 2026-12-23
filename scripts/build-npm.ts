@@ -1,112 +1,102 @@
 import solid from "@opentui/solid/bun-plugin"
-import type { BunPlugin } from "bun"
+import { existsSync } from "node:fs"
 import { readFile } from "node:fs/promises"
-import { createRequire, isBuiltin } from "node:module"
-import { dirname, join } from "node:path"
-import { fileURLToPath, pathToFileURL } from "node:url"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 const DEFAULT_ROOT = fileURLToPath(new URL("..", import.meta.url))
-const FORBIDDEN_GUI_DIRECT_RE = /^(?:effect|zod)(?:\/|$)/
-const OPENCODE_OR_SOLID_RE = /^(?:effect|solid-js|@opencode)(?:\/|$)/
+const REQUIRED_MANIFEST_KEYS = ["id", "name", "version", "contract"] as const
+const ALLOWED_MANIFEST_KEYS = new Set([
+  "id", "name", "version", "contract", "description", "entry", "app", "os", "channels", "capabilities",
+  "authors", "homepage", "license", "stores", "settings_search",
+])
+const MANIFEST_CAPABILITIES = new Set([
+  "process", "network", "workspace-write", "terminal", "server-write", "servers", "secrets", "embeds",
+  "windows", "microphone", "clipboard-read", "power", "server-rpc", "shaders",
+])
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/
+const CONTRACT_RE = /^\d+\.\d+$/
+const PLUGIN_ID_RE = /^[a-z][a-z0-9-]{0,63}$/
+const ENTRY_RE = /^[A-Za-z0-9_./-]+\.(?:js|jsx|ts|tsx)$/
+const TOML_LINE_RE = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/
 
-const loadUnknownCjs = (requireFn: NodeRequire, id: string): unknown => requireFn(id)
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
 
-const readStringArray = (obj: unknown, key: string): string[] => {
-  if (typeof obj !== "object" || obj === null) return []
-  const val = Reflect.get(obj, key)
-  return Array.isArray(val) ? val.filter((item): item is string => typeof item === "string") : []
+const parseManifestValue = (key: string, raw: string): unknown => {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('"') || trimmed.startsWith("[") || trimmed === "true" || trimmed === "false") {
+    try {
+      return JSON.parse(trimmed)
+    } catch {
+      throw new Error(`gui/plugin.toml: ${key} is not a valid TOML scalar`)
+    }
+  }
+  throw new Error(`gui/plugin.toml: unsupported TOML value for ${key}`)
 }
 
-export interface BuildGuiBundleOptions {
-  readonly rootDir?: string
-  readonly outdir?: string
-  readonly naming?: string
+export const validateGuiManifestSource = (
+  source: string,
+  options?: { readonly expectedVersion?: string },
+): Readonly<Record<string, unknown>> => {
+  const fields = new Map<string, unknown>()
+  for (const rawLine of source.split(/\r?\n/)) {
+    const line = rawLine.replace(/^\s*#.*$/, "").trim()
+    if (line === "") continue
+    const match = TOML_LINE_RE.exec(line)
+    if (!match) throw new Error(`gui/plugin.toml: unsupported manifest line: ${line}`)
+    const key = match[1]!
+    if (!ALLOWED_MANIFEST_KEYS.has(key)) throw new Error(`gui/plugin.toml: unknown field ${key}`)
+    if (fields.has(key)) throw new Error(`gui/plugin.toml: duplicate field ${key}`)
+    fields.set(key, parseManifestValue(key, match[2]!))
+  }
+  for (const key of REQUIRED_MANIFEST_KEYS) {
+    if (!fields.has(key)) throw new Error(`gui/plugin.toml: missing required field ${key}`)
+  }
+  const id = fields.get("id")
+  if (typeof id !== "string" || !PLUGIN_ID_RE.test(id)) throw new Error("gui/plugin.toml: invalid id")
+  const name = fields.get("name")
+  if (typeof name !== "string" || name.trim() === "") throw new Error("gui/plugin.toml: invalid name")
+  const version = fields.get("version")
+  if (typeof version !== "string" || !SEMVER_RE.test(version)) throw new Error("gui/plugin.toml: invalid version")
+  if (options?.expectedVersion !== undefined && version !== options.expectedVersion) {
+    throw new Error(`gui/plugin.toml: version ${version} does not match package.json version ${options.expectedVersion}`)
+  }
+  const contract = fields.get("contract")
+  if (typeof contract !== "string" || !CONTRACT_RE.test(contract)) throw new Error("gui/plugin.toml: invalid contract")
+  const entry = fields.get("entry") ?? "init.js"
+  if (typeof entry !== "string" || !ENTRY_RE.test(entry) || entry.includes("..")) throw new Error("gui/plugin.toml: invalid entry")
+  const capabilities = fields.get("capabilities") ?? []
+  if (!Array.isArray(capabilities) || capabilities.some((item) => typeof item !== "string" || !MANIFEST_CAPABILITIES.has(item))) {
+    throw new Error("gui/plugin.toml: invalid capabilities")
+  }
+  if (!capabilities.includes("server-rpc")) throw new Error("gui/plugin.toml: capabilities must declare server-rpc")
+  return Object.fromEntries(fields)
 }
 
-export const buildGuiBundle = async (options?: BuildGuiBundleOptions): Promise<string> => {
-  const rootDir = options?.rootDir ?? DEFAULT_ROOT
-  const outdir = options?.outdir ?? join(rootDir, "dist")
-  const naming = options?.naming ?? "gui-experimental.cjs"
-
-  const localRequire = createRequire(join(rootDir, "package.json"))
-  const babelMod = loadUnknownCjs(localRequire, "@babel/core")
-  const transformAsync =
-    typeof babelMod === "object" && babelMod !== null ? Reflect.get(babelMod, "transformAsync") : undefined
-  if (typeof transformAsync !== "function") {
-    throw new Error("@babel/core transformAsync unavailable")
+const validateGuiPlugin = async (rootDir: string): Promise<void> => {
+  const packageJson: unknown = JSON.parse(await readFile(join(rootDir, "package.json"), "utf8"))
+  const expectedVersion = isRecord(packageJson) && typeof packageJson.version === "string" ? packageJson.version : undefined
+  const manifest = validateGuiManifestSource(await readFile(join(rootDir, "gui", "plugin.toml"), "utf8"), { expectedVersion })
+  if (manifest["id"] !== "hmoc-steward-acp" || manifest["contract"] !== "1.22" || manifest["entry"] !== "init.ts") {
+    throw new Error("gui/plugin.toml: expected id hmoc-steward-acp, contract 1.22, entry init.ts")
   }
-  const presetTypescript = loadUnknownCjs(localRequire, "@babel/preset-typescript")
-  const presetSolid = loadUnknownCjs(localRequire, "babel-preset-solid")
-
-  const pluginPkgDir = dirname(Bun.resolveSync("@opencode/plugin/package.json", rootDir))
-  const guiModules: unknown = await import(pathToFileURL(join(pluginPkgDir, "dist/gui/modules.js")).href)
-
-  const providedGuiModules = new Set<string>([
-    ...readStringArray(guiModules, "pluginSharedModules"),
-    ...readStringArray(guiModules, "pluginWindowModules"),
-  ])
-
-  const guiBabelPlugin: BunPlugin = {
-    name: "opencode-gui-babel",
-    setup(build) {
-      build.onResolve({ filter: /^[^./\\]/ }, (args) => {
-        const source = args.path
-        if (source.startsWith("/") || /^[A-Za-z]:[\\/]/.test(source)) return undefined
-        if (FORBIDDEN_GUI_DIRECT_RE.test(source)) {
-          throw new Error(`Disallowed GUI bundle import "${source}" from ${args.importer}`)
-        }
-        if (source.startsWith("node:") || isBuiltin(source)) {
-          throw new Error(`Disallowed Node builtin import "${source}" in GUI bundle from ${args.importer}`)
-        }
-        if (providedGuiModules.has(source) || source === "electron") {
-          return { path: source, external: true }
-        }
-        if (OPENCODE_OR_SOLID_RE.test(source)) {
-          throw new Error(
-            `${source} is not a module the OpenCode app provides to plugin GUIs: ${[...providedGuiModules].join(", ")}`,
-          )
-        }
-        return undefined
-      })
-
-      build.onLoad({ filter: /\.(?:tsx|ts)$/ }, async (args) => {
-        const source = await readFile(args.path, "utf8")
-        const isTsx = args.path.endsWith(".tsx")
-        const transformed: unknown = await Reflect.apply(transformAsync, babelMod, [
-          source,
-          {
-            filename: args.path,
-            sourceMaps: false,
-            presets: [
-              [presetTypescript, { isTSX: isTsx, allExtensions: true }],
-              ...(isTsx ? [[presetSolid, { moduleName: "solid-js/web", generate: "dom" }]] : []),
-            ],
-          },
-        ])
-        const code =
-          typeof transformed === "object" && transformed !== null ? Reflect.get(transformed, "code") : undefined
-        if (typeof code !== "string") {
-          throw new Error(`Babel transform returned empty output for ${args.path}`)
-        }
-        return { contents: code, loader: "js" }
-      })
-    },
+  if (!existsSync(join(rootDir, "gui", String(manifest["entry"])))) {
+    throw new Error(`gui/plugin.toml: entry not found at gui/${String(manifest["entry"])}`)
   }
-
-  const guiResult = await Bun.build({
-    entrypoints: [join(rootDir, "src", "gui.tsx")],
-    outdir,
-    naming,
-    format: "cjs",
-    splitting: false,
-    target: "browser",
-    plugins: [guiBabelPlugin],
+  if (!existsSync(join(rootDir, "node_modules", "@opencode", "plugin", "gui-experimental", "opencode.d.ts"))) {
+    throw new Error("gui typecheck declarations missing: @opencode/plugin@2.6.7 gui-experimental declarations are required")
+  }
+  const check = Bun.spawnSync([process.execPath, "x", "tsgo", "--project", join(rootDir, "gui", "tsconfig.json"), "--noEmit"], {
+    cwd: rootDir,
+    stdout: "inherit",
+    stderr: "inherit",
   })
-  if (!guiResult.success) throw new AggregateError(guiResult.logs, "npm GUI build failed")
-  return join(outdir, naming)
+  if (check.exitCode !== 0) throw new Error(`gui/init.ts typecheck failed (exit ${check.exitCode})`)
 }
 
 if (import.meta.main) {
+  await validateGuiPlugin(DEFAULT_ROOT)
   const tuiResult = await Bun.build({
     entrypoints: [join(DEFAULT_ROOT, "tui.tsx")],
     outdir: join(DEFAULT_ROOT, "dist"),
@@ -115,5 +105,4 @@ if (import.meta.main) {
     plugins: [solid],
   })
   if (!tuiResult.success) throw new AggregateError(tuiResult.logs, "npm TUI build failed")
-  await buildGuiBundle({ rootDir: DEFAULT_ROOT, outdir: join(DEFAULT_ROOT, "dist"), naming: "gui-experimental.cjs" })
 }

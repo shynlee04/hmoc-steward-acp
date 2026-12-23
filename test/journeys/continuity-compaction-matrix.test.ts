@@ -163,7 +163,6 @@ const bootMatrixHost = async (spec: {
       FAKE_ACP_DIALECT: "antigravity",
       FAKE_ACP_CONFIG: agyConfig,
       FAKE_ACP_MODEL_THINKING: AGY_1_4_3_MODEL_THINKING,
-      FAKE_ACP_NATIVE_POLICY: "1",
       FAKE_ACP_DISABLE_BRIDGE_AUTO: spec.subagent === undefined ? "1" : "0",
       ...spec.envByHarness?.antigravity,
       FAKE_ACP_LOG: wirePaths.antigravity,
@@ -172,7 +171,6 @@ const bootMatrixHost = async (spec: {
       FAKE_ACP_SCENARIO: "basic",
       FAKE_ACP_DIALECT: "devin",
       FAKE_ACP_CONFIG: devinConfig,
-      FAKE_ACP_NATIVE_POLICY: "1",
       FAKE_ACP_DISABLE_BRIDGE_AUTO: spec.subagent === undefined ? "1" : "0",
       ...spec.envByHarness?.devin,
       FAKE_ACP_LOG: wirePaths.devin,
@@ -181,7 +179,6 @@ const bootMatrixHost = async (spec: {
       FAKE_ACP_SCENARIO: "basic",
       FAKE_ACP_DIALECT: "claude-acp",
       FAKE_ACP_CONFIG: claudeConfig,
-      FAKE_ACP_NATIVE_POLICY: "1",
       FAKE_ACP_DISABLE_BRIDGE_AUTO: "1",
       ...spec.envByHarness?.["claude-acp"],
       FAKE_ACP_LOG: wirePaths["claude-acp"],
@@ -190,7 +187,6 @@ const bootMatrixHost = async (spec: {
       FAKE_ACP_SCENARIO: "basic",
       FAKE_ACP_DIALECT: "cursor",
       FAKE_ACP_CONFIG: cursorConfig,
-      FAKE_ACP_NATIVE_POLICY: "1",
       FAKE_ACP_DISABLE_BRIDGE_AUTO: "1",
       ...spec.envByHarness?.cursor,
       FAKE_ACP_LOG: wirePaths.cursor,
@@ -199,7 +195,6 @@ const bootMatrixHost = async (spec: {
       FAKE_ACP_SCENARIO: "basic",
       FAKE_ACP_DIALECT: "github-copilot",
       FAKE_ACP_CONFIG: copilotConfig,
-      FAKE_ACP_NATIVE_POLICY: "1",
       FAKE_ACP_DISABLE_BRIDGE_AUTO: "1",
       ...spec.envByHarness?.["github-copilot"],
       FAKE_ACP_LOG: wirePaths["github-copilot"],
@@ -501,6 +496,51 @@ const bootMatrixHost = async (spec: {
 }
 
 describe("Continuity & Compaction Matrix A–D acceptance (R1–R5, ADR-016A/B/C, BUG-1..21, TRAP-1..2)", () => {
+  test("MH-88: a committed steer interrupts a running Antigravity child and continues its binding", async () => {
+    const matrix = await bootMatrixHost({
+      envByHarness: { antigravity: { FAKE_ACP_SCENARIO: "jobs", FAKE_ACP_HOLD_MS: "3000" } },
+    })
+    const parentID = "ses_runningParent"
+    const sessionID = "ses_runningReviewer"
+    const model = { providerID: "antigravity", id: "gemini-3.8-flash", variant: "high" }
+    matrix.sessions.set(parentID, { id: parentID, agent: "build", model })
+    matrix.sessions.set(sessionID, { id: sessionID, parentID, agent: "reviewer-2", model })
+    const first = { id: "msg_first", type: "user", text: "ND-HOLD" }
+    const next = { id: "msg_steer", type: "user", text: "Check the revised diff" }
+    matrix.listings.set(sessionID, [first])
+    const entered = Promise.withResolvers<void>()
+    const active = matrix.runHarnessTurn({
+      sessionID, messages: [{ ...first, role: "user" }],
+      onStreamPart(part) {
+        if (part.type === "text-delta" && part.delta.includes("ND-HELD")) entered.resolve()
+      },
+    })
+    await Promise.race([entered.promise, active.then((turn) => { throw new Error(turn.errors || "child settled before steer") })])
+    const wire = matrix.wirePaths.antigravity
+    const bound = matrix.bindingOf(sessionID)?.foreignSessionID
+    expect(bound).toBeString()
+    expect((await matrix.runPromptHook(sessionID, "steer", next.text, { agent: "reviewer-2" })).delivery).toBe("steer")
+    expect(sentParams(wire, "session/cancel")).toHaveLength(0)
+    matrix.host.emitEvent({
+      type: "session.inbox.enqueued",
+      data: { sessionID, inboxID: next.id, item: { type: "user", delivery: "steer", payload: { text: next.text } } },
+    })
+    const interrupted = await active
+    expect(interrupted.errors).toBe("")
+    expect(sentParams(wire, "session/cancel")).toHaveLength(1)
+    const response = { id: "msg_partial", type: "assistant", text: interrupted.text }
+    matrix.listings.set(sessionID, [first, response, next])
+    const turn = await matrix.runHarnessTurn({
+      sessionID, messages: [{ ...first, role: "user" }, { ...response, role: "assistant" }, { ...next, role: "user" }],
+    })
+    expect(turn.errors).toBe("")
+    expect(sentParams(wire, "session/new")).toHaveLength(1)
+    const prompts = sentParams(wire, "session/prompt")
+    expect(prompts.map((request) => request.sessionId)).toEqual([bound, bound])
+    expect(JSON.stringify(prompts[1]?.prompt)).toContain(next.text)
+    expect(JSON.stringify(prompts[1]?.prompt)).not.toContain(first.text)
+  }, MATRIX_TEST_TIMEOUT_MS)
+
   test(
     "Matrix A/D: 5-harness + OpenCode Native round-trip, dual (model, effort) switching, TRAP-1/2 replay hygiene, and BUG-4 cold rotate-fresh",
     async () => {
@@ -673,11 +713,17 @@ describe("Continuity & Compaction Matrix A–D acceptance (R1–R5, ADR-016A/B/C
           model: nativeModel,
           messages: [...transcript],
         })
-        // TRAP-1: assistant turn whose parts were exclusively providerExecuted tool-call/tool-result is removed,
-        // and mixed assistant turns have providerExecuted tool-call/tool-result stripped across provider switch.
-        expect(nativeOut.messages.some((msg) => msg["id"] === toolOnlyAssistantId)).toBe(false)
+        // TRAP-1 / ADR-20A: providerExecuted tool-call/tool-result parts are stripped across provider switch
+        // and replaced with a concise plain-text [Prior tool activity: ...] summary with zero empty assistant turns.
+        const toolOnlyOut = nativeOut.messages.find((msg) => msg["id"] === toolOnlyAssistantId)
+        expect(toolOnlyOut?.["content"]).toEqual([
+          { type: "text", text: expect.stringContaining("[Prior tool activity:") },
+        ])
         const mixedOut = nativeOut.messages.find((msg) => msg["id"] === mixedAssistantId)
-        expect(mixedOut?.["content"]).toEqual([{ type: "text", text: "kept native text" }])
+        expect(mixedOut?.["content"]).toEqual([
+          { type: "text", text: "kept native text" },
+          { type: "text", text: expect.stringContaining("[Prior tool activity:") },
+        ])
         for (const [, prevSid] of foreignByHarness) {
           expect(JSON.stringify(nativeOut.messages)).not.toContain(prevSid)
         }
@@ -711,8 +757,14 @@ describe("Continuity & Compaction Matrix A–D acceptance (R1–R5, ADR-016A/B/C
           },
         ],
       })
-      expect(compactedTrap1.messages.map((msg) => msg["id"])).toEqual(["mc_u", mixedAssistantId])
-      expect(compactedTrap1.messages[1]?.["content"]).toEqual([{ type: "text", text: "kept native text" }])
+      expect(compactedTrap1.messages.map((msg) => msg["id"])).toEqual(["mc_u", toolOnlyAssistantId, mixedAssistantId])
+      expect(compactedTrap1.messages[1]?.["content"]).toEqual([
+        { type: "text", text: expect.stringContaining("[Prior tool activity:") },
+      ])
+      expect(compactedTrap1.messages[2]?.["content"]).toEqual([
+        { type: "text", text: "kept native text" },
+        { type: "text", text: expect.stringContaining("[Prior tool activity:") },
+      ])
       // Remove synthetic tool-only/mixed TRAP-1 rows before returning to ACP harnesses so transcript mirrors durable host listing.
       const cleanTranscript = transcript.filter((msg) => msg.id !== toolOnlyAssistantId && msg.id !== mixedAssistantId)
 

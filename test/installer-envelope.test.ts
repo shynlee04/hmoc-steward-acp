@@ -150,7 +150,7 @@ describe("installer native-only surface", () => {
       expect(result.out).toMatch(/harness antigravity acpBinary:.*declared=null tested=null verdict=unverified/)
       expect(result.out).toMatch(/harness devin acpBinary:.*verdict=unverified/)
 
-      const managedDir = join(f.xdgData, "opencode", "hivemind-steward-oc-devin", "antigravity-acp", ANTIGRAVITY_REGISTRY.version)
+      const managedDir = join(f.xdgData, "opencode", "hmoc-steward-acp", "antigravity-acp", ANTIGRAVITY_REGISTRY.version)
       mkdirSync(managedDir, { recursive: true })
       const managedAgy = exe(managedDir, AGY_CMD)
       const managed = run(["--check", "--project", f.project], envFor(f))

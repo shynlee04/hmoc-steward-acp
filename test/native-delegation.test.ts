@@ -29,7 +29,8 @@ import { pauseNonceOf, resumeMarker } from "./support/resume"
 import { NATIVE_CONSUMED_KEY, projectHistory, type HistoryRow } from "../src/opencode/native-inputs"
 import { createForeignSubagentReplayRegistry } from "../src/opencode/foreign-subagent-replay"
 import { createForeignSubagentTracker, foreignChildDigest, foreignChildPromptID, foreignChildSessionID } from "../src/opencode/native-subagent-children"
-import { deriveAskingPosture, devinProfile, REGISTERED_PROFILES, type HarnessProfile } from "../src/harness-profile"
+import { selectPermissionMode } from "../src/core/mode-policy"
+import { claudeAcpProfile, devinProfile, REGISTERED_PROFILES, type HarnessProfile } from "../src/harness-profile"
 import { createForeignPermissionMediator } from "../src/opencode/foreign-permission"
 import type { ForeignAskStage, ForeignPermissionEvaluation, ForeignPermissionMediator } from "../src/opencode/foreign-permission"
 import { scopeRuleEffect } from "../src/core/permission-policy"
@@ -147,7 +148,7 @@ const makeDriver = (
     spawnEngine: fakeEngineSpawn({
       scenario: options.scenario,
       dialect: options.dialect,
-      env: { FAKE_ACP_LOG: options.log, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits", ...(options.env ?? {}) },
+      env: { FAKE_ACP_LOG: options.log, FAKE_ACP_INITIAL_MODE: "accept-edits", ...(options.env ?? {}) },
     }),
     // MH-27 entry gate default: production always wires the host
     // session.get seam — the default answer admits every driven session
@@ -986,11 +987,60 @@ describe("native delegation driver", () => {
     expect(store.data.size).toBe(0)
   })
 
+  const devinCatalogEnv = (dialect: string): { readonly env?: Record<string, string> } => {
+    if (dialect === "devin") return {}
+    const dir = mkdtempSync(join(tmpdir(), "nd-devin-catalog-"))
+    dirs.push(dir)
+    const path = join(dir, "catalog.json")
+    writeFileSync(path, JSON.stringify([
+      {
+        id: "mode",
+        name: "Session Mode",
+        category: "mode",
+        type: "select",
+        currentValue: "accept-edits",
+        options: [
+          { value: "accept-edits", name: "Code", description: "Write and edit code" },
+          { value: "smart", name: "Smart", description: "Auto-approve safe actions" },
+          { value: "ask", name: "Ask", description: "Answer questions without code changes" },
+          { value: "plan", name: "Plan", description: "Plan before implementing" },
+          { value: "bypass", name: "Bypass Permissions", description: "Auto-approve all tool calls" },
+        ],
+      },
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "swe-2-high",
+        options: [
+          { value: "adaptive", name: "Adaptive" },
+          { value: "swe-2-high", name: "SWE-2" },
+          { value: "swe-1-7-lightning-medium", name: "SWE-1.7 Lightning" },
+          { value: "claude-opus-5-5-medium", name: "Claude Opus 5.5" },
+        ],
+      },
+      {
+        id: "thought_level",
+        name: "Thinking",
+        category: "thought_level",
+        type: "select",
+        currentValue: "max",
+        options: [
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+          { value: "max", name: "Max" },
+        ],
+      },
+    ]))
+    return { env: { FAKE_ACP_CONFIG: path } }
+  }
+
   for (const dialect of FAKE_DIALECTS) {
     test(`[${dialect}] primary request on a native child binds it to one foreign session and streams the reply`, async () => {
       const log = logPath()
       const store = memoryStore()
-      const driver = makeDriver(store, { log, dialect })
+      const driver = makeDriver(store, { log, dialect, ...devinCatalogEnv(dialect) })
 
       const result = await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("scout the repo")]))
       const parts = await collect(result.stream)
@@ -1113,7 +1163,7 @@ describe("native delegation driver", () => {
     test(`[${dialect}] continuation sends only the new user text on the same foreign session (REQ-NDEL-05)`, async () => {
       const log = logPath()
       const store = memoryStore()
-      const driver = makeDriver(store, { log, dialect })
+      const driver = makeDriver(store, { log, dialect, ...devinCatalogEnv(dialect) })
 
       const first = await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("scout the repo")]))
       await collect(first.stream)
@@ -1237,7 +1287,7 @@ describe("native delegation driver", () => {
       await driverA.close()
 
       const logB = logPath()
-      const driverB = makeDriver(store, { log: logB, dialect })
+      const driverB = makeDriver(store, { log: logB, dialect, ...devinCatalogEnv(dialect) })
       const result = await driverB.doStream(
         callOptions(childHeaders(CHILD, "primary"), [
           userMsg("scout the repo"),
@@ -2274,7 +2324,7 @@ describe("model mediation (REQ-NDEL-08)", () => {
       cwd: process.cwd(),
       storage: store,
       spawnEngine: fakeEngineSpawn({
-        env: { FAKE_ACP_LOG: log, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits" },
+        env: { FAKE_ACP_LOG: log, FAKE_ACP_INITIAL_MODE: "accept-edits" },
       }),
       servedCalls: (childSessionID) => {
         const claim = claims.get(childSessionID)
@@ -4862,7 +4912,7 @@ describe("MH-27 scope-policy binding decode round-trip (repair)", () => {
       cwd: process.cwd(),
       storage: store,
       spawnEngine: fakeEngineSpawn({
-        env: { FAKE_ACP_LOG: log, FAKE_ACP_NATIVE_POLICY: "1", FAKE_ACP_INITIAL_MODE: "accept-edits" },
+        env: { FAKE_ACP_LOG: log, FAKE_ACP_INITIAL_MODE: "accept-edits" },
       }),
     })
     drivers.push(driver)
@@ -5581,9 +5631,9 @@ describe("NBR-02 root-bindings admission (decision 114)", () => {
     )
     expect(partTypes(parts)).toEqual(["stream-start", "text-start", "text-delta", "text-end", "error"])
     const error = parts.find((part) => part.type === "error")
-    expect(String(error?.type === "error" ? error.error : "")).toContain("restricted action classes [read]")
+    expect(String(error?.type === "error" ? error.error : "")).toContain("devin-acp-lacks-edit-asking-mode")
     expect(parts.flatMap((part) => (part.type === "text-delta" ? [part.delta] : [])).join("")).toContain(
-      "restricted action classes [read]",
+      "devin-acp-lacks-edit-asking-mode",
     )
     expect(sentMethods(log)).toEqual([])
     expect(store.data.get(`root-bindings/${CHILD}`)).toBeUndefined()
@@ -7571,7 +7621,6 @@ describe("historical binding tolerance, child-scoped evidence & generation retir
       FAKE_ACP_SESSION_PREFIX: "collide",
       FAKE_ACP_CONFIG: config,
       FAKE_ACP_INITIAL_MODE: "accept-edits",
-      FAKE_ACP_NATIVE_POLICY: "1",
     })
     const store = memoryStore()
     const runTurn = async (driver: NativeDelegationDriver, child: string, text = "task"): Promise<LanguageModelV3StreamPart[]> =>
@@ -7638,7 +7687,6 @@ describe("historical binding tolerance, child-scoped evidence & generation retir
         dialect: "devin",
         env: {
           FAKE_ACP_LOG: input.log,
-          FAKE_ACP_NATIVE_POLICY: "1",
           FAKE_ACP_INITIAL_MODE: "accept-edits",
           ...input.env,
         },
@@ -7722,10 +7770,13 @@ describe("historical binding tolerance, child-scoped evidence & generation retir
 })
 
 describe("derived delegated mode (ND-57, REQ-NDEL-06 2026-11-12)", () => {
-  const askingCatalog = (modes: readonly string[] = ["accept-edits", "normal", "plan"]): string => {
+  const askingCatalog = (
+    modes: readonly string[] = ["acceptEdits", "default", "plan"],
+    currentValue = "plan",
+  ): string => {
     const config = join(dirs[dirs.length - 1]!, "modes.json")
     writeFileSync(config, JSON.stringify([
-      { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "plan", options: modes.map((value) => ({ value, name: value })) },
+      { id: "mode", name: "Mode", category: "mode", type: "select", currentValue, options: modes.map((value) => ({ value, name: value })) },
     ]))
     return config
   }
@@ -7738,17 +7789,40 @@ describe("derived delegated mode (ND-57, REQ-NDEL-06 2026-11-12)", () => {
     ],
   }
   const policyRows = (journal: readonly Record<string, unknown>[]) => journal.filter((entry) => entry.event === "session-policy")
+  const idsByProvider = new Map<string, ReturnType<typeof simulatedNativeIds>>()
+  const callFor = (profile: HarnessProfile, headers: Record<string, string>, prompt: LanguageModelV3Message[]): LanguageModelV3CallOptions => {
+    const key = profile.provider
+    let ids = idsByProvider.get(key)
+    if (ids === undefined) {
+      ids = simulatedNativeIds(key)
+      idsByProvider.set(key, ids)
+    }
+    return { prompt, headers, providerOptions: ids.providerOptions(prompt) }
+  }
 
   test("each registered Harness derives its mode from the effective edit rule per its catalog evidence", () => {
     const derived = REGISTERED_PROFILES.map((profile) => [
       profile.id,
       ...(["allow", "ask", "deny"] as const).map((edit) => {
-        const result = deriveAskingPosture({ edit, askClasses: edit === "ask" ? ["edit"] : [], permissionMediationAvailable: true, profile })
-        return result.kind === "mode" ? `${result.regime}:${result.mode}` : `refuse:${result.reason}`
+        const result = selectPermissionMode({
+          harness: profile.id,
+          metadata: profile.permissionMetadata,
+          delegatedMode: profile.delegatedMode,
+          delegatedModes: profile.delegatedModes,
+          planMode: profile.planMode,
+          planModes: profile.planModes,
+          intent: { posture: "resolved", agent: "build" },
+          admittedRestrictions: edit === "allow" ? new Map() : new Map([["edit", { hasDeny: edit === "deny", hasAsk: edit === "ask" }]]),
+          explicitRestrictions: edit === "allow" ? new Map() : new Map([["edit", { hasDeny: edit === "deny", hasAsk: edit === "ask" }]]),
+          editRule: edit,
+          permissionMediationAvailable: true,
+          planCapacityAvailable: true,
+        })
+        return result.kind === "refuse" ? `refuse:${result.reason}` : `${result.regime}:${result.mode}`
       }),
     ])
     expect(derived).toEqual([
-      ["devin", "delegated:accept-edits", "asking:normal", "delegated:accept-edits"],
+      ["devin", "delegated:accept-edits", "refuse:devin-acp-lacks-edit-asking-mode", "delegated:accept-edits"],
       ["antigravity", "delegated:default", "asking:default", "delegated:default"],
       ["claude-acp", "delegated:default", "asking:default", "delegated:default"],
       ["cursor", "delegated:agent", "asking:agent", "delegated:agent"],
@@ -7756,19 +7830,26 @@ describe("derived delegated mode (ND-57, REQ-NDEL-06 2026-11-12)", () => {
     ])
   })
 
-  test("an effective edit: ask asserts Devin's asking mode before the first task prompt and journals the winning rule", async () => {
+  test("an effective edit: ask asserts claude-acp's asking mode before the first task prompt and journals the winning rule", async () => {
     const log = logPath()
     const journal: Record<string, unknown>[] = []
-    const driver = makeDriver(memoryStore(), { log, env: { FAKE_ACP_CONFIG: askingCatalog() }, roleScope: async () => editAskScope, journal: (entry) => journal.push(entry) })
+    const driver = makeDriver(memoryStore(), {
+      log,
+      profile: claudeAcpProfile,
+      dialect: "claude-acp",
+      env: { FAKE_ACP_CONFIG: askingCatalog() },
+      roleScope: async () => editAskScope,
+      journal: (entry) => journal.push(entry),
+    })
 
-    const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("edit under asks")]))).stream)
+    const parts = await collect((await driver.doStream(callFor(claudeAcpProfile, childHeaders(CHILD, "primary"), [userMsg("edit under asks")]))).stream)
 
     expect(parts.at(-1)?.type).toBe("finish")
     expect(sentMethods(log)).toEqual(["initialize", "session/new", "session/set_mode", "session/prompt"])
-    expect(sentParams(log, "session/set_mode").map((params) => params.modeId)).toEqual(["normal"])
+    expect(sentParams(log, "session/set_mode").map((params) => params.modeId)).toEqual(["default"])
     expect(policyRows(journal)).toEqual([
       expect.objectContaining({
-        effective_mode: "normal",
+        effective_mode: "default",
         mode_derivation: { edit: "ask", rule: { action: "edit", resource: "*", effect: "ask" }, source: "session", policy: "fresh" },
       }),
     ])
@@ -7777,7 +7858,14 @@ describe("derived delegated mode (ND-57, REQ-NDEL-06 2026-11-12)", () => {
   test("an effective edit: allow keeps the profile's delegated mode and journals the allow that won", async () => {
     const log = logPath()
     const journal: Record<string, unknown>[] = []
-    const driver = makeDriver(memoryStore(), { log, env: { FAKE_ACP_CONFIG: askingCatalog() }, profile: legacyDevinProfile, journal: (entry) => journal.push(entry) })
+    const driver = makeDriver(memoryStore(), {
+      log,
+      profile: legacyDevinProfile,
+      dialect: "devin",
+      env: { FAKE_ACP_VARIANT: "devin-live", FAKE_ACP_INITIAL_MODE: "plan" },
+      roleScope: async () => ({ kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow", provenance: "role-or-operator" }] }),
+      journal: (entry) => journal.push(entry),
+    })
 
     const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("edit freely")]))).stream)
 
@@ -7791,41 +7879,54 @@ describe("derived delegated mode (ND-57, REQ-NDEL-06 2026-11-12)", () => {
     ])
   })
 
-  test("edit: ask on a Harness without an asking mode refuses visibly before any foreign work", async () => {
+  test("edit: ask on Devin refuses visibly with devin-acp-lacks-edit-asking-mode before any foreign work", async () => {
     const log = logPath()
     const journal: Record<string, unknown>[] = []
-    const { askingMode: _dropped, ...withoutAskingMode } = devinProfile
-    const driver = makeDriver(memoryStore(), { log, profile: withoutAskingMode, env: { FAKE_ACP_CONFIG: askingCatalog() }, roleScope: async () => editAskScope, journal: (entry) => journal.push(entry) })
+    const driver = makeDriver(memoryStore(), { log, profile: devinProfile, dialect: "devin", env: { FAKE_ACP_VARIANT: "devin-live" }, roleScope: async () => editAskScope, journal: (entry) => journal.push(entry) })
 
     const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("edit under asks")]))).stream)
 
     expect(parts.at(-1)?.type).toBe("error")
-    expect(errorText(parts)).toContain("no asking mode")
+    expect(errorText(parts)).toContain("no asking/mediation mode for prompted actions")
+    expect(errorText(parts)).toContain("devin-acp-lacks-edit-asking-mode")
     expect(sentMethods(log)).toEqual([])
     expect(journal.filter((entry) => entry.event === "refused")).toEqual([
-      expect.objectContaining({ reason: "edit-ask-without-asking-mode", session: CHILD, agent: "build" }),
+      expect.objectContaining({ reason: "devin-acp-lacks-edit-asking-mode", session: CHILD, agent: "build" }),
     ])
   })
 
   test("an asking mode the foreign catalog does not advertise fails visibly with zero task prompts", async () => {
     const log = logPath()
-    const driver = makeDriver(memoryStore(), { log, env: { FAKE_ACP_CONFIG: askingCatalog(["accept-edits", "plan"]) }, roleScope: async () => editAskScope })
+    const driver = makeDriver(memoryStore(), {
+      log,
+      profile: claudeAcpProfile,
+      dialect: "claude-acp",
+      env: { FAKE_ACP_CONFIG: askingCatalog(["acceptEdits", "plan"], "acceptEdits") },
+      roleScope: async () => editAskScope,
+    })
 
-    const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("edit under asks")]))).stream)
+    const parts = await collect((await driver.doStream(callFor(claudeAcpProfile, childHeaders(CHILD, "primary"), [userMsg("edit under asks")]))).stream)
 
-    expect(errorText(parts)).toContain("does not advertise normal mode")
+    expect(errorText(parts)).toContain("does not advertise default mode")
     expect(sentParams(log, "session/prompt")).toEqual([])
   })
 
-  test("a root session derives the same asking mode and persists at root-bindings", async () => {
+  test("a root session derives claude-acp's asking mode and persists at root-bindings", async () => {
     const log = logPath()
     const store = memoryStore()
-    const driver = makeDriver(store, { log, env: { FAKE_ACP_CONFIG: askingCatalog() }, roleScope: async () => editAskScope, sessionParentage: rootParentage })
+    const driver = makeDriver(store, {
+      log,
+      profile: claudeAcpProfile,
+      dialect: "claude-acp",
+      env: { FAKE_ACP_CONFIG: askingCatalog() },
+      roleScope: async () => editAskScope,
+      sessionParentage: rootParentage,
+    })
 
-    const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("root edit under asks")]))).stream)
+    const parts = await collect((await driver.doStream(callFor(claudeAcpProfile, childHeaders(CHILD, "primary"), [userMsg("root edit under asks")]))).stream)
 
     expect(parts.at(-1)?.type).toBe("finish")
-    expect(sentParams(log, "session/set_mode").map((params) => params.modeId)).toEqual(["normal"])
+    expect(sentParams(log, "session/set_mode").map((params) => params.modeId)).toEqual(["default"])
     expect(store.data.get(`root-bindings/${CHILD}`)).toMatchObject({ turn: 1, phase: "acknowledged" })
   })
 
@@ -7833,16 +7934,60 @@ describe("derived delegated mode (ND-57, REQ-NDEL-06 2026-11-12)", () => {
     const log = logPath()
     const journal: Record<string, unknown>[] = []
     let scope = editAskScope
-    const driver = makeDriver(memoryStore(), { log, env: { FAKE_ACP_CONFIG: askingCatalog() }, roleScope: async () => scope, journal: (entry) => journal.push(entry) })
+    const driver = makeDriver(memoryStore(), {
+      log,
+      profile: claudeAcpProfile,
+      dialect: "claude-acp",
+      env: { FAKE_ACP_CONFIG: askingCatalog() },
+      roleScope: async () => scope,
+      journal: (entry) => journal.push(entry),
+    })
 
-    expect((await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("one")]))).stream)).at(-1)?.type).toBe("finish")
+    expect((await collect((await driver.doStream(callFor(claudeAcpProfile, childHeaders(CHILD, "primary"), [userMsg("one")]))).stream)).at(-1)?.type).toBe("finish")
     scope = { kind: "resolved", agent: "build", rules: [{ action: "*", resource: "*", effect: "allow" }] }
-    expect((await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("two")]))).stream)).at(-1)?.type).toBe("finish")
+    expect((await collect((await driver.doStream(callFor(claudeAcpProfile, childHeaders(CHILD, "primary"), [userMsg("two")]))).stream)).at(-1)?.type).toBe("finish")
 
-    expect(sentParams(log, "session/set_mode").map((params) => params.modeId)).toEqual(["normal"])
+    expect(sentParams(log, "session/set_mode").map((params) => params.modeId)).toEqual(["default"])
     expect(policyRows(journal).map((row) => [row.turn, row.effective_mode, (row.mode_derivation as { policy?: string } | undefined)?.policy])).toEqual([
-      [1, "normal", "fresh"],
-      [2, "normal", "frozen"],
+      [1, "default", "fresh"],
+      [2, "default", "frozen"],
     ])
+  })
+
+  test("Devin read-only Q&A role admits live mode ask through hard-deny-only read-only-mode coverage", async () => {
+    const log = logPath()
+    const store = memoryStore()
+    const driver = makeDriver(store, {
+      log,
+      profile: devinProfile,
+      dialect: "devin",
+      env: { FAKE_ACP_VARIANT: "devin-live" },
+      roleScope: async () => ({
+        kind: "resolved",
+        agent: "read-only-reader",
+        rules: [
+          { action: "*", resource: "*", effect: "allow", provenance: "role-or-operator" },
+          { action: "edit", resource: "*", effect: "deny", provenance: "role-or-operator" },
+          { action: "shell", resource: "*", effect: "deny", provenance: "role-or-operator" },
+        ],
+        complete: true,
+      }),
+    })
+
+    const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("answer a read-only question")]))).stream)
+
+    expect(parts.at(-1)?.type).toBe("finish")
+    expect(sentParams(log, "session/set_mode").map((params) => params.modeId)).toEqual(["ask"])
+    expect(sentParams(log, "session/prompt")).toHaveLength(1)
+    expect(bindingAt(store, CHILD)).toMatchObject({ scopePolicy: expect.objectContaining({ coverage: ["read-only-mode"] }) })
+    const sessionNew = readLog(log).find((frame) => {
+      if (frame.direction !== "out") return false
+      const result = frame.msg?.result
+      return typeof result === "object" && result !== null && "sessionId" in result && "configOptions" in result
+    })?.msg?.result
+    expect(sessionNew).toMatchObject({
+      configOptions: [{ id: "mode" }, { id: "model" }],
+      modes: { availableModes: ["accept-edits", "smart", "ask", "plan", "bypass"].map((id) => ({ id })) },
+    })
   })
 })

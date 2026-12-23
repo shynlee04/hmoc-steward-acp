@@ -2,9 +2,18 @@ import { expect, test } from "bun:test"
 import { type AcpEvents } from "../src/acp"
 import type { EngineLaunchInput, PreparedEngineLaunch } from "../src/engine-launch"
 import type { HarnessEngine } from "../src/engine-port"
-import { openDevinSession } from "../src/harnesses/devin"
+import { canonicalSessionOpenerFor } from "../src/harnesses/registry"
 import { createV1CanonicalClient } from "../src/harnesses/v1-session"
 import { FAKE_BIN, fakeEngineSpawn } from "./support/engine"
+
+const openDevin = (
+  input: EngineLaunchInput,
+  prepare: (launch: EngineLaunchInput) => PreparedEngineLaunch,
+) => {
+  const opener = canonicalSessionOpenerFor("devin", prepare)
+  if (opener === undefined) throw new Error("missing devin session opener")
+  return opener(input)
+}
 
 const cwd = import.meta.dir
 const prepareFake = (options: Parameters<typeof fakeEngineSpawn>[0]) =>
@@ -18,7 +27,7 @@ const prepareFake = (options: Parameters<typeof fakeEngineSpawn>[0]) =>
 test("the caller receives the live permission request once and its decision reaches the same turn", async () => {
   const permissionRequests: Parameters<NonNullable<AcpEvents["onPermission"]>>[0][] = []
   const updates: string[] = []
-  const session = await openDevinSession({
+  const session = await openDevin({
     cwd,
     events: {
       onUpdate: (_, update) => { if (update.content?.text !== undefined) updates.push(update.content.text) },
@@ -41,7 +50,7 @@ test("the caller receives the live permission request once and its decision reac
 
 test("session/load replay reaches the caller's update callback before canonical resume returns", async () => {
   const updates: { sessionId: string; text: string }[] = []
-  const session = await openDevinSession({
+  const session = await openDevin({
     cwd,
     events: {
       onUpdate: (sessionId, update) => {
@@ -61,7 +70,7 @@ test("session/load replay reaches the caller's update callback before canonical 
 
 test("cancelling a live turn settles it once across concurrent readers and evicts the flight after settlement", async () => {
   const live = Promise.withResolvers<void>()
-  const session = await openDevinSession({
+  const session = await openDevin({
     cwd,
     events: { onUpdate: (_, update) => { if (update.sessionUpdate === "tool_call") live.resolve() } },
   }, prepareFake({ scenario: "jobs" }))
@@ -116,7 +125,7 @@ test("a rejecting engine.close() still clears retained flights", async () => {
 })
 
 test("a v1 boolean write succeeds without blocking supported select writes", async () => {
-  const session = await openDevinSession({ cwd, events: {} }, prepareFake({}))
+  const session = await openDevin({ cwd, events: {} }, prepareFake({}))
   try {
     const created = await session.client.newSession({ cwd })
     const sessionId = created.sessionId

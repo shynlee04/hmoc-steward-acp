@@ -59,7 +59,7 @@ const writeClaudeFakeBin = (filePath: string, logPath: string, tag: string): str
   const packageRoot = join(dirname(filePath), "..")
   writeFileSync(join(packageRoot, "package.json"), JSON.stringify({
     name: "@agentclientprotocol/claude-agent-acp",
-    version: "0.117.1",
+    version: "0.118.1",
     bin: { "claude-agent-acp": "dist/index.js" },
   }))
   return readArtifactIdentity(realPathOf(filePath)).sha256
@@ -171,7 +171,7 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
     writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
     writeFileSync(join(dir, "node_modules/@agentclientprotocol/claude-agent-acp/package.json"), JSON.stringify({
       name: "@agentclientprotocol/claude-agent-acp",
-      version: "0.117.1",
+      version: "0.118.1",
       bin: { "claude-agent-acp": "dist/index.js" },
     }))
     const resolved = realPathOf(bin)
@@ -179,7 +179,7 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
 
     const validProvenance: AcpBinaryProvenance = {
       path: resolved,
-      version: "0.117.1",
+      version: "0.118.1",
       source: "options",
       identity,
     }
@@ -199,7 +199,7 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
       harness: "claude-acp",
       acpBinary: {
         path: resolved,
-        version: "0.117.1",
+        version: "0.118.1",
         identity,
       },
       readTextFile: true,

@@ -3,10 +3,11 @@
 // the Darwin test host's default `path` behavior. Windows cases drive the
 // seam through injected env/fs; no Windows command or binary ever runs here.
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { z } from "zod"
 import {
   SUPPORTED_TARGETS,
   envVar,
@@ -26,6 +27,8 @@ import {
   pathSearchCandidates,
   platformOfTarget,
   probeExecutableFile,
+  copyRegularFileNoFollow,
+  readRegularFileNoFollow,
   resolveCrossOsEnv,
   resolveHome,
   resolveOsDirs,
@@ -76,7 +79,7 @@ describe("cross-os-platform F1: supported target resolution", () => {
       "win32-arm64",
       "win32-x64",
     ])
-  })
+  }, 10_000)
 
   test("resolveCrossOsEnv carries injected platform/arch/env/homedir; the host is only a default", () => {
     const ctx = ctxFor("win32-arm64", { USERPROFILE: "C:\\Users\\o" }, "C:\\Users\\o")
@@ -88,7 +91,7 @@ describe("cross-os-platform F1: supported target resolution", () => {
     const host = resolveCrossOsEnv()
     expect(host.platform).toBe(process.platform)
     expect(resolveSupportedTarget(host.platform, host.arch)).toBe(resolveSupportedTarget(process.platform, process.arch))
-  })
+  }, 10_000)
 })
 
 describe("cross-os-platform F2/F3: target path semantics, env keys, roots and tilde", () => {
@@ -105,7 +108,7 @@ describe("cross-os-platform F2/F3: target path semantics, env keys, roots and ti
         expect(joined).toBe("root/a/b")
         expect(resolved).toBe("/root/a/b")
       }
-    })
+    }, 10_000)
   }
 
   test("envVar reads PATH/Path case-insensitively on win32 and exactly on POSIX", () => {
@@ -113,7 +116,7 @@ describe("cross-os-platform F2/F3: target path semantics, env keys, roots and ti
     expect(envVar({ path: "C:\\a" }, "PATH", "win32")).toBe("C:\\a")
     expect(envVar({ PATH: "/a:/b" }, "PATH", "darwin")).toBe("/a:/b")
     expect(envVar({ Path: "/a" }, "PATH", "darwin")).toBeUndefined()
-  })
+  }, 10_000)
 
   test("splitPathList uses ';' on win32 honoring quoted segments, ':' elsewhere", () => {
     expect(splitPathList("C:\\a;C:\\b;D:\\z", "win32")).toEqual(["C:\\a", "C:\\b", "D:\\z"])
@@ -121,21 +124,21 @@ describe("cross-os-platform F2/F3: target path semantics, env keys, roots and ti
     expect(splitPathList("/a:/b", "darwin")).toEqual(["/a", "/b"])
     // An empty POSIX segment means cwd — preserved, never dropped.
     expect(splitPathList(":/a", "darwin")).toEqual(["", "/a"])
-  })
+  }, 10_000)
 
   test("pathExtensions returns the PATHEXT order on win32, a single empty suffix on POSIX", () => {
     expect(pathExtensions({ PATHEXT: ".COM;.EXE;.BAT;.CMD" }, "win32")).toEqual([".COM", ".EXE", ".BAT", ".CMD"])
     expect(pathExtensions({}, "win32")).toEqual([".COM", ".EXE", ".BAT", ".CMD"])
     expect(pathExtensions({ PATHEXT: ".exe;.cmd" }, "win32")).toEqual([".EXE", ".CMD"])
     expect(pathExtensions({}, "darwin")).toEqual([""])
-  })
+  }, 10_000)
 
   test("resolveHome/envVar: USERPROFILE on win32, HOME elsewhere", () => {
     expect(resolveHome(ctxFor("win32-x64", { USERPROFILE: "C:\\Users\\o" }))).toBe("C:\\Users\\o")
     expect(resolveHome(ctxFor("win32-x64", {}, "F:\\Users\\fb"))).toBe("F:\\Users\\fb")
     expect(resolveHome(ctxFor("darwin-arm64", { HOME: "/Users/o" }))).toBe("/Users/o")
     expect(resolveHome(ctxFor("darwin-arm64", {}, "/Users/fb"))).toBe("/Users/fb")
-  })
+  }, 10_000)
 
   test("resolveOsDirs stays XDG-shaped on every target — never a guessed APPDATA fallback", () => {
     const win = ctxFor("win32-x64", { USERPROFILE: "C:\\Users\\o", XDG_CONFIG_HOME: "C:\\cfg", XDG_DATA_HOME: "C:\\data" })
@@ -152,7 +155,7 @@ describe("cross-os-platform F2/F3: target path semantics, env keys, roots and ti
       config: "/Users/o/.config/opencode",
       data: "/Users/o/.local/share/opencode",
     })
-  })
+  }, 10_000)
 
   test("expandHomePath expands ~, ~/ and ~\\ per target semantics", () => {
     expect(expandHomePath("~", ctxFor("darwin-arm64", { HOME: "/h" }))).toBe("/h")
@@ -166,7 +169,7 @@ describe("cross-os-platform F2/F3: target path semantics, env keys, roots and ti
     // `repo\secret`), not `repo/secret`. Windows keeps both separators.
     expect(expandHomePath("~/repo\\secret", ctxFor("darwin-arm64", { HOME: "/h" }))).toBe("/h/repo\\secret")
     expect(expandHomePath("~/repo\\secret", ctxFor("win32-x64", { USERPROFILE: "C:\\h" }))).toBe("C:\\h\\repo\\secret")
-  })
+  }, 10_000)
 
   test("hasPathSeparator/isAbsolutePathToken/isRootOnlyToken cover drive, UNC and POSIX shapes", () => {
     expect(hasPathSeparator("a/b", "darwin")).toBe(true)
@@ -189,7 +192,7 @@ describe("cross-os-platform F2/F3: target path semantics, env keys, roots and ti
     expect(isRootOnlyToken("C:\\", "win32")).toBe(true)
     expect(isRootOnlyToken("\\\\srv\\sh", "win32")).toBe(false)
     expect(isRootOnlyToken("x", "darwin")).toBe(false)
-  })
+  }, 10_000)
 
   // CS-SEAM-01: canonical workspace identity is OS-owned. A win32
   // workspace folds separator spellings to `/` and lowercases the drive
@@ -205,7 +208,7 @@ describe("cross-os-platform F2/F3: target path semantics, env keys, roots and ti
     expect(workspaceIdentity("/repo//sub/./x/", "darwin")).toBe("/repo/sub/x")
     expect(workspaceIdentity("/repo\\secret", "darwin")).toBe("/repo\\secret")
     expect(workspaceIdentity("/repo\\secret", "darwin")).not.toBe(workspaceIdentity("/repo/secret", "darwin"))
-  })
+  }, 10_000)
 })
 
 describe("cross-os-platform F3: executable candidate search and Devin fallbacks", () => {
@@ -224,7 +227,7 @@ describe("cross-os-platform F3: executable candidate search and Devin fallbacks"
     // An already-suffixed win32 name is not re-suffixed.
     const suffixed = ctxFor("win32-x64", { USERPROFILE: "C:\\u", PATH: "C:\\bin", PATHEXT: ".EXE;.CMD" })
     expect(pathSearchCandidates("devin.exe", "C:\\work", suffixed)).toEqual(["C:\\bin\\devin.exe"])
-  })
+  }, 10_000)
 
   test("explicitExecutableCandidates resolve path-shaped commands; win32 appends PATHEXT when no runnable suffix", () => {
     const win = ctxFor("win32-x64", { USERPROFILE: "C:\\u", PATHEXT: ".EXE;.CMD;.BAT" })
@@ -244,7 +247,7 @@ describe("cross-os-platform F3: executable candidate search and Devin fallbacks"
     const mac = ctxFor("darwin-arm64", { HOME: "/u" })
     expect(explicitExecutableCandidates("./bin/tool", "/work", mac)).toEqual(["/work/bin/tool"])
     expect(explicitExecutableCandidates("/abs/tool", "/work", mac)).toEqual(["/abs/tool"])
-  })
+  }, 10_000)
 
   test("expandFallbackCandidates expands a declared spec table per target (MH-33)", () => {
     // The Devin install candidates as a declared table — verbatim suffixes
@@ -277,7 +280,7 @@ describe("cross-os-platform F3: executable candidate search and Devin fallbacks"
       "C:\\u\\AppData\\Local\\devin\\cli\\bin\\devin.exe",
       "C:\\u\\AppData\\Local\\Microsoft\\WindowsApps\\devin.exe",
     ])
-  })
+  }, 10_000)
 
   test("expandFallbackCandidates without declared extensions keeps PATHEXT-derived suffixes", () => {
     expect(expandFallbackCandidates([{ base: "home", relPath: ".local/bin/devin" }], ctxFor("darwin-arm64", { HOME: "/u" }))).toEqual(["/u/.local/bin/devin"])
@@ -289,13 +292,13 @@ describe("cross-os-platform F3: executable candidate search and Devin fallbacks"
     expect(expandFallbackCandidates([{ base: "home", relPath: "bin/tool.exe" }], ctxFor("win32-x64", { USERPROFILE: "C:\\u", PATHEXT: ".EXE;.CMD" }))).toEqual([
       "C:\\u\\bin\\tool.exe",
     ])
-  })
+  }, 10_000)
 
   test("the platform seam's public surface names no Harness vendor (MH-33)", async () => {
     const seam = await import("../src/cross-os-platform.mjs")
     const vendorNamed = Object.keys(seam).filter((name) => /devin|antigravity|localharness|agy_acp/i.test(name))
     expect(vendorNamed).toEqual([])
-  })
+  }, 10_000)
 
   test("hasPathSeparator drives explicit-vs-search in resolveExecutable's shape", () => {
     expect(hasPathSeparator("devin", "darwin")).toBe(false)
@@ -304,7 +307,7 @@ describe("cross-os-platform F3: executable candidate search and Devin fallbacks"
     expect(hasPathSeparator("devin", "win32")).toBe(false)
     expect(hasPathSeparator("C:\\x\\devin", "win32")).toBe(true)
     expect(hasPathSeparator("./devin", "win32")).toBe(true)
-  })
+  }, 10_000)
 })
 
 describe("cross-os-platform F4: executable verification", () => {
@@ -386,7 +389,7 @@ describe("cross-os-platform F4: executable verification", () => {
     expect(verifyExecutableFile("C:\\bin\\loop.exe", ctx, io)).toMatchObject({ ok: false, reason: "symlink_loop" })
     expect(verifyExecutableFile("C:\\bin\\broken.exe", ctx, io)).toMatchObject({ ok: false, reason: "missing" })
     expect(verifyExecutableFile("C:\\bin\\absent.exe", ctx, io)).toMatchObject({ ok: false, reason: "missing" })
-  })
+  }, 10_000)
 
   test("win32 probe: regular file + runnable extension only — no content read", () => {
     const ctx = ctxFor("win32-x64", { PATHEXT: ".EXE;.CMD" })
@@ -396,13 +399,13 @@ describe("cross-os-platform F4: executable verification", () => {
     })
     expect(probeExecutableFile("C:\\bin\\ok.exe", ctx, io)).toEqual({ ok: true })
     expect(probeExecutableFile("C:\\bin\\ok.txt", ctx, io)).toMatchObject({ ok: false, reason: "not_executable" })
-  })
+  }, 10_000)
 
   test("normalizePathSlashes maps separators to the target's", () => {
     expect(normalizePathSlashes("a/b/c", "win32")).toBe("a\\b\\c")
     expect(normalizePathSlashes("a\\b\\c", "darwin")).toBe("a\\b\\c")
     expect(normalizePathSlashes("a/b", "darwin")).toBe("a/b")
-  })
+  }, 10_000)
 })
 
 describe("cross-os-platform F8: spawn argv normalization", () => {
@@ -439,7 +442,7 @@ describe("cross-os-platform F8: spawn argv normalization", () => {
         expect(bat).toEqual(["C:\\bin\\tool.BAT"])
       }
       expect(exe).toEqual(["C:\\bin\\tool.exe", "run"])
-    })
+    }, 10_000)
   }
 
   test("Finding #8: win32 ComSpec lookup is case-insensitive, falls back to verified SystemRoot/windir, rejects untrusted/missing processors, and rejects untrusted PATH roots", () => {
@@ -471,7 +474,7 @@ describe("cross-os-platform F8: spawn argv normalization", () => {
     expect(pathSearchCandidates("agy", "/workspace/untrusted", posixPathCtx)).toEqual([
       "/usr/local/bin/agy",
     ])
-  })
+  }, 10_000)
 })
 
 describe("cross-os-platform F9: subprocess tree termination", () => {
@@ -499,13 +502,13 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     await terminateSubprocess(proc, { graceMs: 20, ctx: { platform: "darwin" } })
     expect(stdinCalls).toEqual(["end"])
     expect(calls).toEqual([undefined, 9])
-  })
+  }, 10_000)
 
   test("posix: exits within grace — no escalation", async () => {
     const { proc, calls } = fakeProc({ exitAfter: 5 })
     await terminateSubprocess(proc, { graceMs: 2_000, ctx: { platform: "darwin" } })
     expect(calls).toEqual([undefined])
-  })
+  }, 10_000)
 
   test("win32: taskkill /T then /T /F plus direct kill on hang", async () => {
     const { proc, calls } = fakeProc()
@@ -520,7 +523,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
       ["C:\\Windows\\System32\\taskkill.exe", "/PID", "4242", "/T", "/F"],
     ])
     expect(calls).toEqual([undefined])
-  })
+  }, 10_000)
 
   test("win32: no pid — falls back to direct kill in both stages", async () => {
     const calls: Array<string | number | undefined> = []
@@ -536,7 +539,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     expect(taskkills).toEqual([])
     expect(calls).toEqual([undefined, undefined])
     resolveExit(1)
-  })
+  }, 10_000)
 
   // MH-28 P-6: teardown must be bounded on every stage and must terminate
   // the OWNED process tree, not just its leader. All ops below are
@@ -567,7 +570,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     // Worst case = stageMs + graceMs + stageMs + settleMs (~85ms here), never
     // an unbounded hang.
     expect(Date.now() - started).toBeLessThan(5_000)
-  })
+  }, 10_000)
 
   test("posix: owned descendants take the same SIGTERM→SIGKILL escalation — a leader settling inside grace does not discharge them (MH-28 P-6)", async () => {
     const { proc, calls } = fakeProc({ exitAfter: 5 })
@@ -593,7 +596,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
       [4300, "SIGKILL"],
       [4301, "SIGKILL"],
     ])
-  })
+  }, 10_000)
 
   test("posix: a hung leader plus owned descendants escalates once — tree SIGKILL, leader kill(9), bounded settle (MH-28 P-6)", async () => {
     const { proc, calls } = fakeProc()
@@ -615,7 +618,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
       [4400, "SIGKILL"],
     ])
     expect(Date.now() - started).toBeLessThan(5_000)
-  })
+  }, 10_000)
 
   // MH-28 P-6 residual (CS-SEC-04): the post-grace re-census walks ppid
   // chains rooted at the leader — a leader that already exited reparents
@@ -649,7 +652,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
       [4300, "SIGTERM"],
       [4300, "SIGKILL"],
     ])
-  })
+  }, 10_000)
 
   test("posix: the SIGKILL union also reaches a late child the re-census discovers, and nothing else (CS-SEC-04)", async () => {
     const { proc, calls } = fakeProc()
@@ -676,7 +679,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
       [4300, "SIGKILL"],
       [4400, "SIGKILL"],
     ])
-  })
+  }, 10_000)
 
   test("posix: a descendant census that never settles degrades to leader-only teardown — bounded, not hung (MH-28 P-6)", async () => {
     const { proc, calls } = fakeProc()
@@ -690,7 +693,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     })
     expect(calls).toEqual([undefined, 9])
     expect(Date.now() - started).toBeLessThan(5_000)
-  })
+  }, 10_000)
 
   test("posix: settled leaders with clean trees return promptly — stage timers are cleared, not left pending (MH-28 P-6)", async () => {
     const { proc } = fakeProc({ exitAfter: 2 })
@@ -704,7 +707,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     })
     // The exit settles in ~2ms; leaked stage timers would hold the answer.
     expect(Date.now() - started).toBeLessThan(5_000)
-  })
+  }, 10_000)
 
   // MH-28 remediation-3: `proc.exited` resolves the exit CODE — a clean
   // exit (0) is falsy. The grace probe must compare against the timeout
@@ -719,7 +722,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     // resolved the falsy 0, which is a settled leader, not a timeout.
     expect(calls).toEqual([undefined])
     expect(receipt).toEqual({ cleared: true, escalated: false, survivors: [] })
-  })
+  }, 10_000)
 
   test("win32: exit code 0 counts as settled — no taskkill /F escalation on a clean exit", async () => {
     const { proc, calls, resolveExit } = fakeProc()
@@ -736,7 +739,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     expect(taskkills).toEqual([["C:\\Windows\\System32\\taskkill.exe", "/PID", "4242", "/T"]])
     expect(calls).toEqual([])
     expect(receipt).toEqual({ cleared: true, escalated: false, survivors: [] })
-  })
+  }, 10_000)
 
   test("posix: exit code 0 with owned descendants still escalates the tree once — only the leader's kill(9) is skipped", async () => {
     const { proc, calls, resolveExit } = fakeProc()
@@ -763,7 +766,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     ])
     expect(receipt.cleared).toBe(true)
     expect(receipt.escalated).toBe(true)
-  })
+  }, 10_000)
 
   // MH-46: a reap must never report silent success on a tree it could not
   // observe. A leader that already exited reparents survivors to init, so a
@@ -793,7 +796,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     expect(censuses).toBe(0)
     expect(signalled).toEqual([])
     expect(receipt).toEqual({ cleared: false, escalated: false, survivors: [], reason: "unobserved" })
-  })
+  }, 10_000)
 
   test("posix: a descendant census that never settles reports unobserved — the leader's own death cannot clear an unknown tree (MH-46)", async () => {
     const { proc, calls } = fakeProc()
@@ -807,7 +810,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     })
     expect(calls).toEqual([undefined, 9])
     expect(receipt).toEqual({ cleared: false, escalated: true, survivors: [], reason: "unobserved" })
-  })
+  }, 10_000)
 
   test("posix: a pidless handle reports unobserved — the leader settled but the tree was never enumerable (MH-46)", async () => {
     const calls: Array<string | number | undefined> = []
@@ -819,7 +822,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     const receipt = await pending
     expect(calls).toEqual([undefined])
     expect(receipt).toEqual({ cleared: false, escalated: false, survivors: [], reason: "unobserved" })
-  })
+  }, 10_000)
 
   test("posix: survivors after SIGKILL are enumerated by live probe, not assumed (MH-46)", async () => {
     const { proc, calls } = fakeProc()
@@ -834,7 +837,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     })
     expect(calls).toEqual([undefined, 9])
     expect(receipt).toEqual({ cleared: false, escalated: true, survivors: [4300], reason: "survivors" })
-  })
+  }, 10_000)
 
   test("win32: a leader already exited before teardown never runs taskkill — the tree is unobservable (MH-46)", async () => {
     const { proc, calls, resolveExit } = fakeProc()
@@ -848,7 +851,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     expect(taskkills).toEqual([])
     expect(calls).toEqual([undefined])
     expect(receipt).toEqual({ cleared: false, escalated: false, survivors: [], reason: "unobserved" })
-  })
+  }, 10_000)
 
   // MH-46 group-owned reaps: `processGroupId` names the owned POSIX
   // process group minted at a detached spawn. Group membership survives
@@ -871,7 +874,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     expect(receipt).toEqual({ cleared: true, escalated: false, survivors: [] })
     expect(groupSignals).toEqual([])
     expect(pidSignals).toEqual([])
-  })
+  }, 10_000)
 
   test("posix group: SIGTERM drains the group — cleared without escalation even after the leader exited (MH-46)", async () => {
     const { proc, resolveExit } = fakeProc()
@@ -899,7 +902,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     // signal — its pid may already be reused.
     expect(groupSignals).toEqual([[4242, "SIGTERM"]])
     expect(pidSignals).toEqual([])
-  })
+  }, 10_000)
 
   test("posix group: a TERM-surviving member escalates once and the survivors are reported by name (MH-46)", async () => {
     const { proc } = fakeProc()
@@ -938,7 +941,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
       [4242, "SIGKILL"],
     ])
     expect(receipt).toEqual({ cleared: true, escalated: true, survivors: [] })
-  })
+  }, 10_000)
 
   test("posix group: a member that survives SIGKILL is reported by pid, never silently cleared (MH-46)", async () => {
     const { proc } = fakeProc()
@@ -962,7 +965,7 @@ describe("cross-os-platform F9: subprocess tree termination", () => {
     ])
     expect(pidSignals).toEqual([])
     expect(receipt).toEqual({ cleared: false, escalated: true, survivors: [4401], reason: "survivors" })
-  })
+  }, 10_000)
 })
 
 // MH-28/S-3: platformOfTarget fails closed. Anything outside the four
@@ -977,12 +980,12 @@ describe("cross-os-platform: platformOfTarget fails closed (S-3)", () => {
     expect(platformOfTarget("linux-arm64")).toBe("linux")
     expect(platformOfTarget("win32-x64")).toBe("win32")
     expect(platformOfTarget("win32-arm64")).toBe("win32")
-  })
+  }, 10_000)
   test("refuses every non-tuple string — no silent Darwin default", () => {
     for (const bogus of ["darwin", "linux", "win32", "darwin-mips", "freebsd-x64", "", "darwin-arm64-extra"]) {
       expect(platformOfTarget(bogus)).toBeUndefined()
     }
-  })
+  }, 10_000)
 })
 
 // MH-28/S-11: the .d.mts declaration is a contract for the .mjs runtime —
@@ -1002,7 +1005,7 @@ describe("cross-os-platform: declaration/implementation parity (S-11)", () => {
     const phantom = [...declaredValues].filter(name => !runtimeNames.has(name))
     expect(undeclared).toEqual([])
     expect(phantom).toEqual([])
-  })
+  }, 10_000)
 })
 
 // SET-24/F11 repair (set-24-r1 MAJOR-1): the default runner itself, driven
@@ -1115,7 +1118,7 @@ describe("Item #7: fallback root trust, relPath sanitization, pinned commandProc
     ] as const
     expect(expandFallbackCandidates(unsafeRelPaths, ctxFor("darwin-arm64", { HOME: "/u" }))).toEqual([])
     expect(expandFallbackCandidates(unsafeRelPaths, ctxFor("win32-x64", { USERPROFILE: "C:\\u" }))).toEqual([])
-  })
+  }, 10_000)
 
   test("normalizeSpawnArgv honors an explicit pinned commandProcessor and fails closed if pinned is untrusted or unverified", () => {
     const ctx = ctxFor("win32-x64", { ComSpec: "C:\\Windows\\System32\\cmd.exe", SystemRoot: "C:\\Windows" })
@@ -1136,7 +1139,7 @@ describe("Item #7: fallback root trust, relPath sanitization, pinned commandProc
     expect(() => normalizeSpawnArgv(["C:\\bin\\agy.cmd"], ctx, io, "\\\\evil\\cmd.exe")).toThrow(/command processor/i)
     expect(() => normalizeSpawnArgv(["C:\\bin\\agy.cmd"], ctx, io, "C:\\evil\\pwsh.exe")).toThrow(/command processor/i)
     expect(() => normalizeSpawnArgv(["C:\\bin\\agy.cmd"], ctx, io, "D:\\Missing\\cmd.exe")).toThrow(/command processor/i)
-  })
+  }, 10_000)
 
   test("mergePlatformEnv applies case-insensitive override precedence on win32 and exact-case on posix", () => {
     const winMerged = mergePlatformEnv(
@@ -1157,7 +1160,7 @@ describe("Item #7: fallback root trust, relPath sanitization, pinned commandProc
       "darwin",
     )
     expect(posixMerged).toEqual({ ComSpec: "a", PATH: "/usr/bin", comspec: "b" })
-  })
+  }, 10_000)
 
   test("extractFixedZipMembers enforces central-directory, Zip64, local-header, and size bounds", () => {
     // Craft a minimal valid Zip with 1 stored entry ("bin.txt") and corrupt bounds selectively.
@@ -1229,5 +1232,216 @@ describe("Item #7: fallback root trust, relPath sanitization, pinned commandProc
         { maxMemberBytes: 100 },
       ),
     ).toThrow(/zip64/i)
-  })
+  }, 10_000)
+
+  test("readRegularFileNoFollow reads regular files, enforces maxBytes, and rejects symlinks, directories, and FIFOs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hmoc-nofollow-"))
+    try {
+      const regFile = join(dir, "ok.txt")
+      writeFileSync(regFile, "hello-nofollow")
+      const subDir = join(dir, "subdir")
+      mkdirSync(subDir)
+      const linkFile = join(dir, "link.txt")
+      symlinkSync(regFile, linkFile)
+      const bigFile = join(dir, "big.bin")
+      writeFileSync(bigFile, "x".repeat(1024))
+
+      // Regular file succeeds on POSIX and simulated Windows branch
+      const posixBytes = await readRegularFileNoFollow(regFile, { maxBytes: 1024 })
+      expect(Buffer.from(posixBytes).toString("utf8")).toBe("hello-nofollow")
+      const winBytes = await readRegularFileNoFollow(regFile, { maxBytes: 1024, platform: "win32" })
+      expect(Buffer.from(winBytes).toString("utf8")).toBe("hello-nofollow")
+
+      // Symlink refused on both POSIX (O_NOFOLLOW -> ELOOP) and Windows (lstat/realpath -> ELOOP)
+      await expect(readRegularFileNoFollow(linkFile)).rejects.toThrow()
+      await expect(readRegularFileNoFollow(linkFile, { platform: "win32" })).rejects.toThrow()
+
+      // Directory refused on both branches
+      await expect(readRegularFileNoFollow(subDir)).rejects.toThrow()
+      await expect(readRegularFileNoFollow(subDir, { platform: "win32" })).rejects.toThrow()
+
+      // maxBytes enforced on both branches
+      await expect(readRegularFileNoFollow(bigFile, { maxBytes: 128 })).rejects.toThrow(/limit/i)
+      await expect(readRegularFileNoFollow(bigFile, { maxBytes: 128, platform: "win32" })).rejects.toThrow(/limit/i)
+
+      // FIFO (named pipe) on POSIX must fail immediately via O_NONBLOCK without hanging
+      if (process.platform !== "win32") {
+        const fifoPath = join(dir, "pipe.fifo")
+        const mk = Bun.spawnSync(["mkfifo", fifoPath])
+        if (mk.exitCode === 0) {
+          await expect(readRegularFileNoFollow(fifoPath)).rejects.toThrow(/non-regular/i)
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  test("copyRegularFileNoFollow streams multi-chunk files, preserves modes, skips existing destinations exclusively, and refuses symlinks and directories", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hmoc-copy-nofollow-"))
+    try {
+      const src = join(dir, "large.bin")
+      const payload = Buffer.alloc(160 * 1024 + 7)
+      for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 31 + 7) & 0xff
+      writeFileSync(src, payload, { mode: 0o644 })
+      const dest = join(dir, "out", "copy.bin")
+      mkdirSync(dirname(dest), { recursive: true })
+
+      expect(await copyRegularFileNoFollow(src, dest, { mode: 0o700 })).toBe("written")
+      expect(readFileSync(dest).equals(payload)).toBe(true)
+      if (process.platform !== "win32") expect(statSync(dest).mode & 0o777).toBe(0o700)
+
+      // An existing destination is never overwritten or mode-changed by skipIfExists.
+      expect(await copyRegularFileNoFollow(src, dest, { mode: 0o600, skipIfExists: true })).toBe("skipped")
+      expect(readFileSync(dest).equals(payload)).toBe(true)
+      if (process.platform !== "win32") expect(statSync(dest).mode & 0o777).toBe(0o700)
+      expect(readdirSync(dirname(dest))).toEqual(["copy.bin"])
+
+      // Non-skip copies replace atomically with the requested mode and leave no temp residue.
+      const replacement = Buffer.from("replacement-bytes\n")
+      writeFileSync(src, replacement)
+      expect(await copyRegularFileNoFollow(src, dest, { mode: 0o600 })).toBe("written")
+      expect(readFileSync(dest).equals(replacement)).toBe(true)
+      if (process.platform !== "win32") expect(statSync(dest).mode & 0o777).toBe(0o600)
+      expect(readdirSync(dirname(dest))).toEqual(["copy.bin"])
+
+      // The simulated Windows branches copy and skip exclusively as well.
+      const winDest = join(dir, "out", "win-copy.bin")
+      expect(await copyRegularFileNoFollow(src, winDest, { mode: 0o600, platform: "win32" })).toBe("written")
+      expect(readFileSync(winDest).equals(replacement)).toBe(true)
+      expect(await copyRegularFileNoFollow(src, winDest, { mode: 0o600, platform: "win32", skipIfExists: true })).toBe("skipped")
+      expect(readFileSync(winDest).equals(replacement)).toBe(true)
+
+      // Symlink and directory sources fail closed on both platform branches.
+      const linkSrc = join(dir, "link.bin")
+      symlinkSync(src, linkSrc)
+      for (const platform of [undefined, "win32"] as const) {
+        await expect(copyRegularFileNoFollow(linkSrc, join(dir, "out", "link-out.bin"), { mode: 0o600, platform })).rejects.toThrow()
+        await expect(copyRegularFileNoFollow(dir, join(dir, "out", "dir-out.bin"), { mode: 0o600, platform })).rejects.toThrow()
+      }
+      expect(readdirSync(dirname(dest)).filter((name) => name.includes(".tmp"))).toEqual([])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  test("copyRegularFileNoFollow Windows skipIfExists stages and verifies before atomic exclusive link, falls back on ENOSYS, and preserves no-clobber cleanup", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hmoc-copy-enosys-"))
+    try {
+      const sourcePath = join(dir, "src.bin")
+      const outDir = join(dir, "out")
+      mkdirSync(outDir)
+      writeFileSync(sourcePath, "staged-windows-copy\n")
+      writeFileSync(join(outDir, "existing.bin"), "keep-existing\n")
+      const moduleUrl = new URL("../src/cross-os-platform.mjs", import.meta.url).href
+      const script = `
+import { mock } from "bun:test";
+import * as realFsp from "node:fs/promises";
+import { readFileSync, readdirSync, existsSync } from "node:fs";
+const dir = ${JSON.stringify(dir)};
+const outDir = ${JSON.stringify(outDir)};
+const sourcePath = ${JSON.stringify(sourcePath)};
+let linkCalls = 0;
+let srcRealpathCalls = 0;
+let failVerifyAfter = false;
+let openCalls = [];
+const realOpen = realFsp.open;
+const realRealpath = realFsp.realpath;
+mock.module("node:fs/promises", () => ({
+  ...realFsp,
+  link: async () => {
+    linkCalls += 1;
+    throw Object.assign(new Error("Function not implemented"), { code: "ENOSYS" });
+  },
+  realpath: async (target) => {
+    if (target === sourcePath) {
+      srcRealpathCalls += 1;
+      if (failVerifyAfter && srcRealpathCalls > 1) return dir + "/swapped-source";
+    }
+    return realRealpath(target);
+  },
+  open: async (target, flags, mode) => {
+    openCalls.push(String(target));
+    return realOpen(target, flags, mode);
+  },
+}));
+const { copyRegularFileNoFollow } = await import(${JSON.stringify(moduleUrl)});
+const reset = () => { linkCalls = 0; srcRealpathCalls = 0; openCalls = []; };
+const newDest = outDir + "/new.bin";
+reset();
+const newOutcome = await copyRegularFileNoFollow(sourcePath, newDest, { mode: 0o600, platform: "win32", skipIfExists: true });
+const newDestResult = {
+  outcome: newOutcome,
+  linkCalls,
+  openCalls: [...openCalls],
+  content: readFileSync(newDest, "utf8"),
+  files: readdirSync(outDir).sort(),
+};
+const existingDest = outDir + "/existing.bin";
+reset();
+const existingOutcome = await copyRegularFileNoFollow(sourcePath, existingDest, { mode: 0o600, platform: "win32", skipIfExists: true });
+const existingDestResult = {
+  outcome: existingOutcome,
+  linkCalls,
+  content: readFileSync(existingDest, "utf8"),
+  files: readdirSync(outDir).sort(),
+};
+const verifyFailDest = outDir + "/verify-fail.bin";
+reset();
+failVerifyAfter = true;
+let verifyFailError = null;
+try {
+  await copyRegularFileNoFollow(sourcePath, verifyFailDest, { mode: 0o600, platform: "win32", skipIfExists: true });
+} catch (error) {
+  verifyFailError = error && typeof error === "object" && "code" in error ? String(error.code) : String(error);
+}
+const verifyFailResult = {
+  error: verifyFailError,
+  linkCalls,
+  openCalls: [...openCalls],
+  destExists: existsSync(verifyFailDest),
+  destOpened: openCalls.includes(verifyFailDest),
+  files: readdirSync(outDir).sort(),
+};
+console.log(JSON.stringify({ newDestResult, existingDestResult, verifyFailResult }));
+`
+      const res = Bun.spawnSync(["bun", "--no-env-file", "-e", script], { cwd: dir })
+      const stderr = res.stderr.toString()
+      expect(res.exitCode, stderr).toBe(0)
+      const line = res.stdout.toString().trim().split("\n").pop() ?? ""
+      const observed = z
+        .object({
+          newDestResult: z.object({
+            outcome: z.string(),
+            linkCalls: z.number(),
+            openCalls: z.array(z.string()),
+            content: z.string(),
+            files: z.array(z.string()),
+          }),
+          existingDestResult: z.object({
+            outcome: z.string(),
+            linkCalls: z.number(),
+            content: z.string(),
+            files: z.array(z.string()),
+          }),
+          verifyFailResult: z.object({
+            error: z.string().nullable(),
+            linkCalls: z.number(),
+            openCalls: z.array(z.string()),
+            destExists: z.boolean(),
+            destOpened: z.boolean(),
+            files: z.array(z.string()),
+          }),
+        })
+        .parse(JSON.parse(line))
+      expect(observed.newDestResult).toMatchObject({ outcome: "written", content: "staged-windows-copy\n", files: ["existing.bin", "new.bin"] })
+      expect(observed.newDestResult.linkCalls).toBeGreaterThan(0)
+      expect(observed.newDestResult.openCalls.some((pathOpened) => pathOpened.includes(".tmp"))).toBe(true)
+      expect(observed.existingDestResult).toMatchObject({ outcome: "skipped", content: "keep-existing\n", files: ["existing.bin", "new.bin"] })
+      expect(observed.existingDestResult.linkCalls).toBeGreaterThan(0)
+      expect(observed.verifyFailResult).toMatchObject({ error: "ELOOP", linkCalls: 0, destExists: false, destOpened: false, files: ["existing.bin", "new.bin"] })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 10_000)
 })

@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url"
+import { isForkNoticeRow } from "./synthetic-classify"
 import {
   asRecord,
   boundedJson as wireBoundedJson,
@@ -145,16 +146,34 @@ const userSidecars = (record: Record<string, unknown>): { readonly skillTexts: r
   return { skillTexts, fileTexts }
 }
 
+const isNonDeliverableHostNoticeSynthetic = (record: Record<string, unknown>): boolean => {
+  if (isForkNoticeRow({ id: record.id, text: record.text })) return true
+  const meta = asRecord(record.metadata)
+  if (meta === undefined) return false
+  if (
+    meta["source"] === "native-delegation" &&
+    (meta["kind"] === "subagent-lineage-index" || meta["kind"] === "acp-doctor-report")
+  ) {
+    return true
+  }
+  if (meta["source"] === "goal" && meta["reminder"] === true) return true
+  if (meta["notice"] === "repl-reset") return true
+  if (meta["source"] === "console.watch" && Object.keys(meta).length === 1) return true
+  return Object.prototype.hasOwnProperty.call(meta, "openai.persistent-reminder")
+}
+
 const projectSynthetic = (
   record: Record<string, unknown>,
   promotedChildIDs?: ReadonlySet<string>,
   suppressedNoticeIds?: ReadonlySet<string>,
-): { readonly kind: "user" | "foreign-subagent"; readonly text: string } | "invalid" => {
+): { readonly kind: "user" | "goal" | "foreign-subagent" | "host-context"; readonly text: string } | "invalid" => {
   if (typeof record.text !== "string") return "invalid"
   const syntheticClass = classifySyntheticRow({ id: record.id, text: record.text, metadata: record.metadata }, promotedChildIDs, suppressedNoticeIds)
   if (syntheticClass === "foreign-subagent") return { kind: "foreign-subagent", text: record.text }
-  if (syntheticClass === "deliverable-background" || syntheticClass === "host-context") {
-    return { kind: "user", text: record.text }
+  if (syntheticClass === "deliverable-background") return { kind: "user", text: record.text }
+  if (syntheticClass === "goal") return { kind: "goal", text: record.text }
+  if (syntheticClass === "host-context") {
+    return { kind: isNonDeliverableHostNoticeSynthetic(record) ? "host-context" : "user", text: record.text }
   }
   return "invalid"
 }

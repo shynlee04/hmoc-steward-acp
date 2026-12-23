@@ -33,6 +33,7 @@ export const DEVIN_WIRE = {
     catalogSensitiveKey: "cognition.ai/catalogSecret",
     timestamp: "cognition.ai/timestamp",
     previewIsShellCommand: "cognition.ai/preview_is_shell_command",
+    supportsImages: "cognition.ai/supportsImages",
     errorKind: "cognition.ai/errorKind",
     retryable: "cognition.ai/retryable",
     userMessage: "user_message",

@@ -207,7 +207,7 @@ describe("MH-45 broker: the foreign-permission evaluate hook answers only verifi
   test("Windows AppData state remains protected under a blanket host allow", () => {
     const mediator = createForeignPermissionMediator({ cwd: "C:\\work", platform: "win32" })
     for (const area of ["Roaming", "Local"]) {
-      for (const stateDirectory of ["OpenCode", "hivemind-steward-oc-devin"]) {
+      for (const stateDirectory of ["OpenCode", "hivemind-steward-oc-devin", "hmoc-steward-acp"]) {
         const root = `C:\\Users\\Example User\\AppData\\${area}\\${stateDirectory}`
         for (const resource of [root, `${root}\\state.json`]) {
           const staged = stage({

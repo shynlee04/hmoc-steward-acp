@@ -29,7 +29,7 @@ test("the npm TUI loads as a no-op without the repo JSX config", () => {
       const installed = ${JSON.stringify(installed)}
       const manifest = JSON.parse(await Bun.file(join(installed, "package.json")).text())
       const { default: plugin } = await import(join(installed, manifest.exports["./tui"]))
-      if (plugin.id !== "hivemind-steward-oc-devin") throw new Error("wrong TUI plugin")
+      if (plugin.id !== "hmoc-steward-acp") throw new Error("wrong TUI plugin")
       const cleanup = await plugin.setup({})
       if (cleanup !== undefined) throw new Error("no-op TUI returned a registration")
       console.log("NPM_TUI_NOOP_OK")

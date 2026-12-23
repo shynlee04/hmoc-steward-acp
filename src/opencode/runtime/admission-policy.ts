@@ -3,25 +3,28 @@ import { readAuthState, resolveActiveAuthAccountId, type AuthStateDocument } fro
 import type { readConsumedStamp } from "../native-inputs"
 import {
   classifyPrimaryAgentTransition,
-  evaluateVendorPlanModeStage,
-  isPlanAgentScope,
-  modeCandidateList,
+  selectPermissionMode,
+  type AdmittedPermissionModeSelection,
 } from "../../core/mode-policy"
 import { evaluateGovernedArtifactUpgrade } from "../../core/artifact-upgrade"
+import { tightenedScopeClasses, type ClassRestrictionFlags } from "../../core/permission-coverage"
 import {
+  type NativePermissionRule,
   type NativeRoleScope,
   type NativeSessionParentage,
   admittedClassRestrictionFlags,
-  classesRequiringAskMediation,
+  assertNever,
   classifyScopeRoleTransition,
   foreignPermissionFloor,
   effectiveEditRule,
   decideScopeAdmission,
+  explicitClassRestrictionFlags,
   effectiveIntentRestrictions,
   harnessPolicyAdmission,
 } from "../../core/permission-policy"
-import { deriveAskingPosture } from "../../harness-profile"
+import { askingRefusalMessage } from "../../harness-profile"
 import type { CanonicalHarnessSession, OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
+import type { TrajectorySwitchCause } from "./admission-switch"
 import {
   governedArtifactRefusalMessage,
   harnessPolicyEvidenceFor,
@@ -34,7 +37,7 @@ import {
 import { bridgeCatalogNow, hasSameProviderCustomAgents, isBridgeEnabled } from "./bridge-grants"
 import { journal } from "./journal"
 import { interruptible, refusalStream } from "./language-stream"
-import { buildScopedCoverage, type PermissionsFacetAssertion } from "./mode-settings"
+import { buildScopedCoverage } from "./mode-settings"
 import type { ProviderRuntime } from "./state"
 
 export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
@@ -42,7 +45,7 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
   readonly childSessionID: string
   readonly signal: AbortSignal
   readonly bound: SessionBinding | undefined
-  readonly switchCause?: "harness" | "account-switch" | "model" | "compaction" | "mode" | "role-tightened"
+  readonly switchCause?: TrajectorySwitchCause
   readonly parentage?: NativeSessionParentage
   readonly recordedAuth?: AuthStateDocument
   readonly release: () => void
@@ -91,20 +94,21 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     !modeSwitch && effectiveFrozen !== undefined
       ? effectiveFrozen
       : freshIntent
-  const isChildRoleChange =
+  const isBoundChildResolved =
     input.parentage?.kind === "child" &&
     effectiveFrozen?.posture === "resolved" &&
-    scope.kind === "resolved" &&
-    effectiveFrozen.agent !== scope.agent
-  const isChildCandidateTightening =
-    isChildRoleChange &&
+    scope.kind === "resolved"
+  const freshCandidatePolicy =
+    scope.kind === "resolved"
+      ? { posture: "resolved" as const, agent: scope.agent, rules: scope.rules, denied: [], complete: scope.complete !== false }
+      : undefined
+  const isCandidateTightening =
+    !modeSwitch &&
     effectiveFrozen !== undefined &&
-    scope.kind === "resolved" &&
-    classifyScopeRoleTransition(
-      effectiveFrozen,
-      { posture: "resolved", agent: scope.agent, rules: scope.rules, denied: [], complete: scope.complete !== false },
-      admissionFloor,
-    ) === "tightened"
+    freshCandidatePolicy !== undefined &&
+    (isBoundChildResolved
+      ? classifyScopeRoleTransition(effectiveFrozen, freshCandidatePolicy, admissionFloor) === "tightened"
+      : tightenedScopeClasses(effectiveFrozen, freshCandidatePolicy, admissionFloor).length > 0)
   const liveCatalog =
     ownedBound !== undefined && input.switchCause === undefined && runtime.isForeignAttached(ownedBound.accountId, ownedBound.foreignSessionID, true)
       ? runtime.sessionCatalogs.getFor(ownedBound.accountId, ownedBound.foreignSessionID)
@@ -118,132 +122,122 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
         readonly agent: string
         readonly derivation: ReturnType<typeof effectiveEditRule> & { readonly policy: "frozen" | "fresh" }
         readonly message: string
+        readonly offending: readonly string[]
       }
     | {
         readonly kind: "ok"
-        readonly isPlanTarget: boolean
-        readonly assertedMode: string
-        readonly modeCandidates: readonly string[]
-        readonly derivedRegime: "delegated" | "asking" | "plan"
+        readonly selection: AdmittedPermissionModeSelection
         readonly derivation: ReturnType<typeof effectiveEditRule> & { readonly policy: "frozen" | "fresh" }
-        readonly askingPermissionsFacet?: PermissionsFacetAssertion
       }
+  const sameHarnessBound =
+    ownedBound !== undefined &&
+    input.switchCause === undefined &&
+    ownedBound.harness === runtime.options.profile.id
+      ? ownedBound
+      : undefined
+  const grantEnabled = sameHarnessBound === undefined || sameHarnessBound.bridge?.enabled === true
+  let liveBridgeCatalogLoaded = false
+  let liveBridgeCatalog: Awaited<ReturnType<typeof bridgeCatalogNow>> | undefined
+  const ensureLiveBridgeCatalog = async () => {
+    if (liveBridgeCatalogLoaded) return liveBridgeCatalog
+    liveBridgeCatalogLoaded = true
+    if (isBridgeEnabled(runtime.options.bridge) && runtime.options.bridgeCatalog !== undefined) {
+      liveBridgeCatalog = await interruptible(bridgeCatalogNow(runtime, childSessionID), signal)
+    }
+    return liveBridgeCatalog
+  }
+  const computeAutoBridgeReady = (catalog: typeof liveBridgeCatalog): boolean =>
+    runtime.options.bridge === "same-provider-auto" &&
+    grantEnabled &&
+    hasSameProviderCustomAgents(catalog ?? { profiles: [], tools: [] }, runtime.options.profile)
+  const bridgeSubagentCoveredFor = (autoReady: boolean): boolean =>
+    (runtime.options.bridge === true || runtime.options.bridge === "same-provider" || autoReady) &&
+    grantEnabled
   const resolveIntentMode = (
-    intent: { readonly posture: "resolved"; readonly agent: string; readonly rules: readonly import("../../core/permission-policy").NativePermissionRule[] } | { readonly posture: "unestablished" },
+    intent:
+      | { readonly posture: "resolved"; readonly agent: string; readonly rules: readonly NativePermissionRule[] }
+      | { readonly posture: "unestablished" },
     availableModes: readonly string[] | undefined,
     policyTag: "frozen" | "fresh",
+    bridgeSubagentCovered: boolean,
   ): ResolvedIntentMode => {
-    const targetPlan = isPlanAgentScope(intent)
     const editRule = effectiveEditRule(intent, admissionFloor)
     const derivation = { ...editRule, policy: policyTag } as const
-    if (targetPlan) {
-      const planStage = evaluateVendorPlanModeStage({
-        harness: runtime.options.profile.id,
-        planMode: runtime.options.profile.planMode,
-        ...(runtime.options.profile.planModes === undefined ? {} : { planModes: runtime.options.profile.planModes }),
-        permissionMediationAvailable: runtime.fsCapable && permissionMediationAvailable,
-        ...(availableModes === undefined ? {} : { availableModeIds: availableModes }),
-      })
-      if (planStage.kind === "refused") {
-        return {
-          kind: "stopped",
-          reason: planStage.reason,
-          agent: scope.kind === "resolved" ? scope.agent : roleAgent,
-          derivation,
-          message: `native delegation: ${planStage.detail}`,
-        }
-      }
-      return {
-        kind: "ok",
-        isPlanTarget: true,
-        assertedMode: planStage.planMode,
-        modeCandidates: modeCandidateList(runtime.options.profile.planMode, runtime.options.profile.planModes),
-        derivedRegime: "plan",
-        derivation,
-      }
-    }
-    const askClasses =
-      intent.posture === "resolved"
-        ? classesRequiringAskMediation(admittedClassRestrictionFlags(intent.rules, admissionFloor))
-        : []
-    const derivedMode = scope.kind === "unknown"
-      ? deriveAskingPosture({ edit: "allow", askClasses: [], permissionMediationAvailable: false, profile: runtime.options.profile })
-      : deriveAskingPosture({ edit: editRule.edit, askClasses, permissionMediationAvailable, profile: runtime.options.profile })
-    if (derivedMode.kind === "refuse") {
+    const admittedRestrictions = intent.posture === "resolved"
+      ? admittedClassRestrictionFlags(intent.rules, admissionFloor)
+      : new Map<string, ClassRestrictionFlags>()
+    const explicitRestrictions = intent.posture === "resolved"
+      ? explicitClassRestrictionFlags(intent.rules)
+      : new Map<string, ClassRestrictionFlags>()
+    const profile = runtime.options.profile
+    const selection = selectPermissionMode({
+      harness: profile.id,
+      metadata: profile.permissionMetadata,
+      delegatedMode: profile.delegatedMode,
+      ...(profile.delegatedModes === undefined ? {} : { delegatedModes: profile.delegatedModes }),
+      ...(profile.planMode === undefined ? {} : { planMode: profile.planMode }),
+      ...(profile.planModes === undefined ? {} : { planModes: profile.planModes }),
+      intent:
+        scope.kind === "unknown"
+          ? { posture: "unknown", agent: scope.agent }
+          : intent.posture === "resolved"
+            ? { posture: "resolved", agent: intent.agent }
+            : { posture: "unestablished" },
+      admittedRestrictions,
+      explicitRestrictions,
+      editRule: editRule.edit,
+      permissionMediationAvailable,
+      planCapacityAvailable: runtime.fsCapable && permissionMediationAvailable,
+      ...(bridgeSubagentCovered ? { bridgeSubagentCovered: true } : {}),
+      ...(availableModes === undefined ? {} : { availableModeIds: availableModes }),
+    })
+    if (selection.kind === "refuse") {
       const agent = scope.kind === "resolved" ? scope.agent : roleAgent
-      return {
-        kind: "stopped",
-        reason: derivedMode.reason,
-        agent,
-        derivation,
-        message:
-          `native delegation: role "${agent}" asks for edits (${derivation.source}) but ${runtime.options.profile.id} has no asking mode — ` +
-          `refused before any foreign work, mode assertion or session/prompt rather than auto-approving edits under ${runtime.options.profile.delegatedMode}`,
-      }
+      const message =
+        selection.reason === "devin-acp-lacks-edit-asking-mode" || selection.reason === "edit-ask-without-asking-mode"
+          ? askingRefusalMessage(profile, selection.reason, agent, derivation.source, selection.offending)
+          : `native delegation: ${selection.detail ?? selection.reason}`
+      return { kind: "stopped", reason: selection.reason, agent, derivation, message, offending: selection.offending }
     }
-    return {
-      kind: "ok",
-      isPlanTarget: false,
-      assertedMode: derivedMode.mode,
-      modeCandidates: derivedMode.modeCandidates,
-      derivedRegime: derivedMode.regime,
-      derivation,
-      ...(derivedMode.permissionsFacet === undefined ? {} : { askingPermissionsFacet: derivedMode.permissionsFacet }),
-    }
+    return { kind: "ok", selection, derivation }
   }
+  const initialIntent = isCandidateTightening ? freshIntent : governingIntent
+  const initialNeedsAutoBridgeProbe =
+    runtime.options.bridge === "same-provider-auto" &&
+    grantEnabled &&
+    initialIntent.posture === "resolved" &&
+    (admittedClassRestrictionFlags(initialIntent.rules, admissionFloor).get("subagent")?.hasAsk === true ||
+      explicitClassRestrictionFlags(initialIntent.rules).get("subagent")?.hasAsk === true)
+  if (initialNeedsAutoBridgeProbe) await ensureLiveBridgeCatalog()
   const initialMode = resolveIntentMode(
-    isChildCandidateTightening ? freshIntent : governingIntent,
-    isChildCandidateTightening ? undefined : liveAvailableModes,
-    isChildCandidateTightening || modeSwitch || effectiveFrozen === undefined ? "fresh" : "frozen",
+    initialIntent,
+    isCandidateTightening ? undefined : liveAvailableModes,
+    isCandidateTightening || modeSwitch || effectiveFrozen === undefined ? "fresh" : "frozen",
+    bridgeSubagentCoveredFor(computeAutoBridgeReady(liveBridgeCatalog)),
   )
   if (initialMode.kind === "stopped") {
     release()
-    journal(runtime, { event: "refused", reason: initialMode.reason, session: childSessionID, agent: initialMode.agent, denied: ["edit"], uncovered: ["edit"], mode_derivation: initialMode.derivation })
+    journal(runtime, { event: "refused", reason: initialMode.reason, session: childSessionID, agent: initialMode.agent, denied: initialMode.offending, uncovered: initialMode.offending, mode_derivation: initialMode.derivation })
     return { kind: "stopped" as const, result: { stream: refusalStream(new Error(initialMode.message)) } }
   }
-  let isPlanTarget = initialMode.isPlanTarget
-  let assertedMode = initialMode.assertedMode
-  let modeCandidates = initialMode.modeCandidates
-  let derivedRegime: "delegated" | "asking" | "plan" = initialMode.derivedRegime
-  let askingPermissionsFacet = initialMode.askingPermissionsFacet
+  let permissionSelection: AdmittedPermissionModeSelection = initialMode.selection
   const modeDerivation = initialMode.derivation
-  const liveBridgeCatalog =
-    isBridgeEnabled(runtime.options.bridge) && runtime.options.bridgeCatalog !== undefined
-      ? await interruptible(bridgeCatalogNow(runtime, childSessionID), signal)
-      : undefined
-  const autoBridgeReady =
-    runtime.options.bridge === "same-provider-auto"
-      ? ownedBound !== undefined
-        ? ownedBound.bridge?.enabled === true &&
-          (liveBridgeCatalog === undefined || hasSameProviderCustomAgents(liveBridgeCatalog, runtime.options.profile))
-        : hasSameProviderCustomAgents(
-            liveBridgeCatalog ?? { profiles: [], tools: [] },
-            runtime.options.profile,
-          )
-      : false
+  await ensureLiveBridgeCatalog()
+  const autoBridgeReady = computeAutoBridgeReady(liveBridgeCatalog)
   const makeScopedCoverage = (
-    planTarget: boolean,
-    regime: "delegated" | "asking" | "plan",
-    mode: string,
+    selection: AdmittedPermissionModeSelection,
     availableModes: readonly string[] | undefined,
-    permissionsFacet: PermissionsFacetAssertion | undefined,
   ) =>
     buildScopedCoverage(runtime, {
-      planTarget,
-      regime,
-      mode,
+      selection,
       availableModes,
       liveCatalog,
-      permissionsFacet,
       autoBridgeReady,
-      grantEnabled: ownedBound === undefined || ownedBound.bridge?.enabled === true,
+      grantEnabled,
     })
   let scopedCoverage = makeScopedCoverage(
-    isPlanTarget,
-    derivedRegime,
-    assertedMode,
-    isChildCandidateTightening ? undefined : liveAvailableModes,
-    askingPermissionsFacet,
+    permissionSelection,
+    isCandidateTightening ? undefined : liveAvailableModes,
   )
   const pinnedLaunch =
     ownedBound !== undefined && input.switchCause === undefined
@@ -258,68 +252,66 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     ownedBound.harness === runtime.options.profile.id
       ? ownedBound.accountId
       : activeAuthAccountId
-  let coverageResult: ReturnType<typeof resolveAdmissionCoverage>
-  try {
-    coverageResult = resolveAdmissionCoverage(runtime, pinnedLaunch, requestedAccountId, childSessionID)
-  } catch (error) {
-    if (error instanceof TrajectoryAdmissionRefusal) {
-      journal(runtime, {
-        event: "refused",
-        reason: error.reason ?? "busy-pinned-engine",
-        session: childSessionID,
-      })
+  const resolveCoverageOrJournal = (
+    launch: ReturnType<typeof resolvePinnedArtifactLaunch>,
+    accountId: string | undefined,
+  ): ReturnType<typeof resolveAdmissionCoverage> => {
+    try {
+      return resolveAdmissionCoverage(runtime, launch, accountId, childSessionID)
+    } catch (error) {
+      if (error instanceof TrajectoryAdmissionRefusal) {
+        journal(runtime, { event: "refused", reason: error.reason ?? "busy-pinned-engine", session: childSessionID })
+      }
+      throw error
     }
-    throw error
   }
-  let { preparedLaunch, effectiveCoverage } = coverageResult
-  const verdict = decideScopeAdmission({
+  const refuseScope = (refused: Extract<ReturnType<typeof decideScopeAdmission>, { readonly kind: "refuse" }>) => {
+    release()
+    journal(runtime, {
+      event: "refused", reason: refused.reason, session: childSessionID,
+      agent: refused.agent, denied: refused.denied, uncovered: refused.uncovered,
+    })
+    return { kind: "stopped" as const, result: { stream: refusalStream(new Error(refused.message)) } }
+  }
+  let { preparedLaunch, effectiveCoverage } = resolveCoverageOrJournal(pinnedLaunch, requestedAccountId)
+  const evaluateAdmission = (coverage: typeof effectiveCoverage) => decideScopeAdmission({
     floor: admissionFloor,
     scope,
     frozen: effectiveFrozen,
-    coverage: scopedCoverage(effectiveCoverage),
-    delegatedMode: assertedMode,
+    coverage: scopedCoverage(coverage),
+    delegatedMode: permissionSelection.mode,
     harness: runtime.options.profile.id,
     ...(input.parentage === undefined ? {} : { parentage: input.parentage.kind }),
   })
-  if (verdict.kind === "refuse") {
-    release()
-    journal(runtime, {
-      event: "refused",
-      reason: verdict.reason,
-      session: childSessionID,
-      agent: verdict.agent,
-      denied: verdict.denied,
-      uncovered: verdict.uncovered,
-    })
-    return { kind: "stopped" as const, result: { stream: refusalStream(new Error(verdict.message)) } }
-  }
+  const verdict = evaluateAdmission(effectiveCoverage)
+  if (verdict.kind === "refuse") return refuseScope(verdict)
   const rotateForTightenedRole = verdict.kind === "rotate-for-tightened-role"
   let effectivePinnedLaunch = pinnedLaunch
   let effectiveRequestedAccountId = requestedAccountId
   let effectiveModeDerivation = modeDerivation
   let effectiveIntent = governingIntent
+  let admittedPolicy = verdict.policy
   if (rotateForTightenedRole) {
     effectiveIntent = freshIntent
-    const rotatedMode = resolveIntentMode(effectiveIntent, undefined, "fresh")
+    const rotatedMode = resolveIntentMode(effectiveIntent, undefined, "fresh", bridgeSubagentCoveredFor(autoBridgeReady))
     if (rotatedMode.kind === "stopped") {
       release()
-      journal(runtime, { event: "refused", reason: rotatedMode.reason, session: childSessionID, agent: rotatedMode.agent, denied: ["edit"], uncovered: ["edit"], mode_derivation: rotatedMode.derivation })
+      journal(runtime, { event: "refused", reason: rotatedMode.reason, session: childSessionID, agent: rotatedMode.agent, denied: rotatedMode.offending, uncovered: rotatedMode.offending, mode_derivation: rotatedMode.derivation })
       return { kind: "stopped" as const, result: { stream: refusalStream(new Error(rotatedMode.message)) } }
     }
-    isPlanTarget = rotatedMode.isPlanTarget
-    assertedMode = rotatedMode.assertedMode
-    modeCandidates = rotatedMode.modeCandidates
-    derivedRegime = rotatedMode.derivedRegime
-    askingPermissionsFacet = rotatedMode.askingPermissionsFacet
+    permissionSelection = rotatedMode.selection
     effectiveModeDerivation = rotatedMode.derivation
-    scopedCoverage = makeScopedCoverage(isPlanTarget, derivedRegime, assertedMode, undefined, askingPermissionsFacet)
+    scopedCoverage = makeScopedCoverage(permissionSelection, undefined)
     effectivePinnedLaunch = undefined
     effectiveRequestedAccountId = activeAuthAccountId
     if (pinnedLaunch !== undefined || requestedAccountId !== activeAuthAccountId) {
-      const rotatedCoverage = resolveAdmissionCoverage(runtime, undefined, activeAuthAccountId, childSessionID)
+      const rotatedCoverage = resolveCoverageOrJournal(undefined, activeAuthAccountId)
       preparedLaunch = rotatedCoverage.preparedLaunch
       effectiveCoverage = rotatedCoverage.effectiveCoverage
     }
+    const rotatedVerdict = evaluateAdmission(effectiveCoverage)
+    if (rotatedVerdict.kind === "refuse") return refuseScope(rotatedVerdict)
+    admittedPolicy = rotatedVerdict.policy
     journal(runtime, {
       event: "role-tightened-rotate",
       session: childSessionID,
@@ -327,13 +319,35 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
       newlyRestricted: verdict.newlyRestricted,
     })
   }
-  const admittedPolicy = verdict.policy
   // Decision 155: the effective intent inventory gates the vendor-owned
   // path. Explicit restrictions that survive shadowing but not the floor's
   // class allowance have no pre-action boundary; a matching qualification
   // record must refuse rather than let the vendor policy or a mode write
   // stand in for them. Proven restrictions take the legacy asserted path.
   const restrictionInventory = effectiveIntentRestrictions(effectiveIntent, admissionFloor)
+  const qualifiesUnrestrictedPin = (servingEngine: Pick<CanonicalHarnessSession, "provenance">): boolean => {
+    const gate = harnessPolicyAdmission({
+      harness: runtime.options.profile.id,
+      evidence: harnessPolicyEvidenceFor({
+        profile: runtime.options.profile,
+        declaredEvidence: runtime.options.harnessPolicyEvidence,
+        explicitRestrictions: new Map(),
+        servingEngine,
+      }),
+      engineStamp: servingEngine.provenance,
+      target: { kind: "new" },
+      explicitRestrictions: new Map(),
+      admittedRestrictions: new Map(),
+    })
+    return gate.kind === "harness-owned"
+  }
+  const qualifiesPlanUpgrade = (servingEngine: Pick<CanonicalHarnessSession, "provenance">): boolean =>
+    permissionSelection.kind === "plan" &&
+    runtime.fsCapable &&
+    runtime.options.permissionBridge !== undefined &&
+    [...restrictionInventory.explicit.keys()].every((klass) => restrictionInventory.admitted.has(klass)) &&
+    qualifiesUnrestrictedPin(servingEngine)
+
   const verifyServingPolicy = (servingEngine: CanonicalHarnessSession, binding: SessionBinding | undefined): boolean => {
     const ownedBinding: OwnedTrajectoryBinding | undefined =
       binding !== undefined && isOwnedTrajectoryBinding(binding) ? binding : undefined
@@ -355,26 +369,32 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
         },
         platform: runtime.crossOsEnv.platform,
       })
-      if (upgradeVerdict.kind !== "unchanged" && upgradeVerdict.kind !== "same-path-upgrade") {
-        journal(runtime, {
-          event: "refused",
-          reason: "artifact-identity-drift",
-          session: childSessionID,
-          denied: [],
-          uncovered: [],
-        })
-        throw new TrajectoryAdmissionRefusal(
-          governedArtifactRefusalMessage(runtime.options.profile.id, effectivePin.acpBinary.path, upgradeVerdict),
-          "artifact-identity-drift",
-        )
-      }
-      if (upgradeVerdict.kind === "same-path-upgrade") {
-        upgradedFromSha = upgradeVerdict.previousSha256
-        effectivePin = {
-          ...effectivePin,
-          acpBinary: servingEngine.provenance.identity,
-          ...(servingVersion === undefined ? {} : { version: servingVersion }),
-        }
+      switch (upgradeVerdict.kind) {
+        case "unchanged":
+          break
+        case "same-path-upgrade":
+        case "managed-cellar-upgrade":
+          upgradedFromSha = upgradeVerdict.previousSha256
+          effectivePin = {
+            ...effectivePin,
+            acpBinary: servingEngine.provenance.identity,
+            ...(servingVersion === undefined ? {} : { version: servingVersion }),
+          }
+          break
+        case "path-swap":
+        case "dependency-changed":
+        case "version-downgrade":
+        case "unverified-version-change":
+        case "pending-version-verification":
+        case "major-upgrade-requires-requalify":
+        case "same-version-hash-mismatch":
+          journal(runtime, { event: "refused", reason: "artifact-identity-drift", session: childSessionID, denied: [], uncovered: [] })
+          throw new TrajectoryAdmissionRefusal(
+            governedArtifactRefusalMessage(runtime.options.profile.id, effectivePin.acpBinary.path, upgradeVerdict),
+            "artifact-identity-drift",
+          )
+        default:
+          assertNever(upgradeVerdict)
       }
     }
     const gate = harnessPolicyAdmission({
@@ -392,12 +412,8 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     })
     const planUpgradeEligible =
       upgradedFromSha !== undefined &&
-      isPlanTarget &&
       gate.kind === "legacy" &&
-      runtime.options.profile.harnessOwnedPolicy === true &&
-      runtime.options.profile.planMode !== undefined &&
-      runtime.fsCapable &&
-      runtime.options.permissionBridge !== undefined
+      qualifiesPlanUpgrade(servingEngine)
     if (upgradedFromSha !== undefined && gate.kind !== "harness-owned" && !planUpgradeEligible) {
       const reason = gate.kind === "refuse" ? gate.reason : "artifact-identity-drift"
       const message =
@@ -413,19 +429,9 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
       })
       throw new TrajectoryAdmissionRefusal(message, gate.kind === "refuse" ? "scope-refused" : "artifact-identity-drift")
     }
-    if (gate.kind !== "refuse") {
-      if (upgradedFromSha !== undefined && servingEngine.provenance?.identity !== undefined) {
-        journal(runtime, {
-          event: "harness-policy-upgraded",
-          session: childSessionID,
-          harness: runtime.options.profile.id,
-          realpath: servingEngine.provenance.identity.realpath,
-          fromSha256: upgradedFromSha,
-          toSha256: servingEngine.provenance.identity.sha256,
-        })
-      }
-      return gate.kind === "harness-owned"
-    }
+    // Never journal `harness-policy-upgraded` here: live capability checks and
+    // binding persistence in `admission-send.ts` must succeed first.
+    if (gate.kind !== "refuse") return gate.kind === "harness-owned"
     journal(runtime, {
       event: "refused",
       reason: gate.reason,
@@ -436,31 +442,11 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     throw new TrajectoryAdmissionRefusal(gate.message, "scope-refused")
   }
 
-  const qualifiesUnrestrictedPin = (servingEngine: Pick<CanonicalHarnessSession, "provenance">): boolean => {
-    const gate = harnessPolicyAdmission({
-      harness: runtime.options.profile.id,
-      evidence: harnessPolicyEvidenceFor({
-        profile: runtime.options.profile,
-        declaredEvidence: runtime.options.harnessPolicyEvidence,
-        explicitRestrictions: new Map(),
-        servingEngine,
-      }),
-      engineStamp: servingEngine.provenance,
-      target: { kind: "new" },
-      explicitRestrictions: new Map(),
-      admittedRestrictions: new Map(),
-    })
-    return gate.kind === "harness-owned"
-  }
-
   return {
     kind: "ready" as const,
     roleAgent,
     scope,
-    assertedMode,
-    modeCandidates,
-    derivedRegime,
-    ...(askingPermissionsFacet === undefined ? {} : { askingPermissionsFacet }),
+    permissionSelection,
     modeDerivation: effectiveModeDerivation,
     scopedCoverage,
     preparedLaunch,
@@ -468,7 +454,7 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     requestedAccountId: effectiveRequestedAccountId,
     admittedPolicy,
     verifyServingPolicy,
-    qualifiesUnrestrictedPin,
+    qualifiesPlanUpgrade,
     rotateForTightenedRole,
   }
 }

@@ -541,7 +541,7 @@ describe("ACP-V2-42 audit-fix regression locks", () => {
         },
         setConfigOption: async (_sid, configId, value) => {
           sessionOps.push(`set_config_option:${configId}=${value}`)
-          if (configId === "allow_all") allowAll = value
+          if (configId === "allow_all") allowAll = String(value)
           return { configOptions: copConfig() }
         },
         prompt: async (sid) => {

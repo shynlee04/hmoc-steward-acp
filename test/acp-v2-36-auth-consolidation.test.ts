@@ -20,6 +20,8 @@ import {
   type PlatformIo,
   type StatLike,
 } from "../src/cross-os-platform"
+import { catalogEvidenceKey } from "../src/acp-session-core"
+import { registerStewardProviderRpc } from "../src/delegation/provider-rpc"
 import { prepareProfileEngine } from "../src/engine-launch"
 import { antigravityManagedRoot, antigravityProfile, resolveAntigravityBinaryName } from "../src/harness-antigravity"
 import {
@@ -41,7 +43,9 @@ import { createOAuthIntegrationController } from "../src/opencode/oauth-integrat
 import { probeManualAccountAuth, resolveManualSignInCommand } from "../src/opencode/oauth-login-probe"
 import { executeProfileSignOut } from "../src/opencode/oauth-signout"
 import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
+import { STEWARD_PROVIDER_RPC } from "../src/protocol/provider-rpc"
 import { createMemorySecretStore } from "./support/memory-secret-store"
+import { hostStorage, pluginHostDouble } from "./support/plugin-host"
 import { testToken } from "./support/test-tokens"
 
 const REPO_ROOT = join(import.meta.dirname, "..")
@@ -656,7 +660,7 @@ rl.on("line", (line) => {
     }
   })
 
-  test("acp-rpc non-Darwin sign-out scrubs GEMINI_API_KEY and merges mount.env; copilot-language-server on homeFallback falls back to npx; darwin Copilot skips CLI logout", async () => {
+  test("acp-rpc non-Darwin sign-out scrubs GEMINI_API_KEY and merges mount.env; copilot-language-server on homeFallback falls back to npx; darwin Copilot logout executes cleanly", async () => {
     const dir = scratchDir("acp36-repairs-")
     const homeDir = join(dir, "home")
     const localBin = join(homeDir, ".local", "bin")
@@ -776,11 +780,11 @@ rl.on("line", (line) => {
       [npxPathBin, "-y", `@github/copilot@${githubCopilotProfile.launch.acpVersion}`, "logout"],
     ])
 
-    // (c) github-copilot CLI sign-out is skipped on darwin (sharedKeychainPlatforms) while executing on linux.
+    // (c) github-copilot logout now executes on darwin as well (no skipPlatforms wall).
     expect(githubCopilotProfile.accountIsolation?.sharedKeychainPlatforms).toEqual(["darwin"])
     expect(
       githubCopilotProfile.signOutAction?.kind === "cli" ? githubCopilotProfile.signOutAction.skipPlatforms : undefined,
-    ).toEqual(["darwin"])
+    ).toBeUndefined()
 
     const darwinStorage = memoryStorage()
     const darwinOsEnv = resolveCrossOsEnv({ platform: "darwin", arch: "arm64", homedir: homeDir, env: { PATH: pathDir, HOME: homeDir } })
@@ -802,7 +806,7 @@ rl.on("line", (line) => {
     })
     cleanups.push(() => darwinOauth.dispose())
     const started = await darwinOauth.start({ harnessId: "github-copilot" })
-    expect(started.instructions).toContain("skips Keychain revocation")
+    expect(started.instructions ?? "").not.toContain("skips Keychain revocation")
     await darwinOauth.cancel({ harnessId: "github-copilot", attemptId: started.attemptId })
 
     await addOrActivateAccount(darwinStorage, "github-copilot", {
@@ -814,6 +818,165 @@ rl.on("line", (line) => {
       ownership: { kind: "steward-local" },
     })
     await darwinOauth.logout({ harnessId: "github-copilot", accountId: "acct_copilot_darwin" })
-    expect(darwinCliLogouts).toEqual([])
+    expect(darwinCliLogouts).toEqual([["/opt/bin/copilot", "logout"]])
+  })
+
+  test("providers.list never promotes scoped sessionAuthVerified:false via model lists or later config updates while preserving scoped, legacy, omitted, and active-account rules", async () => {
+    const dir = scratchDir("acp68-rpc-auth-")
+    const otherDir = join(dir, "other-ws")
+    mkdirSync(otherDir, { recursive: true })
+    const binPath = join(dir, "claude-acp")
+    writeFileSync(binPath, "#!/bin/sh\necho 0.118.1\n", { mode: 0o755 })
+    chmodSync(binPath, 0o755)
+    const realBin = realpathSync(binPath)
+    const binStamp = { path: realBin, version: "0.118.1" }
+    const otherBinStamp = { path: realBin, version: "0.119.0" }
+    const prov = { ...binStamp, source: "options" as const }
+    const storage = hostStorage()
+    const host = pluginHostDouble({ storage, directory: dir })
+    const osEnv = resolveCrossOsEnv({ platform: "linux", arch: "x64", homedir: dir, env: { PATH: dir } })
+    const settingsStore = createProviderSettingsStore({ storage, secretStore: createMemorySecretStore(), osEnv })
+    let authEpoch = 0
+
+    const oauth = createOAuthIntegrationController({
+      profiles: [claudeAcpProfile],
+      storage,
+      settingsStore,
+      cwd: dir,
+      accountsRoot: join(dir, "accounts"),
+      osEnv,
+      resolveBinary: () => realBin,
+      onAuthChanged: async () => {},
+    })
+    cleanups.push(() => oauth.dispose())
+
+    const reg = await registerStewardProviderRpc({
+      rpc: host.context.rpc,
+      hostLabel: "acp68-rpc-host",
+      cwd: dir,
+      profiles: [claudeAcpProfile],
+      settingsStore,
+      oauth,
+      storage,
+      acpBinary: { "claude-acp": prov },
+      resolveBinaryFor: () => prov,
+      resolveDetectedFor: () => realBin,
+      resolveBridgeFor: () => true,
+      resolveAuthEpoch: () => authEpoch,
+      onCatalogInvalidate: async () => {},
+      onProviderReload: async () => {},
+      osEnv,
+    })
+    cleanups.push(() => reg.dispose())
+
+    const listAuthStatus = async (): Promise<unknown> => {
+      const handler = host.rpcRegistrations.get(STEWARD_PROVIDER_RPC.id)?.handlers["providers.list"]
+      if (handler === undefined) throw new Error("missing providers.list handler")
+      const rawOut = await handler(
+        { scope: { kind: "global" } },
+        { signal: new AbortController().signal, error: (code: string, message: string) => { throw new Error(`${code}: ${message}`) } },
+      )
+      const validated = await STEWARD_PROVIDER_RPC.methods["providers.list"].output["~standard"].validate(rawOut)
+      if (!("value" in validated)) throw new Error("providers.list output validation failed")
+      return validated.value.providers.find((entry) => entry.harnessId === "claude-acp")?.authStatus
+    }
+    const writeEvidence = (updates: readonly Record<string, unknown>[], docAuth?: boolean) => {
+      storage.map.set(catalogEvidenceKey("claude-acp"), {
+        v: 1,
+        harness: "claude-acp",
+        acpBinary: binStamp,
+        authEpoch,
+        accountId: "default",
+        cwd: dir,
+        observedAt: "2026-12-21T00:00:00.000Z",
+        ...(docAuth === undefined ? {} : { sessionAuthVerified: docAuth }),
+        updates,
+      })
+    }
+    const row = (
+      source: "session/new" | "session/load" | "config_option_update" | "session/set_config_option",
+      observedAt: string,
+      extra: Record<string, unknown> = {},
+    ) => ({
+      source,
+      observedAt,
+      foreignSessionID: "sess_68",
+      harness: "claude-acp",
+      acpBinary: binStamp,
+      authEpoch: 0,
+      accountId: "default",
+      cwd: otherDir,
+      ...extra,
+    })
+
+    writeEvidence([row("session/new", "2026-12-21T00:00:00.000Z", { sessionAuthVerified: false, model: { choices: ["haiku"], current: "haiku" } })], false)
+    expect(await listAuthStatus()).toBe("unknown")
+
+    writeEvidence([row("session/load", "2026-12-21T00:01:00.000Z", { sessionAuthVerified: false, vendorCatalog: { availableModelIds: ["haiku-4"] } })], false)
+    expect(await listAuthStatus()).toBe("unknown")
+
+    writeEvidence([
+      row("session/new", "2026-12-21T00:00:00.000Z", { sessionAuthVerified: false, model: { choices: ["haiku"], current: "haiku" } }),
+      row("config_option_update", "2026-12-21T00:02:00.000Z", { model: { choices: ["haiku"], current: "haiku" } }),
+    ], false)
+    expect(await listAuthStatus()).toBe("unknown")
+
+    writeEvidence([
+      row("session/load", "2026-12-21T00:00:00.000Z", { sessionAuthVerified: false }),
+      row("session/set_config_option", "2026-12-21T00:02:00.000Z", { model: { choices: ["haiku"] } }),
+    ], false)
+    expect(await listAuthStatus()).toBe("unknown")
+
+    writeEvidence([
+      row("session/new", "2026-12-21T00:00:00.000Z", { sessionAuthVerified: true }),
+      row("session/new", "2026-12-21T00:01:00.000Z", { accountId: "acct_other", sessionAuthVerified: false, model: { choices: ["haiku"] } }),
+      row("session/new", "2026-12-21T00:02:00.000Z", { authEpoch: 1, sessionAuthVerified: false, model: { choices: ["haiku"] } }),
+      row("session/new", "2026-12-21T00:03:00.000Z", { acpBinary: otherBinStamp, sessionAuthVerified: false, model: { choices: ["haiku"] } }),
+      row("config_option_update", "2026-12-21T00:04:00.000Z", { permissions: { choices: ["ask"], current: "ask" } }),
+    ], true)
+    expect(await listAuthStatus()).toBe("external")
+
+    authEpoch = 1
+    expect(await listAuthStatus()).toBe("unknown")
+    authEpoch = 0
+
+    writeEvidence([row("session/new", "2026-12-21T00:00:00.000Z", { model: { choices: ["haiku"] } })])
+    expect(await listAuthStatus()).toBe("external")
+
+    writeEvidence([row("session/new", "2026-12-21T00:00:00.000Z", { vendorCatalog: { availableModelIds: ["haiku-4"] } })])
+    expect(await listAuthStatus()).toBe("external")
+
+    writeEvidence([
+      row("session/new", "2026-12-21T00:00:00.000Z", { sessionAuthVerified: false, model: { choices: ["haiku"] } }),
+      row("session/load", "2026-12-21T00:01:00.000Z", { model: { choices: ["haiku"] } }),
+    ])
+    expect(await listAuthStatus()).toBe("external")
+
+    writeEvidence([
+      row("session/new", "2026-12-21T00:00:00.000Z", { sessionAuthVerified: false, model: { choices: ["haiku"] } }),
+      row("session/new", "2026-12-21T00:01:00.000Z", { sessionAuthVerified: true }),
+    ], true)
+    expect(await listAuthStatus()).toBe("external")
+
+    await addOrActivateAccount(storage, "claude-acp", {
+      accountId: "acct_live",
+      label: "Live",
+      recordedAt: "2026-12-21T00:05:00.000Z",
+      oauthBinaryKind: "vendor-cli",
+      ownership: { kind: "steward-local" },
+    })
+    writeEvidence([row("session/new", "2026-12-21T00:06:00.000Z", { sessionAuthVerified: false, model: { choices: ["haiku"] } })], false)
+    expect(await listAuthStatus()).toBe("signed-in")
+
+    storage.map.set("auth-state/claude-acp", {
+      v: 1,
+      harness: "claude-acp",
+      state: "signed-out",
+      recordedAt: "2026-12-21T00:07:00.000Z",
+      authEpoch: 0,
+      accounts: [],
+    })
+    writeEvidence([row("session/new", "2026-12-21T00:08:00.000Z", { sessionAuthVerified: true, model: { choices: ["haiku"] } })], true)
+    expect(await listAuthStatus()).toBe("signed-out")
   })
 })
