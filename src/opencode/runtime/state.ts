@@ -35,7 +35,7 @@ import type {
 import { writeEvidenceRow } from "./catalog-evidence"
 import type { ModeProvenance } from "./catalog-state"
 import { buildEngineEvents } from "./engine-events"
-import { createWorkspaceEnginePool, type WorkspaceEnginePool } from "./engine-pool"
+import { createWorkspaceEnginePool, type EnginePoolSlot, type WorkspaceEnginePool } from "./engine-pool"
 import { evictForeignBinding } from "./foreign-subagents"
 import { journal } from "./journal"
 import { settleIdle } from "./lifecycle"
@@ -126,7 +126,19 @@ export class ProviderRuntime {
   readonly noteCollectors = new AccountPartitionedMap<(detail: NativeOutcomeDetail) => void>()
   readonly notedAsks = new Set<string>()
   readonly activeStreams = new Set<() => Promise<void>>()
-  readonly admissionPreempters = new Map<string, () => Promise<void>>()
+  readonly admissionPreempters = new Map<
+    string,
+    (options?: { readonly emitCancelFinish?: boolean; readonly forceTimeoutError?: Error }) => Promise<void>
+  >()
+  readonly activeTurnTimeouters = new Map<string, (error: Error, deadlineMs: number) => Promise<void>>()
+  readonly steerTimeoutAmbiguous = new Map<
+    string,
+    {
+      readonly foreignSessionID: string
+      readonly slot: EnginePoolSlot
+      readonly session: CanonicalHarnessSession | undefined
+    }
+  >()
   readonly deletedSessions = new Set<string>()
   readonly publishedContextLimits = new AccountPartitionedMap<number>()
   readonly foreignCommands = new AccountPartitionedMap<readonly AvailableCommand[]>()
@@ -308,8 +320,20 @@ export class ProviderRuntime {
 }
 
 type ChildTurnClaim =
-  | { readonly phase: "admission"; readonly digest: string; readonly signal: AbortSignal; readonly turnId?: string }
-  | { readonly phase: "executing"; readonly digest: string; readonly signal: AbortSignal; readonly turnId?: string }
+  | {
+      readonly phase: "admission"
+      readonly digest: string
+      readonly signal: AbortSignal
+      readonly turnId?: string
+      readonly inputIds?: ReadonlySet<string>
+    }
+  | {
+      readonly phase: "executing"
+      readonly digest: string
+      readonly signal: AbortSignal
+      readonly turnId?: string
+      readonly inputIds?: ReadonlySet<string>
+    }
   | { readonly phase: "compaction"; readonly signal: AbortSignal; readonly turnId?: string }
 
 export interface CompactionWaiter {

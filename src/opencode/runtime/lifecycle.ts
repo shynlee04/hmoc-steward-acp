@@ -1,3 +1,4 @@
+import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { clearClaimedPostAbortWake, clearRuntimeAbortState, clearSessionAbortState, markForeignSessionTainted } from "./admission-abort"
 import { PENDING_SWITCH_PREFIX } from "./binding-format"
 import { clearSessionCatalogs, dropSessionCatalog } from "./catalog-state"
@@ -82,25 +83,14 @@ export const evictRuntimeSlot = async (
 
 const recycleUnresponsiveTransport = async (
   runtime: ProviderRuntime,
-  fallbackClose?: () => Promise<void>,
-  foreignSessionID?: string,
-  accountId?: string,
-  scoped = accountId !== undefined,
-  childSessionID?: string,
-  hostSessionId?: string,
+  targetSlot: EnginePoolSlot | undefined,
+  input: ForceSettleTimedOutTurnInput,
 ): Promise<void> => {
-  const poolKey = scoped ? accountKeyOf(accountId) : undefined
-  const targetSlot = foreignSessionID === undefined
-    ? runtime.enginePool.currentSlot()
-    : runtime.enginePool.slotForForeign(foreignSessionID, poolKey) ?? (scoped ? runtime.enginePool.peekSlot(accountId) : undefined) ?? runtime.enginePool.currentSlot()
+  const { foreignSessionID, childSessionID, hostSessionId, taintOnIsolate } = input
   if (targetSlot !== undefined && targetSlot.session !== undefined) {
     // ADR-20A / ADR-21B: when healthy siblings remain active on the shared (cwd, accountId)
     // slot, isolate ONLY the timed-out session and defer slot recycle until idle.
-    if (
-      foreignSessionID !== undefined &&
-      childSessionID !== undefined &&
-      hasActiveSlotWork(runtime, targetSlot, { foreignSessionID, childSessionID })
-    ) {
+    if (hasActiveSlotWork(runtime, targetSlot, { foreignSessionID, childSessionID })) {
       runtime.enginePool.detachForeign(foreignSessionID, targetSlot.accountKey)
       runtime.enginePool.unbindHost(hostSessionId ?? childSessionID, foreignSessionID, targetSlot.accountKey)
       runtime.toolBridges.deleteFor(targetSlot.accountKey, foreignSessionID)
@@ -109,28 +99,33 @@ const recycleUnresponsiveTransport = async (
       if (evicted !== undefined) await evicted
       await closeSessionMcpBridge(runtime, childSessionID)
       await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${childSessionID}`)
-      markForeignSessionTainted(runtime, {
-        childSessionID,
-        foreignSessionID,
-        accountKey: targetSlot.accountKey,
-      })
+      if (taintOnIsolate) {
+        markForeignSessionTainted(runtime, {
+          childSessionID,
+          foreignSessionID,
+          accountKey: targetSlot.accountKey,
+        })
+      }
       runtime.enginePool.markAccountPendingRecycle(targetSlot.accountId)
       journal(runtime, {
         event: "session-cancel-timeout-isolated",
         session: childSessionID,
         foreignSession: foreignSessionID,
         deferredSlotRecycle: true,
+        tainted: taintOnIsolate,
       })
       return
     }
+    const marker = runtime.steerTimeoutAmbiguous.get(childSessionID)
     await evictRuntimeSlot(runtime, targetSlot, "cancel-timeout")
+    if (marker?.slot === targetSlot && runtime.steerTimeoutAmbiguous.get(childSessionID) === marker) {
+      runtime.steerTimeoutAmbiguous.delete(childSessionID)
+    }
     return
   }
-  if (fallbackClose !== undefined) {
-    await fallbackClose().catch((cause: unknown) => {
-      journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
-    })
-  }
+  await input.closeSession().catch((cause: unknown) => {
+    journal(runtime, { event: "close-error", detail: cause instanceof Error ? cause.message : String(cause) })
+  })
 }
 
 export const evictSessionMaps = (runtime: ProviderRuntime, sessionID: string): void => {
@@ -187,6 +182,8 @@ export const evictSessionMaps = (runtime: ProviderRuntime, sessionID: string): v
   runtime.settledTurns.delete(sessionID)
   runtime.steeringChildren.delete(sessionID)
   runtime.steerQueues.delete(sessionID)
+  runtime.activeTurnTimeouters.delete(sessionID)
+  runtime.steerTimeoutAmbiguous.delete(sessionID)
   runtime.hostDecidedToolCalls.delete(sessionID)
   runtime.journaledReachability.delete(sessionID)
 }
@@ -220,50 +217,52 @@ export const forgetSession = async (runtime: ProviderRuntime, sessionID: string)
   settleIdle(runtime)
 }
 
-export const settleBoundedCancel = async (
+export interface ForceSettleTimedOutTurnInput {
+  readonly hostSessionId?: string
+  readonly childSessionID: string
+  readonly foreignSessionID: string
+  readonly turnNumber: number
+  readonly turnId: string
+  readonly claimSignal: AbortSignal
+  readonly streamState: {
+    live: boolean
+    cancelTimedOut: boolean
+    controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
+  }
+  readonly disarmForeignTurn: () => void
+  readonly emit: unknown
+  readonly collectOutcomeNote: unknown
+  readonly settled: Promise<void>
+  readonly markSettled: () => void
+  readonly closeSession: () => Promise<void>
+  readonly deadlineMs: number
+  readonly taintOnIsolate: boolean
+  readonly terminalError?: Error
+}
+
+export const forceSettleTimedOutTurn = async (
   runtime: ProviderRuntime,
-  input: {
-    readonly runPromise: Promise<void> | undefined
-    readonly hostSessionId?: string
-    readonly childSessionID: string
-    readonly foreignSessionID: string
-    readonly turnNumber: number
-    readonly turnId: string
-    readonly claimSignal: AbortSignal
-    readonly streamState: { cancelTimedOut: boolean; controller?: ReadableStreamDefaultController<unknown> }
-    readonly disarmForeignTurn: () => void
-    readonly emit: unknown
-    readonly collectOutcomeNote: unknown
-    readonly settled: Promise<void>
-    readonly markSettled: () => void
-    readonly closeSession: () => Promise<void>
-  },
+  input: ForceSettleTimedOutTurnInput,
 ): Promise<void> => {
-  if (input.runPromise === undefined) return
-  const deadlineMs = sessionCancelSettleMs()
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const expired = await Promise.race([
-    input.runPromise.then(() => false, () => false),
-    new Promise<true>((resolve) => {
-      timer = setTimeout(() => resolve(true), deadlineMs)
-    }),
-  ])
-  if (timer !== undefined) clearTimeout(timer)
-  if (!expired) return
+  if (input.streamState.cancelTimedOut) return
   input.streamState.cancelTimedOut = true
+  const accountId = runtime.childAccountIds.get(input.childSessionID)
+  const scoped = runtime.childAccountIds.has(input.childSessionID)
+  const slot = runtime.enginePool.slotForForeign(input.foreignSessionID, scoped ? accountKeyOf(accountId) : undefined)
+    ?? (scoped ? runtime.enginePool.peekSlot(accountId) : undefined)
+    ?? runtime.enginePool.currentSlot()
+  if (!input.taintOnIsolate && slot?.session !== undefined) {
+    runtime.steerTimeoutAmbiguous.set(input.childSessionID, { foreignSessionID: input.foreignSessionID, slot, session: slot.session })
+  }
   journal(runtime, {
-    event: "session-cancel-timeout",
+    event: input.taintOnIsolate ? "session-cancel-timeout" : "steer-cancel-timeout",
     session: input.childSessionID,
     foreignSession: input.foreignSessionID,
     turn: input.turnNumber,
-    deadlineMs,
+    deadlineMs: input.deadlineMs,
   })
   input.disarmForeignTurn()
-  // ADR-15A / ADR-021: a cancel that outlived the settle deadline still releases
-  // any in-flight pre-response MCP bridge RPCs before the transport recycles.
   cancelSessionMcpBridgeInFlight(runtime, input.hostSessionId, input.childSessionID)
-  const accountId = runtime.childAccountIds.get(input.childSessionID)
-  const scoped = runtime.childAccountIds.has(input.childSessionID)
   cancelTurnPermissions(runtime, input.foreignSessionID, input.childSessionID, input.turnId)
   clearTurnSettledAsks(runtime, input.foreignSessionID, input.turnId, accountId, scoped)
   mapDelete(runtime.turnFrontierIds, `${input.foreignSessionID}:${input.turnNumber}`, accountId, scoped)
@@ -288,18 +287,36 @@ export const settleBoundedCancel = async (
   if (runtime.settlingTurns.get(input.childSessionID) === input.settled) {
     runtime.settlingTurns.delete(input.childSessionID)
   }
+  runtime.activeTurnTimeouters.delete(input.childSessionID)
   input.markSettled()
+  const wasLive = input.streamState.live
+  input.streamState.live = false
+  if (wasLive && input.terminalError !== undefined && input.streamState.controller !== undefined) {
+    try { input.streamState.controller.enqueue({ type: "error", error: input.terminalError }) } catch {}
+  }
   try { input.streamState.controller?.close() } catch {}
-  await recycleUnresponsiveTransport(
-    runtime,
-    input.closeSession,
-    input.foreignSessionID,
-    accountId,
-    scoped,
-    input.childSessionID,
-    input.hostSessionId,
-  )
+  await recycleUnresponsiveTransport(runtime, slot, input)
   settleIdle(runtime)
+}
+
+export const settleBoundedCancel = async (
+  runtime: ProviderRuntime,
+  input: Omit<ForceSettleTimedOutTurnInput, "deadlineMs" | "taintOnIsolate" | "terminalError"> & {
+    readonly runPromise: Promise<void> | undefined
+  },
+): Promise<void> => {
+  if (input.runPromise === undefined) return
+  const deadlineMs = sessionCancelSettleMs()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = await Promise.race([
+    input.runPromise.then(() => false, () => false),
+    new Promise<true>((resolve) => {
+      timer = setTimeout(() => resolve(true), deadlineMs)
+    }),
+  ])
+  if (timer !== undefined) clearTimeout(timer)
+  if (!expired) return
+  await forceSettleTimedOutTurn(runtime, { ...input, deadlineMs, taintOnIsolate: true })
 }
 
 export const isDriverIdleForAuthRecycle = (runtime: ProviderRuntime): boolean =>
@@ -424,6 +441,8 @@ export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
       runtime.compactionLocks.clear()
       runtime.steeringChildren.clear()
       runtime.steerQueues.clear()
+      runtime.activeTurnTimeouters.clear()
+      runtime.steerTimeoutAmbiguous.clear()
       clearRuntimeAbortState(runtime)
       await runtime.enginePool.closeAll({
         onCloseError: (cause: unknown) => {

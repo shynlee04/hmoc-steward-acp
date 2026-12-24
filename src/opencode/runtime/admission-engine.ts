@@ -232,6 +232,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
         return unwrapBridge(await slot.sessionBridge!.newSession({
           hostSessionId,
           cwd,
+          canBind: () => runtime.inFlight.get(childSessionID)?.signal === signal,
           request: { cwd },
           ...(sessionInput === undefined ? {} : { input: sessionInput }),
         }))

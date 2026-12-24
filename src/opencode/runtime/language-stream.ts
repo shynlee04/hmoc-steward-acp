@@ -116,13 +116,17 @@ export const stopReasonVerdict = (stopReason: string | undefined, clientCancelle
 // no engine spawn, no storage write, no foreign traffic. ND-41: an empty
 // answer may carry provider metadata so the row the host records explains
 // itself instead of landing as a phantom bare finish.
-export const finishedStream = (raw: string, providerMetadata?: SharedV3ProviderMetadata): ReadableStream<LanguageModelV3StreamPart> =>
+export const finishedStream = (
+  raw: string,
+  providerMetadata?: SharedV3ProviderMetadata,
+  unified: LanguageModelV3FinishReason["unified"] = "stop",
+): ReadableStream<LanguageModelV3StreamPart> =>
   new ReadableStream({
     start: (controller) => {
       controller.enqueue({ type: "stream-start", warnings: [] })
       controller.enqueue({
         type: "finish",
-        finishReason: { unified: "stop", raw },
+        finishReason: { unified, raw },
         usage: emptyUsage(),
         ...(providerMetadata === undefined ? {} : { providerMetadata }),
       })

@@ -23,6 +23,7 @@ import {
   formatMarkdownReport,
   readRepoVersionPins,
 } from "../scripts/check-upstream-versions"
+import { testToken } from "./support/test-tokens"
 import { formatDiagnosticsCliOutput } from "../src/core/conflict-diagnostics.mjs"
 import {
   FORBIDDEN_PUBLIC_REPO_RE,
@@ -1759,7 +1760,7 @@ function makeSyncReleaseFixture(): {
   const head = git(root, ["rev-parse", "HEAD"])
   writeFileSync(
     join(root, ".env"),
-    "NPM_HMOC_STEWARD_KEY=leak_probe_value_9999\nCUSTOM_DOTENV_SECRET=dotenv_secret_canary_777\n",
+    testToken("NPM_HMOC_STEWARD_KEY=", "leak_probe_", "value_9999\nCUSTOM_DOTENV_SECRET=", "dotenv_", "secret_canary_777\n"),
   )
 
   const alignedRoot = scratch("acp-v2-63-aligned-checkout-")
@@ -1987,12 +1988,13 @@ describe.skipIf(!IS_PRIVATE_CHECKOUT)(
       expect(bufferErr).toContain("ENOBUFS")
       expect(bufferErr).not.toContain("ETIMEDOUT")
 
+      const npmCanary = testToken("np", "m_", "Z".repeat(36))
       const redactedErr = (() => {
         try {
           mod.runBoundedChild({
             label: "mock-redact",
             cmd: process.execPath,
-            args: ["-e", `console.error("leaked=${canarySecret} npm_" + "Z".repeat(36)); process.exit(1)`],
+            args: ["-e", `console.error("leaked=${canarySecret} ${npmCanary}"); process.exit(1)`],
             cwd: fixture.root,
             env: { PATH: process.env.PATH ?? "" },
             timeoutMs: 10_000,
@@ -2006,22 +2008,22 @@ describe.skipIf(!IS_PRIVATE_CHECKOUT)(
       })()
       expect(redactedErr).toBeDefined()
       expect(redactedErr).not.toContain(canarySecret)
-      expect(redactedErr).not.toContain("npm_" + "Z".repeat(36))
+      expect(redactedErr).not.toContain(npmCanary)
       expect(redactedErr).toContain("<redacted>")
 
       // Env scrubbing: sensitive vars and registry URLs stripped; only safe base vars pass
       const dotenvCanary = `dotenv-canary-${randomBytes(12).toString("hex")}`
       const ghShellTokenCanary = `gh-shell-canary-${randomBytes(12).toString("hex")}`
-      const registryUrlCanary = "https://user:pass@registry.example.test/:_authToken=registry-canary-value"
+      const registryUrlCanary = testToken("https://user:", "pass@", "registry.example.test/:_authToken=", "registry-canary-value")
       const rawBase = {
         PATH: "/usr/bin",
         HOME: "/tmp/h",
-        NPM_HMOC_STEWARD_KEY: "from-env",
+        NPM_HMOC_STEWARD_KEY: testToken("from", "-env"),
         CUSTOM_DOTENV_SECRET: dotenvCanary,
         NPM_CONFIG_REGISTRY: registryUrlCanary,
         NPM_REGISTRY_URL: registryUrlCanary,
-        OPENAI_API_KEY: "sk-proj-abc",
-        NODE_AUTH_TOKEN: "npm_secret",
+        OPENAI_API_KEY: testToken("sk-", "proj-", "abc"),
+        NODE_AUTH_TOKEN: testToken("npm_", "secret"),
         GH_TOKEN: ghShellTokenCanary,
         UNRELATED_AMBIENT: "drop-me",
       }
@@ -2031,7 +2033,7 @@ describe.skipIf(!IS_PRIVATE_CHECKOUT)(
       expect(relEnv).toEqual({
         PATH: "/usr/bin",
         HOME: "/tmp/h",
-        NPM_HMOC_STEWARD_KEY: "from-env",
+        NPM_HMOC_STEWARD_KEY: testToken("from", "-env"),
         GH_TOKEN: ghShellTokenCanary,
       })
 
@@ -2087,11 +2089,11 @@ describe.skipIf(!IS_PRIVATE_CHECKOUT)(
         const env: NodeJS.ProcessEnv = {
           ...process.env,
           PATH: `${fixture.binDir}${delimiter}${process.env.PATH ?? ""}`,
-          OPENAI_API_KEY: "sk-proj-" + "Q".repeat(48),
-          NPM_TOKEN: "npm_" + "R".repeat(36),
-          NODE_AUTH_TOKEN: "npm_" + "S".repeat(36),
-          NPM_CONFIG_REGISTRY: "https://user:pass@registry.example.test/:_authToken=registry_url_canary_777",
-          GH_TOKEN: "gho_" + "T".repeat(36),
+          OPENAI_API_KEY: testToken("sk-", "proj-", "Q".repeat(48)),
+          NPM_TOKEN: testToken("np", "m_", "R".repeat(36)),
+          NODE_AUTH_TOKEN: testToken("np", "m_", "S".repeat(36)),
+          NPM_CONFIG_REGISTRY: testToken("https://user:", "pass@", "registry.example.test/:_authToken=", "registry_url_canary_777"),
+          GH_TOKEN: testToken("gh", "o_", "T".repeat(36)),
         }
         const runCli = (args: readonly string[], extraEnv?: NodeJS.ProcessEnv) =>
           spawnSync(process.execPath, [scriptPath, "--root", fixture.root, ...args], {

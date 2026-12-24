@@ -276,7 +276,7 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
 
     const matchingEvent: ChildSteerPromptEvent = { sessionID, delivery: "steer", messageID: "m1" }
     await handleChildSteerPrompt(ctx, matchingEvent, targets, ownershipRegistry)
-    expect(matchingEvent.delivery).toBe("steer")
+    expect(matchingEvent.delivery).toBe("queue")
 
     currentSession = {
       id: sessionID,
@@ -317,6 +317,9 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
     ownershipRegistry.setForegroundSubagent(sessionID, "call_fg_1", false)
 
     ownershipRegistry.endTurn(sessionID, "antigravity", "turn_1")
+    const idleEvent: ChildSteerPromptEvent = { sessionID, delivery: "steer", messageID: "m_idle" }
+    await handleChildSteerPrompt(ctx, idleEvent, targets, ownershipRegistry)
+    expect(idleEvent.delivery).toBe("steer")
     const fsubID = "ses_fsub_active"
     ownershipRegistry.beginTurn({
       sessionID: fsubID,
@@ -686,89 +689,108 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
     })).toBe(true)
   })
 
-  test("handleInboxSteerEvent extracts normalized selection (stripping #default) and skips diverging steers", async () => {
-    const storage = hostStorage()
-    const ownershipRegistry = createSessionOwnershipRegistry()
-    const sessionID = "ses_inbox_sel"
-    let cancelCount = 0
-    let releasePrompt: (() => void) | undefined
-    let promptEntered: (() => void) | undefined
-    const entered = new Promise<void>((resolve) => { promptEntered = resolve })
-
-    const driver = createNativeDelegationDriver(
-      {
-        profile: devinProfile,
-        cwd: "/tmp/repo",
-        storage,
-        sessionParentage: async () => ({ kind: "root" }),
-        spawnEngine: async () => { throw new Error("unused") },
-        openSession: async () => {
-          const client = createV1CanonicalClient(
-            {
+  test("non-explicit serializeChildSteer strips #default and skips diverging steers, while handleInboxSteerEvent preempts only on confirmed delivery.changed steer", async () => {
+    const startTurn = async (sessionID: string) => {
+      const storage = hostStorage()
+      const ownershipRegistry = createSessionOwnershipRegistry()
+      let cancelCount = 0
+      let releasePrompt: (() => void) | undefined
+      let promptEntered: (() => void) | undefined
+      const entered = new Promise<void>((resolve) => { promptEntered = resolve })
+      const driver = createNativeDelegationDriver(
+        {
+          profile: devinProfile,
+          cwd: "/tmp/repo",
+          storage,
+          sessionParentage: async () => ({ kind: "root" }),
+          spawnEngine: async () => { throw new Error("unused") },
+          openSession: async () => {
+            const client = createV1CanonicalClient(
+              {
+                alive: true,
+                newSession: async () => ({
+                  sessionId: `devin-inbox-${sessionID}`,
+                  modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode, name: "Accept Edits" }] },
+                  configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "swe-2-high", options: [{ value: "swe-2-high", name: "SWE 2 High" }] }],
+                }),
+                loadSession: async () => ({}),
+                prompt: async () => {
+                  promptEntered?.()
+                  await new Promise<void>((resolve) => { releasePrompt = resolve })
+                  return { text: "cancelled", thoughts: "", stopReason: "cancelled" }
+                },
+                cancel: async () => {
+                  cancelCount += 1
+                  releasePrompt?.()
+                },
+                setMode: async () => ({}),
+                setConfigOption: async () => ({}),
+                close: async () => {},
+              } satisfies HarnessEngine,
+              "devin",
+            )
+            return {
+              client,
               alive: true,
-              newSession: async () => ({
-                sessionId: "devin-inbox-1",
-                modes: { currentModeId: devinProfile.delegatedMode, availableModes: [{ id: devinProfile.delegatedMode, name: "Accept Edits" }] },
-                configOptions: [{ id: "model", name: "Model", category: "model", type: "select", currentValue: "swe-2-high", options: [{ value: "swe-2-high", name: "SWE 2 High" }] }],
-              }),
-              loadSession: async () => ({}),
-              prompt: async () => {
-                promptEntered?.()
-                await new Promise<void>((resolve) => { releasePrompt = resolve })
-                return { text: "cancelled", thoughts: "", stopReason: "cancelled" }
+              provenance: { source: "options", path: "/fake/devin", version: "1.0.0" },
+              capabilities: {
+                clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+                initialized: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
               },
-              cancel: async () => {
-                cancelCount += 1
-                releasePrompt?.()
-              },
-              setMode: async () => ({}),
-              setConfigOption: async () => ({}),
-              close: async () => {},
-            } satisfies HarnessEngine,
-            "devin",
-          )
-          return {
-            client,
-            alive: true,
-            provenance: { source: "options", path: "/fake/devin", version: "1.0.0" },
-            capabilities: {
-              clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-              initialized: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
-            },
-            close: client.close,
-          }
+              close: client.close,
+            }
+          },
         },
-      },
-      { ownershipRegistry },
-    )
-    cleanups.push(() => driver.close())
+        { ownershipRegistry },
+      )
+      cleanups.push(() => driver.close())
+      const stamp = simulatedNativeIds("devin")
+      const stream = (await driver.doStream(
+        stamp.call({
+          headers: {
+            "x-opencode-session-id": sessionID,
+            [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+            [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2-high",
+          },
+          prompt: [{ role: "user", content: [{ type: "text", text: "turn 1" }] }],
+        }),
+      )).stream
+      const collecting = collect(stream)
+      await entered
+      return { driver, ownershipRegistry, collecting, cancelCount: () => cancelCount }
+    }
 
-    const stamp = simulatedNativeIds("devin")
-    const stream = (await driver.doStream(
-      stamp.call({
-        headers: {
-          "x-opencode-session-id": sessionID,
-          [NATIVE_DELEGATION_KIND_HEADER]: "primary",
-          [NATIVE_DELEGATION_MODEL_HEADER]: "swe-2-high",
-        },
-        prompt: [{ role: "user", content: [{ type: "text", text: "turn 1" }] }],
+    // 1. Direct non-explicit serializeChildSteer locks diverging-model skip and #default normalization.
+    const direct = await startTurn("ses_direct_sel")
+    expect(
+      await serializeChildSteer(direct.driver, {
+        childSessionID: "ses_direct_sel",
+        selection: { providerID: "devin", modelID: "swe-2-flash" },
       }),
-    )).stream
-    const collecting = collect(stream)
-    await entered
+    ).toBe("skipped")
+    expect(direct.cancelCount()).toBe(0)
+    expect(
+      await serializeChildSteer(direct.driver, {
+        childSessionID: "ses_direct_sel",
+        selection: { providerID: "devin", modelID: "swe-2-high", variant: "default" },
+      }),
+    ).toBe("preempted")
+    await direct.collecting
+    expect(direct.cancelCount()).toBe(1)
 
+    // 2. handleInboxSteerEvent never preempts on enqueued, and preempts explicitly on confirmed delivery.changed -> "steer".
+    const inboxRun = await startTurn("ses_inbox_sel")
     const cell = createDispatchCell(devinProfile.provider, devinProfile.sentinelModel)
-    cell.adopt({ driver }, {}, { resolveEndpoint: async () => undefined })
-    const targets = [{ profile: devinProfile, cell, driver }]
+    cell.adopt({ driver: inboxRun.driver }, {}, { resolveEndpoint: async () => undefined })
+    const targets = [{ profile: devinProfile, cell, driver: inboxRun.driver }]
     const inboxState = createInboxSteerState()
 
-    // Diverging model in payload.model skips preempt without cancelling
     handleInboxSteerEvent(
       {
         type: "session.inbox.enqueued",
         durable: { seq: 1 },
         data: {
-          sessionID,
+          sessionID: "ses_inbox_sel",
           inboxID: "msg_div_1",
           item: {
             type: "user",
@@ -780,18 +802,17 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
       targets,
       inboxState,
       undefined,
-      ownershipRegistry,
+      inboxRun.ownershipRegistry,
     )
     await Bun.sleep(20)
-    expect(cancelCount).toBe(0)
+    expect(inboxRun.cancelCount()).toBe(0)
 
-    // Matching selection with #default promoted via delivery.changed triggers preempt
     handleInboxSteerEvent(
       {
         type: "session.inbox.enqueued",
         durable: { seq: 2 },
         data: {
-          sessionID,
+          sessionID: "ses_inbox_sel",
           inboxID: "msg_same_2",
           item: {
             type: "user",
@@ -803,21 +824,21 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
       targets,
       inboxState,
       undefined,
-      ownershipRegistry,
+      inboxRun.ownershipRegistry,
     )
     handleInboxSteerEvent(
       {
         type: "session.inbox.delivery.changed",
         durable: { seq: 3 },
-        data: { sessionID, inboxID: "msg_same_2", delivery: "steer" },
+        data: { sessionID: "ses_inbox_sel", inboxID: "msg_same_2", delivery: "steer" },
       },
       targets,
       inboxState,
       undefined,
-      ownershipRegistry,
+      inboxRun.ownershipRegistry,
     )
-    await collecting
-    expect(cancelCount).toBe(1)
+    await inboxRun.collecting
+    expect(inboxRun.cancelCount()).toBe(1)
   })
 
   test("mid-turn native eviction is refused while Steward turn or replay is active, and succeeds once idle", async () => {

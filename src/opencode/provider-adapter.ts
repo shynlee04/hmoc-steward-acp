@@ -1,7 +1,6 @@
-import { currentSettingsView, isForeignObservedChildBinding, isOwnedTrajectoryBinding } from "../core/native-binding"
-import { isForeignSubagentReplaySeedPrompt } from "./native-subagent-format"
+import { isForeignObservedChildBinding, isOwnedTrajectoryBinding } from "../core/native-binding"
 import { SteerSettlementAmbiguousError } from "./steer-admission"
-import type { NativeDelegationDriver, NativeDelegationDriverOptions, SessionBindingRead } from "./provider-types"
+import type { NativeDelegationDriver, NativeDelegationDriverOptions } from "./provider-types"
 import { doStream } from "./runtime/admission"
 import { interruptSession, preemptAdmission } from "./runtime/admission-abort"
 import { cleanPersistedOwnedBinding } from "./runtime/binding-format"
@@ -17,38 +16,9 @@ import { handleHostPermissionReply } from "./runtime/permission-router"
 import { releaseFsWaiters } from "./runtime/permissions-fs"
 export { isLiteralWildcardSafe } from "./runtime/permission-operands"
 import { mapGet } from "./runtime/runtime-account-maps"
-import {
-  createSessionOwnershipRegistry,
-  normalizeSteerSelection,
-  shouldQueueSteer,
-  type SessionOwnershipRegistry,
-  type SteerSelection,
-} from "./runtime/session-ownership"
-import { ProviderRuntime, registerDriverRuntime, resolveCatalogDefaultEffort, runtimeForDriver } from "./runtime/state"
+import type { SessionOwnershipRegistry } from "./runtime/session-ownership"
+import { ProviderRuntime, registerDriverRuntime, runtimeForDriver } from "./runtime/state"
 import type { LanguageModelV3GenerateResult, LanguageModelV3Content, SharedV3Warning, LanguageModelV3FinishReason } from "@ai-sdk/provider"
-
-type ChildSteerEligibility =
-  | { readonly kind: "skip" }
-  | { readonly kind: "check"; readonly read: SessionBindingRead }
-
-const inspectChildSteerEligibility = async (
-  runtime: ProviderRuntime,
-  childSessionID: string,
-  options?: { readonly messageID?: string; readonly metadata?: Readonly<Record<string, unknown>> },
-): Promise<ChildSteerEligibility> => {
-  if (isForeignSubagentReplaySeedPrompt({ metadata: options?.metadata })) return { kind: "skip" }
-  const { read } = await readSessionBinding(runtime, childSessionID)
-  if (read.kind === "ok") {
-    const bound = read.binding
-    if (isForeignObservedChildBinding(bound)) {
-      return { kind: "skip" }
-    }
-    if (bound.harness !== runtime.options.profile.id) {
-      return { kind: "skip" }
-    }
-  }
-  return { kind: "check", read }
-}
 
 export const createNativeDelegationDriver = (
   options: NativeDelegationDriverOptions,
@@ -113,28 +83,28 @@ export const createNativeDelegationDriver = (
       const phase = runtime.inFlight.get(childSessionID)?.phase
       return phase === "compaction" ? "executing" : phase
     },
-    // REQ-HARN-14 amended: the steer seam — find the live foreign turn this
-    // child owns and run its own cancelTurn. That handle is already
-    // exactly-once (disarm on first call, turnId-pinned) and only emits
-    // session/cancel while a prompt is physically in flight; an idle or
-    // already-settled child simply finds no entry.
+    hasConsumedActiveInput: (childSessionID, inboxID) => {
+      const activeTurn = runtime.ownershipRegistry.activeStateOf(childSessionID)?.activeTurn
+      if (
+        activeTurn !== undefined &&
+        activeTurn.harness === runtime.options.profile.id &&
+        activeTurn.consumedInputIds?.has(inboxID) === true
+      ) {
+        return true
+      }
+      const claim = runtime.inFlight.get(childSessionID)
+      return claim !== undefined && claim.phase !== "compaction" && claim.inputIds?.has(inboxID) === true
+    },
     preemptTurn: async (childSessionID, options) => {
       const deadlineMs = steerSettleDeadlineMs()
-      if (runtime.inFlight.get(childSessionID)?.phase === "admission") {
-        await preemptAdmission(runtime, childSessionID, deadlineMs)
+      if (runtime.inFlight.get(childSessionID)?.phase === "admission" || runtime.admissionPreempters.has(childSessionID)) {
+        await preemptAdmission(runtime, childSessionID, deadlineMs, options)
       }
       for (const turn of runtime.activeForeignTurns.values()) {
         if (turn.nativeSessionID !== childSessionID) continue
         await turn.cancelTurn?.(options?.emitCancelFinish === true ? "steer" : undefined)
         break
       }
-      // Whether this call fired the cancel or a sibling preempt disarmed
-      // the turn first, the queued dispatch waits for the cancelled turn's
-      // genuine settle — bounded: a foreign side that ignores
-      // session/cancel must not hang the parent turn or pin the child
-      // forever. On deadline the settlement stays ambiguous (REQ-NDEL-10):
-      // the caller-visible error pauses the child, and the queued row
-      // survives for recovery rather than fabricating a settle.
       const settle = runtime.settlingTurns.get(childSessionID)
       if (settle === undefined) return
       let timer: ReturnType<typeof setTimeout> | undefined
@@ -146,8 +116,13 @@ export const createNativeDelegationDriver = (
       ])
       if (timer !== undefined) clearTimeout(timer)
       if (!expired) return
+      const err = new SteerSettlementAmbiguousError(childSessionID, deadlineMs)
+      const timeouter = runtime.activeTurnTimeouters.get(childSessionID)
+      if (timeouter !== undefined) {
+        await timeouter(err, deadlineMs).catch(() => {})
+      }
       journal(runtime, { event: "steer-settlement-ambiguous", session: childSessionID, deadlineMs })
-      throw new SteerSettlementAmbiguousError(childSessionID, deadlineMs)
+      throw err
     },
     interruptSession: (childSessionID, terminalSeq) => interruptSession(runtime, childSessionID, terminalSeq),
     observeAuthEpoch: (epoch) => observeAuthEpoch(runtime, epoch),
@@ -248,93 +223,7 @@ export const isRunningForeignObservedChild = async (
   }
 }
 
-export const serializeChildSteer = async (
-  driver: NativeDelegationDriver,
-  input: {
-    readonly childSessionID: string
-    readonly selection?: string | SteerSelection
-    readonly messageID?: string
-    readonly metadata?: Readonly<Record<string, unknown>>
-  },
-): Promise<"preempted" | "idle" | "skipped"> => {
-  if (isForeignSubagentReplaySeedPrompt({ metadata: input.metadata })) return "skipped"
-  const runtime = runtimeForDriver(driver)
-  if (runtime === undefined) return "skipped"
-  const { childSessionID, selection, messageID, metadata } = input
-  const prev = runtime.steerQueues.get(childSessionID) ?? Promise.resolve()
-  let outcome: "preempted" | "idle" | "skipped" = "idle"
-  const next = prev.catch(() => { }).then(async () => {
-    const eligibility = await inspectChildSteerEligibility(runtime, childSessionID, {
-      ...(messageID === undefined ? {} : { messageID }),
-      ...(metadata === undefined ? {} : { metadata }),
-    })
-    if (eligibility.kind === "skip") { outcome = "skipped"; return }
-    const ownershipState = runtime.ownershipRegistry.activeStateOf(childSessionID)
-    if (ownershipState?.activeTurn !== undefined && ownershipState.activeTurn.harness !== runtime.options.profile.id) {
-      outcome = "skipped"; return
-    }
-    const foreignID = eligibility.read.kind === "ok"
-      ? eligibility.read.binding.foreignSessionID
-      : [...runtime.foreignToChild.entries()].find(([, childID]) => childID === childSessionID)?.[0]
-    const bound = eligibility.read.kind === "ok" ? eligibility.read.binding : undefined
-    const boundOwned = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
-    const boundEffectiveModel =
-      (foreignID === undefined
-        ? undefined
-        : (boundOwned !== undefined
-            ? runtime.sessionCatalogs.getFor(boundOwned.accountId, foreignID)
-            : mapGet(runtime.sessionCatalogs, foreignID, runtime.childAccountIds.get(childSessionID), runtime.childAccountIds.has(childSessionID)))?.model?.currentValue) ??
-      (bound !== undefined && isOwnedTrajectoryBinding(bound)
-        ? (currentSettingsView(bound).creationApplied?.model ?? bound.creationCatalog?.model)
-        : undefined)
-    const defaultEffort = ownershipState?.activeTurn?.defaultEffort ?? (
-      foreignID !== undefined && boundEffectiveModel !== undefined
-        ? resolveCatalogDefaultEffort(runtime, foreignID, boundEffectiveModel, bound, ownershipState?.activeTurn?.selection?.variant)
-        : undefined
-    )
-    const incomingSelection = selection === undefined ? undefined : normalizeSteerSelection(selection, runtime.options.profile.provider)
-    const incomingAgent = typeof metadata?.["agent"] === "string" && metadata["agent"].length > 0 ? metadata["agent"] : undefined
-    if (shouldQueueSteer({
-      ownership: ownershipState,
-      activeProviderID: runtime.options.profile.provider,
-      ...(incomingSelection === undefined ? {} : { incomingSelection }),
-      ...(incomingAgent === undefined ? {} : { incomingAgent }),
-      sentinelModel: runtime.options.profile.sentinelModel,
-      ...(defaultEffort === undefined ? {} : { defaultEffort }),
-    })) {
-      outcome = "skipped"
-      return
-    }
-
-    if (driver.hasActiveForegroundSubagents?.(childSessionID) === true) {
-      outcome = "skipped"
-      return
-    }
-    const active =
-      runtime.inFlight.has(childSessionID) ||
-      runtime.settlingTurns.has(childSessionID) ||
-      [...runtime.activeForeignTurns.values()].some((turn) => turn.nativeSessionID === childSessionID)
-    if (!active) {
-      outcome = "idle"
-      return
-    }
-    runtime.steeringChildren.add(childSessionID)
-    try {
-      await driver.preemptTurn?.(childSessionID, { emitCancelFinish: true })
-      outcome = "preempted"
-    } catch (error) {
-      runtime.steeringChildren.delete(childSessionID)
-      throw error
-    }
-    if (!runtime.inFlight.has(childSessionID)) runtime.steeringChildren.delete(childSessionID)
-  })
-  const tail = next.catch(() => { }).finally(() => {
-    if (runtime.steerQueues.get(childSessionID) === tail) runtime.steerQueues.delete(childSessionID)
-  })
-  runtime.steerQueues.set(childSessionID, tail)
-  await next
-  return outcome
-}
+export { serializeChildSteer } from "./runtime/steer-serialize"
 
 export type {
   NativeDelegationStore,
@@ -434,7 +323,10 @@ export const syncInPlaceCompactionBarrier = async (
           previous.kind !== "ok" || !isOwnedTrajectoryBinding(previous.binding) ||
           previous.binding.harness !== runtime.options.profile.id ||
           (expectedForeignSessionID !== undefined && previous.binding.foreignSessionID !== expectedForeignSessionID)
-        ) { skipped = true; return undefined }
+        ) {
+          skipped = true
+          return undefined
+        }
         if (previous.binding.lastSyncedBarrierID === barrierID) return undefined
         return { ...cleanPersistedOwnedBinding(previous.binding), lastSyncedBarrierID: barrierID }
       })

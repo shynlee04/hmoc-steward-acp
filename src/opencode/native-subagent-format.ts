@@ -89,6 +89,7 @@ export interface ForeignSubagentTrackerDeps {
   readonly detachedChildPollMs?: number
   readonly onRegisterChildSession?: (subagentSessionId: string, agentId: string) => void
   readonly onUnregisterChildSession?: (subagentSessionId: string) => void
+  readonly onChildBackgrounded?: (childSessionID: string) => void
 }
 
 export const foreignChildDigest = (parentSessionID: string, foreignSessionID: string, toolCallId: string): string =>

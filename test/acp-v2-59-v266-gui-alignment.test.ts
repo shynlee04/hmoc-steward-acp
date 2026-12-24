@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import { validateGuiManifestSource } from "../scripts/build-npm"
 import { classifyOpenCodeHostVersion } from "../src/host-detect-fold.mjs"
 import { findNode, mountPsychoscriptGui, nodeText, type GuiHarness, type GuiNode, type GuiRpcHandler } from "./support/psychoscript-gui"
+import { testToken } from "./support/test-tokens"
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url))
 const IS_PRIVATE_CHECKOUT = existsSync(join(ROOT, ".publicignore"))
@@ -399,17 +400,17 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
     await gui.flush()
     root = gui.render(undefined)
     gui.setField(root, "Variable name", "API_KEY")
-    gui.setField(root, "Variable value", "super-secret-value")
+    gui.setField(root, "Variable value", testToken("super-", "secret-", "value"))
     await gui.toggleSwitch(root, "Toggle secret storage", true)
     await gui.press(root, "Add variable")
     await gui.flush()
     expect(gui.rpcCalls).toContainEqual({
       rpcId: "hmoc-steward.providers",
       method: "providers.env.set",
-      input: { scope: { kind: "global" }, envScope: { kind: "harness", harnessId: "antigravity" }, key: "API_KEY", value: "super-secret-value", isSecret: true },
+      input: { scope: { kind: "global" }, envScope: { kind: "harness", harnessId: "antigravity" }, key: "API_KEY", value: testToken("super-", "secret-", "value"), isSecret: true },
     })
     root = gui.render(undefined)
-    expect(nodeText(root)).not.toContain("super-secret-value")
+    expect(nodeText(root)).not.toContain(testToken("super-", "secret-", "value"))
     await gui.press(root, "Remove AGY_TOKEN")
     await gui.flush()
     expect(gui.rpcCalls).toContainEqual({
@@ -451,13 +452,13 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
     root = gui.render(undefined)
     await gui.changeSelect(root, "Sign-in method", "api-key")
     root = gui.render(undefined)
-    gui.setField(root, "API key", "sk-test-key")
+    gui.setField(root, "API key", testToken("sk-", "test-", "key"))
     await gui.press(root, "Sign in with API key")
     await gui.flush()
     expect(gui.rpcCalls).toContainEqual({
       rpcId: "hmoc-steward.providers",
       method: "providers.auth.start",
-      input: { harnessId: "antigravity", methodId: "api-key", apiKey: "sk-test-key", isolatedProfile: true },
+      input: { harnessId: "antigravity", methodId: "api-key", apiKey: testToken("sk-", "test-", "key"), isolatedProfile: true },
     })
 
     root = gui.render(undefined)

@@ -75,6 +75,13 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
   const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
   const { session } = serving
   const hostSessionId = isSwitch ? targetKey : childSessionID
+  const requireClaim = (): void => {
+    if (runtime.inFlight.get(childSessionID)?.signal !== signal) throw new Error("native delegation: session admission superseded")
+  }
+  const persistMint = (binding: OwnedTrajectoryBinding): Promise<void> => {
+    requireClaim()
+    return persistBinding(runtime, targetKey, binding)
+  }
   if (isSwitch) {
     // Preserve any leftover pending-switch occupant before foreign work so
     // overwriting pending-switch/ never loses an unpromoted candidate.
@@ -141,6 +148,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
     admittedPolicy, permissionSelection: input.permissionSelection,
     ...(input.qualifiesPlanUpgrade === undefined ? {} : { qualifiesPlanUpgrade: input.qualifiesPlanUpgrade }),
   })
+  requireClaim()
   const created = opened.created
   const effectiveConsumedInputs = opened.deliveryConsumedInputs ?? plan.consumedInputs
   const effectiveCatchUpRows = opened.forkedFrom === undefined
@@ -214,16 +222,18 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
     )
   }
   const recoveredEpoch = await markAccountAuthVerified(runtime, effectiveAccountId)
+  requireClaim()
   runtime.sessionAccountIds.setFor(effectiveAccountId, created.sessionId, effectiveAccountId)
   recordCatalogObservation(runtime, "session/new", session, created.sessionId, childSessionID, createdObs, createdAt, effectiveAccountId, true)
   if (recoveredEpoch !== undefined) {
     await runtime.evidenceQueue
     await notifyAuthEpochAdvance(runtime, recoveredEpoch)
   }
+  if (releasedPriorBinding !== undefined) await releasedPriorBinding
+  requireClaim()
   runtime.enginePool.attachForeign(servingSlot, created.sessionId)
   runtime.foreignToChild.setFor(effectiveAccountId, created.sessionId, childSessionID)
   runtime.childAccountIds.set(childSessionID, effectiveAccountId)
-  if (releasedPriorBinding !== undefined) await releasedPriorBinding
   // The bound marker lands with its init provenance BEFORE any policy
   // write runs — a failed half-init keeps the record, and a later
   // admission never reapplies the refused snapshot (ND-29).
@@ -277,7 +287,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
   }
   cursor.prior = fresh
   try {
-    await persistBinding(runtime, targetKey, fresh)
+    await persistMint(fresh)
   } catch (error) {
     if (runtime.foreignToChild.getFor(effectiveAccountId, created.sessionId) === childSessionID) {
       runtime.foreignToChild.deleteFor(effectiveAccountId, created.sessionId)
@@ -300,7 +310,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
   const persistPartialApplied = async (partial: NonNullable<OwnedTrajectoryBinding["creationApplied"]>): Promise<void> => {
     const partialAdmitted: OwnedTrajectoryBinding = { ...fresh, creationApplied: partial }
     cursor.prior = partialAdmitted
-    await persistBinding(runtime, targetKey, partialAdmitted)
+    await persistMint(partialAdmitted)
   }
   try {
     applied = await admitInitSettings(runtime, session, hostSessionId, created.sessionId, childSessionID, requestedModel, explicitModel, persistPartialApplied, prefetchedCreationPolicy, requestTag, effectiveAccountId, true)
@@ -360,7 +370,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
       if (err instanceof CreationAdmissionRefusal) {
         const refused: OwnedTrajectoryBinding = { ...priorOwned, creationAdmission: "refused" }
         cursor.prior = refused
-        await persistBinding(runtime, targetKey, refused).catch(() => { })
+        await persistMint(refused).catch(() => { })
         throw err
       }
       const marked: OwnedTrajectoryBinding = {
@@ -368,7 +378,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
         creationRefusal: `creation-admission-failed: ${err instanceof Error ? err.message : String(err)}${rollbackReason === undefined ? "" : `; failover rollback failed: ${rollbackReason}`}`,
       }
       cursor.prior = marked
-      await persistBinding(runtime, targetKey, marked)
+      await persistMint(marked)
       if (rollbackReason !== undefined) {
         throw new Error(
           `native delegation: quota failover for ${childSessionID} could not restore its prior model/effort after a partial init write — refusing the half-switched session (${rollbackReason})`,
@@ -394,7 +404,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
   }
   cursor.prior = admitted
   try {
-    await persistBinding(runtime, targetKey, admitted)
+    await persistMint(admitted)
   } catch (error) {
     if (isSwitch) {
       evictForeignBinding(runtime, created.sessionId, childSessionID, effectiveAccountId, true)
@@ -415,7 +425,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
       } else {
         const refused: OwnedTrajectoryBinding = { ...admitted, creationAdmission: "refused" }
         cursor.prior = refused
-        await persistBinding(runtime, targetKey, refused).catch(() => { })
+        await persistMint(refused).catch(() => { })
       }
       journal(runtime, {
         event: "paused",

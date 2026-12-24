@@ -44,23 +44,37 @@ export const recordInterruptedUsageJournal = (
   })
 }
 
+// OpenCode v2.6.7 retries `Outcome.EmptyResponse()` when `finishReason.unified === "stop"`
+// with zero visible output, blocking steered inbox promotion. Emitting `unified: "error"`
+// with `raw: "cancelled"` satisfies `requireTerminalEvent`, avoids `EmptyResponse()`,
+// bills usage, drops the empty assistant from replay, and promotes the steered turn.
+export const resolveCancelFinishUnified = (
+  reason: LanguageModelV3FinishReason,
+  emittedVisibleOutput: boolean,
+): LanguageModelV3FinishReason => {
+  if (reason.raw !== "cancelled") return reason
+  const unified: LanguageModelV3FinishReason["unified"] = emittedVisibleOutput ? "stop" : "error"
+  return reason.unified === unified ? reason : { ...reason, unified }
+}
+
 export const resolveInterruptedOrCompletedFinish = (input: {
   readonly stopVerdict: ReturnType<typeof stopReasonVerdict> | undefined
   readonly aborted: boolean
   readonly preemptedForSteer: boolean
   readonly usage: LanguageModelV3Usage
+  readonly emittedVisibleOutput?: boolean
 }): {
   readonly reason: LanguageModelV3FinishReason | undefined
   readonly skipBridgeFinish: boolean
   readonly cancelledWithUsage: boolean
 } => {
-  const { stopVerdict, aborted, preemptedForSteer, usage } = input
+  const { stopVerdict, aborted, preemptedForSteer, usage, emittedVisibleOutput = false } = input
   if (aborted) return { reason: undefined, skipBridgeFinish: true, cancelledWithUsage: false }
   const steerFinished = preemptedForSteer && stopVerdict?.kind === "interrupted"
   const cancelledWithUsage = stopVerdict?.kind === "interrupted" && hasObservedTokenUsage(usage)
   if (steerFinished || cancelledWithUsage) {
     return {
-      reason: { unified: "stop", raw: "cancelled" },
+      reason: resolveCancelFinishUnified({ unified: "stop", raw: "cancelled" }, emittedVisibleOutput),
       skipBridgeFinish: true,
       cancelledWithUsage,
     }

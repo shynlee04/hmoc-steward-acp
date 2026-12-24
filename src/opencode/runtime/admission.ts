@@ -1,24 +1,14 @@
 import { bindingRecord, bindingText, isOwnedTrajectoryBinding } from "../../core/native-binding"
 import { readAuthState, resolveActiveAuthAccountId } from "../harness-auth-state"
-import { NATIVE_CONSUMED_KEY, consumedClaimDigest } from "../native-inputs"
+import { NATIVE_CONSUMED_KEY, consumedClaimDigest, readConsumedStamp } from "../native-inputs"
 import { decodeNativeSelectionStamp, NATIVE_SELECTION_KEY } from "../selection-provenance"
-import {
-  admitInFlightOrDedupe,
-  clearClaimedPostAbortWake,
-  registerActiveSessionStream,
-  withSignalAwareServingSession,
-} from "./admission-abort"
-import {
-  attachForeignReplayStream,
-  hasIndependentDeliverable,
-  recoverBinding,
-  verifyConsumedInputs,
-} from "./admission-binding"
+import { admitInFlightOrDedupe, clearClaimedPostAbortWake, registerActiveSessionStream, withSignalAwareServingSession } from "./admission-abort"
+import { attachForeignReplayStream, hasIndependentDeliverable, recoverBinding, verifyConsumedInputs } from "./admission-binding"
 import { bindAdmissionTrajectory } from "./admission-continuation"
 import { type AdmissionBindingCursor, connectAdmissionEngine } from "./admission-engine"
 import { planAdmissionDelivery, prepareAdmissionSeed } from "./admission-inputs"
 import { admitPermissionScope } from "./admission-policy"
-import { deliverAdmissionTurn } from "./admission-send"
+import { deliverAdmissionTurn, extractStampedInputIds } from "./admission-send"
 import { planTrajectorySwitch } from "./admission-switch"
 import { presentForeignError, recycleIdleDriverEngine } from "./engine-auth"
 import { TrajectoryAdmissionRefusal } from "./engine-policy"
@@ -28,17 +18,9 @@ import { evictForeignBinding } from "./foreign-subagents"
 import { readNativeCheckpoint } from "./inspection"
 import { accountKeyOf, mapHas } from "./runtime-account-maps"
 import { journal } from "./journal"
-import { finishedStream, errorStream, refusalStream, interruptible } from "./language-stream"
+import { emptyUsage, finishedStream, errorStream, refusalStream, interruptible } from "./language-stream"
 import { settleIdle } from "./lifecycle"
-import {
-  headerValue,
-  SESSION_ID_HEADER,
-  NATIVE_DELEGATION_FORK_HEADER,
-  NATIVE_DELEGATION_KIND_HEADER,
-  NATIVE_DELEGATION_MODEL_HEADER,
-  NATIVE_CLAIM_REQUEST_KEY,
-  promptDigest,
-} from "./request-markers"
+import { headerValue, SESSION_ID_HEADER, NATIVE_DELEGATION_FORK_HEADER, NATIVE_DELEGATION_KIND_HEADER, NATIVE_DELEGATION_MODEL_HEADER, NATIVE_CLAIM_REQUEST_KEY, promptDigest } from "./request-markers"
 import { normalizeSteerSelection } from "./session-ownership"
 import type { ProviderRuntime } from "./state"
 import type { LanguageModelV3CallOptions, LanguageModelV3StreamResult, LanguageModelV3StreamPart } from "@ai-sdk/provider"
@@ -58,12 +40,6 @@ const admitStream = async (
   const childSessionID = headerValue(call.headers, SESSION_ID_HEADER)
   const requestKind = headerValue(call.headers, NATIVE_DELEGATION_KIND_HEADER)
   const forkParentSessionID = headerValue(call.headers, NATIVE_DELEGATION_FORK_HEADER)
-  // The consumed stamp AND the claim provenance tag travel on this
-  // request's own providerOptions under this provider's key — never a
-  // header, never a shared snapshot. The tag read hoists above the
-  // refusal gates: every refused request releases only the claim row
-  // carrying its own provenance (F1) — an auxiliary call's own hook
-  // plant dies with it rather than fencing the next admission.
   const providerOption = bindingRecord(call.providerOptions?.[runtime.options.profile.provider])
   const rawStamp = providerOption?.[NATIVE_CONSUMED_KEY]
   const selectionRead = decodeNativeSelectionStamp(providerOption?.[NATIVE_SELECTION_KEY])
@@ -116,9 +92,8 @@ const admitStream = async (
   }
 
   const digest = promptDigest(call.prompt)
-  // The in-flight claim covers prompt AND stamp so a genuinely new
-  // `msg_*` id carrying identical text is not swallowed as a duplicate.
   const claim = consumedClaimDigest(call.prompt, rawStamp)
+  const initialStampedInputIds = extractStampedInputIds(readConsumedStamp(rawStamp))
 
   let gate: Awaited<ReturnType<typeof admitInFlightOrDedupe>>
   try {
@@ -130,13 +105,20 @@ const admitStream = async (
       rawStamp,
       signal,
       releaseRequestClaim,
+      stampedInputIds: initialStampedInputIds,
       claimAdmission: () => {
         const turnId = `turn_${childSessionID}_${++runtime.activeTurnSeq}`
         const initialSelection = normalizeSteerSelection(
           selectionStamp?.resolved ?? requestModel,
           runtime.options.profile.provider,
         )
-        runtime.inFlight.set(childSessionID, { phase: "admission", digest: claim, signal, turnId })
+        runtime.inFlight.set(childSessionID, {
+          phase: "admission",
+          digest: claim,
+          signal,
+          turnId,
+          ...(initialStampedInputIds.size === 0 ? {} : { inputIds: initialStampedInputIds }),
+        })
         runtime.ownershipRegistry.beginTurn({
           sessionID: childSessionID,
           harness: runtime.options.profile.id,
@@ -145,6 +127,7 @@ const admitStream = async (
           modeAgent: "",
           startedAt: Date.now(),
           ...(initialSelection === undefined ? {} : { selection: initialSelection }),
+          ...(initialStampedInputIds.size === 0 ? {} : { consumedInputIds: initialStampedInputIds }),
         })
         onAdmissionClaimed?.()
         return turnId
@@ -167,10 +150,6 @@ const admitStream = async (
   }
   if (gate.kind === "stopped") return gate.result
   const admissionTurnId = gate.admissionTurnId
-  // Queued rows stay visible through the whole admission window — the
-  // delivered delta at the wire-send boundary names the rows this
-  // admission serves by call identity, so the tool-level continuation
-  // gate's backlog read sees siblings queued behind until then.
   const release = (): void => {
     if (runtime.inFlight.get(childSessionID)?.signal === signal) {
       runtime.inFlight.delete(childSessionID)
@@ -192,10 +171,6 @@ const admitStream = async (
   }
   try {
     const request = { call, childSessionID, signal, retry, release, releaseRequestClaim, markReplayStream, rawStamp, requestTag, digest, claim, selectionStamp }
-    // Resolve the active account before binding recovery so an interrupted
-    // old-account binding can rotate (ADR-018C) instead of pausing forever
-    // before the switch planner ever sees the new account. The auth-epoch
-    // side effects stay at their original point below.
     const recordedAuth = await interruptible(readAuthState(runtime.options.storage, runtime.options.profile.id).catch(() => undefined), signal)
     const activeAuthAccountId = resolveActiveAuthAccountId(recordedAuth)
     const recovered = await recoverBinding(runtime, { ...request, activeAuthAccountId })
@@ -318,21 +293,27 @@ export const doStream = async (runtime: ProviderRuntime, call: LanguageModelV3Ca
   let admissionPromise: Promise<AdmissionOutcome> | undefined
   let cancellation: Promise<void> | undefined
   let finalizePromise: Promise<void> | undefined
-  let preemptEntry: (() => Promise<void>) | undefined
+  let preemptEntry:
+    | ((options?: { readonly emitCancelFinish?: boolean; readonly forceTimeoutError?: Error }) => Promise<void>)
+    | undefined
+  let emitCancelFinishOnClose = false
   let unregisterSessionStream: (() => void) | undefined
   let requestAccountId: string | undefined
   const clearPreemptEntry = (): void => {
-    if (childSessionID === undefined || preemptEntry === undefined) return
-    if (runtime.admissionPreempters.get(childSessionID) === preemptEntry) {
+    if (childSessionID !== undefined && preemptEntry !== undefined && runtime.admissionPreempters.get(childSessionID) === preemptEntry) {
       runtime.admissionPreempters.delete(childSessionID)
     }
   }
   const closeOuter = (): void => {
     if (!live) return
     live = false
+    if (emitCancelFinishOnClose && !call.abortSignal?.aborted && controllerRef !== undefined) {
+      emitCancelFinishOnClose = false
+      try { controllerRef.enqueue({ type: "finish", finishReason: { unified: "error", raw: "cancelled" }, usage: emptyUsage() }) } catch {}
+    }
     try { controllerRef?.close() } catch {}
   }
-  const finalize = (): Promise<void> => finalizePromise ??= (async () => {
+  const detachOuter = (): void => {
     cleanedUp = true
     clearPreemptEntry()
     unregisterSessionStream?.()
@@ -340,6 +321,9 @@ export const doStream = async (runtime: ProviderRuntime, call: LanguageModelV3Ca
     runtime.activeStreams.delete(cancel)
     runtime.activeReplayStreams.delete(cancel)
     call.abortSignal?.removeEventListener("abort", externalAbort)
+  }
+  const finalize = (): Promise<void> => finalizePromise ??= (async () => {
+    detachOuter()
     await recycleIdleDriverEngine(runtime)
     closeOuter()
     settleIdle(runtime)
@@ -380,7 +364,37 @@ export const doStream = async (runtime: ProviderRuntime, call: LanguageModelV3Ca
         const markReplayStream = (): void => { runtime.activeReplayStreams.add(cancel) }
         const registerPreempter = (): void => {
           if (childSessionID === undefined) return
-          preemptEntry = async () => {
+          preemptEntry = async (options) => {
+            if (options?.forceTimeoutError !== undefined) {
+              emitCancelFinishOnClose = false
+              abort.abort(options.forceTimeoutError)
+              detachOuter()
+              const activeClaim = runtime.inFlight.get(childSessionID)
+              if (activeClaim?.signal === effectiveSignal) {
+                if (activeClaim.turnId !== undefined) {
+                  runtime.ownershipRegistry.endTurn(childSessionID, runtime.options.profile.id, activeClaim.turnId)
+                }
+                runtime.inFlight.delete(childSessionID)
+                runtime.admissionAccountIds.delete(childSessionID)
+              }
+              clearClaimedPostAbortWake(runtime, childSessionID, effectiveSignal)
+              if (live && controllerRef !== undefined) {
+                live = false
+                try { controllerRef.enqueue({ type: "error", error: options.forceTimeoutError }) } catch {}
+                try { controllerRef.close() } catch {}
+              }
+              settleIdle(runtime)
+              return
+            }
+            if (options?.emitCancelFinish === true) {
+              for (const turn of runtime.activeForeignTurns.values()) {
+                if (turn.nativeSessionID === childSessionID) {
+                  await turn.cancelTurn?.("steer")
+                  return
+                }
+              }
+              emitCancelFinishOnClose = true
+            }
             abort.abort(new Error("native delegation preempted during admission"))
             const outcome = await admissionPromise
             if (outcome?.kind === "reader") await outcome.reader.cancel().catch(() => {})
@@ -472,7 +486,10 @@ export const doStream = async (runtime: ProviderRuntime, call: LanguageModelV3Ca
           }
         }
       },
-      cancel: async () => { live = false; await cancel() },
+      cancel: async () => {
+        live = false
+        await cancel()
+      },
     }),
   }
 }

@@ -805,7 +805,7 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
     await expect(run({ row: "throw" })).rejects.toThrow("continuation-lineage-mismatch")
   })
 
-  test("a stop preempt batches foreground calls before the wire cancel, while a steer preempt only releases them at bridge close", async () => {
+  test("both stop preempt and explicit steer preempt unwind in-flight pre-response MCP bridge calls before wire cancel", async () => {
     const cwd = scratchDir()
 
     const startSession = async (foreignSid: string, seqBase: number) => {
@@ -939,12 +939,16 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
 
     const steer = await startSession("devin-wave4a-preempt-steer", 32)
     const steerPreempt = steer.driver.preemptTurn?.(steer.parentSessionID, { emitCancelFinish: true })
-    await Bun.sleep(25)
-    const whileSteering = await Promise.race([
+    const steerSettled = await Promise.race([
       steer.foreground.then((response) => ({ kind: "settled" as const, response })),
-      Bun.sleep(75).then(() => ({ kind: "pending" as const })),
+      Bun.sleep(1_000).then(() => ({ kind: "timeout" as const })),
     ])
-    expect(whileSteering.kind).toBe("pending")
+    expect(steerSettled.kind).toBe("settled")
+    if (steerSettled.kind === "settled") {
+      expect(steerSettled.response.status).toBe(200)
+      expect(rpcIsError(steerSettled.response.body)).toBe(true)
+      expect(rpcResultText(steerSettled.response.body)).toContain("Delegation failed:")
+    }
 
     steer.turnHold.resolve()
     await steerPreempt
@@ -952,21 +956,7 @@ describe("Wave 4A: Esc batch cancel over the loopback MCP bridge", () => {
       const part = await steer.reader.read()
       if (part.done === true) break
     }
-    const afterSettle = await Promise.race([
-      steer.foreground.then((response) => ({ kind: "settled" as const, response })),
-      Bun.sleep(75).then(() => ({ kind: "pending" as const })),
-    ])
-    expect(afterSettle.kind).toBe("pending")
-
     await steer.driver.close()
-    const afterClose = await Promise.race([
-      steer.foreground.then(
-        (response) => ({ kind: "settled" as const, response }),
-        () => ({ kind: "reset" as const }),
-      ),
-      Bun.sleep(1_000).then(() => ({ kind: "timeout" as const })),
-    ])
-    expect(afterClose.kind === "settled" || afterClose.kind === "reset").toBe(true)
     expect(steer.driver.hasActiveForegroundSubagents?.(steer.parentSessionID)).toBe(false)
   })
 

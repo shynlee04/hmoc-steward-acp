@@ -17,6 +17,21 @@ import { type ProviderRuntime, resolveCatalogDefaultEffort } from "./state"
 import { turnStream } from "./turn-stream"
 import type { LanguageModelV3StreamResult } from "@ai-sdk/provider"
 
+export const extractStampedInputIds = (
+  stampRead: ReturnType<typeof readConsumedStamp> | undefined,
+): ReadonlySet<string> => {
+  const ids = new Set<string>()
+  if (stampRead?.kind !== "ok") return ids
+  for (const row of stampRead.stamp.rows) ids.add(row.id)
+  if (Array.isArray(stampRead.stamp.folded)) {
+    for (const entry of stampRead.stamp.folded) ids.add(entry.id)
+  }
+  if (Array.isArray(stampRead.stamp.history)) {
+    for (const row of stampRead.stamp.history) ids.add(row.id)
+  }
+  return ids
+}
+
 const computeFrontierInputIds = (
   sent: OwnedTrajectoryBinding,
   prior: OwnedTrajectoryBinding,
@@ -265,6 +280,18 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
         effectiveSent,
         requestedParsed?.variant ?? selection?.variant,
       )
+  const frontierInputIds = computeFrontierInputIds(
+    effectiveSent,
+    effectivePrior,
+    input.stampRead,
+    freshTrajectory,
+    input.plan?.replayedInputs,
+  )
+  const servedInputIds = new Set<string>([
+    ...extractStampedInputIds(input.stampRead),
+    ...(effectiveSent.consumedInputs ?? []),
+    ...frontierInputIds,
+  ])
   runtime.ownershipRegistry.beginTurn({
     sessionID: childSessionID,
     harness: runtime.options.profile.id,
@@ -274,13 +301,10 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
     startedAt: Date.now(),
     ...(selection === undefined ? {} : { selection }),
     ...(defaultEffort === undefined ? {} : { defaultEffort }),
+    ...(servedInputIds.size === 0 ? {} : { consumedInputIds: servedInputIds }),
   })
   runtime.activeOwnershipTurns.setFor(accountId, foreignSessionID, { childSessionID, turnId, signal })
-  runtime.turnFrontierIds.setFor(
-    accountId,
-    `${foreignSessionID}:${effectiveSent.turn}`,
-    computeFrontierInputIds(effectiveSent, effectivePrior, input.stampRead, freshTrajectory, input.plan?.replayedInputs),
-  )
+  runtime.turnFrontierIds.setFor(accountId, `${foreignSessionID}:${effectiveSent.turn}`, frontierInputIds)
   return {
     stream: turnStream(runtime, {
       session,
@@ -301,6 +325,7 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
       retry,
       claim,
       ownershipTurnId: turnId,
+      ...(servedInputIds.size === 0 ? {} : { servedInputIds }),
       ...(isSwitch && bound !== undefined
         ? { promotion: { canonicalKey: key, replaces: bound.foreignSessionID } }
         : {}),

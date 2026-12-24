@@ -83,7 +83,7 @@ export const attachForeignReplayStream = (
     })
   }
   runtime.ownershipRegistry.setForeignExecuted(childSessionID, childSessionID, true)
-  if (parentSessionID !== undefined) {
+  if (parentSessionID !== undefined && !registered.isBackground()) {
     runtime.ownershipRegistry.setForeignExecuted(parentSessionID, childSessionID, true)
   }
   const clearOwnership = (): void => {

@@ -23,9 +23,10 @@ import { sessionOwnershipRegistryFor } from "../opencode/provider-adapter"
 import { createProviderSettingsStore, type ProviderSettingsStore } from "../opencode/provider-settings-store"
 import { admitOpenCodeHost, CANONICAL_HARNESS_ADAPTERS, canonicalSessionOpenerFor } from "../opencode/plugin"
 import { detachedChildWatcherFor } from "../harnesses/registry"
-import { dispatchHostPermissionEvent } from "../opencode/host-permission"
 import { createAccountLaunchCache } from "./account-launch-cache"
-import { clearInboxSteerSession, createInboxSteerState, handleInboxSteerEvent } from "./inbox-steering"
+import { createInboxSteerState, inboxSteerStateFor } from "./inbox-steering"
+import { createMountedEventHandler } from "./mounted-events"
+import { createStewardExecutionTracker, providerIDOfRow, stewardExecutionTrackerFor } from "./steward-execution-tracker"
 import { handleChildSteerPrompt, ProviderCollisionError, providerCollisionError, registerHarnessDelegation, safeReadSession, stewardOwnsProvider, type ChildSteerPromptTarget } from "./native-registration"
 import { nativeBuiltinSelectionGuard } from "./builtin-subagent-guard"
 import { registerContextReplay } from "./context-replay"
@@ -471,9 +472,9 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
   integrationBridge = activeIntegrationBridge
   registrations.push({ dispose: () => activeIntegrationBridge.dispose() })
 
-  const terminalSequences = new Map<string, number>()
-  const interruptedSequences = new Map<string, number>()
-  const inboxSteerState = createInboxSteerState()
+  const locationKey = dispatchLocationKey(ctx.location)
+  const executionTracker = createStewardExecutionTracker(stewardProviders, locationDir !== undefined ? stewardExecutionTrackerFor(locationKey) : undefined)
+  const inboxSteerState = locationDir !== undefined ? inboxSteerStateFor(locationKey) : createInboxSteerState()
   const startupEvents = createStartupEventPump<PluginHostEvent>({
     subscribe: (input) => ctx.event.subscribe(input),
     stewardProviders,
@@ -535,19 +536,41 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     registrations.push({ dispose: async () => { formBridge.dispose?.() } })
   }
   const workspaceGuard = hostCapabilities.workspaceGuard
+  const selectionEventObservers: Array<(event: unknown) => void> = []
+  const promptTargets: ChildSteerPromptTarget[] = []
+  const forkParents = new Map<string, string>()
+  const ownershipRegistry = sessionOwnershipRegistryFor(locationKey)
+  const subagentPort = createOpenCodeSubagentPort(ctx, { ownershipRegistry })
+  let gapEventsOwnedByCell = false
+  const mountedEvents = createMountedEventHandler({
+    sessionApi: ctx.session,
+    stewardProviders,
+    ownershipRegistry,
+    executionTracker,
+    inboxSteerState,
+    dispatchCells,
+    promptTargets,
+    selectionEventObservers,
+    forkParents,
+    permissionBridge,
+    activeIntegrationBridge,
+    ...(formBridge === undefined ? {} : { formBridge }),
+    ...(bridgeJournal === undefined ? {} : { bridgeJournal }),
+  })
   const cellDeps: DispatchCellDeps = {
     resolveEndpoint: async () => {
       const resolved = await hostCapabilities.resolveEndpoint()
       return resolved.kind === "available" ? resolved.endpoint : undefined
     },
     permissionBridge,
+    onLifecycleEvent: (event) => {
+      if (!gapEventsOwnedByCell) return
+      void mountedEvents.handleEvent(event).catch((error: unknown) => {
+        bridgeJournal?.({ event: "cell-lifecycle-event-failed", message: boundedJournalMessage(error) })
+      })
+    },
     ...(bridgeJournal === undefined ? {} : { journal: bridgeJournal }),
   }
-  const selectionEventObservers: Array<(event: unknown) => void> = []
-  const promptTargets: ChildSteerPromptTarget[] = []
-  const forkParents = new Map<string, string>()
-  const ownershipRegistry = sessionOwnershipRegistryFor(dispatchLocationKey(ctx.location))
-  const subagentPort = createOpenCodeSubagentPort(ctx, { ownershipRegistry })
 
   const mountedProfiles: HarnessProfile[] = []
   const mountProfile = async (profile: HarnessProfile): Promise<void> => {
@@ -588,6 +611,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       subagentPort,
       registerSelectionObserver: subagentPort.registerSelectionObserver,
       ownershipRegistry,
+      consumePendingSteer: executionTracker.consumePendingSteer,
       bridge: resolveLiveBridge(profile.id),
       resolveBridge: () => resolveLiveBridge(profile.id),
       resolveEnabled: () => resolveLiveEnabled(profile.id),
@@ -657,26 +681,6 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     bridgeJournal,
   })
 
-  const hasActiveStewardOwnership = (sessionID: string): boolean => {
-    const state = ownershipRegistry.activeStateOf(sessionID)
-    return state !== undefined && (state.activeTurn !== undefined || state.foregroundSubagents.size > 0 || state.foreignExecuted.size > 0)
-  }
-  const evictIfNativeUnowned = (sessionID: string, row: Readonly<Record<string, unknown>> | undefined): void => {
-    if (hasActiveStewardOwnership(sessionID)) return
-    const modelRaw = row !== undefined ? Reflect.get(row, "model") : undefined
-    const providerID = isPlainRecord(modelRaw) ? Reflect.get(modelRaw, "providerID") : undefined
-    if (typeof providerID === "string" && providerID.length > 0 && !stewardProviders.has(providerID)) {
-      ownershipRegistry.evictOtherDrivers(sessionID, { kind: "native", providerID })
-    }
-  }
-
-  registrations.push(
-    await ctx.session.hook("prompt", async (event) => {
-      await handleChildSteerPrompt(ctx, event, promptTargets, ownershipRegistry)
-      if (event.delivery === "queue" || hasActiveStewardOwnership(event.sessionID)) return
-      evictIfNativeUnowned(event.sessionID, await safeReadSession(ctx.session, event.sessionID))
-    }),
-  )
   try {
     registrations.push(
       await ctx.session.hook("fork", (event) => {
@@ -794,107 +798,21 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     }),
   )
 
-  const handleMountedEvent = async (event: PluginHostEvent): Promise<void> => {
-    for (const observe of selectionEventObservers) observe(event)
-    if (formBridge?.observeEvent?.(event) === true) return
-    if (await activeIntegrationBridge.handleEvent(event).catch((error: unknown) => {
-      bridgeJournal?.({ event: "integration-event-failed", message: boundedJournalMessage(error) })
-      return false
-    })) return
-    if (
-      dispatchHostPermissionEvent(event, {
-        onAsked: (asked) => {
-          permissionBridge.observeAsked?.(asked)
-          for (const cell of dispatchCells) cell.deliverAsked(asked)
-        },
-        onReplied: (replied) => {
-          permissionBridge.observeReplied?.(replied)
-          for (const cell of dispatchCells) cell.deliverReply(replied)
-        },
-      })
-    ) return
-    if (event.type === "session.forked") {
-      const eventData = isPlainRecord(event.data) ? event.data : undefined
-      const forkedID = eventData?.["sessionID"]
-      if (typeof forkedID === "string" && forkedID.length > 0) forkParents.delete(forkedID)
-      return
-    }
-    if (event.type === "session.deleted") {
-      const eventData = isPlainRecord(event.data) ? event.data : undefined
-      const deletedID = eventData?.["sessionID"]
-      if (typeof deletedID !== "string" || deletedID.length === 0) return
-      clearInboxSteerSession(inboxSteerState, deletedID)
-      terminalSequences.delete(deletedID)
-      interruptedSequences.delete(deletedID)
-      forkParents.delete(deletedID)
-      ownershipRegistry.forgetSession(deletedID)
-      void permissionBridge.reconcile?.([deletedID]).catch((error: unknown) => {
-        bridgeJournal?.({ event: "session-permission-cleanup-failed", session: deletedID, message: boundedJournalMessage(error) })
-      })
-      for (const cell of dispatchCells) {
-        void Promise.resolve(cell.forgetSession?.(deletedID)).catch((error: unknown) => {
-          bridgeJournal?.({ event: "session-forget-failed", session: deletedID, message: boundedJournalMessage(error) })
-        })
+  await mountedEvents.reconcileCarriedOverExecutions()
+  await startupEvents.mountAndDrain(mountedEvents.handleEvent)
+  registrations.push(
+    await ctx.session.hook("prompt", async (event) => {
+      try {
+        await handleChildSteerPrompt(ctx, event, promptTargets, ownershipRegistry, executionTracker.isRunning)
+        if (mountedEvents.hasActiveStewardOwnership(event.sessionID) || executionTracker.isRunning(event.sessionID)) return
+        const row = await safeReadSession(ctx.session, event.sessionID)
+        mountedEvents.evictIfNativeUnowned(event.sessionID, row)
+        executionTracker.noteKnownProvider(event.sessionID, providerIDOfRow(row))
+      } catch (error) {
+        bridgeJournal?.({ event: "prompt-hook-failed", session: event.sessionID, message: redactDiagnosticText(boundedJournalMessage(error), redactOpts) })
       }
-      return
-    }
-    if (
-      handleInboxSteerEvent(event, promptTargets, inboxSteerState, (sessionID, error) => {
-        const detail = error instanceof Error ? error.message : String(error)
-        bridgeJournal?.({ event: "inbox-steer-error", session: sessionID, detail })
-      }, ownershipRegistry)
-    ) return
-    if (!event.type.startsWith("session.execution.")) return
-    const eventData = isPlainRecord(event.data) ? event.data : undefined
-    const rawSessionID = eventData === undefined ? undefined : Reflect.get(eventData, "sessionID")
-    const execSessionID = typeof rawSessionID === "string" && rawSessionID.length > 0 ? rawSessionID : undefined
-    if (execSessionID === undefined) return
-    // ADR-20A: compensate for opencode@v2.6.6 aisdk.ts omitting abortSignal by
-    // aborting active admission/prompt immediately on session.execution.interrupted
-    // before awaiting session metadata reads.
-    if (event.type === "session.execution.interrupted") {
-      const durableSeq = event.durable?.seq !== undefined && Number.isSafeInteger(event.durable.seq)
-        ? event.durable.seq
-        : undefined
-      const lastSeen = Math.max(
-        terminalSequences.get(execSessionID) ?? -1,
-        interruptedSequences.get(execSessionID) ?? -1,
-      )
-      if (durableSeq === undefined || durableSeq > lastSeen) {
-        if (durableSeq !== undefined) interruptedSequences.set(execSessionID, durableSeq)
-        for (const cell of dispatchCells) {
-          void cell.interruptSession(execSessionID, durableSeq).catch((error: unknown) => {
-            bridgeJournal?.({ event: "session-interrupt-failed", session: execSessionID, message: boundedJournalMessage(error) })
-          })
-        }
-      }
-    }
-    const execRow = await safeReadSession(ctx.session, execSessionID)
-    evictIfNativeUnowned(execSessionID, execRow)
-    const parentID = execRow !== undefined && typeof execRow["parentID"] === "string" && execRow["parentID"].length > 0 ? execRow["parentID"] : undefined
-    if (event.type === "session.execution.started") {
-      if (parentID !== undefined && !execSessionID.startsWith("ses_fsub")) {
-        const execMeta = execRow !== undefined && isPlainRecord(execRow["metadata"]) ? execRow["metadata"] : undefined
-        const isBackground =
-          (eventData !== undefined && Reflect.get(eventData, "background") === true) ||
-          execMeta?.["background"] === true ||
-          ownershipRegistry.isBackgroundSubagent(execSessionID)
-        if (!isBackground) {
-          ownershipRegistry.setForegroundSubagent(parentID, execSessionID, true)
-        }
-      }
-      return
-    }
-    if (event.type !== "session.execution.succeeded" && event.type !== "session.execution.failed" && event.type !== "session.execution.interrupted") return
-    ownershipRegistry.clearBackgroundSubagent(execSessionID)
-    if (parentID !== undefined) ownershipRegistry.setForegroundSubagent(parentID, execSessionID, false)
-    if (event.durable?.seq !== undefined && Number.isSafeInteger(event.durable.seq)) {
-      if (event.durable.seq <= (terminalSequences.get(execSessionID) ?? -1)) return
-      terminalSequences.set(execSessionID, event.durable.seq)
-    }
-    for (const cell of dispatchCells) cell.deliverTerminal(parentID, execSessionID)
-  }
-  await startupEvents.mountAndDrain(handleMountedEvent)
+    }),
+  )
 
   return async () => {
     discoveryScheduler.abort(new Error("plugin disposed"))
@@ -909,6 +827,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       }
     }
     formBridge?.dispose?.()
+    gapEventsOwnedByCell = true
     await startupEvents.stop()
     if (dispatchCells.size === 0) {
       permissionBridge.disarmEvaluateWitness?.()

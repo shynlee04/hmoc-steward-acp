@@ -23,6 +23,7 @@ export interface ForeignSubagentReplayChannelOptions {
   readonly toolCallId: string
   readonly promptId: string
   readonly profile: Pick<HarnessProfile, "provider" | "observation" | "dialect">
+  readonly background?: boolean
   readonly onDetachedDrop?: (kind: "text" | "tool") => void
   readonly onUserAbort?: () => void
 }
@@ -39,6 +40,8 @@ export interface ForeignSubagentReplayChannel {
   hasAttached(): boolean
   isDisposed(): boolean
   isSettled(): boolean
+  isBackground(): boolean
+  markBackground(): void
   terminalOutcome(): ReplayTerminalOutcome | undefined
   attach(signal: AbortSignal, hooks: { readonly onDrained: () => void }): ReadableStream<LanguageModelV3StreamPart>
   onSettled(listener: (outcome: ReplayTerminalOutcome) => void): void
@@ -59,6 +62,7 @@ export const createForeignSubagentReplayChannel = (
   let detached = false
   let disposed = false
   let settled = false
+  let background = options.background === true
   let terminal: ReplayTerminalOutcome | undefined
   let terminalEnqueued = false
   let openBlock: { readonly kind: ReplayProgressChannel; readonly id: string } | undefined
@@ -266,14 +270,10 @@ export const createForeignSubagentReplayChannel = (
   }
 
   return {
-    childSessionID, foreignSessionID, toolCallId, promptId,
-    pushText, pushTool, settle, dispose,
-    hasAttached: () => attached,
-    isDisposed: () => disposed,
-    isSettled: () => settled,
-    terminalOutcome: () => terminal,
-    attach,
-    onSettled: (listener) => { settledListener = listener },
+    childSessionID, foreignSessionID, toolCallId, promptId, pushText, pushTool, settle, dispose, attach,
+    hasAttached: () => attached, isDisposed: () => disposed, isSettled: () => settled,
+    isBackground: () => background, markBackground: () => { background = true },
+    terminalOutcome: () => terminal, onSettled: (listener) => { settledListener = listener },
   }
 }
 

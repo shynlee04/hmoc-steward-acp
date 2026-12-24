@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -106,8 +108,19 @@ const loadWindowSetup = (): ((ctx: unknown) => void) => {
     if (id === "@opencode/ui") return mockUi
     throw new Error(`unexpected Psychoscript GUI require: ${id}`)
   }
-  const run = new Function("require", "module", "exports", js)
-  Reflect.apply(run, undefined, [mockRequire, mod, mod.exports])
+  const tempDir = mkdtempSync(join(tmpdir(), "psychoscript-gui-"))
+  const wrapperPath = join(tempDir, "load-gui.cjs")
+  try {
+    writeFileSync(wrapperPath, `module.exports = function(require, module, exports) {\n${js}\n};\n`, "utf8")
+    const loader = createRequire(wrapperPath)
+    const resolved = loader.resolve(wrapperPath)
+    const run: unknown = loader(wrapperPath)
+    delete loader.cache[resolved]
+    if (typeof run !== "function") throw new Error("Psychoscript GUI loader is not callable")
+    Reflect.apply(run, undefined, [mockRequire, mod, mod.exports])
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
   const exported = mod.exports
   if (!isRecord(exported) || typeof exported["setup"] !== "function") {
     throw new Error("gui/init.ts did not export plugin.defineWindow(setup)")

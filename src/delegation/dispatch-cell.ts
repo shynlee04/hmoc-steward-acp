@@ -31,6 +31,7 @@ import type {
 } from "../opencode/provider-adapter"
 import type { NativeCheckpoint } from "../opencode/native-checkpoint"
 import { createDispatchCellTrampoline, upgradeLegacyDispatchCell } from "./dispatch-cell-upgrade"
+import { isTrackedLifecycleOrInboxEvent } from "./steward-execution-tracker"
 
 export interface DispatchLocation {
   readonly directory: string
@@ -64,6 +65,7 @@ export interface DispatchCellDeps {
   // feed's loss stays quiescence-only — custody is unrecoverable, so it
   // never re-opens regardless of this bound.
   readonly eventsReopenCooldownMs?: number
+  readonly onLifecycleEvent?: (event: unknown) => void
 }
 
 // Who asks for the work-owned event channel. A real request "caller" is
@@ -209,6 +211,7 @@ interface DispatchCellState {
   current: DispatchGeneration | undefined
   deps: DispatchCellDeps | undefined
   journalSink: DispatchCellDeps["journal"]
+  lifecycleSink?: DispatchCellDeps["onLifecycleEvent"]
   events: DispatchCellEvents
   readonly establishedFeeds: WeakSet<AbortController>
   readonly armedEvaluateTokens: Set<object>
@@ -406,6 +409,11 @@ const buildDispatchCellImpl = (
       })
     ) {
       return
+    }
+    if (isTrackedLifecycleOrInboxEvent(event)) {
+      try {
+        bag.lifecycleSink?.(event)
+      } catch {}
     }
     const data = asPlainRecord(event.data)
     if (TERMINAL_EVENT.test(event.type)) {
@@ -643,6 +651,7 @@ const buildDispatchCellImpl = (
       bag.current = generation
       bag.deps = generationDeps
       bag.journalSink = generationDeps.journal
+      bag.lifecycleSink = generationDeps.onLifecycleEvent
       journal({ event: "dispatch-cell.adopt", owners: owners.size })
     },
     async retire(token) {
@@ -733,6 +742,7 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     current: undefined,
     deps: undefined,
     journalSink: undefined,
+    lifecycleSink: undefined,
     events: { kind: "idle" },
     establishedFeeds: new WeakSet(),
     armedEvaluateTokens: new Set(),

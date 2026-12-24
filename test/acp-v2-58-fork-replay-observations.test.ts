@@ -1271,7 +1271,7 @@ describe("ACP-V2-58 Unit 3: advertised ACP session/fork & abort-safe interrupted
     const finishPart = preemptParts.find((part) => part.type === "finish")
     expect(finishPart).toBeDefined()
     if (finishPart?.type !== "finish") throw new Error("expected finish part")
-    expect(finishPart.finishReason).toEqual({ unified: "stop", raw: "cancelled" })
+    expect(finishPart.finishReason).toEqual({ unified: "error", raw: "cancelled" })
     expect(finishPart.usage.inputTokens.total).toBe(30_000)
     expect(finishPart.usage.outputTokens.total).toBe(500)
   })

@@ -7,8 +7,8 @@ with OpenCode `v2.6.7` and Psychoscript Desktop GUI, switching the loopback
 subagent bridge to a wake-first pooled listener, adding strictly read-only
 in-session onboarding and diagnostics, and hardening session continuity,
 permissions, and cross-OS compatibility across all five active Harnesses.
-Prepared as a non-attested release candidate without Sigstore provenance; owner
-installed-host UAT and live proof remain pending.
+Ships to npm as a non-attested release without Sigstore provenance; owner
+installed-host UAT remains pending.
 
 ### Breaking Changes & Upgrade Notes
 
@@ -115,6 +115,10 @@ installed-host UAT and live proof remain pending.
 
 ### Fixed
 
+- **Prompt queueing:** Prompts sent while a reply streams now wait for the
+  turn to finish. Explicitly choosing Steer on a queued prompt interrupts
+  the active turn. Background sessions keep running and no longer make an
+  idle parent appear busy. Turn state survives plugin reloads and provider switches.
 - **Continuity across compaction, `/goal` synthetics, cancellation, and
   reloads:** Delivered verified `/goal` synthetic rows once across completed
   compaction barriers and host restarts without resurrecting folded or

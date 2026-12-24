@@ -17,7 +17,13 @@ import { presentForeignError } from "./engine-auth"
 import { TrajectoryAdmissionRefusal } from "./engine-policy"
 import { terminalForeignFailure } from "./engine-session"
 import { evictForeignBinding } from "./foreign-subagents"
-import { computeSettlementInputState, emitTurnPreludeCore, recordInterruptedUsageJournal, resolveInterruptedOrCompletedFinish } from "./turn-settlement-helpers"
+import {
+  computeSettlementInputState,
+  emitTurnPreludeCore,
+  recordInterruptedUsageJournal,
+  resolveCancelFinishUnified,
+  resolveInterruptedOrCompletedFinish,
+} from "./turn-settlement-helpers"
 import { journal } from "./journal"
 import { stopReasonVerdict, emitTurnOutcomeNotes } from "./language-stream"
 import { closeSessionMcpBridge, promoteSessionMcpBridge } from "./mcp-bridge-session"
@@ -36,6 +42,7 @@ export interface TurnStreamState {
   clientCancelled: boolean
   preemptedForSteer: boolean
   cancelTimedOut: boolean
+  emittedVisibleOutput?: boolean
   usage: LanguageModelV3Usage
   reachabilityDenials: number
   producedText: boolean
@@ -281,11 +288,13 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
     // existing vocabulary — no retry, fallback or downgrade follows.
     const exhausted = !streamState.producedText && observations.onlyCapacityFailures()
     const aborted = turn.retry.signal.aborted
+    if (!aborted && stopVerdict?.kind === "interrupted") flushOutcomeNotes()
     const { reason, skipBridgeFinish } = resolveInterruptedOrCompletedFinish({
       stopVerdict,
       aborted,
       preemptedForSteer: streamState.preemptedForSteer,
       usage: streamState.usage,
+      emittedVisibleOutput: streamState.emittedVisibleOutput === true,
     })
     if (!aborted && stopVerdict?.kind === "interrupted") {
       recordInterruptedUsageJournal(runtime, turn, streamState.usage, { aborted: false, stopReason: settledStopReason })
@@ -344,12 +353,13 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
         enqueue({ type: "text-delta", id: statusId, delta: `[reasoning] thinking effort "${thinkingReceipt.applied ?? thinkingReceipt.requested}" confirmed applied; no reasoning stream was received for this turn` })
         enqueue({ type: "text-end", id: statusId })
       }
+      const finalReason = resolveCancelFinishUnified(reason, streamState.emittedVisibleOutput === true)
       if (bridgeEmit !== undefined) {
         for (const part of bridgeEmit) enqueue(part)
       } else {
         enqueue({
           type: "finish",
-          finishReason: exhausted && reason.unified === "stop" ? { ...reason, unified: "error" } : reason,
+          finishReason: exhausted && finalReason.raw !== "cancelled" && finalReason.unified === "stop" ? { ...finalReason, unified: "error" } : finalReason,
           usage: streamState.usage,
           ...(Object.keys(finishProviderMeta).length > 0 ? { providerMetadata: { [runtime.options.profile.provider]: finishProviderMeta } } : {}),
         })

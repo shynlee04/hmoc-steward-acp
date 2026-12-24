@@ -208,6 +208,30 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
       // under the bound account first (its mount threads the old account);
       // only a settled/healed turn reaches the switch planner's rotation.
       if (!foreignHarness && !taintedSession && bound.turn > 0 && !settlementObserved(owned)) {
+        const steerAmbiguous = runtime.steerTimeoutAmbiguous.get(childSessionID)
+        if (steerAmbiguous !== undefined) {
+          const wedgedLive =
+            steerAmbiguous.foreignSessionID === owned.foreignSessionID &&
+            steerAmbiguous.session !== undefined &&
+            steerAmbiguous.slot.session === steerAmbiguous.session &&
+            steerAmbiguous.session.alive
+          if (wedgedLive) {
+            release()
+            journal(runtime, {
+              event: "admission-paused",
+              reason: "steer-timeout-shared-slot-live",
+              session: childSessionID,
+              foreignSession: owned.foreignSessionID,
+              turn: owned.turn,
+            })
+            return stoppedError(
+              new Error(
+                `native delegation: child ${childSessionID} turn ${owned.turn} is paused as settlement-ambiguous per REQ-NDEL-10 while the shared engine slot finishes sibling work — no session/load, rotation, or resend will occur until the wedged slot recycles`,
+              ),
+            )
+          }
+          runtime.steerTimeoutAmbiguous.delete(childSessionID)
+        }
         // Sent-not-acknowledged: the foreign side may already hold this
         // turn. A witnessed settlement heals its lost receipt first; the
         // rest enforce permission admission BEFORE any engine spawn or

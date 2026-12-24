@@ -11,6 +11,7 @@ import {
 import { asPlainRecord } from "../protocol/plain-record"
 import type { NativeDelegationDriver } from "../opencode/provider-adapter"
 import { openNativeWorkEvents, type NativeWorkEventSubscription } from "./work-events"
+import { isTrackedLifecycleOrInboxEvent } from "./steward-execution-tracker"
 
 export type WorkEventIntent = "caller" | "observer"
 
@@ -19,6 +20,7 @@ export interface WorkEventChannelDeps {
   readonly fetch?: typeof globalThis.fetch
   readonly journal?: (entry: Record<string, unknown>) => void
   readonly eventsReopenCooldownMs?: number
+  readonly onLifecycleEvent?: (event: unknown) => void
 }
 
 export interface WorkEventChannelHooks {
@@ -135,6 +137,11 @@ export const createWorkEventChannel = (hooks: WorkEventChannelHooks): WorkEventC
 
   const deliverEvent = (event: OpenCodeEvent): void => {
     if (hooks.onPermissionEvent(event)) return
+    if (isTrackedLifecycleOrInboxEvent(event)) {
+      try {
+        hooks.getDeps()?.onLifecycleEvent?.(event)
+      } catch {}
+    }
     const data = asPlainRecord(event.data)
     if (TERMINAL_EVENT.test(event.type)) {
       const childSessionID = asString(data?.sessionID)

@@ -130,6 +130,7 @@ export const createForeignSubagentTracker = (
     const promptId = foreignChildPromptID(digest)
     const replay = createForeignSubagentReplayChannel({
       childSessionID: childID, foreignSessionID, toolCallId, promptId, profile: deps.profile,
+      ...(launch.background ? { background: true } : {}),
       onDetachedDrop: (kind) => log("foreign-subagent-replay-detached", { toolCallId, childSession: childID, kind }),
       onUserAbort: () => {
         if (releasing !== undefined) return
@@ -286,7 +287,12 @@ export const createForeignSubagentTracker = (
     if (t.lifecycle === "running") {
       t.agentId ??= launch.agentId
       t.title ??= launch.title
+      const becameBackground = !t.background && (launch.background || meta.subagentAsync === true)
       t.background ||= launch.background || meta.subagentAsync === true
+      if (becameBackground) {
+        t.replay.markBackground()
+        deps.onChildBackgrounded?.(t.childID)
+      }
       if (launch.extraMetadata !== undefined) t.extraMetadata = { ...launch.extraMetadata, ...(t.extraMetadata ?? {}) }
       if (t.agentId !== undefined && !agentCalls.has(t.agentId)) agentCalls.set(t.agentId, t.toolCallId)
     }
@@ -295,6 +301,8 @@ export const createForeignSubagentTracker = (
     if (state === "completed" && (t.background || meta.subagentAsync === true) && meta.subagentCompleted === undefined) {
       if (t.lifecycle !== "running") return
       t.lifecycle = "launch-acknowledged"
+      t.replay.markBackground()
+      deps.onChildBackgrounded?.(t.childID)
       const text = subagentResultText(deps.profile, observation, meta)
       if (text !== "") t.replay.pushText(text, "text", "block")
       return
@@ -353,6 +361,11 @@ export const createForeignSubagentTracker = (
         : {}),
     })
     t ??= spawnTracked(effectiveCallId, launch)
+    if (!t.background && launch.background) {
+      t.background = true
+      t.replay.markBackground()
+      deps.onChildBackgrounded?.(t.childID)
+    }
     if (agentId !== undefined) {
       t.agentId ??= agentId
       agentCalls.set(agentId, t.toolCallId)

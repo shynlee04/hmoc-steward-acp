@@ -173,19 +173,22 @@ export const preemptAdmission = async (
   runtime: ProviderRuntime,
   childSessionID: string,
   deadlineMs: number,
+  options?: { readonly emitCancelFinish?: boolean },
 ): Promise<boolean> => {
   const fn = runtime.admissionPreempters.get(childSessionID)
   if (fn === undefined) return false
   let timer: ReturnType<typeof setTimeout> | undefined
   const expired = await Promise.race([
-    fn().then(() => false, () => false),
+    fn(options).then(() => false, () => false),
     new Promise<true>((resolve) => {
       timer = setTimeout(() => resolve(true), deadlineMs)
     }),
   ])
   if (timer !== undefined) clearTimeout(timer)
   if (expired && runtime.inFlight.get(childSessionID)?.phase === "admission") {
-    throw new SteerSettlementAmbiguousError(childSessionID, deadlineMs)
+    const err = new SteerSettlementAmbiguousError(childSessionID, deadlineMs)
+    await fn({ forceTimeoutError: err }).catch(() => {})
+    throw err
   }
   return true
 }
@@ -254,14 +257,33 @@ export const admitInFlightOrDedupe = async (
     readonly signal: AbortSignal
     readonly releaseRequestClaim: () => void
     readonly claimAdmission: () => string
+    readonly stampedInputIds?: ReadonlySet<string>
   },
 ): Promise<
   | { readonly kind: "proceed"; readonly admissionTurnId: string }
   | { readonly kind: "stopped"; readonly result: LanguageModelV3StreamResult }
 > => {
-  const { childSessionID, requestKind, claim, call, rawStamp, signal, releaseRequestClaim, claimAdmission } = input
+  const { childSessionID, requestKind, claim, call, rawStamp, signal, releaseRequestClaim, claimAdmission, stampedInputIds } = input
   const state = abortStateFor(runtime)
   const stampRead = readConsumedStamp(rawStamp)
+  if (runtime.options.consumePendingSteer !== undefined && !runtime.inFlight.has(childSessionID)) {
+    const deliveredIds =
+      stampedInputIds ??
+      new Set<string>(
+        stampRead.kind === "ok"
+          ? [
+              ...stampRead.stamp.rows.map((r) => r.id),
+              ...(Array.isArray(stampRead.stamp.folded) ? stampRead.stamp.folded.map((r) => r.id) : []),
+              ...(Array.isArray(stampRead.stamp.history) ? stampRead.stamp.history.map((r) => r.id) : []),
+            ]
+          : [],
+      )
+    if (runtime.options.consumePendingSteer(childSessionID, deliveredIds)) {
+      releaseRequestClaim()
+      journal(runtime, { event: "pre-admission-steer-cancelled", session: childSessionID })
+      return { kind: "stopped", result: { stream: finishedStream("cancelled", undefined, "error") } }
+    }
+  }
   const { isWake: wake, wakeId } = inspectBackgroundResultWake(
     call.prompt,
     stampRead.kind === "ok" ? stampRead.stamp : undefined,

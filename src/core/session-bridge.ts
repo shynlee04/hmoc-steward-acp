@@ -80,7 +80,7 @@ export interface SessionBridge<
   TurnResult extends CanonicalTurnSettlement = CanonicalTurnSettlement,
   ConfigContext = undefined,
 > {
-  newSession(input: SessionOperationInput & { readonly request: CanonicalNewSessionRequest; readonly input?: SessionInput }): Promise<SessionBridgeResult<NewResult>>
+  newSession(input: SessionOperationInput & { readonly request: CanonicalNewSessionRequest; readonly input?: SessionInput; readonly canBind?: () => boolean }): Promise<SessionBridgeResult<NewResult>>
   resumeSession(input: SessionOperationInput & { readonly request: CanonicalResumeSessionRequest; readonly input?: SessionInput }): Promise<SessionBridgeResult<ResumeResult>>
   prompt(input: SessionOperationInput & { readonly request: CanonicalPromptRequest; readonly signal?: AbortSignal; readonly beforeDispatch?: () => void }): Promise<SessionBridgeResult<CanonicalPromptReceipt>>
   nextUpdate(hostSessionId: string): Promise<SessionBridgeResult<CanonicalSessionUpdate>>
@@ -163,6 +163,7 @@ export const createSessionBridge = <
       }
       const created = await attempt(() => deps.client.newSession(input.request, input.input))
       if (created.kind === "refused") return created
+      if (input.canBind?.() === false) return refused({ kind: "unauthorized", reason: "session admission superseded" })
       sessions.set(input.hostSessionId, { foreignSessionId: created.value.sessionId })
       await deps.onBound?.({ hostSessionId: input.hostSessionId, foreignSessionId: created.value.sessionId })
       return created

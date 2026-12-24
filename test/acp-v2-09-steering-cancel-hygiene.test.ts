@@ -279,7 +279,7 @@ const unrestrictedScope: NativeRoleScope = {
 
 describe("ACP-V2-09: Post-admit steering, cancellation fencing, lifecycle GC, and prompt hygiene", () => {
   test.each(["root", "child"] as const)(
-    "ADR-B (%s): prompt hook stays read-only while committed user steer in eventPump preempts, seals finish(stop, raw=cancelled), and advances to Turn 2",
+    "ADR-B (%s): prompt hook only downgrades delivery while committed user delivery.changed steer in eventPump preempts, seals finish(stop, raw=cancelled), and advances to Turn 2",
     async (role) => {
       const dir = scratchDir()
       const log = join(dir, "wire.ndjson")
@@ -309,33 +309,53 @@ describe("ACP-V2-09: Post-admit steering, cancellation fencing, lifecycle GC, an
       const turn1Collecting = collect(turn1Stream)
       await waitUntil(() => sentParams(log, "session/prompt").length === 1)
 
-      // 1. Pre-commit ctx.session.hook("prompt") MUST be strictly read-only (no session/cancel).
+      // 1. Pre-commit ctx.session.hook("prompt") only downgrades delivery; it MUST NOT session/cancel.
       const promptHook = booted.host.sessionHooks.find((hook) => hook.name === "prompt")
       expect(promptHook).toBeDefined()
-      await promptHook!.callback({
+      const promptEvent = {
         sessionID,
         messageID: "msg_2",
         delivery: "steer",
         prompt: { text: "steer before commit" },
-      })
+      }
+      await promptHook!.callback(promptEvent)
+      expect(promptEvent.delivery).toBe("queue")
       await Bun.sleep(40)
       expect(sentParams(log, "session/cancel")).toHaveLength(0)
       expect(booted.driver.inFlightClaim(sessionID)).toBe("executing")
 
-      // 2. Post-commit non-replay user+steer session.inbox.enqueued triggers cooperative preemption
-      //    for BOTH root and native-child sessions and seals Step.Ended with finish(stop, raw="cancelled").
-      const steerEnqueued = {
-        id: "evt_steer_1",
+      // 2. Post-commit session.inbox.enqueued (queue AND raw steer) NEVER preempts;
+      //    explicit confirmed-user session.inbox.delivery.changed -> "steer" preempts BOTH root and
+      //    native-child sessions and seals Step.Ended with finish(stop, raw="cancelled").
+      const queuedEnqueued = {
         type: "session.inbox.enqueued",
-        created: Date.now(),
         durable: { aggregateID: sessionID, seq: 1, version: 1 },
         data: {
           sessionID,
           inboxID: "msg_2",
-          item: { type: "user", delivery: "steer", payload: { text: "steer after commit" } },
+          item: { type: "user", delivery: "queue", payload: { text: "steer after commit" } },
         },
       }
-      booted.host.emitEvent(steerEnqueued)
+      booted.host.emitEvent(queuedEnqueued)
+      const rawSteerEnqueued = {
+        type: "session.inbox.enqueued",
+        durable: { aggregateID: sessionID, seq: 2, version: 1 },
+        data: {
+          sessionID,
+          inboxID: "msg_2_raw_steer",
+          item: { type: "user", delivery: "steer", payload: { text: "raw steer must wait" } },
+        },
+      }
+      booted.host.emitEvent(rawSteerEnqueued)
+      await Bun.sleep(50)
+      expect(sentParams(log, "session/cancel")).toHaveLength(0)
+      expect(booted.driver.inFlightClaim(sessionID)).toBe("executing")
+      const steerDeliveryChanged = {
+        type: "session.inbox.delivery.changed",
+        durable: { aggregateID: sessionID, seq: 3, version: 1 },
+        data: { sessionID, inboxID: "msg_2", delivery: "steer" },
+      }
+      booted.host.emitEvent(steerDeliveryChanged)
 
       const turn1Outcome = await Promise.race([
         turn1Collecting.then((parts) => ({ kind: "settled" as const, parts })),
@@ -769,18 +789,24 @@ describe("ACP-V2-09: Post-admit steering, cancellation fencing, lifecycle GC, an
     )
     const turn1Collecting = collect((await booted.driver.doStream(turn1Call)).stream)
     await waitUntil(() => sentParams(log, "session/prompt").length === 1)
-    const rewindSteerEvent = {
-      id: "evt_rewind_steer",
+    const rewindEnqueued = {
       type: "session.inbox.enqueued",
-      created: Date.now(),
       durable: { aggregateID: cancelledSessionID, seq: 1, version: 1 },
       data: {
         sessionID: cancelledSessionID,
         inboxID: "msg_edit_2",
-        item: { type: "user", delivery: "steer", payload: { text: "edited prompt" } },
+        item: { type: "user", delivery: "queue", payload: { text: "edited prompt" } },
       },
     }
-    booted.host.emitEvent(rewindSteerEvent)
+    booted.host.emitEvent(rewindEnqueued)
+    await Bun.sleep(50)
+    expect(sentParams(log, "session/cancel")).toHaveLength(0)
+    const rewindSteerChanged = {
+      type: "session.inbox.delivery.changed",
+      durable: { aggregateID: cancelledSessionID, seq: 2, version: 1 },
+      data: { sessionID: cancelledSessionID, inboxID: "msg_edit_2", delivery: "steer" },
+    }
+    booted.host.emitEvent(rewindSteerChanged)
     const turn1Outcome = await Promise.race([
       turn1Collecting.then(() => "settled" as const),
       Bun.sleep(1_500).then(() => "timed-out" as const),

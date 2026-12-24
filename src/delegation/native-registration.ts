@@ -11,8 +11,6 @@ import {
   markNativeDelegationFork,
   markNativeDelegationKind,
   markNativeDelegationModel,
-  normalizeSteerSelection,
-  shouldQueueSteer,
 } from "../opencode/provider-adapter"
 import type { NativeDelegationDriver, NativeDelegationDriverOptions, NativeForeignCoverage, NativePermissionBridge, NativePrepareEngine, NativeSpawnEngine, OpenCodeSubagentPort, OpenHarnessSession, SessionOwnershipRegistry } from "../opencode/provider-adapter"
 import { nativeBuiltinSelectionGuard, type SelectionObserver } from "./builtin-subagent-guard"
@@ -33,7 +31,7 @@ import type { NativeFsAssertInput } from "../opencode/native-fs"
 import type { WorkspaceGuard } from "../opencode/workspace-guard"
 import type { HostFormBridge } from "../opencode/form-bridge"
 import type { GranularDenyStore } from "../opencode/granular-deny-kv"
-import { historicalOwnerOf, RUNTIME_PROFILES, type HarnessProfile } from "../harness-profile"
+import { historicalOwnerOf, type HarnessProfile } from "../harness-profile"
 import type { BridgeContinuationIdentity, BridgeContinuationRead } from "../opencode/bridge/request"
 
 export { safeReadSession } from "./session-hooks"
@@ -240,116 +238,33 @@ export interface ChildSteerPromptEvent {
   readonly prompt?: { readonly text?: unknown }
 }
 
-const stripDefaultVariantSuffix = (selection: string): string => {
-  const trimmed = selection.trim()
-  const hash = trimmed.indexOf("#")
-  if (hash !== -1 && trimmed.slice(hash + 1).trim() === "default") return trimmed.slice(0, hash).trim()
-  return trimmed
-}
-
-const selectionFromSessionOrMeta = (
-  event: ChildSteerPromptEvent,
-  session: { readonly model?: { readonly providerID?: string; readonly id?: string; readonly variant?: string } } | undefined,
-  activeProfile: ChildSteerPromptTarget["profile"] | undefined,
-): string | undefined => {
-  const metaSelection = typeof event.metadata?.["selection"] === "string"
-    ? event.metadata["selection"]
-    : typeof event.metadata?.["model"] === "string"
-      ? event.metadata["model"]
-      : undefined
-  if (metaSelection !== undefined) return stripDefaultVariantSuffix(metaSelection)
-  const model = session?.model
-  if (model?.providerID === undefined || model.id === undefined) return undefined
-  const rawVariant = Reflect.get(model, "variant")
-  const trimmedVariant = typeof rawVariant === "string" ? rawVariant.trim() : ""
-  const variantSuffix = trimmedVariant.length > 0 && trimmedVariant !== "default" ? `#${trimmedVariant}` : ""
-  if (activeProfile !== undefined && model.providerID === activeProfile.provider) {
-    return `${model.id}${variantSuffix}`
-  }
-  return `${model.providerID}/${model.id}${variantSuffix}`
-}
-
 export const handleChildSteerPrompt = async (
-  ctx: Pick<PluginContext, "session">,
+  _ctx: Pick<PluginContext, "session">,
   event: ChildSteerPromptEvent,
   targets: readonly ChildSteerPromptTarget[],
   ownershipRegistry?: SessionOwnershipRegistry,
+  isSessionExecuting?: (sessionID: string) => boolean,
 ): Promise<void> => {
   if (event.delivery !== "steer") return
   if (isForeignSubagentReplaySeedPrompt({ metadata: event.metadata })) return
-  const session = await safeReadSession(ctx.session, event.sessionID)
-  const sessionModel = asPlainRecord(session?.["model"])
-  const sessionProviderID = typeof sessionModel?.["providerID"] === "string" ? sessionModel["providerID"] : undefined
-  const sessionModelID = typeof sessionModel?.["id"] === "string" ? sessionModel["id"] : undefined
-  const sessionVariant = typeof sessionModel?.["variant"] === "string" ? sessionModel["variant"] : undefined
-  const parsedSessionModel =
-    sessionProviderID !== undefined && sessionModelID !== undefined
-      ? { providerID: sessionProviderID, id: sessionModelID, ...(sessionVariant === undefined ? {} : { variant: sessionVariant }) }
-      : undefined
+  if (isSessionExecuting?.(event.sessionID) === true) {
+    event.delivery = "queue"
+    return
+  }
   const ownership = ownershipRegistry?.activeStateOf(event.sessionID)
-  if (ownership !== undefined) {
-    const activeTurn = ownership.activeTurn
-    const activeTarget = activeTurn === undefined ? undefined : targets.find((target) => target.profile.id === activeTurn.harness)
-    const activeProfile = activeTurn === undefined
-      ? undefined
-      : activeTarget?.profile ?? RUNTIME_PROFILES.find((profile) => profile.id === activeTurn.harness)
-    const activeProviderID = activeProfile?.provider ?? sessionProviderID
-    if (activeProfile !== undefined && sessionProviderID !== undefined && sessionProviderID !== activeProfile.provider) {
-      event.delivery = "queue"
-      return
-    }
-    const rawSelection = selectionFromSessionOrMeta(
-      event,
-      parsedSessionModel === undefined ? undefined : { model: parsedSessionModel },
-      activeProfile,
-    )
-    const incomingSelection =
-      rawSelection === undefined ? undefined : normalizeSteerSelection(rawSelection, activeProviderID)
-    const rawAgent = typeof event.metadata?.["agent"] === "string"
-      ? event.metadata["agent"]
-      : session !== undefined
-        ? Reflect.get(session, "agent")
-        : undefined
-    const incomingAgent = typeof rawAgent === "string" && rawAgent.length > 0 ? rawAgent : undefined
-    if (shouldQueueSteer({
-      ownership,
-      ...(activeProviderID === undefined ? {} : { activeProviderID }),
-      ...(incomingSelection === undefined ? {} : { incomingSelection }),
-      ...(incomingAgent === undefined ? {} : { incomingAgent }),
-      ...(activeProfile?.sentinelModel === undefined ? {} : { sentinelModel: activeProfile.sentinelModel }),
-    })) {
-      event.delivery = "queue"
-      return
-    }
-  }
-  let matched: { readonly target: ChildSteerPromptTarget; readonly driver: NativeDelegationDriver } | undefined
-  for (const target of targets) {
-    const candidateDriver = target.cell.driverFor(event.sessionID) ?? target.driver
-    if (candidateDriver.ownsChild(event.sessionID)) {
-      matched = { target, driver: candidateDriver }
-      break
-    }
-  }
-  if (matched === undefined && sessionProviderID !== undefined) {
-    for (const target of targets) {
-      if (target.profile.provider === sessionProviderID) {
-        matched = { target, driver: target.cell.driverFor(event.sessionID) ?? target.driver }
-        break
-      }
-    }
-  }
-  if (matched !== undefined) {
-    if (
-      matched.driver.hasActiveForegroundSubagents?.(event.sessionID) === true ||
-      (await isRunningForeignObservedChild(matched.driver, event.sessionID))
-    ) {
-      event.delivery = "queue"
-    }
+  if (
+    ownership !== undefined &&
+    (ownership.activeTurn !== undefined ||
+      ownership.foregroundSubagents.size > 0 ||
+      ownership.foreignExecuted.size > 0)
+  ) {
+    event.delivery = "queue"
     return
   }
   for (const target of targets) {
     const candidateDriver = target.cell.driverFor(event.sessionID) ?? target.driver
     if (
+      candidateDriver.inFlightClaim(event.sessionID) !== undefined ||
       candidateDriver.hasActiveForegroundSubagents?.(event.sessionID) === true ||
       (await isRunningForeignObservedChild(candidateDriver, event.sessionID))
     ) {
@@ -381,6 +296,7 @@ export interface NativeRegistrationDeps {
   readonly registerSelectionObserver?: (harness: string, observer: SelectionObserver) => () => void
   readonly registerSubagentHook?: boolean
   readonly ownershipRegistry?: SessionOwnershipRegistry
+  readonly consumePendingSteer?: NativeDelegationDriverOptions["consumePendingSteer"]
   readonly resolveBridge?: () => boolean | "same-provider" | "same-provider-auto"
   readonly resolveEnabled?: () => boolean
   readonly bridgeCatalog?: (sessionID: string) => Promise<import("../opencode/bridge/request").BridgeCatalog>
@@ -758,6 +674,7 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
     onClosed: () => cell.forget(cellToken),
     onCatalogObservation: catalogPublisher.observe,
     ...(deps.onAccountAuthStatus === undefined ? {} : { onAccountAuthStatus: deps.onAccountAuthStatus }),
+    ...(deps.consumePendingSteer === undefined ? {} : { consumePendingSteer: deps.consumePendingSteer }),
   }
   if (resolveBridge !== undefined) {
     Object.defineProperty(driverOptions, "bridge", {

@@ -519,11 +519,17 @@ describe("Continuity & Compaction Matrix A–D acceptance (R1–R5, ADR-016A/B/C
     const wire = matrix.wirePaths.antigravity
     const bound = matrix.bindingOf(sessionID)?.foreignSessionID
     expect(bound).toBeString()
-    expect((await matrix.runPromptHook(sessionID, "steer", next.text, { agent: "reviewer-2" })).delivery).toBe("steer")
+    expect((await matrix.runPromptHook(sessionID, "steer", next.text, { agent: "reviewer-2" })).delivery).toBe("queue")
     expect(sentParams(wire, "session/cancel")).toHaveLength(0)
     matrix.host.emitEvent({
       type: "session.inbox.enqueued",
-      data: { sessionID, inboxID: next.id, item: { type: "user", delivery: "steer", payload: { text: next.text } } },
+      data: { sessionID, inboxID: next.id, item: { type: "user", delivery: "queue", payload: { text: next.text } } },
+    })
+    await Bun.sleep(25)
+    expect(sentParams(wire, "session/cancel")).toHaveLength(0)
+    matrix.host.emitEvent({
+      type: "session.inbox.delivery.changed",
+      data: { sessionID, inboxID: next.id, delivery: "steer" },
     })
     const interrupted = await active
     expect(interrupted.errors).toBe("")

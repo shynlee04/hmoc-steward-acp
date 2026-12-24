@@ -29,6 +29,7 @@ export interface ActiveTurnLease {
   readonly startedAt: number
   readonly selection?: SteerSelection
   readonly defaultEffort?: string
+  readonly consumedInputIds?: ReadonlySet<string>
 }
 
 export interface SessionOwnershipState {

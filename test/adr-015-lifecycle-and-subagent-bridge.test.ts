@@ -379,7 +379,7 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       expect(steerOutcome).toBe("skipped")
       expect(cancelCount).toBe(0)
 
-      // Once foreground child settles, steer delivery is no longer downgraded to queue.
+      // Once foreground child settles, the still-active parent turn keeps steer queued.
       emitUpdate?.(
         {
           sessionUpdate: "tool_call_update",
@@ -396,18 +396,26 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       const postChildSteer: ChildSteerPromptEvent = {
         sessionID: parentSessionID,
         delivery: "steer",
-        prompt: { text: "Now you can steer" },
+        prompt: { text: "Now you can steer after turn settles" },
       }
       await handleChildSteerPrompt(host.context, postChildSteer, [{ profile: devinProfile, cell, driver }])
-      expect(postChildSteer.delivery).toBe("steer")
+      expect(postChildSteer.delivery).toBe("queue")
 
       turnHold.resolve()
       const parts = await parentPartsPromise
       expect(partError(parts)).toBe("")
       expect(partText(parts)).toContain("parent done")
+
+      const idleSteer: ChildSteerPromptEvent = {
+        sessionID: parentSessionID,
+        delivery: "steer",
+        prompt: { text: "Now you can steer" },
+      }
+      await handleChildSteerPrompt(host.context, idleSteer, [{ profile: devinProfile, cell, driver }])
+      expect(idleSteer.delivery).toBe("steer")
     })
 
-    test("wake-first opencode_subagent (including legacy background: false) and launch-acknowledged background ses_fsub* do NOT downgrade steer to queue", async () => {
+    test("active parent turn queues steer while background opencode_subagent and launch-acknowledged background ses_fsub* never count as foreground and still permit preemption", async () => {
       const cwd = scratchDir("adr-15a-mcp-bg-")
       const store = memoryStore()
       let cancelCount = 0
@@ -534,7 +542,7 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       await turnStarted.promise
       expect(capturedEndpoint).toBeDefined()
 
-      // 1. Background opencode_subagent (background: true) does NOT downgrade steer.
+      // 1. Background opencode_subagent (background: true) is not a foreground child; the active parent turn still queues steer.
       const bgRpc = postMcpJsonRpc(
         capturedEndpoint!.url,
         "tools/call",
@@ -549,11 +557,11 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       expect(driver.hasActiveForegroundSubagents?.(parentSessionID)).toBe(false)
       const steerDuringBg: ChildSteerPromptEvent = { sessionID: parentSessionID, delivery: "steer" }
       await handleChildSteerPrompt(host.context, steerDuringBg, [{ profile: devinProfile, cell, driver }])
-      expect(steerDuringBg.delivery).toBe("steer")
+      expect(steerDuringBg.delivery).toBe("queue")
       bgRelease.resolve()
       expect((await bgRpc).status).toBe(200)
 
-      // 2. Legacy background: false also launches asynchronously (background: true) and does NOT downgrade steer.
+      // 2. Legacy background: false also launches asynchronously (background: true) and does not count as foreground.
       const legacyRpc = postMcpJsonRpc(
         capturedEndpoint!.url,
         "tools/call",
@@ -568,13 +576,13 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       expect(driver.hasActiveForegroundSubagents?.(parentSessionID)).toBe(false)
       const steerDuringLegacy: ChildSteerPromptEvent = { sessionID: parentSessionID, delivery: "steer" }
       await handleChildSteerPrompt(host.context, steerDuringLegacy, [{ profile: devinProfile, cell, driver }])
-      expect(steerDuringLegacy.delivery).toBe("steer")
+      expect(steerDuringLegacy.delivery).toBe("queue")
       legacyRelease.resolve()
       expect((await legacyRpc).status).toBe(200)
       expect(observedBackgrounds).toEqual([true, true])
       expect(driver.hasActiveForegroundSubagents?.(parentSessionID)).toBe(false)
 
-      // 3. Launch-acknowledged background ses_fsub* does NOT downgrade steer and permits preemption.
+      // 3. Launch-acknowledged background ses_fsub* is not foreground and still permits preemption.
       emitUpdate?.(
         {
           sessionUpdate: "tool_call",
@@ -606,11 +614,15 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       expect(driver.hasActiveForegroundSubagents?.(parentSessionID)).toBe(false)
       const steerDuringLaunchAck: ChildSteerPromptEvent = { sessionID: parentSessionID, delivery: "steer" }
       await handleChildSteerPrompt(host.context, steerDuringLaunchAck, [{ profile: devinProfile, cell, driver }])
-      expect(steerDuringLaunchAck.delivery).toBe("steer")
+      expect(steerDuringLaunchAck.delivery).toBe("queue")
 
       expect(await serializeChildSteer(driver, { childSessionID: parentSessionID })).toBe("preempted")
       expect(cancelCount).toBe(1)
       await parentParts
+
+      const idleSteer: ChildSteerPromptEvent = { sessionID: parentSessionID, delivery: "steer" }
+      await handleChildSteerPrompt(host.context, idleSteer, [{ profile: devinProfile, cell, driver }])
+      expect(idleSteer.delivery).toBe("steer")
     })
 
     test("individual ses_fsub* child abort invokes onUserAbort and settles child as cancelled / persisted failed without tearing down parent", async () => {
@@ -1030,12 +1042,16 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
 
       const steerAfterSettle: ChildSteerPromptEvent = { sessionID: parentSessionID, delivery: "steer" }
       await handleChildSteerPrompt(host.context, steerAfterSettle, [{ profile: antigravityProfile, cell, driver }])
-      expect(steerAfterSettle.delivery).toBe("steer")
+      expect(steerAfterSettle.delivery).toBe("queue")
 
       turnHold.resolve()
       const parts = await parentParts
       expect(partError(parts)).toBe("")
       expect(partText(parts)).toContain("agy parent done")
+
+      const idleSteer: ChildSteerPromptEvent = { sessionID: parentSessionID, delivery: "steer" }
+      await handleChildSteerPrompt(host.context, idleSteer, [{ profile: antigravityProfile, cell, driver }])
+      expect(idleSteer.delivery).toBe("steer")
     })
 
     test("wake-first opencode_subagent during a pending-switch/ turn launches asynchronously and keeps hasActiveForegroundSubagents(sessionID) false", async () => {
@@ -1197,7 +1213,7 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
 
       const steerDuringSwitchAsync: ChildSteerPromptEvent = { sessionID: switchSessionID, delivery: "steer" }
       await handleChildSteerPrompt(host.context, steerDuringSwitchAsync, [{ profile: devinProfile, cell, driver }])
-      expect(steerDuringSwitchAsync.delivery).toBe("steer")
+      expect(steerDuringSwitchAsync.delivery).toBe("queue")
 
       fgRelease.resolve()
       expect((await fgRpc).status).toBe(200)
@@ -1206,6 +1222,10 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       turnHold.resolve()
       const parts = await switchParts
       expect(partError(parts)).toBe("")
+
+      const idleSteer: ChildSteerPromptEvent = { sessionID: switchSessionID, delivery: "steer" }
+      await handleChildSteerPrompt(host.context, idleSteer, [{ profile: devinProfile, cell, driver }])
+      expect(idleSteer.delivery).toBe("steer")
     })
   })
 

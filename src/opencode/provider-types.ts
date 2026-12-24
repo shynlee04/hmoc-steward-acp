@@ -365,6 +365,7 @@ export interface NativeDelegationDriverOptions {
   readonly freshTrajectoryPolicy?: (childSessionID: string, requestID?: string) => Promise<void>
   // An aborted or refused admission releases only a claim with its request provenance.
   readonly releaseClaim?: (childSessionID: string, requestID?: string) => void
+  readonly consumePendingSteer?: (sessionID: string, deliveredRowIds: ReadonlySet<string>) => boolean
   // Match only rows served by this prompt; consume at the durable send boundary.
   readonly servedCalls?: (
     childSessionID: string,
@@ -421,6 +422,7 @@ export interface NativeDelegationDriver extends LanguageModelV3 {
   childInspection(childSessionID: string): Promise<NativeChildInspection>
   childState(childSessionID: string): Promise<"busy" | "paused-ambiguous" | "settled" | "unknown">
   inFlightClaim(childSessionID: string): "admission" | "executing" | undefined
+  hasConsumedActiveInput?(childSessionID: string, inboxID: string): boolean
   preemptTurn?(childSessionID: string, options?: { readonly emitCancelFinish?: boolean }): Promise<void>
   interruptSession?(childSessionID: string, terminalSeq?: number): Promise<void>
   observeAuthEpoch?(authEpoch: number): Promise<void> | void

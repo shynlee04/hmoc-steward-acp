@@ -772,7 +772,8 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
     expect(cancelCount).toBe(0)
     expect(reg.language.inFlightClaim(childID)).toBe("executing")
 
-    // 2. Post-commit rapid double-steer on active ses_* child via session.inbox.enqueued serializes cleanly without inFlight race.
+    // 2. Post-commit session.inbox.enqueued never preempts; rapid double delivery.changed -> "steer"
+    //    on active ses_* child serializes cleanly without inFlight race.
     const steerCell = createDispatchCell(devinProfile.provider, devinProfile.sentinelModel)
     steerCell.adopt({ driver: reg.driver }, {}, { resolveEndpoint: async () => undefined })
     const steerTargets = [{ profile: devinProfile, cell: steerCell, driver: reg.driver }]
@@ -781,13 +782,28 @@ describe("VJ-7 context-window alignment, synced compaction, and same-lineage ste
       id: "evt_vj7_steer_1",
       type: "session.inbox.enqueued",
       durable: { aggregateID: childID, seq: 1, version: 1 },
-      data: { sessionID: childID, inboxID: "msg_steer_1", item: { type: "user", delivery: "steer", payload: { text: "steer one" } } },
+      data: { sessionID: childID, inboxID: "msg_steer_1", item: { type: "user", delivery: "queue", payload: { text: "steer one" } } },
     }, steerTargets, steerState)
     handleInboxSteerEvent({
       id: "evt_vj7_steer_2",
       type: "session.inbox.enqueued",
       durable: { aggregateID: childID, seq: 2, version: 1 },
-      data: { sessionID: childID, inboxID: "msg_steer_2", item: { type: "user", delivery: "steer", payload: { text: "steer two" } } },
+      data: { sessionID: childID, inboxID: "msg_steer_2", item: { type: "user", delivery: "queue", payload: { text: "steer two" } } },
+    }, steerTargets, steerState)
+    await Bun.sleep(40)
+    expect(cancelCount).toBe(0)
+    expect(reg.language.inFlightClaim(childID)).toBe("executing")
+    handleInboxSteerEvent({
+      id: "evt_vj7_steer_changed_1",
+      type: "session.inbox.delivery.changed",
+      durable: { aggregateID: childID, seq: 3, version: 1 },
+      data: { sessionID: childID, inboxID: "msg_steer_1", delivery: "steer" },
+    }, steerTargets, steerState)
+    handleInboxSteerEvent({
+      id: "evt_vj7_steer_changed_2",
+      type: "session.inbox.delivery.changed",
+      durable: { aggregateID: childID, seq: 4, version: 1 },
+      data: { sessionID: childID, inboxID: "msg_steer_2", delivery: "steer" },
     }, steerTargets, steerState)
     const turn1Parts = await turn1Collecting
     expect(cancelCount).toBe(1)

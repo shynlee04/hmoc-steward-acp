@@ -228,7 +228,7 @@ describe("Gate 2 Shard 1 regressions (runtime ownership, steer normalization, TR
     await agyCollecting
   })
 
-  test("post-in-place-switch bare steer honors catalog default effort in handleChildSteerPrompt and never treats live non-default effort as default in serializeChildSteer", async () => {
+  test("post-in-place-switch bare steer queues while streaming, matches catalog default effort in non-explicit serializeChildSteer, and skips non-default effort", async () => {
     const runSwitchSteer = async (targetModel: "gemini-4-neon#high" | "gemini-4-neon#low") => {
       const storage = hostStorage()
       const ownershipRegistry = createSessionOwnershipRegistry()
@@ -406,7 +406,9 @@ describe("Gate 2 Shard 1 regressions (runtime ownership, steer normalization, TR
       }
     }
 
-    // 1. In-place switch to gemini-4-neon#high (catalog default effort): bare steer must remain "steer"
+    // 1. In-place switch to gemini-4-neon#high (catalog default effort): prompt hook queues while active,
+    // non-explicit serializeChildSteer preempts because bare selection matches catalog default effort,
+    // and prompt hook returns to "steer" once idle.
     const defaultRun = await runSwitchSteer("gemini-4-neon#high")
     const host = pluginHostDouble({ storage: defaultRun.storage })
     Reflect.set(host.context.session, "get", async () => ({
@@ -415,14 +417,30 @@ describe("Gate 2 Shard 1 regressions (runtime ownership, steer normalization, TR
       model: { providerID: "antigravity", id: "gemini-4-neon" },
     }))
     const matchingEv: ChildSteerPromptEvent = { sessionID: defaultRun.sessionID, delivery: "steer", messageID: "m_match" }
+    const defaultTargets = [{ profile: antigravityProfile, cell: createDispatchCell(antigravityProfile.provider, antigravityProfile.sentinelModel), driver: defaultRun.driver }]
     await handleChildSteerPrompt(
       host.context,
       matchingEv,
-      [{ profile: antigravityProfile, cell: createDispatchCell(antigravityProfile.provider, antigravityProfile.sentinelModel), driver: defaultRun.driver }],
+      defaultTargets,
       defaultRun.ownershipRegistry,
     )
-    expect(matchingEv.delivery).toBe("steer")
+    expect(matchingEv.delivery).toBe("queue")
+    expect(defaultRun.getCancelCount()).toBe(0)
+    const defaultOutcome = await serializeChildSteer(defaultRun.driver, {
+      childSessionID: defaultRun.sessionID,
+      selection: { providerID: "antigravity", modelID: "gemini-4-neon" },
+    })
+    expect(defaultOutcome).toBe("preempted")
+    expect(defaultRun.getCancelCount()).toBe(1)
     await defaultRun.finish()
+    const idleEv: ChildSteerPromptEvent = { sessionID: defaultRun.sessionID, delivery: "steer", messageID: "m_idle" }
+    await handleChildSteerPrompt(
+      host.context,
+      idleEv,
+      defaultTargets,
+      defaultRun.ownershipRegistry,
+    )
+    expect(idleEv.delivery).toBe("steer")
 
     // 2. In-place switch to gemini-4-neon#low (non-default effort): bare steer must be skipped without cancelling
     const nonDefaultRun = await runSwitchSteer("gemini-4-neon#low")

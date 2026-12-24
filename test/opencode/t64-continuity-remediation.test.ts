@@ -1657,7 +1657,7 @@ describe("T64 Pass 1 E remediation", () => {
       const finish = tokenParts.find((p) => p.type === "finish")
       expect(finish).toBeDefined()
       if (finish?.type === "finish") {
-        expect(finish.finishReason).toEqual({ unified: "stop", raw: "cancelled" })
+        expect(finish.finishReason).toEqual({ unified: "error", raw: "cancelled" })
         expect(finish.usage.inputTokens.total).toBe(14_000)
         expect(finish.usage.outputTokens.total).toBe(320)
       }

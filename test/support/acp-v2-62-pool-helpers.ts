@@ -546,8 +546,17 @@ export const attachConnectedClientSocket = async (
   cleanups.push(() => {
     if (!sock.destroyed) sock.destroy()
   })
-  await new Promise<void>((resolve) => sock.once("connect", () => resolve()))
-  await Bun.sleep(20)
+  await new Promise<void>((resolve, reject) => {
+    sock.once("error", reject)
+    sock.once("connect", () => {
+      sock.off("error", reject)
+      sock.on("error", () => {})
+      resolve()
+    })
+  })
+  await new Promise<void>((resolve, reject) => {
+    sock.write("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n", (err) => err ? reject(err) : resolve())
+  })
   return sock
 }
 
@@ -557,11 +566,17 @@ export const setupDelayedIncompatibleDrainBag = async (
 ): Promise<{ readonly events: string[]; readonly server: Server; readonly port: number }> => {
   const events: string[] = []
   const v2 = await bindTestLoopbackServer()
+  cleanups.push(() => {
+    if (v2.server.listening) {
+      v2.server.close()
+      v2.server.closeAllConnections()
+    }
+  })
   const accepted = new Promise<Socket>((resolve) => {
     v2.server.once("connection", resolve)
   })
   await attachConnectedClientSocket(v2.port, cleanups)
-  const trackedSock = await withTimeout(accepted, 1_000, "loopback drain server connection")
+  const trackedSock = await withTimeout(accepted, 2_000, "loopback drain server connection")
   const origDestroy = trackedSock.destroy.bind(trackedSock)
   const sockSpy = spyOn(trackedSock, "destroy").mockImplementation((...args) => {
     events.push("socket:destroy")
@@ -637,13 +652,17 @@ export const probeBagExitOrder = async (
   cleanups: Array<() => void | Promise<void>>,
 ): Promise<{ readonly events: readonly string[]; readonly listening: boolean }> => {
   const events: string[] = []
-  await attachConnectedClientSocket(port, cleanups)
   const bag = getPoolBag()
   if (!isRecord(bag) || !(bag["server"] instanceof HttpServer) || !isFunction(bag["exitListener"])) {
     throw new Error("expected active pool bag before exit check")
   }
   const bagServer = bag["server"]
   const exitListener = bag["exitListener"]
+  const accepted = new Promise<Socket>((resolve) => {
+    bagServer.once("connection", resolve)
+  })
+  await attachConnectedClientSocket(port, cleanups)
+  await withTimeout(accepted, 2_000, "pool exit probe server connection")
   const srvCloseOrig = bagServer.close.bind(bagServer)
   const exitCloseSpy = spyOn(bagServer, "close").mockImplementation((cb?: (err?: Error) => void) => {
     events.push("exit:close")

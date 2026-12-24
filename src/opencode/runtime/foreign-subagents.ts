@@ -125,6 +125,9 @@ export const subagentTrackerFor = (
         runtime.permissionRouter.unregisterChildSession(subagentSessionId, foreignSessionID, effectiveAccountId, effectiveScoped)
         ;(runtime.enginePool.slotForForeign(foreignSessionID, poolKey)?.session ?? runtime.session)?.client.clearToolCallFacts?.(subagentSessionId)
       },
+      onChildBackgrounded: (subagentChildID) => {
+        runtime.ownershipRegistry.setForeignExecuted(childSessionID, subagentChildID, false)
+      },
     })
     mapSet(runtime.subagentsByForeign, foreignSessionID, tracker, effectiveAccountId, effectiveScoped)
   }

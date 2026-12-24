@@ -11,7 +11,7 @@ import { type RuntimeServingSession } from "./engine-session"
 import { subagentTrackerFor } from "./foreign-subagents"
 import { journal, forgetSelection } from "./journal"
 import { emptyUsage } from "./language-stream"
-import { evictSessionMaps, settleBoundedCancel, settleIdle } from "./lifecycle"
+import { evictSessionMaps, forceSettleTimedOutTurn, settleBoundedCancel, settleIdle } from "./lifecycle"
 import { cancelSessionMcpBridgeInFlight } from "./mcp-bridge-session"
 import type { NativeOutcomeDetail } from "./permission-outcomes"
 import { cancelTurnPermissions, clearTurnSettledAsks } from "./permission-requests"
@@ -68,6 +68,7 @@ export interface Turn {
   readonly effortRequested?: boolean
   readonly selectionID?: string
   readonly ownershipTurnId?: string
+  readonly servedInputIds?: ReadonlySet<string>
 }
 
 type TurnAbortMode =
@@ -82,6 +83,7 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     clientCancelled: false,
     preemptedForSteer: false,
     cancelTimedOut: false,
+    emittedVisibleOutput: false,
     usage: emptyUsage(),
     reachabilityDenials: 0,
     producedText: false,
@@ -144,6 +146,8 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     const wasAttemptSettled = attemptSettled
     if (mode.kind === "steer") {
       streamState.preemptedForSteer = true
+      cancelSessionMcpBridgeInFlight(runtime, activeTurn.hostSessionId, activeTurn.childSessionID)
+      runtime.permissionRouter.abortParentSubagents(activeTurn.sent.foreignSessionID, activeTurn.sent.accountId, true)
       disarmForeignTurn()
       cancelTurnPermissions(runtime, activeTurn.sent.foreignSessionID, activeTurn.childSessionID, turnId)
       if (!wasAttemptSettled) await sendCancelOnce()
@@ -151,8 +155,9 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     }
     const announces = mode.kind !== "preempt"
     if (announces) noteTurnAborted(runtime, turn.childSessionID)
-    // ADR-15A: a stop (not a steer preemption) batches every in-flight
-    // foreground MCP call of this session before the wire cancel.
+    // ADR-15A / ADR-021: both explicit steer preemption (above) and stop/abort
+    // unwind in-flight pre-response MCP bridge calls and parent subagent
+    // permission asks before wire cancel without interrupting launched async children.
     cancelSessionMcpBridgeInFlight(
       runtime,
       activeTurn.hostSessionId,
@@ -174,6 +179,14 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     if (!streamState.live || streamState.controller === undefined) return
     try {
       streamState.controller.enqueue(part)
+      if (
+        (part.type === "text-delta" && part.delta.trim().length > 0) ||
+        part.type === "tool-input-start" ||
+        part.type === "tool-call" ||
+        part.type === "tool-result"
+      ) {
+        streamState.emittedVisibleOutput = true
+      }
     } catch {
       streamState.live = false
     }
@@ -193,7 +206,10 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
   foreignSubagents?.bindHeldSink?.((sourceToolCallId, outcome) => {
     if (attemptSettled) return
     const part = observations.settleHeld(sourceToolCallId, outcome)
-    if (part !== undefined) { closeBlocks(); enqueue(part) }
+    if (part !== undefined) {
+      closeBlocks()
+      enqueue(part)
+    }
   })
 
   const streamText = (delta: string): void => {
@@ -263,11 +279,33 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     }, outcome, error)
   }
 
+  const timeoutTurn = async (error: Error, deadlineMs: number): Promise<void> => {
+    await forceSettleTimedOutTurn(runtime, {
+      hostSessionId: activeTurn.hostSessionId,
+      childSessionID: activeTurn.childSessionID,
+      foreignSessionID: activeTurn.sent.foreignSessionID,
+      turnNumber: activeTurn.sent.turn,
+      turnId,
+      claimSignal: activeTurn.retry.signal,
+      streamState,
+      disarmForeignTurn,
+      emit,
+      collectOutcomeNote,
+      settled,
+      markSettled,
+      closeSession: () => activeTurn.session.close(),
+      deadlineMs,
+      taintOnIsolate: false,
+      terminalError: error,
+    })
+  }
+
   const run = async (): Promise<void> => {
     emitTurnPrelude(runtime, turn, turnId, enqueue)
     runtime.sinks.setFor(turn.sent.accountId, turn.sent.foreignSessionID, emit)
     runtime.noteCollectors.setFor(turn.sent.accountId, turn.sent.foreignSessionID, collectOutcomeNote)
     runtime.turnAcceptance.setFor(turn.sent.accountId, turn.sent.foreignSessionID, recordCallbackAcceptance)
+    runtime.activeTurnTimeouters.set(turn.childSessionID, timeoutTurn)
     try {
       let failoverAttempted = false
       for (; ;) {
@@ -277,7 +315,13 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
         attemptSettled = false
         attemptCancelPromise = undefined
         attemptAbort = new AbortController()
-        runtime.inFlight.set(activeTurn.childSessionID, { phase: "executing", digest: activeTurn.claim, signal: activeTurn.retry.signal })
+        runtime.inFlight.set(activeTurn.childSessionID, {
+          phase: "executing",
+          digest: activeTurn.claim,
+          signal: activeTurn.retry.signal,
+          ...(activeTurn.ownershipTurnId === undefined ? {} : { turnId: activeTurn.ownershipTurnId }),
+          ...(activeTurn.servedInputIds === undefined ? {} : { inputIds: activeTurn.servedInputIds }),
+        })
         runtime.activeForeignTurns.setFor(activeTurn.sent.accountId, activeTurn.sent.foreignSessionID, {
           nativeSessionID: activeTurn.childSessionID,
           agent: activeTurn.roleAgent,
@@ -373,6 +417,9 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
       if (runtime.deletedSessions.has(turn.childSessionID)) evictSessionMaps(runtime, turn.childSessionID)
       settleIdle(runtime)
       if (runtime.settlingTurns.get(turn.childSessionID) === settled) runtime.settlingTurns.delete(turn.childSessionID)
+      if (runtime.activeTurnTimeouters.get(turn.childSessionID) === timeoutTurn) {
+        runtime.activeTurnTimeouters.delete(turn.childSessionID)
+      }
       forgetSelection(runtime, turn.selectionID)
       markSettled()
     }
