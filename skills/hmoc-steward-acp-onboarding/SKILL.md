@@ -1,30 +1,41 @@
 ---
 name: hmoc-steward-acp-onboarding
-description: Install, verify, configure, and troubleshoot hmoc-steward-acp@0.9.0 in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
+description: Install, verify, configure, and troubleshoot hmoc-steward-acp (v0.9.0 from GitHub) in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
 ---
 
 # hmoc-steward-acp onboarding
 
-Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp@0.9.0` inside OpenCode V2 across macOS, Linux, WSL, and Windows.
+Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp` (`v0.9.0` from GitHub) inside OpenCode V2 across macOS, Linux, WSL, and Windows.
 
-## 1. Check prerequisites first (read-only)
+## 1. Clone, build, and check prerequisites first (read-only)
 
-Run the built-in prerequisite check without modifying any files:
+Clone tag `v0.9.0` from GitHub and build the TUI entrypoint (requires `git`, `Bun >= 1.3.0`, and `Node.js >= 20`):
 
 ```bash
-npx hmoc-steward-acp --check
+git clone --depth 1 --branch v0.9.0 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
+cd ~/.local/share/hmoc-steward-acp
+bun install --frozen-lockfile
+bun scripts/build-npm.ts
+```
+
+On Windows PowerShell, clone to `$env:LOCALAPPDATA\hmoc-steward-acp`.
+
+Run the built-in prerequisite check without modifying any OpenCode config files:
+
+```bash
+node bin/hmoc-steward-acp.mjs --check
 ```
 
 For a secret-redacted environment and compatibility report (including a prefilled [Compatibility Conflict link](https://github.com/shynlee04/hmoc-steward-acp/issues/new?template=harness_compat_conflict.yml) only when a genuine host or ACP conflict is found):
 
 ```bash
-npx hmoc-steward-acp --diagnostics
-npx hmoc-steward-acp --diagnostics --json
+node bin/hmoc-steward-acp.mjs --diagnostics
+node bin/hmoc-steward-acp.mjs --diagnostics --json
 ```
 
 Inside an active OpenCode session where the plugin is loaded, two strictly read-only, zero-mutation diagnostic surfaces are also available (zero file/config writes, zero login spawns, zero external prompts):
 - **`hmoc_steward_doctor` tool:** Preferred when you need the full secret- and home-path-redacted JSON report immediately (pass `{}` for all active harnesses or `{ "harness": "<id>" }` for one).
-- **`/acp-doctor [harness]` command:** Emits a bounded, redacted one-line summary (`description`) and queues the full redacted Markdown report into synthetic session context with `resume: false`. It does **not** automatically wake the model and does not guarantee immediate display of the full report—the host UI may show only the one-line summary, and the full synthetic text is delayed until the next turn. Run `hmoc_steward_doctor` or `npx hmoc-steward-acp --diagnostics` whenever you need the full report right away.
+- **`/acp-doctor [harness]` command:** Emits a bounded, redacted one-line summary (`description`) and queues the full redacted Markdown report into synthetic session context with `resume: false`. It does **not** automatically wake the model and does not guarantee immediate display of the full report—the host UI may show only the one-line summary, and the full synthetic text is delayed until the next turn. Run `hmoc_steward_doctor` or `node bin/hmoc-steward-acp.mjs --diagnostics` whenever you need the full report right away.
 
 Interpret `--check` exit codes accurately:
 - `0`: OpenCode V2 (`>=2.1.4 <3`) and at least one active Harness executable resolved.
@@ -32,26 +43,22 @@ Interpret `--check` exit codes accurately:
 - `2`: OpenCode V2 is present, but none of the five Harnesses resolved (`devin`, `antigravity`, `claude-acp`, `cursor`, `github-copilot`). Ask whether the user wants to install a Harness CLI first or pass `--force` to wire `opencode.json` anyway.
 - `3`: Invalid CLI flags or malformed `opencode.json` / `opencode.jsonc`.
 
-## 2. Install and wire OpenCode configuration
+## 2. Wire OpenCode configuration
 
-Ask the user whether they want a global or project-local installation:
+Ask the user whether they want a global or project-local installation (on Windows PowerShell, replace `"$(pwd)"` with `(Get-Location).Path`):
 
 - **Global OpenCode install (recommended):**
   ```bash
-  opencode plugin add hmoc-steward-acp@0.9.0
-  ```
-  Or wire `~/.config/opencode/opencode.json` with the installer:
-  ```bash
-  npx hmoc-steward-acp
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)"
   ```
 - **Project-local install:**
   ```bash
-  npx hmoc-steward-acp --project .
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo
   ```
 - **Other supported installer flags:**
   - `--scope global|project`
   - `--project [dir]` (wires `<dir>/opencode.json`)
-  - `--spec <spec>` (custom package spec when requested)
+  - `--spec <spec>` (absolute checkout path or custom package spec)
   - `--diagnostics [--json]` (redacted diagnostic report)
   - `--force` (wire `opencode.json` even when no Harness CLI is detected)
   - `--version`
@@ -66,7 +73,7 @@ Only add `options.harnesses.<id>` when the user needs an explicit binary overrid
 {
   "plugins": [
     {
-      "package": "hmoc-steward-acp",
+      "package": "/path/to/hmoc-steward-acp",
       "options": {
         "harnesses": {
           "devin": {
@@ -115,7 +122,7 @@ If the user is testing with the free `opencode/big-pickle` model, warn them expl
 - **Upgrading from `<= 0.8.1`:** Plugin ID is now unified on `hmoc-steward-acp`. On-disk data (`provider-secrets.json`, `accounts/`, `antigravity-acp/`, `owned-processes/`) copies once automatically (missing files only, legacy directory left intact). Declarative `opencode.json(c)` options and `/connect` accounts carry over automatically; KV-only state (pre-`0.9.0` session bindings, cached catalogs, UI-only `/acp-harnesses` overrides, saved granular denies, and Steward-local KV account index entries) starts fresh under `hmoc-steward-acp`.
 - **`google-ai-plan` vs Antigravity ACP (`antigravity/*`):** OpenCode's built-in `google-ai-plan` provider is a separate zero-plugin Google AI Ultra option for Gemini models (run `/models` after `/connect` for its current list), while Steward's `antigravity/*` routes through your local Antigravity CLI or ACP server and publishes only the models that server advertises. Data-use and opt-out terms differ by provider and account type (consumer vs business, Workspace, or Google Cloud); check [Google AI Ultra vs Antigravity](https://github.com/shynlee04/hmoc-steward-acp/blob/main/docs/support.md#google-ai-ultra-vs-antigravity), [OpenCode Providers](https://opencode.ai/docs/providers/#google), the [official Antigravity CLI README](https://github.com/google-antigravity/antigravity-cli/blob/main/README.md), and [Antigravity CLI Terms of Service & Data Use](https://github.com/google-antigravity/antigravity-cli/blob/main/README.md#terms-of-service--data-use) ([Legal & Privacy Links](https://github.com/google-antigravity/antigravity-cli/blob/main/README.md#legal--privacy-links)) before choosing.
 - **Canonical troubleshooting and doctor reference:** Link users to [Quick troubleshooting](https://github.com/shynlee04/hmoc-steward-acp/blob/main/docs/support.md#quick-troubleshooting) and [Diagnostics and doctor](https://github.com/shynlee04/hmoc-steward-acp/blob/main/docs/support.md#diagnostics-and-doctor) for full redacted diagnostics and recovery steps.
-- **`provider-collision` error:** Another plugin already registered that provider ID in the workspace. Only the colliding Harness is skipped while the other Harnesses stay active; disable the conflicting plugin or run `npx hmoc-steward-acp --diagnostics`.
+- **`provider-collision` error:** Another plugin already registered that provider ID in the workspace. Only the colliding Harness is skipped while the other Harnesses stay active; disable the conflicting plugin or run `node bin/hmoc-steward-acp.mjs --diagnostics`.
 - **Permissions and `Allow always`:** OpenCode rules govern all foreign asks (including subagent approvals). Choosing **Allow always** saves exact single shell commands (no wildcards) and web origins (`https://host/*`) per project in OpenCode when OpenCode's save policy allows it.
 - **Explicit `bin` or env override fails:** Fix or remove the invalid override (`DEVIN_BIN`, `AGY_ACP_BIN`, `CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP`, `CURSOR_AGENT_BIN` / `GROK_AGENT_BIN`, `COPILOT_ACP_BIN`, or `harnesses.<id>.bin`), because explicit overrides never fall back.
 - **Disable without uninstalling:** Add the plugin ID removal selector to `opencode.json` (the legacy alias `"-hivemind-steward-oc-devin"` remains supported with a deprecation warning):

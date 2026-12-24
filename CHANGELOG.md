@@ -7,8 +7,7 @@ with OpenCode `v2.6.7` and Psychoscript Desktop GUI, switching the loopback
 subagent bridge to a wake-first pooled listener, adding strictly read-only
 in-session onboarding and diagnostics, and hardening session continuity,
 permissions, and cross-OS compatibility across all five active Harnesses.
-Ships to npm as a non-attested release without Sigstore provenance; owner
-installed-host UAT remains pending.
+Distributed from GitHub (tag `v0.9.0`); owner installed-host UAT remains pending.
 
 ### Breaking Changes & Upgrade Notes
 
@@ -65,7 +64,7 @@ installed-host UAT remains pending.
   `hmoc-steward-acp-onboarding` skill (`autoinvoke: false`), the
   `hmoc_steward_doctor` tool (immediate redacted JSON report), and the
   `/acp-doctor [harness]` command (bounded redacted summary plus `resume: false`
-  Markdown context), alongside CLI `npx hmoc-steward-acp --diagnostics`.
+  Markdown context), alongside CLI `node bin/hmoc-steward-acp.mjs --diagnostics`.
 - **Advertised ACP `session/fork`, usage reporting, and non-quadratic
   compaction:** Added per-step context-fill usage reporting with truthful
   `limit.{context,output}`, linear-time compaction folding with a direct-child

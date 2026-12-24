@@ -7,7 +7,7 @@ Hướng dẫn này đưa bạn từ bản cài OpenCode V2 đến lượt chạ
 
 ## 1. Kiểm tra điều kiện tiên quyết theo từng Harness
 
-Bạn cần OpenCode V2 trên `PATH` (hoặc `~/.opencode/bin/opencode`) trong khoảng `@opencode/plugin` `>=2.1.4 <3` (baseline đã kiểm chứng `2.6.7`; plugin Desktop/Web GUI Psychoscript yêu cầu OpenCode `>= 2.6.0`). OpenCode V1 không thể nạp plugin này. Chạy `npx hmoc-steward-acp --check` để kiểm tra OpenCode V2 và các tệp thực thi Harness mà không ghi thay đổi nào, hoặc chạy `npx hmoc-steward-acp --diagnostics` để xem báo cáo môi trường đã ẩn bí mật.
+Bạn cần OpenCode V2 trên `PATH` (hoặc `~/.opencode/bin/opencode`) trong khoảng `@opencode/plugin` `>=2.1.4 <3` (baseline đã kiểm chứng `2.6.7`; plugin Desktop/Web GUI Psychoscript yêu cầu OpenCode `>= 2.6.0`), cùng `git`, `Bun >= 1.3.0`, và `Node.js >= 20` để clone và build từ GitHub. OpenCode V1 không thể nạp plugin này. Sau khi clone ở bước 2, chạy `node bin/hmoc-steward-acp.mjs --check` để kiểm tra OpenCode V2 và các tệp thực thi Harness mà không ghi thay đổi nào, hoặc chạy `node bin/hmoc-steward-acp.mjs --diagnostics` để xem báo cáo môi trường đã ẩn bí mật.
 
 Bạn có thể sử dụng bất kỳ tập con nào trong năm Harness hoạt động trên macOS, Linux, WSL và Windows:
 
@@ -29,23 +29,28 @@ Ba quy tắc phân giải tệp thực thi:
 
 ## 2. Cài đặt hmoc-steward-acp
 
-Tài liệu cho `0.9.0`. Cài đặt plugin toàn cục qua OpenCode:
+Tài liệu cho `0.9.0`. Clone thẻ `v0.9.0` từ GitHub, cài phụ thuộc và build tệp TUI bằng Bun, sau đó cấu hình `~/.config/opencode/opencode.json`:
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.9.0
+git clone --depth 1 --branch v0.9.0 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
+cd ~/.local/share/hmoc-steward-acp
+bun install --frozen-lockfile
+bun scripts/build-npm.ts
+node bin/hmoc-steward-acp.mjs --spec "$(pwd)"
 ```
 
-Hoặc chạy trình cài đặt đi kèm để kiểm tra OpenCode V2 cùng các Harness, xuất chẩn đoán đã ẩn bí mật và tự động cấu hình `opencode.json`:
+Trên Windows PowerShell, clone vào `$env:LOCALAPPDATA\hmoc-steward-acp` và truyền `--spec (Get-Location).Path`.
+
+Các tùy chọn trình cài đặt bổ sung chạy trong thư mục vừa clone:
 
 ```bash
-npx hmoc-steward-acp                 # kiểm tra điều kiện và ghi ~/.config/opencode/opencode.json
-npx hmoc-steward-acp --project .     # ghi <dir>/opencode.json cho dự án hiện tại
-npx hmoc-steward-acp --check         # báo cáo điều kiện và phiên bản, không ghi tệp
-npx hmoc-steward-acp --diagnostics   # báo cáo môi trường & tương thích đã ẩn bí mật (thêm --json cho đầu ra máy đọc)
-npx hmoc-steward-acp --force         # ghi opencode.json ngay cả khi chưa cài CLI Harness nào
+node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo  # ghi <repo>/opencode.json cho một dự án
+node bin/hmoc-steward-acp.mjs --check                                  # báo cáo điều kiện và phiên bản, không ghi tệp
+node bin/hmoc-steward-acp.mjs --diagnostics                            # báo cáo môi trường & tương thích đã ẩn bí mật (thêm --json cho đầu ra máy đọc)
+node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --force                  # ghi opencode.json ngay cả khi chưa cài CLI Harness nào
 ```
 
-Để cài thủ công cho riêng một dự án, thêm `"hmoc-steward-acp@0.9.0"` vào mảng `plugins` trong `<repo>/opencode.json`. Giữ nguyên các plugin sẵn có và thay thế mục cũ khi nâng cấp thay vì thêm bản trùng.
+Để cài thủ công cho riêng một dự án, thêm đường dẫn tuyệt đối tới thư mục vừa build (ví dụ `"/path/to/hmoc-steward-acp"`) vào mảng `plugins` trong `<repo>/opencode.json`. Giữ nguyên các plugin sẵn có và thay thế mục `hmoc-steward-acp` cũ khi nâng cấp thay vì thêm bản trùng.
 
 ## 3. Chạy thử lần đầu với model miễn phí opencode/big-pickle
 
@@ -91,7 +96,7 @@ Khi tệp thực thi nằm ngoài `PATH`, hoặc khi bạn muốn chỉnh cầu 
 {
   "plugins": [
     {
-      "package": "hmoc-steward-acp",
+      "package": "/path/to/hmoc-steward-acp",
       "options": {
         "harnesses": {
           "antigravity": {

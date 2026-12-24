@@ -6,7 +6,7 @@ This tutorial takes you from an OpenCode V2 installation to your first turn with
 
 ## 1. Check prerequisites per Harness
 
-You need OpenCode V2 on `PATH` (or `~/.opencode/bin/opencode`) matching the `@opencode/plugin` peer range `>=2.1.4 <3` (tested baseline `2.6.7`; the Psychoscript Desktop/Web GUI plugin requires OpenCode `>= 2.6.0`). OpenCode V1 hosts cannot load this plugin. Run `npx hmoc-steward-acp --check` to inspect OpenCode V2 and your available Harness executables without writing any configuration files, or `npx hmoc-steward-acp --diagnostics` for a redacted environment summary.
+You need OpenCode V2 on `PATH` (or `~/.opencode/bin/opencode`) matching the `@opencode/plugin` peer range `>=2.1.4 <3` (tested baseline `2.6.7`; the Psychoscript Desktop/Web GUI plugin requires OpenCode `>= 2.6.0`), plus `git`, `Bun >= 1.3.0`, and `Node.js >= 20` to clone and build from GitHub. OpenCode V1 hosts cannot load this plugin. After cloning in step 2, run `node bin/hmoc-steward-acp.mjs --check` to inspect OpenCode V2 and your available Harness executables without writing any configuration files, or `node bin/hmoc-steward-acp.mjs --diagnostics` for a redacted environment summary.
 
 You can use any subset of the five active Harnesses across macOS, Linux, WSL, and Windows:
 
@@ -28,23 +28,28 @@ Three rules govern executable detection:
 
 ## 2. Install hmoc-steward-acp
 
-Documentation for `0.9.0`. Install the plugin globally through OpenCode:
+Documentation for `0.9.0`. Clone tag `v0.9.0` from GitHub, install dependencies and build the TUI entry with Bun, then wire `~/.config/opencode/opencode.json`:
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.9.0
+git clone --depth 1 --branch v0.9.0 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
+cd ~/.local/share/hmoc-steward-acp
+bun install --frozen-lockfile
+bun scripts/build-npm.ts
+node bin/hmoc-steward-acp.mjs --spec "$(pwd)"
 ```
 
-Alternatively, run the shipped installer to check OpenCode V2 and Harness availability and wire `opencode.json` automatically:
+On Windows PowerShell, clone to `$env:LOCALAPPDATA\hmoc-steward-acp` and pass `--spec (Get-Location).Path`.
+
+Additional installer options from inside the cloned checkout:
 
 ```bash
-npx hmoc-steward-acp                 # verify prerequisites and wire ~/.config/opencode/opencode.json
-npx hmoc-steward-acp --project .     # wire <dir>/opencode.json for the current project
-npx hmoc-steward-acp --check         # read-only prerequisite and version report
-npx hmoc-steward-acp --diagnostics   # redacted diagnostic report (add --json for machine output)
-npx hmoc-steward-acp --force         # wire opencode.json even if no Harness CLI is installed yet
+node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo  # wire <repo>/opencode.json
+node bin/hmoc-steward-acp.mjs --check                                  # read-only prerequisite and version report
+node bin/hmoc-steward-acp.mjs --diagnostics                            # redacted diagnostic report (add --json for machine output)
+node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --force                  # wire opencode.json even if no Harness CLI is installed yet
 ```
 
-For manual project-only installation, add `"hmoc-steward-acp@0.9.0"` to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older package entry instead of adding a duplicate.
+For manual project-only installation, add the absolute path to your built checkout (for example `"/path/to/hmoc-steward-acp"`) to the `plugins` array in `<repo>/opencode.json`. Keep your existing plugins and replace any older `hmoc-steward-acp` entry instead of adding a duplicate.
 
 ## 3. Run first turns with free opencode/big-pickle
 
@@ -90,7 +95,7 @@ When a Harness binary sits outside `PATH`, or when you want to adjust callback b
 {
   "plugins": [
     {
-      "package": "hmoc-steward-acp",
+      "package": "/path/to/hmoc-steward-acp",
       "options": {
         "harnesses": {
           "antigravity": {

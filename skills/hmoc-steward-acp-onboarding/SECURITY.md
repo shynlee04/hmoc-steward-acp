@@ -8,6 +8,6 @@ Open a private security advisory on GitHub at [github.com/shynlee04/hmoc-steward
 
 ## Scope & Safe Usage
 
-- Commands documented in [`SKILL.md`](./SKILL.md) inspect prerequisites read-only (`npx hmoc-steward-acp --check`, `npx hmoc-steward-acp --diagnostics`) before modifying `opencode.json`.
+- Commands documented in [`SKILL.md`](./SKILL.md) inspect prerequisites read-only (`node bin/hmoc-steward-acp.mjs --check`, `node bin/hmoc-steward-acp.mjs --diagnostics`) before modifying `opencode.json`.
 - Never write raw API keys, tokens, or passwords into `opencode.json`.
 - Supported releases and threat-model boundaries are maintained in [`../../SECURITY.md`](../../SECURITY.md).

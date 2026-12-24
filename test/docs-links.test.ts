@@ -23,7 +23,7 @@ const PKG = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as
   name: string
   version: string
 }
-const INSTALL_SPEC = `opencode plugin add ${PKG.name}@${PKG.version}`
+const INSTALL_SPEC = `git clone --depth 1 --branch v${PKG.version} https://github.com/shynlee04/hmoc-steward-acp.git`
 
 const GUIDE_PAIRS = [
   {
@@ -81,7 +81,7 @@ const GUIDE_PAIRS = [
     vi: "docs/agent-install.vi.md",
     requiredTokens: [
       INSTALL_SPEC,
-      "npx hmoc-steward-acp",
+      "node bin/hmoc-steward-acp.mjs",
       "--check",
       "--project",
       "--force",
@@ -839,7 +839,12 @@ describe("REL-04 essential user documentation language policy", () => {
     ])
     const viDocsSet: ReadonlySet<string> = new Set(VIETNAMESE_DOCS.map((doc) => doc.file))
 
-    const pinRe = new RegExp(`${PKG.name}@(${semverFragment})`, "g")
+    const pinRe = new RegExp(`(?:--branch |tag \`|thẻ \`|\\()v(${semverFragment})`, "g")
+    const npmLeakTokens = [
+      `opencode plugin add ${PKG.name}`,
+      `npx ${PKG.name}`,
+      `npmjs.com/package/${PKG.name}`,
+    ] as const
     const enDocVersionRe = new RegExp(`Documentation for \`(${semverFragment})\``, "g")
     const viDocVersionRe = new RegExp(`Tài liệu cho \`(${semverFragment})\``, "g")
     const viSyncBannerRe = new RegExp(`phiên bản \`(${semverFragment})\``)
@@ -847,12 +852,16 @@ describe("REL-04 essential user documentation language policy", () => {
     for (const file of ALL_DOC_FILES) {
       const content = readFileSync(join(REPO_ROOT, file), "utf8")
 
+      for (const leak of npmLeakTokens) {
+        expect(content, `${file} must not advertise npm install token ${leak} during GitHub-only distribution`).not.toContain(leak)
+      }
+
       const pins = [...content.matchAll(pinRe)].map((match) => match[1])
       if (docsRequiringInstallPin.has(file)) {
-        expect(pins.length, `${file} must carry at least one ${PKG.name}@<version> install pin`).toBeGreaterThanOrEqual(1)
+        expect(pins.length, `${file} must carry at least one v<version> GitHub install pin`).toBeGreaterThanOrEqual(1)
       }
       for (const pin of pins) {
-        expect(pin, `${file} install pin ${PKG.name}@${pin} must match package.json ${PKG.version}`).toBe(PKG.version)
+        expect(pin, `${file} GitHub install pin v${pin} must match package.json ${PKG.version}`).toBe(PKG.version)
       }
 
       const enVersions = [...content.matchAll(enDocVersionRe)].map((match) => match[1])
@@ -877,23 +886,23 @@ describe("REL-04 essential user documentation language policy", () => {
     }
 
     const badgeSpecs = [
-      { file: "README.md", altLabel: "npm version" },
-      { file: "docs/README.vi.md", altLabel: "Phiên bản npm" },
+      { file: "README.md", altLabel: "GitHub release v" },
+      { file: "docs/README.vi.md", altLabel: "Phiên bản GitHub v" },
     ] as const
-    const badgeUrlRe = new RegExp(`https://img\\.shields\\.io/badge/npm-(${semverFragment})-`, "g")
+    const badgeUrlRe = new RegExp(`https://img\\.shields\\.io/badge/GitHub-v(${semverFragment})-`, "g")
     for (const { file, altLabel } of badgeSpecs) {
       const content = readFileSync(join(REPO_ROOT, file), "utf8")
       const badgeUrls = [...content.matchAll(badgeUrlRe)].map((match) => match[1])
-      expect(badgeUrls.length, `${file} must include shields.io npm badge`).toBeGreaterThanOrEqual(1)
+      expect(badgeUrls.length, `${file} must include shields.io GitHub release badge`).toBeGreaterThanOrEqual(1)
       for (const ver of badgeUrls) {
-        expect(ver, `${file} shields.io npm badge URL version must match package.json`).toBe(PKG.version)
+        expect(ver, `${file} shields.io GitHub badge URL version must match package.json`).toBe(PKG.version)
       }
 
-      const altRe = new RegExp(`alt="${altLabel} (${semverFragment})"`, "g")
+      const altRe = new RegExp(`alt="${altLabel}(${semverFragment})"`, "g")
       const altVersions = [...content.matchAll(altRe)].map((match) => match[1])
-      expect(altVersions.length, `${file} must include npm badge alt text`).toBeGreaterThanOrEqual(1)
+      expect(altVersions.length, `${file} must include GitHub badge alt text`).toBeGreaterThanOrEqual(1)
       for (const ver of altVersions) {
-        expect(ver, `${file} npm badge alt text version must match package.json`).toBe(PKG.version)
+        expect(ver, `${file} GitHub badge alt text version must match package.json`).toBe(PKG.version)
       }
     }
 
@@ -906,7 +915,7 @@ describe("REL-04 essential user documentation language policy", () => {
 
     const security = readFileSync(join(REPO_ROOT, "SECURITY.md"), "utf8")
     const securityMatches = [
-      ...security.matchAll(new RegExp(`\`(${semverFragment})\` ships to npm as a non-attested release`, "g")),
+      ...security.matchAll(new RegExp(`\`(${semverFragment})\` \\(\`v${PKG.version.replaceAll(".", "\\.")}\`\\) is distributed from the public GitHub repository`, "g")),
     ].map((m) => m[1])
     expect(securityMatches.length, "SECURITY.md must state the current release version").toBeGreaterThanOrEqual(1)
     for (const ver of securityMatches) {

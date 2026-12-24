@@ -13,24 +13,29 @@ If your assistant supports `SKILL.md` skills, copy [skills/hmoc-steward-acp-onbo
 If you are starting from a fresh assistant session without installing the skill file, paste this prompt verbatim:
 
 ```text
-Help me install and verify hmoc-steward-acp@0.9.0 for OpenCode V2 using only verified commands and flags:
-1. Run `npx hmoc-steward-acp --check` first (read-only) and summarize my OpenCode V2 version and which of the five Harnesses (`devin`, `antigravity`, `claude-acp`, `cursor` / Grok Build, `github-copilot`) were detected. If a compatibility conflict appears, also run `npx hmoc-steward-acp --diagnostics` for a redacted summary (or `hmoc_steward_doctor` / `/acp-doctor` once loaded in OpenCode).
-2. Ask whether I want a global install (`opencode plugin add hmoc-steward-acp@0.9.0` or `npx hmoc-steward-acp`) or a project-local install (`npx hmoc-steward-acp --project .`), and pass `--force` only if I confirm wiring before installing a Harness CLI.
-3. Never write API keys, tokens, or retired keys (such as permission-bypass or model/thinking keys) into `opencode.json`. Inside `plugins[].options.harnesses.<id>`, active keys are `bin`, `bridge` (`boolean | "same-provider" | "same-provider-auto"`), and `runtimeVariant` (`"cli" | "language-server"`); top-level `granularDenyPolicy` accepts `"explicit-only"` (default) or `"persist-plain-reject"`.
-4. After wiring, remind me to reload OpenCode configuration and open `/acp-harnesses` (TUI) or Settings > ACP Harnesses (Desktop GUI, requires OpenCode >= 2.6.0) to verify sign-in and models (including Auto / Account default for Free GitHub Copilot).
+Help me install and verify hmoc-steward-acp (v0.9.0 from GitHub) for OpenCode V2 using only verified commands and flags:
+1. Clone tag `v0.9.0` from `https://github.com/shynlee04/hmoc-steward-acp.git` into `~/.local/share/hmoc-steward-acp` (or `$env:LOCALAPPDATA\hmoc-steward-acp` on Windows), run `bun install --frozen-lockfile` and `bun scripts/build-npm.ts`.
+2. Run `node bin/hmoc-steward-acp.mjs --check` first (read-only) and summarize my OpenCode V2 version and which of the five Harnesses (`devin`, `antigravity`, `claude-acp`, `cursor` / Grok Build, `github-copilot`) were detected. If a compatibility conflict appears, also run `node bin/hmoc-steward-acp.mjs --diagnostics` for a redacted summary (or `hmoc_steward_doctor` / `/acp-doctor` once loaded in OpenCode).
+3. Ask whether I want a global install (`node bin/hmoc-steward-acp.mjs --spec "$(pwd)"`) or a project-local install (`node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo`), and pass `--force` only if I confirm wiring before installing a Harness CLI. Replace any older `hmoc-steward-acp` entry instead of adding a duplicate.
+4. Never write API keys, tokens, or retired keys (such as permission-bypass or model/thinking keys) into `opencode.json`. Inside `plugins[].options.harnesses.<id>`, active keys are `bin`, `bridge` (`boolean | "same-provider" | "same-provider-auto"`), and `runtimeVariant` (`"cli" | "language-server"`); top-level `granularDenyPolicy` accepts `"explicit-only"` (default) or `"persist-plain-reject"`.
+5. After wiring, remind me to reload OpenCode configuration and open `/acp-harnesses` (TUI) or Settings > ACP Harnesses (Desktop GUI, requires OpenCode >= 2.6.0) to verify sign-in and models (including Auto / Account default for Free GitHub Copilot).
 ```
 
 ## 3. Verified installer and option reference
 
-The assistant should rely strictly on these verified commands and flags:
+The assistant should rely strictly on these verified GitHub clone, build, and installer commands:
 
 ```bash
-npx hmoc-steward-acp --check         # read-only check of OpenCode V2 and Harness binaries
-npx hmoc-steward-acp --diagnostics   # redacted diagnostic report (add --json for JSON)
-opencode plugin add hmoc-steward-acp@0.9.0
-npx hmoc-steward-acp                 # verify prerequisites and wire global opencode.json
-npx hmoc-steward-acp --project .     # wire <dir>/opencode.json for the current project
-npx hmoc-steward-acp --force         # wire opencode.json even when no Harness CLI is detected yet
+git clone --depth 1 --branch v0.9.0 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
+cd ~/.local/share/hmoc-steward-acp
+bun install --frozen-lockfile
+bun scripts/build-npm.ts
+
+node bin/hmoc-steward-acp.mjs --check                                  # read-only check of OpenCode V2 and Harness binaries
+node bin/hmoc-steward-acp.mjs --diagnostics                            # redacted diagnostic report (add --json for JSON)
+node bin/hmoc-steward-acp.mjs --spec "$(pwd)"                          # verify prerequisites and wire global opencode.json
+node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo  # wire <repo>/opencode.json
+node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --force                  # wire opencode.json even when no Harness CLI is detected yet
 ```
 
 Supported flags: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--diagnostics [--json]`, `--force`, and `--version`.
@@ -41,7 +46,7 @@ When an executable override or bridge mode is required, configure only active ke
 {
   "plugins": [
     {
-      "package": "hmoc-steward-acp",
+      "package": "/path/to/hmoc-steward-acp",
       "options": {
         "harnesses": {
           "devin": {
