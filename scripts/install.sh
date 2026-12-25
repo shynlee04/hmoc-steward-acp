@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PKG="hmoc-steward-acp"
-INSTALL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/hmoc-steward-acp"
+INSTALL_DIR=""
 REPO="https://github.com/shynlee04/hmoc-steward-acp.git"
 REPO_EXPLICIT=0
 BRANCH="main"
@@ -114,6 +114,16 @@ done
 if [ "$CONFIGURE" -eq 1 ] && [ "$CHECK_ONLY" -eq 1 ]; then
   printf '[%s] error: --configure and --check are mutually exclusive.\n' "$PKG" >&2
   exit 3
+fi
+
+if [ -z "$INSTALL_DIR" ]; then
+  if [ -n "${XDG_DATA_HOME:-}" ]; then
+    INSTALL_DIR="$XDG_DATA_HOME/hmoc-steward-acp"
+  elif [ -n "${HOME:-}" ]; then
+    INSTALL_DIR="$HOME/.local/share/hmoc-steward-acp"
+  else
+    die "HOME or XDG_DATA_HOME must be set (or pass --dir <path>)."
+  fi
 fi
 
 for val in "$INSTALL_DIR" "$REPO" "$BRANCH"; do
