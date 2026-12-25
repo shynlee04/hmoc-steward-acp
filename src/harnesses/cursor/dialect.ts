@@ -4,6 +4,7 @@ import {
   decodeModelContextLimits,
   decodeTokenUsage,
   parseToolCallFor,
+  permissionSpellingsOf,
   STANDARD_SPELLINGS,
   toolFactsFor,
   type ErrorRefinement,
@@ -58,21 +59,38 @@ const parseCursorContentMcp = (
   return found === undefined ? { kind: "none" } : { kind: "found", ...found }
 }
 
+type CursorUseToolMcp =
+  | { readonly kind: "none" }
+  | { readonly kind: "conflict" }
+  | { readonly kind: "found"; readonly server: string; readonly tool: string }
+
 const parseCursorUseToolMcp = (
   name: string | undefined,
   record: Readonly<Record<string, unknown>>,
-): { readonly server: string; readonly tool: string } | undefined => {
-  if (name !== "use_tool" && record._toolName !== "use_tool") return undefined
+): CursorUseToolMcp => {
+  if (name !== "use_tool" && record._toolName !== "use_tool") return { kind: "none" }
+  let found: { readonly server: string; readonly tool: string } | undefined
+  const plainToolAliases: string[] = []
   for (const key of ["tool", "toolName", "tool_name", "name"] as const) {
     const val = record[key]
     if (typeof val !== "string") continue
     const trimmed = val.trim()
+    if (trimmed === "") continue
     const sep = trimmed.indexOf("__")
-    if (sep > 0 && sep + 2 < trimmed.length) {
-      return { server: trimmed.slice(0, sep), tool: trimmed.slice(sep + 2) }
+    if (sep !== -1) {
+      if (sep <= 0 || sep + 2 >= trimmed.length) return { kind: "conflict" }
+      const candidate = { server: trimmed.slice(0, sep), tool: trimmed.slice(sep + 2) }
+      if (found !== undefined && (found.server !== candidate.server || found.tool !== candidate.tool)) {
+        return { kind: "conflict" }
+      }
+      found = candidate
+    } else if (key !== "name") {
+      plainToolAliases.push(trimmed)
     }
   }
-  return undefined
+  if (found === undefined) return { kind: "none" }
+  if (plainToolAliases.some((alias) => alias !== found.tool)) return { kind: "conflict" }
+  return { kind: "found", ...found }
 }
 
 const CURSOR_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
@@ -96,7 +114,6 @@ const CURSOR_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
   list_dir: "list",
   web_search: "websearch",
   web_fetch: "webfetch",
-  todo_write: "write",
   Task: "subagent",
 }
 
@@ -130,6 +147,11 @@ const CURSOR_SPELLINGS: FactSpellings = {
 
 const cursorBaseToolFacts = toolFactsFor(CURSOR_SPELLINGS, false)
 const cursorBaseParseToolCall = parseToolCallFor(CURSOR_SPELLINGS, false)
+const CURSOR_PERMISSION_SPELLINGS = permissionSpellingsOf(CURSOR_SPELLINGS, {
+  path: [...CURSOR_SPELLINGS.path, "target_file", "targetFile"],
+  pattern: ["pattern", "globPattern", "glob_pattern", "regex"],
+  query: ["query", "searchTerm", "search_term", "search_query", "searchQuery"],
+})
 
 const firstLocationLine = (locations: unknown): number | undefined => {
   if (!Array.isArray(locations) || locations.length !== 1) return undefined
@@ -153,18 +175,24 @@ const enrichCursorFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
   let planText = base.planText
   const output = base.output
 
-  if (toolNameTag === "use_tool" && (mcpServer === undefined || mcpTool === undefined)) {
+  let useToolConflict = false
+  if (toolNameTag === "use_tool") {
     const parsed = parseCursorUseToolMcp(call.name, input)
-    if (parsed !== undefined) {
+    if (parsed.kind === "conflict") {
+      useToolConflict = true
+      mcpServer = undefined
+      mcpTool = undefined
+    } else if (parsed.kind === "found") {
       mcpServer ??= parsed.server
       mcpTool ??= parsed.tool
     }
   }
 
-  // Recover unambiguous MCP identity from title (`<server>-<tool>: <tool>`) or
+  // Recover unambiguous MCP identity from title (`<server>-<tool>: <tool>`, strictly on
+  // `other`/undefined kinds so native file/exec calls cannot be hijacked via title) or
   // structured content when rawInput carries no native tool role; conflicts stay unresolved.
-  if (toolRole === undefined) {
-    const titleMcp = parseCursorTitleMcp(title)
+  if (toolRole === undefined && !useToolConflict) {
+    const titleMcp = call.kind === undefined || call.kind === "other" ? parseCursorTitleMcp(title) : undefined
     const contentMcp = parseCursorContentMcp(call.content)
     const candidates: Array<{ readonly server: string; readonly tool: string }> = []
     if (mcpServer !== undefined && mcpTool !== undefined) candidates.push({ server: mcpServer, tool: mcpTool })
@@ -184,7 +212,7 @@ const enrichCursorFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
 
   if (toolNameTag === "task") {
     toolRole = "subagent"
-  } else if (toolNameTag === "updateTodos") {
+  } else if (toolNameTag === "updateTodos" || toolNameTag === "todo_write") {
     const list = decodeChecklistItems(input.todos, "todos")
     if (list !== undefined) {
       observationTarget = list.target
@@ -276,7 +304,6 @@ const CURSOR_STANDALONE_SIGNIN_RE = /^please sign in to continue[.!]?$/i
 export const cursorDialect: WireDialect = {
   id: "cursor",
   displayName: "Cursor / Grok Build",
-  envPreserve: /^(?:CURSOR_|AGENT_CLI_|GROK_|XAI_)/i,
   defaultSpawnEnv: { GROK_DISABLE_AUTOUPDATER: "1" },
   clientCapabilities: () => ({ subagents: {} }),
   neverPromptedLoad32602Fallback: true,
@@ -293,6 +320,14 @@ export const cursorDialect: WireDialect = {
   },
   sessionModelContextLimits: decodeModelContextLimits,
   toolRole: cursorToolRoleOf,
+  permissionSpellings: CURSOR_PERMISSION_SPELLINGS,
+  extractMcpIdentity: (call) => {
+    const input = asInputRecord(call.rawInput)
+    if (input === undefined) return undefined
+    const parsed = parseCursorUseToolMcp(call.name, input)
+    if (parsed.kind === "conflict") return { server: "", conflict: true }
+    return parsed.kind === "found" ? { server: parsed.server, tool: parsed.tool } : undefined
+  },
   subagentCardOperands: (name) => (cursorToolRoleOf(name) === "subagent" ? "full" : undefined),
   toolFacts: (call) => enrichCursorFacts(call, cursorBaseToolFacts(call)),
   parseToolCall: (call) => {

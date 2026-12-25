@@ -3,6 +3,10 @@
 // Failure classes normalize to one class; absent refinement -32000 -> auth and
 // -32600/-32601/-32602 -> invalid. `retryable`/`unknown` are never terminal alone.
 
+import type { SessionVendorCatalog } from "./core/catalog-types"
+import type { ForeignPermissionSpellings } from "./core/permission-action"
+import type { ParsedMcpIdentity } from "./core/permission-mcp"
+import { hasPatchHeaders } from "./core/permission-patch"
 import { asPlainRecord as asRecord } from "./protocol/plain-record"
 import { extractStructuredRawOutput } from "./wire-dialect-output"
 
@@ -187,9 +191,7 @@ export interface PermissionOptionWireMeta {
   readonly securityWarning?: SecurityWarning
 }
 
-export type SessionVendorCatalog = {
-  readonly availableModelIds: readonly string[]
-}
+export type { SessionVendorCatalog }
 
 export type SessionVendorCatalogDecode =
   | { readonly kind: "absent" }
@@ -219,7 +221,6 @@ export interface DialectPermissionRequest {
 export interface WireDialect {
   readonly id: string
   readonly displayName: string
-  readonly envPreserve?: RegExp
   readonly defaultSpawnEnv?: Readonly<Record<string, string>>
   readonly neverPromptedLoad32602Fallback?: boolean
   readonly isClarificationInteractionRequest?: (req: DialectPermissionRequest) => boolean
@@ -245,6 +246,8 @@ export interface WireDialect {
   }) => ErrorRefinement
   readonly isQuotaStopReason?: (stopReason: string) => boolean
   readonly permissionOptionMeta?: (meta: Readonly<Record<string, unknown>>) => PermissionOptionWireMeta | undefined
+  readonly permissionSpellings?: ForeignPermissionSpellings
+  readonly extractMcpIdentity?: (call: ForeignToolCall) => ParsedMcpIdentity | undefined
   readonly toolFacts?: (call: ForeignToolCall) => ForeignToolFacts
   readonly parseToolCall?: (call: ForeignToolCall) => ForeignToolCallParseResult
   readonly toolRole?: (name: string) => ForeignToolRole | undefined
@@ -450,8 +453,8 @@ export interface FactSpellings {
 // before its vendor aliases.
 export const STANDARD_SPELLINGS: FactSpellings = {
   command: ["command"],
-  workdir: ["workdir", "cwd"],
-  path: ["path", "file_path", "filePath"],
+  workdir: ["workdir", "cwd", "working_directory", "workingDirectory"],
+  path: ["path", "file_path", "filePath", "directory", "dir"],
   lineStart: ["offset", "start_line", "startLine"],
   lineEnd: ["end_line", "endLine"],
   output: ["output", "text"],
@@ -461,8 +464,8 @@ export const STANDARD_SPELLINGS: FactSpellings = {
   replaceAll: ["replaceAll", "replace_all", "ReplaceAll"],
   query: ["query"],
   url: ["url"],
-  mcpServer: ["mcpServer", "mcp_server", "serverName", "server_name"],
-  mcpTool: ["mcpTool", "mcp_tool", "toolName", "tool_name"],
+  mcpServer: ["mcpServer", "mcp_server", "serverName", "server_name", "ServerName", "McpServer"],
+  mcpTool: ["mcpTool", "mcp_tool", "toolName", "tool_name", "ToolName", "McpTool"],
   subagentChildId: ["subagentId", "agentId"],
   recipient: ["recipient"],
   timeout: ["timeout", "timeoutMs", "timeout_ms", "Timeout"],
@@ -563,6 +566,17 @@ const resolveUnifiedPath = (
   return undefined
 }
 
+const isPatchToolCall = (
+  call: ForeignToolCall, toolRole: ForeignToolRole | undefined, input: Readonly<Record<string, unknown>>,
+  spellings: FactSpellings, barePatchText?: string,
+): boolean => {
+  if (toolRole === "patch" || call.name === "apply_patch") return true
+  if (call.kind !== "edit") return false
+  if (firstString(input, spellings.path) !== undefined || extractMultiPaths(input, spellings.paths).length > 0) return false
+  if (barePatchText !== undefined && hasPatchHeaders(barePatchText)) return true
+  return (spellings.patchText ?? PATCH_TEXT_KEYS).some((key) => typeof input[key] === "string" && hasPatchHeaders(input[key]))
+}
+
 const factOptions = (
   input: Readonly<Record<string, unknown>>,
   spellings: FactSpellings,
@@ -570,6 +584,7 @@ const factOptions = (
   allowDiffWriteContent: boolean,
   barePatchText: string | undefined,
   toolRole: ForeignToolRole | undefined,
+  isPatchTool: boolean,
 ): ForeignToolOptions | undefined => {
   const timeout = firstInt(input, spellings.timeout, 0)
   const background = firstBoolean(input, spellings.background ?? ["background"])
@@ -597,7 +612,7 @@ const factOptions = (
     singleDiff.oldText === undefined
       ? singleDiff.newText
       : undefined)
-  const patchText = firstText(input, spellings.patchText ?? PATCH_TEXT_KEYS) ?? barePatchText
+  const patchText = isPatchTool ? (firstText(input, spellings.patchText ?? PATCH_TEXT_KEYS) ?? barePatchText) : undefined
   const id = firstString(input, ["id"])
   const skill = firstString(input, ["skill"]) ?? (toolRole === "skill" ? firstString(input, ["name", "id", "search", "query"]) : undefined)
   const subagentType = firstString(input, spellings.subagentType)
@@ -660,11 +675,13 @@ export const toolFactsFor = (spellings: FactSpellings, queryAsPattern: boolean) 
       call.name !== undefined && spellings.toolRoles !== undefined && Object.hasOwn(spellings.toolRoles, call.name)
         ? spellings.toolRoles[call.name]
         : undefined
-    const isPatchTool = toolRole === "patch" || call.name === "apply_patch"
+    const explicitPatchTool = toolRole === "patch" || call.name === "apply_patch"
     const barePatchText =
-      decodedInput === undefined && isPatchTool && typeof call.rawInput === "string" && call.rawInput.trim() !== ""
+      decodedInput === undefined && typeof call.rawInput === "string" && call.rawInput.trim() !== "" &&
+      (explicitPatchTool || (call.kind === "edit" && hasPatchHeaders(call.rawInput)))
         ? call.rawInput
         : undefined
+    const isPatchTool = isPatchToolCall(call, toolRole, input, spellings, barePatchText)
     const command = firstString(input, spellings.command)
     const workdir = firstString(input, spellings.workdir)
     const inputPath = firstString(input, spellings.path)
@@ -698,7 +715,7 @@ export const toolFactsFor = (spellings: FactSpellings, queryAsPattern: boolean) 
     const recipient = firstString(input, spellings.recipient)
     const line = lineWindow(input, spellings)
     const output = factOutput(call.rawOutput, spellings)
-    const options = factOptions(input, spellings, singleDiff, allowDiffWriteContent, barePatchText, toolRole)
+    const options = factOptions(input, spellings, singleDiff, allowDiffWriteContent, barePatchText, toolRole, isPatchTool)
     return {
       ...(effectiveToolRole === undefined ? {} : { toolRole: effectiveToolRole }),
       ...(command === undefined ? {} : { command }),
@@ -722,7 +739,29 @@ export const toolFactsFor = (spellings: FactSpellings, queryAsPattern: boolean) 
 const CTRL_CHAR_RE = /[\p{Cc}]/u
 // Permits \t, \n, \r in multiline shell commands while rejecting NUL/control/C1 escapes.
 const CMD_CTRL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0080-\u009F]/u
-const PATCH_TEXT_KEYS = ["patchText", "patch_text", "PatchText"] as const
+const PATCH_TEXT_KEYS = ["patchText", "patch_text", "PatchText", "patch"] as const
+const BASELINE_PATH_KEYS = ["target_file", "targetFile", "absolute_path", "notebook_path", "directory", "dir"] as const
+const BASELINE_PATHS_KEYS = ["paths", "Paths"] as const
+const BASELINE_URL_KEYS = ["url", "Url", "URL", "uri", "Uri"] as const
+const mergeKeys = (base: readonly string[], extra: readonly string[]): readonly string[] => [...new Set([...base, ...extra])]
+
+export const permissionSpellingsOf = (
+  spellings: FactSpellings,
+  overrides?: Partial<ForeignPermissionSpellings>,
+): ForeignPermissionSpellings =>
+  Object.freeze({
+    command: spellings.command,
+    workdir: spellings.workdir,
+    pattern: spellings.pattern ?? ["pattern"],
+    query: spellings.query,
+    patchText: spellings.patchText ?? PATCH_TEXT_KEYS,
+    mcpServer: spellings.mcpServer,
+    mcpTool: spellings.mcpTool,
+    ...overrides,
+    path: mergeKeys(overrides?.path ?? spellings.path, BASELINE_PATH_KEYS),
+    paths: mergeKeys(overrides?.paths ?? spellings.paths ?? ["paths"], BASELINE_PATHS_KEYS),
+    url: mergeKeys(overrides?.url ?? spellings.url, BASELINE_URL_KEYS),
+  })
 
 const validateStringGroup = (
   input: Readonly<Record<string, unknown>>,
@@ -787,8 +826,9 @@ export const parseToolCallFor = (spellings: FactSpellings, queryAsPattern: boole
       call.name !== undefined && spellings.toolRoles !== undefined && Object.hasOwn(spellings.toolRoles, call.name)
         ? spellings.toolRoles[call.name]
         : undefined
-    const isPatchTool = toolRole === "patch" || call.name === "apply_patch"
+    const explicitPatchTool = toolRole === "patch" || call.name === "apply_patch"
     let input: Readonly<Record<string, unknown>> = {}
+    let barePatchText: string | undefined
     if (call.rawInput !== undefined) {
       if (typeof call.rawInput === "string") {
         if (call.rawInput.trim() === "") {
@@ -802,8 +842,9 @@ export const parseToolCallFor = (spellings: FactSpellings, queryAsPattern: boole
           }
           if (parsed !== undefined) {
             input = parsed
-          } else if (isPatchTool && !CMD_CTRL_CHAR_RE.test(call.rawInput)) {
+          } else if ((explicitPatchTool || (call.kind === "edit" && hasPatchHeaders(call.rawInput))) && !CMD_CTRL_CHAR_RE.test(call.rawInput)) {
             input = {}
+            barePatchText = call.rawInput
           } else {
             return fail("rawInput is not a valid JSON object")
           }
@@ -814,6 +855,7 @@ export const parseToolCallFor = (spellings: FactSpellings, queryAsPattern: boole
         input = plain
       }
     }
+    const isPatchTool = isPatchToolCall(call, toolRole, input, spellings, barePatchText)
     if (call.locations !== undefined) {
       if (!Array.isArray(call.locations)) return fail("malformed toolCall.locations row")
       for (const item of call.locations) {
@@ -854,7 +896,7 @@ export const parseToolCallFor = (spellings: FactSpellings, queryAsPattern: boole
       validateStringGroup(input, "subagentType", spellings.subagentType, { ctrl: CTRL_CHAR_RE }) ??
       validateStringGroup(input, "description", spellings.description, { ctrl: CMD_CTRL_CHAR_RE }) ??
       validateStringGroup(input, "prompt", spellings.prompt, { ctrl: CMD_CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "patchText", spellings.patchText ?? PATCH_TEXT_KEYS, { allowBlank: true }) ??
+      (isPatchTool ? validateStringGroup(input, "patchText", spellings.patchText ?? PATCH_TEXT_KEYS, { allowBlank: true }) : undefined) ??
       validateBoolGroup(input, "background", spellings.background ?? ["background"])
     if (err !== undefined) return fail(err)
     const facts = toolFactsFor(spellings, queryAsPattern)(call)
@@ -947,6 +989,7 @@ export const CAPACITY_FAILURE_REMEDY = "model tier busy; retry shortly or choose
 export const standardDialect: WireDialect = {
   id: "standard",
   displayName: "ACP",
+  permissionSpellings: permissionSpellingsOf(STANDARD_SPELLINGS),
   toolRole: (name) => (Object.hasOwn(STANDARD_TOOL_ROLES, name) ? STANDARD_TOOL_ROLES[name] : undefined),
   toolFacts: toolFactsFor(STANDARD_SPELLINGS, false),
   parseToolCall: parseToolCallFor(STANDARD_SPELLINGS, false),

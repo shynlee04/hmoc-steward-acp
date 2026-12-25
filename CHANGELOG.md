@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.9.2 — 2026-12-25
+
+Security, permission containment, subscription-first auth/billing clarity, and
+installer/UI diagnostic parity patch on OpenCode `v2.6.7`. Unifies dialect
+permission spellings and neutral core catalog types, closes `CS-SEC-01` spawn
+environment and `CS-SEC-02` patch/MCP containment gaps, removes raw role
+baseline text from divergence journals, and surfaces honest billing modes and
+binary provenance across RPC, TUI, Desktop GUI, doctor, and installer CLI.
+Automated Tiers 1 through 3 environment verification targets OpenCode `2.6.7`;
+owner interactive Tier 4 UAT remains pending.
+
+### Security
+
+- **Subscription-first spawn environment scrubbing (`CS-SEC-01`):** Scrubs
+  ambient credentials (`*_API_KEY`, `*_TOKEN`, `*_CREDENTIALS?`, `GH_TOKEN`,
+  `GITHUB_TOKEN`, `GOOGLE_APPLICATION_CREDENTIALS`, `ANTHROPIC_AUTH_TOKEN`,
+  `CLAUDE_CODE_OAUTH_TOKEN`) and cloud-billing routing switches (`AWS_*`,
+  `CLAUDE_CODE_USE_*`, `ANTHROPIC_{BEDROCK,VERTEX,FOUNDRY}_*`,
+  `ANTHROPIC_{BASE_URL,CUSTOM_HEADERS}`, `CLOUD_ML_REGION`,
+  `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_{PROJECT,LOCATION}`,
+  `GOOGLE_GEMINI_BASE_URL`) case-insensitively on default and isolated account
+  routes while preserving explicit `extraEnv` pass-through. Removes the `ND_*`
+  secret-family bypass, blocks `NPM_CONFIG_*` reserved env overrides, and
+  threads `platform` through `bindExplicitSpawnEnv`.
+- **Unified permission spellings, MCP containment, and patch parsing (`CS-SEC-02`):**
+  Consolidates `permissionSpellings` on `WireDialect` via
+  `permissionSpellingsOf` (retaining baseline `target_file`, `targetFile`,
+  `absolute_path`, `Paths`, `Url`/`URL`/`Uri` across all five harnesses and
+  `standardDialect`), normalizes MCP path/URI keys case-insensitively, blocks
+  `title`-to-MCP/role hijacking in `permission-gates.ts` and Cursor dialect,
+  rejects conflicting MCP wrapper aliases, and extracts `src/core/permission-patch.ts`
+  for `diff --git` (failing closed on multi-`b/` delimiters), `rename`/`copy`,
+  GNU timestamps, Devin `raw_patch`, and Copilot `input` patch paths while
+  scoping `apply_patch` and counted unified-diff hunk bodies cleanly.
+- **Role-baseline divergence redaction:** Replaces raw assembled role prompt
+  text in `role-baseline-diverged` diagnostic events with SHA-256 hex digest
+  (`stampedBaselineDigest`) and character count (`stampedBaselineChars`).
+- **Installer local-spec traversal hardening:** Canonicalizes entry-file plugin
+  specs via `realpathSync`, stops upward `package.json` lookup at
+  `node_modules`, rejects symlinked or escaping `package.json` targets, guards
+  malformed `file://` URIs, and isolates `--spec` matching from
+  `missingLocalSpecs` reporting.
+
+### Fixed
+
+- **Auth, billing-mode, and `/connect` clarity across all five harnesses:**
+  Preserves Devin's live `WINDSURF_API_KEY` wire contract with alias fallback
+  and multi-key cleanup across `WINDSURF_API_KEY` and `DEVIN_API_KEY`; resolves
+  Cursor API keys binary-aware (`XAI_API_KEY` for `grok`/`agent-host` vs
+  `CURSOR_API_KEY` for `cursor-agent`); sets `CLAUDE_CODE_ENTRYPOINT=opencode`
+  on Claude Agent ACP; removes dead ambient `type: "env"` `/connect`
+  registration; and surfaces honest `billingMode` (`cli-session`, `api-key`,
+  `plan-token`, `unknown`), `signInGuidance`, and `authMethodOptions` across
+  RPC, TUI `/acp-harnesses`, Desktop GUI, and `hmoc_steward_doctor`.
+- **Diagnostic truth across RPC, GUI, doctor, and CLI:** Derives
+  `effectiveBinPath` and `acpBinarySource` from one precedence-ordered candidate
+  list across global and project scopes; fixes Desktop GUI `/acp-harnesses`
+  registration on pre-2.6.0 hosts without `AddSettingsPage`; treats
+  `declarativeBinaryPath` as configured in UI formatting; surfaces failed/pending
+  active account labels, older CLI upgrade advice, and balanced summary counts
+  in `doctor-report.ts`; and reports `runtimeVariantConflicts` and
+  `missingLocalSpecs` in installer `--diagnostics`.
+
+### Changed
+
+- **Neutral core cleanup:** Eliminates the last two grandfathered `src/core/`
+  v1-wire imports via `src/core/catalog-types.ts`, deduplicates Windows AppData
+  environment helpers into `src/cross-os-platform.mjs`, removes dead
+  `WireDialect.envPreserve`, and extracts `src/delegation/provider-rpc-summary.ts`
+  and `src/protocol/provider-rpc-types.ts`.
+
 ## 0.9.1 — 2026-12-25
 
 Patch release superseding the GitHub-only `v0.9.0` tag. Hardens harness

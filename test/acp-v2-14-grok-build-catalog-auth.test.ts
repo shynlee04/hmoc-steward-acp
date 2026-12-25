@@ -6,7 +6,7 @@ import { testToken } from "./support/test-tokens"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Acp, AcpError } from "../src/acp"
+import { Acp, AcpError, scrubSpawnEnv } from "../src/acp"
 import {
   decodeConfigOptionsResponse,
   findCatalogFacet,
@@ -101,8 +101,8 @@ describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins
     expect(cursorProfile.accountIsolation).toMatchObject({
       canonicalEnvVar: "XAI_API_KEY",
       envVars: ["CURSOR_API_KEY", "XAI_API_KEY"],
-      populateEnvVars: ["CURSOR_API_KEY", "XAI_API_KEY"],
     })
+    expect(cursorProfile.accountIsolation?.populateEnvVars).toBeUndefined()
     expect(cursorProfile.effortOptionIds).toContain("reasoning_effort")
     expect(cursorProfile.copy.providerName).toContain("Cursor / Grok Build")
     expect(cursorProfile.askingMode).not.toBe("ask")
@@ -134,10 +134,21 @@ describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins
 
   test("cursorDialect recognizes Grok Build env, auth errors, x.ai/* extensions, and skill tool role", () => {
     expect(cursorDialect.displayName).toBe("Cursor / Grok Build")
-    expect(cursorDialect.envPreserve?.test("GROK_HOME")).toBe(true)
-    expect(cursorDialect.envPreserve?.test("XAI_API_KEY")).toBe(true)
-    expect(cursorDialect.envPreserve?.test("CURSOR_API_KEY")).toBe(true)
-    expect(cursorDialect.envPreserve?.test("AGENT_CLI_DEBUG")).toBe(true)
+    const scrubbedCursor = scrubSpawnEnv(
+      {
+        PATH: "/usr/bin",
+        GROK_HOME: "/home/dev/.grok",
+        AGENT_CLI_DEBUG: "1",
+        XAI_API_KEY: testToken("amb-", "xai"),
+        CURSOR_API_KEY: testToken("amb-", "cursor"),
+      },
+      cursorDialect,
+    )
+    expect(scrubbedCursor.GROK_HOME).toBe("/home/dev/.grok")
+    expect(scrubbedCursor.AGENT_CLI_DEBUG).toBe("1")
+    expect(scrubbedCursor.XAI_API_KEY).toBeUndefined()
+    expect(scrubbedCursor.CURSOR_API_KEY).toBeUndefined()
+    expect("envPreserve" in cursorDialect).toBe(false)
     expect(cursorDialect.defaultSpawnEnv).toEqual({ GROK_DISABLE_AUTOUPDATER: "1" })
     expect(cursorDialect.toolRole?.("skill")).toBe("skill")
 
@@ -1287,7 +1298,7 @@ describe("ACP-V2-14 Pillar 3B: Strict account isolation, Windows APPDATA/PowerSh
       },
       accountsRootFor: () => join(dir, "accounts", "cursor"),
       baseLaunchFor: () => ({}),
-      effectiveBinaryFor: () => "/usr/bin/agy",
+      effectiveBinaryFor: () => "/usr/local/bin/grok",
       resolvedConnectEnv: () => undefined,
     })
 
@@ -1348,7 +1359,7 @@ describe("ACP-V2-14 Pillar 3B: Strict account isolation, Windows APPDATA/PowerSh
     expect(cache.accountIsolatesEnv("cursor", "acct_key")).toBe(true)
     const keyEnv = cache.extraEnvFor("cursor", "acct_key")
     expect(keyEnv.XAI_API_KEY).toBe("acct-only-key")
-    expect(keyEnv.CURSOR_API_KEY).toBe("acct-only-key")
+    expect(keyEnv.CURSOR_API_KEY).toBeUndefined()
 
     // M-1: api-key account stays isolated fail-closed even when secret hydration fails (secretEnv undefined).
     expect(cache.accountIsolatesEnv("cursor", "acct_key_missing")).toBe(true)
@@ -1900,7 +1911,7 @@ rl.on("line", (line) => {
     expect(apiKeyEvents.methods).toEqual(["initialize", "session/new", "session/close"])
     expect(apiKeyEvents.closed).toBe(true)
     expect(apiKeyEvents.xaiApiKey).toBe(apiKey)
-    expect(apiKeyEvents.cursorApiKey).toBe(apiKey)
+    expect(apiKeyEvents.cursorApiKey).toBeNull()
 
     setConfig("authenticated", "grok-h2-api-key-auth")
     const started = await oauth.start({ harnessId: "cursor", methodId: "api-key", apiKey, label: "H2 Verified" })
@@ -2006,7 +2017,7 @@ rl.on("line", (line) => {
     ])
   })
 
-  test("Antigravity /connect registers oauth, key, external, and env (GEMINI_API_KEY)", async () => {
+  test("Antigravity /connect registers oauth, key, and external without ambient env", async () => {
     const dir = scratchDir("acp-v2-14-agy-connect-")
     const storage = hostStorage()
     const osEnv = resolveCrossOsEnv({ platform: "linux", arch: "x64", homedir: dir, env: { PATH: process.env.PATH ?? "" } })
@@ -2067,8 +2078,8 @@ rl.on("line", (line) => {
     activeCleanups.push(() => bridge.dispose())
 
     const agyMethods = registeredMethods.filter((m) => m.integrationID === "antigravity")
-    expect(agyMethods.map((m) => m.type).sort()).toEqual(["env", "external", "key", "oauth"])
-    expect(agyMethods.find((m) => m.type === "env")?.names).toEqual(["GEMINI_API_KEY"])
+    expect(agyMethods.map((m) => m.type).sort()).toEqual(["external", "key", "oauth"])
+    expect(agyMethods.find((m) => m.type === "env")).toBeUndefined()
   })
 })
 

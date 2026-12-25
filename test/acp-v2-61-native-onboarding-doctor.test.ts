@@ -389,7 +389,7 @@ describe("ACP-V2-61: native build-agent onboarding skill, hmoc_steward_doctor to
     expect(host.synthetics).toHaveLength(1)
     const synthetic = host.synthetics[0]!
     expect(synthetic.sessionID).toBe("ses_doctor_1")
-    expect(synthetic.description).toMatch(/^ACP Doctor: 5 harnesses \(1 ready, 0 missing, 0 conflicts\)/)
+    expect(synthetic.description).toMatch(/^ACP Doctor: 5 harnesses \(1 ready, 4 degraded, 0 unavailable; 0 conflicts\)/)
     expect((synthetic.description ?? "").length).toBeLessThanOrEqual(160)
     expect(synthetic.description).not.toContain("npx hmoc-steward-acp")
     expect(synthetic.description).toContain("node bin/hmoc-steward-acp.mjs --diagnostics (from checkout)")
@@ -447,7 +447,7 @@ describe("ACP-V2-61: native build-agent onboarding skill, hmoc_steward_doctor to
         delivery: "steer",
       })
       expect(collidedHost.synthetics).toHaveLength(1)
-      expect(collidedHost.synthetics[0]!.description).toContain("0 missing, 1 conflict")
+      expect(collidedHost.synthetics[0]!.description).toContain("0 ready, 0 degraded, 1 unavailable; 1 conflict")
       expect(collidedHost.synthetics[0]!.text).toContain("binary=unchecked")
       expect(collidedHost.synthetics[0]!.text).not.toContain("binary=missing")
       expect(collidedHost.synthetics[0]!.text).not.toContain("(missing)")

@@ -1116,10 +1116,8 @@ describe("MH-25 spawn env + auth boundary", () => {
     }
   })
 
-  test("each spawned harness preserves only its own vendor namespaces; foreign vendor credentials drop", () => {
+  test("subscription-first ambient scrubbing drops vendor credentials and cloud-billing switches across all dialects while preserving non-secret runtime vars and explicit composeSpawnEnv", () => {
     const ambient = {
-      // Every vendor's secret-named launch env, planted at once — the
-      // classifier must keep only the spawned dialect's own set.
       DEVIN_TOKEN: testToken("mh25-devin", "-token"),
       DEVIN_API_KEY: testToken("mh25-devin", "-key"),
       DEVIN_MODEL: "swe-2",
@@ -1133,61 +1131,22 @@ describe("MH-25 spawn env + auth boundary", () => {
       WINDSURF_API_KEY: testToken("mh25-windsurf", "-key"),
       CODEIUM_API_KEY: testToken("mh25-codeium", "-key"),
       ANTIGRAVITY_TOKEN: testToken("mh25-agy", "-token"),
-      // Exact drops still win over a preserve match, and the plugin's own
-      // bridge namespace survives every spawned dialect.
       GCP_SERVICE_KEY: "mh25-gcp-sa-inline",
       GOOGLE_SA_KEY: "mh25-google-sa-inline",
       DEVIN_CLOUD: "mh25-cloud-sentinel",
       ND_HOST_API: "http://127.0.0.1:4096",
-      // Accepted name-bound limitations: credential-FILE pointers stay —
-      // they are operational paths the vendor's own tooling may need.
       KUBECONFIG: "mh25-kubeconfig",
       AWS_SHARED_CREDENTIALS_FILE: "mh25-aws-creds-file",
-      // Public-identifier `*_API_KEY`s drop with the convention family —
-      // the child is a foreign vendor binary, so least privilege errs to
-      // non-disclosure; publishable non-`_API_KEY` names still pass.
       FIREBASE_API_KEY: testToken("mh25-firebase", "-public-id"),
       NEXT_PUBLIC_API_KEY: testToken("mh25-next", "-public-id"),
       STRIPE_PUBLISHABLE_KEY: "mh25-publishable",
       PATH: process.env.PATH ?? "",
       HOME: process.env.HOME ?? "",
     }
-    const devinEnv = scrubSpawnEnv(ambient, devinDialect)
-    for (const key of [
-      "GEMINI_API_KEY",
-      "GOOGLE_API_KEY",
-      "GOOGLE_APPLICATION_CREDENTIALS",
-      "GOOGLE_OAUTH_CLIENT_SECRET",
-      "GCP_TOKEN",
-      "GCLOUD_TOKEN",
-      "AGY_ADC_AUTH",
-      "CODEIUM_API_KEY",
-      "ANTIGRAVITY_TOKEN",
-      "DEVIN_CLOUD",
-      "FIREBASE_API_KEY",
-      "NEXT_PUBLIC_API_KEY",
-    ]) {
-      expect(devinEnv[key]).toBeUndefined()
-    }
-    for (const key of ["DEVIN_TOKEN", "DEVIN_API_KEY", "WINDSURF_API_KEY", "DEVIN_MODEL", "ND_HOST_API", "KUBECONFIG", "AWS_SHARED_CREDENTIALS_FILE", "STRIPE_PUBLISHABLE_KEY", "PATH", "HOME"]) {
-      expect(devinEnv[key]).toBe(ambient[key as keyof typeof ambient])
-    }
-
-    const agyEnv = scrubSpawnEnv(ambient, antigravityDialect)
-    for (const key of [
+    const scrubbedSecrets = [
       "DEVIN_TOKEN",
       "DEVIN_API_KEY",
       "WINDSURF_API_KEY",
-      "CODEIUM_API_KEY",
-      "DEVIN_CLOUD",
-      "GCP_SERVICE_KEY",
-      "GOOGLE_SA_KEY",
-      "FIREBASE_API_KEY",
-      "NEXT_PUBLIC_API_KEY",
-    ]) {
-      expect(agyEnv[key]).toBeUndefined()
-    }
-    for (const key of [
       "GEMINI_API_KEY",
       "GOOGLE_API_KEY",
       "GOOGLE_APPLICATION_CREDENTIALS",
@@ -1195,32 +1154,33 @@ describe("MH-25 spawn env + auth boundary", () => {
       "GCP_TOKEN",
       "GCLOUD_TOKEN",
       "AGY_ADC_AUTH",
+      "CODEIUM_API_KEY",
       "ANTIGRAVITY_TOKEN",
-      "ND_HOST_API",
-      "PATH",
-      "HOME",
-    ]) {
-      expect(agyEnv[key]).toBe(ambient[key as keyof typeof ambient])
+      "GCP_SERVICE_KEY",
+      "GOOGLE_SA_KEY",
+      "DEVIN_CLOUD",
+      "AWS_SHARED_CREDENTIALS_FILE",
+      "FIREBASE_API_KEY",
+      "NEXT_PUBLIC_API_KEY",
+    ] as const
+    for (const dialect of [devinDialect, antigravityDialect, standardDialect]) {
+      const scrubbed = scrubSpawnEnv(ambient, dialect)
+      for (const key of scrubbedSecrets) {
+        expect(scrubbed[key]).toBeUndefined()
+      }
+      for (const key of ["DEVIN_MODEL", "ND_HOST_API", "KUBECONFIG", "STRIPE_PUBLISHABLE_KEY", "PATH", "HOME"] as const) {
+        expect(scrubbed[key]).toBe(ambient[key])
+      }
     }
-
-    // An unknown/standard dialect preserves only the shared `ND_*` bridge
-    // env — no vendor namespace survives by default.
-    const stdEnv = scrubSpawnEnv(ambient, standardDialect)
-    for (const key of ["DEVIN_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_ADC_AUTH", "WINDSURF_API_KEY"]) {
-      expect(stdEnv[key]).toBeUndefined()
-    }
-    expect(stdEnv.ND_HOST_API).toBe(ambient.ND_HOST_API)
-    expect(stdEnv.DEVIN_MODEL).toBe(ambient.DEVIN_MODEL)
+    const explicit = composeSpawnEnv(ambient, { DEVIN_API_KEY: testToken("explicit", "-devin") }, devinDialect)
+    expect(explicit.DEVIN_API_KEY).toBe("explicit-devin")
+    expect(explicit.GEMINI_API_KEY).toBeUndefined()
   })
 
-  test("the preserve set is the dialect's declared envPreserve, not a shared vendor map (MH-33)", () => {
-    // A synthetic dialect declares its own contract namespaces — distinct
-    // prefixes never seen by the registered vendors — and they survive the
-    // scrub while every foreign vendor namespace drops.
+  test("ambient dialect-prefixed secret tokens are scrubbed while non-secret dialect config and explicit vars survive (MH-33 / WF-NPT-08)", () => {
     const fixtureDialect: WireDialect = {
       id: "fixture-harness",
       displayName: "Fixture",
-      envPreserve: /^(?:FIXTURE_|ACME_)/i,
     }
     const env = scrubSpawnEnv(
       {
@@ -1233,12 +1193,19 @@ describe("MH-25 spawn env + auth boundary", () => {
       },
       fixtureDialect,
     )
-    expect(env.FIXTURE_TOKEN).toBe("fixture-token")
+    expect(env.FIXTURE_TOKEN).toBeUndefined()
     expect(env.ACME_ENDPOINT).toBe("fixture-endpoint")
     expect(env.DEVIN_TOKEN).toBeUndefined()
     expect(env.GEMINI_API_KEY).toBeUndefined()
     expect(env.ND_HOST_API).toBe("http://127.0.0.1:4096")
     expect(env.PATH).toBe("/usr/bin")
+
+    const explicit = composeSpawnEnv(
+      { FIXTURE_TOKEN: testToken("ambient", "-token"), PATH: "/usr/bin" },
+      { FIXTURE_TOKEN: testToken("explicit", "-token") },
+      fixtureDialect,
+    )
+    expect(explicit.FIXTURE_TOKEN).toBe("explicit-token")
   })
 
   test("known secret surfaces are scrubbed once at the final child env boundary", async () => {
@@ -1310,6 +1277,7 @@ describe("MH-25 spawn env + auth boundary", () => {
       "GEMINI_API_KEY",
       "GOOGLE_APPLICATION_CREDENTIALS",
       "AGY_ADC_AUTH",
+      "DEVIN_TOKEN",
     ]) {
       expect(env[key]).toBeUndefined()
     }
@@ -1317,7 +1285,6 @@ describe("MH-25 spawn env + auth boundary", () => {
     expect(env.HOME).toBe(process.env.HOME)
     expect(env.MH25_WORKSPACE_VAR).toBe("mh25-workspace-preserved")
     expect(env.MH25_CALLER_VAR).toBe("mh25-caller-preserved")
-    expect(env.DEVIN_TOKEN).toBe("mh25-devin-preserved")
     expect(env.ND_HOST_API).toBe("mh25-nd-preserved")
     expect(env.DEVIN_MODEL).toBe("swe-2")
   })
@@ -1337,7 +1304,7 @@ describe("MH-25 spawn env + auth boundary", () => {
     )).toEqual({ PATH: "C:\\host", PATHEXT: ".EXE", WINDSURF_API_KEY: testToken("fake-", "own") })
   })
 
-  test("an antigravity spawn keeps its own vendor contract env and drops Devin credential env", async () => {
+  test("an antigravity spawn keeps non-secret runtime env and drops ambient credentials", async () => {
     const dir = mkdtempSync(join(tmpdir(), "acp-mh25-env-agy-"))
     dirs.push(dir)
     const capture = join(dir, "env.ndjson")
@@ -1360,13 +1327,19 @@ describe("MH-25 spawn env + auth boundary", () => {
     })
     clients.push(acp)
     const env = readCapturedEnv(capture)
-    for (const key of ["DEVIN_TOKEN", "DEVIN_API_KEY", "WINDSURF_API_KEY", "OPENAI_API_KEY", "GCP_SERVICE_KEY"]) {
+    for (const key of [
+      "DEVIN_TOKEN",
+      "DEVIN_API_KEY",
+      "WINDSURF_API_KEY",
+      "OPENAI_API_KEY",
+      "GCP_SERVICE_KEY",
+      "GEMINI_API_KEY",
+      "GOOGLE_APPLICATION_CREDENTIALS",
+      "AGY_ADC_AUTH",
+    ]) {
       expect(env[key]).toBeUndefined()
     }
-    expect(env.GEMINI_API_KEY).toBe("mh25-gemini-preserved")
     expect(env.GEMINI_HOME).toBe(join(dir, "gemini-home"))
-    expect(env.GOOGLE_APPLICATION_CREDENTIALS).toBe("mh25-gac-preserved")
-    expect(env.AGY_ADC_AUTH).toBe("mh25-adc-preserved")
     expect(env.ND_HOST_API).toBe("mh25-nd-preserved")
     expect(env.PATH).toBe(process.env.PATH)
   })

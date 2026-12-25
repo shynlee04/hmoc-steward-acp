@@ -27,6 +27,7 @@ import {
   type DoctorAuthStatus, type DoctorHarnessReport, type DoctorReport,
 } from "./doctor-report"
 import { hasLiveCatalogAuth } from "./provider-rpc"
+import { resolveProviderBillingMode } from "./provider-rpc-summary"
 
 type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
 type Disposable = { dispose(): Promise<void> }
@@ -238,23 +239,43 @@ export const registerOnboardingSurfaces = async (ctx: PluginContext, deps: Onboa
               accountId: "default",
             })
           : false
+      const activeAccountId =
+        resolveActiveAuthAccountId(authDoc) ??
+        authDoc?.activeAccountId ??
+        (authDoc?.accounts?.length === 1 ? authDoc.accounts[0]?.accountId : undefined)
+      const activeAccount =
+        activeAccountId === undefined
+          ? undefined
+          : (authDoc?.accounts ?? []).find((e) => e.accountId === activeAccountId)
+      const activeAccountBroken =
+        activeAccount !== undefined &&
+        (activeAccount.authStatus === "pending-login" || activeAccount.authStatus === "auth-failed")
       const authStatus: DoctorAuthStatus =
-        authDoc?.state === "signed-in" || catalogAuthenticated
+        (authDoc?.state === "signed-in" && !activeAccountBroken) || catalogAuthenticated
           ? "signed-in"
-          : authDoc?.state === "signed-out"
+          : authDoc?.state === "signed-out" || activeAccountBroken
             ? "signed-out"
             : "unknown"
-      const activeAccountId = authDoc?.state === "signed-in" ? resolveActiveAuthAccountId(authDoc) : undefined
-      const activeAccount = activeAccountId === undefined ? undefined : (authDoc?.accounts ?? []).find((e) => e.accountId === activeAccountId)
       const activeAccountLabel =
         activeAccount === undefined
           ? null
           : redactDiagnosticText(
               activeAccount.authStatus === "pending-login" || activeAccount.authStatus === "auth-failed"
                 ? `${activeAccount.label} (${activeAccount.authStatus})`
-                : activeAccount.label,
+                : authDoc?.state === "signed-out"
+                  ? `${activeAccount.label} (signed-out)`
+                  : activeAccount.label,
               redactOpts,
             )
+      const envViews = await deps.settingsStore.listEnvViews(deps.activeScope, profile.id).catch(() => [])
+      const billingMode = await resolveProviderBillingMode({
+        profile,
+        authDoc,
+        catalogAuthenticated,
+        settingsStore: deps.settingsStore,
+        envViews,
+        platform: deps.osEnv.platform,
+      })
       const isManagedProfile = profile.launch.managedInstall !== undefined || profile.launch.managedInstallFor !== undefined
       const isManagedSelection = rawPath !== null && provenance?.source === "managed"
       const declaredVersion = isManagedProfile && !isManagedSelection
@@ -273,20 +294,33 @@ export const registerOnboardingSurfaces = async (ctx: PluginContext, deps: Onboa
       if (collided) conflicts.push({ kind: "provider-collision", harness: profile.id, provider: profile.provider, owner: collidedOwner })
       if (authStatus === "signed-out") conflicts.push({ kind: "signed-out", harness: profile.id })
       const uiDescriptor = harnessUiDescriptor(profile.id)
+      const versionPosture =
+        collided && rawPath === null
+          ? "unknown"
+          : classifyVersionPosture(rawPath, detectedVersion, declaredVersion ?? testedBaseline)
       harnessReports.push({
         harnessId: profile.id, providerId: profile.provider,
         displayName: profile.copy.providerName.trim() || profile.dialect.displayName,
         enabled, collided,
         binaryPath: rawPath === null ? null : redactDiagnosticText(rawPath, redactOpts),
         detectedVersion, declaredVersion,
-        versionPosture:
-          collided && rawPath === null
-            ? "unknown"
-            : classifyVersionPosture(rawPath, detectedVersion, declaredVersion ?? testedBaseline),
+        versionPosture,
         authStatus,
+        billingMode,
         activeAccountLabel,
         configSources: detail.sources,
-        nextSafeCommand: nextSafeCommandFor({ profile, binaryPath: rawPath, authStatus, collided, enabled, runtimeVariant, platform: deps.osEnv.platform, arch: deps.osEnv.arch }),
+        nextSafeCommand: nextSafeCommandFor({
+          profile,
+          binaryPath: rawPath,
+          authStatus,
+          collided,
+          enabled,
+          runtimeVariant,
+          platform: deps.osEnv.platform,
+          arch: deps.osEnv.arch,
+          versionPosture,
+          declaredVersion: declaredVersion ?? testedBaseline,
+        }),
         ...(uiDescriptor.doctorProviderNote === undefined ? {} : { googleAiPlanNote: uiDescriptor.doctorProviderNote }),
         ...(uiDescriptor.doctorProviderNoteHeading === undefined ? {} : { doctorProviderNoteHeading: uiDescriptor.doctorProviderNoteHeading }),
       })

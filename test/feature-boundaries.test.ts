@@ -75,6 +75,7 @@ const CORE = new Set([
   "src/core/catalog-evidence.ts",
   "src/core/catalog-metadata.ts",
   "src/core/catalog-scope.ts",
+  "src/core/catalog-types.ts",
   "src/core/conflict-diagnostics.mjs",
   "src/core/config-precedence.ts",
   "src/core/detached-subagent-watcher.ts",
@@ -98,6 +99,7 @@ const CORE = new Set([
   "src/core/permission-coverage.ts",
   "src/core/permission-mcp.ts",
   "src/core/permission-narrowing.ts",
+  "src/core/permission-patch.ts",
   "src/core/permission-policy.ts",
   "src/core/plugin-id-migration.ts",
   "src/core/qualification-receipt.ts",
@@ -108,20 +110,16 @@ const CORE = new Set([
   "src/core/turn-authority.ts",
 ])
 
-// Owner-approved Phase 2 exception set: these two core leaves predate the
-// protocol tier and still bind v1 wire shapes. No new file may join this set.
-// (`src/core/native-binding.ts` graduated out in ACP-V2-48.)
-const GRANDFATHER_LEAVES = new Set([
-  "src/core/catalog-evidence.ts",
-  "src/core/discovery.ts",
-])
+// All src/core leaves have graduated off v1 wire imports (Phase 0B / Candidate 3).
+// Zero exceptions remain; any new v1-wire import in src/core fails closed.
+const GRANDFATHER_LEAVES = new Set<string>([])
 
 // Frozen identity pin of the grandfathered core v1-wire exceptions so edits
 // to GRANDFATHER_LEAVES cannot mask additions, equal-count substitutions, or
 // removals without explicitly narrowing this pin too.
 const FROZEN_CORE_V1_WIRE_EXCEPTIONS_PIN = {
-  count: 2,
-  sha256: "39b101b0432addd1b3e74a4484d3b2e0991bb2883bbece84a7ca4e7120bcca3a",
+  count: 0,
+  sha256: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
 } as const
 
 const PHASE2_V1_WIRE_TARGETS = new Set([

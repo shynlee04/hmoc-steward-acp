@@ -14,6 +14,7 @@ import { QUARANTINED_HARNESS_METADATA, REGISTERED_PROFILES } from "../harness-pr
 import { sanitizeUrlsInText } from "../opencode/native-observation-format"
 import { PLUGIN_ID } from "../process-ownership"
 import { asPlainRecord, isPlainRecord } from "../protocol/plain-record"
+import { standardDialect, type ForeignToolFacts, type WireDialect } from "../wire-dialect-core"
 
 type PluginContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
 type HookMessage = SessionContext["messages"][number]
@@ -31,6 +32,18 @@ const CARRIER_PROVIDERS: ReadonlySet<string> = new Set(
     ...(profile.historicalProviders ?? []),
   ]),
 )
+
+const CARRIER_DIALECT_BY_PROVIDER: ReadonlyMap<string, WireDialect> = new Map(
+  REGISTERED_PROFILES.flatMap((profile) => [
+    [profile.provider, profile.dialect] as const,
+    ...(profile.historicalProviders ?? []).map((provider) => [provider, profile.dialect] as const),
+  ]),
+)
+
+const REPLAY_SUMMARY_DIALECTS: readonly WireDialect[] = [
+  standardDialect,
+  ...REGISTERED_PROFILES.map((profile) => profile.dialect),
+]
 
 type ToolPart = Extract<HookPart, { readonly type: "tool-call" | "tool-result" }>
 
@@ -76,18 +89,50 @@ const collapseInline = (raw: string, maxChars: number, redactOpts: DiagnosticRed
   return `${scrubbed.slice(0, maxChars - 1)}…`
 }
 
-const summarizeToolInput = (input: unknown, redactOpts: DiagnosticRedactionOptions): string | undefined => {
+const dialectForPart = (part: ToolPart): WireDialect | undefined => {
+  const metadata = part.providerMetadata
+  if (metadata === null || typeof metadata !== "object") return undefined
+  for (const key of Object.keys(metadata)) {
+    const dialect = CARRIER_DIALECT_BY_PROVIDER.get(key)
+    if (dialect !== undefined) return dialect
+  }
+  return undefined
+}
+
+const targetFromFacts = (facts: ForeignToolFacts | undefined): string | undefined =>
+  facts === undefined
+    ? undefined
+    : (facts.path ??
+      facts.command ??
+      facts.pattern ??
+      facts.query ??
+      facts.url ??
+      facts.observationTarget ??
+      facts.options?.description ??
+      facts.options?.id)
+
+const summarizeToolInput = (
+  name: string,
+  input: unknown,
+  dialect: WireDialect | undefined,
+  redactOpts: DiagnosticRedactionOptions,
+): string | undefined => {
   if (typeof input === "string") {
     const clean = collapseInline(input, MAX_TOOL_TARGET_CHARS, redactOpts)
     return clean === "" ? undefined : clean
   }
   const rec = asPlainRecord(input)
   if (rec === undefined) return undefined
-  for (const key of ["path", "file_path", "AbsolutePath", "TargetFile", "command", "CommandLine", "pattern", "Query", "url", "Url", "description", "target", "id"] as const) {
-    const value = rec[key]
-    if (typeof value === "string" && value.trim() !== "") {
-      return collapseInline(value, MAX_TOOL_TARGET_CHARS, redactOpts)
+  const dialects = dialect === undefined ? REPLAY_SUMMARY_DIALECTS : [dialect, standardDialect]
+  for (const candidate of dialects) {
+    const target = targetFromFacts(candidate.toolFacts?.({ name, rawInput: rec }))
+    if (target !== undefined && target.trim() !== "") {
+      return collapseInline(target, MAX_TOOL_TARGET_CHARS, redactOpts)
     }
+  }
+  const fallbackTarget = rec["target"]
+  if (typeof fallbackTarget === "string" && fallbackTarget.trim() !== "") {
+    return collapseInline(fallbackTarget, MAX_TOOL_TARGET_CHARS, redactOpts)
   }
   try {
     const json = JSON.stringify(redactDiagnosticValue(rec, redactOpts))
@@ -172,7 +217,7 @@ const summarizeStrippedTools = (stripped: readonly ToolPart[]): string | undefin
       entry.name = name
     }
     if (part.type === "tool-call") {
-      const target = summarizeToolInput(Reflect.get(part, "input"), redactOpts)
+      const target = summarizeToolInput(entry.name, Reflect.get(part, "input"), dialectForPart(part), redactOpts)
       if (target !== undefined) entry.target = target
     } else {
       const outcome = summarizeToolResult(Reflect.get(part, "result"), redactOpts)

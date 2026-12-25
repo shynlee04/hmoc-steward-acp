@@ -1089,19 +1089,21 @@ describe("ACP-V2-29 A-4, A-5, A-6 & A-7: Copy-Command env+args, per-harness auth
     expect(devinStart.copyCommand).not.toContain("--process-model")
   })
 
-  test("A-5 & A-6: Devin WINDSURF_API_KEY + --process-model in-process, Antigravity isolated settings.json + agy acp --login, Copilot login/logout, Cursor dual keys, Claude label", async () => {
+  test("A-5 & A-6: Devin WINDSURF_API_KEY + --process-model in-process, Antigravity isolated settings.json + agy acp --login, Copilot login/logout, Cursor binary-aware single key, Claude label", async () => {
     // Devin
     expect(devinProfile.accountIsolation?.canonicalEnvVar).toBe("WINDSURF_API_KEY")
     expect(devinProfile.accountIsolation?.envVars).toEqual(["WINDSURF_API_KEY", "DEVIN_API_KEY"])
     expect(canonicalApiKeyVar(devinProfile)).toBe("WINDSURF_API_KEY")
     const scrubbedDevin = scrubSpawnEnv({
       PATH: "/usr/bin",
+      DEVIN_MODEL: "swe-2",
       WINDSURF_API_KEY: testToken("ws", "-secret"),
       DEVIN_API_KEY: testToken("dv", "-secret"),
       OPENAI_API_KEY: testToken("should", "-strip"),
     }, devinDialect)
-    expect(scrubbedDevin.WINDSURF_API_KEY).toBe("ws-secret")
-    expect(scrubbedDevin.DEVIN_API_KEY).toBe("dv-secret")
+    expect(scrubbedDevin.DEVIN_MODEL).toBe("swe-2")
+    expect(scrubbedDevin.WINDSURF_API_KEY).toBeUndefined()
+    expect(scrubbedDevin.DEVIN_API_KEY).toBeUndefined()
     expect(scrubbedDevin.OPENAI_API_KEY).toBeUndefined()
     const devinMount = resolveIsolatedAccountMount({ harnessId: "devin", accountDir: "/tmp/devin-acct-1", platform: "darwin" })
     expect(devinMount.ok).toBe(true)
@@ -1165,7 +1167,7 @@ describe("ACP-V2-29 A-4, A-5, A-6 & A-7: Copy-Command env+args, per-harness auth
     ])
     expect(githubCopilotProfile.copy.signOut).toBe("copilot logout")
 
-    // Cursor API-key preserves BOTH CURSOR_API_KEY and XAI_API_KEY
+    // Cursor API-key resolves binary-aware single key (grok -> XAI_API_KEY, cursor-agent -> CURSOR_API_KEY)
     const cursorKeyStart = await oauth.start({
       harnessId: "cursor",
       methodId: "api-key",
@@ -1173,19 +1175,25 @@ describe("ACP-V2-29 A-4, A-5, A-6 & A-7: Copy-Command env+args, per-harness auth
       label: "Cursor Key",
     })
     const cursorAcctId = cursorKeyStart.account!.accountId
+    let activeCursorBin = "/usr/local/bin/grok"
     const cache = createAccountLaunchCache({
       profiles: [cursorProfile],
       osEnv,
       settingsStore,
       accountsRootFor: (h) => oauth.accountsRootFor(h),
-      baseLaunchFor: () => ({ optionBin: "/usr/local/bin/cursor-agent" }),
-      effectiveBinaryFor: () => "agy",
+      baseLaunchFor: () => ({ optionBin: activeCursorBin }),
+      effectiveBinaryFor: () => activeCursorBin,
       resolvedConnectEnv: () => undefined,
     })
     await cache.syncFromAuthState("cursor", await readAuthState(storage, "cursor"))
-    const cursorEnv = cache.extraEnvFor("cursor", cursorAcctId)
-    expect(cursorEnv.CURSOR_API_KEY).toBe("cur-xai-secret")
-    expect(cursorEnv.XAI_API_KEY).toBe("cur-xai-secret")
+    const grokEnv = cache.extraEnvFor("cursor", cursorAcctId)
+    expect(grokEnv.CURSOR_API_KEY).toBeUndefined()
+    expect(grokEnv.XAI_API_KEY).toBe("cur-xai-secret")
+
+    activeCursorBin = "/usr/local/bin/cursor-agent"
+    const cursorAgentEnv = cache.extraEnvFor("cursor", cursorAcctId)
+    expect(cursorAgentEnv.CURSOR_API_KEY).toBe("cur-xai-secret")
+    expect(cursorAgentEnv.XAI_API_KEY).toBeUndefined()
 
     // Claude-ACP external method label names `claude auth login`, not `claude-agent-acp`
     const mock = createMockIntegration()

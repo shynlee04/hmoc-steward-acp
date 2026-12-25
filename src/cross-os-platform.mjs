@@ -870,10 +870,17 @@ const RESERVED_HARNESS_ENV = new Set([
 export const isReservedHarnessEnvKey = (key) => {
   const upper = key.toUpperCase()
   return RESERVED_HARNESS_ENV.has(upper) || /_DEPLOY_KEY$/i.test(key) || /^NPM_.*_KEY$/i.test(key) ||
+    /^NPM_CONFIG_/i.test(key) ||
     upper.startsWith("LD_") || upper.startsWith("DYLD_") || upper.startsWith("PYTHON")
 }
 export const mergeExplicitHarnessEnv = (base, override = undefined, platform = process.platform) => {
   if (override === undefined) return { ...base }
   const safe = Object.fromEntries(Object.entries(override).filter(([k, v]) => typeof k === "string" && k !== "" && k !== "__proto__" && k !== "constructor" && k !== "prototype" && !k.includes("=") && !/[\0\p{Cc}]/u.test(k) && !isReservedHarnessEnvKey(k) && typeof v === "string"))
   return mergePlatformEnv(base, safe, platform)
+}
+
+export const windowsAppDataEnv = (accountDir, platform = process.platform) => {
+  if (!isWindowsPlatform(platform)) return {}
+  const p = pathFor(platform)
+  return { APPDATA: p.join(accountDir, "appdata"), LOCALAPPDATA: p.join(accountDir, "localappdata") }
 }

@@ -243,6 +243,7 @@ describe("ACP-V2-44: skill/file toolRole and search_web permission normalization
       permissionPrefix: "antigravity-",
       cwd: TEST_CWD,
       env: POSIX_ENV,
+      spellings: antigravityDialect.permissionSpellings,
     })
     expect(normalized).toMatchObject({ kind: "normalized", action: "websearch", resources: ["docs"] })
   })

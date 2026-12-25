@@ -395,6 +395,8 @@ export function buildRedactedDiagnosticsReport(input, redactOptions) {
       ...(typeof input.configPath === "string" && input.configPath !== "" ? { targetConfig: input.configPath } : {}),
       ...(input.configError === undefined ? {} : { configError: input.configError }),
       ...(input.invalidClaims === undefined || input.invalidClaims.length === 0 ? {} : { invalidClaims: input.invalidClaims }),
+      ...(input.runtimeVariantConflicts === undefined || input.runtimeVariantConflicts.length === 0 ? {} : { runtimeVariantConflicts: input.runtimeVariantConflicts }),
+      ...(input.missingLocalSpecs === undefined || input.missingLocalSpecs.length === 0 ? {} : { missingLocalSpecs: input.missingLocalSpecs }),
       trueConflicts,
       recoverableStates,
       ...(trueConflicts.length > 0 ? { issueUrl: trueConflicts[0].issueUrl } : {}),
@@ -429,6 +431,11 @@ export function formatRedactedDiagnosticsMarkdown(report, redactOptions) {
       `- **${h.id}:** path=${h.path ?? "null"} detected=${h.detected ?? "null"} (${h.detectedDetail ?? "unknown"}) declared=${h.declared ?? "null"} verdict=${h.verdict ?? "unverified"}${dis}`,
     )
   }
+  const cfgWarnings = [
+    ...(Array.isArray(report.runtimeVariantConflicts) ? report.runtimeVariantConflicts.map((id) => `- **runtimeVariant conflict (${id}):** multiple plugin entries disagree; set one of "cli" or "language-server".`) : []),
+    ...(Array.isArray(report.missingLocalSpecs) ? report.missingLocalSpecs.map((s) => `- **missing local plugin path spec:** ${s}`) : []),
+  ]
+  if (cfgWarnings.length > 0) lines.push("", "## Configuration Warnings", "", ...cfgWarnings)
   if (Array.isArray(report.trueConflicts) && report.trueConflicts.length > 0) {
     lines.push("", "## True Compatibility Conflicts", "")
     for (const c of report.trueConflicts) {

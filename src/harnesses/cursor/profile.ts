@@ -4,7 +4,7 @@ import type {
   HarnessSignOutSpec,
 } from "../../core/harness-bundle"
 import { permissionModesFor } from "../../core/harness-permission-config"
-import { isWindowsPlatform, pathFor } from "../../cross-os-platform"
+import { pathFor, windowsAppDataEnv } from "../../cross-os-platform"
 import {
   DEFAULT_HARNESS_OUTPUT_LIMIT,
   type BuiltinHarnessProfileDeclarationFor,
@@ -27,9 +27,6 @@ export const CURSOR_AUTH_MOUNT: AuthMountDescriptor = Object.freeze({
   classifyBinaryVariant: () => "vendor-cli",
   resolveMount: ({ accountDir, platform }) => {
     const p = pathFor(platform)
-    const winEnv: Readonly<Record<string, string>> = isWindowsPlatform(platform)
-      ? { APPDATA: p.join(accountDir, "appdata"), LOCALAPPDATA: p.join(accountDir, "localappdata") }
-      : {}
     return {
       ok: true,
       env: {
@@ -37,7 +34,7 @@ export const CURSOR_AUTH_MOUNT: AuthMountDescriptor = Object.freeze({
         GROK_HOME: accountDir,
         XDG_CONFIG_HOME: p.join(accountDir, "config"),
         XDG_DATA_HOME: p.join(accountDir, "data"),
-        ...winEnv,
+        ...windowsAppDataEnv(accountDir, platform),
       },
       extraArgs: [],
     }
@@ -131,7 +128,10 @@ export const cursorProfile: HarnessProfile & {
   accountIsolation: {
     canonicalEnvVar: "XAI_API_KEY",
     envVars: ["CURSOR_API_KEY", "XAI_API_KEY"],
-    populateEnvVars: ["CURSOR_API_KEY", "XAI_API_KEY"],
+    resolveApiKeyEnvVar: ({ resolvedBin, platform }) => {
+      if (resolvedBin !== undefined && isUnifiedGrokBuildPath(resolvedBin, platform)) return "XAI_API_KEY"
+      return "CURSOR_API_KEY"
+    },
     signInLabel: resolution.signInLabel ?? "grok login / cursor-agent login",
     mountLayout: CURSOR_AUTH_MOUNT,
   },

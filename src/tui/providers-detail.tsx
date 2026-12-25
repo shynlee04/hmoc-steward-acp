@@ -9,6 +9,7 @@ import {
   accountOwnershipLabel,
   authStatusLabel as formatAuthStatusLabel,
   authStatusTone,
+  formatBillingModeLabel,
   formatBridgeModeLabel,
 } from "../protocol/provider-ui-format"
 import type { PendingTuiAuth } from "./providers-state"
@@ -80,7 +81,16 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
           <span style={{ fg: baseColor() }}>{signInMethodTitleFor(p())}</span>
           {" · "}
           <span style={{ fg: statusColor() }}>{authStatusLabel(p())}</span>
+          <Show when={p().billingMode !== undefined}>
+            {" · Billing: "}
+            <span style={{ fg: baseColor() }}>{formatBillingModeLabel(p().billingMode!)}</span>
+          </Show>
         </text>
+        <Show when={p().signInGuidance !== undefined && p().signInGuidance !== ""}>
+          <text fg={mutedColor()}>
+            {p().signInGuidance}
+          </text>
+        </Show>
         <Show when={p().accounts.length > 0}>
           <text fg={mutedColor()}>
             {"Accounts: "}
@@ -118,6 +128,9 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
                 ? `opencode.json (${p().declarativeBinaryPath})`
                 : `auto (${p().detectedBinaryPath ?? "not detected"})`)}
           </span>
+          <Show when={p().acpBinarySource !== undefined && p().acpBinarySource !== null && p().acpBinarySource !== ""}>
+            {` [${p().acpBinarySource}]`}
+          </Show>
         </text>
         <text fg={mutedColor()}>
           {"Subagent access [i]: "}

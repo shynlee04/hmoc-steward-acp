@@ -559,16 +559,20 @@ describe("ACP-V2-68 live zero-prompt handshake conformance gate", () => {
       NODE_AUTH_TOKEN: testToken("syn", "thetic"),
       DEVIN_CLOUD: testToken("syn", "thetic"),
       ANTHROPIC_API_KEY: testToken("syn", "thetic"),
-      ND_BRIDGE_TOKEN: testToken("bridge", "-keep"),
-      DEVIN_TOKEN: testToken("devin", "-keep"),
+      ND_BRIDGE_TOKEN: testToken("bridge", "-drop"),
+      DEVIN_TOKEN: testToken("devin", "-drop"),
+      ND_HOST_API: "http://127.0.0.1:4096",
+      DEVIN_BIN: "/opt/bin/devin",
     })
     expect(launchEnv["PATH"]).toBe("/usr/bin:/bin")
     expect(launchEnv["NPM_TOKEN"]).toBeUndefined()
     expect(launchEnv["NODE_AUTH_TOKEN"]).toBeUndefined()
     expect(launchEnv["DEVIN_CLOUD"]).toBeUndefined()
     expect(launchEnv["ANTHROPIC_API_KEY"]).toBeUndefined()
-    expect(launchEnv["ND_BRIDGE_TOKEN"]).toBe(testToken("bridge", "-keep"))
-    expect(launchEnv["DEVIN_TOKEN"]).toBe(testToken("devin", "-keep"))
+    expect(launchEnv["ND_BRIDGE_TOKEN"]).toBeUndefined()
+    expect(launchEnv["DEVIN_TOKEN"]).toBeUndefined()
+    expect(launchEnv["ND_HOST_API"]).toBe("http://127.0.0.1:4096")
+    expect(launchEnv["DEVIN_BIN"]).toBe("/opt/bin/devin")
     expect(liveSpawnOptions("/workspace/sample", launchEnv, "darwin")).toEqual({
       cwd: "/workspace/sample",
       env: launchEnv,

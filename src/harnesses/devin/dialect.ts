@@ -5,6 +5,7 @@ import {
   asString,
   decodeTokenUsage,
   parseToolCallFor,
+  permissionSpellingsOf,
   STANDARD_SPELLINGS,
   toolFactsFor,
   type AgentStopped,
@@ -30,17 +31,6 @@ import {
   nonBlankString,
 } from "../../wire-dialect-output"
 
-const DEVIN_SPELLINGS: FactSpellings = {
-  ...STANDARD_SPELLINGS,
-  command: [...STANDARD_SPELLINGS.command, "cmd"],
-  path: [...STANDARD_SPELLINGS.path, "notebook_path", "directory"],
-  include: ["include", "glob_pattern"],
-  caseInsensitive: ["case_insensitive"],
-  limit: ["limit", "max_results"],
-  background: ["background", "run_in_background"],
-  patchText: ["patchText", "patch_text", "PatchText", "raw_patch"],
-}
-
 const DEVIN_CMD_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0080-\u009F]/u
 
 const DEVIN_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
@@ -60,6 +50,20 @@ const DEVIN_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
   skill: "skill",
   run_subagent: "subagent",
 }
+
+const DEVIN_SPELLINGS: FactSpellings = {
+  ...STANDARD_SPELLINGS,
+  command: [...STANDARD_SPELLINGS.command, "cmd"],
+  path: [...STANDARD_SPELLINGS.path, "notebook_path"],
+  include: ["include", "glob_pattern"],
+  caseInsensitive: ["case_insensitive"],
+  limit: ["limit", "max_results"],
+  background: ["background", "run_in_background"],
+  patchText: ["patchText", "patch_text", "PatchText", "raw_patch", "patch"],
+  toolRoles: DEVIN_TOOL_ROLES,
+}
+
+const DEVIN_PERMISSION_SPELLINGS = permissionSpellingsOf(DEVIN_SPELLINGS)
 
 const devinToolFacts = toolFactsFor(DEVIN_SPELLINGS, true)
 const devinParseToolCall = parseToolCallFor(DEVIN_SPELLINGS, true)
@@ -109,21 +113,29 @@ const enrichDevinFacts = (call: ForeignToolCall, base: ForeignToolFacts): Foreig
     const target = firstNonBlank(input, ["resource_uri", "uri"])
     return target === undefined || base.observationTarget !== undefined ? base : { ...base, observationTarget: target }
   }
-  if (call.name === "skill" && base.options?.skill === undefined && base.options?.id === undefined) {
-    if (input.command === "search" || nonBlankString(input.search) !== undefined) {
+  if (call.name === "skill") {
+    if (
+      nonBlankString(input.skill) === undefined &&
+      nonBlankString(input.id) === undefined &&
+      (input.command === "search" || nonBlankString(input.search) !== undefined)
+    ) {
       const kw = asJsonArray(input.keywords)?.filter((item): item is string => typeof item === "string" && item.trim() !== "")
       const searchQuery = nonBlankString(input.search)
       const target = base.path ?? searchQuery ?? (kw !== undefined && kw.length > 0 ? kw.join(", ") : firstNonBlank(input, ["source"]))
-      const { command: _dropSearchCmd, toolRole: _dropSkillRole, ...rest } = base
+      const { command: _dropSearchCmd, toolRole: _dropSkillRole, options: rawOpts, ...rest } = base
+      const { skill: _dropSkillOpt, ...keptOpts } = rawOpts ?? {}
       return {
         ...rest,
+        ...(Object.keys(keptOpts).length === 0 ? {} : { options: keptOpts }),
         ...(target === undefined ? {} : { observationTarget: rest.observationTarget ?? target }),
         ...(searchQuery === undefined ? {} : { query: rest.query ?? searchQuery }),
       }
     }
-    const skillName = firstNonBlank(input, ["name"])
-    if (skillName !== undefined) {
-      return { ...base, toolRole: "skill", options: { ...(base.options ?? {}), id: skillName } }
+    if (base.options?.id === undefined) {
+      const skillName = firstNonBlank(input, ["name"])
+      if (skillName !== undefined) {
+        return { ...base, toolRole: "skill", options: { ...(base.options ?? {}), id: skillName } }
+      }
     }
   }
   if (call.name !== "run_subagent") return base
@@ -242,7 +254,6 @@ const DEVIN_AUTH_RE = /(?:unauthenticated|not logged in|sign[- ]in required|logi
 export const devinDialect: WireDialect = {
   id: "devin",
   displayName: "Devin",
-  envPreserve: /^(?:DEVIN_|WINDSURF_)/i,
   clientCapabilities: () => ({
     meta: { "cognition.ai/subagentSupport": true },
   }),
@@ -309,6 +320,7 @@ export const devinDialect: WireDialect = {
     }
   },
   toolRole: (name) => (Object.hasOwn(DEVIN_TOOL_ROLES, name) ? DEVIN_TOOL_ROLES[name] : undefined),
+  permissionSpellings: DEVIN_PERMISSION_SPELLINGS,
   subagentCardOperands: (name) => (name === "run_subagent" ? "description-only" : undefined),
   toolFacts: (call) => enrichDevinFacts(call, devinToolFacts(call)),
   parseToolCall: (call) => {

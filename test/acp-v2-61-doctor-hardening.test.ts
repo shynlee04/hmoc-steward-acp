@@ -299,7 +299,7 @@ describe("ACP-V2-61 hardening: auth/variant, redaction, Markdown sanitization, u
     })
     expect(findHarnessEntry(report, "antigravity")).toMatchObject({
       authStatus: "signed-out",
-      activeAccountLabel: null,
+      activeAccountLabel: "Pending Work Account (pending-login)",
     })
     expect(findHarnessEntry(report, "claude-acp")).toMatchObject({
       enabled: false,
@@ -769,10 +769,13 @@ describe("ACP-V2-61 hardening: auth/variant, redaction, Markdown sanitization, u
 
     const { host: h3 } = await boot({ directory: projectDir, options: { harnesses: { "claude-acp": { bin: olderBin } } } })
     const out3 = requireRecord((await h3.tools.get("hmoc_steward_doctor")!.execute({}, execCtx)).output, "older output")
-    expect(findHarnessEntry(out3, "claude-acp")).toMatchObject({
+    const olderClaude = findHarnessEntry(out3, "claude-acp")
+    expect(olderClaude).toMatchObject({
       detectedVersion: "0.117.0",
       versionPosture: "older",
     })
+    expect(String(olderClaude["nextSafeCommand"])).toMatch(/update/i)
+    expect(String(olderClaude["nextSafeCommand"])).toContain("0.118.1")
     expect(findHarnessEntry(out3, "devin")).toMatchObject({
       binaryPath: null,
       versionPosture: "missing",
@@ -950,5 +953,190 @@ describe("ACP-V2-61 hardening: auth/variant, redaction, Markdown sanitization, u
       cleanups.push(async () => { for (const d of regs) await d.dispose() })
       await verifySurfaces(host, harness, { report, diag, forbidMd })
     }
+  })
+
+  test("L5 + WF-NPT-08: sole auth-failed account label surfaces honestly, older posture advises upgrade, summary counts sum to total, and billingMode appears in JSON and Markdown", async () => {
+    const root = makeTempDir("acp-v2-61-l5-billing-")
+    const { projectDir } = isolateEnv(root, join(root, "empty-bin"))
+    const execCtx = { sessionID: "ses_l5", signal: new AbortController().signal, agent: "build" }
+
+    const storage = hostStorage()
+    // 1. antigravity: signed-in OAuth -> ready, billingMode "subscription-oauth"
+    storage.map.set("auth-state/antigravity", {
+      v: 1,
+      harness: "antigravity",
+      state: "signed-in",
+      recordedAt: "2026-12-23T00:00:00.000Z",
+      authEpoch: 1,
+      activeAccountId: "acct-oauth",
+      accounts: [
+        {
+          accountId: "acct-oauth",
+          label: "Personal Google",
+          recordedAt: "2026-12-23T00:00:00.000Z",
+          oauthBinaryKind: "agy-cli",
+          authStatus: "verified",
+          ownership: { kind: "steward-local" },
+        },
+      ],
+    })
+    // 2. devin: signed-out sole auth-failed account (without activeAccountId set) -> degraded, label surfaces honestly!
+    storage.map.set("auth-state/devin", {
+      v: 1,
+      harness: "devin",
+      state: "signed-out",
+      recordedAt: "2026-12-23T00:00:00.000Z",
+      authEpoch: 1,
+      accounts: [
+        {
+          accountId: "acct-failed",
+          label: "Devin Expired",
+          recordedAt: "2026-12-23T00:00:00.000Z",
+          oauthBinaryKind: "devin-cli",
+          authStatus: "auth-failed",
+          ownership: { kind: "steward-local" },
+        },
+      ],
+    })
+    // 3. claude-acp: signed-in API key account, BUT older binary 0.117.0 -> degraded (not ready!), upgrade command, billingMode "api-key"
+    storage.map.set("auth-state/claude-acp", {
+      v: 1,
+      harness: "claude-acp",
+      state: "signed-in",
+      recordedAt: "2026-12-23T00:00:00.000Z",
+      authEpoch: 1,
+      activeAccountId: "acct-key",
+      accounts: [
+        {
+          accountId: "acct-key",
+          label: "Anthropic Key",
+          recordedAt: "2026-12-23T00:00:00.000Z",
+          oauthBinaryKind: "api-key",
+          authStatus: "verified",
+          ownership: { kind: "steward-local" },
+        },
+      ],
+    })
+    // 4. github-copilot: signed-in cli-session -> ready, billingMode "cli-session"
+    storage.map.set("auth-state/github-copilot", {
+      v: 1,
+      harness: "github-copilot",
+      state: "signed-in",
+      recordedAt: "2026-12-23T00:00:00.000Z",
+      authEpoch: 1,
+      activeAccountId: "acct-gh",
+      accounts: [
+        {
+          accountId: "acct-gh",
+          label: "GitHub Work",
+          recordedAt: "2026-12-23T00:00:00.000Z",
+          oauthBinaryKind: "copilot-cli",
+          authStatus: "verified",
+          ownership: { kind: "steward-local" },
+        },
+      ],
+    })
+    // 5. cursor: missing binary -> unavailable, billingMode "unknown"
+
+    const host = pluginHostDouble({ directory: projectDir })
+    const deps = makeDirectOnboardingDeps({
+      projectDir,
+      storage,
+      acpBinary: {
+        antigravity: { path: join(root, "bin", "agy"), version: "1.6.1", source: "path" },
+        devin: { path: join(root, "bin", "devin"), version: "3000.16.16", source: "path" },
+        "claude-acp": { path: join(root, "bin", "claude-agent-acp"), version: "0.117.0", source: "path" },
+        "github-copilot": { path: join(root, "bin", "copilot"), version: "1.0.129", source: "path" },
+      },
+    })
+    const regs = await registerOnboardingSurfaces(host.context, deps)
+    cleanups.push(async () => { for (const d of regs) await d.dispose() })
+
+    const report = requireRecord((await host.tools.get("hmoc_steward_doctor")!.execute({}, execCtx)).output, "l5 report")
+    expect(findHarnessEntry(report, "devin")).toMatchObject({
+      authStatus: "signed-out",
+      activeAccountLabel: "Devin Expired (auth-failed)",
+      billingMode: "unknown",
+    })
+    expect(findHarnessEntry(report, "antigravity")).toMatchObject({
+      authStatus: "signed-in",
+      billingMode: "subscription-oauth",
+    })
+    const claudeEntry = findHarnessEntry(report, "claude-acp")
+    expect(claudeEntry).toMatchObject({
+      authStatus: "signed-in",
+      versionPosture: "older",
+      billingMode: "api-key",
+    })
+    expect(String(claudeEntry["nextSafeCommand"])).toMatch(/update/i)
+    expect(findHarnessEntry(report, "github-copilot")).toMatchObject({
+      authStatus: "signed-in",
+      billingMode: "cli-session",
+    })
+    expect(findHarnessEntry(report, "cursor")).toMatchObject({
+      binaryPath: null,
+      billingMode: "unknown",
+    })
+
+    await host.commands.get("acp-doctor")!.execute({ sessionID: "ses_l5_md", prompt: { text: "" }, delivery: "steer" })
+    const synthetic = host.synthetics[0]!
+    // 2 ready (antigravity + github-copilot) + 2 degraded (devin signed-out + claude-acp older) + 1 unavailable (cursor missing) = 5 total!
+    expect(synthetic.description).toMatch(/^ACP Doctor: 5 harnesses \(2 ready, 2 degraded, 1 unavailable; 0 conflicts\)/)
+    expect((synthetic.description ?? "").length).toBeLessThanOrEqual(160)
+    expect(synthetic.text).toContain("billing=subscription-oauth")
+    expect(synthetic.text).toContain("billing=api-key")
+    expect(synthetic.text).toContain("billing=cli-session")
+    expect(synthetic.text).toContain("billing=unknown")
+    expect(synthetic.text).toContain("Devin Expired (auth-failed)")
+  })
+
+  test("Pass-1 R2: doctor ignores scrubbed ambient osEnv API keys and reports plan-token for Copilot token accounts", async () => {
+    const root = makeTempDir("acp-v2-61-r2-billing-")
+    const { projectDir } = isolateEnv(root, join(root, "empty-bin"))
+    setScopedEnv("ANTHROPIC_API_KEY", syntheticCanaryToken())
+    setScopedEnv("GEMINI_API_KEY", syntheticCanaryToken())
+    setScopedEnv("GH_TOKEN", syntheticCanaryToken())
+    const execCtx = { sessionID: "ses_r2_doc", signal: new AbortController().signal, agent: "build" }
+
+    const storage = hostStorage()
+    storage.map.set("auth-state/github-copilot", {
+      v: 1,
+      harness: "github-copilot",
+      state: "signed-in",
+      recordedAt: "2026-12-25T00:00:00.000Z",
+      authEpoch: 1,
+      activeAccountId: "acct-gh-pat",
+      accounts: [
+        {
+          accountId: "acct-gh-pat",
+          label: "Copilot Token",
+          recordedAt: "2026-12-25T00:00:00.000Z",
+          oauthBinaryKind: "api-key",
+          authStatus: "verified",
+          ownership: { kind: "steward-local" },
+        },
+      ],
+    })
+
+    const host = pluginHostDouble({ directory: projectDir })
+    const deps = makeDirectOnboardingDeps({
+      projectDir,
+      storage,
+      acpBinary: {
+        antigravity: { path: join(root, "bin", "agy"), version: "1.6.1", source: "path" },
+        "claude-acp": { path: join(root, "bin", "claude-agent-acp"), version: "0.118.1", source: "path" },
+        "github-copilot": { path: join(root, "bin", "copilot"), version: "1.0.129", source: "path" },
+      },
+    })
+    const regs = await registerOnboardingSurfaces(host.context, deps)
+    cleanups.push(async () => { for (const d of regs) await d.dispose() })
+
+    const report = requireRecord((await host.tools.get("hmoc_steward_doctor")!.execute({}, execCtx)).output, "r2 report")
+    expect(findHarnessEntry(report, "antigravity")).toMatchObject({ billingMode: "unknown" })
+    expect(findHarnessEntry(report, "claude-acp")).toMatchObject({ billingMode: "unknown" })
+    expect(findHarnessEntry(report, "github-copilot")).toMatchObject({ billingMode: "plan-token" })
+
+    await host.commands.get("acp-doctor")!.execute({ sessionID: "ses_r2_md", prompt: { text: "" }, delivery: "steer" })
+    expect(host.synthetics[0]!.text).toContain("billing=plan-token")
   })
 })

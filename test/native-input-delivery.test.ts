@@ -1,5 +1,6 @@
 import { verifiedChildParentage } from "./support/parentage"
 import { afterEach, describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -3070,7 +3071,13 @@ describe("ND-34 late wire authority: host media rewrite and post-stamp mutations
     expect(errorText(parts)).toBe("")
     expect(partTypes(parts).at(-1)).toBe("finish")
     expect(deliveryTexts(log)).toEqual([`[native role instructions — agent "devin-delegate"]\nINJECTED\n\nSYS RULES\n\nwork`])
-    expect(journals.some((entry) => entry.event === "role-baseline-diverged" && entry.stampedBaseline === "SYS RULES")).toBe(true)
+    const expectedDigest = createHash("sha256").update("SYS RULES").digest("hex")
+    const diverged = journals.find((entry) => entry.event === "role-baseline-diverged")
+    expect(diverged).toBeDefined()
+    expect(diverged?.stampedBaselineDigest).toBe(expectedDigest)
+    expect(diverged?.stampedBaselineChars).toBe("SYS RULES".length)
+    expect("stampedBaseline" in (diverged ?? {})).toBe(false)
+    expect(JSON.stringify(diverged)).not.toContain("SYS RULES")
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
       turn: 1,
       consumedInputs: ["msg_w"],

@@ -48,11 +48,11 @@ export const CLAUDE_ACP_UI_DESCRIPTOR: HarnessUiDescriptor = Object.freeze({
   defaultAuthMethod: "oauth",
   authMethodOptions: Object.freeze([
     Object.freeze({ value: "oauth", label: "Claude account (CLI login)" }),
-    Object.freeze({ value: "api-key", label: "Anthropic API key" }),
+    Object.freeze({ value: "api-key", label: "Anthropic API key (pay-per-token)" }),
     Object.freeze({ value: "external", label: "Existing CLI session" }),
   ]),
   signInMethodTitle: "Vendor CLI OAuth",
   signInGuidance:
-    "Sign in through OpenCode /connect for native multi-account management, or use Steward-local per-account storage via the official vendor CLI or a write-only harness-scoped API key.",
+    "Sign in through OpenCode /connect or the official Claude CLI for Claude subscription login, or add a write-only Anthropic API key (pay-per-token billing).",
   showFromSourceOption: true,
 })

@@ -4,7 +4,7 @@ import type {
   HarnessSignOutSpec,
 } from "../../core/harness-bundle"
 import { permissionModesFor } from "../../core/harness-permission-config"
-import { isWindowsPlatform, pathFor } from "../../cross-os-platform"
+import { windowsAppDataEnv } from "../../cross-os-platform"
 import {
   DEFAULT_HARNESS_OUTPUT_LIMIT,
   type BuiltinHarnessProfileDeclarationFor,
@@ -18,17 +18,11 @@ import { CLAUDE_ACP_PERMISSION_METADATA } from "./metadata"
 export const CLAUDE_ACP_AUTH_MOUNT: AuthMountDescriptor = Object.freeze({
   requiredSubdirs: Object.freeze([]),
   classifyBinaryVariant: () => "vendor-cli",
-  resolveMount: ({ accountDir, platform }) => {
-    const p = pathFor(platform)
-    const winEnv: Readonly<Record<string, string>> = isWindowsPlatform(platform)
-      ? { APPDATA: p.join(accountDir, "appdata"), LOCALAPPDATA: p.join(accountDir, "localappdata") }
-      : {}
-    return {
-      ok: true,
-      env: { CLAUDE_CONFIG_DIR: accountDir, ...winEnv },
-      extraArgs: [],
-    }
-  },
+  resolveMount: ({ accountDir, platform }) => ({
+    ok: true,
+    env: { CLAUDE_CONFIG_DIR: accountDir, ...windowsAppDataEnv(accountDir, platform) },
+    extraArgs: [],
+  }),
 })
 
 export const CLAUDE_ACP_SIGN_IN: HarnessCliCommandSpec = Object.freeze({

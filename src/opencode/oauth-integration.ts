@@ -142,8 +142,11 @@ const toAccountView = (record: AuthAccountRecord, activeAccountId: string | unde
   recordedAt: record.recordedAt, ownership: record.ownership.kind,
   ...(record.authStatus === undefined ? {} : { authStatus: record.authStatus }),
 })
-export const canonicalApiKeyVar = (profile: HarnessProfile): string =>
+export const canonicalApiKeyVar = (profile: HarnessProfile, target?: { readonly resolvedBin?: string; readonly platform: string }): string =>
+  (target === undefined ? undefined : profile.accountIsolation?.resolveApiKeyEnvVar?.(target)) ??
   profile.accountIsolation?.canonicalEnvVar ?? `${profile.id.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`
+export const allAccountSecretKeys = (profile: HarnessProfile): readonly string[] =>
+  [...new Set([canonicalApiKeyVar(profile), ...(profile.accountIsolation?.envVars ?? [])])]
 
 export const createOAuthIntegrationController = (deps: {
   readonly profiles: readonly HarnessProfile[]
@@ -196,8 +199,9 @@ export const createOAuthIntegrationController = (deps: {
     return toAccountView(record, doc.activeAccountId)
   }
   const cleanupAccountArtifacts = async (profile: HarnessProfile, account: AuthAccountRecord): Promise<void> => {
-    await deps.settingsStore.removeAccountSecret(profile.id, account.accountId, canonicalApiKeyVar(profile))
-      .catch(accountDirs.onCleanupError(profile.id, "remove-account-secret", account.accountId))
+    for (const secretKey of allAccountSecretKeys(profile)) {
+      await deps.settingsStore.removeAccountSecret(profile.id, account.accountId, secretKey).catch(accountDirs.onCleanupError(profile.id, "remove-account-secret", account.accountId))
+    }
     if (account.accountDir === undefined) return
     const accountDir = p.join(accountDirs.accountsRootFor(profile.id), account.accountDir)
     const bin = deps.resolveBinary(profile.id) ?? undefined
@@ -299,8 +303,10 @@ export const createOAuthIntegrationController = (deps: {
         }
         const settingsEnv = await deps.settingsStore.resolveHarnessEnv(profile.id, deps.cwd).catch((): Record<string, string> => ({}))
         const override = await deps.settingsStore.getEffectiveOverride({ kind: "project", directory: deps.cwd }, profile.id).catch(() => undefined)
-        const secretEnv = Object.fromEntries((profile.accountIsolation?.populateEnvVars ?? [canonicalApiKeyVar(profile)]).map((varName) => [varName, apiKeyValue]))
-        await verifyManualAuth({ profile, resolvedBin: deps.resolveBinary(profile.id), cwd: deps.cwd, osEnv, baseEnv: deps.baseEnv ?? process.env, settingsEnv, oauthBinaryKind: "api-key", timeoutMs: startTimeoutMs, secretEnv, accountDir: accountDir ?? disposableVerifyDir, ...(override?.runtimeVariant === undefined ? {} : { runtimeVariant: override.runtimeVariant }) })
+        const resolvedBin = deps.resolveBinary(profile.id)
+        const targetVar = canonicalApiKeyVar(profile, { ...(resolvedBin === null ? {} : { resolvedBin }), platform: osEnv.platform })
+        const secretEnv = Object.fromEntries((profile.accountIsolation?.populateEnvVars ?? [targetVar]).map((varName) => [varName, apiKeyValue]))
+        await verifyManualAuth({ profile, resolvedBin, cwd: deps.cwd, osEnv, baseEnv: deps.baseEnv ?? process.env, settingsEnv, oauthBinaryKind: "api-key", timeoutMs: startTimeoutMs, secretEnv, accountDir: accountDir ?? disposableVerifyDir, ...(override?.runtimeVariant === undefined ? {} : { runtimeVariant: override.runtimeVariant }) })
         if (disposableVerifyDir !== undefined) {
           await accountDirs.removeIsolatedAccountDirSafe(profile.id, disposableVerifyDir, { accountId, step: "remove-verify-dir" })
           disposableVerifyDir = undefined

@@ -55,34 +55,13 @@ export class AttachmentFrames {
   }
 }
 
-// ── MH-25 final subprocess env boundary ─────────────────────────────────
-// Secrets are scrubbed ONCE at the final subprocess boundary — the env
-// actually handed to the spawned ACP child. The classifier is bounded to
-// KNOWN secret surfaces: named keys, then known secret-name families; it
-// is never an allowlist, so the spawned harness's own vendor contract env,
-// required OS-inherited env and unknown non-secret workspace vars all pass
-// through verbatim. The launch path never opens `.env` or any
-// credential/native store and never infers an ambient variable's origin
-// from its value — exclusion is by key name only. Every engine spawn in
-// the plugin funnels through this same boundary call — the scrub itself
-// is never duplicated.
-//
-// Accepted name-bound limitations (documented, never silent):
-// credential-FILE pointers (`KUBECONFIG`, `AWS_SHARED_CREDENTIALS_FILE`,
-// `PGPASSFILE`, `NETRC`) stay — they are operational paths the vendor's
-// own tooling may need, the ticket bars value-origin inference, and the
-// files' contents are never read on this path. Public-identifier
-// `*_API_KEY` values (publishable/firebase-style keys) drop with the
-// convention family: the child is a foreign vendor binary whose contract
-// env is its own namespaces, so least privilege errs toward
-// non-disclosure.
+// ── MH-25 / WF-NPT-08 final subprocess env boundary ───────────────────────
+// Secrets and cloud-billing routing switches are scrubbed ONCE at the final
+// subprocess boundary so ambient `process.env` never silently overrides
+// subscription CLI auth or switches billing routes. Explicitly bound
+// harness/account env (`extraEnv` / `bindExplicitSpawnEnv`) merges AFTER
+// scrubbing in `composeSpawnEnv` and passes through verbatim.
 
-// Exact drops — every form of these named non-vendor secret surfaces,
-// checked BEFORE the vendor preserve-prefix so `DEVIN_CLOUD` (owner
-// decision D2: never inspected, consumed, forwarded or given Cloud-API
-// meaning), bare canonical names no `_`-prefixed family pattern can see
-// (`API_KEY`, `PGPASSWORD`, `SQLCMDPASSWORD`) and inline cloud
-// service-account keys inside a vendor prefix still die at the boundary.
 const SPAWN_ENV_EXCLUDED_KEYS: ReadonlySet<string> = new Set([
   // D2: the Devin Cloud-API surface is dropped by name, never given
   // semantics.
@@ -90,11 +69,14 @@ const SPAWN_ENV_EXCLUDED_KEYS: ReadonlySet<string> = new Set([
   // Standard registry token carriers.
   "NPM_TOKEN",
   "NODE_AUTH_TOKEN",
-  // Host/git provider credentials.
+  // Host/git/vendor credential carriers that must never bleed ambiently.
   "GITHUB_TOKEN",
   "GH_TOKEN",
   "GH_ENTERPRISE_TOKEN",
   "GITHUB_ENTERPRISE_TOKEN",
+  "GOOGLE_APPLICATION_CREDENTIALS",
+  "ANTHROPIC_AUTH_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
   // Bare canonical secret names — a `_NAME` family pattern cannot see the
   // un-prefixed forms; `PGPASSWORD`/`SQLCMDPASSWORD` carry no underscore
   // before PASSWORD.
@@ -103,9 +85,7 @@ const SPAWN_ENV_EXCLUDED_KEYS: ReadonlySet<string> = new Set([
   "SQLCMDPASSWORD",
   // License keys the `*_KEY` material families do not name.
   "NEW_RELIC_LICENSE_KEY",
-  // Cloud service-account material — inline account keys die even inside
-  // a vendor preserve namespace; the vendor keeps only its
-  // credential-FILE path vars (`GOOGLE_APPLICATION_CREDENTIALS`).
+  // Cloud service-account material.
   "AWS_SECRET_ACCESS_KEY",
   "AWS_ACCESS_KEY_ID",
   "GCP_SERVICE_KEY",
@@ -116,26 +96,38 @@ const SPAWN_ENV_EXCLUDED_KEYS: ReadonlySet<string> = new Set([
   // `.env`/dotenvx carriers — the loader-key surface, excluded even when
   // set ambiently; the file itself is never opened on this path.
   "DOTENV_KEY",
-  // Serialized auth/native-store material handed over env. Dropping the
-  // ssh-agent/GPG-agent vars disables in-child agent-based auth — a
-  // deliberate isolation trade-off carried into phase-2 `devin -p`
-  // children (git clone / signed-commit work re-authenticates there).
+  // Serialized auth/native-store material handed over env.
   "DOCKER_AUTH_CONFIG",
   "SSH_AUTH_SOCK",
   "SSH_AGENT_PID",
   "GPG_AGENT_INFO",
 ])
 
-// Vendor launch/auth contract namespaces, PER SPAWNED HARNESS — the
-// preserve set is the spawned dialect's declared `envPreserve` plus the
-// plugin's shared `ND_*` bridge env, so a `devin` child never sees
-// Google/AGY credential env (`GEMINI_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`,
-// `GCP_*` tokens) and an `agy` child never sees `DEVIN_*` credential env
-// (`DEVIN_TOKEN`): vendor-managed auth reuse keeps only the vendor's own
-// contract namespaces. A dialect that declares no `envPreserve` keeps
-// `ND_*` only. Runs AFTER the exact-drop list, so `DEVIN_CLOUD` and the
-// inline `*_SERVICE_KEY` material still die.
-const SPAWN_ENV_PRESERVE_SHARED = /^ND_/i
+// Non-secret cloud-billing routing switches: ambient values must not silently
+// divert default subscription CLI routes onto Bedrock, Vertex, Foundry, or a
+// custom pay-per-token proxy. Explicit `extraEnv` still passes through verbatim.
+const SPAWN_ENV_CLOUD_BILLING_KEYS: ReadonlySet<string> = new Set([
+  "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY",
+  "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_VERTEX_PROJECT_ID",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "AWS_PROFILE",
+  "AWS_REGION",
+  "AWS_SHARED_CREDENTIALS_FILE",
+  "GOOGLE_GENAI_USE_VERTEXAI",
+  "GOOGLE_CLOUD_PROJECT",
+  "GOOGLE_CLOUD_LOCATION",
+])
+
+const isCloudBillingSwitch = (upper: string): boolean =>
+  SPAWN_ENV_CLOUD_BILLING_KEYS.has(upper) ||
+  upper.startsWith("CLAUDE_CODE_USE_") ||
+  upper.startsWith("AWS_") ||
+  /^ANTHROPIC_(?:BEDROCK|VERTEX|FOUNDRY)_/.test(upper) ||
+  upper === "CLOUD_ML_REGION" ||
+  upper === "GOOGLE_GEMINI_BASE_URL"
 
 // Known secret-name families — bounded suffix/prefix patterns over names
 // that are secrets by convention: token/secret/credential carriers,
@@ -173,7 +165,7 @@ const isPublishingKeyName = (key: string): boolean =>
 const isSecretFamily = (key: string): boolean =>
   SPAWN_ENV_EXCLUDED_FAMILIES.some((family) => family.test(key))
 
-// Isolated accounts cannot inherit secrets via vendor namespace exceptions.
+// Isolated accounts cannot inherit secrets or cloud-billing switches via settings env.
 export const stripIsolatedAccountEnv = (
   env: Readonly<Record<string, string>>,
   accountEnvVars: readonly string[],
@@ -184,7 +176,10 @@ export const stripIsolatedAccountEnv = (
   return Object.fromEntries(Object.entries(env).filter(([key]) => {
     const upper = key.toUpperCase()
     return !accountKeys.has(windows ? upper : key) &&
-      !SPAWN_ENV_EXCLUDED_KEYS.has(upper) && !isPublishingKeyName(key) && !isSecretFamily(key)
+      !SPAWN_ENV_EXCLUDED_KEYS.has(upper) &&
+      !isCloudBillingSwitch(upper) &&
+      !isPublishingKeyName(key) &&
+      !isSecretFamily(key)
   }))
 }
 
@@ -209,40 +204,28 @@ export const stripLoaderEnv = (env: Readonly<Record<string, string>>): Record<st
     Object.entries(env).filter(([key]) => !isLoaderInjectionKey(key.toUpperCase())),
   )
 
-// The final subprocess env boundary: drop known secret surfaces by key
-// name, preserve everything else verbatim — OS-inherited env, unknown
-// workspace vars and the spawned dialect's own vendor namespaces
-// (`dialect` is always the caller's bound dialect — never a silent
-// vendor default; an unrecognized dialect keeps only the shared `ND_*`
-// bridge env). Normalize away `undefined` entries — the same scrubbed map
-// is the env handed to the spawned child, used for executable resolution,
-// and the only env diagnostics may ever quote.
-const DIALECT_PRESERVABLE_EXCLUDED_KEYS: ReadonlySet<string> = new Set([
-  "GITHUB_TOKEN",
-  "GH_TOKEN",
-])
-
-export const scrubSpawnEnv = (env: NodeJS.ProcessEnv, dialect: WireDialect): Record<string, string> => {
-  const preserve = dialect.envPreserve
-  return Object.fromEntries(
+// Subscription-first ambient env boundary: drop known secret families,
+// named credential keys, and cloud-billing routing switches from ambient env
+// while preserving non-secret runtime/config vars (including non-secret `ND_*`).
+// Explicit account/harness vars bypass scrubbing only via `composeSpawnEnv`.
+export const scrubSpawnEnv = (env: NodeJS.ProcessEnv, _dialect: WireDialect): Record<string, string> =>
+  Object.fromEntries(
     Object.entries(env).filter(
       (entry): entry is [string, string] => {
         if (entry[1] === undefined) return false
         const upper = entry[0].toUpperCase()
-        if (isLoaderInjectionKey(upper) || isPublishingKeyName(entry[0])) return false
-        const preservedByDialect = preserve?.test(entry[0]) === true
-        if (SPAWN_ENV_EXCLUDED_KEYS.has(upper) && !(preservedByDialect && DIALECT_PRESERVABLE_EXCLUDED_KEYS.has(upper))) {
+        if (
+          isLoaderInjectionKey(upper) ||
+          isPublishingKeyName(entry[0]) ||
+          SPAWN_ENV_EXCLUDED_KEYS.has(upper) ||
+          isCloudBillingSwitch(upper)
+        ) {
           return false
         }
-        return (
-          SPAWN_ENV_PRESERVE_SHARED.test(entry[0]) ||
-          preservedByDialect ||
-          !isSecretFamily(entry[0])
-        )
+        return !isSecretFamily(entry[0])
       },
     ),
   )
-}
 
 const explicitSpawnEnvs = new WeakMap<object, Readonly<Record<string, string>>>()
 
@@ -251,8 +234,12 @@ const definedEnv = (env: NodeJS.ProcessEnv): Record<string, string> =>
 
 // Binds explicitly configured per-harness / shared-global env vars to a launch
 // env object so Acp.spawn preserves them while scrubbing ambient process.env.
-export const bindExplicitSpawnEnv = (env: Record<string, string>, explicitEnv: Readonly<Record<string, string>>): Record<string, string> => {
-  const allowed = definedEnv(mergeExplicitHarnessEnv({}, explicitEnv))
+export const bindExplicitSpawnEnv = (
+  env: Record<string, string>,
+  explicitEnv: Readonly<Record<string, string>>,
+  platform?: string,
+): Record<string, string> => {
+  const allowed = definedEnv(mergeExplicitHarnessEnv({}, explicitEnv, platform))
   if (Object.keys(allowed).length > 0) explicitSpawnEnvs.set(env, allowed)
   return env
 }

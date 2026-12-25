@@ -435,7 +435,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       expect(mock.methods.filter((entry) => entry.method.type === "command")).toEqual([])
 
       const agyMethods = mock.methods.filter((entry) => entry.integrationID === "antigravity")
-      expect(agyMethods.map((entry) => entry.method.type).sort()).toEqual(["env", "external", "key", "oauth"])
+      expect(agyMethods.map((entry) => entry.method.type).sort()).toEqual(["external", "key", "oauth"])
       const agyOAuth = agyMethods.find((entry) => entry.method.type === "oauth")
       expect(agyOAuth).toBeDefined()
       if (agyOAuth !== undefined && "authorize" in agyOAuth) {
@@ -481,11 +481,8 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
 
       for (const profile of [devinProfile, claudeAcpProfile, cursorProfile, githubCopilotProfile]) {
         const registered = mock.methods.filter((entry) => entry.integrationID === profile.provider)
-        expect(registered.map((entry) => entry.method.type).sort()).toEqual(["env", "external", "key"])
-        const envReg = registered.find((entry) => entry.method.type === "env")
-        if (envReg !== undefined && envReg.method.type === "env") {
-          expect(envReg.method.names).toEqual([...(profile.accountIsolation?.envVars ?? [])])
-        }
+        expect(registered.map((entry) => entry.method.type).sort()).toEqual(["external", "key"])
+        expect(registered.find((entry) => entry.method.type === "env")).toBeUndefined()
       }
     })
 
@@ -1363,12 +1360,13 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           }
           if (msg.method === 'session/prompt') {
             const val = process.env.DEVIN_API_KEY ?? 'ABSENT';
+            const model = process.env.DEVIN_MODEL ?? 'ABSENT';
             send({
               jsonrpc: '2.0',
               method: 'session/update',
               params: {
                 sessionId: msg.params.sessionId,
-                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DEVIN_API_KEY=' + val } },
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DEVIN_API_KEY=' + val + ';DEVIN_MODEL=' + model } },
               },
             });
             send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
@@ -1379,9 +1377,11 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       writeFileSync(fakeDevinBin, `#!/usr/bin/env bun\nawait import(${JSON.stringify(peer)})\n`, { mode: 0o755 })
 
       const prevDevinKey = process.env["DEVIN_API_KEY"]
+      const prevDevinModel = process.env["DEVIN_MODEL"]
       process.env["DEVIN_API_KEY"] = "ambient-val"
+      process.env["DEVIN_MODEL"] = "ambient-model"
       try {
-        // 1. Marked prepared env (with DEVIN_API_KEY intentionally stripped) does NOT resurrect ambient process.env.
+        // 1. Marked prepared env does NOT resurrect ambient process.env (even non-secret runtime vars).
         const preparedEnv = markPreparedSpawnEnv({ PATH: process.env.PATH ?? "", HOME: dir })
         const acpMarked = await Acp.spawn({
           argv: [process.execPath, peer],
@@ -1393,9 +1393,9 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         cleanups.push(() => acpMarked.close())
         const sesMarked = await acpMarked.newSession(dir)
         const outMarked = await acpMarked.prompt(sesMarked.sessionId, "check env")
-        expect(outMarked.text).toBe("DEVIN_API_KEY=ABSENT")
+        expect(outMarked.text).toBe("DEVIN_API_KEY=ABSENT;DEVIN_MODEL=ABSENT")
 
-        // 2. Unmarked env keeps the default mergePlatformEnv(process.env, options.env) behavior.
+        // 2. Unmarked env merges non-secret ambient process.env while still scrubbing ambient DEVIN_API_KEY.
         const acpUnmarked = await Acp.spawn({
           argv: [process.execPath, peer],
           cwd: dir,
@@ -1406,7 +1406,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         cleanups.push(() => acpUnmarked.close())
         const sesUnmarked = await acpUnmarked.newSession(dir)
         const outUnmarked = await acpUnmarked.prompt(sesUnmarked.sessionId, "check env")
-        expect(outUnmarked.text).toBe("DEVIN_API_KEY=ambient-val")
+        expect(outUnmarked.text).toBe("DEVIN_API_KEY=ABSENT;DEVIN_MODEL=ambient-model")
 
         // 3. prepareProfileEngine strips ambient accountIsolation.envVars for an account without a key,
         //    and injects only the target account's key without leaking ambient process.env.
@@ -1420,15 +1420,17 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         const acpNoKeyAcct = await prepare({ cwd: dir, events: {}, accountId: "acct_without_key" }).spawn()
         cleanups.push(() => acpNoKeyAcct.close())
         const sesNoKey = await acpNoKeyAcct.newSession(dir)
-        expect((await acpNoKeyAcct.prompt(sesNoKey.sessionId, "check")).text).toBe("DEVIN_API_KEY=ABSENT")
+        expect((await acpNoKeyAcct.prompt(sesNoKey.sessionId, "check")).text).toBe("DEVIN_API_KEY=ABSENT;DEVIN_MODEL=ABSENT")
 
         const acpKeyAcct = await prepare({ cwd: dir, events: {}, accountId: "acct_with_key" }).spawn()
         cleanups.push(() => acpKeyAcct.close())
         const sesKey = await acpKeyAcct.newSession(dir)
-        expect((await acpKeyAcct.prompt(sesKey.sessionId, "check")).text).toBe("DEVIN_API_KEY=acct-1-val")
+        expect((await acpKeyAcct.prompt(sesKey.sessionId, "check")).text).toBe("DEVIN_API_KEY=acct-1-val;DEVIN_MODEL=ABSENT")
       } finally {
         if (prevDevinKey === undefined) delete process.env["DEVIN_API_KEY"]
         else process.env["DEVIN_API_KEY"] = prevDevinKey
+        if (prevDevinModel === undefined) delete process.env["DEVIN_MODEL"]
+        else process.env["DEVIN_MODEL"] = prevDevinModel
       }
     })
 
@@ -2358,7 +2360,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       )
     })
 
-    test("Bug #5: unisolated /connect external account preserves ambient DEVIN_API_KEY while isolated external and api-key accounts still strip it", async () => {
+    test("Bug #5 / WF-NPT-08: unisolated and isolated /connect external accounts scrub ambient API keys while api-key accounts inject canonical WINDSURF_API_KEY", async () => {
       const dir = scratchDir("adr15-bug5-ext-env-")
       const peer = writeJsonRpcPeerScript(
         dir,
@@ -2492,8 +2494,8 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           const dispose = await setupDelegation(host.context)
           cleanups.push(dispose)
 
-          // 1. Active unisolated external (cli-session) account MUST preserve ambient WINDSURF_API_KEY and DEVIN_API_KEY.
-          expect(await runDevinTurn("ses_bug5_ext_uniso")).toContain("WINDSURF_API_KEY=ambient-val;DEVIN_API_KEY=ambient-legacy")
+          // 1. Active unisolated external (cli-session) account scrubs ambient WINDSURF_API_KEY and DEVIN_API_KEY (subscription-first).
+          expect(await runDevinTurn("ses_bug5_ext_uniso")).toContain("WINDSURF_API_KEY=ABSENT;DEVIN_API_KEY=ABSENT")
 
           // 2. Switching to isolated external account (isolatedProfile: true) MUST strip both ambient keys.
           mock.activeByProvider.set("devin", credExtIsolated)
@@ -2509,7 +2511,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           await Bun.sleep(30)
           expect(await runDevinTurn("ses_bug5_ext_iso")).toContain("WINDSURF_API_KEY=ABSENT;DEVIN_API_KEY=ABSENT")
 
-          // 3. Switching to API-key account MUST strip ambient keys and inject WINDSURF_API_KEY=acct-key-1.
+          // 3. Switching to API-key account MUST strip ambient keys and inject canonical WINDSURF_API_KEY=acct-key-1.
           mock.activeByProvider.set("devin", credApiKey)
           host.emitEvent({
             type: "credential.switched",
@@ -2636,7 +2638,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       expect(devinAfterRemove?.accounts ?? []).toHaveLength(0)
       expect(devinAfterRemove?.activeAccountId).toBeUndefined()
       expect(devinAfterRemove!.authEpoch).toBeGreaterThan(devinConnected!.authEpoch)
-      expect(await settingsStore.getAccountSecret("devin", devinAcctId, "DEVIN_API_KEY")).toBeUndefined()
+      expect(await settingsStore.getAccountSecret("devin", devinAcctId, "WINDSURF_API_KEY")).toBeUndefined()
     })
 
     test("Shared provider-catalog discovery: WS1 dispose does not abort WS2 or persist failed receipt, and WS2 dispose detaches immediately without hanging", async () => {

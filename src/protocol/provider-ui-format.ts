@@ -1,5 +1,6 @@
 import type {
   ProviderAccountView,
+  ProviderBillingMode,
   ProviderBridgeMode,
   ProviderSummaryView,
 } from "./provider-rpc"
@@ -16,11 +17,14 @@ export const accountOwnershipLabel = (ownership: ProviderAccountView["ownership"
 }
 
 const hasConfiguredOrDetectedBinary = (
-  summary: Pick<ProviderSummaryView, "binaryPath" | "detectedBinaryPath">,
-): boolean => summary.binaryPath !== null || summary.detectedBinaryPath !== null
+  summary: Pick<ProviderSummaryView, "binaryPath" | "declarativeBinaryPath" | "detectedBinaryPath">,
+): boolean =>
+  summary.binaryPath !== null ||
+  (summary.declarativeBinaryPath !== undefined && summary.declarativeBinaryPath !== null) ||
+  summary.detectedBinaryPath !== null
 
 export const authStatusLabel = (
-  summary: Pick<ProviderSummaryView, "authStatus" | "accounts" | "binaryPath" | "detectedBinaryPath">,
+  summary: Pick<ProviderSummaryView, "authStatus" | "accounts" | "binaryPath" | "declarativeBinaryPath" | "detectedBinaryPath">,
   style: "compact" | "detailed" = "compact",
   fallbackAccountLabel?: string,
 ): string => {
@@ -44,6 +48,21 @@ export const authStatusTone = (
   if (summary.authStatus === "signed-in" || summary.authStatus === "external") return "success"
   if (summary.authStatus === "signed-out") return "error"
   return "warning"
+}
+
+export const formatBillingModeLabel = (mode: ProviderBillingMode): string => {
+  switch (mode) {
+    case "subscription-oauth":
+      return "Subscription OAuth"
+    case "api-key":
+      return "API key (pay-per-token)"
+    case "plan-token":
+      return "Plan token"
+    case "cli-session":
+      return "CLI session"
+    case "unknown":
+      return "Unknown"
+  }
 }
 
 export const formatBridgeModeLabel = (mode: ProviderBridgeMode): string =>

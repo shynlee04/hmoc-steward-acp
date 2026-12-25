@@ -1,87 +1,48 @@
 import { Rpc } from "@opencode/plugin/rpc"
 import type { StandardSchemaV1 } from "@standard-schema/spec"
+import type {
+  ProviderAccountView,
+  ProviderAuthKind,
+  ProviderAuthMethodOption,
+  ProviderBillingMode,
+  ProviderBridgeMode,
+  ProviderConfigSource,
+  ProviderConfigSources,
+  ProviderDiscoveryOutcome,
+  ProviderDiscoveryView,
+  ProviderEnvEntryView,
+  ProviderEnvScope,
+  ProviderPermissionDenyView,
+  ProviderRpcErrorData,
+  ProviderRuntimeCapabilities,
+  ProviderScope,
+  ProviderSummaryView,
+  ProviderUpdateState,
+  ProvidersChangedEvent,
+} from "./provider-rpc-types"
+
+export type {
+  ProviderAccountView,
+  ProviderAuthKind,
+  ProviderAuthMethodOption,
+  ProviderBillingMode,
+  ProviderBridgeMode,
+  ProviderConfigSource,
+  ProviderConfigSources,
+  ProviderDiscoveryOutcome,
+  ProviderDiscoveryView,
+  ProviderEnvEntryView,
+  ProviderEnvScope,
+  ProviderPermissionDenyView,
+  ProviderRpcErrorData,
+  ProviderRuntimeCapabilities,
+  ProviderScope,
+  ProviderSummaryView,
+  ProviderUpdateState,
+  ProvidersChangedEvent,
+} from "./provider-rpc-types"
 
 const STEWARD_PROVIDER_RPC_ID = "hmoc-steward.providers"
-
-export type ProviderScope = { readonly kind: "global" } | { readonly kind: "project"; readonly directory: string }
-export type ProviderEnvScope = { readonly kind: "harness"; readonly harnessId: string } | { readonly kind: "shared-global" }
-export type ProviderAuthKind = "oauth-personal" | "oauth-browser" | "api-key" | "command" | "external"
-export type ProviderBridgeMode = boolean | "same-provider" | "same-provider-auto"
-export type ProviderConfigSource = "declarative" | "project-kv" | "global-kv" | "default"
-export type ProviderConfigSources = { readonly enabled: ProviderConfigSource; readonly binaryPath: ProviderConfigSource; readonly bridgeMode: ProviderConfigSource; readonly runtimeVariant: ProviderConfigSource }
-
-export type ProviderEnvEntryView = {
-  readonly key: string
-  readonly scope: ProviderEnvScope
-  readonly value: string | null
-  readonly isSecret: boolean
-  readonly hasValue: boolean
-  readonly updatedAt?: string
-}
-
-export type ProviderAccountView = {
-  readonly accountId: string
-  readonly label: string
-  readonly active: boolean
-  readonly recordedAt: string
-  readonly ownership: "opencode-connect" | "steward-local"
-  readonly authStatus?: "verified" | "pending-login" | "auth-failed"
-}
-
-export type ProviderUpdateState = {
-  readonly status: "idle" | "checking" | "available" | "updating" | "error"
-  readonly availableVersion?: string
-  readonly lastCheckedAt?: string
-  readonly message?: string
-}
-
-export type ProviderDiscoveryOutcome = "observed" | "no-catalog" | "auth-required" | "launch-unresolved" | "timeout" | "failed"
-
-export type ProviderDiscoveryView = { readonly outcome: ProviderDiscoveryOutcome; readonly attemptedAt: string; readonly observedAt?: string; readonly detail?: string }
-
-export type ProviderRuntimeCapabilities = { readonly canAddHarness: boolean; readonly canApplyUpdate: boolean; readonly canUpdateFromSource: boolean }
-
-export type ProviderSummaryView = {
-  readonly harnessId: string
-  readonly providerId: string
-  readonly displayName: string
-  readonly version: string | null
-  readonly enabled: boolean
-  readonly binaryPath: string | null
-  readonly declarativeBinaryPath?: string | null
-  readonly detectedBinaryPath: string | null
-  readonly bridgeMode: ProviderBridgeMode
-  readonly configSources?: ProviderConfigSources
-  readonly authKind: ProviderAuthKind
-  readonly authStatus: "signed-in" | "signed-out" | "unknown" | "external"
-  readonly accounts: readonly ProviderAccountView[]
-  readonly env: readonly ProviderEnvEntryView[]
-  readonly updateState: ProviderUpdateState
-  readonly discovery?: ProviderDiscoveryView
-  readonly source?: "builtin" | "registry" | "local"
-  readonly runtimeVariant?: "cli" | "language-server"
-  readonly canApplyUpdate?: boolean
-  readonly canUpdateFromSource?: boolean
-}
-
-export type ProviderPermissionDenyView = {
-  readonly id: string
-  readonly harnessId: string
-  readonly projectRoot: string
-  readonly accountId: string
-  readonly action: string
-  readonly resource: string
-  readonly createdAt: string
-  readonly updatedAt: string
-}
-
-export type ProvidersChangedEvent = {
-  readonly scope: ProviderScope
-  readonly harnessId?: string
-  readonly reason: "settings" | "auth" | "env" | "update" | "added" | "permissions"
-}
-
-export type ProviderRpcErrorData = { readonly code: string; readonly harnessId?: string }
 
 type Res<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string }
 const ok = <T>(value: T): Res<T> => ({ ok: true, value })
@@ -215,22 +176,39 @@ const parseConfigSources = (v: unknown): Res<ProviderConfigSources> => {
     : fail("invalid configSources")
 }
 
+const parseBillingMode = (v: unknown): ProviderBillingMode | undefined =>
+  v === "subscription-oauth" || v === "api-key" || v === "plan-token" || v === "cli-session" || v === "unknown" ? v : undefined
+
+const parseAuthMethodOption = (v: unknown): Res<ProviderAuthMethodOption> => {
+  if (!isRec(v)) return fail("invalid authMethodOption")
+  const value = reqStr(v.value), label = reqStr(v.label)
+  return value && label ? ok({ value, label }) : fail("invalid authMethodOption")
+}
+
 const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
   if (!isRec(v) || typeof v.enabled !== "boolean") return fail("invalid provider summary")
   const harnessId = reqStr(v.harnessId), providerId = reqStr(v.providerId), displayName = reqStr(v.displayName)
   const version = nullOrStr(v.version), binaryPath = nullOrStr(v.binaryPath), detectedBinaryPath = nullOrStr(v.detectedBinaryPath)
   const declarativeBinaryPath = v.declarativeBinaryPath === undefined ? undefined : nullOrStr(v.declarativeBinaryPath)
+  const acpBinarySource = v.acpBinarySource === undefined ? undefined : nullOrStr(v.acpBinarySource)
   const bridge = parseBridge(v.bridgeMode), updateState = parseUpdateState(v.updateState)
   const ak = v.authKind
   const authKind: ProviderAuthKind | undefined = ak === "oauth-personal" || ak === "oauth-browser" || ak === "api-key" || ak === "command" || ak === "external" ? ak : undefined
   const as = v.authStatus
   const authStatus: ProviderSummaryView["authStatus"] | undefined = as === "signed-in" || as === "signed-out" || as === "unknown" || as === "external" ? as : undefined
+  const billingMode = v.billingMode === undefined ? undefined : parseBillingMode(v.billingMode)
+  const signInGuidance = v.signInGuidance === undefined ? undefined : optStr(v, "signInGuidance")
+  const authMethodOptions = v.authMethodOptions === undefined ? undefined : parseArray(v.authMethodOptions, parseAuthMethodOption, "authMethodOptions")
   const accounts = parseArray(v.accounts, parseAccount, "accounts"), env = parseArray(v.env, parseEnvEntry, "env")
   const discovery = v.discovery === undefined ? undefined : parseDiscoveryView(v.discovery)
   const configSources = v.configSources === undefined ? undefined : parseConfigSources(v.configSources)
   if (discovery !== undefined && !discovery.ok) return discovery
   if (configSources !== undefined && !configSources.ok) return configSources
+  if (authMethodOptions !== undefined && !authMethodOptions.ok) return authMethodOptions
   if (v.declarativeBinaryPath !== undefined && declarativeBinaryPath === undefined) return fail("invalid declarativeBinaryPath")
+  if (v.acpBinarySource !== undefined && acpBinarySource === undefined) return fail("invalid acpBinarySource")
+  if (v.billingMode !== undefined && billingMode === undefined) return fail("invalid billingMode")
+  if (v.signInGuidance !== undefined && signInGuidance === undefined) return fail("invalid signInGuidance")
   if (!harnessId || !providerId || !displayName || version === undefined || binaryPath === undefined || detectedBinaryPath === undefined || !bridge.ok || !updateState.ok || !authKind || !authStatus || !accounts.ok || !env.ok) {
     return fail("invalid provider summary")
   }
@@ -243,6 +221,10 @@ const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
     harnessId, providerId, displayName, version, enabled: v.enabled, binaryPath, detectedBinaryPath,
     bridgeMode: bridge.value, authKind, authStatus, accounts: accounts.value, env: env.value, updateState: updateState.value,
     ...(declarativeBinaryPath === undefined ? {} : { declarativeBinaryPath }),
+    ...(acpBinarySource === undefined ? {} : { acpBinarySource }),
+    ...(billingMode === undefined ? {} : { billingMode }),
+    ...(signInGuidance === undefined ? {} : { signInGuidance }),
+    ...(authMethodOptions === undefined ? {} : { authMethodOptions: authMethodOptions.value }),
     ...(configSources === undefined ? {} : { configSources: configSources.value }),
     ...(discovery === undefined ? {} : { discovery: discovery.value }),
     ...(source === undefined ? {} : { source }), ...(runtimeVariant === undefined ? {} : { runtimeVariant }),

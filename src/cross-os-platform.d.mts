@@ -56,6 +56,7 @@ export function mergeExplicitHarnessEnv(
   override?: Readonly<Record<string, string | undefined>>,
   platform?: string,
 ): Record<string, string | undefined>
+export function windowsAppDataEnv(accountDir: string, platform?: string): Readonly<Record<string, string>>
 
 // ---- F2: roots, dirs, tilde ----
 export function resolveHome(ctx: CrossOsEnv): string

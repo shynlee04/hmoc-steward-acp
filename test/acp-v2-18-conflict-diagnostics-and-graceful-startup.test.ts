@@ -1391,4 +1391,144 @@ describe("ACP-V2-18 installer CLI --diagnostics and JSONC invariant conflict URL
     expect(missingRun.stderr).toContain("pass --force to wire")
     expect(existsSync(join(fMissing.project, "opencode.json"))).toBe(false)
   }, LOCAL_BUILD_TIMEOUT_MS)
+
+  test("VAR / C6: --diagnostics surfaces runtimeVariantConflicts in both orders, stays silent on equal variants, and reports missingLocalSpecs redacted", () => {
+    const runVariantDiag = (label: string, variants: readonly [string, string]) => {
+      const f = makeCliFixture(`c6-${label}`)
+      f.exe("opencode", "echo 'opencode v2.6.7'")
+      f.exe("devin", "echo 'devin 3000.17.27'")
+      const cfg = join(f.project, "opencode.json")
+      const content =
+        JSON.stringify({
+          plugins: [
+            { package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: variants[0] } } } },
+            { package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: variants[1] } } } },
+          ],
+        }) + "\n"
+      writeFileSync(cfg, content)
+      const env = { PATH: f.bin, HOME: f.home, XDG_CONFIG_HOME: f.xdgConfig, XDG_DATA_HOME: f.xdgData }
+      const jsonRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--diagnostics", "--json", "--project", f.project], { env, encoding: "utf8" })
+      const mdRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--diagnostics", "--project", f.project], { env, encoding: "utf8" })
+      expect(jsonRun.status, jsonRun.stderr).toBe(0)
+      expect(mdRun.status, mdRun.stderr).toBe(0)
+      expect(readFileSync(cfg, "utf8")).toBe(content)
+      const parsed: unknown = JSON.parse(jsonRun.stdout)
+      expect(isPlainRecord(parsed)).toBe(true)
+      return { parsed: isPlainRecord(parsed) ? parsed : {}, md: mdRun.stdout, jsonText: jsonRun.stdout }
+    }
+
+    for (const [label, order] of [
+      ["cli-vs-ls", ["cli", "language-server"]],
+      ["ls-vs-cli", ["language-server", "cli"]],
+    ] as const) {
+      const res = runVariantDiag(label, order)
+      expect(res.parsed["runtimeVariantConflicts"]).toEqual(["github-copilot"])
+      expect(res.parsed["trueConflicts"]).toEqual([])
+      expect(res.parsed["issueUrl"]).toBeUndefined()
+      expect(res.md).toContain("runtimeVariant conflict (github-copilot)")
+      expect(res.md).not.toContain("harness_compat_conflict.yml")
+      expect(res.md).not.toContain("alice-secret-home")
+      expect(res.jsonText).not.toContain("alice-secret-home")
+    }
+
+    for (const [label, same] of [
+      ["equal-cli", ["cli", "cli"]],
+      ["equal-ls", ["language-server", "language-server"]],
+    ] as const) {
+      const res = runVariantDiag(label, same)
+      expect(res.parsed["runtimeVariantConflicts"]).toBeUndefined()
+      expect(res.md).not.toContain("runtimeVariant conflict")
+    }
+
+    const fMissingSpec = makeCliFixture("c6-missing-local-spec")
+    fMissingSpec.exe("opencode", "echo 'opencode v2.6.7'")
+    fMissingSpec.exe("devin", "echo 'devin 3000.17.27'")
+    const missingTarget = join(fMissingSpec.home, "nonexistent-steward-plugin", "dist", "index.js")
+    writeFileSync(
+      join(fMissingSpec.project, "opencode.json"),
+      JSON.stringify({ plugins: [missingTarget] }) + "\n",
+    )
+    const missingEnv = {
+      PATH: fMissingSpec.bin,
+      HOME: fMissingSpec.home,
+      XDG_CONFIG_HOME: fMissingSpec.xdgConfig,
+      XDG_DATA_HOME: fMissingSpec.xdgData,
+    }
+    const missingJson = spawnSync(NODE_BIN, [INSTALLER_BIN, "--diagnostics", "--json", "--project", fMissingSpec.project], {
+      env: missingEnv,
+      encoding: "utf8",
+    })
+    expect(missingJson.status, missingJson.stderr).toBe(0)
+    const missingParsed: unknown = JSON.parse(missingJson.stdout)
+    expect(isPlainRecord(missingParsed)).toBe(true)
+    const missingSpecs = isPlainRecord(missingParsed) && Array.isArray(missingParsed["missingLocalSpecs"])
+      ? missingParsed["missingLocalSpecs"]
+      : []
+    expect(missingSpecs.length).toBeGreaterThanOrEqual(1)
+    expect(String(missingSpecs[0])).toContain("nonexistent-steward-plugin")
+    expect(missingJson.stdout).not.toContain("alice-secret-home")
+    expect(missingJson.stdout).not.toContain("harness_compat_conflict.yml")
+
+    const missingMd = spawnSync(NODE_BIN, [INSTALLER_BIN, "--diagnostics", "--project", fMissingSpec.project], {
+      env: missingEnv,
+      encoding: "utf8",
+    })
+    expect(missingMd.status, missingMd.stderr).toBe(0)
+    expect(missingMd.stdout).toContain("missing local plugin path spec")
+    expect(missingMd.stdout).not.toContain("alice-secret-home")
+  }, LOCAL_BUILD_TIMEOUT_MS)
+
+  test("Pass-1 R2: --diagnostics survives malformed file://%ZZ entries in opencode.json and never pollutes missingLocalSpecs from a nonexistent --spec flag", () => {
+    const fMalformed = makeCliFixture("r2-malformed-file-uri")
+    fMalformed.exe("opencode", "echo 'opencode v2.6.7'")
+    fMalformed.exe("devin", "echo 'devin 3000.17.27'")
+    writeFileSync(
+      join(fMalformed.project, "opencode.json"),
+      JSON.stringify({ plugins: ["file://%ZZ", "file://other-host/foo"] }) + "\n",
+    )
+    const malformedEnv = {
+      PATH: fMalformed.bin,
+      HOME: fMalformed.home,
+      XDG_CONFIG_HOME: fMalformed.xdgConfig,
+      XDG_DATA_HOME: fMalformed.xdgData,
+    }
+    const malformedJson = spawnSync(NODE_BIN, [INSTALLER_BIN, "--diagnostics", "--json", "--project", fMalformed.project], {
+      env: malformedEnv,
+      encoding: "utf8",
+    })
+    expect(malformedJson.status, malformedJson.stderr).toBe(0)
+    const parsedMalformed: unknown = JSON.parse(malformedJson.stdout)
+    expect(isPlainRecord(parsedMalformed)).toBe(true)
+    const malformedSpecs = isPlainRecord(parsedMalformed) && Array.isArray(parsedMalformed["missingLocalSpecs"])
+      ? parsedMalformed["missingLocalSpecs"]
+      : []
+    expect(malformedSpecs.some((entry) => String(entry).includes("file://%ZZ"))).toBe(true)
+    expect(malformedJson.stdout).not.toContain("alice-secret-home")
+
+    // Nonexistent CLI --spec on clean opencode.json MUST emit zero missingLocalSpecs
+    const fClean = makeCliFixture("r2-clean-spec-isolation")
+    fClean.exe("opencode", "echo 'opencode v2.6.7'")
+    fClean.exe("devin", "echo 'devin 3000.17.27'")
+    writeFileSync(
+      join(fClean.project, "opencode.json"),
+      JSON.stringify({ plugins: ["hmoc-steward-acp"] }) + "\n",
+    )
+    const cleanEnv = {
+      PATH: fClean.bin,
+      HOME: fClean.home,
+      XDG_CONFIG_HOME: fClean.xdgConfig,
+      XDG_DATA_HOME: fClean.xdgData,
+    }
+    const cleanJson = spawnSync(
+      NODE_BIN,
+      [INSTALLER_BIN, "--diagnostics", "--json", "--project", fClean.project, "--spec", "./nonexistent-cli-spec"],
+      { env: cleanEnv, encoding: "utf8" },
+    )
+    expect(cleanJson.status, cleanJson.stderr).toBe(0)
+    const parsedClean: unknown = JSON.parse(cleanJson.stdout)
+    expect(isPlainRecord(parsedClean)).toBe(true)
+    if (isPlainRecord(parsedClean)) {
+      expect(parsedClean["missingLocalSpecs"]).toBeUndefined()
+    }
+  }, LOCAL_BUILD_TIMEOUT_MS)
 })

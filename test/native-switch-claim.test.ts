@@ -58,6 +58,7 @@ const errorText = (parts: LanguageModelV3StreamPart[]): string =>
     ? ((part as { error: Error }).error).message : String((part as { error: unknown }).error)).join("\n")
 
 const dirs: string[] = []
+const cleanups: Array<() => Promise<void>> = []
 const savedEnv: Array<[string, string | undefined]> = []
 const setEnv = (key: string, value: string) => {
   if (!savedEnv.some(([k]) => k === key)) savedEnv.push([key, process.env[key]])
@@ -68,6 +69,9 @@ const clearEnv = (key: string) => {
   delete process.env[key]
 }
 afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    await cleanup()
+  }
   for (const [key, value] of savedEnv.splice(0)) {
     if (value === undefined) delete process.env[key]
     else process.env[key] = value
@@ -227,7 +231,11 @@ const boot = async (opts?: { readonly options?: Record<string, unknown> }): Prom
   } as unknown as SetupContext // DSH-15 disclosed debt: same fixture cast as plugin-host.ts:410, not a typed host
 
   admitHostDouble(context)
-  await plugin.setup(context)
+  const teardown = await plugin.setup(context)
+  cleanups.push(async () => {
+    if (typeof teardown === "function") await Promise.resolve(teardown()).catch(() => {})
+    await Promise.allSettled([...languages.values()].map((driver) => driver.close()))
+  })
 
   const step = async (child: string, input?: {
     prompt?: readonly string[]

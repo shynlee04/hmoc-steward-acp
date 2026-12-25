@@ -5,6 +5,7 @@ import {
   asString,
   decodeTokenUsage,
   parseToolCallFor,
+  permissionSpellingsOf,
   STANDARD_SPELLINGS,
   toolFactsFor,
   type DialectPermissionRequest,
@@ -26,11 +27,12 @@ import {
   firstNonBlank,
   formatMultiEditPlanText,
   nonBlankString,
+  opt,
 } from "../../wire-dialect-output"
 
 const ANTIGRAVITY_SPELLINGS: FactSpellings = {
   command: ["command", "command_line", "commandLine", "CommandLine", "Command"],
-  workdir: ["workdir", "cwd", "working_dir", "workingDir", "WorkingDir", "WorkingDirectory", "Cwd"],
+  workdir: ["workdir", "cwd", "working_dir", "workingDir", "WorkingDir", "working_directory", "workingDirectory", "WorkingDirectory", "Cwd"],
   path: [
     "path", "file_path", "filePath", "Path", "absolute_path", "absolutePath", "AbsolutePath", "TargetFile",
     "SearchPath", "SearchDirectory", "DirectoryPath", "File",
@@ -47,8 +49,8 @@ const ANTIGRAVITY_SPELLINGS: FactSpellings = {
   replaceAll: [...STANDARD_SPELLINGS.replaceAll, "AllowMultiple"],
   query: ["query", "Query"],
   url: ["url", "Url", "URL"],
-  mcpServer: [...STANDARD_SPELLINGS.mcpServer, "ServerName", "McpServer"],
-  mcpTool: [...STANDARD_SPELLINGS.mcpTool, "ToolName", "McpTool"],
+  mcpServer: STANDARD_SPELLINGS.mcpServer,
+  mcpTool: STANDARD_SPELLINGS.mcpTool,
   subagentChildId: ["conversationId", ...STANDARD_SPELLINGS.subagentChildId],
   recipient: ["recipient", "Recipient"],
   timeout: [...STANDARD_SPELLINGS.timeout, "WaitMsBeforeAsync"],
@@ -110,6 +112,12 @@ const capacityFailureClass = (output: string | undefined): "capacity" | undefine
   output !== undefined && hasCapacityReasonToken(output) ? "capacity" : undefined
 
 const antigravityToolFacts = toolFactsFor(ANTIGRAVITY_SPELLINGS, false)
+const antigravityParseToolCall = parseToolCallFor(ANTIGRAVITY_SPELLINGS, false)
+const ANTIGRAVITY_PERMISSION_SPELLINGS = permissionSpellingsOf(ANTIGRAVITY_SPELLINGS, {
+  path: [...ANTIGRAVITY_SPELLINGS.path, "target_file", "targetFile", "search_path", "search_directory", "directory_path", "directory", "Directory", "dir"],
+  paths: ["paths", "Paths"],
+  url: [...ANTIGRAVITY_SPELLINGS.url, "uri", "Uri"],
+})
 
 const decodeAntigravitySteps = (input: Readonly<Record<string, unknown>>): { readonly target: string; readonly planText: string } | undefined =>
   decodeChecklistItems(input.steps ?? input.Steps, "steps")
@@ -374,7 +382,7 @@ const isAntigravityClarificationInteraction = (req: DialectPermissionRequest): b
   if (tc.locations !== undefined && tc.locations !== null && (!Array.isArray(tc.locations) || tc.locations.length > 0)) return false
   if (tc.content !== undefined && tc.content !== null && (!Array.isArray(tc.content) || tc.content.length > 0)) return false
   if (tc.rawInput !== undefined && tc.rawInput !== null) {
-    const parsed = parseToolCallFor(ANTIGRAVITY_SPELLINGS, false)({ kind: tc.kind, title: tc.title, rawInput: tc.rawInput, locations: tc.locations })
+    const parsed = antigravityParseToolCall({ kind: tc.kind, title: tc.title, rawInput: tc.rawInput, locations: tc.locations })
     if (!parsed.ok || parsed.paths.length > 0 || parsed.facts.path !== undefined || parsed.facts.workdir !== undefined || parsed.facts.command !== undefined || parsed.facts.url !== undefined) return false
     const rawRec = asInputRecord(tc.rawInput)
     if (rawRec === undefined || ANTIGRAVITY_OPERAND_KEYS.some((key) => rawRec[key] !== undefined && rawRec[key] !== null)) return false
@@ -392,7 +400,6 @@ const isAntigravityClarificationInteraction = (req: DialectPermissionRequest): b
 export const antigravityDialect: WireDialect = {
   id: "antigravity",
   displayName: "Antigravity",
-  envPreserve: /^(?:AGY_|ANTIGRAVITY_|GEMINI_|GOOGLE_|GCLOUD_|GCP_)/i,
   defaultSpawnEnv: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
   isClarificationInteractionRequest: isAntigravityClarificationInteraction,
   updateMeta: (update) => {
@@ -426,22 +433,16 @@ export const antigravityDialect: WireDialect = {
         ? {
           subagentStarted: {
             agentId: startedId.value,
-            ...(asString(started.title) === undefined ? {} : { title: asString(started.title) }),
-            ...(asString(started.task) === undefined ? {} : { task: asString(started.task) }),
-            ...(firstNonBlank(started, ["profile", "typeName", "TypeName", "agent"]) === undefined ? {} : { profile: firstNonBlank(started, ["profile", "typeName", "TypeName", "agent"]) }),
-            ...(asString(started.model) === undefined ? {} : { model: asString(started.model) }),
-            ...(asBoolean(started.isBackground) === undefined ? {} : { isBackground: asBoolean(started.isBackground) }),
+            ...opt("title", asString(started.title)),
+            ...opt("task", asString(started.task)),
+            ...opt("profile", firstNonBlank(started, ["profile", "typeName", "TypeName", "agent"])),
+            ...opt("model", asString(started.model)),
+            ...opt("isBackground", asBoolean(started.isBackground)),
           },
         }
         : {}),
       ...(!hasConflict && completedValid
-        ? {
-          subagentCompleted: {
-            agentId: completedId.value,
-            success: completedSuccess,
-            ...(asString(completed.summary) === undefined ? {} : { summary: asString(completed.summary) }),
-          },
-        }
+        ? { subagentCompleted: { agentId: completedId.value, success: completedSuccess, ...opt("summary", asString(completed.summary)) } }
         : {}),
       ...(parent !== undefined && parent !== "root" ? { subagentParent: parent } : {}),
     }
@@ -453,9 +454,7 @@ export const antigravityDialect: WireDialect = {
     ANTIGRAVITY_SPELLINGS.toolRoles !== undefined && Object.hasOwn(ANTIGRAVITY_SPELLINGS.toolRoles, name)
       ? ANTIGRAVITY_SPELLINGS.toolRoles[name]
       : undefined,
-  sessionSystemPromptMeta: (systemPrompt) => ({
-    antigravity: { systemPrompt: { append: systemPrompt } },
-  }),
+  sessionSystemPromptMeta: (systemPrompt) => ({ antigravity: { systemPrompt: { append: systemPrompt } } }),
   sessionMcpMeta: (mcpServers) => {
     const names = [...new Set(mcpServers.map((server) => server.name.trim()).filter((name) => name.length > 0))]
     return names.length === 0 ? undefined : { antigravity: { eagerMcpServers: names } }
@@ -466,17 +465,17 @@ export const antigravityDialect: WireDialect = {
   denialText: (text) => ANTIGRAVITY_DENIAL_MARKERS.find((marker) => text.includes(marker)),
   permissionOptionMeta: (meta) => {
     const warning = asRecord(meta["agy.security.warning"])
-    if (!warning) return undefined
-    return {
+    return warning === undefined ? undefined : {
       securityWarning: {
         severity: asString(warning.severity), risk: asString(warning.risk),
         title: asString(warning.title), message: asString(warning.message),
       },
     }
   },
+  permissionSpellings: ANTIGRAVITY_PERMISSION_SPELLINGS,
   toolFacts: (call) => enrichAntigravityFacts(call, antigravityToolFacts(call)),
   parseToolCall: (call) => {
-    const res = parseToolCallFor(ANTIGRAVITY_SPELLINGS, false)(call)
+    const res = antigravityParseToolCall(call)
     if (!res.ok) return res
     const input = asInputRecord(call.rawInput)
     if (input !== undefined) {

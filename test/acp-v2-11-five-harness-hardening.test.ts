@@ -227,9 +227,10 @@ const writeJsonRpcPeerScript = (dir: string, name: string, scriptBody: string): 
 
 describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & multimodal hardening", () => {
   describe("1. GitHub Copilot (github-copilot-acp)", () => {
-    test("scrubSpawnEnv preserves GH_TOKEN/GITHUB_TOKEN/GH_COPILOT_TOKEN/GITHUB_COPILOT_TOKEN/COPILOT_GITHUB_TOKEN for copilotDialect and strips them for devinDialect", () => {
+    test("scrubSpawnEnv drops ambient GitHub/Copilot/Devin token vars across dialects on default routes while keeping non-secret config vars", () => {
       const env: NodeJS.ProcessEnv = {
         PATH: "/usr/bin",
+        COPILOT_HOME: "/home/dev/.copilot",
         GH_TOKEN: testToken("ghp", "_ok1"),
         GITHUB_TOKEN: testToken("gho", "_ok2"),
         GH_COPILOT_TOKEN: testToken("ghc", "_ok3"),
@@ -237,21 +238,16 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
         COPILOT_GITHUB_TOKEN: testToken("cgh", "_ok5"),
         DEVIN_API_KEY: testToken("dev", "_ok6"),
       }
-      const copilotEnv = scrubSpawnEnv(env, copilotDialect)
-      expect(copilotEnv["GH_TOKEN"]).toBe("ghp_ok1")
-      expect(copilotEnv["GITHUB_TOKEN"]).toBe("gho_ok2")
-      expect(copilotEnv["GH_COPILOT_TOKEN"]).toBe("ghc_ok3")
-      expect(copilotEnv["GITHUB_COPILOT_TOKEN"]).toBe("ghcp_ok4")
-      expect(copilotEnv["COPILOT_GITHUB_TOKEN"]).toBe("cgh_ok5")
-      expect(copilotEnv["DEVIN_API_KEY"]).toBeUndefined()
-
-      const devinEnv = scrubSpawnEnv(env, devinDialect)
-      expect(devinEnv["GH_TOKEN"]).toBeUndefined()
-      expect(devinEnv["GITHUB_TOKEN"]).toBeUndefined()
-      expect(devinEnv["GH_COPILOT_TOKEN"]).toBeUndefined()
-      expect(devinEnv["GITHUB_COPILOT_TOKEN"]).toBeUndefined()
-      expect(devinEnv["COPILOT_GITHUB_TOKEN"]).toBeUndefined()
-      expect(devinEnv["DEVIN_API_KEY"]).toBe("dev_ok6")
+      for (const dialect of [copilotDialect, devinDialect]) {
+        const scrubbed = scrubSpawnEnv(env, dialect)
+        expect(scrubbed["COPILOT_HOME"]).toBe("/home/dev/.copilot")
+        expect(scrubbed["GH_TOKEN"]).toBeUndefined()
+        expect(scrubbed["GITHUB_TOKEN"]).toBeUndefined()
+        expect(scrubbed["GH_COPILOT_TOKEN"]).toBeUndefined()
+        expect(scrubbed["GITHUB_COPILOT_TOKEN"]).toBeUndefined()
+        expect(scrubbed["COPILOT_GITHUB_TOKEN"]).toBeUndefined()
+        expect(scrubbed["DEVIN_API_KEY"]).toBeUndefined()
+      }
     })
 
     test("Copilot MCP tool call with kind='read' and mcpServer/mcpTool routes through MCP permission mediation instead of malformed-operand", async () => {

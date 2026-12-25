@@ -2109,4 +2109,523 @@ process.stdin.on("end", () => process.exit(0));
       await oauth.dispose()
     }
   })
+
+  test("L4 + WF-NPT-08: honors env-first vs configured-first precedence, exposes acpBinarySource, billingMode, signInGuidance, authMethodOptions, and aligns broken active account authStatus", async () => {
+    const dir = makeTempDir("steward-rpc-l4-billing-")
+    const envDevinBin = join(dir, "env-devin")
+    const cfgDevinBin = join(dir, "cfg-devin")
+    const envClaudeBin = join(dir, "env-claude")
+    const cfgClaudeBin = join(dir, "cfg-claude")
+    const agyBin = join(dir, "agy")
+    const copilotBin = join(dir, "copilot")
+    const specs: ReadonlyArray<readonly [string, string]> = [
+      [envDevinBin, "3000.1.0"],
+      [cfgDevinBin, "3000.9.9"],
+      [envClaudeBin, "0.118.1"],
+      [cfgClaudeBin, "0.110.0"],
+      [agyBin, "1.6.1"],
+      [copilotBin, "1.0.129"],
+    ]
+    for (const [bin, ver] of specs) {
+      writeFileSync(bin, `#!/bin/sh\necho ${ver}\n`)
+      chmodSync(bin, 0o755)
+    }
+
+    const storage = hostStorage()
+    const host = pluginHostDouble({ storage, directory: dir })
+    const cleanEnv: NodeJS.ProcessEnv = { PATH: process.env["PATH"] ?? "", HOME: dir }
+    const osEnv = resolveCrossOsEnv({ env: cleanEnv, homedir: dir })
+    const settingsStore = createProviderSettingsStore({
+      storage,
+      secretStore: createMemorySecretStore(),
+      osEnv,
+      activeProjectDirectory: dir,
+      declarativeFor: (harnessId) =>
+        harnessId === "devin"
+          ? { binaryPath: cfgDevinBin }
+          : harnessId === "claude-acp"
+            ? { binaryPath: cfgClaudeBin }
+            : {},
+    })
+
+    // 1. antigravity: signed-in OAuth account -> subscription-oauth
+    storage.map.set("auth-state/antigravity", {
+      v: 1,
+      harness: "antigravity",
+      state: "signed-in",
+      recordedAt: "2026-12-20T00:00:00.000Z",
+      authEpoch: 1,
+      activeAccountId: "acct-oauth",
+      accounts: [
+        {
+          accountId: "acct-oauth",
+          label: "Work Google",
+          recordedAt: "2026-12-20T00:00:00.000Z",
+          oauthBinaryKind: "agy-cli",
+          authStatus: "verified",
+          ownership: { kind: "steward-local" },
+        },
+      ],
+    })
+    // 2. claude-acp: no authDoc, but harness-scoped secret API key env -> api-key
+    await settingsStore.setEnv(
+      { kind: "project", directory: dir },
+      { kind: "harness", harnessId: "claude-acp" },
+      "ANTHROPIC_API_KEY",
+      testToken("sk-ant-", "test-", "secret"),
+      true,
+    )
+    // 3. devin: live catalog-authenticated CLI with no authDoc -> external + cli-session
+    const cfgDevinProv: AcpBinaryProvenance = {
+      path: realPathOf(cfgDevinBin),
+      version: "3000.9.9",
+      source: "env",
+      identity: readArtifactIdentity(realPathOf(cfgDevinBin)),
+    }
+    storage.map.set("catalog-evidence/devin", {
+      v: 1,
+      harness: "devin",
+      updates: [
+        {
+          source: "session/new",
+          observedAt: "2026-12-20T00:00:00.000Z",
+          foreignSessionID: "f_devin_live",
+          harness: "devin",
+          acpBinary: cfgDevinProv,
+          authEpoch: 0,
+          accountId: "default",
+          cwd: dir,
+          model: { choices: ["swe-2"] },
+        },
+      ],
+    })
+    // 4. github-copilot: signed-in sibling verified, BUT active account is auth-failed -> authStatus "signed-out", billingMode "unknown"
+    storage.map.set("auth-state/github-copilot", {
+      v: 1,
+      harness: "github-copilot",
+      state: "signed-in",
+      recordedAt: "2026-12-20T00:00:00.000Z",
+      authEpoch: 2,
+      activeAccountId: "acct-broken",
+      accounts: [
+        {
+          accountId: "acct-ok",
+          label: "Healthy Sibling",
+          recordedAt: "2026-12-19T00:00:00.000Z",
+          oauthBinaryKind: "copilot-cli",
+          authStatus: "verified",
+          ownership: { kind: "steward-local" },
+        },
+        {
+          accountId: "acct-broken",
+          label: "Broken Account",
+          recordedAt: "2026-12-20T00:00:00.000Z",
+          oauthBinaryKind: "copilot-cli",
+          authStatus: "auth-failed",
+          ownership: { kind: "steward-local" },
+        },
+      ],
+    })
+
+    const acpBinary: Record<string, AcpBinaryProvenance> = {
+      // devin is configured-first: even when acpBinary reports source "env" with envDevinBin (3000.1.0),
+      // configured cfgDevinBin (3000.9.9) MUST win effectiveBinPath!
+      devin: { path: realPathOf(envDevinBin), version: "3000.1.0", source: "env" },
+      // claude-acp is env-first: source "env" with envClaudeBin (0.118.1) MUST win over configured cfgClaudeBin (0.110.0)!
+      "claude-acp": { path: realPathOf(envClaudeBin), version: "0.118.1", source: "env" },
+      antigravity: { path: realPathOf(agyBin), version: "1.6.1", source: "managed" },
+      "github-copilot": { path: realPathOf(copilotBin), version: "1.0.129", source: "path" },
+    }
+    const profiles = [devinProfile, antigravityProfile, claudeAcpProfile, githubCopilotProfile]
+    const oauth = createOAuthIntegrationController({
+      profiles,
+      storage,
+      settingsStore,
+      cwd: dir,
+      accountsRoot: join(dir, "accounts"),
+      osEnv,
+      baseEnv: cleanEnv,
+      resolveBinary: (id) => acpBinary[id]?.path ?? null,
+      onAuthChanged: async () => {},
+    })
+    const reg = await registerStewardProviderRpc({
+      rpc: host.context.rpc,
+      hostLabel: "l4-host",
+      cwd: dir,
+      profiles,
+      settingsStore,
+      oauth,
+      storage,
+      acpBinary,
+      resolveBinaryFor: (profile) => acpBinary[profile.id] ?? { path: null, version: null, source: "default" },
+      resolveDetectedFor: () => null,
+      resolveBridgeFor: () => true,
+      onCatalogInvalidate: async () => {},
+      onProviderReload: async () => {},
+      osEnv,
+      launchEnv: cleanEnv,
+    })
+
+    try {
+      const listed = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
+      const rows = isRecord(listed) && Array.isArray(listed["providers"]) ? listed["providers"].filter(isRecord) : []
+
+      const devinRow = rows.find((p) => p["harnessId"] === "devin")
+      expect(devinRow?.["version"]).toBe("3000.9.9")
+      expect(devinRow?.["acpBinarySource"]).toBe("configured")
+      expect(devinRow?.["signInGuidance"]).toBeTypeOf("string")
+      expect(Array.isArray(devinRow?.["authMethodOptions"]) ? devinRow?.["authMethodOptions"].length : 0).toBe(3)
+
+      const claudeRow = rows.find((p) => p["harnessId"] === "claude-acp")
+      expect(claudeRow?.["version"]).toBe("0.118.1")
+      expect(claudeRow?.["acpBinarySource"]).toBe("env")
+      expect(claudeRow?.["billingMode"]).toBe("api-key")
+      expect(Array.isArray(claudeRow?.["authMethodOptions"]) ? claudeRow?.["authMethodOptions"].length : 0).toBe(3)
+
+      const agyRow = rows.find((p) => p["harnessId"] === "antigravity")
+      expect(agyRow?.["acpBinarySource"]).toBe("managed")
+      expect(agyRow?.["authStatus"]).toBe("signed-in")
+      expect(agyRow?.["billingMode"]).toBe("subscription-oauth")
+      expect(String(agyRow?.["signInGuidance"] ?? "")).toContain("Google account")
+
+      const copilotRow = rows.find((p) => p["harnessId"] === "github-copilot")
+      expect(copilotRow?.["acpBinarySource"]).toBe("path")
+      expect(copilotRow?.["authStatus"]).toBe("signed-out")
+      expect(copilotRow?.["billingMode"]).toBe("unknown")
+
+      // Switch devin provenance to match cfgDevinProv so catalogAuthenticated activates cli-session
+      acpBinary["devin"] = cfgDevinProv
+      const listed2 = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
+      const rows2 = isRecord(listed2) && Array.isArray(listed2["providers"]) ? listed2["providers"].filter(isRecord) : []
+      const devinLive = rows2.find((p) => p["harnessId"] === "devin")
+      expect(devinLive?.["authStatus"]).toBe("external")
+      expect(devinLive?.["billingMode"]).toBe("cli-session")
+
+      // Active account with oauthBinaryKind "api-key" reports billingMode "api-key"
+      storage.map.set("auth-state/devin", {
+        v: 1,
+        harness: "devin",
+        state: "signed-in",
+        recordedAt: "2026-12-20T00:00:00.000Z",
+        authEpoch: 1,
+        activeAccountId: "acct-key",
+        accounts: [
+          {
+            accountId: "acct-key",
+            label: "API Key Account",
+            recordedAt: "2026-12-20T00:00:00.000Z",
+            oauthBinaryKind: "api-key",
+            authStatus: "verified",
+            ownership: { kind: "steward-local" },
+          },
+        ],
+      })
+      const listed3 = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
+      const rows3 = isRecord(listed3) && Array.isArray(listed3["providers"]) ? listed3["providers"].filter(isRecord) : []
+      const devinKey = rows3.find((p) => p["harnessId"] === "devin")
+      expect(devinKey?.["authStatus"]).toBe("signed-in")
+      expect(devinKey?.["billingMode"]).toBe("api-key")
+    } finally {
+      await reg.dispose()
+      await oauth.dispose()
+    }
+  })
+
+  test("Pass-1 R2: billingMode ignores scrubbed ambient launchEnv keys, returns unknown on pending-login/auth-failed active accounts, unmasks unisolated external Settings keys, reports Copilot plan-token, and scopes acpBinarySource accurately", async () => {
+    const dir = makeTempDir("steward-rpc-r2-billing-")
+    const otherDir = makeTempDir("steward-rpc-r2-other-")
+    const envDevinBin = join(dir, "env-devin")
+    const otherDevinBin = join(otherDir, "other-devin")
+    const claudeBin = join(dir, "claude-agent-acp")
+    const agyBin = join(dir, "agy")
+    const copilotBin = join(dir, "copilot")
+    const bins: ReadonlyArray<readonly [string, string]> = [
+      [envDevinBin, "3000.1.0"],
+      [otherDevinBin, "3000.17.27"],
+      [claudeBin, "0.118.1"],
+      [agyBin, "1.6.1"],
+      [copilotBin, "1.0.129"],
+    ]
+    for (const [bin, ver] of bins) {
+      writeFileSync(bin, `#!/bin/sh\necho ${ver}\n`)
+      chmodSync(bin, 0o755)
+    }
+
+    const storage = hostStorage()
+    const host = pluginHostDouble({ storage, directory: dir })
+    // Ambient shell keys that scrubSpawnEnv strips MUST NEVER trigger billingMode "api-key" or "plan-token"
+    const ambientLaunchEnv: NodeJS.ProcessEnv = {
+      PATH: process.env["PATH"] ?? "",
+      HOME: dir,
+      ANTHROPIC_API_KEY: testToken("sk-ant-", "ambient-", "shell"),
+      GEMINI_API_KEY: testToken("AIza", "ambient-", "shell"),
+      GH_TOKEN: testToken("ghp_", "ambient_", "shell"),
+      GITHUB_TOKEN: testToken("ghp_", "ambient2_", "shell"),
+    }
+    const osEnv = resolveCrossOsEnv({ env: ambientLaunchEnv, homedir: dir })
+    const settingsStore = createProviderSettingsStore({
+      storage,
+      secretStore: createMemorySecretStore(),
+      osEnv,
+      activeProjectDirectory: dir,
+      declarativeFor: () => ({}),
+    })
+    await settingsStore.setBinaryPath({ kind: "project", directory: otherDir }, "devin", otherDevinBin)
+
+    const claudeProv: AcpBinaryProvenance = {
+      path: realPathOf(claudeBin),
+      version: "0.118.1",
+      source: "path",
+      identity: readArtifactIdentity(realPathOf(claudeBin)),
+    }
+    const acpBinary: Record<string, AcpBinaryProvenance> = {
+      devin: { path: realPathOf(envDevinBin), version: "3000.1.0", source: "env" },
+      "claude-acp": claudeProv,
+      antigravity: { path: realPathOf(agyBin), version: "1.6.1", source: "managed" },
+      "github-copilot": { path: realPathOf(copilotBin), version: "1.0.129", source: "path" },
+    }
+    // Live catalog-authenticated claude-acp with NO authDoc and NO Settings key -> MUST be "cli-session" even with ambient ANTHROPIC_API_KEY
+    storage.map.set("catalog-evidence/claude-acp", {
+      v: 1,
+      harness: "claude-acp",
+      updates: [
+        {
+          source: "session/new",
+          observedAt: "2026-12-25T00:00:00.000Z",
+          foreignSessionID: "f_claude_live",
+          harness: "claude-acp",
+          acpBinary: claudeProv,
+          authEpoch: 0,
+          accountId: "default",
+          cwd: dir,
+          model: { choices: ["claude-sonnet"] },
+        },
+      ],
+    })
+    // antigravity & github-copilot unauthenticated (no authDoc, no catalog auth, no Settings key) -> MUST be "unknown" even with ambient GEMINI_API_KEY / GH_TOKEN!
+
+    const profiles = [devinProfile, antigravityProfile, claudeAcpProfile, githubCopilotProfile]
+    const oauth = createOAuthIntegrationController({
+      profiles,
+      storage,
+      settingsStore,
+      cwd: dir,
+      accountsRoot: join(dir, "accounts"),
+      osEnv,
+      baseEnv: ambientLaunchEnv,
+      resolveBinary: (id) => acpBinary[id]?.path ?? null,
+      onAuthChanged: async () => {},
+    })
+    const reg = await registerStewardProviderRpc({
+      rpc: host.context.rpc,
+      hostLabel: "r2-host",
+      cwd: dir,
+      profiles,
+      settingsStore,
+      oauth,
+      storage,
+      acpBinary,
+      resolveBinaryFor: (profile) => acpBinary[profile.id] ?? { path: null, version: null, source: "default" },
+      resolveDetectedFor: (profile) => (profile.id === "antigravity" ? realPathOf(agyBin) : null),
+      resolveBridgeFor: () => true,
+      onCatalogInvalidate: async () => {},
+      onProviderReload: async () => {},
+      osEnv,
+      launchEnv: ambientLaunchEnv,
+    })
+
+    try {
+      // (a) Ambient shell API keys in launchEnv never trigger api-key/plan-token
+      const listedAmbient = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
+      const rowsAmbient = isRecord(listedAmbient) && Array.isArray(listedAmbient["providers"]) ? listedAmbient["providers"].filter(isRecord) : []
+      expect(rowsAmbient.find((p) => p["harnessId"] === "claude-acp")?.["billingMode"]).toBe("cli-session")
+      expect(rowsAmbient.find((p) => p["harnessId"] === "antigravity")?.["billingMode"]).toBe("unknown")
+      expect(rowsAmbient.find((p) => p["harnessId"] === "github-copilot")?.["billingMode"]).toBe("unknown")
+
+      // Non-active project scope reports "configured" for its KV override (not active project's "env") and "path" for detected binary (not active project's "managed")
+      const listedOther = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: otherDir } })
+      const rowsOther = isRecord(listedOther) && Array.isArray(listedOther["providers"]) ? listedOther["providers"].filter(isRecord) : []
+      expect(rowsOther.find((p) => p["harnessId"] === "devin")?.["acpBinarySource"]).toBe("configured")
+      expect(rowsOther.find((p) => p["harnessId"] === "antigravity")?.["acpBinarySource"]).toBe("path")
+
+      // (b) authDoc state "signed-in" with active account pending-login or auth-failed MUST return "unknown" even when explicit Settings API key IS configured!
+      await settingsStore.setEnv(
+        { kind: "project", directory: dir },
+        { kind: "harness", harnessId: "claude-acp" },
+        "ANTHROPIC_API_KEY",
+        testToken("sk-ant-", "explicit-", "settings"),
+        true,
+      )
+      for (const brokenStatus of ["pending-login", "auth-failed"] as const) {
+        storage.map.set("auth-state/claude-acp", {
+          v: 1,
+          harness: "claude-acp",
+          state: "signed-in",
+          recordedAt: "2026-12-25T00:00:00.000Z",
+          authEpoch: 3,
+          activeAccountId: `acct-${brokenStatus}`,
+          accounts: [
+            {
+              accountId: `acct-${brokenStatus}`,
+              label: `Claude ${brokenStatus}`,
+              recordedAt: "2026-12-25T00:00:00.000Z",
+              oauthBinaryKind: "external",
+              authStatus: brokenStatus,
+              ownership: { kind: "steward-local" },
+            },
+          ],
+        })
+        const listedBroken = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
+        const rowsBroken = isRecord(listedBroken) && Array.isArray(listedBroken["providers"]) ? listedBroken["providers"].filter(isRecord) : []
+        expect(rowsBroken.find((p) => p["harnessId"] === "claude-acp")?.["billingMode"]).toBe("unknown")
+      }
+
+      // (c) Unisolated verified external / vendor-cli account (accountDir === undefined) with explicit Settings API key resolves to "api-key", while isolated external stays "cli-session"
+      for (const kind of ["external", "vendor-cli"] as const) {
+        storage.map.set("auth-state/claude-acp", {
+          v: 1,
+          harness: "claude-acp",
+          state: "signed-in",
+          recordedAt: "2026-12-25T00:00:00.000Z",
+          authEpoch: 4,
+          activeAccountId: `acct-uniso-${kind}`,
+          accounts: [
+            {
+              accountId: `acct-uniso-${kind}`,
+              label: `Unisolated ${kind}`,
+              recordedAt: "2026-12-25T00:00:00.000Z",
+              oauthBinaryKind: kind,
+              authStatus: "verified",
+              ownership: { kind: "steward-local" },
+            },
+          ],
+        })
+        const listedUniso = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
+        const rowsUniso = isRecord(listedUniso) && Array.isArray(listedUniso["providers"]) ? listedUniso["providers"].filter(isRecord) : []
+        expect(rowsUniso.find((p) => p["harnessId"] === "claude-acp")?.["billingMode"]).toBe("api-key")
+      }
+
+      storage.map.set("auth-state/claude-acp", {
+        v: 1,
+        harness: "claude-acp",
+        state: "signed-in",
+        recordedAt: "2026-12-25T00:00:00.000Z",
+        authEpoch: 5,
+        activeAccountId: "acct-iso-ext",
+        accounts: [
+          {
+            accountId: "acct-iso-ext",
+            label: "Isolated External",
+            recordedAt: "2026-12-25T00:00:00.000Z",
+            accountDir: "acct-iso-ext",
+            oauthBinaryKind: "external",
+            authStatus: "verified",
+            ownership: { kind: "steward-local" },
+          },
+        ],
+      })
+      const listedIso = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
+      const rowsIso = isRecord(listedIso) && Array.isArray(listedIso["providers"]) ? listedIso["providers"].filter(isRecord) : []
+      expect(rowsIso.find((p) => p["harnessId"] === "claude-acp")?.["billingMode"]).toBe("cli-session")
+
+      // (d) Copilot token account (oauthBinaryKind: "api-key" and explicit Settings GH_TOKEN) resolves to "plan-token"
+      storage.map.set("auth-state/github-copilot", {
+        v: 1,
+        harness: "github-copilot",
+        state: "signed-in",
+        recordedAt: "2026-12-25T00:00:00.000Z",
+        authEpoch: 1,
+        activeAccountId: "acct-gh-token",
+        accounts: [
+          {
+            accountId: "acct-gh-token",
+            label: "GitHub PAT",
+            recordedAt: "2026-12-25T00:00:00.000Z",
+            oauthBinaryKind: "api-key",
+            authStatus: "verified",
+            ownership: { kind: "steward-local" },
+          },
+        ],
+      })
+      const listedCopilotToken = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
+      const rowsCopilotToken = isRecord(listedCopilotToken) && Array.isArray(listedCopilotToken["providers"]) ? listedCopilotToken["providers"].filter(isRecord) : []
+      expect(rowsCopilotToken.find((p) => p["harnessId"] === "github-copilot")?.["billingMode"]).toBe("plan-token")
+
+      storage.map.delete("auth-state/github-copilot")
+      await settingsStore.setEnv(
+        { kind: "project", directory: dir },
+        { kind: "harness", harnessId: "github-copilot" },
+        "GH_TOKEN",
+        testToken("ghp_", "explicit_", "settings"),
+        true,
+      )
+      const listedCopilotEnv = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
+      const rowsCopilotEnv = isRecord(listedCopilotEnv) && Array.isArray(listedCopilotEnv["providers"]) ? listedCopilotEnv["providers"].filter(isRecord) : []
+      expect(rowsCopilotEnv.find((p) => p["harnessId"] === "github-copilot")?.["billingMode"]).toBe("plan-token")
+    } finally {
+      await reg.dispose()
+      await oauth.dispose()
+    }
+  })
+
+  test("Pass-2 Seat A #3: acpBinarySource reports env on global and non-active project scopes when env override wins", async () => {
+    const dir = makeTempDir("steward-rpc-global-env-src-")
+    const otherDir = makeTempDir("steward-rpc-other-env-src-")
+    const envClaude = join(dir, "env-claude-acp")
+    const envDevin = join(dir, "env-devin")
+    const pathClaude = join(dir, "path-claude-acp")
+    for (const p of [envClaude, envDevin, pathClaude]) {
+      writeFileSync(p, "#!/bin/sh\necho 1.0.0\n", { mode: 0o755 })
+    }
+    const storage = hostStorage()
+    const host = pluginHostDouble({ storage, directory: dir })
+    const osEnv = resolveCrossOsEnv({ platform: process.platform, arch: process.arch, env: process.env, homedir: dir })
+    const settingsStore = createProviderSettingsStore({ storage, secretStore: createMemorySecretStore(), osEnv })
+    const profiles = [claudeAcpProfile, devinProfile]
+    const acpBinary: Record<string, AcpBinaryProvenance> = {
+      "claude-acp": { path: realPathOf(envClaude), version: "1.0.0", source: "env" },
+      devin: { path: realPathOf(envDevin), version: "1.0.0", source: "env" },
+    }
+    const oauth = createOAuthIntegrationController({
+      profiles,
+      storage,
+      settingsStore,
+      cwd: dir,
+      accountsRoot: join(dir, "accounts"),
+      osEnv,
+      resolveBinary: (id) => acpBinary[id]?.path ?? null,
+      onAuthChanged: async () => {},
+    })
+    const reg = await registerStewardProviderRpc({
+      rpc: host.context.rpc,
+      hostLabel: "pass2-env-source",
+      cwd: dir,
+      profiles,
+      storage,
+      settingsStore,
+      oauth,
+      osEnv,
+      launchEnv: process.env,
+      acpBinary,
+      resolveBinaryFor: (p) => acpBinary[p.id] ?? { path: null, version: null, source: "default" },
+      // Even when envOverridePath matches detectedBinaryPath on devin, "env" must still win over "path".
+      resolveDetectedFor: (p) => (p.id === "claude-acp" ? realPathOf(pathClaude) : realPathOf(envDevin)),
+      resolveBridgeFor: () => true,
+      onCatalogInvalidate: async () => {},
+      onProviderReload: async () => {},
+    })
+    try {
+      for (const scope of [{ kind: "global" as const }, { kind: "project" as const, directory: otherDir }]) {
+        const listed = await invokeRpc(host, "providers.list", { scope })
+        const rows = isRecord(listed) && Array.isArray(listed["providers"]) ? listed["providers"].filter(isRecord) : []
+        const claudeRow = rows.find((p) => p["harnessId"] === "claude-acp")
+        const devinRow = rows.find((p) => p["harnessId"] === "devin")
+        expect(claudeRow?.["acpBinarySource"]).toBe("env")
+        expect(devinRow?.["acpBinarySource"]).toBe("env")
+      }
+    } finally {
+      await reg.dispose()
+      await oauth.dispose()
+    }
+  })
 })

@@ -3,6 +3,7 @@ import {
   asString,
   decodeTokenUsage,
   parseToolCallFor,
+  permissionSpellingsOf,
   STANDARD_SPELLINGS,
   toolFactsFor,
   type ErrorRefinement,
@@ -71,6 +72,9 @@ const CLAUDE_ACP_SPELLINGS: FactSpellings = {
 
 const claudeBaseToolFacts = toolFactsFor(CLAUDE_ACP_SPELLINGS, false)
 const claudeBaseParseToolCall = parseToolCallFor(CLAUDE_ACP_SPELLINGS, false)
+const CLAUDE_ACP_PERMISSION_SPELLINGS = permissionSpellingsOf(CLAUDE_ACP_SPELLINGS, {
+  path: [...CLAUDE_ACP_SPELLINGS.path, "target_file", "targetFile", "target_directory", "search_directory"],
+})
 
 const enrichClaudeFacts = (call: ForeignToolCall, base: ForeignToolFacts): ForeignToolFacts => {
   const input = asInputRecord(call.rawInput)
@@ -172,7 +176,7 @@ const CLAUDE_ACP_QUOTA_RE = /\b(?:rate_limit_error|credit balance is too low|usa
 export const claudeAcpDialect: WireDialect = {
   id: "claude-acp",
   displayName: "Claude Agent ACP",
-  envPreserve: /^(?:ANTHROPIC_|CLAUDE_)/i,
+  defaultSpawnEnv: { CLAUDE_CODE_ENTRYPOINT: "opencode" },
   authStatusAliases: ["_auth/status_update"],
   decodeAuthStatus: (method, params) => {
     if (method !== "_auth/status_update") return undefined
@@ -188,6 +192,8 @@ export const claudeAcpDialect: WireDialect = {
     meta: { "subagent-transcript": true },
   }),
   toolRole: (name) => (Object.hasOwn(CLAUDE_ACP_TOOL_ROLES, name) ? CLAUDE_ACP_TOOL_ROLES[name] : undefined),
+  permissionSpellings: CLAUDE_ACP_PERMISSION_SPELLINGS,
+  extractMcpIdentity: (call) => parseClaudeMcpName(call.name),
   subagentCardOperands: (name) => (name === "Agent" || name === "Task" || name === "agent" || name === "task" ? "full" : undefined),
   toolFacts: (call) => enrichClaudeFacts(call, claudeBaseToolFacts(call)),
   parseToolCall: (call) => {

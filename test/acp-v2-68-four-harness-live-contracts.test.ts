@@ -849,7 +849,7 @@ describe("ACP-V2-68 Cursor / Grok Build agent-host 2.0.25 live contracts", () =>
     expect(extendedRows.find((row) => String(row.id) === "unrelated-model")?.limit.context).toBe(0)
   })
 
-  test("Grok Build tool roles classify read_file, search_replace, hashline_edit, run_terminal_cmd/command, list_dir, web_search, web_fetch, todo_write, and Task case-safely", () => {
+  test("Grok Build tool roles classify read_file, search_replace, hashline_edit, run_terminal_cmd/command, list_dir, web_search, web_fetch, and Task case-safely while leaving todo_write non-write", () => {
     const expected = [
       ["read_file", "read"],
       ["search_replace", "edit"],
@@ -859,7 +859,6 @@ describe("ACP-V2-68 Cursor / Grok Build agent-host 2.0.25 live contracts", () =>
       ["list_dir", "list"],
       ["web_search", "websearch"],
       ["web_fetch", "webfetch"],
-      ["todo_write", "write"],
       ["Task", "subagent"],
       ["TASK", "subagent"],
       ["read", "read"],
@@ -872,6 +871,8 @@ describe("ACP-V2-68 Cursor / Grok Build agent-host 2.0.25 live contracts", () =>
       expect({ name, role: cursorDialect.toolRole?.(name) }).toEqual({ name, role })
       expect(cursorDialect.toolFacts?.({ name, kind: "other", rawInput: {} })?.toolRole).toBe(role)
     }
+    expect(cursorDialect.toolRole?.("todo_write")).toBeUndefined()
+    expect(cursorDialect.toolFacts?.({ name: "todo_write", kind: "other", rawInput: {} })?.toolRole).toBeUndefined()
   })
 })
 

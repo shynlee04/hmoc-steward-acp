@@ -253,19 +253,23 @@ describe("MH-25 spawn env boundary", () => {
         dirs.push(dir)
         const capture = join(dir, "env.ndjson")
         const accountId = "fixture-account"
-        const canonicalKey = profile.accountIsolation?.canonicalEnvVar
-        if (canonicalKey === undefined) throw new Error(`${profile.id} needs a canonical account key`)
+        const osEnv = resolveCrossOsEnv()
+        const resolvedBin = profile.launch.defaultCommand ?? "agy"
+        const expectedKey =
+          profile.accountIsolation?.resolveApiKeyEnvVar?.({ resolvedBin, platform: osEnv.platform }) ??
+          profile.accountIsolation?.canonicalEnvVar
+        if (expectedKey === undefined) throw new Error(`${profile.id} needs a canonical account key`)
         const settings = { HTTP_PROXY: "http://fixture.invalid", ...(source === "settings" ? secondaryAuth : {}) }
         const cache = createAccountLaunchCache({
           profiles: [profile],
-          osEnv: resolveCrossOsEnv(),
+          osEnv,
           settingsStore: {
             cachedHarnessEnv: () => settings,
             getAccountSecret: async () => "isolated-fixture-key",
           },
           accountsRootFor: () => join(dir, "accounts"),
           baseLaunchFor: () => ({}),
-          effectiveBinaryFor: () => "agy",
+          effectiveBinaryFor: () => resolvedBin,
           resolvedConnectEnv: () => undefined,
         })
         await cache.syncFromAuthState(profile.id, {
@@ -299,7 +303,7 @@ describe("MH-25 spawn env boundary", () => {
         const engine = await prepare({ cwd: dir, events: {}, accountId }).spawn()
         engines.push(engine)
         const env = readCapturedEnv(capture)
-        expect(env[canonicalKey]).toBe("isolated-fixture-key")
+        expect(env[expectedKey]).toBe("isolated-fixture-key")
         expect(env.HTTP_PROXY).toBe(settings.HTTP_PROXY)
         expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe("true")
         expect(env.SSL_CERT_FILE).toBe(launchEnv.SSL_CERT_FILE)
@@ -377,6 +381,8 @@ describe("MH-25 spawn env boundary", () => {
       "POSTGRES_URI",
       "GEMINI_API_KEY",
       "AGY_ADC_AUTH",
+      "DEVIN_TOKEN",
+      "WINDSURF_API_KEY",
     ]) {
       expect(env[key]).toBeUndefined()
     }
@@ -385,13 +391,11 @@ describe("MH-25 spawn env boundary", () => {
     expect(env.GEMINI_HOME).toBe(join(dir, "gemini-home"))
     expect(env.DEVIN_MODEL).toBe("swe-2")
     expect(env.DEVIN_PERMISSION_MODE).toBe("bypass")
-    expect(env.DEVIN_TOKEN).toBe("mh25-devin-preserved")
-    expect(env.WINDSURF_API_KEY).toBe("mh25-windsurf-preserved-devin")
     expect(env.ND_HOST_API).toBe("mh25-nd-preserved")
     expect(env.MH25_WORKSPACE_VAR).toBe("mh25-workspace-preserved")
   })
 
-  test("an antigravity engine keeps its own vendor contract env and drops Devin credential env", async () => {
+  test("an antigravity engine keeps non-secret runtime env and drops ambient credentials", async () => {
     const dir = mkdtempSync(join(tmpdir(), "engine-launch-mh25-env-agy-"))
     dirs.push(dir)
     const capture = join(dir, "env.ndjson")
@@ -408,13 +412,19 @@ describe("MH-25 spawn env boundary", () => {
     const engine = await spawnProfileEngine(spawnEnvView(capture, antigravityDialect), SPAWN_ENV_FIXTURE)({ cwd: dir, events: {} })
     engines.push(engine)
     const env = readCapturedEnv(capture)
-    for (const key of ["DEVIN_TOKEN", "DEVIN_API_KEY", "WINDSURF_API_KEY", "OPENAI_API_KEY", "GCP_SERVICE_KEY"]) {
+    for (const key of [
+      "DEVIN_TOKEN",
+      "DEVIN_API_KEY",
+      "WINDSURF_API_KEY",
+      "OPENAI_API_KEY",
+      "GCP_SERVICE_KEY",
+      "GEMINI_API_KEY",
+      "GOOGLE_APPLICATION_CREDENTIALS",
+      "AGY_ADC_AUTH",
+    ]) {
       expect(env[key]).toBeUndefined()
     }
-    expect(env.GEMINI_API_KEY).toBe("mh25-gemini-preserved")
     expect(env.GEMINI_HOME).toBe(join(dir, "gemini-home"))
-    expect(env.GOOGLE_APPLICATION_CREDENTIALS).toBe("mh25-gac-preserved")
-    expect(env.AGY_ADC_AUTH).toBe("mh25-adc-preserved")
     expect(env.ND_HOST_API).toBe("mh25-nd-preserved")
     expect(env.PATH).toBe(process.env.PATH)
   })

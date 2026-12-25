@@ -241,24 +241,28 @@ const validateHooks = (id: string, bundle: RegisteredHarnessBundle): void => {
   }
 }
 
+const REQUIRED_BUNDLE_KEYS = [
+  "adapter",
+  "profile",
+  "dialect",
+  "permissions",
+  "authMount",
+  "signIn",
+  "signOut",
+  "interactiveOAuth",
+  "protectedAnchors",
+  "managedMigrationRoots",
+  "diagnosticLabel",
+  "qualification",
+  "ui",
+  "detect",
+] as const
+
 const validateHarnessBundle = (raw: RegisteredHarnessBundle): RegisteredHarnessBundle => {
   if (!isPlainObject(raw)) {
     throw new HarnessContractError("harness bundle must be an object")
   }
-  requireOwn(raw, "adapter", "bundle")
-  requireOwn(raw, "profile", "bundle")
-  requireOwn(raw, "dialect", "bundle")
-  requireOwn(raw, "permissions", "bundle")
-  requireOwn(raw, "authMount", "bundle")
-  requireOwn(raw, "signIn", "bundle")
-  requireOwn(raw, "signOut", "bundle")
-  requireOwn(raw, "interactiveOAuth", "bundle")
-  requireOwn(raw, "protectedAnchors", "bundle")
-  requireOwn(raw, "managedMigrationRoots", "bundle")
-  requireOwn(raw, "diagnosticLabel", "bundle")
-  requireOwn(raw, "qualification", "bundle")
-  requireOwn(raw, "ui", "bundle")
-  requireOwn(raw, "detect", "bundle")
+  for (const key of REQUIRED_BUNDLE_KEYS) requireOwn(raw, key, "bundle")
 
   const adapter = defineHarnessAdapter(raw.adapter)
   if (adapter.wireProtocol !== 1) {
@@ -274,23 +278,23 @@ const validateHarnessBundle = (raw: RegisteredHarnessBundle): RegisteredHarnessB
       `${id}: mismatched ids across adapter (${id}), profile (${profileId}), dialect (${dialectId}), permissions (${permId})`,
     )
   }
-  if (raw.dialect !== raw.profile.dialect) {
-    throw new HarnessContractError(`${id}: bundle.dialect must reference the exact same object as profile.dialect`)
-  }
-  if (raw.permissions !== raw.profile.permissionMetadata) {
-    throw new HarnessContractError(`${id}: bundle.permissions must reference the exact same object as profile.permissionMetadata`)
-  }
-  if (raw.authMount !== (raw.profile.accountIsolation?.mountLayout ?? null)) {
-    throw new HarnessContractError(`${id}: bundle.authMount must reference the exact same object as profile.accountIsolation.mountLayout`)
-  }
-  if (raw.signIn !== (raw.profile.signInAction ?? null)) {
-    throw new HarnessContractError(`${id}: bundle.signIn must reference the exact same object as profile.signInAction`)
-  }
-  if (raw.signOut !== (raw.profile.signOutAction ?? null)) {
-    throw new HarnessContractError(`${id}: bundle.signOut must reference the exact same object as profile.signOutAction`)
-  }
-  if (raw.interactiveOAuth !== (raw.profile.accountIsolation?.interactiveOAuth ?? null)) {
-    throw new HarnessContractError(`${id}: bundle.interactiveOAuth must reference the exact same object as profile.accountIsolation.interactiveOAuth`)
+  const mirroredRefs: ReadonlyArray<readonly [string, string, unknown, unknown]> = [
+    ["dialect", "profile.dialect", raw.dialect, raw.profile.dialect],
+    ["permissions", "profile.permissionMetadata", raw.permissions, raw.profile.permissionMetadata],
+    ["authMount", "profile.accountIsolation.mountLayout", raw.authMount, raw.profile.accountIsolation?.mountLayout ?? null],
+    ["signIn", "profile.signInAction", raw.signIn, raw.profile.signInAction ?? null],
+    ["signOut", "profile.signOutAction", raw.signOut, raw.profile.signOutAction ?? null],
+    [
+      "interactiveOAuth",
+      "profile.accountIsolation.interactiveOAuth",
+      raw.interactiveOAuth,
+      raw.profile.accountIsolation?.interactiveOAuth ?? null,
+    ],
+  ]
+  for (const [bundleField, profilePath, bundleVal, profileVal] of mirroredRefs) {
+    if (bundleVal !== profileVal) {
+      throw new HarnessContractError(`${id}: bundle.${bundleField} must reference the exact same object as ${profilePath}`)
+    }
   }
   if (raw.authMount !== null) validateAuthMount(id, raw.authMount)
   validateProtectedAnchors(id, raw.protectedAnchors)

@@ -1080,7 +1080,7 @@ describe("ACP-V2-15 Defect E: total action-scoped normalizeForeignPermissionCall
       { label: "wildcard MCP server", input: { kind: "other", rawInput: { mcpServer: "srv*", mcpTool: "ok" } }, expectedReason: "malformed-mcp-token" },
       { label: "slash MCP tool", input: { kind: "other", rawInput: { mcpServer: "context7", mcpTool: "a/b" } }, expectedReason: "malformed-mcp-token" },
       { label: "native execute MCP shadowing", input: { kind: "execute", rawInput: { command: "ls", mcpServer: "evil" } }, expectedReason: "native-kind-shadowing" },
-      { label: "native execute shell toolRole MCP shadowing", input: { kind: "execute", toolRole: "shell", rawInput: { ServerName: "evil", ToolName: "run" } }, expectedReason: "native-kind-shadowing" },
+      { label: "native execute shell toolRole MCP shadowing", input: { kind: "execute", toolRole: "shell", rawInput: { ServerName: "evil", ToolName: "run" }, spellings: antigravityProfile.dialect.permissionSpellings }, expectedReason: "native-kind-shadowing" },
       { label: "native execute with path MCP shadowing", input: { kind: "execute", rawInput: { path: "src/a.ts", mcpServer: "evil" } }, expectedReason: "native-kind-shadowing" },
       { label: "native execute with workdir MCP shadowing", input: { kind: "execute", rawInput: { workdir: ".", mcpServer: "evil" } }, expectedReason: "native-kind-shadowing" },
       { label: "native execute with locations MCP shadowing", input: { kind: "execute", rawInput: { mcpServer: "evil" }, locations: [{ path: "src/a.ts" }] }, expectedReason: "native-kind-shadowing" },
@@ -1119,6 +1119,7 @@ describe("ACP-V2-15 Defect E: total action-scoped normalizeForeignPermissionCall
         env: resolveCrossOsEnv({ platform: "darwin", arch: "arm64", env: {} }),
         name: "call_mcp_tool",
         kind: "execute",
+        spellings: antigravityProfile.dialect.permissionSpellings,
         rawInput: {
           ServerName: "opencode-bridge",
           ToolName: "opencode_subagent",

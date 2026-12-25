@@ -6,7 +6,6 @@ import { type ForeignPermissionOp, decideStagedScope, FOREIGN_ASK_TOKEN_META } f
 import { type NativeAskResult, HostPermissionDeniedError } from "../host-permission"
 import {
   decideProtectedAnchor,
-  type ForeignPermissionSpellings,
   type NativePermissionRule,
   normalizeForeignPermissionCall,
 } from "../../core/permission-policy"
@@ -45,31 +44,6 @@ const externalDirectory = async (absolute: string, declared?: "directory"): Prom
     if ((await stat(absolute)).isDirectory()) return absolute
   } catch { /* A missing or unstatable operand gates on its parent. */ }
   return dirname(absolute)
-}
-
-const GATE_SPELLINGS: ForeignPermissionSpellings = {
-  command: ["command", "cmd", "CommandLine", "command_line", "commandLine", "Command"],
-  workdir: [
-    "workdir", "cwd", "Cwd", "working_directory", "workingDirectory",
-    "working_dir", "workingDir", "WorkingDir", "WorkingDirectory",
-  ],
-  path: [
-    "path", "file_path", "filePath", "Path", "TargetFile", "target_file", "targetFile",
-    "AbsolutePath", "absolute_path", "absolutePath", "notebook_path", "targetDirectory", "target_directory",
-    "SearchPath", "SearchDirectory", "search_directory", "DirectoryPath", "File", "directory", "Directory", "dir",
-  ],
-  paths: ["paths", "Paths"],
-  url: ["url", "Url", "URL", "uri", "Uri"],
-  pattern: ["pattern", "Pattern", "globPattern", "glob_pattern", "glob", "regex"],
-  query: ["query", "Query", "searchTerm", "search_term", "search_query", "searchQuery"],
-  patchText: ["patchText", "patch_text", "PatchText", "patch"],
-  mcpServer: [
-    "mcpServer", "mcp_server", "serverName", "server_name", "providerIdentifier",
-    "ServerName", "McpServer", "mcpServerName", "mcpConfigServerName", "mcp_server_name",
-  ],
-  mcpTool: [
-    "mcpTool", "mcp_tool", "toolName", "tool_name", "ToolName", "McpTool", "mcpToolName", "mcp_tool_name",
-  ],
 }
 
 export type PermissionGate = {
@@ -118,18 +92,17 @@ const planGates = async (
     ? request.toolCall.name
     : undefined
   const foreignName = meta?.toolName ?? directName ?? toolCallHint?.toolName
-  const nameHints = foreignName !== undefined || request.toolCall?.rawInput !== undefined || request.toolCall?.title !== undefined || request.toolCall?.content !== undefined
+  const nameHints = foreignName !== undefined || request.toolCall?.rawInput !== undefined || request.toolCall?.content !== undefined
     ? dialect.toolFacts?.({
         ...(foreignName === undefined ? {} : { name: foreignName }),
         kind: request.toolCall?.kind,
-        title: request.toolCall?.title,
         rawInput: request.toolCall?.rawInput,
         ...(request.toolCall?.content === undefined ? {} : { content: request.toolCall.content }),
       })
     : undefined
   const toolRole = (foreignName === undefined ? undefined : dialect.toolRole?.(foreignName)) ?? nameHints?.toolRole
-  const mcpServerHint = toolCallHint?.mcpServer ?? meta?.mcpServer ?? nameHints?.mcpServer
-  const mcpToolHint = toolCallHint?.mcpTool ?? meta?.mcpTool ?? nameHints?.mcpTool
+  const mcpServerHint = toolCallHint?.mcpServer ?? meta?.mcpServer
+  const mcpToolHint = toolCallHint?.mcpTool ?? meta?.mcpTool
   const normalized = normalizeForeignPermissionCall({
     toolCallId: request.toolCall?.toolCallId,
     ...(foreignName === undefined ? {} : { name: foreignName }),
@@ -146,7 +119,8 @@ const planGates = async (
     env,
     floor: runtime.permissionFloor,
     rules: liveRules,
-    spellings: GATE_SPELLINGS,
+    ...(dialect.permissionSpellings === undefined ? {} : { spellings: dialect.permissionSpellings }),
+    ...(dialect.extractMcpIdentity === undefined ? {} : { extractMcpIdentity: dialect.extractMcpIdentity }),
   })
   if (normalized.kind === "refused") return { kind: "refused", reason: "malformed-operand", detail: normalized.detail }
   const external: string[] = []

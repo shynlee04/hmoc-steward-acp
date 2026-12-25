@@ -8,10 +8,10 @@ import type {
 import { permissionModesFor } from "../../core/harness-permission-config"
 import {
   isDarwinPlatform,
-  isWindowsPlatform,
   pathFor,
   resolveCrossOsEnv,
   resolveManagedAcpBinaryPath,
+  windowsAppDataEnv,
   type CrossOsEnv,
 } from "../../cross-os-platform"
 import type { BuiltinHarnessProfileDeclarationFor, HarnessProfile } from "../../harness-profile-types"
@@ -53,10 +53,7 @@ export const ANTIGRAVITY_AUTH_MOUNT: AuthMountDescriptor = Object.freeze({
         reason: `antigravity: account "${acct}" was signed in with "${storedVariant}" OAuth storage, which conflicts with the active "${variant}" binary${binNote}. Switch the Antigravity binary back to "${storedVariant}" or reconnect this account via /connect or /acp-harnesses.`,
       }
     }
-    const p = pathFor(platform)
-    const winEnv: Readonly<Record<string, string>> = isWindowsPlatform(platform)
-      ? { APPDATA: p.join(accountDir, "appdata"), LOCALAPPDATA: p.join(accountDir, "localappdata") }
-      : {}
+    const winEnv = windowsAppDataEnv(accountDir, platform)
     if (variant === "agy-par") {
       return {
         ok: true,

@@ -7,7 +7,7 @@
 //   node bin/hmoc-steward-acp.mjs --diagnostics [--json]          # redacted report, no writes
 //
 // Exit codes: 0 ok · 1 opencode missing/not a supported v2 · 2 conflict, invalid override, or no usable Harness · 3 config error
-import { existsSync, lstatSync, readFileSync, statSync } from "node:fs"
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs"
 import path from "node:path"
 import { parse } from "jsonc-parser"
 // Cross-platform behavior comes from the shared plain-JS platform seam.
@@ -327,21 +327,75 @@ for (const id of RUNTIME_HARNESS_IDS) {
 // executed). Any other outcome — another package, an unresolvable or
 // non-path spec — stays foreign and its options are never scanned as our
 // claims.
-const thisPluginEntryFor = (cfgPath) => (candidate) => {
+const verifiedPackageJsonInDir = (dir, pkgPath) => {
+  const lst = safeTry(() => lstatSync(pkgPath), undefined)
+  if (lst === undefined || !lst.isFile() || lst.isSymbolicLink()) return undefined
+  const realDir = safeTry(() => realpathSync(dir), undefined)
+  const realPkg = safeTry(() => realpathSync(pkgPath), undefined)
+  return realDir !== undefined && realPkg !== undefined && path.dirname(realPkg) === realDir ? realPkg : undefined
+}
+
+const findEnclosingPackageJson = (entryFilePath) => {
+  let cur = path.dirname(entryFilePath)
+  while (true) {
+    if (path.basename(cur).toLowerCase() === "node_modules") return undefined
+    const candidate = path.join(cur, "package.json")
+    if (safeTry(() => lstatSync(candidate), undefined) !== undefined) {
+      return verifiedPackageJsonInDir(cur, candidate)
+    }
+    const parent = path.dirname(cur)
+    if (parent === cur) return undefined
+    cur = parent
+  }
+}
+
+const thisPluginEntryFor = (cfgPath, onMissingOrError) => (candidate) => {
   if (family(candidate) !== undefined) return true
+  let decoded
   try {
-    const decoded = fileUriToPath(candidate, hostCtx.platform)
-    const token = decoded.startsWith("file:") ? decoded.slice(5) : decoded
-    const expanded = expandHomePath(token, hostCtx)
-    const pathSpelled =
-      decoded !== candidate || decoded.startsWith("file:") || expanded === "." || expanded === ".." ||
-      expanded.startsWith("./") || expanded.startsWith("../") || expanded.startsWith(".\\") || expanded.startsWith("..\\") ||
-      (expanded.startsWith(".") && hasPathSeparator(expanded, hostCtx.platform)) || isAbsolutePathToken(expanded, hostCtx.platform)
-    if (!pathSpelled) return false
-    const dir = isAbsolutePathToken(expanded, hostCtx.platform) ? expanded : path.resolve(path.dirname(cfgPath), expanded)
-    const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"))
+    decoded = fileUriToPath(candidate, hostCtx.platform)
+  } catch (error) {
+    const code = error && typeof error === "object" && typeof error.code === "string"
+      ? error.code
+      : error instanceof Error && error.message
+        ? error.message
+        : "invalid file URI"
+    onMissingOrError?.(candidate, code)
+    return false
+  }
+  const token = decoded.startsWith("file:") ? decoded.slice(5) : decoded
+  const expanded = expandHomePath(token, hostCtx)
+  const pathSpelled =
+    decoded !== candidate || decoded.startsWith("file:") || expanded === "." || expanded === ".." ||
+    expanded.startsWith("./") || expanded.startsWith("../") || expanded.startsWith(".\\") || expanded.startsWith("..\\") ||
+    (expanded.startsWith(".") && hasPathSeparator(expanded, hostCtx.platform)) || isAbsolutePathToken(expanded, hostCtx.platform)
+  if (!pathSpelled) return false
+  const target = isAbsolutePathToken(expanded, hostCtx.platform) ? expanded : path.resolve(path.dirname(cfgPath), expanded)
+  let realTarget
+  let st
+  try {
+    realTarget = realpathSync(target)
+    st = statSync(realTarget)
+  } catch (error) {
+    const code = error && typeof error === "object" && typeof error.code === "string" ? error.code : "unreadable"
+    onMissingOrError?.(candidate, code === "ENOENT" ? "ENOENT: path not found" : code)
+    return false
+  }
+  const pkgPath = st.isFile()
+    ? findEnclosingPackageJson(realTarget)
+    : st.isDirectory()
+      ? verifiedPackageJsonInDir(realTarget, path.join(realTarget, "package.json"))
+      : undefined
+  if (pkgPath === undefined) {
+    onMissingOrError?.(candidate, "ENOENT: enclosing package.json not found")
+    return false
+  }
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, "utf8"))
     return pkg !== null && typeof pkg === "object" && !Array.isArray(pkg) && typeof pkg.name === "string" && family(pkg.name) !== undefined
-  } catch {
+  } catch (error) {
+    const code = error && typeof error === "object" && typeof error.code === "string" ? error.code : "invalid package.json"
+    onMissingOrError?.(candidate, code)
     return false
   }
 }
@@ -364,14 +418,27 @@ const findExistingPluginEntry = (list, isStewardSpec) => {
 
 const inspectScopeConfig = (isProject, strict) => {
   const loaded = readScopeConfig(isProject, strict)
+  const missingLocalSpecs = []
+  const missingLocalSeen = new Set()
+  const recordMissingLocalSpec = (candidate, detail) => {
+    const key = `${candidate}\u0000${detail}`
+    if (missingLocalSeen.has(key)) return
+    missingLocalSeen.add(key)
+    missingLocalSpecs.push(`${candidate} (${detail})`)
+  }
   const isStewardSpec = thisPluginEntryFor(loaded.configPath)
+  const isStewardConfigEntry = thisPluginEntryFor(loaded.configPath, recordMissingLocalSpec)
   const optionClaims = []
   const runtimeVariantByHarness = {}
   const runtimeVariantConflicts = []
   const malformedOptionClaims = []
   for (const e of loaded.entries) {
+    if (typeof e === "string") {
+      if (!e.startsWith("-")) isStewardConfigEntry(e)
+      continue
+    }
     if (e === null || typeof e !== "object" || Array.isArray(e) || typeof e.package !== "string") continue
-    if (!isStewardSpec(e.package)) continue
+    if (!isStewardConfigEntry(e.package)) continue
     const options = e.options
     if (options === undefined) continue
     if (options === null || typeof options !== "object" || Array.isArray(options)) {
@@ -434,6 +501,7 @@ const inspectScopeConfig = (isProject, strict) => {
     ...loaded,
     projectScope: isProject,
     isStewardSpec,
+    missingLocalSpecs,
     runtimeVariantByHarness,
     runtimeVariantConflicts,
     resolvedClaim,
@@ -602,6 +670,8 @@ if (cli.diagnostics) {
         harnesses,
         ...(activeState.configError === undefined ? {} : { configError: activeState.configError }),
         ...(activeState.invalidClaims.length === 0 ? {} : { invalidClaims: activeState.invalidClaims.map((c) => `${c.label}=${String(c.bin)}`) }),
+        ...(activeState.runtimeVariantConflicts.length === 0 ? {} : { runtimeVariantConflicts: activeState.runtimeVariantConflicts }),
+        ...(activeState.missingLocalSpecs.length === 0 ? {} : { missingLocalSpecs: activeState.missingLocalSpecs }),
       },
       { homeDir: resolveHome(hostCtx), env: hostCtx.env, platform: hostCtx.platform, json: cli.json, harnessLabels: HARNESS_DIAGNOSTIC_LABELS },
     ),
@@ -616,6 +686,7 @@ if (missing.length === RUNTIME_HARNESS_IDS.length && !cli.force) {
     `Only this missing-all-Harnesses condition allows explicit deferred wiring: pass --force to wire ${activeState.configPath} before installing a Harness CLI.`,
   ])
 }
+for (const entry of activeState.missingLocalSpecs) console.error(`[${PKG}] warn: local plugin path spec ${entry}.`)
 for (const m of missing) console.error(`[${PKG}] warn: no usable ${m}.`)
 
 if (cli.check) {

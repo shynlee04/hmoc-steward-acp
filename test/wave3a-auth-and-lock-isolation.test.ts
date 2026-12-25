@@ -511,9 +511,11 @@ describe("Wave 3A /connect keys are memory-only", () => {
     const accountId = doc!.accounts!.find((entry) => connectCredentialIdOf(entry) === credId)!.accountId
     expect(fixture.bridge.resolvedAccountEnv("devin", accountId)).toEqual({ WINDSURF_API_KEY: "sk-host" })
     expect(await fixture.settingsStore.getAccountSecret("devin", accountId, "WINDSURF_API_KEY")).toBeUndefined()
+    expect(await fixture.settingsStore.getAccountSecret("devin", accountId, "DEVIN_API_KEY")).toBeUndefined()
 
-    // Simulate a legacy disk copy left by the previous release.
+    // Simulate legacy disk copies left under both canonical WINDSURF_API_KEY and alias DEVIN_API_KEY.
     await fixture.settingsStore.setAccountSecret("devin", accountId, "WINDSURF_API_KEY", "sk-host")
+    await fixture.settingsStore.setAccountSecret("devin", accountId, "DEVIN_API_KEY", "sk-legacy")
     const coldBridge = await createNativeIntegrationBridge({
       profiles: [devinProfile],
       integration: fixture.mock.integration,
@@ -529,6 +531,7 @@ describe("Wave 3A /connect keys are memory-only", () => {
     await coldBridge.reconcileHarness("devin")
     expect((await readAuthState(fixture.storage.storage, "devin"))?.authEpoch).toBe(doc!.authEpoch)
     expect(await fixture.settingsStore.getAccountSecret("devin", accountId, "WINDSURF_API_KEY")).toBeUndefined()
+    expect(await fixture.settingsStore.getAccountSecret("devin", accountId, "DEVIN_API_KEY")).toBeUndefined()
     expect(coldBridge.resolvedAccountEnv("devin", accountId)).toEqual({ WINDSURF_API_KEY: "sk-host" })
   })
 

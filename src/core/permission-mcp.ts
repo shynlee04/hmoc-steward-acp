@@ -59,6 +59,15 @@ const validateMcpToken = (raw: string | undefined): ValidatedMcpToken => {
 export interface ParsedMcpIdentity {
   readonly server: string
   readonly tool?: string
+  readonly conflict?: boolean
+}
+
+export interface ForeignMcpIdentityCall {
+  readonly name?: string
+  readonly kind?: unknown
+  readonly title?: unknown
+  readonly rawInput?: unknown
+  readonly content?: unknown
 }
 
 export const isMcpResourceUri = (raw: string): boolean => /^mcp:\/\//i.test(raw.trim())
@@ -82,7 +91,7 @@ const MCP_RESOURCE_WRAPPER_NAMES: ReadonlySet<string> = new Set([
 export type McpCallResolution =
   | { readonly kind: "none" }
   | { readonly kind: "missing-token"; readonly action: string }
-  | { readonly kind: "invalid"; readonly reason: "malformed-operand" | "malformed-mcp-token" | "credentialed-url"; readonly detail: string }
+  | { readonly kind: "invalid"; readonly reason: "malformed-operand" | "malformed-mcp-token" | "credentialed-url" | "conflicting-aliases"; readonly detail: string }
   | {
     readonly kind: "resolved"
     readonly action: string
@@ -100,21 +109,40 @@ const parsePrefixedMcpToolName = (name: string | undefined): ParsedMcpIdentity |
   return { server: rest.slice(0, sep), tool: rest.slice(sep + 2) }
 }
 
+type UseToolWrapperResult =
+  | { readonly kind: "none" }
+  | { readonly kind: "conflict" }
+  | { readonly kind: "found"; readonly server: string; readonly tool: string }
+
+const USE_TOOL_KEYS = ["tool", "toolName", "tool_name", "name"] as const
+
 const parseUseToolMcpWrapper = (
   name: string | undefined,
   record: Readonly<Record<string, unknown>>,
-): ParsedMcpIdentity | undefined => {
-  if (name !== "use_tool" && record._toolName !== "use_tool") return undefined
-  for (const key of ["tool", "toolName", "tool_name", "name"] as const) {
+): UseToolWrapperResult => {
+  if (name !== "use_tool" && record._toolName !== "use_tool") return { kind: "none" }
+  let found: { readonly server: string; readonly tool: string } | undefined
+  const plainToolAliases: string[] = []
+  for (const key of USE_TOOL_KEYS) {
     const val = record[key]
     if (typeof val !== "string") continue
     const trimmed = val.trim()
+    if (trimmed === "") continue
     const sep = trimmed.indexOf("__")
-    if (sep > 0 && sep + 2 < trimmed.length) {
-      return { server: trimmed.slice(0, sep), tool: trimmed.slice(sep + 2) }
+    if (sep !== -1) {
+      if (sep <= 0 || sep + 2 >= trimmed.length) return { kind: "conflict" }
+      const candidate = { server: trimmed.slice(0, sep), tool: trimmed.slice(sep + 2) }
+      if (found !== undefined && (found.server !== candidate.server || found.tool !== candidate.tool)) {
+        return { kind: "conflict" }
+      }
+      found = candidate
+    } else if (key !== "name") {
+      plainToolAliases.push(trimmed)
     }
   }
-  return undefined
+  if (found === undefined) return { kind: "none" }
+  if (plainToolAliases.some((alias) => alias !== found.tool)) return { kind: "conflict" }
+  return { kind: "found", ...found }
 }
 
 export const isTrustedMcpRequest = (input: {
@@ -130,13 +158,33 @@ export const isTrustedMcpRequest = (input: {
   readonly urlKeys: readonly string[]
   readonly mcpServerHint?: string
   readonly mcpToolHint?: string
+  readonly dialectMcpIdentity?: ParsedMcpIdentity
 }): boolean => {
   if (input.hasConflictingRole || input.isPatchTool || input.isListTool || input.isGlobTool || input.isWebSearchTool) return false
-  if (parsePrefixedMcpToolName(input.toolNameRaw) !== undefined || parseUseToolMcpWrapper(input.toolNameRaw, input.record) !== undefined) return true
+  if (input.dialectMcpIdentity !== undefined) return true
+  if (parsePrefixedMcpToolName(input.toolNameRaw) !== undefined || parseUseToolMcpWrapper(input.toolNameRaw, input.record).kind !== "none") return true
   if (input.toolNameLower !== undefined && MCP_WRAPPER_NAMES.has(input.toolNameLower)) return true
   if (input.mcpServerHint !== undefined || input.mcpToolHint !== undefined) return true
   const hasServer = input.mcpServerKeys.some((k) => input.record[k] !== undefined)
   return hasServer && input.urlKeys.some((k) => typeof input.record[k] === "string" && isMcpResourceUri(input.record[k]))
+}
+
+const resolveUnifiedMcpToken = (
+  field: "server" | "tool",
+  candidates: readonly (string | undefined)[],
+): ValidatedMcpToken | { readonly kind: "invalid"; readonly reason: "conflicting-aliases"; readonly detail: string } => {
+  const validValues = new Set<string>()
+  for (const candidate of candidates) {
+    const checked = validateMcpToken(candidate)
+    if (checked.kind === "invalid") return checked
+    if (checked.kind === "valid") validValues.add(checked.value)
+  }
+  if (validValues.size === 0) return { kind: "missing" }
+  if (validValues.size > 1) {
+    return { kind: "invalid", reason: "conflicting-aliases", detail: `conflicting MCP ${field} aliases` }
+  }
+  const [value] = validValues
+  return value === undefined ? { kind: "missing" } : { kind: "valid", value }
 }
 
 export const resolveMcpCall = (input: {
@@ -149,36 +197,75 @@ export const resolveMcpCall = (input: {
   readonly toolNonStandard?: boolean
   readonly mcpServerHint?: string
   readonly mcpToolHint?: string
+  readonly dialectMcpIdentity?: ParsedMcpIdentity
   readonly permissionPrefix: string
   readonly pathKeys: readonly string[]
   readonly multiPathKeys: readonly string[]
+  readonly workdirKeys?: readonly string[]
+  readonly urlKeys?: readonly string[]
 }): McpCallResolution => {
-  const prefixedMcp = parsePrefixedMcpToolName(input.toolNameRaw)
-  const useToolMcp = parseUseToolMcpWrapper(input.toolNameRaw, input.record)
+  if (input.dialectMcpIdentity?.conflict === true) {
+    return { kind: "invalid", reason: "conflicting-aliases", detail: "conflicting MCP wrapper tool aliases" }
+  }
+  const prefixedMcp = input.dialectMcpIdentity ?? parsePrefixedMcpToolName(input.toolNameRaw)
+  const useToolParsed = parseUseToolMcpWrapper(input.toolNameRaw, input.record)
+  if (useToolParsed.kind === "conflict") {
+    return { kind: "invalid", reason: "conflicting-aliases", detail: "conflicting MCP wrapper tool aliases" }
+  }
+  const useToolMcp = useToolParsed.kind === "found" ? useToolParsed : undefined
   const isWrapper = input.toolNameLower !== undefined && MCP_WRAPPER_NAMES.has(input.toolNameLower)
-  const wrapperServer =
+  const wrapperServerLower =
     isWrapper && typeof input.record["server"] === "string" && input.record["server"].trim() !== ""
       ? input.record["server"]
-      : isWrapper && typeof input.record["Server"] === "string" && input.record["Server"].trim() !== ""
-        ? input.record["Server"]
-        : undefined
-  const rawServer = input.mcpServerHint ?? prefixedMcp?.server ?? useToolMcp?.server ?? input.srvValue ?? wrapperServer
-  const rawTool =
-    input.mcpToolHint ??
-    prefixedMcp?.tool ??
-    useToolMcp?.tool ??
-    input.toolValue ??
-    (input.toolNameLower !== undefined && MCP_RESOURCE_WRAPPER_NAMES.has(input.toolNameLower) ? input.toolNameLower : undefined)
-  if (rawServer === undefined && rawTool === undefined && !input.srvNonStandard && !input.toolNonStandard) {
+      : undefined
+  const wrapperServerUpper =
+    isWrapper && typeof input.record["Server"] === "string" && input.record["Server"].trim() !== ""
+      ? input.record["Server"]
+      : undefined
+  const isUseTool = input.toolNameRaw === "use_tool" || input.record._toolName === "use_tool"
+  const derivedForUseTool = useToolMcp ?? (isUseTool ? prefixedMcp : undefined)
+  const normalizedExplicitTool =
+    derivedForUseTool?.tool !== undefined &&
+    input.toolValue !== undefined &&
+    input.toolValue === `${derivedForUseTool.server}__${derivedForUseTool.tool}`
+      ? derivedForUseTool.tool
+      : input.toolValue
+  const serverCandidates = [
+    input.mcpServerHint,
+    prefixedMcp?.server,
+    useToolMcp?.server,
+    input.srvValue,
+    wrapperServerLower,
+    wrapperServerUpper,
+  ]
+  const toolCandidates = [
+    input.mcpToolHint,
+    prefixedMcp?.tool,
+    useToolMcp?.tool,
+    normalizedExplicitTool,
+  ]
+  const hasAnyServer = serverCandidates.some((c) => c !== undefined)
+  const hasAnyTool = toolCandidates.some((c) => c !== undefined)
+  const resourceFallbackTool =
+    !hasAnyTool && input.toolNameLower !== undefined && MCP_RESOURCE_WRAPPER_NAMES.has(input.toolNameLower)
+      ? input.toolNameLower
+      : undefined
+  if (!hasAnyServer && !hasAnyTool && resourceFallbackTool === undefined && !input.srvNonStandard && !input.toolNonStandard) {
     return { kind: "none" }
   }
-  const srvVal = validateMcpToken(rawServer)
+  const srvVal = resolveUnifiedMcpToken("server", serverCandidates)
   if (srvVal.kind === "invalid") return { kind: "invalid", reason: srvVal.reason, detail: srvVal.detail }
-  const toolVal = validateMcpToken(rawTool)
+  const toolVal = resolveUnifiedMcpToken("tool", hasAnyTool ? toolCandidates : [resourceFallbackTool])
   if (toolVal.kind === "invalid") return { kind: "invalid", reason: toolVal.reason, detail: toolVal.detail }
   if (srvVal.kind === "missing") return { kind: "missing-token", action: `${input.permissionPrefix}mcp` }
   const toolStr = toolVal.kind === "valid" ? toolVal.value : undefined
-  const extracted = extractMcpCandidatePaths(input.record, input.pathKeys, input.multiPathKeys)
+  const extracted = extractMcpCandidatePaths(
+    input.record,
+    input.pathKeys,
+    input.multiPathKeys,
+    input.workdirKeys ?? [],
+    input.urlKeys ?? [],
+  )
   if (!extracted.ok) return { kind: "invalid", reason: extracted.reason, detail: extracted.detail }
   return {
     kind: "resolved",
@@ -190,45 +277,52 @@ export const resolveMcpCall = (input: {
   }
 }
 
-const MCP_NESTED_ARG_CONTAINERS = ["Arguments", "arguments", "args", "params", "input", "payload"] as const
+const MCP_NESTED_ARG_CONTAINERS: ReadonlySet<string> = new Set(["arguments", "args", "params", "input", "payload"])
 
 const MCP_FILE_PATH_KEYS: ReadonlySet<string> = new Set([
   "path",
-  "file_path",
-  "filePath",
-  "Path",
-  "TargetFile",
-  "target_file",
-  "targetFile",
-  "AbsolutePath",
-  "absolute_path",
-  "notebook_path",
   "file",
   "filename",
   "filepath",
-  "sourcePath",
-  "destPath",
-  "destinationPath",
+  "file_path",
+  "targetfile",
+  "target_file",
+  "absolutepath",
+  "absolute_path",
+  "notebookpath",
+  "notebook_path",
+  "sourcepath",
+  "source_path",
+  "destpath",
+  "dest_path",
+  "destinationpath",
+  "destination_path",
 ])
 
 const MCP_DIR_PATH_KEYS: ReadonlySet<string> = new Set([
-  "targetDirectory",
+  "targetdirectory",
   "target_directory",
-  "SearchDirectory",
+  "searchdirectory",
   "search_directory",
+  "searchpath",
+  "search_path",
+  "directorypath",
+  "directory_path",
   "directory",
-  "Directory",
   "dir",
   "workdir",
+  "work_dir",
   "cwd",
-  "Cwd",
+  "workingdir",
+  "working_dir",
+  "workingdirectory",
   "working_directory",
-  "workingDirectory",
-  "rootPath",
+  "rootpath",
+  "root_path",
 ])
 
-const MCP_MULTI_PATH_KEYS: ReadonlySet<string> = new Set(["paths", "Paths", "files", "Files"])
-const MCP_URI_KEYS: ReadonlySet<string> = new Set(["uri", "Uri", "url", "Url", "URL"])
+const MCP_MULTI_PATH_KEYS: ReadonlySet<string> = new Set(["paths", "files"])
+const MCP_URI_KEYS: ReadonlySet<string> = new Set(["uri", "url"])
 
 export interface ExtractedMcpPath {
   readonly raw: string
@@ -242,42 +336,45 @@ const collectMcpPathsFromObject = (
   out: ExtractedMcpPath[],
   extraPathKeys: ReadonlySet<string>,
   extraMultiKeys: ReadonlySet<string>,
+  extraDirKeys: ReadonlySet<string>,
+  extraUriKeys: ReadonlySet<string>,
   depth: number,
 ): McpUriFailure | undefined => {
   if (depth > 4) return undefined
   for (const [key, value] of Object.entries(obj)) {
     if (value === undefined || value === null) continue
-    if (MCP_DIR_PATH_KEYS.has(key)) {
+    const lower = key.toLowerCase()
+    if (MCP_DIR_PATH_KEYS.has(lower) || extraDirKeys.has(lower)) {
       if (typeof value === "string" && value.trim() !== "") out.push({ raw: value, isDirectory: true })
       continue
     }
-    if (MCP_FILE_PATH_KEYS.has(key) || extraPathKeys.has(key)) {
+    if (MCP_FILE_PATH_KEYS.has(lower) || extraPathKeys.has(lower)) {
       if (typeof value === "string" && value.trim() !== "") out.push({ raw: value, isDirectory: false })
       continue
     }
-    if (MCP_MULTI_PATH_KEYS.has(key) || extraMultiKeys.has(key)) {
+    if (MCP_MULTI_PATH_KEYS.has(lower) || extraMultiKeys.has(lower)) {
       const items = typeof value === "string" ? [value] : Array.isArray(value) ? value : []
       for (const item of items) {
         if (typeof item === "string" && item.trim() !== "") out.push({ raw: item, isDirectory: false })
       }
       continue
     }
-    if (MCP_URI_KEYS.has(key) && typeof value === "string") {
+    if ((MCP_URI_KEYS.has(lower) || extraUriKeys.has(lower)) && typeof value === "string") {
       const uriCheck = validateMcpUriOperand(value)
       if (!uriCheck.ok) return uriCheck
       if (/^file:/i.test(value.trim())) out.push({ raw: value, isDirectory: false })
       continue
     }
-    if (depth === 0 && !MCP_NESTED_ARG_CONTAINERS.some((k) => k === key)) continue
+    if (depth === 0 && !MCP_NESTED_ARG_CONTAINERS.has(lower)) continue
     const nested = asPlainRecord(value)
     if (nested !== undefined) {
-      const err = collectMcpPathsFromObject(nested, out, extraPathKeys, extraMultiKeys, depth + 1)
+      const err = collectMcpPathsFromObject(nested, out, extraPathKeys, extraMultiKeys, extraDirKeys, extraUriKeys, depth + 1)
       if (err !== undefined) return err
     } else if (Array.isArray(value)) {
       for (const item of value) {
         const itemRec = asPlainRecord(item)
         if (itemRec !== undefined) {
-          const err = collectMcpPathsFromObject(itemRec, out, extraPathKeys, extraMultiKeys, depth + 1)
+          const err = collectMcpPathsFromObject(itemRec, out, extraPathKeys, extraMultiKeys, extraDirKeys, extraUriKeys, depth + 1)
           if (err !== undefined) return err
         }
       }
@@ -286,13 +383,25 @@ const collectMcpPathsFromObject = (
   return undefined
 }
 
+const lowercaseSet = (keys: readonly string[]): ReadonlySet<string> => new Set(keys.map((k) => k.toLowerCase()))
+
 const extractMcpCandidatePaths = (
   record: Readonly<Record<string, unknown>>,
   pathKeys: readonly string[],
   multiPathKeys: readonly string[],
+  workdirKeys: readonly string[],
+  urlKeys: readonly string[],
 ): { readonly ok: true; readonly paths: readonly ExtractedMcpPath[] } | McpUriFailure => {
   const out: ExtractedMcpPath[] = []
-  const err = collectMcpPathsFromObject(record, out, new Set(pathKeys), new Set(multiPathKeys), 0)
+  const err = collectMcpPathsFromObject(
+    record,
+    out,
+    lowercaseSet(pathKeys),
+    lowercaseSet(multiPathKeys),
+    lowercaseSet(workdirKeys),
+    lowercaseSet(urlKeys),
+    0,
+  )
   if (err !== undefined) return err
   const seen = new Set<string>()
   return {

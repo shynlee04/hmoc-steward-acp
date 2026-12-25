@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Acp, foreignToolUpdate, type SessionUpdate, type UpdateMeta } from "../src/acp"
+import { Acp, foreignToolUpdate, scrubSpawnEnv, type SessionUpdate, type UpdateMeta } from "../src/acp"
 import type { HarnessEngine } from "../src/engine-port"
 import { antigravityProfile } from "../src/harness-antigravity"
 import {
@@ -37,6 +37,7 @@ import type { NativeDelegationEvents } from "../src/opencode/provider-types"
 import { FAKE_BIN } from "./support/engine"
 import { DEVIN_WIRE } from "./support/dialect-fixtures"
 import { simulatedNativeIds } from "./support/native-inputs"
+import { testToken } from "./support/test-tokens"
 import { hostStorage, pluginHostDouble } from "./support/plugin-host"
 
 const FAKE_LAUNCHED = realPathOf(FAKE_BIN)
@@ -633,9 +634,19 @@ describe("Wave B: 5-harness native tool mapping, observation projection, and tru
 
   test("Cursor: dedicated cursorDialect decodes nameless tools, rawInput._toolName, oldText:null writes, todos/plans, MCP, and subagent lifecycle", () => {
     expect(cursorProfile.dialect).toBe(cursorDialect)
-    expect(cursorDialect.envPreserve?.test("CURSOR_API_KEY")).toBe(true)
-    expect(cursorDialect.envPreserve?.test("AGENT_CLI_CONFIG")).toBe(true)
-    expect(cursorDialect.envPreserve?.test("OPENAI_API_KEY")).toBe(false)
+    const scrubbed = scrubSpawnEnv(
+      {
+        PATH: "/usr/bin",
+        AGENT_CLI_CONFIG: "/home/dev/.cursor/config.json",
+        CURSOR_API_KEY: testToken("ambient-", "cursor-key"),
+        OPENAI_API_KEY: testToken("ambient-", "openai-key"),
+      },
+      cursorDialect,
+    )
+    expect(scrubbed.AGENT_CLI_CONFIG).toBe("/home/dev/.cursor/config.json")
+    expect(scrubbed.CURSOR_API_KEY).toBeUndefined()
+    expect(scrubbed.OPENAI_API_KEY).toBeUndefined()
+    expect("envPreserve" in cursorDialect).toBe(false)
 
     const { calls, results } = collectSinkParts(cursorProfile, [
       // Nameless shellToolCall with stdout/stderr rawOutput

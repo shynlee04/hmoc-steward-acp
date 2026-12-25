@@ -43,6 +43,7 @@ export interface AccountIsolationSpec {
   readonly canonicalEnvVar: string
   readonly envVars: readonly string[]
   readonly populateEnvVars?: readonly string[]
+  readonly resolveApiKeyEnvVar?: (input: { readonly resolvedBin?: string; readonly platform: string }) => string
   readonly signInLabel?: string
   readonly mountLayout?: AuthMountDescriptor
   readonly storeLabel?: string

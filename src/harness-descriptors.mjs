@@ -266,7 +266,7 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
       Object.freeze({
         __proto__: null,
         value: "api-key",
-        label: "Devin API key",
+        label: "Devin API key (pay-per-token)",
       }),
       Object.freeze({
         __proto__: null,
@@ -275,7 +275,7 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
       }),
     ]),
     signInMethodTitle: "Vendor CLI OAuth",
-    signInGuidance: "Sign in through OpenCode /connect for native multi-account management, or use Steward-local per-account storage via the official vendor CLI or a write-only harness-scoped API key.",
+    signInGuidance: "Sign in through OpenCode /connect or the official Devin CLI for subscription login, or add a write-only Devin API key (pay-per-token billing).",
     showFromSourceOption: false,
   }),
   antigravity: Object.freeze({
@@ -293,7 +293,7 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
       Object.freeze({
         __proto__: null,
         value: "api-key",
-        label: "API key",
+        label: "Gemini API key (pay-per-token)",
       }),
       Object.freeze({
         __proto__: null,
@@ -302,7 +302,7 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
       }),
     ]),
     signInMethodTitle: "Google account (Personal or Enterprise)",
-    signInGuidance: "Sign in through OpenCode /connect or Steward-local isolated agy OAuth with a Google account (Personal or Enterprise). Gemini API key charges per use to your key or Google Cloud project.",
+    signInGuidance: "Sign in through OpenCode /connect or Steward-local isolated agy OAuth with a Google account (Personal or Enterprise subscription). A Gemini API key uses pay-per-token billing to your key or Google Cloud project.",
     showFromSourceOption: false,
     fallbackAccountLabel: Object.freeze({
       __proto__: null,
@@ -327,7 +327,7 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
       Object.freeze({
         __proto__: null,
         value: "api-key",
-        label: "Anthropic API key",
+        label: "Anthropic API key (pay-per-token)",
       }),
       Object.freeze({
         __proto__: null,
@@ -336,7 +336,7 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
       }),
     ]),
     signInMethodTitle: "Vendor CLI OAuth",
-    signInGuidance: "Sign in through OpenCode /connect for native multi-account management, or use Steward-local per-account storage via the official vendor CLI or a write-only harness-scoped API key.",
+    signInGuidance: "Sign in through OpenCode /connect or the official Claude CLI for Claude subscription login, or add a write-only Anthropic API key (pay-per-token billing).",
     showFromSourceOption: true,
   }),
   cursor: Object.freeze({
@@ -354,7 +354,7 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
       Object.freeze({
         __proto__: null,
         value: "api-key",
-        label: "Cursor / xAI API key",
+        label: "Cursor / xAI API key (pay-per-token)",
       }),
       Object.freeze({
         __proto__: null,
@@ -363,7 +363,7 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
       }),
     ]),
     signInMethodTitle: "Vendor CLI OAuth",
-    signInGuidance: "Sign in through OpenCode /connect for native multi-account management, or use Steward-local per-account storage via the official vendor CLI or a write-only harness-scoped API key.",
+    signInGuidance: "Sign in through OpenCode /connect or the official Cursor / Grok Build CLI for subscription login, or add a write-only Cursor / xAI API key (pay-per-token billing).",
     showFromSourceOption: false,
   }),
   "github-copilot": Object.freeze({
@@ -390,7 +390,7 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
       }),
     ]),
     signInMethodTitle: "Vendor CLI OAuth",
-    signInGuidance: "Sign in through OpenCode /connect for native multi-account management, or use Steward-local per-account storage via the official vendor CLI or a write-only harness-scoped API key.",
+    signInGuidance: "Sign in through OpenCode /connect or the official GitHub Copilot CLI for your GitHub Copilot subscription, or supply a write-only GitHub token (uses your Copilot plan quota, not pay-per-token API billing).",
     showFromSourceOption: false,
     defaultRuntimeVariant: "cli",
     runtimeVariantLabels: Object.freeze({
@@ -436,4 +436,4 @@ export const BINDING_COMPATIBILITY = Object.freeze({
   ignoredSessionKey: "freebuffSession",
 })
 
-export const ENFORCEMENT_REVISION_DIGEST = "ac0b7e2a6d3ca1a9daaecf77ab0796762e3161e5139934d0e9ec1bb954592f80"
+export const ENFORCEMENT_REVISION_DIGEST = "943f7e9aaa1314235051f30802ee2cf88c69c9a8ad61feb9c53ac7bb75dfecb6"

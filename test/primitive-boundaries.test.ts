@@ -116,6 +116,7 @@ describe("structural boundary lint (Wave 1 deep modules)", () => {
   const FACET_OWNERS = new Set([
     "src/acp-session-catalog.ts",
     "src/acp-session-core.ts",
+    "src/core/catalog-types.ts",
     "src/harnesses/devin/profile.ts",
     "src/harnesses/antigravity/profile.ts",
     "src/harnesses/claude-acp/profile.ts",
@@ -248,7 +249,7 @@ describe("structural boundary lint (Wave 1 deep modules)", () => {
     ).not.toEqual([])
   }, BASELINE_TIMEOUT_MS)
 
-  test("bans hardcoded effort-facet option ids outside src/acp-session-core.ts, src/acp-session-catalog.ts, and vertical harness profiles", () => {
+  test("bans hardcoded effort-facet option ids outside src/core/catalog-types.ts, src/acp-session-core.ts, src/acp-session-catalog.ts, and vertical harness profiles", () => {
     expect(scanFacetLiterals(scanFiles())).toEqual([])
   }, BASELINE_TIMEOUT_MS)
 

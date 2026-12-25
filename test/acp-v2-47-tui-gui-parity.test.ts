@@ -528,7 +528,7 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
       await tick(rendered, 20)
       const authMenu = await pickSelect("Google account (Personal or Enterprise)")
       expect(authMenu.options.some((o) => o.title.includes("Manual / External CLI"))).toBe(true)
-      expect(authMenu.options.some((o) => o.title.includes("Set harness API key"))).toBe(true)
+      expect(authMenu.options.some((o) => o.title.includes("Gemini API key (pay-per-token)"))).toBe(true)
       await pickSelect("Isolated per-account directory")
       await tick(rendered, 40)
 

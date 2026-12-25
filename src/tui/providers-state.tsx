@@ -93,6 +93,11 @@ const accountSelectOptions = (accounts: readonly ProviderAccountView[]) =>
     description: `${accountOwnershipLabel(a.ownership)} · ${a.recordedAt}`,
   }))
 
+const authMethodOptionsFor = (p: ProviderSummaryView) =>
+  p.authMethodOptions !== undefined && p.authMethodOptions.length > 0
+    ? p.authMethodOptions
+    : harnessUiDescriptor(p.harnessId).authMethodOptions
+
 const buildAuthMenuOptions = (
   p: ProviderSummaryView,
   pending: PendingTuiAuth | undefined,
@@ -105,11 +110,12 @@ const buildAuthMenuOptions = (
       { title: "Cancel pending sign-in", value: "cancel" },
     )
   }
-  const descriptor = harnessUiDescriptor(p.harnessId)
-  const primaryOption = descriptor.authMethodOptions.find(
+  const authOptions = authMethodOptionsFor(p)
+  const primaryOption = authOptions.find(
     (opt) => opt.value === "oauth-personal" || opt.value === "oauth" || opt.value === "command",
   )
-  const externalOption = descriptor.authMethodOptions.find((opt) => opt.value === "external")
+  const apiKeyOption = authOptions.find((opt) => opt.value === "api-key")
+  const externalOption = authOptions.find((opt) => opt.value === "external")
   options.push(
     {
       title:
@@ -119,7 +125,11 @@ const buildAuthMenuOptions = (
       value: "start-oauth",
       description: "Steward-local per-account sign-in (works alongside OpenCode /connect)",
     },
-    { title: "Set harness API key", value: "start-key", description: "Stored write-only in isolated secret store" },
+    {
+      title: apiKeyOption?.label ?? "Set harness API key",
+      value: "start-key",
+      description: "Stored write-only in isolated secret store",
+    },
   )
   if (externalOption !== undefined) {
     options.push({
@@ -525,6 +535,7 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
     }
 
     const saveApiKey = async (p: ProviderSummaryView): Promise<void> => {
+      const apiKeyOption = authMethodOptionsFor(p).find((opt) => opt.value === "api-key")
       const rawLabel = await ctx.ui.dialog.prompt({
         title: `${p.displayName} — Account label (optional)`,
         placeholder: "e.g. Work API key",
@@ -540,9 +551,9 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       })
       if (disposed || isolatedProfile === undefined) return
       const apiKey = await ctx.ui.dialog.prompt({
-        title: `${p.displayName} — Harness API key`,
+        title: `${p.displayName} — ${apiKeyOption?.label ?? "Harness API key"}`,
         description: "Stored separately as a secret and never returned to the app.",
-        placeholder: "Paste API key",
+        placeholder: `Paste ${apiKeyOption?.label ?? "API key"}`,
       })
       if (disposed || apiKey === undefined || apiKey.trim() === "") return
       await runAction(async (client) => {

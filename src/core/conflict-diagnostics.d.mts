@@ -147,6 +147,8 @@ export interface DiagnosticsReportInput {
   readonly configPath?: string
   readonly configError?: string
   readonly invalidClaims?: readonly string[]
+  readonly runtimeVariantConflicts?: readonly string[]
+  readonly missingLocalSpecs?: readonly string[]
   readonly conflicts?: readonly DiagnosticFaultInput[]
   readonly harnessLabels?: Readonly<Record<string, string>>
 }
@@ -160,6 +162,8 @@ export interface RedactedDiagnosticsReport {
   readonly targetConfig?: string
   readonly configError?: string
   readonly invalidClaims?: readonly string[]
+  readonly runtimeVariantConflicts?: readonly string[]
+  readonly missingLocalSpecs?: readonly string[]
   readonly trueConflicts: readonly TrueConflictVerdict[]
   readonly recoverableStates: readonly RecoverableFaultVerdict[]
   readonly issueUrl?: string

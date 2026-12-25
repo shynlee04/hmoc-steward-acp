@@ -1,8 +1,7 @@
-import type { ConfigOption, ConfigOptionChoice } from "../acp-types"
-import type { SessionVendorCatalog } from "../wire-dialect-core"
 import type { ArtifactIdentity } from "../cross-os-platform"
 import { asPlainRecord } from "../protocol/plain-record"
 import { parseArtifactIdentity, parseMetadataSectionsAndRows } from "./catalog-metadata"
+import type { CatalogConfigOption, CatalogOptionChoice, SessionVendorCatalog } from "./catalog-types"
 import {
   evaluateParsedCatalogScope,
   evaluateRowScope,
@@ -94,7 +93,7 @@ export interface ForeignOptionCatalog {
   readonly description?: string
   readonly currentValue?: string
   readonly values: ReadonlyArray<string>
-  readonly options: ReadonlyArray<ConfigOptionChoice>
+  readonly options: ReadonlyArray<CatalogOptionChoice>
   readonly _meta?: Record<string, unknown> | null
 }
 
@@ -102,7 +101,7 @@ const CATALOG_METADATA_TOP_KEYS: ReadonlySet<string> = new Set([
   "fetchId", "version", "issuedAt", "refreshAt", "recommendedKey", "fallbackKey", "sections", "rows",
 ])
 
-export const optionMetaOf = (option: ConfigOption): Record<string, unknown> | null | undefined => {
+export const optionMetaOf = (option: CatalogConfigOption): Record<string, unknown> | null | undefined => {
   const raw: unknown = Reflect.get(option, "_meta")
   if (raw === null) return null
   return asPlainRecord(raw)
@@ -136,7 +135,7 @@ export const parseCatalogMetadata = (value: unknown): CatalogMetadata | undefine
   }
 }
 
-export const extractCatalogFacetEvidence = (option: ConfigOption | undefined): CatalogFacetEvidence | undefined => {
+export const extractCatalogFacetEvidence = (option: CatalogConfigOption | undefined): CatalogFacetEvidence | undefined => {
   if (option === undefined) return undefined
   return {
     choices: (option.options ?? []).map((choice) => choice.value).filter((value) => value.length > 0),

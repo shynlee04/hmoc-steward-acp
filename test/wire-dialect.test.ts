@@ -8,9 +8,10 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Acp, AcpError, type SessionUpdate, type UpdateMeta } from "../src/acp"
+import { Acp, AcpError, scrubSpawnEnv, type SessionUpdate, type UpdateMeta } from "../src/acp"
 import { fakeEngineSpawn, FAKE_BIN } from "./support/engine"
 import { AGY_WIRE, DEVIN_WIRE } from "./support/dialect-fixtures"
+import { testToken } from "./support/test-tokens"
 import { antigravityDialect, cursorDialect, devinDialect, standardDialect, type FailureClass } from "../src/wire-dialect"
 
 const dirs: string[] = []
@@ -148,19 +149,29 @@ const scanVendorLiterals = (): string[] => {
 // ── wire-dialect-boundary ────────────────────────────────────────────────
 
 describe("wire-dialect-boundary", () => {
-  test("each dialect declares its display label and env-preserve surface (MH-33)", () => {
+  test("each dialect declares its display label and scrubSpawnEnv strips ambient secrets while preserving non-secret runtime vars (MH-33)", () => {
     expect(devinDialect.displayName).toBe("Devin")
     expect(antigravityDialect.displayName).toBe("Antigravity")
     expect(standardDialect.displayName).toBe("ACP")
-    // Vendor contract namespaces are the dialect's own declared fact —
-    // `devin` carries DEVIN_*, `antigravity` its Google/AGY family, and the
-    // standard dialect declares none (only the shared ND_* bridge survives).
-    expect(devinDialect.envPreserve?.test("DEVIN_TOKEN")).toBe(true)
-    expect(devinDialect.envPreserve?.test("GEMINI_API_KEY")).toBe(false)
-    expect(antigravityDialect.envPreserve?.test("GEMINI_API_KEY")).toBe(true)
-    expect(antigravityDialect.envPreserve?.test("GOOGLE_APPLICATION_CREDENTIALS")).toBe(true)
-    expect(antigravityDialect.envPreserve?.test("DEVIN_TOKEN")).toBe(false)
-    expect(standardDialect.envPreserve).toBeUndefined()
+    const sample: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin",
+      DEVIN_MODEL: "swe-2",
+      DEVIN_TOKEN: testToken("ambient-", "devin-tok"),
+      GEMINI_API_KEY: testToken("ambient-", "gemini-key"),
+      GOOGLE_APPLICATION_CREDENTIALS: "/tmp/sa.json",
+      ND_HOST_API: "http://127.0.0.1:4096",
+    }
+    for (const dialect of [devinDialect, antigravityDialect, standardDialect]) {
+      const scrubbed = scrubSpawnEnv(sample, dialect)
+      expect(scrubbed.DEVIN_MODEL).toBe("swe-2")
+      expect(scrubbed.ND_HOST_API).toBe("http://127.0.0.1:4096")
+      expect(scrubbed.DEVIN_TOKEN).toBeUndefined()
+      expect(scrubbed.GEMINI_API_KEY).toBeUndefined()
+      expect(scrubbed.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined()
+    }
+    expect("envPreserve" in devinDialect).toBe(false)
+    expect("envPreserve" in antigravityDialect).toBe(false)
+    expect("envPreserve" in standardDialect).toBe(false)
   })
 
   test("a vendor _meta frame is typed at the ACP client seam", async () => {
@@ -1566,6 +1577,7 @@ describe("M2 dialect quota stop-reason seam, token tightening, and RPC codeClass
       task: "Slice the approved SPEC\ninto vertical tickets.",
     }
     expect(devinDialect.toolFacts?.({ name: "run_subagent", rawInput: devinRunInput })).toEqual({
+      toolRole: "subagent",
       options: {
         subagentType: "hm-planner",
         description: "Planner: ticket slices for Devin TUI route",
@@ -1576,6 +1588,7 @@ describe("M2 dialect quota stop-reason seam, token tightening, and RPC codeClass
     expect(devinDialect.parseToolCall?.({ name: "run_subagent", rawInput: JSON.stringify(devinRunInput) })).toEqual({
       ok: true,
       facts: {
+        toolRole: "subagent",
         options: {
           subagentType: "hm-planner",
           description: "Planner: ticket slices for Devin TUI route",

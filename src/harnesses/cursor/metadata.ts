@@ -46,11 +46,11 @@ export const CURSOR_UI_DESCRIPTOR: HarnessUiDescriptor = Object.freeze({
   defaultAuthMethod: "oauth",
   authMethodOptions: Object.freeze([
     Object.freeze({ value: "oauth", label: "Cursor / Grok Build account (CLI login)" }),
-    Object.freeze({ value: "api-key", label: "Cursor / xAI API key" }),
+    Object.freeze({ value: "api-key", label: "Cursor / xAI API key (pay-per-token)" }),
     Object.freeze({ value: "external", label: "Existing CLI session" }),
   ]),
   signInMethodTitle: "Vendor CLI OAuth",
   signInGuidance:
-    "Sign in through OpenCode /connect for native multi-account management, or use Steward-local per-account storage via the official vendor CLI or a write-only harness-scoped API key.",
+    "Sign in through OpenCode /connect or the official Cursor / Grok Build CLI for subscription login, or add a write-only Cursor / xAI API key (pay-per-token billing).",
   showFromSourceOption: false,
 })

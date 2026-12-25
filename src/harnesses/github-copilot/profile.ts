@@ -4,7 +4,7 @@ import type {
   HarnessSignOutSpec,
 } from "../../core/harness-bundle"
 import { permissionModesFor } from "../../core/harness-permission-config"
-import { isWindowsPlatform, pathFor } from "../../cross-os-platform"
+import { pathFor, windowsAppDataEnv } from "../../cross-os-platform"
 import {
   DEFAULT_HARNESS_OUTPUT_LIMIT,
   type BuiltinHarnessProfileDeclarationFor,
@@ -38,16 +38,13 @@ export const GITHUB_COPILOT_AUTH_MOUNT: AuthMountDescriptor = Object.freeze({
   classifyBinaryVariant: () => "vendor-cli",
   resolveMount: ({ accountDir, platform }) => {
     const p = pathFor(platform)
-    const winEnv: Readonly<Record<string, string>> = isWindowsPlatform(platform)
-      ? { APPDATA: p.join(accountDir, "appdata"), LOCALAPPDATA: p.join(accountDir, "localappdata") }
-      : {}
     return {
       ok: true,
       env: {
         COPILOT_HOME: accountDir,
         XDG_CONFIG_HOME: p.join(accountDir, "config"),
         XDG_DATA_HOME: p.join(accountDir, "data"),
-        ...winEnv,
+        ...windowsAppDataEnv(accountDir, platform),
       },
       extraArgs: [],
     }

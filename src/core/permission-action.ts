@@ -3,14 +3,14 @@ import { asPlainRecord } from "../protocol/plain-record"
 import type { ProtectedAnchors } from "./harness-bundle"
 import { foreignToolKindHostAction, NATIVE_NON_SPLIT_KINDS } from "./harness-permission-config"
 import { decideProtectedAnchor, foreignPermissionFloor, type ForeignPermissionFloor, type NativePermissionRule } from "./permission-coverage"
-import { isMcpResourceUri, isTrustedMcpRequest, resolveMcpCall, validateMcpUriOperand } from "./permission-mcp"
+import { isMcpResourceUri, isTrustedMcpRequest, resolveMcpCall, validateMcpUriOperand, type ForeignMcpIdentityCall, type ParsedMcpIdentity } from "./permission-mcp"
+import { extractPatchPaths, hasPatchHeaders, type PatchPathExtractionResult } from "./permission-patch"
+
+export { extractPatchPaths, type PatchPathExtractionResult }
 
 const CTRL_CHARS = /[\p{Cc}]/u
 const CMD_CTRL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0080-\u009F]/u
 const UNEXPANDABLE_TILDE = /^~(?![\\/]|$)/
-const PATCH_HEADER_RE = /^\*\*\* (?:(?:Add|Update|Delete) File|Move to):(.*)$/
-const UNIFIED_PLUS_RE = /^\+\+\+\s+(.*)$/
-const UNIFIED_MINUS_RE = /^---\s+(.*)$/
 const LIST_TOOL_NAMES: ReadonlySet<string> = new Set(["ls", "list", "list_dir", "list_directory"])
 const GLOB_TOOL_NAMES: ReadonlySet<string> = new Set(["glob", "find_file_by_name"])
 const FILE_KINDS: ReadonlySet<string> = new Set(["read", "edit", "write", "delete", "move"])
@@ -30,35 +30,6 @@ export const validateAndNormalizePathOperand = (raw: string, cwd: string, env: C
   return { ok: true, absolute: pathFor(env.platform).resolve(cwd, expandHomePath(uri.value, env)) }
 }
 
-export type PatchPathExtractionResult = { readonly ok: true; readonly paths: readonly string[] } | { readonly ok: false; readonly detail: string }
-
-const stripDiffTabTimestamp = (body: string): string => { const tab = body.indexOf("\t"); return (tab === -1 ? body : body.slice(0, tab)).trim() }
-
-export const extractPatchPaths = (patchText: string): PatchPathExtractionResult => {
-  if (CMD_CTRL_CHAR_RE.test(patchText)) return { ok: false, detail: "apply_patch patchText contains null or control characters" }
-  if (/\r(?!\n)/.test(patchText)) return { ok: false, detail: "apply_patch patchText contains bare carriage return in header" }
-  const paths: string[] = []
-  for (const line of patchText.split(/\r?\n/)) {
-    const header = PATCH_HEADER_RE.exec(line)
-    if (header !== null) {
-      const target = (header[1] ?? "").trim()
-      if (target === "" || target.startsWith('"') || target.endsWith('"')) return { ok: false, detail: "apply_patch header carries empty or quoted path" }
-      paths.push(target); continue
-    }
-    const unified = UNIFIED_MINUS_RE.exec(line) ?? UNIFIED_PLUS_RE.exec(line)
-    if (unified !== null) {
-      const prefix = line.startsWith("---") ? "a/" : "b/"
-      const raw = stripDiffTabTimestamp(unified[1] ?? "")
-      if (raw === "/dev/null") continue
-      if (raw.startsWith('"') || raw.endsWith('"')) return { ok: false, detail: "quoted unified diff header path is unsupported" }
-      const target = raw.startsWith(prefix) ? raw.slice(2) : raw
-      if (target === "") return { ok: false, detail: `unified diff ${line.slice(0, 3)} header carries empty path` }
-      paths.push(target)
-    }
-  }
-  return { ok: true, paths: [...new Set(paths)] }
-}
-
 export interface ForeignPermissionSpellings {
   readonly command?: readonly string[]
   readonly workdir?: readonly string[]
@@ -73,19 +44,15 @@ export interface ForeignPermissionSpellings {
 }
 
 const DEFAULT_SPELLINGS: Required<ForeignPermissionSpellings> = {
-  command: ["command", "cmd", "CommandLine", "command_line"],
-  workdir: ["workdir", "cwd", "Cwd", "working_directory", "workingDirectory"],
-  path: [
-    "path", "file_path", "filePath", "Path", "TargetFile", "target_file", "targetFile",
-    "AbsolutePath", "absolute_path", "notebook_path", "targetDirectory", "target_directory",
-    "SearchDirectory", "search_directory", "directory", "Directory", "dir",
-  ],
+  command: ["command", "cmd"],
+  workdir: ["workdir", "cwd", "working_directory", "workingDirectory"],
+  path: ["path", "file_path", "filePath", "target_file", "targetFile", "absolute_path", "notebook_path", "directory", "dir"],
   paths: ["paths", "Paths"],
   url: ["url", "Url", "URL", "uri", "Uri"],
-  pattern: ["pattern", "Pattern", "globPattern", "glob_pattern", "glob", "regex"],
-  query: ["query", "Query", "searchTerm", "search_term", "search_query", "searchQuery"],
+  pattern: ["pattern", "glob"],
+  query: ["query", "searchTerm", "search_term"],
   patchText: ["patchText", "patch_text", "PatchText", "patch"],
-  mcpServer: ["mcpServer", "mcp_server", "serverName", "server_name", "providerIdentifier", "ServerName", "McpServer"],
+  mcpServer: ["mcpServer", "mcp_server", "serverName", "server_name", "ServerName", "McpServer"],
   mcpTool: ["mcpTool", "mcp_tool", "toolName", "tool_name", "ToolName", "McpTool"],
 }
 
@@ -108,6 +75,7 @@ export interface ForeignPermissionCallInput {
   readonly protectedAnchors?: ProtectedAnchors
   readonly rules?: readonly NativePermissionRule[]
   readonly spellings?: ForeignPermissionSpellings
+  readonly extractMcpIdentity?: (call: ForeignMcpIdentityCall) => ParsedMcpIdentity | undefined
 }
 
 export interface NormalizedExternalPath {
@@ -303,15 +271,23 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
   const rawKind = typeof input.kind === "string" && input.kind.length > 0 ? input.kind.toLowerCase() : undefined
   const toolNameRaw = nonBlankText(input.name)
   const toolNameLower = toolNameRaw?.toLowerCase()
-  const isPatchTool = input.toolRole === "patch" || toolNameLower === "apply_patch"
+  const explicitPatchTool = input.toolRole === "patch" || toolNameLower === "apply_patch"
   const isListTool = input.toolRole === "list" || (toolNameLower !== undefined && LIST_TOOL_NAMES.has(toolNameLower))
   const isGlobTool = input.toolRole === "glob" || (toolNameLower !== undefined && GLOB_TOOL_NAMES.has(toolNameLower))
   const isWebSearchTool = input.toolRole === "websearch" || toolNameLower === "websearch" || toolNameLower === "web_search"
   const isSkillTool = input.toolRole === "skill" || toolNameLower === "skill"
   const fallbackLabel = nonBlankText(input.title) ?? nonBlankText(input.toolCallId) ?? "foreign tool call"
-  const rawParsed = parseRawInputContainer(input.rawInput, isPatchTool)
+  const bareEditPatch = rawKind === "edit" && typeof input.rawInput === "string" && hasPatchHeaders(input.rawInput)
+  const rawParsed = parseRawInputContainer(input.rawInput, explicitPatchTool || bareEditPatch)
   if (!("ok" in rawParsed)) return rawParsed
   const { record, barePatchText, nonStandardReason } = rawParsed
+  const inferredPatchTool =
+    !explicitPatchTool &&
+    rawKind === "edit" &&
+    !hasAnyKey(record, sp.path) &&
+    !hasAnyKey(record, sp.paths) &&
+    (barePatchText !== undefined || sp.patchText.some((k) => typeof record[k] === "string" && hasPatchHeaders(record[k])))
+  const isPatchTool = explicitPatchTool || inferredPatchTool
   const structPaths = extractStructuralPaths(input)
   if (!("ok" in structPaths)) return structPaths
   const paths = createPathAccumulator(input)
@@ -326,17 +302,12 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
     externalPaths: paths.externalPaths, ...(paths.anchorPaths.length > 0 ? { anchorPaths: [...new Set(paths.anchorPaths)] } : {}), reason,
   })
   const normalized = (
-    classificationKind: "tool" | "url" | "mcp",
-    action: string,
-    op: "read" | "write" | "other",
-    resources: readonly string[],
-    rawResources: readonly string[],
-    hasPatternOrQuery = false,
+    classificationKind: "tool" | "url" | "mcp", action: string, op: "read" | "write" | "other",
+    resources: readonly string[], rawResources: readonly string[], hasPatternOrQuery = false,
     extra: { readonly mcpServer?: string; readonly mcpTool?: string } = {},
   ): NormalizedForeignPermissionCall => ({
     kind: "normalized", classificationKind, action, op,
-    resources: [...new Set(resources)], rawResources: [...new Set(rawResources)],
-    externalPaths: paths.externalPaths,
+    resources: [...new Set(resources)], rawResources: [...new Set(rawResources)], externalPaths: paths.externalPaths,
     ...(paths.anchorPaths.length > 0 ? { anchorPaths: [...new Set(paths.anchorPaths)] } : {}),
     ...(extra.mcpServer === undefined ? {} : { mcpServer: extra.mcpServer }),
     ...(extra.mcpTool === undefined ? {} : { mcpTool: extra.mcpTool }),
@@ -359,11 +330,15 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
     if (!("ok" in skillRead)) return skillRead
     return skillRead.value === undefined ? unsaveable("skill", skillRead.nonStandard ? "non-standard-operand" : "missing-skill-operand") : normalized("tool", "skill", "other", [skillRead.value], [skillRead.value])
   }
+  const dialectMcpIdentity = !hasConflictingRole && !isPatchTool && !isListTool && !isGlobTool && !isWebSearchTool && !isSkillTool
+    ? input.extractMcpIdentity?.({ ...(toolNameRaw === undefined ? {} : { name: toolNameRaw }), kind: input.kind, title: input.title, rawInput: record, ...(input.content === undefined ? {} : { content: input.content }) })
+    : undefined
   const isTrustedMcp = isTrustedMcpRequest({
     hasConflictingRole, isPatchTool, isListTool, isGlobTool, isWebSearchTool,
     toolNameRaw, toolNameLower, record, mcpServerKeys: sp.mcpServer, urlKeys: sp.url,
     ...(input.mcpServerHint === undefined ? {} : { mcpServerHint: input.mcpServerHint }),
     ...(input.mcpToolHint === undefined ? {} : { mcpToolHint: input.mcpToolHint }),
+    ...(dialectMcpIdentity === undefined ? {} : { dialectMcpIdentity }),
   })
   const executeBlockedMcp = rawKind === "execute" && (hasAnyKey(record, sp.command) || hasAnyKey(record, sp.workdir) || hasAnyKey(record, sp.path) || hasAnyKey(record, sp.paths))
   const mayCarryMcp = rawKind === "read" || (rawKind === "execute" && !executeBlockedMcp)
@@ -391,16 +366,15 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
       ...(toolRead.nonStandard ? { toolNonStandard: true } : {}),
       ...(input.mcpServerHint === undefined ? {} : { mcpServerHint: input.mcpServerHint }),
       ...(input.mcpToolHint === undefined ? {} : { mcpToolHint: input.mcpToolHint }),
-      permissionPrefix: input.permissionPrefix, pathKeys: sp.path, multiPathKeys: sp.paths,
+      ...(dialectMcpIdentity === undefined ? {} : { dialectMcpIdentity }),
+      permissionPrefix: input.permissionPrefix, pathKeys: sp.path, multiPathKeys: sp.paths, workdirKeys: sp.workdir, urlKeys: sp.url,
     })
     if (resolvedMcp.kind === "invalid") return refuse(resolvedMcp.reason, resolvedMcp.detail)
     if (resolvedMcp.kind === "missing-token") return unsaveable(resolvedMcp.action, "missing-mcp-token")
     if (resolvedMcp.kind === "resolved") {
       for (const extracted of resolvedMcp.candidatePaths) { const err = paths.register(extracted.raw, extracted.isDirectory, false); if (err !== undefined) return err }
       for (const rawPath of [...new Set(structPaths.paths)]) { const err = paths.register(rawPath, false, false); if (err !== undefined) return err }
-      return normalized("mcp", resolvedMcp.action, "other", [resolvedMcp.resource], [resolvedMcp.resource], false, {
-        mcpServer: resolvedMcp.mcpServer, ...(resolvedMcp.mcpTool === undefined ? {} : { mcpTool: resolvedMcp.mcpTool }),
-      })
+      return normalized("mcp", resolvedMcp.action, "other", [resolvedMcp.resource], [resolvedMcp.resource], false, { mcpServer: resolvedMcp.mcpServer, ...(resolvedMcp.mcpTool === undefined ? {} : { mcpTool: resolvedMcp.mcpTool }) })
     }
   }
 
@@ -430,7 +404,7 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
     if (patchText !== undefined && patchText.trim() !== "") {
       const extracted = extractPatchPaths(patchText)
       if (!extracted.ok) return refuse("malformed-operand", extracted.detail)
-      if (extracted.paths.length === 0 && rawPathTargets.length === 0) return refuse("malformed-operand", "apply_patch patchText carries no valid target file paths")
+      if (extracted.paths.length === 0) return refuse("malformed-operand", "apply_patch patchText carries no valid target file paths")
       patchTargets.push(...extracted.paths)
     }
   }

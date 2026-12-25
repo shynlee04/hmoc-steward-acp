@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { existsSync, readFileSync, readdirSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { createRequire } from "node:module"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { validateGuiManifestSource } from "../scripts/build-npm"
@@ -815,6 +817,156 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
     const missingText = nodeText(gui.render(undefined))
     expect(missingText).toContain("not installed")
     expect(missingText).toContain("No binary detected on PATH.")
+  })
+
+  test("L4 + WF-NPT-08: GUI renders discovery, acpBinarySource, billingMode, signInGuidance, and RPC authMethodOptions (with fallback)", async () => {
+    const gui = mountPsychoscriptGui({
+      rpc: {
+        "providers.list": () => ({
+          hostLabel: "parity-host",
+          lastCheckedAt: null,
+          providers: [
+            {
+              harnessId: "antigravity",
+              providerId: "antigravity",
+              displayName: "Antigravity",
+              enabled: true,
+              version: "1.6.1",
+              binaryPath: null,
+              declarativeBinaryPath: "/opt/agy/bin/agy",
+              detectedBinaryPath: null,
+              acpBinarySource: "managed",
+              bridgeMode: "same-provider",
+              configSources: { enabled: "default", binaryPath: "declarative", bridgeMode: "default", runtimeVariant: "default" },
+              authKind: "oauth-personal",
+              authStatus: "signed-in",
+              billingMode: "subscription-oauth",
+              signInGuidance: "Use Google account via OpenCode /connect or Steward isolated OAuth.",
+              authMethodOptions: [
+                { value: "oauth-personal", label: "Google account (Personal or Enterprise)" },
+                { value: "api-key", label: "API key" },
+                { value: "external", label: "Manual / External CLI" },
+              ],
+              discovery: {
+                outcome: "observed",
+                attemptedAt: "2026-12-20T00:00:00Z",
+                observedAt: "2026-12-20T00:00:01Z",
+                detail: "3 models cataloged",
+              },
+              accounts: [],
+              env: [],
+              updateState: { status: "idle" },
+            },
+            {
+              harnessId: "legacy-server-provider",
+              providerId: "legacy-server-provider",
+              displayName: "Legacy Server",
+              enabled: true,
+              version: null,
+              binaryPath: null,
+              detectedBinaryPath: null,
+              bridgeMode: true,
+              authKind: "external",
+              authStatus: "unknown",
+              billingMode: "plan-token",
+              accounts: [],
+              env: [],
+              updateState: { status: "idle" },
+            },
+            {
+              harnessId: "claude-acp",
+              providerId: "claude-acp",
+              displayName: "Claude Agent ACP",
+              enabled: true,
+              version: "0.118.1",
+              binaryPath: null,
+              detectedBinaryPath: "/opt/bin/claude-agent-acp",
+              bridgeMode: true,
+              authKind: "api-key",
+              authStatus: "signed-in",
+              billingMode: "api-key",
+              accounts: [],
+              env: [],
+              updateState: { status: "idle" },
+            },
+          ],
+          capabilities: { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false },
+        }),
+        "providers.permissions.listDenies": () => ({ denies: [] }),
+      },
+    })
+    gui.render("antigravity")
+    await gui.flush()
+    const agyRoot = gui.render("antigravity")
+    const agyText = nodeText(agyRoot)
+    expect(agyText).toContain("Use Google account via OpenCode /connect or Steward isolated OAuth.")
+    expect(agyText).toContain("Subscription OAuth")
+    expect(agyText).toContain("managed")
+    expect(agyText).toContain("Discovery: observed — 3 models cataloged")
+
+    const signInSelect = findNode(agyRoot, (node) => node.type === "select" && node.props["label"] === "Sign-in method")
+    expect(signInSelect).toBeDefined()
+    expect(signInSelect?.props["options"]).toEqual([
+      { value: "oauth-personal", label: "Google account (Personal or Enterprise)" },
+      { value: "api-key", label: "API key" },
+      { value: "external", label: "Manual / External CLI" },
+    ])
+
+    await gui.press(agyRoot, "Legacy Server")
+    await gui.flush()
+    const legacyRoot = gui.render(undefined)
+    expect(nodeText(legacyRoot)).toContain("billing: Plan token")
+    const fallbackSelect = findNode(legacyRoot, (node) => node.type === "select" && node.props["label"] === "Sign-in method")
+    expect(Array.isArray(fallbackSelect?.props["options"]) ? fallbackSelect.props["options"].length : 0).toBe(5)
+
+    await gui.press(legacyRoot, "Claude Agent ACP")
+    await gui.flush()
+    expect(nodeText(gui.render(undefined))).toContain("billing: API key (pay-per-token)")
+  })
+
+  test("L4 pre-2.6.0 Desktop host without AddSettingsPage still registers /acp-harnesses command with graceful guidance", () => {
+    const source = readFileSync(join(ROOT, "gui", "init.ts"), "utf8")
+    const js = new Bun.Transpiler({ loader: "ts" }).transformSync(source)
+    const mod: { exports: unknown } = { exports: {} }
+    const mockRequire = (id: string): unknown => {
+      if (id === "@opencode/plugin") return { defineWindow: (setup: unknown) => ({ setup }) }
+      if (id === "@opencode/ui") return {}
+      throw new Error(`unexpected require: ${id}`)
+    }
+    const dir = mkdtempSync(join(tmpdir(), "pre260-gui-"))
+    const file = join(dir, "load.cjs")
+    try {
+      writeFileSync(file, `module.exports = function(require, module, exports) {\n${js}\n};\n`, "utf8")
+      const loader = createRequire(file)
+      const run: unknown = loader(file)
+      delete loader.cache[loader.resolve(file)]
+      if (typeof run !== "function") throw new Error("loader not callable")
+      Reflect.apply(run, undefined, [mockRequire, mod, mod.exports])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+    const setup = isRecord(mod.exports) ? mod.exports["setup"] : undefined
+    expect(typeof setup).toBe("function")
+    const commands: Array<Record<string, unknown>> = []
+    const infoToasts: string[] = []
+    const pre260Ctx = {
+      GetService: (name: string) =>
+        name === "Toast"
+          ? { Info: (_title: string, description?: string) => { infoToasts.push(description ?? "") } }
+          : undefined,
+      AddCommand: (spec: unknown) => {
+        if (isRecord(spec)) commands.push(spec)
+        return { Withdraw: () => {}, Refresh: () => {} }
+      },
+    }
+    if (typeof setup === "function") Reflect.apply(setup, undefined, [pre260Ctx])
+    expect(commands).toHaveLength(1)
+    expect(commands[0]?.["id"]).toBe("acp-harnesses")
+    const runCommand = commands[0]?.["run"]
+    expect(typeof runCommand).toBe("function")
+    if (typeof runCommand === "function") Reflect.apply(runCommand, undefined, [])
+    expect(infoToasts).toHaveLength(1)
+    expect(infoToasts[0]).toContain("/acp-harnesses")
   })
 
 })

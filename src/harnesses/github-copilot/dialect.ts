@@ -1,8 +1,10 @@
+import { hasPatchHeaders } from "../../core/permission-patch"
 import {
   asBoolean,
   asNumber,
   asString,
   parseToolCallFor,
+  permissionSpellingsOf,
   STANDARD_SPELLINGS,
   toolFactsFor,
   type ErrorRefinement,
@@ -62,13 +64,16 @@ const COPILOT_SPELLINGS: FactSpellings = {
   paths: ["paths"],
   subagentType: ["agent_type", ...STANDARD_SPELLINGS.subagentType],
   subagentChildId: ["agentId", "agent_id", "subagentId", "subagent_id"],
-  mcpServer: ["mcpServerName", "mcpConfigServerName", "mcp_server_name", "server_name", ...STANDARD_SPELLINGS.mcpServer],
-  mcpTool: ["mcpToolName", "mcp_tool_name", "tool_name", ...STANDARD_SPELLINGS.mcpTool],
+  mcpServer: ["mcpServerName", "mcpConfigServerName", "mcp_server_name", ...STANDARD_SPELLINGS.mcpServer],
+  mcpTool: ["mcpToolName", "mcp_tool_name", ...STANDARD_SPELLINGS.mcpTool],
   command: ["command", "cmd"],
 }
 
 const copilotBaseToolFacts = toolFactsFor(COPILOT_SPELLINGS, false)
 const copilotBaseParseToolCall = parseToolCallFor(COPILOT_SPELLINGS, false)
+const COPILOT_PERMISSION_SPELLINGS = permissionSpellingsOf(COPILOT_SPELLINGS, {
+  path: [...COPILOT_SPELLINGS.path, "target_file", "targetFile", "target_directory", "search_directory"],
+})
 
 const decodeCopilotViewRange = (raw: unknown): ForeignToolLine | undefined => {
   if (!Array.isArray(raw) || raw.length < 1) return undefined
@@ -114,6 +119,8 @@ const enrichCopilotFacts = (call: ForeignToolCall, base: ForeignToolFacts): Fore
       toolRole = "webfetch"
     } else if (base.query !== undefined && input.repo === undefined && (call.kind === "fetch" || call.kind === "search")) {
       toolRole = "websearch"
+    } else if (call.kind === "edit" && base.path === undefined && typeof input.input === "string" && hasPatchHeaders(input.input)) {
+      toolRole = "patch"
     } else if (options?.skill !== undefined) {
       toolRole = "skill"
     }
@@ -201,7 +208,6 @@ const COPILOT_QUOTA_RE = /\b(?:rate limit|quota exceeded|too many requests|premi
 export const copilotDialect: WireDialect = {
   id: "github-copilot",
   displayName: "GitHub Copilot",
-  envPreserve: /^(?:COPILOT_|GITHUB_COPILOT_|GH_COPILOT_|GH_TOKEN$|GITHUB_TOKEN$)/i,
   clientCapabilities: () => ({
     meta: {
       "github.com/copilot": {
@@ -218,6 +224,7 @@ export const copilotDialect: WireDialect = {
     },
   }),
   toolRole: (name) => (Object.hasOwn(COPILOT_TOOL_ROLES, name) ? COPILOT_TOOL_ROLES[name] : undefined),
+  permissionSpellings: COPILOT_PERMISSION_SPELLINGS,
   subagentCardOperands: (name) => (name === "task" || name === "run_subagent" || name === "subagent" ? "full" : undefined),
   toolFacts: (call) => enrichCopilotFacts(call, copilotBaseToolFacts(call)),
   parseToolCall: (call) => {

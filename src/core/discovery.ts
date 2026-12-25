@@ -1,13 +1,8 @@
 // Pre-turn catalog discovery (REQ-HM-05/06): bounded startup observation of
 // session/new catalogs with zero prompts, sign-ins, MCP servers, or bindings.
-import type { ConfigOption, NewSessionResult } from "../acp-types"
-import type { McpServerEntry } from "../acp-model-selection"
-import { acpErrorFacts, extractCatalogFacetEvidence, findCatalogFacet } from "../acp-session-core"
-import type { EffortProfile } from "../acp-session-core"
-import type { SessionVendorCatalog } from "../wire-dialect-core"
 import type { ArtifactIdentity } from "../cross-os-platform"
 import { LaunchResolutionError } from "../launch-resolution"
-import { catalogEvidenceKey, parseCatalogEvidence } from "./catalog-evidence"
+import { catalogEvidenceKey, extractCatalogFacetEvidence, parseCatalogEvidence } from "./catalog-evidence"
 import type {
   CatalogBinaryStamp,
   CatalogEvidence,
@@ -15,6 +10,15 @@ import type {
   CatalogMetadata,
   CatalogScopeKind,
 } from "./catalog-evidence"
+import {
+  findDiscoveryCatalogFacet,
+  readCatalogErrorFacts,
+  type CatalogConfigOption,
+  type CatalogDiscoverySessionResult,
+  type CatalogEffortProfile,
+  type CatalogMcpServerEntry,
+  type SessionVendorCatalog,
+} from "./catalog-types"
 import {
   normalizeObservedModelContextLimits,
   parseDiscoveryReceipt,
@@ -83,22 +87,22 @@ interface SessionCatalogSnapshot {
   readonly modelContextLimits?: readonly ObservedModelContextLimit[]
   readonly catalog?: CatalogMetadata
   readonly vendorCatalog?: SessionVendorCatalog
-  readonly vendorCatalogStatus?: NewSessionResult["vendorCatalogStatus"]
+  readonly vendorCatalogStatus?: CatalogDiscoverySessionResult["vendorCatalogStatus"]
 }
 
-const optionChoices = (option: ConfigOption | undefined): readonly string[] =>
+const optionChoices = (option: CatalogConfigOption | undefined): readonly string[] =>
   (option?.options ?? []).map((choice) => choice.value).filter((value) => value.length > 0)
 
 export const extractSessionCatalog = (
-  session: NewSessionResult,
+  session: CatalogDiscoverySessionResult,
   observedAt: string,
-  profile?: EffortProfile,
+  profile?: CatalogEffortProfile,
 ): SessionCatalogSnapshot => {
-  const modelOpt = findCatalogFacet(session.configOptions, "model")
+  const modelOpt = findDiscoveryCatalogFacet(session.configOptions, "model")
   const modelFacet = extractCatalogFacetEvidence(modelOpt)
-  const thinkingOpt = findCatalogFacet(session.configOptions, "effort", profile)
-  const permissionsOpt = findCatalogFacet(session.configOptions, "permissions", profile)
-  const modeOpt = findCatalogFacet(session.configOptions, "mode")
+  const thinkingOpt = findDiscoveryCatalogFacet(session.configOptions, "effort", profile)
+  const permissionsOpt = findDiscoveryCatalogFacet(session.configOptions, "permissions", profile)
+  const modeOpt = findDiscoveryCatalogFacet(session.configOptions, "mode")
   const modesFromState = (session.modes?.availableModes ?? [])
     .map((entry) => entry.id)
     .filter((id) => id.length > 0)
@@ -211,7 +215,7 @@ export const parseCatalogDiscoveryReceipt = (raw: unknown): CatalogDiscoveryRece
   parseDiscoveryReceipt(raw)
 
 export interface CatalogDiscoveryEngine {
-  newSession(cwd: string, mcpServers?: readonly McpServerEntry[]): Promise<NewSessionResult>
+  newSession(cwd: string, mcpServers?: readonly CatalogMcpServerEntry[]): Promise<CatalogDiscoverySessionResult>
   closeSessionIfAdvertised?(sessionId: string): Promise<boolean>
   close(): Promise<void>
 }
@@ -222,7 +226,7 @@ export interface CatalogDiscoveryPreparedEngine {
 
 export interface CatalogDiscoveryCandidate {
   readonly harness: string
-  readonly profile: EffortProfile
+  readonly profile: CatalogEffortProfile
   readonly acpBinary: CatalogBinaryStamp | null
   readonly authEpoch: number
   readonly accountId?: string
@@ -234,7 +238,7 @@ export interface CatalogDiscoveryCandidate {
 
 export interface StartupDiscoveryProfile {
   readonly harness: string
-  readonly profile: EffortProfile
+  readonly profile: CatalogEffortProfile
   readonly acpBinary: {
     readonly path: string | null
     readonly version: string | null
@@ -297,7 +301,7 @@ const classifyDiscoveryError = (error: unknown, timedOut: boolean, aborted: bool
   if (timedOut) return "timeout"
   if (error instanceof LaunchResolutionError) return "launch-unresolved"
   if (!aborted) {
-    const facts = acpErrorFacts(error)
+    const facts = readCatalogErrorFacts(error)
     if (facts?.failureClass === "auth" || facts?.permanentFailure === "authentication required") return "auth-required"
   }
   return "failed"
@@ -314,7 +318,7 @@ export const runCatalogDiscovery = async (
     parseEvidence: parseCatalogEvidence,
     boundTimeout: boundSessionProbeTimeout,
     probeCandidate: (candidate, now, timeoutMs, signal) =>
-      probeDiscoveryCandidate<NewSessionResult, SessionCatalogSnapshot, CatalogEvidence>(candidate, timeoutMs, {
+      probeDiscoveryCandidate<CatalogDiscoverySessionResult, SessionCatalogSnapshot, CatalogEvidence>(candidate, timeoutMs, {
         storage: ports.storage,
         evidenceKey: catalogEvidenceKey,
         parsePriorEvidence: parseCatalogEvidence,

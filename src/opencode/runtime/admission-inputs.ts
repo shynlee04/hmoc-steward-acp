@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { isOwnedTrajectoryBinding } from "../../core/native-binding"
 import { isBridgeOwnedTool } from "../bridge/request"
 import { bridgeResultBlock } from "../inputs/pairing"
@@ -159,7 +160,13 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   // `system.unshift`) revised the epoch baseline. Delivered truthfully,
   // journaled, never silent.
   if (plan.baselineDiverged === true) {
-    journal(runtime, { event: "role-baseline-diverged", session: childSessionID, stampedBaseline: stampRead.stamp.role.system })
+    const stampedText = stampRead.stamp.role.system
+    journal(runtime, {
+      event: "role-baseline-diverged",
+      session: childSessionID,
+      stampedBaselineDigest: createHash("sha256").update(stampedText).digest("hex"),
+      stampedBaselineChars: stampedText.length,
+    })
   }
   if ((switchCause === "harness" || switchCause === "account-switch" || switchCause === "tainted-session") && bound !== undefined) {
     const preserveKey = switchedOutKeyFor(childSessionID, bound.harness, bound.foreignSessionID)

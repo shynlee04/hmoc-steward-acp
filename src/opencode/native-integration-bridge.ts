@@ -1,6 +1,7 @@
 import type { Plugin } from "@opencode/plugin"
 import { pathFor, resolveCrossOsEnv, type CrossOsEnv } from "../cross-os-platform"
 import type { HarnessProfile } from "../harness-profile"
+import { harnessUiDescriptor } from "../harness-ui-descriptors"
 import { isPlainRecord } from "../protocol/plain-record"
 import { createAccountDirOps, type AccountDirFs } from "./account-dir-ops"
 import {
@@ -12,7 +13,7 @@ import {
   makeCredentialAccountId, planHarnessReconciliation, type HarnessReconcilePlan, type ReconcileConnectionSnapshot,
 } from "./native-integration-reconcile"
 import { surfaceExternalIsolatedLoginGuidance } from "./oauth-login-probe"
-import { canonicalApiKeyVar, type OAuthIntegrationController } from "./oauth-integration"
+import { allAccountSecretKeys, canonicalApiKeyVar, type OAuthIntegrationController } from "./oauth-integration"
 import type { ProviderSettingsStore } from "./provider-settings-store"
 
 type IntegrationDomain = Plugin.Context["integration"]
@@ -56,6 +57,10 @@ const unwrapIntegrationList = (raw: unknown): readonly IntegrationInfo[] =>
   (Array.isArray(raw) ? raw : isPlainRecord(raw) && Array.isArray(raw["data"]) ? raw["data"] : []).filter(isIntegrationInfo)
 const cleanProviderDisplayName = (profile: HarnessProfile): string =>
   profile.copy.providerName.replace(/\s*\(native delegation\)\s*$/i, "").trim() || profile.dialect.displayName
+const apiKeyMethodLabel = (profile: HarnessProfile, cleanName: string): string => {
+  const label = harnessUiDescriptor(profile.id).authMethodOptions.find((o) => o.value === "api-key")?.label
+  return label !== undefined && label !== "API key" ? label : `${cleanName} API key`
+}
 const isolatedProfileForm = (defaultIsolated: boolean): FormFields => [{
   key: "isolatedProfile", type: "string", title: "CLI credential directory mode",
   description: "Choose isolated per-account directory or shared global CLI profile.",
@@ -122,14 +127,21 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
   // `/connect` API keys live here only: the host already owns the
   // credential, so Steward keeps zero disk copies (`provider-secrets.json`
   // is Steward-local account space).
-  const connectSecrets = new Map<string, Readonly<Record<string, string>>>()
+  const connectSecrets = new Map<string, string>()
   let disposed = false
 
   const isExcluded = (harnessId: string): boolean => deps.isExcluded?.(harnessId) === true
   const connectCacheKey = (harnessId: string, accountId: string): string => `${harnessId}\0${accountId}`
   const harnessPrefix = (harnessId: string): string => `${harnessId}\0`
-  const resolvedAccountEnv = (harnessId: string, accountId: string): Readonly<Record<string, string>> | undefined =>
-    isExcluded(harnessId) ? undefined : connectSecrets.get(connectCacheKey(harnessId, accountId))
+  const resolveConnectEnv = (harnessId: string, accountId: string): Readonly<Record<string, string>> | undefined => {
+    if (isExcluded(harnessId)) return undefined
+    const secret = connectSecrets.get(connectCacheKey(harnessId, accountId))
+    const profile = profileByHarness.get(harnessId)
+    if (secret === undefined || profile === undefined) return undefined
+    const resolvedBin = deps.resolveBinary(profile.id)
+    const targetVar = canonicalApiKeyVar(profile, { ...(resolvedBin === null ? {} : { resolvedBin }), platform: osEnv.platform })
+    return populateKeyEnv(profile, targetVar, secret)
+  }
 
   const journalFailure = (row: Record<string, unknown>, error: unknown): void => {
     try {
@@ -201,16 +213,12 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
 
     editor.method.update({
       integrationID: profile.provider,
-      method: { type: "key", label: `${cleanName} API key`, form: isolatedProfileForm(false) },
+      method: { type: "key", label: apiKeyMethodLabel(profile, cleanName), form: isolatedProfileForm(false) },
     })
     editor.method.update({
       integrationID: profile.provider,
       method: { id: EXTERNAL_METHOD_ID, type: "external", label: `Use vendor CLI login (${profile.accountIsolation?.signInLabel ?? profile.copy.signIn})`, form: isolatedProfileForm(false) },
     })
-    const envVars = profile.accountIsolation?.envVars ?? []
-    if (envVars.length > 0) {
-      editor.method.update({ integrationID: profile.provider, method: { type: "env", names: [...envVars] } })
-    }
   }
 
   let transformRegistration: { dispose(): void | Promise<void> } | undefined
@@ -263,7 +271,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     if (profile === undefined) return
     const info = await fetchIntegrationInfo(profile.provider)
     if (info === undefined) return
-    const keyVar = canonicalApiKeyVar(profile)
+    const scrubKeys = allAccountSecretKeys(profile)
     const credentialConnections = info.connections.filter(isCredentialConnection)
     const hasActiveLookup = typeof integration.connection?.active === "function"
     const activeConn = hasActiveLookup
@@ -331,17 +339,12 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
         })
       }
       const hydratedKeys = new Map<string, string>()
-      for (const [cacheKey, env] of connectSecrets) {
-        const value = cacheKey.startsWith(prefix) ? env[keyVar] : undefined
-        if (value !== undefined) hydratedKeys.set(cacheKey.slice(prefix.length), value)
+      for (const [cacheKey, value] of connectSecrets) {
+        if (cacheKey.startsWith(prefix)) hydratedKeys.set(cacheKey.slice(prefix.length), value)
       }
 
-      // Stage 2: plan against the freshest stored document under the Tier 2
-      // KV lock; only this stage may write auth state.
-      if (disposed) {
-        await rollbackAllocatedDirs()
-        return
-      }
+      // Stage 2: plan against the freshest stored document under the Tier 2 KV lock.
+      if (disposed) { await rollbackAllocatedDirs(); return }
       updatedDoc = await reconcileAuthState(deps.storage, profile.id, (prev, nextEpoch) => {
         const plan = planHarnessReconciliation(prev, {
           harnessId: profile.id, displayName: cleanProviderDisplayName(profile), connections,
@@ -358,41 +361,33 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     const plan = planned.current
     if (plan === undefined) return
 
-    // Stage 3: KV has committed. Reconcile the in-memory `/connect` keys and
-    // run best-effort cleanup; a failed cleanup is journaled, never thrown.
-    if (disposed) {
-      connectSecrets.clear()
-      return
-    }
+    // Stage 3: KV committed. Reconcile in-memory `/connect` keys and best-effort cleanup.
+    if (disposed) { connectSecrets.clear(); return }
     const liveAccountIds = new Set(plan.connectKeys.keys())
     for (const cacheKey of [...connectSecrets.keys()]) {
-      if (!cacheKey.startsWith(prefix)) continue
-      if (!liveAccountIds.has(cacheKey.slice(prefix.length))) connectSecrets.delete(cacheKey)
+      if (cacheKey.startsWith(prefix) && !liveAccountIds.has(cacheKey.slice(prefix.length))) connectSecrets.delete(cacheKey)
     }
     for (const [accountId, value] of plan.connectKeys) {
-      connectSecrets.set(connectCacheKey(profile.id, accountId), populateKeyEnv(profile, keyVar, value))
+      connectSecrets.set(connectCacheKey(profile.id, accountId), value)
     }
-    // Synchronize launch cache inside the serialized Tier 1 lock immediately after
-    // KV commit and connectSecrets update so Stage 2 vs Stage 4 can never race.
+    // Synchronize launch cache inside Tier 1 lock immediately after KV commit.
     await deps.syncLaunchCache?.(profile.id, updatedDoc)
     for (const account of updatedDoc?.accounts ?? []) {
       if (account.oauthBinaryKind !== "external" || account.accountDir === undefined) continue
       await surfaceExternalIsolatedLoginGuidance({ profile, resolvedBin: deps.resolveBinary(profile.id), accountDir: p.join(accountDirs.accountsRootFor(profile.id), account.accountDir), platform: osEnv.platform, reportStatus: (message) => reportAccountAuthStatus(profile.id, account.accountId, { status: "needs_auth", message }), journal: deps.bridgeJournal }).catch((error) => journalFailure({ event: "external-isolated-login-guidance-failed", harness: profile.id, accountId: account.accountId }, error))
     }
     for (const accountId of plan.scrubAccountIds) {
-      await deps.settingsStore.removeAccountSecret(profile.id, accountId, keyVar)
-        .catch(accountDirs.onCleanupError(profile.id, "scrub-legacy-secret", accountId))
+      for (const secretKey of scrubKeys) {
+        await deps.settingsStore.removeAccountSecret(profile.id, accountId, secretKey).catch(accountDirs.onCleanupError(profile.id, "scrub-legacy-secret", accountId))
+      }
     }
     for (const removed of plan.removedAccounts) {
-      await deps.oauth.cleanupRemovedConnectAccount(profile.id, removed)
-        .catch(accountDirs.onCleanupError(profile.id, "remove-connect-account", removed.accountId))
+      await deps.oauth.cleanupRemovedConnectAccount(profile.id, removed).catch(accountDirs.onCleanupError(profile.id, "remove-connect-account", removed.accountId))
     }
     // Stage 4: publish the committed epoch.
     if (disposed) return
     if (plan.write !== undefined && updatedDoc !== undefined) {
-      const authChanged =
-        plan.membershipOrAuthChanged ||
-        plan.externalEpochAdvanced ||
+      const authChanged = plan.membershipOrAuthChanged || plan.externalEpochAdvanced ||
         (deps.knownAuthEpoch !== undefined && updatedDoc.authEpoch > deps.knownAuthEpoch(profile.id))
       await deps.onReconciled(profile.id, updatedDoc.authEpoch, authChanged)
       return
@@ -493,6 +488,6 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
 
   return {
     registered: transformRegistration !== undefined,
-    handleEvent, mirrorSwitchAccount, reconcileHarness, reconcileAll, reportAccountAuthStatus, resolvedAccountEnv, dispose,
+    handleEvent, mirrorSwitchAccount, reconcileHarness, reconcileAll, reportAccountAuthStatus, resolvedAccountEnv: resolveConnectEnv, dispose,
   }
 }

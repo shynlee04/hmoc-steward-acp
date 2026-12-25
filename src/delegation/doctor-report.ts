@@ -7,7 +7,7 @@ import { classifyOpenCodeHostVersion, verdictOf } from "../host-detect-fold.mjs"
 import { packageSpecFromArgv } from "../launch-resolution"
 import type { HarnessRuntimeVariant } from "../project-options"
 import { asPlainRecord, isPlainRecord } from "../protocol/plain-record"
-import type { ProviderConfigSources } from "../protocol/provider-rpc"
+import type { ProviderBillingMode, ProviderConfigSources } from "../protocol/provider-rpc"
 
 export type VersionPosture = "exact" | "newer" | "older" | "missing" | "unknown"
 export type DoctorAuthStatus = "signed-in" | "signed-out" | "unknown"
@@ -24,6 +24,7 @@ export type DoctorHarnessReport = {
   readonly declaredVersion: string | null
   readonly versionPosture: VersionPosture
   readonly authStatus: DoctorAuthStatus
+  readonly billingMode: ProviderBillingMode
   readonly activeAccountLabel: string | null
   readonly configSources: ProviderConfigSources
   readonly nextSafeCommand: string
@@ -306,6 +307,8 @@ export const nextSafeCommandFor = (input: {
   readonly runtimeVariant: HarnessRuntimeVariant | undefined
   readonly platform: string
   readonly arch?: string
+  readonly versionPosture?: VersionPosture
+  readonly declaredVersion?: string | null
 }): string => {
   if (input.collided) return "Disable the conflicting provider plugin in opencode.json or run node bin/hmoc-steward-acp.mjs --diagnostics from your hmoc-steward-acp checkout"
   if (!input.enabled) return "/acp-harnesses"
@@ -331,6 +334,12 @@ export const nextSafeCommandFor = (input: {
       return `${installStep}; then run ${signInCmd}`
     }
     return `${input.profile.copy.install}; then run ${signInCmd}`
+  }
+  if (input.versionPosture === "older") {
+    const commandBin = input.profile.launch.variantCommand?.(input.runtimeVariant) ?? input.profile.launch.defaultCommand ?? input.profile.id
+    const targetVersion = input.declaredVersion ? ` (>= ${input.declaredVersion})` : ""
+    const upgradeStep = `update older ${commandBin} CLI${targetVersion} (${input.profile.copy.install})`
+    return input.authStatus !== "signed-in" ? `${upgradeStep}; then run ${signInCmd}` : upgradeStep
   }
   if (input.authStatus !== "signed-in") return signInCmd
   const commandBin = input.profile.launch.variantCommand?.(input.runtimeVariant) ?? input.profile.launch.defaultCommand
@@ -391,10 +400,16 @@ export const parseCommandHarnessArg = (prompt: unknown): ParsedCommandHarnessArg
 
 export const formatDoctorSummaryLine = (report: DoctorReport, redactOpts: DiagnosticRedactionOptions): string => {
   const total = report.harnesses.length
-  const ready = report.harnesses.filter((h) => h.enabled && !h.collided && h.binaryPath !== null && h.authStatus === "signed-in").length
-  const missing = report.harnesses.filter((h) => !h.collided && h.binaryPath === null).length
+  let ready = 0
+  let degraded = 0
+  let unavailable = 0
+  for (const h of report.harnesses) {
+    if (h.collided || !h.enabled || h.binaryPath === null) unavailable += 1
+    else if (h.authStatus === "signed-in" && h.versionPosture !== "older") ready += 1
+    else degraded += 1
+  }
   const conflicts = report.diagnostics.trueConflicts.length
-  const raw = `ACP Doctor: ${total} ${total === 1 ? "harness" : "harnesses"} (${ready} ready, ${missing} missing, ${conflicts} ${conflicts === 1 ? "conflict" : "conflicts"}) — run hmoc_steward_doctor or node bin/hmoc-steward-acp.mjs --diagnostics (from checkout)`
+  const raw = `ACP Doctor: ${total} ${total === 1 ? "harness" : "harnesses"} (${ready} ready, ${degraded} degraded, ${unavailable} unavailable; ${conflicts} ${conflicts === 1 ? "conflict" : "conflicts"}) — node bin/hmoc-steward-acp.mjs --diagnostics (from checkout)`
   return sanitizeMarkdownInline(redactDiagnosticText(raw, redactOpts), 160)
 }
 
@@ -413,7 +428,7 @@ export const formatDoctorMarkdown = (
     const src = `enabled=${h.configSources.enabled}, bin=${h.configSources.binaryPath}, bridge=${h.configSources.bridgeMode}, variant=${h.configSources.runtimeVariant}`
     const binaryLabel = h.binaryPath === null ? (h.collided ? "unchecked" : "missing") : safe(h.binaryPath, 200)
     lines.push(
-      `- **${safe(h.displayName, 80)}** (\`${safe(h.harnessId, 64)}\` -> \`${safe(h.providerId, 64)}\`): enabled=${String(h.enabled)}, binary=${binaryLabel}, version=${h.detectedVersion === null ? "unmeasured" : safe(h.detectedVersion, 64)} (${h.versionPosture}), auth=${h.authStatus}, account=${h.activeAccountLabel === null ? "none" : safe(h.activeAccountLabel, 120)}, collided=${String(h.collided)}`,
+      `- **${safe(h.displayName, 80)}** (\`${safe(h.harnessId, 64)}\` -> \`${safe(h.providerId, 64)}\`): enabled=${String(h.enabled)}, binary=${binaryLabel}, version=${h.detectedVersion === null ? "unmeasured" : safe(h.detectedVersion, 64)} (${h.versionPosture}), auth=${h.authStatus}, billing=${h.billingMode}, account=${h.activeAccountLabel === null ? "none" : safe(h.activeAccountLabel, 120)}, collided=${String(h.collided)}`,
       `  - Config sources: ${src}`,
       `  - Next safe command: \`${safe(h.nextSafeCommand, 200)}\``,
     )

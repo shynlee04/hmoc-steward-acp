@@ -447,6 +447,7 @@ describe("ACP-V2-27 P-4 & P-5: non-injection ask-unsaveable degradation and wide
         permissionPrefix: "antigravity-",
         cwd: TEST_CWD,
         env: POSIX_ENV,
+        spellings: antigravityProfile.dialect.permissionSpellings,
       }),
     ).toMatchObject({
       kind: "ask-unsaveable",
@@ -601,6 +602,7 @@ describe("ACP-V2-27 M-1..M-5: Native OpenCode MCP naming, Cursor use_tool, Copil
         permissionPrefix: "antigravity-",
         cwd: TEST_CWD,
         env: POSIX_ENV,
+        spellings: antigravityProfile.dialect.permissionSpellings,
       }),
     ).toMatchObject({
       kind: "normalized",
@@ -1135,6 +1137,7 @@ describe("Review remediation [B-1..B-4]: MCP URL validation, alias preservation,
         permissionPrefix: "antigravity-",
         cwd: TEST_CWD,
         env: POSIX_ENV,
+        spellings: antigravityProfile.dialect.permissionSpellings,
       }),
     ).toMatchObject({ kind: "refused", reason: "credentialed-url" })
 
@@ -1146,6 +1149,7 @@ describe("Review remediation [B-1..B-4]: MCP URL validation, alias preservation,
         permissionPrefix: "antigravity-",
         cwd: TEST_CWD,
         env: POSIX_ENV,
+        spellings: antigravityProfile.dialect.permissionSpellings,
       }),
     ).toMatchObject({ kind: "refused", reason: "credentialed-url" })
 
@@ -1157,6 +1161,7 @@ describe("Review remediation [B-1..B-4]: MCP URL validation, alias preservation,
         permissionPrefix: "antigravity-",
         cwd: TEST_CWD,
         env: POSIX_ENV,
+        spellings: antigravityProfile.dialect.permissionSpellings,
       }),
     ).toMatchObject({ kind: "refused", reason: "malformed-operand" })
 
@@ -1168,6 +1173,7 @@ describe("Review remediation [B-1..B-4]: MCP URL validation, alias preservation,
         permissionPrefix: "antigravity-",
         cwd: TEST_CWD,
         env: POSIX_ENV,
+        spellings: antigravityProfile.dialect.permissionSpellings,
       }),
     ).toMatchObject({ kind: "refused", reason: "credentialed-url" })
 
@@ -1179,6 +1185,7 @@ describe("Review remediation [B-1..B-4]: MCP URL validation, alias preservation,
         permissionPrefix: "antigravity-",
         cwd: TEST_CWD,
         env: POSIX_ENV,
+        spellings: antigravityProfile.dialect.permissionSpellings,
       }),
     ).toMatchObject({ kind: "refused", reason: "malformed-operand" })
 
@@ -1190,6 +1197,7 @@ describe("Review remediation [B-1..B-4]: MCP URL validation, alias preservation,
         permissionPrefix: "antigravity-",
         cwd: TEST_CWD,
         env: POSIX_ENV,
+        spellings: antigravityProfile.dialect.permissionSpellings,
       }),
     ).toMatchObject({ kind: "normalized", classificationKind: "mcp", action: "web_fetch" })
   })

@@ -10,13 +10,14 @@ import {
 import type { AccountOwnership, AuthAccountRecord, AuthStateDocument, OAuthBinaryKind } from "../opencode/harness-auth-state"
 
 // One account's launch evidence as the composition root recorded it.
-// `secretEnv` holds Steward-local `{ [canonicalEnvVar]: secret }` pairs only;
+// `secretValue` / `secretEnv` holds Steward-local secret evidence only;
 // host-owned `/connect` secrets resolve live on demand via `resolvedConnectEnv`.
 export type CachedAccountLaunch = {
   readonly label: string
   readonly ownership: AccountOwnership["kind"]
   readonly accountDir?: string
   readonly oauthBinaryKind?: OAuthBinaryKind
+  readonly secretValue?: string
   readonly secretEnv?: Readonly<Record<string, string>>
 }
 
@@ -51,6 +52,22 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
 
   const profileFor = (harnessId: string): HarnessProfile | undefined =>
     deps.profiles.find((profile) => profile.id === harnessId)
+
+  const targetApiKeyEnvFor = (
+    profile: HarnessProfile | undefined,
+    secret: string,
+    resolvedBin?: string,
+  ): Readonly<Record<string, string>> | undefined => {
+    const iso = profile?.accountIsolation
+    if (iso === undefined) return undefined
+    const targetKey = iso.resolveApiKeyEnvVar?.({
+      ...(resolvedBin === undefined ? {} : { resolvedBin }),
+      platform: deps.osEnv.platform,
+    }) ?? iso.canonicalEnvVar
+    const vars = iso.populateEnvVars
+    const targetVars = vars !== undefined && vars.length > 0 ? vars : [targetKey]
+    return Object.fromEntries(targetVars.map((envName) => [envName, secret]))
+  }
 
   // ADR-15D: an undefined accountId is the default CLI. It never inherits
   // the active `/connect` account's directory or credentials; only an
@@ -95,21 +112,38 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
   }
 
   const effectiveSecretEnvFor = (
+    profile: HarnessProfile | undefined,
     harnessId: string,
     accountId: string,
     cached: CachedAccountLaunch,
+    resolvedBin?: string,
   ): Readonly<Record<string, string>> | undefined => {
     if (cached.ownership === "opencode-connect") {
       const resolved = deps.resolvedConnectEnv(harnessId, accountId)
-      return resolved !== undefined && Object.keys(resolved).length > 0 ? resolved : undefined
+      if (resolved === undefined) return undefined
+      const entries = Object.entries(resolved)
+      if (entries.length === 0) return undefined
+      const iso = profile?.accountIsolation
+      if (iso?.resolveApiKeyEnvVar !== undefined && entries.length === 1) {
+        const [onlyKey, onlyVal] = entries[0]!
+        if (iso.envVars.includes(onlyKey)) {
+          return targetApiKeyEnvFor(profile, onlyVal, resolvedBin)
+        }
+      }
+      return resolved
+    }
+    if (cached.secretValue !== undefined) {
+      return targetApiKeyEnvFor(profile, cached.secretValue, resolvedBin) ?? cached.secretEnv
     }
     return cached.secretEnv
   }
 
   const resolveAccountEnv = (harnessId: string, accountId?: string) => {
     if (accountId === undefined) return { isolated: false }
+    const profile = profileFor(harnessId)
     const { cached, accountDir } = resolveAccountCacheEntry(harnessId, accountId)
-    const secretEnv = cached === undefined ? undefined : effectiveSecretEnvFor(harnessId, accountId, cached)
+    const resolvedBin = deps.effectiveBinaryFor(harnessId)
+    const secretEnv = cached === undefined ? undefined : effectiveSecretEnvFor(profile, harnessId, accountId, cached, resolvedBin)
     const isolated = cached === undefined || accountDir !== undefined || cached.oauthBinaryKind === "api-key" ||
       (secretEnv !== undefined && Object.keys(secretEnv).length > 0)
     return { isolated, secretEnv }
@@ -130,25 +164,31 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
     profile: HarnessProfile | undefined,
     harnessId: string,
     account: AuthAccountRecord,
-    keyName: string | undefined,
-  ): Promise<Readonly<Record<string, string>> | undefined> => {
-    if (account.ownership.kind !== "steward-local" || keyName === undefined) return undefined
-    const secret = await deps.settingsStore.getAccountSecret(harnessId, account.accountId, keyName)
-    if (secret === undefined || secret === "") return undefined
-    const vars = profile?.accountIsolation?.populateEnvVars
-    const targetVars = vars !== undefined && vars.length > 0 ? vars : [keyName]
-    return Object.fromEntries(targetVars.map((envName) => [envName, secret]))
+  ): Promise<{ readonly secretValue: string; readonly secretEnv: Readonly<Record<string, string>> } | undefined> => {
+    const iso = profile?.accountIsolation
+    if (account.ownership.kind !== "steward-local" || iso === undefined) return undefined
+    const lookupKeys = [...new Set([iso.canonicalEnvVar, ...iso.envVars])]
+    let secret: string | undefined
+    for (const candidateKey of lookupKeys) {
+      const found = await deps.settingsStore.getAccountSecret(harnessId, account.accountId, candidateKey)
+      if (found !== undefined && found !== "") {
+        secret = found
+        break
+      }
+    }
+    if (secret === undefined) return undefined
+    const secretEnv = targetApiKeyEnvFor(profile, secret, deps.effectiveBinaryFor(harnessId))
+    return secretEnv === undefined ? undefined : { secretValue: secret, secretEnv }
   }
 
   const applyAuthState = async (harnessId: string, recorded: AuthStateDocument | undefined): Promise<void> => {
     const accountsRoot = deps.accountsRootFor(harnessId)
     const profile = profileFor(harnessId)
-    const keyName = profile?.accountIsolation?.canonicalEnvVar
     const nextActiveAccountId = resolveActiveAuthAccountId(recorded)
     const nextEntries: Array<readonly [string, CachedAccountLaunch]> = []
     for (const account of recorded?.accounts ?? []) {
       const accountDir = resolveAccountDirFor(recorded, account.accountId, accountsRoot, deps.osEnv.platform)
-      const secretEnv = await localSecretEnvFor(profile, harnessId, account, keyName)
+      const localSecret = await localSecretEnvFor(profile, harnessId, account)
       nextEntries.push([
         keyOf(harnessId, account.accountId),
         {
@@ -156,7 +196,7 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
           ownership: account.ownership.kind,
           ...(accountDir === undefined ? {} : { accountDir }),
           ...(account.oauthBinaryKind === undefined ? {} : { oauthBinaryKind: account.oauthBinaryKind }),
-          ...(secretEnv === undefined ? {} : { secretEnv }),
+          ...(localSecret === undefined ? {} : { secretValue: localSecret.secretValue, secretEnv: localSecret.secretEnv }),
         },
       ])
     }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -300,6 +300,137 @@ describe("installer config selection and disable selectors", () => {
       expect(pluginsOf(rootJsonc)).toEqual(["hmoc-steward-acp"])
       expect(readFileSync(rootJson, "utf8")).toBe(beforeJson)
       expect(readFileSync(nested, "utf8")).toBe(beforeNested)
+    } finally {
+      f.cleanup()
+    }
+  }, INSTALLER_TIMEOUT_MS)
+
+  test("L3 path-spec inspection walks up from entry files to nearest package.json and warns explicitly on ENOENT local specs", () => {
+    const f = fixture("entry-file-walkup")
+    try {
+      const stewardRoot = join(f.root, "local-steward")
+      const stewardDist = join(stewardRoot, "dist")
+      const nestedForeignDist = join(stewardRoot, "node_modules", "other-plugin", "dist")
+      mkdirSync(stewardDist, { recursive: true })
+      mkdirSync(nestedForeignDist, { recursive: true })
+      writeFileSync(join(stewardRoot, "package.json"), JSON.stringify({ name: "hmoc-steward-acp", version: "0.9.1" }))
+      const stewardEntryJs = join(stewardDist, "index.js")
+      const stewardEntryMjs = join(stewardRoot, "index.mjs")
+      const stewardEntryTs = join(stewardRoot, "index.ts")
+      writeFileSync(stewardEntryJs, "export default {}\n")
+      writeFileSync(stewardEntryMjs, "export default {}\n")
+      writeFileSync(stewardEntryTs, "export default {}\n")
+
+      writeFileSync(join(stewardRoot, "node_modules", "other-plugin", "package.json"), JSON.stringify({ name: "other-plugin", version: "1.0.0" }))
+      const foreignEntryJs = join(nestedForeignDist, "index.js")
+      writeFileSync(foreignEntryJs, "export default {}\n")
+
+      const config = join(f.project, "opencode.json")
+
+      // 1. Entry file specs (dist/index.js, index.mjs, index.ts) walk up to Steward's package.json
+      //    so options claims (like an invalid devin bin override) are recognized as Steward's own options.
+      for (const entryPath of [stewardEntryJs, stewardEntryMjs, stewardEntryTs] as const) {
+        writeFileSync(
+          config,
+          JSON.stringify({
+            plugins: [
+              {
+                package: entryPath,
+                options: { harnesses: { devin: { bin: join(f.root, "nonexistent-devin-from-entry") } } },
+              },
+            ],
+          }) + "\n",
+        )
+        const res = run(["--project", f.project, "--check"], f.env)
+        expect(res.code).toBe(2)
+        expect(res.err).toContain("option harnesses.devin.bin")
+        expect(res.err).toContain("is not a regular executable file")
+      }
+
+      // 2. Nested unrelated package inside Steward stops at its own package.json (NOT Steward), so its options are ignored.
+      writeFileSync(
+        config,
+        JSON.stringify({
+          plugins: [
+            {
+              package: foreignEntryJs,
+              options: { harnesses: { devin: { bin: join(f.root, "nonexistent-foreign-devin") } } },
+            },
+          ],
+        }) + "\n",
+      )
+      const foreignRes = run(["--project", f.project, "--check"], f.env)
+      expect(foreignRes.code, foreignRes.err).toBe(0)
+      expect(foreignRes.err).not.toContain("option harnesses.devin.bin")
+
+      // 3. Missing/ENOENT local path spec emits an explicit diagnostic warning on stderr instead of silently swallowing ENOENT.
+      const missingSpec = join(f.root, "missing-local-plugin", "dist", "index.js")
+      writeFileSync(config, JSON.stringify({ plugins: [missingSpec] }) + "\n")
+      const missingRes = run(["--project", f.project, "--check"], f.env)
+      expect(missingRes.code, missingRes.err).toBe(0)
+      expect(missingRes.err).toMatch(/warn:.*local plugin path spec/i)
+      expect(missingRes.err).toContain("missing-local-plugin")
+    } finally {
+      f.cleanup()
+    }
+  }, INSTALLER_TIMEOUT_MS)
+
+  test("Pass-1 R2 (CS-SEC-02/03, L3): symlink containment, node_modules boundary stop, symlinked package.json refusal, and malformed file:// URI non-crash", () => {
+    const f = fixture("r2-containment")
+    try {
+      const stewardRoot = join(f.root, "steward-pkg")
+      const foreignRootNoPkg = join(f.root, "foreign-no-pkg")
+      const foreignRootSymlinkPkg = join(f.root, "foreign-symlink-pkg")
+      const nodeModulesNoPkg = join(stewardRoot, "node_modules", "foreign-pkg")
+      mkdirSync(stewardRoot, { recursive: true })
+      mkdirSync(foreignRootNoPkg, { recursive: true })
+      mkdirSync(foreignRootSymlinkPkg, { recursive: true })
+      mkdirSync(nodeModulesNoPkg, { recursive: true })
+
+      const stewardPkgJson = join(stewardRoot, "package.json")
+      writeFileSync(stewardPkgJson, JSON.stringify({ name: "hmoc-steward-acp", version: "0.9.2" }))
+
+      // (a) File symlink inside Steward dir pointing to a foreign plugin outside Steward
+      const foreignTarget = join(foreignRootNoPkg, "index.js")
+      writeFileSync(foreignTarget, "export default {}\n")
+      const linkInsideSteward = join(stewardRoot, "symlink-to-foreign.js")
+      symlinkSync(foreignTarget, linkInsideSteward)
+
+      // (b) Foreign plugin dir whose package.json is a symlink to Steward's package.json
+      const foreignSymlinkEntry = join(foreignRootSymlinkPkg, "index.js")
+      writeFileSync(foreignSymlinkEntry, "export default {}\n")
+      symlinkSync(stewardPkgJson, join(foreignRootSymlinkPkg, "package.json"))
+
+      // (c) File inside steward/node_modules/foreign-pkg/index.js with NO package.json in foreign-pkg
+      const nodeModulesForeignEntry = join(nodeModulesNoPkg, "index.js")
+      writeFileSync(nodeModulesForeignEntry, "export default {}\n")
+
+      const config = join(f.project, "opencode.json")
+      for (const candidate of [linkInsideSteward, foreignRootSymlinkPkg, foreignSymlinkEntry, nodeModulesForeignEntry] as const) {
+        writeFileSync(
+          config,
+          JSON.stringify({
+            plugins: [
+              {
+                package: candidate,
+                options: { harnesses: { devin: { bin: join(f.root, "must-not-be-scanned-as-steward") } } },
+              },
+            ],
+          }) + "\n",
+        )
+        const res = run(["--project", f.project, "--check"], f.env)
+        expect(res.code, `candidate=${candidate}\n${res.err}`).toBe(0)
+        expect(res.err).not.toContain("option harnesses.devin.bin")
+      }
+
+      // (d) Malformed file://%ZZ and file://other-host/foo entries in opencode.json never crash --check or install
+      writeFileSync(config, JSON.stringify({ plugins: ["file://%ZZ", "file://other-host/foo"] }) + "\n")
+      const checkMalformed = run(["--project", f.project, "--check"], f.env)
+      expect(checkMalformed.code, checkMalformed.err).toBe(0)
+      expect(checkMalformed.err).toContain("file://%ZZ")
+      const installMalformed = run(["--project", f.project], f.env)
+      expect(installMalformed.code, installMalformed.err).toBe(0)
+      expect(pluginsOf(config)).toEqual(["file://%ZZ", "file://other-host/foo", "hmoc-steward-acp"])
     } finally {
       f.cleanup()
     }

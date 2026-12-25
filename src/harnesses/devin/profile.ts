@@ -4,7 +4,7 @@ import type {
   HarnessSignOutSpec,
 } from "../../core/harness-bundle"
 import { permissionModesFor } from "../../core/harness-permission-config"
-import { isWindowsPlatform, pathFor } from "../../cross-os-platform"
+import { pathFor, windowsAppDataEnv } from "../../cross-os-platform"
 import {
   DEFAULT_HARNESS_OUTPUT_LIMIT,
   type BuiltinHarnessProfileDeclarationFor,
@@ -13,12 +13,6 @@ import {
 import { DEVIN_DETECT } from "./detect.mjs"
 import { devinDialect } from "./dialect"
 import { DEVIN_PERMISSION_METADATA } from "./metadata"
-
-const windowsAppDataEnv = (accountDir: string, platform: string): Readonly<Record<string, string>> => {
-  if (!isWindowsPlatform(platform)) return {}
-  const p = pathFor(platform)
-  return { APPDATA: p.join(accountDir, "appdata"), LOCALAPPDATA: p.join(accountDir, "localappdata") }
-}
 
 export const DEVIN_AUTH_MOUNT: AuthMountDescriptor = Object.freeze({
   requiredSubdirs: Object.freeze(["config", "data"]),

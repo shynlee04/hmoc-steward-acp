@@ -593,7 +593,7 @@ export const prepareProfileLaunchEnv = (
     }),
     osTarget,
   )
-  const boundEnv = effectiveExtra === undefined ? withCa.launchEnv : bindExplicitSpawnEnv(withCa.launchEnv, effectiveExtra)
+  const boundEnv = effectiveExtra === undefined ? withCa.launchEnv : bindExplicitSpawnEnv(withCa.launchEnv, effectiveExtra, baseCtx.platform)
   return { launchEnv: markPreparedSpawnEnv(boundEnv), launchCtx: withCa.launchCtx }
 }
 
