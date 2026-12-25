@@ -9,6 +9,7 @@ import {
   type DiagnosticRedactionOptions,
 } from "../core/conflict-diagnostics.mjs"
 import { resolveCrossOsEnv, resolveHome } from "../cross-os-platform"
+import { HARNESS_DIAGNOSTIC_LABELS } from "../harness-descriptors.mjs"
 import { QUARANTINED_HARNESS_METADATA, REGISTERED_PROFILES } from "../harness-profile"
 import { sanitizeUrlsInText } from "../opencode/native-observation-format"
 import { PLUGIN_ID } from "../process-ownership"
@@ -358,6 +359,7 @@ export const registerContextReplay = async (
       const verdict = classifyDiagnosticFault({
         kind: "optional-hook-absent",
         detail: `session.hook("generate"): ${detail}`,
+        harnessLabels: HARNESS_DIAGNOSTIC_LABELS,
         ...redactOpts,
       })
       const warning: OptionalReplayHookWarning = {

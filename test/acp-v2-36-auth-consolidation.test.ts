@@ -128,7 +128,11 @@ describe("ACP-V2-36: Profile-owned auth consolidation", () => {
         envVars: ["SIXTH_API_KEY"],
         populateEnvVars: ["SIXTH_API_KEY", "SIXTH_ALT_KEY"],
         signInLabel: "sixth-companion login",
-        mountLayout: { mode: "claude-config-dir", requiredSubdirs: [] },
+        mountLayout: {
+          requiredSubdirs: [],
+          classifyBinaryVariant: () => "default",
+          resolveMount: ({ accountDir }) => ({ ok: true, env: { SIXTH_CONFIG_DIR: accountDir }, extraArgs: [] }),
+        },
       },
       signInAction: { target: { kind: "cli-companion" }, args: ["login", "--device"] },
       signOutAction: { kind: "cli", target: { kind: "cli-companion" }, args: ["logout"], isolatedOnly: true },
@@ -572,12 +576,12 @@ rl.on("line", (line) => {
         XDG_DATA_HOME: `${posixAcct}/data`,
       },
     })
-    expect(resolveIsolatedAccountMount({ harnessId: "antigravity", accountDir: posixAcct, runningAgyBinaryKind: "agy-cli", platform: "linux" })).toEqual({
+    expect(resolveIsolatedAccountMount({ harnessId: "antigravity", accountDir: posixAcct, runningBinaryVariant: "agy-cli", platform: "linux" })).toEqual({
       ok: true,
       env: {},
       extraArgs: ["--gemini-dir", posixAcct, "--app-data-dir", "antigravity-acp"],
     })
-    expect(resolveIsolatedAccountMount({ harnessId: "antigravity", accountDir: posixAcct, runningAgyBinaryKind: "agy-par", platform: "linux" })).toEqual({
+    expect(resolveIsolatedAccountMount({ harnessId: "antigravity", accountDir: posixAcct, runningBinaryVariant: "agy-par", platform: "linux" })).toEqual({
       ok: true,
       env: { GEMINI_HOME: posixAcct, AGY_ACP_FORCE_FILE_STORAGE: "1" },
     })

@@ -2,7 +2,7 @@ import type { PromptOutcome } from "../../acp"
 import { settingsRefusalMessage } from "../../continuation-provenance"
 import type { AdmittedPermissionModeSelection } from "../../core/mode-policy"
 import { isOwnedTrajectoryBinding } from "../../core/native-binding"
-import type { NativeRoleScope, NativeForeignCoverage, NativeScopePolicy, NativeSessionParentage } from "../../core/permission-policy"
+import { admittedClassRestrictionFlags, type NativeRoleScope, type NativeForeignCoverage, type NativeScopePolicy, type NativeSessionParentage } from "../../core/permission-policy"
 import type { PreparedEngineLaunch } from "../../engine-launch"
 import type { CanonicalContentBlock } from "../../protocol/canonical"
 import type { CanonicalHarnessSession, NativeCreationLaunch, OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
@@ -86,6 +86,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     permissionSelection.mode,
     scopedCoverage,
     input.parentage.kind,
+    { accountId: slot.accountId },
   )
   let physicalPromptInFlight = false
 
@@ -177,6 +178,9 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
           throw new Error(`native delegation: ${postureCheck.detail}`)
         }
         const permissionsFacet = permissionSelection.kind === "asking" ? permissionSelection.permissionsFacet : undefined
+        const restricted =
+          (priorOwned?.scopePolicy?.denied?.length ?? 0) > 0 ||
+          (scope.kind === "resolved" && admittedClassRestrictionFlags(scope.rules, runtime.permissionFloor).size > 0)
         delete cursor.verifyPosture
         await assertBypass(
           runtime,
@@ -196,6 +200,7 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
           harnessOwnedPolicy,
           {
             ...(restoreFromPlan ? { forceModeRestore: true } : {}),
+            restricted,
             ...(targetModeCandidates === undefined ? {} : { modeCandidates: targetModeCandidates }),
             ...(permissionsFacet === undefined ? {} : { permissionsFacet }),
             onConfirmed: (verify) => { cursor.verifyPosture = verify },
@@ -215,7 +220,17 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
     base = await interruptible(ensureSession(runtime, retry, launchFor(prior), undefined, acct, childSessionID), signal)
     slot = runtime.enginePool.slotForSession(base) ?? runtime.enginePool.slotFor(acct)
     harnessOwnedPolicy = verifyServingPolicy(base, prior)
-    verifyServingEngineCoverage(runtime, base, childSessionID, scope, prior?.scopePolicy, permissionSelection.mode, scopedCoverage, input.parentage.kind)
+    verifyServingEngineCoverage(
+      runtime,
+      base,
+      childSessionID,
+      scope,
+      prior?.scopePolicy,
+      permissionSelection.mode,
+      scopedCoverage,
+      input.parentage.kind,
+      { accountId: slot.accountId },
+    )
   }
 
   const session: RuntimeServingSession = {
@@ -272,6 +287,22 @@ export const connectAdmissionEngine = async (runtime: ProviderRuntime, input: {
           beforeDispatch: () => {
             try {
               cursor.verifyPosture?.()
+              const catalogMode = runtime.sessionCatalogs.getFor(slot.accountId, sid)?.mode?.currentModeId
+              const liveMode =
+                runtime.options.profile.permissionMetadata?.requireObservedExitFromAuto === true
+                  ? catalogMode
+                  : (catalogMode ?? runtime.modeProvenance.getFor(slot.accountId, sid)?.acknowledgedMode)
+              verifyServingEngineCoverage(
+                runtime,
+                base,
+                childSessionID,
+                scope,
+                currentPrior()?.scopePolicy,
+                permissionSelection.mode,
+                scopedCoverage,
+                input.parentage.kind,
+                { useOverride: true, effectiveModeOverride: liveMode, accountId: slot.accountId },
+              )
             } catch (error) {
               throw new SessionRestoreError(error)
             }

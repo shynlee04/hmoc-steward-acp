@@ -306,14 +306,15 @@ for (const mode of ["hint", "accepted", "wrong-response", "wrong-operation"] as 
     expect(error?.type === "error" ? error.error : undefined).toMatchObject({
       message: expect.stringContaining("delivery possibly accepted"), cause: expect.any(AcpError),
     })
-    // The verified echo with an empty tail heals the lost settlement; the
-    // possibly-accepted prompt still never rides the wire a second time.
+    // ADR-008 Decision 28 Row 1: verified echo without settlement records
+    // phase: "accepted", foreignAck: null and pauses visibly; the possibly-accepted
+    // prompt still never rides the wire a second time.
     const accepted = f.data.get("bindings/ses_retry-child") as { sentText?: string }
     if (mode === "accepted") expect(accepted).toMatchObject({
-      phase: "acknowledged", foreignAck: { turn: 1, stopReason: "recovered" },
+      phase: "accepted", foreignAck: null,
     })
     if (mode === "accepted") expect(deliveryRowTexts(accepted.sentText ?? "")).toEqual(["one owned task"])
-    if (mode === "accepted") expect(f.data.get("bindings/ses_retry-child")).toHaveProperty("recoveredAt")
+    if (mode === "accepted") expect(f.data.get("bindings/ses_retry-child")).not.toHaveProperty("recoveredAt")
   })
 }
 
@@ -383,14 +384,13 @@ for (const failure of ["ND-DIE-AFTER-ACCEPT", "ND-HOLD-DIE-1000"]) {
       message: expect.stringContaining("delivery possibly accepted"), cause: { message: expect.stringContaining(localMessage) },
     })
     expect(reasoning(parts)).toBe(failure === "ND-DIE-AFTER-ACCEPT" ? "dying mid-turn 1" : "")
-    // Same-session recovery heals the settlement from the durable echo; the
-    // possibly-accepted prompt is still never replayed or replaced.
-    const healed = f.data.get("bindings/ses_retry-child") as { sentText?: string }
-    expect(healed).toMatchObject({
-      phase: "acknowledged", foreignAck: { turn: 1, stopReason: "recovered" },
+    // ADR-008 Decision 28 Row 1: durable echo proves acceptance only, never settlement.
+    const acceptedRow = f.data.get("bindings/ses_retry-child") as { sentText?: string }
+    expect(acceptedRow).toMatchObject({
+      phase: "accepted", foreignAck: null,
     })
-    expect(deliveryRowTexts(healed.sentText ?? "")).toEqual([failure])
-    expect(f.data.get("bindings/ses_retry-child")).toHaveProperty("recoveredAt")
+    expect(deliveryRowTexts(acceptedRow.sentText ?? "")).toEqual([failure])
+    expect(f.data.get("bindings/ses_retry-child")).not.toHaveProperty("recoveredAt")
   })
 }
 

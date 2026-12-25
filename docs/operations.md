@@ -1,6 +1,6 @@
 # Operations guide
 
-English is canonical. See also the [Vietnamese operations guide](./operations.vi.md). Documentation for `0.9.0`.
+English is canonical. See also the [Vietnamese operations guide](./operations.vi.md). Documentation for `0.9.1`.
 
 This reference explains how `hmoc-steward-acp` behaves during daily operation: what registers at load, how catalog discovery governs model selection, how child sessions run and cancel, how OpenCode permissions govern foreign actions, and how sessions survive compaction and restarts.
 
@@ -57,20 +57,20 @@ Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip startup discovery for a single 
 
 ## 6. Executable options and the MCP bridge
 
-Active configuration keys under `harnesses.<id>` in `opencode.json` (plus top-level `granularDenyPolicy`):
+Active configuration keys under `harnesses.<id>` in `opencode.json` (plus top-level `granularDenyPolicy`). See [Five-vendor prerequisites and official sign-in](./support.md#five-vendor-prerequisites-and-official-sign-in) for official vendor install links, `Node >= 22` requirements for npm Claude ACP / Copilot CLI routes, and on-demand runner fallbacks (startup discovery never auto-downloads runners):
 
 | Option | Effect |
 |---|---|
 | `harnesses.devin.bin` | Explicit Devin ACP executable; outranks `DEVIN_BIN`. |
 | `harnesses.antigravity.bin` | Explicit Antigravity override. Resolution order: `AGY_ACP_BIN`, `harnesses.antigravity.bin`, `agy` on `PATH` or standard home locations (`agy acp`), then verified managed `agy_acp_server.{par,exe}` (`1.4.3`) fallback when `agy` is absent. |
-| `harnesses["claude-acp"].bin` | Explicit Claude Agent ACP override (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` outrank when env-first; pinned `npx` fallback `@agentclientprotocol/claude-agent-acp@0.118.1`); legacy `harnesses.claude.bin` emits a startup warning and maps to `claude-acp`. |
+| `harnesses["claude-acp"].bin` | Explicit Claude Agent ACP override (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` outrank when env-first; separate on-demand pinned `npx` fallback `@agentclientprotocol/claude-agent-acp@0.118.1` requiring `Node >= 22`); legacy `harnesses.claude.bin` emits a startup warning and maps to `claude-acp`. |
 | `harnesses.cursor.bin` | Explicit Cursor / Grok Build ACP override (`CURSOR_AGENT_BIN` / `GROK_AGENT_BIN` outrank when env-first; `harnesses["grok-build"]` and `harnesses.grok` emit a deprecation warning and map to `cursor`). Unverified auto-downloads are refused. |
 | `harnesses["github-copilot"].bin` | Explicit GitHub Copilot ACP override (`COPILOT_ACP_BIN` outranks when env-first). |
-| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (selects `@github/copilot@1.0.129 --acp` vs `@github/copilot-language-server@1.582.0 --acp` for `github-copilot`). |
+| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (selects local `copilot --acp` / on-demand pinned `@github/copilot@1.0.129 --acp` with `Node >= 22` vs local `copilot-language-server --acp` / on-demand `@github/copilot-language-server@1.582.0 --acp` for `github-copilot`). |
 | `harnesses.<id>.bridge` | `boolean \| "same-provider" \| "same-provider-auto"`, defaulting to `true` when omitted. Controls the pooled loopback `opencode_subagent` / `opencode_subagent_cancel` MCP callback grant. |
 | `granularDenyPolicy` | Top-level `"explicit-only"` (default: plain rejections are one-time) or `"persist-plain-reject"` (opt-in persistence). |
 
-- An explicit `bin` override that fails to resolve fails alone without falling through to another binary. Declarative `opencode.json(c)` options take per-field precedence over UI-saved KV overrides.
+- An explicit `bin` override that fails to resolve fails alone without falling through to another binary. A fresh UI edit in `/acp-harnesses` or Desktop Settings survives per field until the corresponding declarative `opencode.json(c)` option changes; when that declarative option changes, the updated declarative value takes precedence automatically.
 - With `bridge: true` (default), foreign sessions can call back into OpenCode agents across providers via builtin `subagent` with the `delegate` capability only; `"same-provider"` and `"same-provider-auto"` allow `"self"`, OpenCode native providers, and same-provider agents while refusing other foreign ACP harnesses, and `false` disables callbacks fail-closed.
 - Unknown top-level and non-retired future keys inside `harnesses.<id>` log a startup warning and are ignored; active keys are `bin`, `bridge`, and `runtimeVariant`. The retired `models` key warns and is ignored; `harnesses.claude` (maps to `harnesses["claude-acp"]`), `harnesses["grok-build"]`, and `harnesses.grok` (map to `harnesses.cursor`) emit a deprecation warning and map to their canonical IDs; and known credential-shaped keys alongside retired keys (such as permission-bypass or model/thinking keys) refuse plugin load by name.
 

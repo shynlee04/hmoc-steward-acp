@@ -1,8 +1,21 @@
+import {
+  createTurnAuthority,
+  end as endTurnAuthorityState,
+  owns as ownsTurnAuthorityState,
+  type TurnAuthority,
+} from "../../core/turn-authority"
 import type { SessionOwnershipRegistry } from "./session-ownership"
 
 const OWNERSHIP_RAW_LEGACY = Symbol.for("hmoc.steward.ownership.rawLegacy")
 
-type LegacySessionOwnershipClosure = Omit<SessionOwnershipRegistry, "registerBackgroundClearListener"> & {
+type LegacySessionOwnershipClosure = Omit<
+  SessionOwnershipRegistry,
+  | "registerBackgroundClearListener"
+  | "allocateTurnAuthority"
+  | "ownsTurnAuthority"
+  | "endTurnAuthority"
+  | "currentTurnAuthority"
+> & {
   registerBackgroundClearListener?: SessionOwnershipRegistry["registerBackgroundClearListener"]
 }
 
@@ -11,6 +24,8 @@ interface LegacyOwnershipSidecarCore {
   readonly listeners: Set<(childSessionID: string) => void>
   readonly clearingIds: Set<string>
   readonly activeMutations: Set<string>
+  readonly generations: Map<string, number>
+  readonly authorities: Map<string, TurnAuthority>
   readonly origClearBackground: (childSessionID: string) => void
   readonly origForgetSession: (sessionID: string) => void
 }
@@ -20,6 +35,13 @@ interface LegacyOwnershipSidecar extends LegacyOwnershipSidecarCore {
   adapter?: SessionOwnershipRegistry
   impl: SessionOwnershipRegistry
 }
+
+const OWNERSHIP_AUTHORITY_METHODS = [
+  "allocateTurnAuthority",
+  "ownsTurnAuthority",
+  "endTurnAuthority",
+  "currentTurnAuthority",
+] as const
 
 const LEGACY_OWNERSHIP_METHODS = [
   "beginTurn",
@@ -34,6 +56,31 @@ const LEGACY_OWNERSHIP_METHODS = [
   "evictOtherDrivers",
   "forgetSession",
 ] as const
+
+type OwnershipAuthorityMethod = (typeof OWNERSHIP_AUTHORITY_METHODS)[number]
+
+const isSessionOwnershipRegistry = (value: unknown): value is SessionOwnershipRegistry =>
+  typeof value === "object" &&
+  value !== null &&
+  [...OWNERSHIP_AUTHORITY_METHODS, ...LEGACY_OWNERSHIP_METHODS, "registerBackgroundClearListener"].every(
+    (key) => typeof Reflect.get(value, key) === "function",
+  )
+
+const canPatchOwnMethod = (target: object, key: string): boolean => {
+  const desc = Object.getOwnPropertyDescriptor(target, key)
+  if (desc === undefined) return Object.isExtensible(target)
+  if (desc.configurable) return true
+  return desc.writable === true && "value" in desc
+}
+
+const authorityMethodsFor = (
+  getImpl: () => SessionOwnershipRegistry,
+): Pick<SessionOwnershipRegistry, OwnershipAuthorityMethod> => ({
+  allocateTurnAuthority: (sessionID, turnId, attemptId) => getImpl().allocateTurnAuthority(sessionID, turnId, attemptId),
+  ownsTurnAuthority: (key, attemptId) => getImpl().ownsTurnAuthority(key, attemptId),
+  endTurnAuthority: (key, reason, attemptId) => getImpl().endTurnAuthority(key, reason, attemptId),
+  currentTurnAuthority: (sessionID) => getImpl().currentTurnAuthority(sessionID),
+})
 
 export const notifyBackgroundClearListeners = (
   listeners: ReadonlySet<(childSessionID: string) => void>,
@@ -64,6 +111,7 @@ export const registerIdempotentBackgroundClearListener = (
 export const createOwnershipTrampoline = (
   getImpl: () => SessionOwnershipRegistry,
 ): SessionOwnershipRegistry => ({
+  ...authorityMethodsFor(getImpl),
   beginTurn: (lease) => getImpl().beginTurn(lease),
   endTurn: (sessionID, harness, turnId) => getImpl().endTurn(sessionID, harness, turnId),
   setForegroundSubagent: (parentSessionID, childSessionID, active) =>
@@ -79,6 +127,52 @@ export const createOwnershipTrampoline = (
   evictOtherDrivers: (sessionID, current) => getImpl().evictOtherDrivers(sessionID, current),
   forgetSession: (sessionID) => getImpl().forgetSession(sessionID),
 })
+
+export const installOwnershipAuthorityImpl = (
+  target: { impl: SessionOwnershipRegistry },
+  impl: SessionOwnershipRegistry,
+): void => {
+  const desc = Object.getOwnPropertyDescriptor(target, "impl")
+  if (desc?.get !== undefined) {
+    Reflect.set(target, "impl", impl)
+    if (Reflect.get(target, "impl") === impl) return
+  }
+  const canDefine = desc === undefined ? Object.isExtensible(target) : desc.configurable === true
+  if (!canDefine) {
+    Reflect.set(target, "impl", impl)
+    return
+  }
+  let current = impl
+  try {
+    Object.defineProperty(target, "impl", {
+      enumerable: desc?.enumerable ?? true,
+      configurable: true,
+      get: () => current,
+      set: (next: unknown) => {
+        if (isSessionOwnershipRegistry(next)) current = next
+      },
+    })
+  } catch {
+    Reflect.set(target, "impl", impl)
+  }
+}
+
+export const patchOwnershipAuthorityFacade = (
+  facade: object,
+  getImpl: () => SessionOwnershipRegistry,
+): boolean => {
+  const methods = authorityMethodsFor(getImpl)
+  for (const key of OWNERSHIP_AUTHORITY_METHODS) {
+    if (typeof Reflect.get(facade, key) === "function") continue
+    if (!canPatchOwnMethod(facade, key)) return false
+    try {
+      if (!Reflect.set(facade, key, methods[key])) return false
+    } catch {
+      return false
+    }
+  }
+  return OWNERSHIP_AUTHORITY_METHODS.every((key) => typeof Reflect.get(facade, key) === "function")
+}
 
 const isLegacyOwnershipClosure = (value: unknown): value is LegacySessionOwnershipClosure => {
   if (typeof value !== "object" || value === null) return false
@@ -102,13 +196,6 @@ const unwrapRawLegacyOwnership = (candidate: object): object => {
     break
   }
   return current
-}
-
-const canPatchOwnMethod = (target: object, key: string): boolean => {
-  const desc = Object.getOwnPropertyDescriptor(target, key)
-  if (desc === undefined) return Object.isExtensible(target)
-  if (desc.configurable) return true
-  return desc.writable === true && "value" in desc
 }
 
 const buildLegacyOwnershipAdapterImpl = (core: LegacyOwnershipSidecarCore): SessionOwnershipRegistry => {
@@ -136,7 +223,39 @@ const buildLegacyOwnershipAdapterImpl = (core: LegacyOwnershipSidecarCore): Sess
     }
   }
   return {
-    beginTurn: (lease) => core.raw.beginTurn(lease),
+    allocateTurnAuthority(sessionID, turnId, attemptId) {
+      const prior = core.authorities.get(sessionID)
+      if (prior !== undefined && prior.state === "active") {
+        core.authorities.set(sessionID, endTurnAuthorityState(prior, prior, "superseded"))
+      }
+      const generation = (core.generations.get(sessionID) ?? 0) + 1
+      core.generations.set(sessionID, generation)
+      const authority = createTurnAuthority({ sessionID, generation, turnId }, attemptId)
+      core.authorities.set(sessionID, authority)
+      return authority
+    },
+    ownsTurnAuthority: (key, attemptId) => ownsTurnAuthorityState(core.authorities.get(key.sessionID), key, attemptId),
+    endTurnAuthority(key, reason, attemptId) {
+      const current = core.authorities.get(key.sessionID)
+      if (current === undefined) return undefined
+      const updated = endTurnAuthorityState(current, key, reason, attemptId)
+      if (updated !== current) core.authorities.set(key.sessionID, updated)
+      return updated
+    },
+    currentTurnAuthority: (sessionID) => core.authorities.get(sessionID),
+    beginTurn: (lease) => {
+      if (
+        lease.generation !== undefined &&
+        !ownsTurnAuthorityState(core.authorities.get(lease.sessionID), {
+          sessionID: lease.sessionID,
+          generation: lease.generation,
+          turnId: lease.turnId,
+        })
+      ) {
+        return
+      }
+      core.raw.beginTurn(lease)
+    },
     endTurn: (sessionID, harness, turnId) => core.raw.endTurn(sessionID, harness, turnId),
     setForegroundSubagent: (parentSessionID, childSessionID, active) =>
       core.raw.setForegroundSubagent(parentSessionID, childSessionID, active),
@@ -149,7 +268,13 @@ const buildLegacyOwnershipAdapterImpl = (core: LegacyOwnershipSidecarCore): Sess
     activeStateOf: (sessionID) => core.raw.activeStateOf(sessionID),
     registerEvictionListener: (harness, evict) => core.raw.registerEvictionListener(harness, evict),
     evictOtherDrivers: (sessionID, current) => core.raw.evictOtherDrivers(sessionID, current),
-    forgetSession: (sessionID) => runClear(sessionID, "forget", core.origForgetSession),
+    forgetSession: (sessionID) => {
+      const current = core.authorities.get(sessionID)
+      if (current !== undefined && current.state === "active") {
+        core.authorities.set(sessionID, endTurnAuthorityState(current, current, "cancelled"))
+      }
+      runClear(sessionID, "forget", core.origForgetSession)
+    },
   }
 }
 
@@ -182,6 +307,29 @@ declare global {
   var __hmocStewardOwnershipLegacySidecarsV1: WeakMap<object, LegacyOwnershipSidecar> | undefined
 }
 
+const ensureLegacySidecarMaps = (sidecar: LegacyOwnershipSidecar): void => {
+  if (!(Reflect.get(sidecar, "generations") instanceof Map)) {
+    Reflect.set(sidecar, "generations", new Map<string, number>())
+  }
+  if (!(Reflect.get(sidecar, "authorities") instanceof Map)) {
+    Reflect.set(sidecar, "authorities", new Map<string, TurnAuthority>())
+  }
+}
+
+const createLegacyOwnershipAdapter = (
+  raw: object,
+  getImpl: () => SessionOwnershipRegistry,
+): SessionOwnershipRegistry => {
+  const adapter = createOwnershipTrampoline(getImpl)
+  Object.defineProperty(adapter, OWNERSHIP_RAW_LEGACY, {
+    value: raw,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  })
+  return adapter
+}
+
 export const upgradeLegacyOwnershipRegistry = (existing: object): SessionOwnershipRegistry | undefined => {
   const raw = unwrapRawLegacyOwnership(existing)
   if (!isLegacyOwnershipClosure(raw)) return undefined
@@ -193,6 +341,8 @@ export const upgradeLegacyOwnershipRegistry = (existing: object): SessionOwnersh
       listeners: new Set(),
       clearingIds: new Set(),
       activeMutations: new Set(),
+      generations: new Map(),
+      authorities: new Map(),
       origClearBackground: raw.clearBackgroundSubagent.bind(raw),
       origForgetSession: raw.forgetSession.bind(raw),
     }
@@ -201,19 +351,16 @@ export const upgradeLegacyOwnershipRegistry = (existing: object): SessionOwnersh
       impl: buildLegacyOwnershipAdapterImpl(core),
     })
     sidecars.set(raw, sidecar)
+    installOwnershipAuthorityImpl(sidecar, sidecar.impl)
   } else {
-    sidecar.impl = buildLegacyOwnershipAdapterImpl(sidecar)
+    ensureLegacySidecarMaps(sidecar)
+    installOwnershipAuthorityImpl(sidecar, buildLegacyOwnershipAdapterImpl(sidecar))
   }
   patchRawLegacyClearHooks(sidecar)
   if (sidecar.adapter === undefined) {
-    const adapter = createOwnershipTrampoline(() => sidecar.impl)
-    Object.defineProperty(adapter, OWNERSHIP_RAW_LEGACY, {
-      value: raw,
-      enumerable: false,
-      configurable: false,
-      writable: false,
-    })
-    sidecar.adapter = adapter
+    sidecar.adapter = createLegacyOwnershipAdapter(raw, () => sidecar.impl)
+  } else if (!patchOwnershipAuthorityFacade(sidecar.adapter, () => sidecar.impl)) {
+    sidecar.adapter = createLegacyOwnershipAdapter(raw, () => sidecar.impl)
   }
   return sidecar.adapter
 }

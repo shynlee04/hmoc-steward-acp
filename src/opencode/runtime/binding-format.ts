@@ -9,6 +9,7 @@ import {
 import { type BridgeGrantRecord, readGrantRecord } from "../bridge/request"
 import type { ForeignSubagentRecord } from "../native-subagent-children"
 import type { OwnedTrajectoryBinding } from "../provider-types"
+import { BINDING_COMPATIBILITY } from "../../harness-descriptors.mjs"
 import type { NativeScopePolicy, NativePermissionRule, HarnessPolicyPin } from "../../core/permission-policy"
 
 export const BINDING_PREFIX = "bindings/"
@@ -200,7 +201,7 @@ const BINDING_DECODERS: BindingSubdocumentDecoders<
 // Exported for the setup catalog-evidence sweep: setup reads every
 // `bindings/*` record's creation provenance through the same decode the
 // driver uses — a record that fails it is named malformed, never skipped.
-export const readSessionBindingDocument = createSessionBindingReader(BINDING_DECODERS)
+export const readSessionBindingDocument = createSessionBindingReader(BINDING_DECODERS, BINDING_COMPATIBILITY)
 
 // Strips legacy `pendingCompaction` before persistence while preserving
 // additive R1/R2/R3 trajectory fields (`currentTransportRef`,

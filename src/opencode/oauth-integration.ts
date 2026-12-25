@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto"
 import { spawn as bunSpawn } from "bun"
 import { scrubSpawnEnv, stripLoaderEnv } from "../acp"
 import {
-  isDarwinPlatform, isWindowsPlatform, normalizeSpawnArgv, pathFor,
+  isWindowsPlatform, normalizeSpawnArgv, pathFor,
   resolveCrossOsEnv, terminateSubprocess, type CrossOsEnv,
 } from "../cross-os-platform"
 import { prepareProfileLaunchEnv, resolveLaunchCommandProcessor } from "../engine-launch"
-import type { HarnessProfile } from "../harness-profile"
+import type { HarnessProfile } from "../harness-profile-types"
 import type { ProviderAccountView } from "../protocol/provider-rpc"
 import { createAccountDirOps, type AccountDirFs } from "./account-dir-ops"
 import {
@@ -15,18 +15,9 @@ import {
   type AccountOwnership, type AuthAccountRecord, type AuthJournalSink, type AuthStateDocument, type AuthStateStorage, type OAuthBinaryKind,
 } from "./harness-auth-state"
 import {
-  formatShellCmd,
-  isLegacyAgyServerBinary,
-  probeManualAccountAuth,
-  resolveManualSignInCommand,
-  type ManualAccountAuthProber,
+  formatShellCmd, probeManualAccountAuth, resolveManualSignInCommand, type ManualAccountAuthProber,
 } from "./oauth-login-probe"
-import {
-  defaultAcpLogout,
-  executeProfileSignOut,
-  type AcpLogoutRunner,
-  type CliLogoutRunner,
-} from "./oauth-signout"
+import { defaultAcpLogout, executeProfileSignOut, type AcpLogoutRunner, type CliLogoutRunner } from "./oauth-signout"
 import type { ProviderSettingsStore } from "./provider-settings-store"
 
 export type { AcpLogoutRunner, CliLogoutRunner }
@@ -151,7 +142,6 @@ const toAccountView = (record: AuthAccountRecord, activeAccountId: string | unde
   recordedAt: record.recordedAt, ownership: record.ownership.kind,
   ...(record.authStatus === undefined ? {} : { authStatus: record.authStatus }),
 })
-export const isLegacyAgyServer = (binaryPath: string, platform: string): boolean => isLegacyAgyServerBinary(binaryPath, platform)
 export const canonicalApiKeyVar = (profile: HarnessProfile): string =>
   profile.accountIsolation?.canonicalEnvVar ?? `${profile.id.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`
 
@@ -212,23 +202,18 @@ export const createOAuthIntegrationController = (deps: {
     const accountDir = p.join(accountDirs.accountsRootFor(profile.id), account.accountDir)
     const bin = deps.resolveBinary(profile.id) ?? undefined
     await executeProfileSignOut({
-      profile,
-      account,
-      accountDir,
-      resolvedBin: bin,
-      cwd: deps.cwd,
-      osEnv,
-      baseEnv: scrubbedEnv(profile),
-      runAcpLogout: acpLogout,
-      ...(deps.runCliLogout === undefined ? {} : { runCliLogout: deps.runCliLogout }),
+      profile, account, accountDir, resolvedBin: bin, cwd: deps.cwd, osEnv, baseEnv: scrubbedEnv(profile),
+      runAcpLogout: acpLogout, ...(deps.runCliLogout === undefined ? {} : { runCliLogout: deps.runCliLogout }),
       onCleanupError: accountDirs.onCleanupError,
     })
     await accountDirs.removeIsolatedAccountDirSafe(profile.id, accountDir, { accountId: account.accountId })
   }
 
-  const startAntigravityOAuth = async (
+  const startInteractiveOAuth = async (
     profile: HarnessProfile, accountId: string, label: string, attemptId: string, ownership: AccountOwnership, isolated: boolean,
   ): Promise<{ readonly result: AuthStartResult; readonly attempt: PendingAttempt }> => {
+    const oauthSpec = profile.accountIsolation?.interactiveOAuth
+    if (oauthSpec === undefined) throw new Error(`${profile.dialect.displayName} does not declare interactive OAuth`)
     const bin = deps.resolveBinary(profile.id) ?? profile.launch.defaultCommand
     if (bin === undefined) throw new Error(`${profile.dialect.displayName} login binary is not configured or installed`)
     const accountDir = isolated ? await accountDirs.ensureIsolatedAccountDir(profile.id, accountId) : undefined
@@ -238,14 +223,22 @@ export const createOAuthIntegrationController = (deps: {
       if (!committed && accountDir !== undefined) await accountDirs.removeIsolatedAccountDirSafe(profile.id, accountDir, { accountId })
     }
     try {
-      const legacy = isLegacyAgyServer(bin, osEnv.platform)
-      const oauthBinaryKind: OAuthBinaryKind = legacy ? "agy-par" : "agy-cli"
-      const appDataDir = profile.accountIsolation?.mountLayout?.xdgDataSuffix ?? "antigravity-acp"
-      const mountEnv: Readonly<Record<string, string>> = legacy && accountDir !== undefined ? { GEMINI_HOME: accountDir, AGY_ACP_FORCE_FILE_STORAGE: "1" } : {}
-      const { launchEnv: env } = prepareProfileLaunchEnv(profile, deps.baseEnv ?? process.env, mountEnv, true, { platform: osEnv.platform, arch: osEnv.arch, homedir: osEnv.homedir })
-      const rawArgv = legacy ? [bin, "--login"] : accountDir === undefined ? [bin, "acp", "--login"] : [bin, "acp", "--gemini-dir", accountDir, "--app-data-dir", appDataDir, "--login"]
-      const commandProcessor = resolveLaunchCommandProcessor(bin, rawArgv[0] ?? bin, osEnv)
-      proc = spawner({ argv: normalizeSpawnArgv(rawArgv, osEnv, undefined, commandProcessor), cwd: deps.cwd, env })
+      const mountLayout = profile.accountIsolation?.mountLayout
+      const variant = mountLayout?.classifyBinaryVariant(bin, osEnv.platform) ?? "vendor-cli"
+      const mount = isolated && accountDir !== undefined
+        ? resolveIsolatedAccountMount({
+            harnessId: profile.id, mountLayout, accountDir, resolvedBin: bin, runningBinaryVariant: variant, runningBinaryLabel: bin, platform: osEnv.platform,
+          })
+        : { ok: true as const, env: {} }
+      if (!mount.ok) throw new Error(mount.reason)
+      const launchPlan = oauthSpec.buildLaunch({
+        bin, platform: osEnv.platform, variant,
+        ...(accountDir === undefined ? {} : { accountDir }),
+        mountEnv: mount.env, mountExtraArgs: mount.extraArgs ?? [], isolated,
+      })
+      const { launchEnv: env } = prepareProfileLaunchEnv(profile, deps.baseEnv ?? process.env, launchPlan.env, true, { platform: osEnv.platform, arch: osEnv.arch, homedir: osEnv.homedir })
+      const commandProcessor = resolveLaunchCommandProcessor(bin, launchPlan.argv[0] ?? bin, osEnv)
+      proc = spawner({ argv: normalizeSpawnArgv(launchPlan.argv, osEnv, undefined, commandProcessor), cwd: deps.cwd, env })
       const url = await readStreamUntilUrl([proc.stdout, proc.stderr], startTimeoutMs)
       if (url === undefined) throw new Error(`${profile.dialect.displayName} login did not emit an OAuth authorization URL within timeout`)
       const activeProc = proc
@@ -271,12 +264,10 @@ export const createOAuthIntegrationController = (deps: {
           if (!codeSubmitted) await abortCleanup()
         }
       }
-      const sharedKeychainWarning = !legacy && isDarwinPlatform(osEnv.platform)
-        ? " Note: macOS Antigravity CLI (>= 1.5.16) shares the macOS Keychain across accounts; multi-account sessions are unisolated and logout skips Keychain revocation."
-        : ""
+      const note = launchPlan.instructionsNote ?? ""
       return {
-        result: { attemptId, harnessId: profile.id, mode: "code", status: "pending", url, instructions: `Open the URL in your browser, approve sign-in, and paste the authorization code.${sharedKeychainWarning}` },
-        attempt: { attemptId, harnessId: profile.id, accountId, label, ...(accountDir === undefined ? {} : { accountDir }), oauthBinaryKind, mode: "code", ownership, submitCode, markCommitted: () => { committed = true }, abortCleanup },
+        result: { attemptId, harnessId: profile.id, mode: "code", status: "pending", url, instructions: `Open the URL in your browser, approve sign-in, and paste the authorization code.${note}` },
+        attempt: { attemptId, harnessId: profile.id, accountId, label, ...(accountDir === undefined ? {} : { accountDir }), oauthBinaryKind: variant, mode: "code", ownership, submitCode, markCommitted: () => { committed = true }, abortCleanup },
       }
     } catch (error) {
       if (proc !== undefined) await stopProc(proc)
@@ -331,7 +322,7 @@ export const createOAuthIntegrationController = (deps: {
       }
     }
     if (profile.accountIsolation?.interactiveOAuth !== undefined && profile.pluginSignIn && input.methodId !== "command" && input.methodId !== "external") {
-      const { result, attempt } = await startAntigravityOAuth(profile, accountId, label, attemptId, ownershipOfCredential(input.credentialId), input.isolatedProfile !== false)
+      const { result, attempt } = await startInteractiveOAuth(profile, accountId, label, attemptId, ownershipOfCredential(input.credentialId), input.isolatedProfile !== false)
       pendingAttempts.set(profile.id, attempt)
       return result
     }
@@ -340,10 +331,9 @@ export const createOAuthIntegrationController = (deps: {
     const mode: AuthStartResult["mode"] = input.methodId === "external" ? "external" : "command"
     const shouldIsolate = mode === "command" ? input.isolatedProfile !== false : input.isolatedProfile === true
     const accountDir = shouldIsolate ? await accountDirs.ensureIsolatedAccountDir(profile.id, accountId) : undefined
-    const runningAgyBinaryKind = profile.accountIsolation?.mountLayout?.mode === "agy-dual"
-      ? (resolvedBin !== null && isLegacyAgyServer(resolvedBin, osEnv.platform) ? "agy-par" as const : "agy-cli" as const)
-      : undefined
-    const oauthBinaryKind: OAuthBinaryKind = mode === "external" ? "external" : (runningAgyBinaryKind ?? "vendor-cli")
+    const mountLayout = profile.accountIsolation?.mountLayout
+    const runningBinaryVariant = mountLayout?.classifyBinaryVariant(resolvedBin ?? profile.launch.defaultCommand ?? "", osEnv.platform)
+    const oauthBinaryKind: OAuthBinaryKind = mode === "external" ? "external" : (runningBinaryVariant ?? "vendor-cli")
     let committed = false
     const abortCleanup = async (): Promise<void> => {
       if (!committed) await accountDirs.removeIsolatedAccountDirSafe(profile.id, accountDir, { accountId })
@@ -353,8 +343,8 @@ export const createOAuthIntegrationController = (deps: {
       ...(accountDir === undefined ? {} : { accountDir }), markCommitted: () => { committed = true }, abortCleanup,
     })
     const mount = resolveIsolatedAccountMount({
-      harnessId: profile.id, mountLayout: profile.accountIsolation?.mountLayout, accountDir, oauthBinaryKind, platform: osEnv.platform,
-      ...(runningAgyBinaryKind === undefined ? {} : { runningAgyBinaryKind }),
+      harnessId: profile.id, mountLayout, accountDir, oauthBinaryKind, resolvedBin: resolvedBin ?? "", platform: osEnv.platform,
+      ...(runningBinaryVariant === undefined ? {} : { runningBinaryVariant }),
     })
     const mountEnv = mount.ok ? mount.env : {}
     const loginCommand: readonly string[] =
@@ -364,8 +354,10 @@ export const createOAuthIntegrationController = (deps: {
             : [...effectiveCommand, ...mount.extraArgs])
         : effectiveCommand
     const copyCommand = formatShellCmd(mountEnv, loginCommand, osEnv.platform)
-    const keychainNote = (profile.accountIsolation?.sharedKeychainPlatforms?.includes(osEnv.platform) ?? false) &&
-      runningAgyBinaryKind !== "agy-par"
+    const skipKeychainWarning =
+      runningBinaryVariant !== undefined &&
+      (profile.accountIsolation?.sharedKeychainSkipVariants?.includes(runningBinaryVariant) ?? false)
+    const keychainNote = (profile.accountIsolation?.sharedKeychainPlatforms?.includes(osEnv.platform) ?? false) && !skipKeychainWarning
       ? (profile.signOutAction !== undefined && profile.signOutAction.kind !== "none" && profile.signOutAction.skipPlatforms?.includes(osEnv.platform)
         ? " Note: macOS Keychain credentials may be shared across isolated directories for this CLI, and single-account sign-out skips Keychain revocation."
         : " Note: macOS Keychain credentials may be shared across isolated directories for this CLI.")

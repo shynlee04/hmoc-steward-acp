@@ -439,7 +439,6 @@ describe("wave4b remediation", () => {
       emit: () => undefined,
       collectOutcomeNote: () => undefined,
       enqueue: () => undefined,
-      closeBlock: () => undefined,
       settleHeldFence: () => undefined,
       closeBlocks: () => undefined,
     }, undefined, new Error("stream failed"))

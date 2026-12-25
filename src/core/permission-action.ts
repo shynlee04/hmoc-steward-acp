@@ -1,5 +1,6 @@
 import { expandHomePath, isWindowsPlatform, pathFor, validateFileUriToPath, type CrossOsEnv } from "../cross-os-platform"
 import { asPlainRecord } from "../protocol/plain-record"
+import type { ProtectedAnchors } from "./harness-bundle"
 import { foreignToolKindHostAction, NATIVE_NON_SPLIT_KINDS } from "./harness-permission-config"
 import { decideProtectedAnchor, foreignPermissionFloor, type ForeignPermissionFloor, type NativePermissionRule } from "./permission-coverage"
 import { isMcpResourceUri, isTrustedMcpRequest, resolveMcpCall, validateMcpUriOperand } from "./permission-mcp"
@@ -104,6 +105,7 @@ export interface ForeignPermissionCallInput {
   readonly cwd: string
   readonly env: CrossOsEnv
   readonly floor?: ForeignPermissionFloor
+  readonly protectedAnchors?: ProtectedAnchors
   readonly rules?: readonly NativePermissionRule[]
   readonly spellings?: ForeignPermissionSpellings
 }
@@ -267,13 +269,9 @@ const insideBoundary = (cwd: string, absolute: string, platform: string): boolea
 }
 
 const createPathAccumulator = (input: ForeignPermissionCallInput) => {
-  const pathResources: string[] = []
-  const rawPathResources: string[] = []
-  const externalPaths: NormalizedExternalPath[] = []
-  const anchorPaths: string[] = []
-  const floor = input.floor ?? foreignPermissionFloor(input.cwd, input.env.platform)
-  const rules = input.rules ?? []
-  const p = pathFor(input.env.platform)
+  const pathResources: string[] = [], rawPathResources: string[] = [], externalPaths: NormalizedExternalPath[] = [], anchorPaths: string[] = []
+  const floor = input.floor ?? foreignPermissionFloor(input.cwd, input.env.platform, input.protectedAnchors)
+  const rules = input.rules ?? [], p = pathFor(input.env.platform)
   let forceAskPatch = false
   return {
     pathResources, rawPathResources, externalPaths, anchorPaths,

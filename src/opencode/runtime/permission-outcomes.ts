@@ -2,6 +2,8 @@ import type { PermissionRequestParams } from "../../acp"
 import { bindingText } from "../../core/native-binding"
 import { type ConsentPostFailureClass, ConsentPostStatusError, classifyConsentPostError, consentPostErrorCode } from "../host-permission"
 import type { NativePermissionBridge } from "../provider-types"
+import { toolKey, type OwnerScope } from "../tool-owner"
+import { resolveHintOwnerScope } from "./child-route-lifetime"
 import { journal } from "./journal"
 import type { PermissionGate } from "./permission-gates"
 import { requestKeyFor, askIdentityFor } from "./permission-requests"
@@ -74,16 +76,27 @@ export const recordHostDecided = (
   request: PermissionRequestParams,
   accountId?: string,
   scoped = accountId !== undefined,
+  capturedScope?: OwnerScope,
 ): void => {
-  const toolCall = bindingText(request.toolCall?.toolCallId)
-  const routedSessionId =
-    mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)?.parentForeignSessionId ??
-    request.sessionId
+  const rawToolCallId = bindingText(request.toolCall?.toolCallId)
+  if (rawToolCallId === undefined) return
+  const subRoute = mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)
+  const routedSessionId = subRoute?.parentForeignSessionId ?? request.sessionId
   const child = mapGet(runtime.foreignToChild, routedSessionId, accountId, scoped)
-  if (toolCall === undefined || child === undefined) return
+  if (child === undefined) return
+  const permMeta = runtime.options.profile.dialect.updateMeta?.({ _meta: request.toolCall?._meta })
+  const scope =
+    capturedScope ??
+    resolveHintOwnerScope(runtime, {
+      routedSessionId,
+      subRoute,
+      ...(permMeta?.subagentParent === undefined ? {} : { agentId: permMeta.subagentParent }),
+      accountId,
+    })
+  if (scope === undefined) return
   let calls = runtime.hostDecidedToolCalls.get(child)
   if (calls === undefined) runtime.hostDecidedToolCalls.set(child, calls = new Set())
-  calls.add(toolCall)
+  calls.add(toolKey(scope, rawToolCallId))
 }
 
 // Releasing a pending host card by its pinned request id — the abort leg
@@ -343,11 +356,28 @@ const optionIdOf = (entry: { readonly optionId?: string; readonly id?: string })
   return raw
 }
 
-export const mapOutcome = (runtime: ProviderRuntime, reply: "once" | "always" | "reject", request: PermissionRequestParams, askId: string, detail?: NativeOutcomeDetail): unknown => {
+export const mapOutcome = (
+  runtime: ProviderRuntime,
+  reply: "once" | "always" | "reject",
+  request: PermissionRequestParams,
+  askId: string,
+  detail?: NativeOutcomeDetail,
+  ownerContext?: {
+    readonly accountId?: string
+    readonly scoped?: boolean
+    readonly ownerScope?: OwnerScope
+    readonly pendingKey?: string
+  },
+): unknown => {
   const toolCall = bindingText(request.toolCall?.toolCallId) ?? ""
   const options = request.options ?? []
+  const pendingKey = ownerContext?.pendingKey ?? requestKeyFor(request, ownerContext?.ownerScope)
+  const pending = runtime.pendingByRequest.get(pendingKey)
+  const effectiveAccountId = ownerContext?.accountId ?? pending?.accountId
+  const effectiveScoped = ownerContext?.scoped ?? pending?.scoped ?? effectiveAccountId !== undefined
+  const effectiveOwnerScope = ownerContext?.ownerScope ?? pending?.ownerScope
   if (reply === "reject") {
-    recordHostDecided(runtime, request)
+    recordHostDecided(runtime, request, effectiveAccountId, effectiveScoped, effectiveOwnerScope)
     const detailFields = detail === undefined
       ? {}
       : {
@@ -395,22 +425,20 @@ export const mapOutcome = (runtime: ProviderRuntime, reply: "once" | "always" | 
       (o) => (o.kind === "allow_once" || (reply === "always" && o.kind === "allow_always")) && optionIdOf(o) === "plan_bypass",
     )
     if (hadExcludedPlanBypass) {
-      recordHostDecided(runtime, request)
+      recordHostDecided(runtime, request, effectiveAccountId, effectiveScoped, effectiveOwnerScope)
       journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: "plan-bypass-excluded" })
       return { outcome: "cancelled" as const }
     }
     const named = noAllowOnceDetail(runtime, toolCall)
-    const pendingKey = requestKeyFor(request)
-    const pending = runtime.pendingByRequest.get(pendingKey)
     const routedSessionId =
       mapGet(
         runtime.subagentSessionToParent,
         request.sessionId,
-        pending?.accountId,
-        pending?.scoped,
+        effectiveAccountId,
+        effectiveScoped,
       )?.parentForeignSessionId ?? request.sessionId
-    recordHostDecided(runtime, request)
-    surfaceOutcomeNote(runtime, pendingKey, askIdentityFor(request), routedSessionId, named)
+    recordHostDecided(runtime, request, effectiveAccountId, effectiveScoped, effectiveOwnerScope)
+    surfaceOutcomeNote(runtime, pendingKey, askIdentityFor(request), routedSessionId, named, effectiveAccountId, effectiveScoped)
     journal(runtime, { event: "outcome", askId, toolCall, outcome: "cancelled", reason: named.reason, message: named.message })
     return wireOutcome(named)
   }

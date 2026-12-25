@@ -1,5 +1,5 @@
 import { isWindowsPlatform, mergeExplicitHarnessEnv } from "./cross-os-platform.mjs"
-import type { WireDialect, UpdateMeta } from "./wire-dialect"
+import type { WireDialect, UpdateMeta } from "./wire-dialect-core"
 import {
   asNumber,
   asRecord,

@@ -1,9 +1,9 @@
 # Hướng dẫn vận hành (Operations)
 
 > [!NOTE]
-> English is canonical ([operations.md](./operations.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.9.0`.
+> English is canonical ([operations.md](./operations.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.9.1`.
 
-Tài liệu này mô tả hành vi vận hành hằng ngày của `hmoc-steward-acp`: những thành phần đăng ký lúc nạp plugin, cách khám phá danh mục chi phối việc chọn model, cách phiên con chạy và hủy, cơ chế OpenCode kiểm soát quyền và lưu **Allow always** theo dự án, và cách phiên duy trì liên tục qua compaction và khởi động lại. Tài liệu cho `0.9.0`.
+Tài liệu này mô tả hành vi vận hành hằng ngày của `hmoc-steward-acp`: những thành phần đăng ký lúc nạp plugin, cách khám phá danh mục chi phối việc chọn model, cách phiên con chạy và hủy, cơ chế OpenCode kiểm soát quyền và lưu **Allow always** theo dự án, và cách phiên duy trì liên tục qua compaction và khởi động lại. Tài liệu cho `0.9.1`.
 
 ## 1. Thành phần đăng ký khi nạp plugin
 
@@ -58,20 +58,20 @@ Tham chiếu model có dạng `provider/model` hoặc `provider/model#variant`. 
 
 ## 6. Tùy chọn tệp thực thi và cầu nối MCP
 
-Các khóa tùy chọn hoạt động trong `harnesses.<id>` ở `opencode.json` (cùng khóa cấp cao nhất `granularDenyPolicy`):
+Các khóa tùy chọn hoạt động trong `harnesses.<id>` ở `opencode.json` (cùng khóa cấp cao nhất `granularDenyPolicy`). Xem [Điều kiện tiên quyết và đăng nhập chính thức của năm nhà cung cấp](./support.vi.md#điều-kiện-tiên-quyết-và-đăng-nhập-chính-thức-của-năm-nhà-cung-cấp) để lấy liên kết cài đặt chính thức, yêu cầu `Node >= 22` cho tuyến npm Claude ACP / Copilot CLI và dự phòng runner theo yêu cầu (khám phá khởi động không tự tải runner):
 
 | Tùy chọn | Tác dụng |
 |---|---|
 | `harnesses.devin.bin` | Tệp thực thi ACP của Devin; ưu tiên hơn `DEVIN_BIN`. |
 | `harnesses.antigravity.bin` | Ghi đè Antigravity tường minh. Thứ tự ưu tiên: `AGY_ACP_BIN`, `harnesses.antigravity.bin`, `agy` trên `PATH` hoặc vị trí chuẩn (`agy acp`), sau đó mới dùng `agy_acp_server.{par,exe}` (`1.4.3`) được quản lý khi thiếu `agy`. |
-| `harnesses["claude-acp"].bin` | Ghi đè Claude Agent ACP (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` ưu tiên trước; dự phòng `npx` `@agentclientprotocol/claude-agent-acp@0.118.1`); khóa cũ `harnesses.claude.bin` phát cảnh báo lúc khởi động và ánh xạ sang `claude-acp`. |
+| `harnesses["claude-acp"].bin` | Ghi đè Claude Agent ACP (`CLAUDE_ACP_BIN` / `CLAUDE_CODE_ACP` ưu tiên trước; dự phòng `npx` theo yêu cầu tách riêng `@agentclientprotocol/claude-agent-acp@0.118.1` yêu cầu `Node >= 22`); khóa cũ `harnesses.claude.bin` phát cảnh báo lúc khởi động và ánh xạ sang `claude-acp`. |
 | `harnesses.cursor.bin` | Ghi đè Cursor / Grok Build ACP (`CURSOR_AGENT_BIN` / `GROK_AGENT_BIN` ưu tiên trước; `harnesses["grok-build"]` và `harnesses.grok` phát cảnh báo ngừng khuyến nghị và ánh xạ sang `cursor`). Từ chối tự tải gói chưa xác thực. |
 | `harnesses["github-copilot"].bin` | Ghi đè GitHub Copilot ACP (`COPILOT_ACP_BIN` ưu tiên trước). |
-| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (chọn `@github/copilot@1.0.129 --acp` hoặc `@github/copilot-language-server@1.582.0 --acp` cho `github-copilot`). |
+| `harnesses.<id>.runtimeVariant` | `"cli" \| "language-server"` (chọn `copilot --acp` cục bộ / dự phòng theo yêu cầu `@github/copilot@1.0.129 --acp` với `Node >= 22` hoặc `copilot-language-server --acp` cục bộ / dự phòng `@github/copilot-language-server@1.582.0 --acp` cho `github-copilot`). |
 | `harnesses.<id>.bridge` | `boolean \| "same-provider" \| "same-provider-auto"`, mặc định `true` khi bỏ trống. Điều khiển quyền gọi ngược MCP loopback dùng chung `opencode_subagent` / `opencode_subagent_cancel`. |
 | `granularDenyPolicy` | Khóa cấp cao nhất `"explicit-only"` (mặc định: từ chối thường chỉ có hiệu lực một lần) hoặc `"persist-plain-reject"` (chủ động bật lưu). |
 
-- Một ghi đè `bin` tường minh không phân giải được sẽ báo lỗi ngay mà không rơi sang ứng viên khác. Tùy chọn khai báo trong `opencode.json(c)` ưu tiên theo từng trường hơn ghi đè KV lưu qua giao diện.
+- Một ghi đè `bin` tường minh không phân giải được sẽ báo lỗi ngay mà không rơi sang ứng viên khác. Chỉnh sửa mới trên giao diện `/acp-harnesses` hoặc Desktop Settings giữ hiệu lực theo từng trường cho đến khi tùy chọn khai báo tương ứng trong `opencode.json(c)` thay đổi; khi tùy chọn khai báo đó thay đổi, giá trị khai báo mới tự động chiếm ưu tiên.
 - Với `bridge: true` (mặc định), phiên ngoại lai có thể gọi ngược các agent OpenCode xuyên provider qua `subagent` tích hợp với chỉ năng lực `delegate`; `"same-provider"` và `"same-provider-auto"` cho phép `"self"`, các provider gốc của OpenCode và agent cùng provider trong khi từ chối các Harness ACP ngoại lai khác, còn `false` tắt cầu nối theo cơ chế đóng an toàn.
 - Khóa lạ không thuộc diện ngừng hỗ trợ ở cấp cao nhất hoặc trong `harnesses.<id>` chỉ phát cảnh báo rồi bỏ qua; các khóa hoạt động là `bin`, `bridge` và `runtimeVariant`. Khóa cũ `models` phát cảnh báo và bị bỏ qua; `harnesses.claude` (ánh xạ sang `harnesses["claude-acp"]`), `harnesses["grok-build"]` và `harnesses.grok` (ánh xạ sang `harnesses.cursor`) phát cảnh báo ngừng khuyến nghị và ánh xạ về ID chuẩn; còn các khóa có dạng thông tin xác thực đã biết cùng các khóa đã ngừng hỗ trợ (như khóa bỏ qua quyền hoặc khóa chọn model/thinking) đều từ chối nạp plugin kèm tên.
 

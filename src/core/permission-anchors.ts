@@ -1,3 +1,5 @@
+import type { ProtectedAnchors } from "./harness-bundle"
+
 export interface StockPermissionRuleLike {
   readonly action: string
   readonly resource: string
@@ -71,9 +73,9 @@ export const PLUGIN_ID = "hmoc-steward-acp"
 
 export const STEWARD_DATA_IDS = Object.freeze([LEGACY_PLUGIN_ID, PLUGIN_ID] as const)
 
-// These anchors limit the floor and blanket universal allows; only an explicit
-// narrow host `allow` rule may override a protected anchor.
-export const PROTECTED_PERMISSION_ANCHORS: readonly string[] = [
+// Generic host-credential anchors limiting the floor and blanket universal allows;
+// Harness-specific anchors are merged from registered bundles at composition time.
+export const PROTECTED_PERMISSION_ANCHORS: readonly string[] = Object.freeze([
   "**/.env",
   "**/.env.*",
   "**/.git",
@@ -86,14 +88,6 @@ export const PROTECTED_PERMISSION_ANCHORS: readonly string[] = [
   "**/.gnupg/**",
   "**/.local/share/opencode/**",
   "**/.config/opencode/**",
-  "**/.devin",
-  "**/.devin/**",
-  "**/.config/devin/**",
-  "**/.antigravity",
-  "**/.antigravity/**",
-  "**/.config/antigravity/**",
-  "**/.gemini",
-  "**/.gemini/**",
   "**/.netrc",
   "**/.git-credentials",
   "**/.npmrc",
@@ -106,36 +100,92 @@ export const PROTECTED_PERMISSION_ANCHORS: readonly string[] = [
   "**/.config/gcloud/application_default_credentials.json",
   "**/.azure/accessTokens.json",
   "**/.azure/msal_token_cache.json",
-  ...STEWARD_DATA_IDS.flatMap(id => [
+  ...STEWARD_DATA_IDS.flatMap((id) => [
     `**/${id}/provider-secrets.json`,
     `**/${id}/accounts`,
     `**/${id}/accounts/**`,
     ...["opencode", "Library/Application Support", "AppData/Roaming", "AppData/Local"]
-      .flatMap(parent => [`**/${parent}/${id}`, `**/${parent}/${id}/**`]),
+      .flatMap((parent) => [`**/${parent}/${id}`, `**/${parent}/${id}/**`]),
   ]),
   "**/Library/Application Support/opencode/**",
   "**/AppData/Roaming/opencode",
   "**/AppData/Roaming/opencode/**",
   "**/AppData/Local/opencode",
   "**/AppData/Local/opencode/**",
-  "**/.claude",
-  "**/.claude/**",
-  "**/.claude.json",
-  "**/.config/claude/**",
-  "**/.cursor",
-  "**/.cursor/**",
-  "**/.config/cursor/**",
-  "**/.grok",
-  "**/.grok/**",
-  "**/.config/grok/**",
-  "**/.copilot",
-  "**/.copilot/**",
-  "**/.config/copilot/**",
-  "**/.config/github-copilot/**",
   "**/.codex",
   "**/.codex/**",
   "**/.config/codex/**",
-]
+])
+
+export const GENERIC_PROTECTED_ANCHORS: ProtectedAnchors = Object.freeze({
+  globs: PROTECTED_PERMISSION_ANCHORS,
+  shellDotAnchors: Object.freeze([
+    ".env",
+    ".git",
+    ".git-credentials",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".netrc",
+    ".npmrc",
+    ".vault-token",
+    ".pypirc",
+    ".codex",
+  ]),
+  homeTails: Object.freeze([
+    "Library/Application Support/opencode",
+    ...STEWARD_DATA_IDS.map((id) => `Library/Application Support/${id}`),
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".codex",
+    ".config/codex",
+  ]),
+  xdgTails: Object.freeze(["codex"]),
+})
+
+const normalizeShellDotAnchor = (raw: string): string | undefined => {
+  const trimmed = raw.trim()
+  if (trimmed === "" || /[\s/\\\0\p{Cc}]/u.test(trimmed)) return undefined
+  const body = trimmed.startsWith(".") ? trimmed.slice(1) : trimmed
+  return body === "" ? undefined : `.${body}`
+}
+
+const dedupeNonEmpty = (values: readonly string[]): readonly string[] => {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of values) {
+    const trimmed = raw.trim()
+    if (trimmed === "" || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return Object.freeze(out)
+}
+
+export const mergeProtectedAnchors = (
+  extras: readonly ProtectedAnchors[] = [],
+): ProtectedAnchors => {
+  const globs = [...GENERIC_PROTECTED_ANCHORS.globs]
+  const dotNames = [...GENERIC_PROTECTED_ANCHORS.shellDotAnchors]
+  const homeTails = [...GENERIC_PROTECTED_ANCHORS.homeTails]
+  const xdgTails = [...GENERIC_PROTECTED_ANCHORS.xdgTails]
+  for (const item of extras) {
+    globs.push(...item.globs)
+    for (const dot of item.shellDotAnchors) {
+      const normalized = normalizeShellDotAnchor(dot)
+      if (normalized !== undefined) dotNames.push(normalized)
+    }
+    homeTails.push(...item.homeTails)
+    xdgTails.push(...item.xdgTails)
+  }
+  return Object.freeze({
+    globs: dedupeNonEmpty(globs),
+    shellDotAnchors: dedupeNonEmpty(dotNames),
+    homeTails: dedupeNonEmpty(homeTails),
+    xdgTails: dedupeNonEmpty(xdgTails),
+  })
+}
 
 export const NATIVE_NON_SPLIT_KINDS: ReadonlySet<string> = new Set([
   "execute",
@@ -181,26 +231,53 @@ export const INTERACTIVE_ASK_CLASSES = [
 
 const SHELL_OPERANDS = /'([^']*)'|"((?:\\.|[^"\\])*)"|`([^`]*)`|[^\s"'`|;&()<>]+/g
 const SHELL_OPERAND_BOUNDARY = /[\s"'`|;&()<>]/
-const SHELL_DOT_ANCHOR_RE = /^\.(?:env(?:\.|$)|git(?:-credentials)?$|ssh$|aws$|gnupg$|gemini$|netrc$|npmrc$|vault-token$|pypirc$|claude(?:\.json)?$|cursor$|grok$|devin$|antigravity$|copilot$|codex$)/i
+const SHELL_DOT_ANCHOR_RE = /^\.(?:env(?:\.|$)|git(?:-credentials)?$|ssh$|aws$|gnupg$|netrc$|npmrc$|vault-token$|pypirc$|codex$)/i
 
-const isCandidateShellPath = (token: string): boolean => {
-  if (token === "" || token === "." || token === ".." || token === "*" || token.startsWith("-")) return false
-  return token.startsWith("~") || token.includes("/") || token.includes("\\") ||
-    /^file:/i.test(token) || SHELL_DOT_ANCHOR_RE.test(token)
+const escapeRegexLiteral = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+
+const buildExtraShellDotRegex = (extraShellDotAnchors: readonly string[] | undefined): RegExp | undefined => {
+  if (extraShellDotAnchors === undefined || extraShellDotAnchors.length === 0) return undefined
+  const bodies: string[] = []
+  const seen = new Set<string>()
+  for (const raw of extraShellDotAnchors) {
+    const normalized = normalizeShellDotAnchor(raw)
+    if (normalized === undefined) continue
+    const body = normalized.slice(1).toLowerCase()
+    if (seen.has(body)) continue
+    seen.add(body)
+    bodies.push(escapeRegexLiteral(body))
+  }
+  return bodies.length === 0 ? undefined : new RegExp(`^\\.(?:${bodies.join("|")})$`, "i")
 }
 
-export const extractShellPathTokens = (command: string): readonly string[] => {
+const isCandidateShellPath = (token: string, extraDotRe: RegExp | undefined): boolean => {
+  if (token === "" || token === "." || token === ".." || token === "*" || token.startsWith("-")) return false
+  return (
+    token.startsWith("~") ||
+    token.includes("/") ||
+    token.includes("\\") ||
+    /^file:/i.test(token) ||
+    SHELL_DOT_ANCHOR_RE.test(token) ||
+    (extraDotRe !== undefined && extraDotRe.test(token))
+  )
+}
+
+export const extractShellPathTokens = (
+  command: string,
+  extraShellDotAnchors?: readonly string[],
+): readonly string[] => {
+  const extraDotRe = buildExtraShellDotRegex(extraShellDotAnchors)
   const tokens = new Set<string>()
   const pending = [command]
   for (const text of pending) {
     for (const match of text.matchAll(SHELL_OPERANDS)) {
       const quoted = match[1] ?? match[2]?.replaceAll('\\"', '"') ?? match[3]
       const operand = (quoted ?? match[0]).trim()
-      if (isCandidateShellPath(operand)) tokens.add(operand)
+      if (isCandidateShellPath(operand, extraDotRe)) tokens.add(operand)
       const eq = operand.indexOf("=")
       if (eq > 0) {
         const value = operand.slice(eq + 1).trim()
-        if (isCandidateShellPath(value)) tokens.add(value)
+        if (isCandidateShellPath(value, extraDotRe)) tokens.add(value)
       }
       // A quote can delimit either a path with spaces or a nested command.
       if (quoted !== undefined && SHELL_OPERAND_BOUNDARY.test(quoted)) pending.push(quoted)

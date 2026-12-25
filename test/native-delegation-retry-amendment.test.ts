@@ -309,9 +309,54 @@ for (const source of ["foreign", "local"] as const) {
       expect(parts.filter((part) => part.type === "finish")).toEqual([])
       expect(reasoning(parts)).toBe("Genuine thought before failure.")
       expect(text(parts)).toBe("")
-      expect(parts.filter((part) => part.type === "tool-call")).toHaveLength(2)
-      expect(parts.filter((part) => part.type === "tool-result")).toMatchObject([{ toolCallId: "error-read", isError: true, result: { type: "error", value: "actual tool error" },
-        providerMetadata: { "devin": { devin: { rawOutputChars: JSON.stringify({ error: "actual tool error" }).length } } } }])
+      expect(parts.filter((part) => part.type === "tool-call").map((part) => [part.toolCallId, part.providerExecuted])).toEqual([
+        ["error-read", true],
+        ["error-unsettled", true],
+      ])
+      expect(parts.filter((part) => part.type === "tool-result")).toMatchObject([
+        {
+          toolCallId: "error-read",
+          toolName: "read",
+          isError: true,
+          result: { type: "error", value: "actual tool error" },
+          providerMetadata: {
+            "devin": {
+              devin: {
+                rawOutputChars: JSON.stringify({ error: "actual tool error" }).length,
+                status: "failed",
+                foreignToolName: "read",
+                lifecycle: [{ event: "call" }, { event: "update", status: "failed" }],
+              },
+            },
+          },
+        },
+        {
+          toolCallId: "error-unsettled",
+          toolName: "shell",
+          isError: true,
+          result: { type: "error", value: "foreign turn failed before a terminal tool_call_update" },
+          providerMetadata: {
+            "devin": {
+              terminalReason: "turn_failed_without_terminal_update",
+              rawStatus: null,
+              foreignToolCallId: "error-unsettled",
+              devin: {
+                terminalReason: "turn_failed_without_terminal_update",
+                rawStatus: null,
+                foreignToolCallId: "error-unsettled",
+                foreignToolName: "exec",
+                missing: ["status not reported", "result not reported"],
+                lifecycle: [{ event: "call" }],
+              },
+            },
+          },
+        },
+      ])
+      expect(parts.at(-1)?.type).toBe("error")
+      const unsettledResultIdx = parts.findIndex((part) => part.type === "tool-result" && part.toolCallId === "error-unsettled")
+      const terminalErrorIdx = parts.findIndex((part) => part.type === "error")
+      expect(unsettledResultIdx).toBeGreaterThan(-1)
+      expect(terminalErrorIdx).toBeGreaterThan(unsettledResultIdx)
       expect(requests(f.wire).filter((frame) => frame.method === "session/new")).toHaveLength(1)
       expect(requests(f.wire).filter((frame) => frame.method === "session/prompt")).toHaveLength(1)
       expect(f.records.get(`bindings/${CHILD}`)).toMatchObject({ turn: 1, phase: "sent", foreignAck: null })

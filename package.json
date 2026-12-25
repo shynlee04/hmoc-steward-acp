@@ -1,6 +1,6 @@
 {
   "name": "hmoc-steward-acp",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "Run Devin, Antigravity, Claude Agent ACP, Cursor, and GitHub Copilot as first-class OpenCode providers across root and child sessions, with host-mediated permissions and session continuity.",
   "type": "module",
   "main": "index.ts",
@@ -10,6 +10,13 @@
     "./server": "./index.ts",
     "./tui": "./dist/tui.js",
     "./gui-experimental": "./gui/plugin.toml",
+    "./core": "./src/core/index.ts",
+    "./opencode": "./src/opencode/plugin.ts",
+    "./harnesses/devin": "./src/harnesses/devin/index.ts",
+    "./harnesses/antigravity": "./src/harnesses/antigravity/index.ts",
+    "./harnesses/claude-acp": "./src/harnesses/claude-acp/index.ts",
+    "./harnesses/cursor": "./src/harnesses/cursor/index.ts",
+    "./harnesses/github-copilot": "./src/harnesses/github-copilot/index.ts",
     "./package.json": "./package.json"
   },
   "files": [

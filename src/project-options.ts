@@ -7,6 +7,7 @@ import {
 } from "./harness-profile"
 import type { HarnessOptionKeys, HarnessProfile } from "./harness-profile"
 import { classifyDiagnosticFault } from "./core/conflict-diagnostics.mjs"
+import { HARNESS_DIAGNOSTIC_LABELS } from "./harness-descriptors.mjs"
 import { DEFAULT_GRANULAR_DENY_POLICY, type GranularDenyPolicy } from "./core/granular-deny-store"
 import { isPlainRecord } from "./protocol/plain-record"
 
@@ -113,7 +114,7 @@ const retiredIgnoredWarning = (key: string): string =>
   `hmoc-steward-acp plugin option ${key} is retired and ignored — select provider/model#thinking_effort in OpenCode`
 
 const unknownOptionWarning = (key: string): string => {
-  const verdict = classifyDiagnosticFault({ kind: "unknown-option-key", detail: key })
+  const verdict = classifyDiagnosticFault({ kind: "unknown-option-key", detail: key, harnessLabels: HARNESS_DIAGNOSTIC_LABELS })
   return `hmoc-steward-acp plugin option ${key} is unrecognized and ignored — ${verdict.nextStep}`
 }
 
@@ -170,8 +171,7 @@ const parseHarnessOverlay = (id: string, raw: unknown, warnings: string[]): Harn
   }
 }
 
-const setupHarnessId = (id: string): string =>
-  id === "github-copilot-acp" ? "github-copilot" : canonicalHarnessOptionId(id)
+const setupHarnessId = (id: string): string => canonicalHarnessOptionId(id)
 
 export const parseSetupOptions = (
   options: Readonly<Record<string, unknown>> | undefined,

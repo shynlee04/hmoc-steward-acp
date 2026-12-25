@@ -1,6 +1,6 @@
 import { stripIsolatedAccountEnv } from "../acp-frames"
 import type { CrossOsEnv } from "../cross-os-platform"
-import type { HarnessProfile } from "../harness-profile"
+import type { HarnessProfile } from "../harness-profile-types"
 import type { ConfiguredLaunch } from "../launch-resolution"
 import {
   resolveAccountDirFor,
@@ -8,7 +8,6 @@ import {
   resolveIsolatedAccountMount,
 } from "../opencode/harness-auth-state"
 import type { AccountOwnership, AuthAccountRecord, AuthStateDocument, OAuthBinaryKind } from "../opencode/harness-auth-state"
-import { isLegacyAgyServer } from "../opencode/oauth-integration"
 
 // One account's launch evidence as the composition root recorded it.
 // `secretEnv` holds Steward-local `{ [canonicalEnvVar]: secret }` pairs only;
@@ -71,21 +70,23 @@ export const createAccountLaunchCache = (deps: AccountLaunchCacheDeps): AccountL
   const resolveAccountMount = (harnessId: string, explicitBin?: string | null, accountId?: string) => {
     const { cached, accountDir } = resolveAccountCacheEntry(harnessId, accountId)
     const profile = profileFor(harnessId)
-    const isDualMount = profile?.accountIsolation?.mountLayout?.mode === "agy-dual"
-    const dualMountBin = isDualMount
-      ? (typeof explicitBin === "string" && explicitBin !== "" ? explicitBin : deps.effectiveBinaryFor(harnessId))
-      : undefined
-    const runningAgyBinaryKind: "agy-cli" | "agy-par" | undefined =
-      isDualMount && dualMountBin !== undefined
-        ? (isLegacyAgyServer(dualMountBin, deps.osEnv.platform) ? "agy-par" : "agy-cli")
+    const mountLayout = profile?.accountIsolation?.mountLayout
+    const resolvedBin =
+      typeof explicitBin === "string" && explicitBin !== ""
+        ? explicitBin
+        : deps.effectiveBinaryFor(harnessId)
+    const runningBinaryVariant =
+      mountLayout !== undefined && resolvedBin !== undefined
+        ? mountLayout.classifyBinaryVariant(resolvedBin, deps.osEnv.platform)
         : undefined
     const mount = resolveIsolatedAccountMount({
       harnessId,
       accountDir,
-      mountLayout: profile?.accountIsolation?.mountLayout,
+      mountLayout,
       oauthBinaryKind: cached?.oauthBinaryKind,
-      runningAgyBinaryKind,
-      runningBinaryLabel: dualMountBin,
+      ...(resolvedBin === undefined ? {} : { resolvedBin }),
+      ...(runningBinaryVariant === undefined ? {} : { runningBinaryVariant }),
+      runningBinaryLabel: resolvedBin,
       accountLabel: cached?.label,
       platform: deps.osEnv.platform,
     })

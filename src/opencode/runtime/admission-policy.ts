@@ -23,6 +23,7 @@ import {
   harnessPolicyAdmission,
 } from "../../core/permission-policy"
 import { askingRefusalMessage } from "../../harness-profile"
+import { ALL_PROTECTED_ANCHORS } from "../../harnesses/registry"
 import type { CanonicalHarnessSession, OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
 import type { TrajectorySwitchCause } from "./admission-switch"
 import {
@@ -31,6 +32,7 @@ import {
   observedServingVersion,
   resolveAdmissionCoverage,
   resolvePinnedArtifactLaunch,
+  runtimeRouteInputsFor,
   safeRealPathOf,
   TrajectoryAdmissionRefusal,
 } from "./engine-policy"
@@ -79,7 +81,7 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
 
   const ownedBound: OwnedTrajectoryBinding | undefined =
     bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
-  const admissionFloor = foreignPermissionFloor(runtime.options.cwd, runtime.crossOsEnv.platform)
+  const admissionFloor = foreignPermissionFloor(runtime.options.cwd, runtime.crossOsEnv.platform, ALL_PROTECTED_ANCHORS)
   const modeTransition = classifyPrimaryAgentTransition(ownedBound?.scopePolicy, scope)
   const modeSwitch = input.parentage?.kind !== "child" && modeTransition.kind !== "same-role"
   const resetRootOnSwitch =
@@ -194,7 +196,7 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     if (selection.kind === "refuse") {
       const agent = scope.kind === "resolved" ? scope.agent : roleAgent
       const message =
-        selection.reason === "devin-acp-lacks-edit-asking-mode" || selection.reason === "edit-ask-without-asking-mode"
+        selection.category === "no-asking-mode"
           ? askingRefusalMessage(profile, selection.reason, agent, derivation.source, selection.offending)
           : `native delegation: ${selection.detail ?? selection.reason}`
       return { kind: "stopped", reason: selection.reason, agent, derivation, message, offending: selection.offending }
@@ -255,9 +257,13 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
   const resolveCoverageOrJournal = (
     launch: ReturnType<typeof resolvePinnedArtifactLaunch>,
     accountId: string | undefined,
+    intent: { readonly posture: "resolved"; readonly agent: string; readonly rules: readonly NativePermissionRule[] } | { readonly posture: "unestablished" },
+    selection: AdmittedPermissionModeSelection,
+    coverageFn: typeof scopedCoverage,
   ): ReturnType<typeof resolveAdmissionCoverage> => {
     try {
-      return resolveAdmissionCoverage(runtime, launch, accountId, childSessionID)
+      const routeInputs = runtimeRouteInputsFor(runtime, intent.posture === "resolved" ? intent.rules : [], selection.mode, coverageFn, accountId)
+      return resolveAdmissionCoverage(runtime, launch, accountId, childSessionID, routeInputs)
     } catch (error) {
       if (error instanceof TrajectoryAdmissionRefusal) {
         journal(runtime, { event: "refused", reason: error.reason ?? "busy-pinned-engine", session: childSessionID })
@@ -273,7 +279,13 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     })
     return { kind: "stopped" as const, result: { stream: refusalStream(new Error(refused.message)) } }
   }
-  let { preparedLaunch, effectiveCoverage } = resolveCoverageOrJournal(pinnedLaunch, requestedAccountId)
+  let { preparedLaunch, effectiveCoverage } = resolveCoverageOrJournal(
+    pinnedLaunch,
+    requestedAccountId,
+    initialIntent,
+    permissionSelection,
+    scopedCoverage,
+  )
   const evaluateAdmission = (coverage: typeof effectiveCoverage) => decideScopeAdmission({
     floor: admissionFloor,
     scope,
@@ -304,11 +316,15 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     scopedCoverage = makeScopedCoverage(permissionSelection, undefined)
     effectivePinnedLaunch = undefined
     effectiveRequestedAccountId = activeAuthAccountId
-    if (pinnedLaunch !== undefined || requestedAccountId !== activeAuthAccountId) {
-      const rotatedCoverage = resolveCoverageOrJournal(undefined, activeAuthAccountId)
-      preparedLaunch = rotatedCoverage.preparedLaunch
-      effectiveCoverage = rotatedCoverage.effectiveCoverage
-    }
+    const rotatedCoverage = resolveCoverageOrJournal(
+      undefined,
+      activeAuthAccountId,
+      effectiveIntent,
+      permissionSelection,
+      scopedCoverage,
+    )
+    preparedLaunch = rotatedCoverage.preparedLaunch
+    effectiveCoverage = rotatedCoverage.effectiveCoverage
     const rotatedVerdict = evaluateAdmission(effectiveCoverage)
     if (rotatedVerdict.kind === "refuse") return refuseScope(rotatedVerdict)
     admittedPolicy = rotatedVerdict.policy

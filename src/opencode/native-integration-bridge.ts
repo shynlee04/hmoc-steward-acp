@@ -12,7 +12,7 @@ import {
   makeCredentialAccountId, planHarnessReconciliation, type HarnessReconcilePlan, type ReconcileConnectionSnapshot,
 } from "./native-integration-reconcile"
 import { surfaceExternalIsolatedLoginGuidance } from "./oauth-login-probe"
-import { canonicalApiKeyVar, isLegacyAgyServer, type OAuthIntegrationController } from "./oauth-integration"
+import { canonicalApiKeyVar, type OAuthIntegrationController } from "./oauth-integration"
 import type { ProviderSettingsStore } from "./provider-settings-store"
 
 type IntegrationDomain = Plugin.Context["integration"]
@@ -102,9 +102,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
   const osEnv = deps.osEnv ?? resolveCrossOsEnv()
   const p = pathFor(osEnv.platform)
   const accountDirs = createAccountDirOps({
-    osEnv,
-    profiles: deps.profiles,
-    accountsRootFor: (harnessId) => deps.oauth.accountsRootFor(harnessId),
+    osEnv, profiles: deps.profiles, accountsRootFor: (harnessId) => deps.oauth.accountsRootFor(harnessId),
     caller: "native-integration-bridge",
     ...(deps.fs === undefined ? {} : { fs: deps.fs }),
     ...(deps.bridgeJournal === undefined ? {} : { bridgeJournal: deps.bridgeJournal }),
@@ -250,9 +248,11 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
     const metaKind = stringProp(metadata, "oauthBinaryKind")
     if (isOAuthBinaryKind(metaKind)) return metaKind
     if (existing?.oauthBinaryKind !== undefined) return existing.oauthBinaryKind
-    if (profile.accountIsolation?.mountLayout?.mode === "agy-dual") {
-      const bin = deps.resolveBinary(profile.id)
-      return bin !== null && isLegacyAgyServer(bin, osEnv.platform) ? "agy-par" : "agy-cli"
+    const mountLayout = profile.accountIsolation?.mountLayout
+    if (mountLayout !== undefined) {
+      const bin = deps.resolveBinary(profile.id) ?? profile.launch.defaultCommand ?? ""
+      const classified = mountLayout.classifyBinaryVariant(bin, osEnv.platform)
+      if (classified !== undefined) return classified
     }
     return "vendor-cli"
   }

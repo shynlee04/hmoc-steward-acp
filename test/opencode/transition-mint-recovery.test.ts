@@ -1040,19 +1040,21 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
         )
       ).stream,
     )
-    expect(reconcileParts.some((part) => part.type === "error")).toBe(false)
+    expect(reconcileParts.some((part) => part.type === "error")).toBe(true)
     const ambigLoad = loadInputs.find((entry) => entry.sid === "agy-ambig-1")
     expect(ambigLoad).toBeDefined()
     expect(ambigLoad?.mcpCount).toBe(1)
     expect(ambigLoad?.meta).toEqual({ antigravity: { systemPrompt: { append: `${roleSystemText}\n\n${operatorText}` } } })
-    expect(configWrites.filter((write) => write === "model=gemini-4-carbon").length).toBeGreaterThanOrEqual(2)
-    expect(promptsSent.some((text) => text.includes("follow-up turn 2"))).toBe(true)
-    const healed = readSessionBindingDocument(await storage.get(`root-bindings/${reconcileSessionID}`))
-    expect(healed.kind).toBe("ok")
-    if (healed.kind === "ok" && healed.binding.kind === "owned-trajectory") {
-      expect(healed.binding.foreignSessionID).toBe("agy-ambig-1")
-      expect(healed.binding.turn).toBe(2)
-      expect(healed.binding.recoveredAt).toBeDefined()
+    expect(configWrites.filter((write) => write === "model=gemini-4-carbon").length).toBe(1)
+    expect(promptsSent).toEqual([])
+    const accepted = readSessionBindingDocument(await storage.get(`root-bindings/${reconcileSessionID}`))
+    expect(accepted.kind).toBe("ok")
+    if (accepted.kind === "ok" && accepted.binding.kind === "owned-trajectory") {
+      expect(accepted.binding.foreignSessionID).toBe("agy-ambig-1")
+      expect(accepted.binding.turn).toBe(1)
+      expect(accepted.binding.phase).toBe("accepted")
+      expect(accepted.binding.foreignAck).toBeNull()
+      expect(accepted.binding.recoveredAt).toBeUndefined()
     }
   })
 
@@ -2027,31 +2029,38 @@ describe("M3 R3: TrajectoryTransitionPlanner, unified attach/mint, compaction, B
     expect(runtime.attached.has("agy-rec-2")).toBe(false)
     expect(runtime.mcpBridges.size).toBe(0)
 
-    // 3. When replay succeeds and drifted setting is advertised, session/load + reassertion both run and heal.
+    // 3. Under ADR-008 Decision 28 Row 1, verified echo with no settlement transitions
+    // to phase: "accepted", foreignAck: null, pauses visibly, performs zero settings
+    // mutations, leaves session detached, and closes its probe MCP bridge.
     calls.length = 0
     advertisedModels = ["gemini-3.8-flash", "gemini-4-carbon"]
-    const healedOutcome = await reconcileAmbiguous(
-      runtime,
-      {
-        kind: "owned-trajectory",
-        version: 1,
-        harness: "antigravity",
-        childSessionID: "ses_rec_3",
-        foreignSessionID: "agy-rec-3",
-        turn: 1,
-        phase: "sent",
-        digest: "d3",
-        foreignAck: null,
-        sentText: "ambig prompt",
-        creationCatalog: { source: "session/new", model: "gemini-4-carbon" },
-        creationApplied: { model: "gemini-4-carbon" },
-      },
-      "root-bindings/ses_rec_3",
-    )
-    expect(healedOutcome.kind).toBe("healed")
-    expect(calls).toEqual(["load:agy-rec-3", "setConfig:model=gemini-4-carbon"])
-    expect(runtime.attached.has("agy-rec-3")).toBe(true)
-    expect(runtime.mcpBridges.size).toBe(1)
+    const seed3 = {
+      kind: "owned-trajectory" as const,
+      version: 1 as const,
+      harness: "antigravity",
+      childSessionID: "ses_rec_3",
+      foreignSessionID: "agy-rec-3",
+      turn: 1,
+      phase: "sent" as const,
+      digest: "d3",
+      foreignAck: null,
+      sentText: "ambig prompt",
+      creationCatalog: { source: "session/new" as const, model: "gemini-4-carbon" },
+      creationApplied: { model: "gemini-4-carbon" },
+    }
+    await storage.set("root-bindings/ses_rec_3", seed3)
+    const acceptedOutcome = await reconcileAmbiguous(runtime, seed3, "root-bindings/ses_rec_3")
+    expect(acceptedOutcome).toEqual({
+      kind: "paused",
+      phase: "accepted",
+      reason: "echo-verified-settlement-unproven",
+      proof: "unproven",
+    })
+    expect(calls).toEqual(["load:agy-rec-3"])
+    expect(runtime.attached.has("agy-rec-3")).toBe(false)
+    expect(runtime.mcpBridges.size).toBe(0)
+    const persisted3 = readSessionBindingDocument(await storage.get("root-bindings/ses_rec_3"))
+    expect(persisted3).toMatchObject({ kind: "ok", binding: { phase: "accepted", foreignAck: null } })
   })
 
   test("restoreOnReplacedBase routes through attachForeignSession, fails closed on missing priorOwned, and enforces verdict (BUG-6)", async () => {

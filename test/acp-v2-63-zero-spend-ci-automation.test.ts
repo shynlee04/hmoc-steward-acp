@@ -130,16 +130,20 @@ function diagnosticsInput(version: string) {
 
 function makePublicRoot(): string {
   const root = scratch("acp-v2-63-public-root-")
-  mkdirSync(join(root, "src"), { recursive: true })
-  writeFileSync(join(root, "package.json"), readFileSync(join(ROOT, "package.json"), "utf8"))
-  writeFileSync(
-    join(root, "src", "harness-profile.ts"),
-    readFileSync(join(ROOT, "src", "harness-profile.ts"), "utf8"),
-  )
-  writeFileSync(
-    join(root, "src", "host-detect-fold.mjs"),
-    readFileSync(join(ROOT, "src", "host-detect-fold.mjs"), "utf8"),
-  )
+  const files = [
+    "package.json",
+    "src/harnesses/claude-acp/detect.mjs",
+    "src/harnesses/cursor/detect.mjs",
+    "src/harnesses/github-copilot/detect.mjs",
+    "src/harnesses/github-copilot/profile.ts",
+    "src/harness-descriptors.mjs",
+    "src/host-detect-fold.mjs",
+  ]
+  for (const rel of files) {
+    const dest = join(root, rel)
+    mkdirSync(join(dest, ".."), { recursive: true })
+    writeFileSync(dest, readFileSync(join(ROOT, rel), "utf8"))
+  }
   return root
 }
 

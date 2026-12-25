@@ -1,34 +1,25 @@
 import { catalogBinaryStampEqual } from "../../acp-session-core"
 import { isManagedCellarUpgradePath, readArtifactIdentity, realPathOf, type ArtifactIdentity } from "../../cross-os-platform"
+import { artifactPathIdentity, evaluateGovernedArtifactUpgrade, type GovernedArtifactRefusalVerdict, type GovernedArtifactUpgradeVerdict } from "../../core/artifact-upgrade"
 import {
-  artifactPathIdentity,
-  evaluateGovernedArtifactUpgrade,
-  type GovernedArtifactRefusalVerdict,
-  type GovernedArtifactUpgradeVerdict,
-} from "../../core/artifact-upgrade"
-import {
-  type ClassRestrictionFlags,
-  type HarnessOwnedPolicyEvidence,
-  type HarnessPolicyPin,
-  type NativeRestrictionKind,
-  type NativeForeignCoverage,
-  type NativeRoleScope,
-  assertNever,
-  decideScopeAdmission,
-  foreignPermissionFloor,
+  type ClassRestrictionFlags, type HarnessOwnedPolicyEvidence, type HarnessPolicyPin,
+  type NativeRestrictionKind, type NativeForeignCoverage, type NativeRoleScope,
+  assertNever, decideScopeAdmission, foreignPermissionFloor,
 } from "../../core/permission-policy"
-import { type PreparedEngineLaunch, markPinnedArtifactLaunch, resolveLiveEngineFsCoverage } from "../../engine-launch"
+import { trustedReceiptVersionFor, type RouteQualificationInput } from "../../core/qualification-receipt"
+import {
+  advertisedFsExceedsCoverage, buildRouteQualificationContext, markPinnedArtifactLaunch,
+  mergeIndependentForeignCoverage, resolveLiveEngineFsCoverage, type PreparedEngineLaunch,
+} from "../../engine-launch"
 import { packageSpecFromArgv, packageVersionFromSpec, replacePackageSpecInArgv } from "../../launch-resolution"
-import type { HarnessProfile } from "../../harness-profile"
+import type { HarnessProfile } from "../../harness-profile-types"
+import { ALL_PROTECTED_ANCHORS } from "../../harnesses/registry"
 import type { CanonicalHarnessSession, NativeCreationLaunch, OwnedTrajectoryBinding } from "../provider-types"
 import type { EnginePoolSlot } from "./engine-pool"
 import { journal } from "./journal"
 import { hasActiveSlotWork } from "./slot-liveness"
-import { resolveFsTakeoverEvidence, type ProviderRuntime } from "./state"
+import { resolveQualificationVerifier, type ProviderRuntime } from "./state"
 
-// MH-27: the serving-engine recheck can refuse the same scope after engine
-// coalescing. It is thrown before any foreign call, so it surfaces exactly
-// like the inline verdict — the reason visible in the turn, the turn failed.
 export type TrajectoryAdmissionRefusalReason =
   | "busy-account-engine"
   | "busy-pinned-engine"
@@ -51,11 +42,6 @@ export class TrajectoryAdmissionRefusal extends Error {
   }
 }
 
-// MH-87 (REQ-HM-08): a profile declaring Harness-owned policy qualifies a
-// new unrestricted trajectory at the serving engine's own measured identity
-// — an explicit evidence record always wins, an explicit host restriction
-// keeps the legacy enforce-or-refuse path, and a historical binding with no
-// pin is the caller's separate legacy verdict.
 export const harnessPolicyEvidenceFor = (input: {
   readonly profile: HarnessProfile
   readonly declaredEvidence: HarnessOwnedPolicyEvidence | undefined
@@ -63,8 +49,7 @@ export const harnessPolicyEvidenceFor = (input: {
   readonly servingEngine: Pick<CanonicalHarnessSession, "provenance">
 }): HarnessOwnedPolicyEvidence | undefined => {
   if (input.declaredEvidence !== undefined) return input.declaredEvidence
-  if (input.profile.harnessOwnedPolicy !== true) return undefined
-  if (input.explicitRestrictions.size > 0) return undefined
+  if (input.profile.harnessOwnedPolicy !== true || input.explicitRestrictions.size > 0) return undefined
   const identity = input.servingEngine.provenance?.identity
   const pkg = input.servingEngine.provenance?.package
   return identity === undefined
@@ -77,43 +62,21 @@ export const harnessPolicyEvidenceFor = (input: {
     }
 }
 
-export const sameArtifactIdentity = (
-  left: ArtifactIdentity | undefined,
-  right: ArtifactIdentity | undefined,
-  platform?: string,
-): boolean => {
+export const sameArtifactIdentity = (left: ArtifactIdentity | undefined, right: ArtifactIdentity | undefined, platform?: string): boolean => {
   if (left === undefined || right === undefined) return false
   const normalizePath = platform === undefined ? undefined : (value: string) => artifactPathIdentity(value, platform)
-  return catalogBinaryStampEqual(
-    { path: left.realpath, version: null, identity: left },
-    { path: right.realpath, version: null, identity: right },
-    normalizePath,
-  )
+  return catalogBinaryStampEqual({ path: left.realpath, version: null, identity: left }, { path: right.realpath, version: null, identity: right }, normalizePath)
 }
 
-// The version an engine is actually serving, in preference order: the live
-// handshake's `agentInfo.version` first (standalone `agy` reports `1.5.24`
-// there while its static pin carries no version), then the recorded
-// provenance version (managed `agy_acp_server.par` carries the verified
-// manifest version). A missing or blank observation stays `undefined` so the
-// governed evaluation refuses unverifiable changes instead of matching them.
-export const observedServingVersion = (
-  session: Pick<CanonicalHarnessSession, "provenance" | "capabilities">,
-): string | undefined => {
-  const handshake = session.capabilities.initialized?.agentInfo?.version
-  const live = typeof handshake === "string" ? handshake.trim() : ""
+export const observedServingVersion = (session: Pick<CanonicalHarnessSession, "provenance" | "capabilities">): string | undefined => {
+  const live = typeof session.capabilities.initialized?.agentInfo?.version === "string" ? session.capabilities.initialized.agentInfo.version.trim() : ""
   if (live.length > 0) return live
-  const recorded = session.provenance?.version
-  const pinned = typeof recorded === "string" ? recorded.trim() : ""
+  const pinned = typeof session.provenance?.version === "string" ? session.provenance.version.trim() : ""
   return pinned.length > 0 ? pinned : undefined
 }
 
 export const safeRealPathOf = (filePath: string): string | undefined => {
-  try {
-    return realPathOf(filePath)
-  } catch {
-    return undefined
-  }
+  try { return realPathOf(filePath) } catch { return undefined }
 }
 
 // One message owner for every pre-spawn and post-handshake identity refusal:
@@ -175,25 +138,59 @@ const safeReadArtifactIdentity = (
   }
 }
 
-const freshEvidenceVersion = (
+const freshEvidenceVersion = (runtime: ProviderRuntime, artifact: ArtifactIdentity): string | undefined =>
+  trustedReceiptVersionFor(
+    resolveQualificationVerifier(runtime),
+    runtime.options.profile.id,
+    artifact.sha256,
+    runtime.options.qualificationEnv?.now?.() ?? new Date().toISOString(),
+  )
+
+export interface RuntimeQualificationRouteInputs {
+  readonly effectiveMode: string | undefined
+  readonly orderedRules: readonly (readonly [string, string, "allow" | "deny" | "ask"])[]
+  readonly independentChannels: readonly string[]
+  readonly accountId?: string
+}
+
+export const runtimeRouteInputsFor = (
   runtime: ProviderRuntime,
-  artifact: ArtifactIdentity,
-  pkg: string | undefined,
-): string | undefined => {
-  const ev = resolveFsTakeoverEvidence(runtime)
-  const platform = runtime.crossOsEnv.platform
-  if (
-    ev === undefined ||
-    ev.harness !== runtime.options.profile.id ||
-    ev.evidence.trim() === "" ||
-    (ev.acpBinary.package ?? null) !== (pkg ?? null) ||
-    !sameArtifactIdentity(ev.acpBinary.identity, artifact, platform) ||
-    artifactPathIdentity(ev.acpBinary.path, platform) !== artifactPathIdentity(artifact.realpath, platform)
-  ) {
-    return undefined
-  }
-  const ver = typeof ev.acpBinary.version === "string" ? ev.acpBinary.version.trim() : ""
-  return ver.length > 0 ? ver : undefined
+  rules: readonly { readonly action: string; readonly resource: string; readonly effect: "allow" | "deny" | "ask"; readonly provenance?: string }[],
+  effectiveMode: string | undefined,
+  coverageOf: (coverage: NativeForeignCoverage | undefined) => NativeForeignCoverage | undefined,
+  accountId?: string,
+): RuntimeQualificationRouteInputs => ({
+  effectiveMode,
+  orderedRules: rules.filter((r) => r.provenance !== "host-availability").map((r) => [r.action, r.resource, r.effect] as const),
+  independentChannels: [...new Set([
+    ...(coverageOf(undefined)?.channels ?? []).filter((c) => c.id !== "client-fs").map((c) => c.id),
+    ...(runtime.options.foreignCoverage?.channels ?? []).filter((c) => c.id !== "client-fs").map((c) => c.id),
+  ])],
+  ...(accountId === undefined ? {} : { accountId }),
+})
+
+export const buildRuntimeQualificationInput = (
+  runtime: ProviderRuntime,
+  route: RuntimeQualificationRouteInputs | undefined,
+): RouteQualificationInput | undefined => {
+  const env = runtime.options.qualificationEnv
+  if (env === undefined || route === undefined) return undefined
+  return (measured) => buildRouteQualificationContext({
+    harnessId: runtime.options.profile.id,
+    dialectId: runtime.options.profile.dialect.id,
+    platform: runtime.crossOsEnv.platform,
+    arch: runtime.crossOsEnv.arch,
+    authEpoch: runtime.knownAuthEpoch,
+    ...(route.accountId === undefined ? {} : { accountId: route.accountId }),
+    effectiveMode: route.effectiveMode,
+    orderedRules: route.orderedRules,
+    protectedPaths: runtime.permissionFloor.protected,
+    independentChannels: route.independentChannels,
+    env,
+    resolvedBin: measured.resolvedBin,
+    argv: measured.argv,
+    fallbackVariant: runtime.options.profile.accountIsolation?.mountLayout?.classifyBinaryVariant(measured.resolvedBin, runtime.crossOsEnv.platform),
+  })
 }
 
 const checkPreSpawnUpgradeVerdict = (
@@ -279,9 +276,8 @@ export const resolvePinnedArtifactLaunch = (
   const baseArgv = spec.variantArgv !== undefined
     ? spec.variantArgv(artifact.realpath, undefined, artifact.path, platform)
     : spec.argv(artifact.realpath, artifact.path, platform)
-  // The pin's package is authoritative on cold restart: variant-agnostic
-  // argv reconstruction would otherwise relaunch the default variant's
-  // package through the same runner (e.g. Copilot CLI for an LS pin).
+  // The pin's package is authoritative on cold restart so variant-agnostic argv
+  // reconstruction cannot swap runtime variants through the same runner.
   // A pre-package pin on a runner route may still carry its serving
   // version: keep the reconstructed token only when its pinned package
   // version matches, and refuse by name when identity cannot be proven —
@@ -311,7 +307,7 @@ export const resolvePinnedArtifactLaunch = (
     artifact.sha256 !== pin.acpBinary.sha256 ||
     artifactPathIdentity(artifact.realpath, platform) !== artifactPathIdentity(pin.acpBinary.realpath, platform)
   const acpBinaryVersion = bytesOrRealpathChanged
-    ? freshEvidenceVersion(runtime, artifact, pkg)
+    ? freshEvidenceVersion(runtime, artifact)
     : pin.version
   if (bytesOrRealpathChanged && acpBinaryVersion !== undefined) {
     checkPreSpawnUpgradeVerdict(
@@ -363,15 +359,37 @@ export const isSlotBusy = (
       : { childSessionID: ignoreAdmittingChildSessionID },
   )
 
+const liveFsCoverageFor = (
+  runtime: ProviderRuntime,
+  session: Pick<CanonicalHarnessSession, "provenance" | "capabilities">,
+  qualificationRoute: RouteQualificationInput | undefined,
+) => {
+  const verifier = resolveQualificationVerifier(runtime)
+  return resolveLiveEngineFsCoverage(
+    runtime.options.profile,
+    {
+      acpBinaryProvenance: session.provenance,
+      launchedArgv: session.capabilities.launchedArgv,
+      initialized: session.capabilities.initialized,
+      clientCapabilities: session.capabilities.clientCapabilities,
+    },
+    {
+      events: runtime.events,
+      hostPermissionAssertAvailable: runtime.fsCapable,
+      ...(verifier === undefined ? {} : { qualificationVerifier: verifier }),
+      ...(qualificationRoute === undefined ? {} : { qualificationRoute }),
+    },
+    runtime.crossOsEnv.platform,
+  )
+}
+
 export const resolveAdmissionCoverage = (
   runtime: ProviderRuntime,
   pinnedLaunch?: NativeCreationLaunch,
   requestedAccountId?: string,
   childSessionID?: string,
-): {
-  readonly preparedLaunch?: PreparedEngineLaunch
-  readonly effectiveCoverage?: NativeForeignCoverage
-} => {
+  routeInputs?: RuntimeQualificationRouteInputs,
+): { readonly preparedLaunch?: PreparedEngineLaunch; readonly effectiveCoverage?: NativeForeignCoverage } => {
   const slot = runtime.enginePool.peekSlot(requestedAccountId)
   const canRecycle = slot === undefined ? true : !isSlotBusy(runtime, slot, childSessionID)
   const pinnedArtifactMismatch = isPinnedEngineMismatch(runtime, pinnedLaunch, requestedAccountId)
@@ -383,31 +401,21 @@ export const resolveAdmissionCoverage = (
   }
   const willRecycleEngine =
     slot?.session !== undefined &&
-    (slot.pendingAuthRecycle ||
-      slot.boundAuthEpoch < runtime.knownAuthEpoch ||
-      slot.boundEnvironmentEpoch < runtime.environmentEpoch ||
-      pinnedArtifactMismatch) &&
+    (slot.pendingAuthRecycle || slot.boundAuthEpoch < runtime.knownAuthEpoch ||
+      slot.boundEnvironmentEpoch < runtime.environmentEpoch || pinnedArtifactMismatch) &&
     canRecycle
   const reusableEngine = slot?.session !== undefined && slot.session.alive && !willRecycleEngine ? slot.session : undefined
-  const fsTakeoverEvidence = resolveFsTakeoverEvidence(runtime)
+  const verifier = resolveQualificationVerifier(runtime)
+  const qualificationRoute = buildRuntimeQualificationInput(runtime, routeInputs)
   if (reusableEngine !== undefined) {
-    if (runtime.options.prepareEngine !== undefined || fsTakeoverEvidence !== undefined) {
-      return {
-        effectiveCoverage: resolveLiveEngineFsCoverage(
-          runtime.options.profile,
-          {
-            acpBinaryProvenance: reusableEngine.provenance,
-            clientCapabilities: reusableEngine.capabilities.clientCapabilities,
-          },
-          {
-            events: runtime.events,
-            hostPermissionAssertAvailable: runtime.fsCapable,
-            ...(fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence }),
-          },
-        ),
+    if (runtime.options.prepareEngine !== undefined || verifier !== undefined) {
+      const liveFs = liveFsCoverageFor(runtime, reusableEngine, qualificationRoute)
+      if (!advertisedFsExceedsCoverage(reusableEngine.capabilities.clientCapabilities, liveFs) || !canRecycle) {
+        return { effectiveCoverage: mergeIndependentForeignCoverage(runtime.options.foreignCoverage, liveFs) }
       }
+    } else {
+      return { effectiveCoverage: runtime.options.foreignCoverage }
     }
-    return { effectiveCoverage: runtime.options.foreignCoverage }
   }
   if (runtime.options.prepareEngine !== undefined) {
     try {
@@ -418,31 +426,22 @@ export const resolveAdmissionCoverage = (
         ...(requestedAccountId === undefined ? {} : { accountId: requestedAccountId }),
         ...(pinnedLaunch === undefined ? {} : { launch: pinnedLaunch }),
         hostPermissionAssertAvailable: runtime.fsCapable,
-        ...(fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence }),
+        ...(verifier === undefined ? {} : { qualificationVerifier: verifier }),
+        ...(qualificationRoute === undefined ? {} : { qualificationRoute }),
       })
-      return {
-        preparedLaunch,
-        effectiveCoverage: preparedLaunch.foreignCoverage,
-      }
+      return { preparedLaunch, effectiveCoverage: mergeIndependentForeignCoverage(runtime.options.foreignCoverage, preparedLaunch.foreignCoverage) }
     } catch {
       return {
-        effectiveCoverage: runtime.options.foreignCoverage ?? {
+        effectiveCoverage: mergeIndependentForeignCoverage(runtime.options.foreignCoverage, {
           channels: [],
-          notes: [
-            `${runtime.options.profile.id}: client capabilities advertise fs:false terminal:false — executable preflight failed before scope admission`,
-          ],
-        },
+          notes: [`${runtime.options.profile.id}: client capabilities advertise fs:false terminal:false — executable preflight failed before scope admission`],
+        }),
       }
     }
   }
   return { effectiveCoverage: runtime.options.foreignCoverage }
 }
 
-// M1: when `ensureEngine` coalesces onto another admission's `engineStarting`,
-// recycles a stale engine, or respawns inside a retry operation, the serving
-// engine's actual provenance/capabilities may be narrower than what pre-spawn
-// admission evaluated. Recompute coverage from the actual serving engine and
-// refuse before any `session/new`, `session/load`, `session/set_mode`, or `session/prompt`.
 export const verifyServingEngineCoverage = (
   runtime: ProviderRuntime,
   servingEngine: Pick<CanonicalHarnessSession, "provenance" | "capabilities">,
@@ -452,41 +451,25 @@ export const verifyServingEngineCoverage = (
   delegatedMode: string,
   coverageOf: (coverage: NativeForeignCoverage | undefined) => NativeForeignCoverage | undefined,
   parentage?: "child" | "root" | "unknown",
+  options?: { readonly effectiveModeOverride?: string | undefined; readonly useOverride?: boolean; readonly accountId?: string },
 ): void => {
-  const fsTakeoverEvidence = resolveFsTakeoverEvidence(runtime)
-  if (runtime.options.prepareEngine === undefined && fsTakeoverEvidence === undefined) return
-  const servingCoverage = coverageOf(
-    resolveLiveEngineFsCoverage(
-      runtime.options.profile,
-      {
-        acpBinaryProvenance: servingEngine.provenance,
-        clientCapabilities: servingEngine.capabilities.clientCapabilities,
-      },
-      {
-        events: runtime.events,
-        hostPermissionAssertAvailable: runtime.fsCapable,
-        ...(fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence }),
-      },
-    ),
-  )
+  const verifier = resolveQualificationVerifier(runtime)
+  if (runtime.options.prepareEngine === undefined && verifier === undefined) return
+  const rules = frozen?.posture === "resolved" ? frozen.rules : scope.kind === "resolved" ? scope.rules : []
+  const effectiveMode = options?.useOverride === true ? options.effectiveModeOverride : delegatedMode
+  const qualificationRoute = buildRuntimeQualificationInput(runtime, runtimeRouteInputsFor(runtime, rules, effectiveMode, coverageOf, options?.accountId))
+  const liveFs = liveFsCoverageFor(runtime, servingEngine, qualificationRoute)
   const servingVerdict = decideScopeAdmission({
-    floor: foreignPermissionFloor(runtime.options.cwd, runtime.crossOsEnv.platform),
+    floor: foreignPermissionFloor(runtime.options.cwd, runtime.crossOsEnv.platform, ALL_PROTECTED_ANCHORS),
     scope,
     frozen,
-    coverage: servingCoverage,
+    coverage: coverageOf(mergeIndependentForeignCoverage(runtime.options.foreignCoverage, liveFs)),
     delegatedMode,
     harness: runtime.options.profile.id,
     ...(parentage === undefined ? {} : { parentage }),
   })
   if (servingVerdict.kind === "refuse") {
-    journal(runtime, {
-      event: "refused",
-      reason: servingVerdict.reason,
-      session: childSessionID,
-      agent: servingVerdict.agent,
-      denied: servingVerdict.denied,
-      uncovered: servingVerdict.uncovered,
-    })
+    journal(runtime, { event: "refused", reason: servingVerdict.reason, session: childSessionID, agent: servingVerdict.agent, denied: servingVerdict.denied, uncovered: servingVerdict.uncovered })
     throw new TrajectoryAdmissionRefusal(servingVerdict.message, "scope-refused")
   }
 }

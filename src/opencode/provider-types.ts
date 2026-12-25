@@ -3,6 +3,8 @@ import type { CatalogEvidence, CatalogBinaryStamp } from "../acp-session-core"
 import type { CrossOsEnv } from "../cross-os-platform"
 import type { CreationAppliedChannel } from "../continuation-provenance"
 import type { DetachedSubagentWatcherFactory } from "../core/detached-subagent-watcher"
+import type { SessionEventAdapter } from "../core/harness-bundle"
+import type { BundleQualificationVerifier, RouteQualificationEnv, RouteQualificationInput } from "../core/qualification-receipt"
 import type { HarnessSession, ObservedSessionClient } from "../core/harness-session"
 import type {
   ForeignObservedChildBindingDocument,
@@ -118,6 +120,8 @@ export interface NativePermissionBridge {
   readonly evaluateWitnessed?: (token: string) => boolean
 }
 
+export type ChildRouteLifetime = "bound-to-parent-turn" | "independent-detached"
+
 export interface NativeDelegationEvents extends AcpEvents {
   // Only an evidenced pre-action channel may call this enforcement hook.
   readonly onForeignEffect?: (input: {
@@ -171,9 +175,13 @@ export type NativePrepareEngine = (input: Parameters<SpawnEngine>[0] & {
   readonly launch?: NativeCreationLaunch
   readonly hostPermissionAssertAvailable?: boolean
   readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence
+  readonly qualificationVerifier?: BundleQualificationVerifier
+  readonly qualificationRoute?: RouteQualificationInput
 }) => PreparedEngineLaunch
 
-export type CanonicalSessionClientCapabilities = Pick<Acp, "clientCapabilities" | "initialized">
+export type CanonicalSessionClientCapabilities = Pick<Acp, "clientCapabilities" | "initialized"> & {
+  readonly launchedArgv?: readonly string[]
+}
 
 export interface OpenCodeSubagentPermissionRule {
   readonly action: string
@@ -327,6 +335,8 @@ export interface NativeDelegationDriverOptions {
   readonly prepareEngine?: NativePrepareEngine
   readonly openSession?: OpenHarnessSession
   readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence | (() => EngineFsTakeoverEvidence | undefined)
+  readonly qualificationVerifier?: BundleQualificationVerifier
+  readonly qualificationEnv?: RouteQualificationEnv
   // Only a matching serving artifact and unrestricted intent can skip the mode assertion.
   readonly harnessPolicyEvidence?: HarnessOwnedPolicyEvidence
   readonly assertPermission?: (input: NativeFsAssertInput) => Promise<void>
@@ -340,6 +350,7 @@ export interface NativeDelegationDriverOptions {
   readonly bridge?: boolean | "same-provider" | "same-provider-auto"
   readonly subagentPort?: OpenCodeSubagentPort
   readonly detachedChildWatcher?: DetachedSubagentWatcherFactory
+  readonly sessionEventAdapter?: SessionEventAdapter
   readonly detachedChildPollMs?: number
   readonly holdEmptySubagentSpawnAck?: boolean
   readonly foreignReplayUnattachedTimeoutMs?: number
@@ -431,6 +442,7 @@ export interface NativeDelegationDriver extends LanguageModelV3 {
   ownsChild(childSessionID: string): boolean
   hasActiveForegroundSubagents?(childSessionID: string): boolean
   forgetSession?(childSessionID: string): Promise<void> | void
+  reconcileStorageDurability?(childSessionID: string): Promise<boolean>
   noteChildTerminal?(childSessionID: string): void
   isIdle(): boolean
   hasRetirementHold?(): boolean

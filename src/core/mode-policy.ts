@@ -194,12 +194,8 @@ export const evaluateVendorPlanModeStage = (input: {
 export type PermissionModeSelection =
   | {
     readonly kind: "refuse"
-    readonly reason:
-      | "devin-acp-lacks-edit-asking-mode"
-      | "edit-ask-without-asking-mode"
-      | "plan-mode-undeclared"
-      | "plan-permission-mediation-unavailable"
-      | "plan-mode-unadvertised"
+    readonly category: "no-asking-mode" | "plan-mode"
+    readonly reason: string
     readonly detail?: string
     readonly offending: readonly string[]
   }
@@ -276,7 +272,7 @@ export const selectPermissionMode = (input: PermissionModeSelectionInput): Permi
   const offending = [...new Set([...(input.editRule === "ask" ? ["edit"] : []), ...effectiveAsks])]
 
   if (input.metadata?.askingPosture.kind === "none" && (input.editRule === "ask" || effectiveAsks.length > 0)) {
-    return { kind: "refuse", reason: input.metadata.askingPosture.reason, offending }
+    return { kind: "refuse", category: "no-asking-mode", reason: input.metadata.askingPosture.reason, offending }
   }
 
   if (input.intent.posture === "resolved" && input.intent.agent === "plan") {
@@ -290,7 +286,7 @@ export const selectPermissionMode = (input: PermissionModeSelectionInput): Permi
       ...(input.availableModeIds === undefined ? {} : { availableModeIds: input.availableModeIds }),
     })
     if (planVerdict.kind === "refused") {
-      return { kind: "refuse", reason: planVerdict.reason, detail: planVerdict.detail, offending: ["edit"] }
+      return { kind: "refuse", category: "plan-mode", reason: planVerdict.reason, detail: planVerdict.detail, offending: ["edit"] }
     }
     return {
       kind: "plan",
@@ -363,7 +359,7 @@ export const selectPermissionMode = (input: PermissionModeSelectionInput): Permi
         return { kind: "asking", mode: nominalDelegated, modeCandidates: delegatedCandidates, regime: "asking" }
     }
   }
-  if (needsEditAsk) return { kind: "refuse", reason: "edit-ask-without-asking-mode", offending }
+  if (needsEditAsk) return { kind: "refuse", category: "no-asking-mode", reason: "edit-ask-without-asking-mode", offending }
   return delegated()
 }
 

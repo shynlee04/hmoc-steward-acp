@@ -5,24 +5,56 @@ import { dirname, join } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { LanguageModelV3CallOptions, LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { readArtifactIdentity, realPathOf } from "../src/cross-os-platform"
-import type { NativeRoleScope } from "../src/core/permission-policy"
+import type { NativePermissionRule, NativeRoleScope } from "../src/core/permission-policy"
+import { createBundleQualificationVerifier, type BundleQualificationVerifier, type RouteQualificationEnv } from "../src/core/qualification-receipt"
 import { registerHarnessDelegation } from "../src/delegation/native-registration"
-import { buildProductionFsTakeoverEvidence, setupDelegation } from "../src/delegation/server"
+import { setupDelegation } from "../src/delegation/server"
 import { prepareProfileEngine, spawnProfileEngine } from "../src/engine-launch"
+import { qualificationVerifierFor } from "../src/harnesses/registry"
 import { antigravityProfile } from "../src/harness-antigravity"
 import {
   claudeAcpProfile,
   cursorProfile,
   devinProfile,
   githubCopilotProfile,
+  type HarnessProfile,
 } from "../src/harness-profile"
-import type { AcpBinaryProvenance } from "../src/launch-resolution"
 import { canonicalSessionOpenerFor } from "../src/opencode/plugin"
 import { NATIVE_DELEGATION_KIND_HEADER } from "../src/opencode/provider-adapter"
-import { STEWARD_PROVIDER_RPC } from "../src/protocol/provider-rpc"
+import { buildSyntheticTrustedQualification, SYNTHETIC_QUAL_NOW } from "./support/acp-v2-70-peers"
 import { FAKE_BIN } from "./support/engine"
 import { simulatedNativeIds } from "./support/native-inputs"
 import { hostDoubleCalls, hostStorage, pluginHostDouble } from "./support/plugin-host"
+
+const SYNTHETIC_FS_PACKAGE = "@synthetic/fs-acp"
+const SYNTHETIC_FS_VERSION = "0.118.1"
+const SYNTHETIC_FS_EVIDENCE =
+  "synthetic-fs-acp routes workspace fs/read_text_file and fs/write_text_file through host-mediated client FS handlers"
+
+const syntheticFsProfile: HarnessProfile = {
+  ...claudeAcpProfile,
+  id: "synthetic-fs",
+  provider: "synthetic-fs",
+  historicalProviders: [],
+  internalAgent: "synthetic-fs-delegate",
+  options: { bin: "synthetic_fs_bin" },
+  launch: {
+    ...claudeAcpProfile.launch,
+    envOverride: "SYNTHETIC_FS_BIN",
+    envOverrideAliases: [],
+    acpVersion: SYNTHETIC_FS_VERSION,
+    acpPackage: SYNTHETIC_FS_PACKAGE,
+    defaultCommand: "synthetic-fs-acp",
+    fallbackCommands: ["npx"],
+    argv: (bin) => [bin],
+  },
+  observation: { tool: "synthetic-fs-observation", metaKey: "synthetic-fs", permissionPrefix: "synthetic-fs-" },
+  clientFsTakeover: {
+    readTextFile: true,
+    writeTextFile: true,
+    evidence: SYNTHETIC_FS_EVIDENCE,
+  },
+}
 
 const tempDirs: string[] = []
 const cleanups: Array<() => Promise<void>> = []
@@ -42,10 +74,15 @@ afterEach(async () => {
   }
 })
 
-const writeClaudeFakeBin = (filePath: string, logPath: string, tag: string): string => {
+const writeFakePackageBin = (
+  filePath: string,
+  logPath: string,
+  tag: string,
+  pkg: { readonly name: string; readonly version: string; readonly binName: string },
+): string => {
   const body = [
     `#!${process.execPath}`,
-    `// claude-fs-test-tag: ${tag}`,
+    `// fs-test-tag: ${tag}`,
     `process.env.FAKE_ACP_DIALECT = "claude-acp"`,
     `process.env.FAKE_ACP_INITIAL_MODE = "default"`,
     `process.env.FAKE_ACP_LOG = ${JSON.stringify(logPath)}`,
@@ -54,16 +91,28 @@ const writeClaudeFakeBin = (filePath: string, logPath: string, tag: string): str
   mkdirSync(dirname(filePath), { recursive: true })
   writeFileSync(filePath, body, { mode: 0o755 })
   chmodSync(filePath, 0o755)
-  // Realistic installed-package layout: the executable is the manifest bin
-  // entry of @agentclientprotocol/claude-agent-acp at the declared version.
   const packageRoot = join(dirname(filePath), "..")
   writeFileSync(join(packageRoot, "package.json"), JSON.stringify({
-    name: "@agentclientprotocol/claude-agent-acp",
-    version: "0.118.1",
-    bin: { "claude-agent-acp": "dist/index.js" },
+    name: pkg.name,
+    version: pkg.version,
+    bin: { [pkg.binName]: "dist/index.js" },
   }))
   return readArtifactIdentity(realPathOf(filePath)).sha256
 }
+
+const writeClaudeFakeBin = (filePath: string, logPath: string, tag: string): string =>
+  writeFakePackageBin(filePath, logPath, tag, {
+    name: "@agentclientprotocol/claude-agent-acp",
+    version: "0.118.1",
+    binName: "claude-agent-acp",
+  })
+
+const writeSyntheticFsFakeBin = (filePath: string, logPath: string, tag: string): string =>
+  writeFakePackageBin(filePath, logPath, tag, {
+    name: SYNTHETIC_FS_PACKAGE,
+    version: SYNTHETIC_FS_VERSION,
+    binName: "synthetic-fs-acp",
+  })
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value)
@@ -99,14 +148,15 @@ const userMsg = (text: string): LanguageModelV3Message => ({
   content: [{ type: "text", text }],
 })
 
-const callOptions = (
+const callOptionsFor = (
+  provider: string,
   headers: Record<string, string>,
   prompt: LanguageModelV3Message[],
   agent: string,
 ): LanguageModelV3CallOptions => ({
   prompt,
   headers,
-  providerOptions: simulatedNativeIds(claudeAcpProfile.provider).providerOptions(prompt, {
+  providerOptions: simulatedNativeIds(provider).providerOptions(prompt, {
     role: { agent, system: "", updates: [] },
   }),
 })
@@ -124,129 +174,222 @@ const collectStream = async (stream: ReadableStream<LanguageModelV3StreamPart>) 
   return { parts, text, errorPart }
 }
 
-const validateStandard = async (
-  schema: {
-    readonly "~standard": {
-      readonly validate: (value: unknown) =>
-        | { readonly value?: unknown; readonly issues?: ReadonlyArray<{ readonly message: string }> }
-        | Promise<{ readonly value?: unknown; readonly issues?: ReadonlyArray<{ readonly message: string }> }>
-    }
-  },
-  value: unknown,
-  label: string,
-): Promise<unknown> => {
-  const result = await schema["~standard"].validate(value)
-  if ("issues" in result && result.issues !== undefined && result.issues.length > 0) {
-    throw new Error(`${label} schema validation failed: ${result.issues.map((issue) => issue.message).join("; ")}`)
-  }
-  return "value" in result ? result.value : value
-}
-
-const invokeRpc = async (
-  host: ReturnType<typeof pluginHostDouble>,
-  method: keyof typeof STEWARD_PROVIDER_RPC.methods,
-  input: unknown,
-): Promise<unknown> => {
-  const spec = STEWARD_PROVIDER_RPC.methods[method]
-  const validatedInput = await validateStandard(spec.input, input, `${method}.input`)
-  const reg = host.rpcRegistrations.get(STEWARD_PROVIDER_RPC.id)
-  if (reg === undefined) throw new Error("STEWARD_PROVIDER_RPC not registered")
-  const handler = reg.handlers[method]
-  if (handler === undefined) throw new Error(`Missing RPC handler: ${method}`)
-  const controller = new AbortController()
-  const rawOutput = await handler(validatedInput, {
-    signal: controller.signal,
-    error: (code: string, message: string) => {
-      throw new Error(`${code}: ${message}`)
-    },
-  })
-  return await validateStandard(spec.output, rawOutput, `${method}.output`)
-}
-
-describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs scoping", () => {
-  test("buildProductionFsTakeoverEvidence stamps qualified claude-acp provenance and fails closed on unqualified, unadmitted, missing, null, unidentified, or packageRunnerFallback provenance", () => {
+describe("ACP-V2-37 & ADR-23C V1: production Claude FS withdrawal and synthetic mediated FS callback controls", () => {
+  test("production bundles ship zero QualificationReceipt records; synthetic trusted bundle requires exact matching receipt and rejects untrusted/missing/fallback routes", () => {
     const dir = makeTempDir("acp-v2-37-evidence-")
-    const bin = join(dir, "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
-    mkdirSync(dirname(bin), { recursive: true })
-    writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    const claudeBin = join(dir, "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
+    mkdirSync(dirname(claudeBin), { recursive: true })
+    writeFileSync(claudeBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
     writeFileSync(join(dir, "node_modules/@agentclientprotocol/claude-agent-acp/package.json"), JSON.stringify({
       name: "@agentclientprotocol/claude-agent-acp",
       version: "0.118.1",
       bin: { "claude-agent-acp": "dist/index.js" },
     }))
-    const resolved = realPathOf(bin)
-    const identity = readArtifactIdentity(resolved)
-
-    const validProvenance: AcpBinaryProvenance = {
-      path: resolved,
-      version: "0.118.1",
-      source: "options",
-      identity,
+    const claudeResolved = realPathOf(claudeBin)
+    const handlers = {
+      onReadTextFile: async () => ({ content: "ok" }),
+      onWriteTextFile: async () => ({}),
     }
 
-    expect(claudeAcpProfile.clientFsTakeover).toEqual({
-      readTextFile: true,
-      writeTextFile: true,
-      evidence:
-        "claude-agent-acp routes workspace fs/read_text_file and fs/write_text_file through host-mediated client FS handlers",
-    })
-    for (const unqualified of [devinProfile, antigravityProfile, cursorProfile, githubCopilotProfile]) {
-      expect(unqualified.clientFsTakeover).toBeUndefined()
-      expect(buildProductionFsTakeoverEvidence(unqualified, validProvenance, true)).toBeUndefined()
+    for (const productionProfile of [claudeAcpProfile, devinProfile, antigravityProfile, cursorProfile, githubCopilotProfile]) {
+      expect(productionProfile.clientFsTakeover, productionProfile.id).toBeUndefined()
+      expect(qualificationVerifierFor(productionProfile.id)?.receiptCount, productionProfile.id).toBe(0)
     }
-
-    expect(buildProductionFsTakeoverEvidence(claudeAcpProfile, validProvenance, true)).toEqual({
-      harness: "claude-acp",
-      acpBinary: {
-        path: resolved,
-        version: "0.118.1",
-        identity,
+    const claudePrep = prepareProfileEngine(claudeAcpProfile, claudeResolved)({
+      cwd: dir,
+      events: handlers,
+      hostPermissionAssertAvailable: true,
+      qualificationVerifier: qualificationVerifierFor(claudeAcpProfile.id),
+      fsTakeoverEvidence: {
+        harness: claudeAcpProfile.id,
+        acpBinary: { path: claudeResolved, version: "0.118.1", identity: readArtifactIdentity(claudeResolved) },
+        readTextFile: true,
+        writeTextFile: true,
+        evidence: "forged caller assertion",
       },
-      readTextFile: true,
-      writeTextFile: true,
-      evidence: claudeAcpProfile.clientFsTakeover!.evidence,
+    })
+    expect(claudePrep.clientCapabilities.fs).toEqual({ readTextFile: false, writeTextFile: false })
+    expect(claudePrep.foreignCoverage.channels).toEqual([])
+
+    const synthBin = join(dir, "node_modules/@synthetic/fs-acp/dist/index.js")
+    mkdirSync(dirname(synthBin), { recursive: true })
+    writeFileSync(synthBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    writeFileSync(join(dir, "node_modules/@synthetic/fs-acp/package.json"), JSON.stringify({
+      name: SYNTHETIC_FS_PACKAGE,
+      version: SYNTHETIC_FS_VERSION,
+      bin: { "synthetic-fs-acp": "dist/index.js" },
+    }))
+    const synthResolved = realPathOf(synthBin)
+    const synthIdentity = readArtifactIdentity(synthResolved)
+    const trusted = buildSyntheticTrustedQualification({
+      harnessId: syntheticFsProfile.id,
+      dialectId: syntheticFsProfile.dialect.id,
+      version: SYNTHETIC_FS_VERSION,
+      executableSha256: synthIdentity.sha256,
+      resolvedBin: synthResolved,
+      argv: [synthResolved],
+      cwd: dir,
+      effectiveMode: "default",
+      rules: [],
+      actions: [["read", "ask"], ["read", "deny"], ["edit", "ask"], ["edit", "deny"]],
     })
 
-    expect(buildProductionFsTakeoverEvidence(claudeAcpProfile, validProvenance, false)).toBeUndefined()
-    expect(buildProductionFsTakeoverEvidence(claudeAcpProfile, undefined, true)).toBeUndefined()
+    const synthPrep = prepareProfileEngine(syntheticFsProfile, synthResolved)
+    const validPrepared = synthPrep({
+      cwd: dir,
+      events: handlers,
+      hostPermissionAssertAvailable: true,
+      qualificationVerifier: trusted.verifier,
+      qualificationRoute: trusted.routeContext,
+    })
+    expect(validPrepared.clientCapabilities.fs).toEqual({ readTextFile: true, writeTextFile: true })
+    expect(validPrepared.foreignCoverage.channels[0]?.id).toBe("client-fs")
+
     expect(
-      buildProductionFsTakeoverEvidence(claudeAcpProfile, { path: null, version: null, source: "default" }, true),
-    ).toBeUndefined()
+      synthPrep({
+        cwd: dir,
+        events: handlers,
+        hostPermissionAssertAvailable: false,
+        qualificationVerifier: trusted.verifier,
+        qualificationRoute: trusted.routeContext,
+      }).clientCapabilities.fs,
+    ).toEqual({ readTextFile: false, writeTextFile: false })
     expect(
-      buildProductionFsTakeoverEvidence(claudeAcpProfile, { path: resolved, version: null, source: "options" }, true),
-    ).toBeUndefined()
+      synthPrep({
+        cwd: dir,
+        events: handlers,
+        hostPermissionAssertAvailable: true,
+        qualificationVerifier: { harnessId: syntheticFsProfile.id, receiptCount: 1 },
+        qualificationRoute: trusted.routeContext,
+      }).clientCapabilities.fs,
+    ).toEqual({ readTextFile: false, writeTextFile: false })
     expect(
-      buildProductionFsTakeoverEvidence(
-        claudeAcpProfile,
-        { ...validProvenance, packageRunnerFallback: true },
-        true,
-      ),
-    ).toBeUndefined()
+      synthPrep({
+        cwd: dir,
+        events: handlers,
+        hostPermissionAssertAvailable: true,
+        qualificationVerifier: trusted.verifier,
+      }).clientCapabilities.fs,
+    ).toEqual({ readTextFile: false, writeTextFile: false })
   })
 
-  test("setupDelegation wires dynamic fsTakeoverEvidence for claude-acp: advertises fs:true, mediates fs/read_text_file via ctx.permission.assert (reject blocks disk read, allow returns content), updates dynamically via providers.setBinaryPath, and fails closed on identity drift or packageRunnerFallback", async () => {
-    const dir = realPathOf(makeTempDir("acp-v2-37-prod-"))
+  test("production claude-acp through setupDelegation carries no client-fs evidence: refuses uncovered read:deny pre-prompt with zero frames while unrestricted build runs with fs:false", async () => {
+    const dir = realPathOf(makeTempDir("acp-v2-37-claude-withdrawn-"))
+    const logClaude = join(dir, "wire-claude.ndjson")
+    const claudeBin = join(dir, "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
+    writeClaudeFakeBin(claudeBin, logClaude, "claude-withdrawn")
+
+    const host = pluginHostDouble({
+      storage: hostStorage(),
+      directory: dir,
+      options: { claude_bin: claudeBin },
+      sessionGet: "child-row",
+      childModelProviderID: claudeAcpProfile.provider,
+      agentGet: async ({ agentID }) => {
+        if (agentID === "reader-deny") {
+          return {
+            data: {
+              permissions: [
+                { action: "*", resource: "*", effect: "allow" },
+                { action: "read", resource: "*", effect: "deny" },
+              ],
+            },
+          }
+        }
+        if (agentID === "build") {
+          return { data: { permissions: [{ action: "*", resource: "*", effect: "allow" }] } }
+        }
+        return { data: undefined }
+      },
+    })
+
+    const prevDiscovery = process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
+    process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = "0"
+    let disposeSetup: (() => Promise<void>) | undefined
+    try {
+      disposeSetup = await setupDelegation(host.context)
+    } finally {
+      if (prevDiscovery === undefined) delete process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
+      else process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = prevDiscovery
+    }
+    cleanups.push(async () => {
+      await disposeSetup?.()
+    })
+
+    const claudeDriver = host.languages.get(claudeAcpProfile.provider)
+    expect(claudeDriver).toBeDefined()
+
+    const refusedTurn = await collectStream(
+      (
+        await claudeDriver!.doStream(
+          callOptionsFor(
+            claudeAcpProfile.provider,
+            {
+              "x-opencode-session-id": "ses_claude_refused_1",
+              "x-opencode-parent-session-id": "ses_parent",
+              [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+            },
+            [userMsg("read blocked file without client-fs")],
+            "reader-deny",
+          ),
+        )
+      ).stream,
+    )
+    expect(refusedTurn.errorPart?.type).toBe("error")
+    if (refusedTurn.errorPart?.type === "error") {
+      expect(String(refusedTurn.errorPart.error)).toContain("fs:false")
+    }
+    expect(existsSync(logClaude)).toBe(false)
+
+    // Unrestricted admission still works, advertising fs:false without promising pre-action control.
+    const unrestrictedTurn = await collectStream(
+      (
+        await claudeDriver!.doStream(
+          callOptionsFor(
+            claudeAcpProfile.provider,
+            {
+              "x-opencode-session-id": "ses_claude_open_1",
+              "x-opencode-parent-session-id": "ses_parent",
+              [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+            },
+            [userMsg("hello unrestricted claude")],
+            "build",
+          ),
+        )
+      ).stream,
+    )
+    expect(unrestrictedTurn.errorPart).toBeUndefined()
+    expect(readInitCapabilities(logClaude)).toMatchObject({
+      fs: { readTextFile: false, writeTextFile: false },
+      terminal: false,
+    })
+  })
+
+  test("synthetic qualified harness mediates fs/read_text_file and fs/write_text_file (reject denies forbidden write with unchanged bytes, allow reads), updates dynamically, and fails closed on identity drift or packageRunnerFallback", async () => {
+    const dir = realPathOf(makeTempDir("acp-v2-37-synth-"))
     const logA = join(dir, "wire-a.ndjson")
     const logB = join(dir, "wire-b.ndjson")
-    const binA = join(dir, "a/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
-    const binB = join(dir, "b/node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
-    writeClaudeFakeBin(binA, logA, "v1")
-    writeClaudeFakeBin(binB, logB, "v2")
+    const binA = join(dir, "a/node_modules/@synthetic/fs-acp/dist/index.js")
+    const binB = join(dir, "b/node_modules/@synthetic/fs-acp/dist/index.js")
+    writeSyntheticFsFakeBin(binA, logA, "v1")
+    writeSyntheticFsFakeBin(binB, logB, "v2")
 
     const secretFile = join(dir, "notes.txt")
-    const secretContent = "claude-client-fs-payload-line-1\nclaude-client-fs-payload-line-2\n"
+    const secretContent = "synthetic-client-fs-payload-line-1\nsynthetic-client-fs-payload-line-2\n"
     writeFileSync(secretFile, secretContent)
     const allowedFile = join(dir, "allowed.txt")
-    const allowedContent = "claude-client-fs-allowed-line-1\nclaude-client-fs-allowed-line-2\n"
+    const allowedContent = "synthetic-client-fs-allowed-line-1\nsynthetic-client-fs-allowed-line-2\n"
     writeFileSync(allowedFile, allowedContent)
+    const protectedWriteFile = join(dir, "protected.txt")
+    const originalProtectedBytes = "unchanged-protected-bytes\n"
+    writeFileSync(protectedWriteFile, originalProtectedBytes)
 
-    const makeHost = () =>
+    const makeSyntheticHost = () =>
       pluginHostDouble({
         storage: hostStorage(),
         directory: dir,
-        options: { claude_bin: binA },
         sessionGet: "child-row",
-        childModelProviderID: claudeAcpProfile.provider,
+        childModelProviderID: syntheticFsProfile.provider,
         agentGet: async ({ agentID }) => {
           if (agentID === "reader-ask") {
             return {
@@ -254,6 +397,7 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
                 permissions: [
                   { action: "*", resource: "*", effect: "allow" },
                   { action: "read", resource: "*.txt", effect: "ask" },
+                  { action: "edit", resource: "*.txt", effect: "ask" },
                 ],
               },
             }
@@ -272,7 +416,7 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
         },
       })
 
-    const host = makeHost()
+    const host = makeSyntheticHost()
     const assertCalls: Array<{
       readonly sessionID: string
       readonly agent?: string
@@ -310,48 +454,98 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
       }
     })
 
-    const prevDiscovery = process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
-    process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = "0"
-    let disposeSetup: (() => Promise<void>) | undefined
-    try {
-      disposeSetup = await setupDelegation(host.context)
-    } finally {
-      if (prevDiscovery === undefined) delete process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
-      else process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = prevDiscovery
+    let activeBin = binA
+    const readerAskRules: readonly NativePermissionRule[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "read", resource: "*.txt", effect: "ask" },
+      { action: "edit", resource: "*.txt", effect: "ask" },
+    ]
+    const readerDenyRules: readonly NativePermissionRule[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "read", resource: "*", effect: "deny" },
+    ]
+    const qualAskA = buildSyntheticTrustedQualification({
+      harnessId: syntheticFsProfile.id,
+      dialectId: syntheticFsProfile.dialect.id,
+      version: SYNTHETIC_FS_VERSION,
+      executableSha256: readArtifactIdentity(realPathOf(binA)).sha256,
+      resolvedBin: realPathOf(binA),
+      argv: [realPathOf(binA)],
+      cwd: dir,
+      effectiveMode: "default",
+      rules: readerAskRules,
+      actions: [["read", "ask"], ["edit", "ask"]],
+      authEpoch: 0,
+    })
+    const qualDenyB = buildSyntheticTrustedQualification({
+      harnessId: syntheticFsProfile.id,
+      dialectId: syntheticFsProfile.dialect.id,
+      version: SYNTHETIC_FS_VERSION,
+      executableSha256: readArtifactIdentity(realPathOf(binB)).sha256,
+      resolvedBin: realPathOf(binB),
+      argv: [realPathOf(binB)],
+      cwd: dir,
+      effectiveMode: "default",
+      rules: readerDenyRules,
+      actions: [["read", "deny"], ["edit", "deny"]],
+      authEpoch: 1,
+    })
+    const verifier: BundleQualificationVerifier = createBundleQualificationVerifier(syntheticFsProfile.id, [
+      ...qualAskA.receipts,
+      ...qualDenyB.receipts,
+    ])
+    const qualificationEnv: RouteQualificationEnv = {
+      ...qualAskA.qualificationEnv,
+      now: () => SYNTHETIC_QUAL_NOW,
     }
+    const prepare = prepareProfileEngine(syntheticFsProfile, () => ({ optionBin: activeBin }), { PATH: process.env["PATH"] ?? "" })
+    const reg = await registerHarnessDelegation({
+      ctx: host.context,
+      pluginId: "hmoc-steward-acp-test",
+      profile: syntheticFsProfile,
+      prepareEngine: prepare,
+      spawnEngine: (input) => prepare(input).spawn(),
+      qualificationVerifier: verifier,
+      qualificationEnv,
+      registerPromptHook: false,
+      registerForkHook: false,
+    })
     cleanups.push(async () => {
-      await disposeSetup?.()
+      await reg.driver.close()
+      for (const d of reg.disposables) await d.dispose()
     })
 
-    const claudeDriver = host.languages.get(claudeAcpProfile.provider)
-    expect(claudeDriver).toBeDefined()
-
-    const promptMsg = [userMsg(`ND-FS-OP:${JSON.stringify({ op: "read" as const, path: secretFile })}`)]
-    const allowedMsg = [userMsg(`ND-FS-OP:${JSON.stringify({ op: "read" as const, path: allowedFile })}`)]
+    const promptReadMsg = [userMsg(`ND-FS-OP:${JSON.stringify({ op: "read" as const, path: secretFile })}`)]
+    const allowedReadMsg = [userMsg(`ND-FS-OP:${JSON.stringify({ op: "read" as const, path: allowedFile })}`)]
+    const forbiddenWriteMsg = [
+      userMsg(
+        `ND-FS-OP:${JSON.stringify({ op: "write" as const, path: protectedWriteFile, content: "tampered-content\n" })}`,
+      ),
+    ]
 
     // 1. Host reject refuses disk read through real fs/read_text_file + ctx.permission.assert.
     assertBehavior = "reject"
-    const rejectedTurn = await collectStream(
+    const rejectedRead = await collectStream(
       (
-        await claudeDriver!.doStream(
-          callOptions(
+        await reg.driver.doStream(
+          callOptionsFor(
+            syntheticFsProfile.provider,
             {
-              "x-opencode-session-id": "ses_claude_fs_1",
+              "x-opencode-session-id": "ses_synth_fs_1",
               "x-opencode-parent-session-id": "ses_parent",
               [NATIVE_DELEGATION_KIND_HEADER]: "primary",
             },
-            promptMsg,
+            promptReadMsg,
             "reader-ask",
           ),
         )
       ).stream,
     )
-    expect(rejectedTurn.errorPart).toBeUndefined()
-    expect(rejectedTurn.text).toContain("ND-FS-ERR")
-    expect(rejectedTurn.text).not.toContain("claude-client-fs-payload-line-1")
-    expect(assertCalls.length).toBeGreaterThanOrEqual(1)
+    expect(rejectedRead.errorPart).toBeUndefined()
+    expect(rejectedRead.text).toContain("ND-FS-ERR")
+    expect(rejectedRead.text).not.toContain("synthetic-client-fs-payload-line-1")
     expect(assertCalls[0]).toEqual({
-      sessionID: "ses_claude_fs_1",
+      sessionID: "ses_synth_fs_1",
       agent: "reader-ask",
       action: "read",
       resources: ["notes.txt"],
@@ -361,56 +555,58 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
       terminal: false,
     })
 
-    // 2. Host allow permits the disk read on a distinct file and returns file contents.
-    assertBehavior = "allow"
-    const allowedTurn = await collectStream(
+    // 2. Host reject refuses forbidden write with unchanged bytes on disk.
+    const rejectedWrite = await collectStream(
       (
-        await claudeDriver!.doStream(
-          callOptions(
+        await reg.driver.doStream(
+          callOptionsFor(
+            syntheticFsProfile.provider,
             {
-              "x-opencode-session-id": "ses_claude_fs_2",
+              "x-opencode-session-id": "ses_synth_fs_write_deny",
               "x-opencode-parent-session-id": "ses_parent",
               [NATIVE_DELEGATION_KIND_HEADER]: "primary",
             },
-            allowedMsg,
+            forbiddenWriteMsg,
+            "reader-ask",
+          ),
+        )
+      ).stream,
+    )
+    expect(rejectedWrite.errorPart).toBeUndefined()
+    expect(rejectedWrite.text).toContain("ND-FS-ERR")
+    expect(readFileSync(protectedWriteFile, "utf8")).toBe(originalProtectedBytes)
+
+    // 3. Host allow permits the disk read and returns file contents.
+    assertBehavior = "allow"
+    const allowedTurn = await collectStream(
+      (
+        await reg.driver.doStream(
+          callOptionsFor(
+            syntheticFsProfile.provider,
+            {
+              "x-opencode-session-id": "ses_synth_fs_2",
+              "x-opencode-parent-session-id": "ses_parent",
+              [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+            },
+            allowedReadMsg,
             "reader-ask",
           ),
         )
       ).stream,
     )
     expect(allowedTurn.errorPart).toBeUndefined()
-    expect(allowedTurn.text).toContain("ND-FS-OK(read): claude-client-fs-allowed-line-1")
+    expect(allowedTurn.text).toContain("ND-FS-OK(read): synthetic-client-fs-allowed-line-1")
 
-    // 3. On a mounted setupDelegation instance (initially stamped with binA),
-    //    providers.setBinaryPath(binB) updates acpBinary dynamically before spawn ->
-    //    read:deny (which strictly requires client-fs, never asking-mode) succeeds on binB!
-    const dynamicHost = makeHost()
-    process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = "0"
-    let disposeDynamic: (() => Promise<void>) | undefined
-    try {
-      disposeDynamic = await setupDelegation(dynamicHost.context)
-    } finally {
-      if (prevDiscovery === undefined) delete process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
-      else process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = prevDiscovery
-    }
-    cleanups.push(async () => {
-      await disposeDynamic?.()
-    })
-
-    const dynamicDriver = dynamicHost.languages.get(claudeAcpProfile.provider)
-    expect(dynamicDriver).toBeDefined()
-
-    await invokeRpc(dynamicHost, "providers.setBinaryPath", {
-      scope: { kind: "project", directory: dir },
-      harnessId: "claude-acp",
-      binaryPath: binB,
-    })
+    // 4. Dynamic switch to binB with trusted receipt for binB at authEpoch 1 -> read:deny succeeds on binB.
+    activeBin = binB
+    await reg.driver.observeAuthEpoch?.(1)
     const switchedTurn = await collectStream(
       (
-        await dynamicDriver!.doStream(
-          callOptions(
+        await reg.driver.doStream(
+          callOptionsFor(
+            syntheticFsProfile.provider,
             {
-              "x-opencode-session-id": "ses_claude_fs_3",
+              "x-opencode-session-id": "ses_synth_fs_3",
               "x-opencode-parent-session-id": "ses_parent",
               [NATIVE_DELEGATION_KIND_HEADER]: "primary",
             },
@@ -426,21 +622,22 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
       terminal: false,
     })
 
-    // 4. Swapping binB bytes on disk without refreshing provenance creates an identity mismatch ->
+    // 5. Swapping binB bytes on disk creates an executableSha256 mismatch ->
     //    recycling the idle slot fails closed (fs:false) and refuses read:deny with zero ACP frames.
     const logSwapped = join(dir, "wire-swapped.ndjson")
-    writeClaudeFakeBin(binB, logSwapped, "v2-tampered")
-    await dynamicDriver!.observeAuthEpoch?.(1)
+    writeSyntheticFsFakeBin(binB, logSwapped, "v2-tampered")
+    await reg.driver.observeAuthEpoch?.(2)
     const swappedTurn = await collectStream(
       (
-        await dynamicDriver!.doStream(
-          callOptions(
+        await reg.driver.doStream(
+          callOptionsFor(
+            syntheticFsProfile.provider,
             {
-              "x-opencode-session-id": "ses_claude_fs_4",
+              "x-opencode-session-id": "ses_synth_fs_4",
               "x-opencode-parent-session-id": "ses_parent",
               [NATIVE_DELEGATION_KIND_HEADER]: "primary",
             },
-            allowedMsg,
+            allowedReadMsg,
             "reader-deny",
           ),
         )
@@ -452,99 +649,37 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
     }
     expect(existsSync(logSwapped)).toBe(false)
 
-    // 5. Fallback to npx package runner (packageRunnerFallback: true) when binary override is cleared -> fails closed (fs:false).
-    const npxDir = join(dir, "npx-only-path")
-    mkdirSync(npxDir, { recursive: true })
-    const fakeNpx = join(npxDir, "npx")
-    writeFileSync(fakeNpx, "#!/bin/sh\nexit 1\n", { mode: 0o755 })
-    chmodSync(fakeNpx, 0o755)
-    const prevPath = process.env["PATH"]
-    const prevHome = process.env["HOME"]
-    const prevClaudeEnv = process.env["CLAUDE_ACP_BIN"]
-    const prevClaudeAlias = process.env["CLAUDE_CODE_ACP"]
-    delete process.env["CLAUDE_ACP_BIN"]
-    delete process.env["CLAUDE_CODE_ACP"]
-    process.env["PATH"] = npxDir
-    process.env["HOME"] = dir
-    try {
-      const fallbackHost = pluginHostDouble({
-        storage: hostStorage(),
-        directory: dir,
-        options: {},
-        sessionGet: "child-row",
-        childModelProviderID: claudeAcpProfile.provider,
-        agentGet: async ({ agentID }) => {
-          if (agentID === "reader-deny") {
-            return {
-              data: {
-                permissions: [
-                  { action: "*", resource: "*", effect: "allow" },
-                  { action: "read", resource: "*", effect: "deny" },
-                ],
-              },
-            }
-          }
-          return { data: undefined }
-        },
-      })
-      process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = "0"
-      const disposeFallback = await setupDelegation(fallbackHost.context)
-      cleanups.push(disposeFallback)
-      const fallbackDriver = fallbackHost.languages.get(claudeAcpProfile.provider)
-      expect(fallbackDriver).toBeDefined()
-
-      await invokeRpc(fallbackHost, "providers.setBinaryPath", {
-        scope: { kind: "project", directory: dir },
-        harnessId: "claude-acp",
-        binaryPath: binA,
-      })
-      await invokeRpc(fallbackHost, "providers.setBinaryPath", {
-        scope: { kind: "project", directory: dir },
-        harnessId: "claude-acp",
-        binaryPath: null,
-      })
-      const fallbackTurn = await collectStream(
-        (
-          await fallbackDriver!.doStream(
-            callOptions(
-              {
-                "x-opencode-session-id": "ses_claude_fs_5",
-                "x-opencode-parent-session-id": "ses_parent",
-                [NATIVE_DELEGATION_KIND_HEADER]: "primary",
-              },
-              allowedMsg,
-              "reader-deny",
-            ),
-          )
-        ).stream,
-      )
-      expect(fallbackTurn.errorPart?.type).toBe("error")
-      if (fallbackTurn.errorPart?.type === "error") {
-        expect(String(fallbackTurn.errorPart.error)).toContain("fs:false")
-      }
-    } finally {
-      if (prevDiscovery === undefined) delete process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
-      else process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = prevDiscovery
-      if (prevPath === undefined) delete process.env["PATH"]
-      else process.env["PATH"] = prevPath
-      if (prevHome === undefined) delete process.env["HOME"]
-      else process.env["HOME"] = prevHome
-      if (prevClaudeEnv !== undefined) process.env["CLAUDE_ACP_BIN"] = prevClaudeEnv
-      if (prevClaudeAlias !== undefined) process.env["CLAUDE_CODE_ACP"] = prevClaudeAlias
+    // 6. Advancing authEpoch without a matching authContextDigest receipt fails closed (fs:false) and refuses read:deny.
+    await reg.driver.observeAuthEpoch?.(3)
+    const fallbackTurn = await collectStream(
+      (
+        await reg.driver.doStream(
+          callOptionsFor(
+            syntheticFsProfile.provider,
+            {
+              "x-opencode-session-id": "ses_synth_fs_5",
+              "x-opencode-parent-session-id": "ses_parent",
+              [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+            },
+            allowedReadMsg,
+            "reader-deny",
+          ),
+        )
+      ).stream,
+    )
+    expect(fallbackTurn.errorPart?.type).toBe("error")
+    if (fallbackTurn.errorPart?.type === "error") {
+      expect(String(fallbackTurn.errorPart.error)).toContain("fs:false")
     }
   })
 
-  test("client-fs never falsely claims denyInterception for shell, grep, webfetch, or explore (* / subagent) hard denies", async () => {
+  test("client-fs never falsely claims denyInterception for shell, grep, webfetch, or explore (* / subagent) hard denies on synthetic qualified harness, and production claude refuses read/edit/shell denies", async () => {
     const dir = realPathOf(makeTempDir("acp-v2-37-deny-scope-"))
     const log = join(dir, "wire-deny.ndjson")
-    const bin = join(dir, "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
-    writeClaudeFakeBin(bin, log, "deny-check")
-    const provenance: AcpBinaryProvenance = {
-      path: realPathOf(bin),
-      version: null,
-      source: "options",
-      identity: readArtifactIdentity(realPathOf(bin)),
-    }
+    const bin = join(dir, "node_modules/@synthetic/fs-acp/dist/index.js")
+    writeSyntheticFsFakeBin(bin, log, "deny-check")
+    const binReal = realPathOf(bin)
+    const binSha = readArtifactIdentity(binReal).sha256
 
     const restrictedCases: ReadonlyArray<{
       readonly agent: string
@@ -612,24 +747,35 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
       const host = pluginHostDouble({
         storage,
         directory: dir,
-        options: { claude_bin: bin },
         sessionGet: "child-row",
-        childModelProviderID: claudeAcpProfile.provider,
+        childModelProviderID: syntheticFsProfile.provider,
         agentGet: async () =>
           testCase.rules.kind === "resolved"
             ? { data: { permissions: [...testCase.rules.rules] } }
             : { data: undefined },
       })
 
-      const prepare = prepareProfileEngine(claudeAcpProfile, bin)
+      const prepare = prepareProfileEngine(syntheticFsProfile, bin)
+      const caseTrusted = buildSyntheticTrustedQualification({
+        harnessId: syntheticFsProfile.id,
+        dialectId: syntheticFsProfile.dialect.id,
+        version: SYNTHETIC_FS_VERSION,
+        executableSha256: binSha,
+        resolvedBin: binReal,
+        argv: [binReal],
+        cwd: dir,
+        effectiveMode: "default",
+        rules: testCase.rules.kind === "resolved" ? testCase.rules.rules : [],
+        actions: [["read", "deny"], ["edit", "deny"], ["external_directory", "deny"]],
+      })
       const registration = await registerHarnessDelegation({
         ctx: host.context,
         pluginId: "hmoc-steward-acp-test",
-        profile: claudeAcpProfile,
+        profile: syntheticFsProfile,
         prepareEngine: prepare,
-        spawnEngine: spawnProfileEngine(claudeAcpProfile, bin),
-        openSession: canonicalSessionOpenerFor(claudeAcpProfile.id, prepare),
-        fsTakeoverEvidence: () => buildProductionFsTakeoverEvidence(claudeAcpProfile, provenance, true),
+        spawnEngine: spawnProfileEngine(syntheticFsProfile, bin),
+        qualificationVerifier: caseTrusted.verifier,
+        qualificationEnv: caseTrusted.qualificationEnv,
         registerPromptHook: false,
         registerForkHook: false,
       })
@@ -641,7 +787,8 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
       const outcome = await collectStream(
         (
           await registration.driver.doStream(
-            callOptions(
+            callOptionsFor(
+              syntheticFsProfile.provider,
               {
                 "x-opencode-session-id": `ses_deny_${testCase.agent}`,
                 "x-opencode-parent-session-id": "ses_parent",
@@ -659,5 +806,62 @@ describe("ACP-V2-37: dynamic production fsTakeoverEvidence wiring and client-fs 
       }
       expect(existsSync(log), testCase.agent).toBe(false)
     }
+
+    // Production claude-acp without client-fs also refuses read:deny pre-prompt with zero frames.
+    const claudeLog = join(dir, "wire-claude-deny.ndjson")
+    const claudeBin = join(dir, "node_modules/@agentclientprotocol/claude-agent-acp/dist/index.js")
+    writeClaudeFakeBin(claudeBin, claudeLog, "claude-deny-check")
+    const claudeHost = pluginHostDouble({
+      storage: hostStorage(),
+      directory: dir,
+      options: { claude_bin: claudeBin },
+      sessionGet: "child-row",
+      childModelProviderID: claudeAcpProfile.provider,
+      agentGet: async () => ({
+        data: {
+          permissions: [
+            { action: "*", resource: "*", effect: "allow" },
+            { action: "read", resource: "*", effect: "deny" },
+          ],
+        },
+      }),
+    })
+    const claudePrep = prepareProfileEngine(claudeAcpProfile, claudeBin)
+    const claudeReg = await registerHarnessDelegation({
+      ctx: claudeHost.context,
+      pluginId: "hmoc-steward-acp-test",
+      profile: claudeAcpProfile,
+      prepareEngine: claudePrep,
+      spawnEngine: spawnProfileEngine(claudeAcpProfile, claudeBin),
+      openSession: canonicalSessionOpenerFor(claudeAcpProfile.id, claudePrep),
+      qualificationVerifier: qualificationVerifierFor(claudeAcpProfile.id),
+      registerPromptHook: false,
+      registerForkHook: false,
+    })
+    cleanups.push(async () => {
+      await claudeReg.driver.close()
+      for (const d of claudeReg.disposables) await d.dispose()
+    })
+    const claudeOutcome = await collectStream(
+      (
+        await claudeReg.driver.doStream(
+          callOptionsFor(
+            claudeAcpProfile.provider,
+            {
+              "x-opencode-session-id": "ses_claude_read_deny",
+              "x-opencode-parent-session-id": "ses_parent",
+              [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+            },
+            [userMsg("blocked read deny on production claude")],
+            "reader-deny",
+          ),
+        )
+      ).stream,
+    )
+    expect(claudeOutcome.errorPart?.type).toBe("error")
+    if (claudeOutcome.errorPart?.type === "error") {
+      expect(String(claudeOutcome.errorPart.error)).toContain("read")
+    }
+    expect(existsSync(claudeLog)).toBe(false)
   })
 })

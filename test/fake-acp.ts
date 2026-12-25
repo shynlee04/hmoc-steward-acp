@@ -2415,6 +2415,10 @@ const onRequest = async (msg: Rpc) => {
       // FAKE_ACP_SILENT_INIT=1 — accept the handshake frame but never answer;
       // exercises the view's 30s spawn deadline.
       if (process.env.FAKE_ACP_SILENT_INIT === "1") return
+      if (process.env.FAKE_ACP_INIT_RESULT_RAW !== undefined) {
+        respond(id, JSON.parse(process.env.FAKE_ACP_INIT_RESULT_RAW) as unknown)
+        return
+      }
       if (process.env.FAKE_ACP_INIT_MALFORMED === "1") {
         // A successful JSON-RPC result with wrong-typed facts — the wire
         // seam must report what arrived as sparse typed data, never crash
@@ -2426,11 +2430,18 @@ const onRequest = async (msg: Rpc) => {
       // delay so a spawn can land past a composition's startup deadline;
       // the `exit` marker makes the late-arriving close observable.
       if (INIT_DELAY_MS > 0) await sleep(INIT_DELAY_MS)
+      const protocolVersionEnv = process.env.FAKE_ACP_INIT_PROTOCOL_VERSION
+      const initProtocolField: Record<string, unknown> =
+        protocolVersionEnv === undefined
+          ? { protocolVersion: 1 }
+          : protocolVersionEnv === "absent"
+            ? {}
+            : { protocolVersion: JSON.parse(protocolVersionEnv) as unknown }
       respond(
         id,
         IS_ANTIGRAVITY
           ? {
-            protocolVersion: 1,
+            ...initProtocolField,
             agentCapabilities: agentCapabilitiesForInit(),
             agentInfo: agentInfoForDialect(),
             // Recorded in the WF-11 initialize frame.
@@ -2442,7 +2453,7 @@ const onRequest = async (msg: Rpc) => {
             ],
           }
           : {
-            protocolVersion: 1,
+            ...initProtocolField,
             agentCapabilities: agentCapabilitiesForInit(),
             agentInfo: agentInfoForDialect(),
             authMethods: [],

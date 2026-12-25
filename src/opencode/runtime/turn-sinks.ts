@@ -1,7 +1,7 @@
 import { mapDelete, mapGet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
-type TurnSinkLease = { readonly turnId: string; readonly signal?: AbortSignal }
+type TurnSinkLease = { readonly turnId: string; readonly generation?: number; readonly signal?: AbortSignal }
 
 export const clearTurnSinks = (
   runtime: ProviderRuntime,

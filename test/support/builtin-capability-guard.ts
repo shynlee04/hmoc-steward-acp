@@ -10,11 +10,13 @@ import {
   devinProfile,
   githubCopilotProfile,
   type ActiveHarnessId,
-  type BuiltinHarnessProfileDeclaration,
-  type HarnessCapabilityDecisions,
-  type HarnessProfile,
-  type HarnessSupplyChainPolicy,
 } from "../../src/harness-profile"
+import type {
+  BuiltinHarnessProfileDeclarationFor,
+  HarnessCapabilityDecisions,
+  HarnessProfile,
+  HarnessSupplyChainPolicy,
+} from "../../src/harness-profile-types"
 
 type AssertTrue<T extends true> = T
 type AssertFalse<T extends false> = T
@@ -73,8 +75,8 @@ type RemainingProfileOptionalKey =
   | "signOutAction"
   | "configAliases"
 
-type SampleDecl = BuiltinHarnessProfileDeclaration<"devin", "defaultRank", "pinnedArchives">
-type CopilotDecl = BuiltinHarnessProfileDeclaration<"github-copilot">
+type SampleDecl = BuiltinHarnessProfileDeclarationFor<"devin", "devin", "defaultRank", "pinnedArchives">
+type CopilotDecl = BuiltinHarnessProfileDeclarationFor<"github-copilot", "github-copilot-acp">
 
 type BuiltinCapabilityTypeProofs = readonly [
   AssertTrue<AssertExact<typeof REGISTERED_PROFILE_BY_ID, ExpectedBuiltinProfileMap>>,
@@ -141,8 +143,10 @@ export interface ExtractedBuiltinDeclaration {
   readonly omittedSupplyChain: readonly string[]
 }
 
-const PROFILE_OWNER_STEM = "src/harness-profile"
-const DECLARATION_TYPE_NAME = "BuiltinHarnessProfileDeclaration"
+export const PROFILE_OWNER_STEM = "src/harness-profile-types"
+const DECLARATION_TYPE_NAME = "BuiltinHarnessProfileDeclarationFor"
+const REGISTRY_REL = "src/harnesses/registry.ts"
+const BUNDLES_REL = "src/harnesses/bundles.ts"
 
 const resolveRelativeStem = (fromRel: string, spec: string): string | undefined =>
   spec.startsWith("./") || spec.startsWith("../")
@@ -216,15 +220,156 @@ const extractLiteralKeyUnion = (node: ts.TypeNode | undefined): readonly string[
   return out
 }
 
+const inspectRegistryAndBundles = (
+  sources: ReadonlyMap<string, string>,
+  expectedIds: readonly string[],
+): {
+  readonly registeredProfileSymbols: ReadonlyMap<string, { readonly stem: string; readonly symbol: string }>
+  readonly violations: string[]
+} => {
+  const violations: string[] = []
+  const registeredProfileSymbols = new Map<string, { readonly stem: string; readonly symbol: string }>()
+
+  const bundlesSrc = sources.get(BUNDLES_REL)
+  if (bundlesSrc !== undefined) {
+    const file = ts.createSourceFile(BUNDLES_REL, bundlesSrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+    let exportsFactory = false
+    for (const stmt of file.statements) {
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
+        const stem = resolveRelativeStem(BUNDLES_REL, stmt.moduleSpecifier.text)
+        if (stem !== undefined && /^src\/harnesses\/[^/]+(?:\/.*)?$/.test(stem)) {
+          violations.push(`vertical-import-in-bundles:${stmt.moduleSpecifier.text}`)
+        }
+      }
+      if (
+        ts.isVariableStatement(stmt) &&
+        stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+      ) {
+        for (const decl of stmt.declarationList.declarations) {
+          if (ts.isIdentifier(decl.name) && decl.name.text === "createHarnessBundleRegistry") {
+            exportsFactory = true
+          }
+        }
+      }
+      if (
+        ts.isFunctionDeclaration(stmt) &&
+        stmt.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) &&
+        stmt.name?.text === "createHarnessBundleRegistry"
+      ) {
+        exportsFactory = true
+      }
+    }
+    if (!exportsFactory) violations.push(`missing-bundle-factory:${BUNDLES_REL}`)
+  } else {
+    violations.push(`missing-bundle-module:${BUNDLES_REL}`)
+  }
+
+  const registrySrc = sources.get(REGISTRY_REL)
+  if (registrySrc === undefined) {
+    violations.push(`missing-registry-module:${REGISTRY_REL}`)
+    return { registeredProfileSymbols, violations }
+  }
+
+  const file = ts.createSourceFile(REGISTRY_REL, registrySrc, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+  const importedFromStem = new Map<string, { readonly stem: string; readonly imported: string }>()
+  let importsBundleFactory = false
+  let callsBundleFactoryWith: string | undefined
+  const bundleArrayIds = new Set<string>()
+  const bundleVarNames: string[] = []
+  const profileMapBindings = new Map<string, string>()
+
+  for (const stmt of file.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
+      const stem = resolveRelativeStem(REGISTRY_REL, stmt.moduleSpecifier.text)
+      const bindings = stmt.importClause?.namedBindings
+      if (stem !== undefined && bindings !== undefined && ts.isNamedImports(bindings)) {
+        for (const el of bindings.elements) {
+          const imported = (el.propertyName ?? el.name).text
+          importedFromStem.set(el.name.text, { stem, imported })
+          if (stem === "src/harnesses/bundles" && imported === "createHarnessBundleRegistry") {
+            importsBundleFactory = true
+          }
+        }
+      }
+      continue
+    }
+    if (!ts.isVariableStatement(stmt)) continue
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) continue
+      const init = unwrapRegistryExpr(decl.initializer)
+      if (decl.name.text === "BUILTIN_BUNDLES" && ts.isArrayLiteralExpression(init)) {
+        for (const el of init.elements) {
+          const inner = unwrapRegistryExpr(el)
+          if (ts.isIdentifier(inner)) bundleVarNames.push(inner.text)
+        }
+      } else if (
+        ts.isCallExpression(init) &&
+        ts.isIdentifier(init.expression) &&
+        init.expression.text === "createHarnessBundleRegistry"
+      ) {
+        const arg = init.arguments[0]
+        if (arg !== undefined) {
+          const innerArg = unwrapRegistryExpr(arg)
+          if (ts.isIdentifier(innerArg)) callsBundleFactoryWith = innerArg.text
+          else if (ts.isArrayLiteralExpression(innerArg)) {
+            callsBundleFactoryWith = "<inline>"
+            for (const el of innerArg.elements) {
+              const item = unwrapRegistryExpr(el)
+              if (ts.isIdentifier(item)) bundleVarNames.push(item.text)
+            }
+          }
+        }
+      } else if (decl.name.text === "REGISTERED_PROFILE_BY_ID" && ts.isObjectLiteralExpression(init)) {
+        for (const prop of init.properties) {
+          if (!ts.isPropertyAssignment(prop)) continue
+          const key = propertyKeyText(prop.name)
+          const value = unwrapRegistryExpr(prop.initializer)
+          if (key !== undefined && ts.isIdentifier(value)) profileMapBindings.set(key, value.text)
+        }
+      }
+    }
+  }
+
+  if (!importsBundleFactory || callsBundleFactoryWith === undefined) {
+    violations.push(`missing-bundle-validation:${REGISTRY_REL}`)
+  }
+
+  for (const varName of bundleVarNames) {
+    const origin = importedFromStem.get(varName)
+    if (origin !== undefined && /^src\/harnesses\/[^/]+$/.test(origin.stem)) {
+      const folderId = origin.stem.slice("src/harnesses/".length)
+      bundleArrayIds.add(folderId)
+    }
+  }
+
+  for (const id of expectedIds) {
+    if (!bundleArrayIds.has(id)) {
+      violations.push(`missing-bundle-registration:${id}`)
+    }
+    const localSym = profileMapBindings.get(id)
+    if (localSym === undefined) {
+      violations.push(`missing-registry-entry:${id}`)
+      continue
+    }
+    const origin = importedFromStem.get(localSym)
+    if (origin !== undefined) {
+      registeredProfileSymbols.set(id, { stem: origin.stem, symbol: origin.imported })
+    } else {
+      registeredProfileSymbols.set(id, { stem: `src/harnesses/${id}`, symbol: localSym })
+    }
+  }
+
+  return { registeredProfileSymbols, violations }
+}
+
 export const inspectBuiltinCapabilityDeclarations = (
   sources: ReadonlyMap<string, string>,
   expectedIds: readonly string[],
 ): { readonly declarations: ReadonlyMap<string, ExtractedBuiltinDeclaration>; readonly violations: string[] } => {
-  const exportedDecls = new Map<string, { readonly rel: string; readonly init: ts.Expression }>()
-  const registeredById = new Map<string, string>()
+  const exportedDeclsByFile = new Map<string, Map<string, ts.Expression>>()
   const canonicalImportFiles = new Set<string>()
   const shadowedFiles = new Set<string>()
-  const violations: string[] = []
+  const { registeredProfileSymbols, violations } = inspectRegistryAndBundles(sources, expectedIds)
 
   for (const [rel, source] of sources) {
     const file = ts.createSourceFile(rel, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
@@ -248,6 +393,7 @@ export const inspectBuiltinCapabilityDeclarations = (
     }
     scanShadows(file)
 
+    const decls = new Map<string, ts.Expression>()
     for (const stmt of file.statements) {
       if (ts.isImportDeclaration(stmt) && ts.isStringLiteralLike(stmt.moduleSpecifier)) {
         const bindings = stmt.importClause?.namedBindings
@@ -276,41 +422,29 @@ export const inspectBuiltinCapabilityDeclarations = (
       }
       for (const decl of stmt.declarationList.declarations) {
         if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) continue
-        exportedDecls.set(decl.name.text, { rel, init: decl.initializer })
-        if (decl.name.text === "REGISTERED_PROFILE_BY_ID") {
-          const obj = unwrapRegistryExpr(decl.initializer)
-          if (ts.isObjectLiteralExpression(obj)) {
-            for (const prop of obj.properties) {
-              if (!ts.isPropertyAssignment(prop)) continue
-              const key = propertyKeyText(prop.name)
-              const value = unwrapRegistryExpr(prop.initializer)
-              if (key !== undefined && ts.isIdentifier(value)) registeredById.set(key, value.text)
-            }
-          }
-        }
+        decls.set(decl.name.text, decl.initializer)
       }
     }
+    exportedDeclsByFile.set(rel, decls)
   }
 
   for (const rel of [...shadowedFiles].sort()) violations.push(`shadowed-declaration-type:${rel}`)
 
   const declarations = new Map<string, ExtractedBuiltinDeclaration>()
   for (const id of expectedIds) {
-    const symbol = registeredById.get(id)
-    if (symbol === undefined) {
-      violations.push(`missing-registry-entry:${id}`)
+    const binding = registeredProfileSymbols.get(id)
+    if (binding === undefined) continue
+    const profileRel = `${binding.stem}/profile.ts`
+    const initRaw = exportedDeclsByFile.get(profileRel)?.get(binding.symbol)
+    if (initRaw === undefined) {
+      violations.push(`missing-declaration:${id}:${binding.symbol}`)
       continue
     }
-    const entry = exportedDecls.get(symbol)
-    if (entry === undefined) {
-      violations.push(`missing-declaration:${id}:${symbol}`)
+    if (!canonicalImportFiles.has(profileRel)) {
+      violations.push(`missing-canonical-declaration-import:${profileRel}`)
       continue
     }
-    if (entry.rel !== `${PROFILE_OWNER_STEM}.ts` && !canonicalImportFiles.has(entry.rel)) {
-      violations.push(`missing-canonical-declaration-import:${entry.rel}`)
-      continue
-    }
-    const init = unwrapParensOnly(entry.init)
+    const init = unwrapParensOnly(initRaw)
     if (!ts.isSatisfiesExpression(init)) {
       violations.push(`missing-satisfies:${id}`)
       continue
@@ -335,12 +469,12 @@ export const inspectBuiltinCapabilityDeclarations = (
       violations.push(`id-mismatch:${id}`)
       continue
     }
-    const omittedCapabilities = extractLiteralKeyUnion(args[1])
+    const omittedCapabilities = extractLiteralKeyUnion(args[2])
     if (omittedCapabilities === null) {
       violations.push(`non-literal-omission:${id}:capabilities`)
       continue
     }
-    const omittedSupplyChain = extractLiteralKeyUnion(args[2])
+    const omittedSupplyChain = extractLiteralKeyUnion(args[3])
     if (omittedSupplyChain === null) {
       violations.push(`non-literal-omission:${id}:supplyChain`)
       continue

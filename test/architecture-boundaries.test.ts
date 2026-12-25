@@ -192,7 +192,6 @@ const PUBLIC_CONTRACT_ALLOWLIST = new Set<string>([
   "src/core/conflict-diagnostics.mjs#buildCompatConflictIssueUrl",
   "src/core/conflict-diagnostics.mjs#buildRedactedDiagnosticsReport",
   "src/core/conflict-diagnostics.mjs#formatRedactedDiagnosticsMarkdown",
-  "src/core/harness-contract.ts#HarnessContractError",
   "src/core/harness-permission-config.ts#isRejectedAskingMode",
   "src/core/permission-anchors.ts#STOCK_DEFAULT_HOST_ENV_TRIPLET",
   "src/core/permission-anchors.ts#isStockDefaultHostEnvRule",
@@ -215,10 +214,6 @@ const PUBLIC_CONTRACT_ALLOWLIST = new Set<string>([
   "src/cross-os-platform.mjs#verifyArchiveSha256",
   "src/delegation/context-replay.ts#sanitizeContextReplay",
   "src/delegation/native-registration.ts#bridgeContinuationIdentity",
-  "src/harness-antigravity.ts#ANTIGRAVITY_REGISTRY",
-  "src/harness-antigravity.ts#antigravityManagedRoot",
-  "src/harness-antigravity.ts#antigravityPlatform",
-  "src/harness-antigravity.ts#resolveAntigravityBinaryName",
   "src/harnesses/antigravity/child-disk.ts#MAX_TRANSCRIPT_CHUNK_BYTES",
   "src/harnesses/v1-session.ts#createV1CanonicalClient",
   "src/host-compatibility.ts#REQUIRED_SERVER_CONTRACTS",
@@ -319,8 +314,8 @@ const FROZEN_DEAD_EXPORT_PUBLIC_ALLOWLIST_PIN = {
 } as const
 
 const FROZEN_PUBLIC_CONTRACT_ALLOWLIST_PIN = {
-  count: 62,
-  sha256: "7feecbcb2382e8857451cdf7cbe66ca5433e1544415f0cdc2bc168b7a339b73a",
+  count: 57,
+  sha256: "8066b17a1102cd8aa52d4323bfc8de15d13f74812c6784def5736eaef1b78c1f",
 } as const
 
 const FROZEN_LEGACY_BUILD_COMPAT_ALLOWLIST_PIN = {
@@ -625,6 +620,13 @@ describe("CS-REF-02 / CS-ARCH-02 dead and test-only value export guard", () => {
     const unallowlistedDead = findDeadValueExports(prodFiles, allTargets)
     expect(staleAllowlistEntries(unallowlistedDead, activeAllowlist)).toEqual([])
     expect(findDeadValueExports(prodFiles, allTargets, activeAllowlist)).toEqual([])
+
+    const verticalDetectAndProjection = [
+      "src/harness-descriptors.mjs",
+      ...[...prodFiles.keys()].filter((rel) => /^src\/harnesses\/[^/]+\/detect\.mjs$/.test(rel)).sort(),
+    ]
+    expect(verticalDetectAndProjection).toHaveLength(6)
+    expect(findDeadValueExports(prodFiles, verticalDetectAndProjection)).toEqual([])
   })
 
   test("frozen identity pins reject additions, equal-count substitutions, and un-narrowed removals while sorted exact and narrowed pins pass", () => {

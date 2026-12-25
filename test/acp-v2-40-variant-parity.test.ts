@@ -72,6 +72,22 @@ const writeFakeWrapper = (dir: string, name: string, env: Record<string, string>
   return bin
 }
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+
+interface CapturedNotification {
+  readonly method: string
+  readonly params: unknown
+}
+
+const copilotEventParamsOf = (
+  notifications: readonly CapturedNotification[],
+): ReadonlyArray<Readonly<Record<string, unknown>>> =>
+  notifications.flatMap((entry) => {
+    if (entry.method !== "github.com/copilot/sessionEvent" || !isRecord(entry.params)) return []
+    return [entry.params]
+  })
+
 const ioWithRead = (files: Record<string, FakeFile>): PlatformIo => {
   const base = fakeIo(files)
   return {
@@ -145,6 +161,7 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
 
     const runVariant = async (variant: "cli" | "language-server", bin: string) => {
       const observations: WireObservation[] = []
+      const notifications: CapturedNotification[] = []
       const prep = prepareProfileEngine(
         githubCopilotProfile,
         () => ({ optionBin: bin, runtimeVariant: variant }),
@@ -158,6 +175,9 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, subagents: true },
         events: {
           onObservation: (obs) => observations.push(obs),
+          onNotification: (method, params) => {
+            notifications.push({ method, params })
+          },
         },
       })
       try {
@@ -173,6 +193,7 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
           agentInfo: session.capabilities?.initialized?.agentInfo,
           configOptions: created.configOptions ?? [],
           observations,
+          notifications,
         }
       } finally {
         await session.close()
@@ -200,34 +221,28 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
     expect(cliResult.configOptions.some((opt) => opt.configId === "allow_all")).toBe(true)
     expect(lsResult.configOptions.some((opt) => opt.configId === "allow_all")).toBe(false)
 
-    const cliToolStart = cliResult.observations.find(
-      (obs) => obs.type === "copilotEvent" && obs.event.eventType === "tool.execution_start",
-    )
-    const lsToolStart = lsResult.observations.find(
-      (obs) => obs.type === "copilotEvent" && obs.event.eventType === "tool.execution_start",
-    )
-    expect(cliToolStart?.type === "copilotEvent" ? cliToolStart.event : undefined).toMatchObject({
+    expect(cliResult.observations).toEqual([])
+    expect(lsResult.observations).toEqual([])
+    const cliCopilotEvents = copilotEventParamsOf(cliResult.notifications)
+    const lsCopilotEvents = copilotEventParamsOf(lsResult.notifications)
+    const cliToolStart = cliCopilotEvents.find((event) => event.type === "tool.execution_start")
+    const lsToolStart = lsCopilotEvents.find((event) => event.type === "tool.execution_start")
+    expect(isRecord(cliToolStart?.data) ? cliToolStart.data : undefined).toMatchObject({
       toolName: "bash",
       executionMode: "cli",
       model: "gpt-5.4",
     })
-    expect(lsToolStart?.type === "copilotEvent" ? lsToolStart.event : undefined).toMatchObject({
+    expect(isRecord(lsToolStart?.data) ? lsToolStart.data : undefined).toMatchObject({
       toolName: "powershell",
       executionMode: "language-server",
       model: "gpt-4.1-copilot-ls",
     })
-    expect(
-      cliResult.observations.some((obs) => obs.type === "copilotEvent" && obs.event.eventType === "assistant.message_delta"),
-    ).toBe(false)
-    expect(
-      lsResult.observations.some(
-        (obs) =>
-          obs.type === "copilotEvent" &&
-          obs.event.eventType === "assistant.message_delta" &&
-          obs.event.executionMode === "language-server" &&
-          obs.event.delta === "ls subagent note",
-      ),
-    ).toBe(true)
+    expect(cliCopilotEvents.some((event) => event.type === "assistant.message_delta")).toBe(false)
+    const lsDelta = lsCopilotEvents.find((event) => event.type === "assistant.message_delta")
+    expect(isRecord(lsDelta?.data) ? lsDelta.data : undefined).toMatchObject({
+      executionMode: "language-server",
+      deltaContent: "ls subagent note",
+    })
   }, 20_000)
 
   test("antigravity: agy-cli vs agy-par diverge behaviorally on --gemini-dir rejection, GEMINI_HOME isolation, agentInfo, and catalog", async () => {
@@ -266,14 +281,14 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
       harnessId: "antigravity",
       accountDir: cliDir,
       mountLayout: antigravityProfile.accountIsolation?.mountLayout,
-      runningAgyBinaryKind: "agy-cli",
+      runningBinaryVariant: "agy-cli",
       platform: "darwin",
     })
     const parMount = resolveIsolatedAccountMount({
       harnessId: "antigravity",
       accountDir: parDir,
       mountLayout: antigravityProfile.accountIsolation?.mountLayout,
-      runningAgyBinaryKind: "agy-par",
+      runningBinaryVariant: "agy-par",
       platform: "darwin",
     })
     if (!cliMount.ok) throw new Error(cliMount.reason)

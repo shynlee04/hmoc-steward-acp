@@ -268,22 +268,28 @@ const textDeltas = (parts: readonly LanguageModelV3StreamPart[]): string[] => {
   return deltas
 }
 
-const replayFile = (foreignSessionID: string, updates: readonly Record<string, unknown>[]): string => {
+const replayFile = (foreignSessionID: string, updates: readonly Record<string, unknown>[], attempts = 1): string => {
   const path = join(newDir(), "replay.ndjson")
-  const lines: Record<string, unknown>[] = [
-    { direction: "send", msg: { jsonrpc: "2.0", id: 1, method: "session/load", params: { sessionId: foreignSessionID, cwd: process.cwd(), mcpServers: [] } } },
-    ...updates.map((update) => ({
-      direction: "receive",
-      msg: { jsonrpc: "2.0", method: "session/update", params: { sessionId: foreignSessionID, update } },
-    })),
-    {
-      direction: "receive",
-      msg: {
-        jsonrpc: "2.0",
-        id: 1,
-        result: { modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits", name: "Accept Edits" }] } },
+  const loadRounds: Record<string, unknown>[] = []
+  for (let id = 1; id <= attempts; id += 1) {
+    loadRounds.push(
+      { direction: "send", msg: { jsonrpc: "2.0", id, method: "session/load", params: { sessionId: foreignSessionID, cwd: process.cwd(), mcpServers: [] } } },
+      ...updates.map((update) => ({
+        direction: "receive",
+        msg: { jsonrpc: "2.0", method: "session/update", params: { sessionId: foreignSessionID, update } },
+      })),
+      {
+        direction: "receive",
+        msg: {
+          jsonrpc: "2.0",
+          id,
+          result: { modes: { currentModeId: "accept-edits", availableModes: [{ id: "accept-edits", name: "Accept Edits" }] } },
+        },
       },
-    },
+    )
+  }
+  const lines: Record<string, unknown>[] = [
+    ...loadRounds,
     // A healed recovery still continues on the same trajectory: the fake
     // serves every method from rounds once a replay fixture is active, so the
     // continuation prompt needs its own round or the repaired turn would look
@@ -333,7 +339,7 @@ afterEach(async () => {
 })
 
 describe("session continuity: recovery of a lost settlement", () => {
-  test("accepted + assistant tail heals and the next prompt continues the SAME foreign session", async () => {
+  test("accepted + assistant tail stays accepted and pauses visibly on initial and repeated recovery (ADR-008 Decision 28)", async () => {
     const log = logPath()
     const store = memoryStore()
     const journal: Record<string, unknown>[] = []
@@ -342,33 +348,28 @@ describe("session continuity: recovery of a lost settlement", () => {
     const driver = makeDriver(store, {
       log,
       journal: (entry) => journal.push(entry),
-      env: { FAKE_ACP_REPLAY: replayFile(DEVIN_FOREIGN, [echo("delivered turn"), assistantChunk("earlier answer")]) },
+      env: { FAKE_ACP_REPLAY: replayFile(DEVIN_FOREIGN, [echo("delivered turn"), assistantChunk("earlier answer")], 2) },
     })
 
     const prompt = [userMsg("delivered turn"), userMsg("new work")]
-    const parts = await collect((await driver.doStream(callOptions(sim, "devin", prompt, { ids: ["msg_delivered", "msg_new"] }))).stream)
-
-    expect(partTypes(parts).at(-1)).toBe("finish")
-    expect(sentMethods(log)).toEqual(["initialize", "session/load", "session/prompt"])
-    expect(sentParams(log, "session/load")[0]?.["sessionId"]).toBe(DEVIN_FOREIGN)
-    expect(sentParams(log, "session/prompt")[0]?.["sessionId"]).toBe(DEVIN_FOREIGN)
-    expect(deliveryTexts(log)).toEqual(["new work"])
-    expect(persistedRows(store, `bindings/${CHILD}`)).toContainEqual(
-      expect.objectContaining({
-        phase: "acknowledged",
-        turn: 1,
-        foreignAck: { turn: 1, stopReason: "recovered" },
-        recoveredAt: expect.any(String),
-      }),
-    )
-    expect(bindingAt(store)).toMatchObject({ phase: "acknowledged", turn: 2, foreignAck: { turn: 2, stopReason: "end_turn" } })
-    expect(journal).toContainEqual(
-      expect.objectContaining({ event: "reconcile", outcome: "recovered", evidence: "assistant-tail", turn: 1 }),
-    )
-    expect(textDeltas(parts)).toContain("[recovered] turn 1 settled from the foreign trajectory (assistant answer replayed)")
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const parts = await collect((await driver.doStream(callOptions(sim, "devin", prompt, { ids: ["msg_delivered", "msg_new"] }))).stream)
+      expect(partTypes(parts)).toEqual(["stream-start", "error"])
+      expect(errorText(parts)).toContain("ambiguous and paused")
+      expect(errorText(parts)).toContain('phase: "accepted"')
+      expect(bindingAt(store)).toMatchObject({ phase: "accepted", turn: 1, foreignAck: null })
+      expect(bindingAt(store)).not.toHaveProperty("recoveredAt")
+    }
+    expect(sentMethods(log)).toEqual(["initialize", "session/load", "session/load"])
+    expect(sentParams(log, "session/load").map((p) => p["sessionId"])).toEqual([DEVIN_FOREIGN, DEVIN_FOREIGN])
+    expect(sentParams(log, "session/prompt")).toEqual([])
+    expect(journal.filter((entry) => entry["event"] === "reconcile")).toEqual([
+      expect.objectContaining({ event: "reconcile", outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 1 }),
+      expect.objectContaining({ event: "reconcile", outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 1 }),
+    ])
   })
 
-  test("accepted + empty tail heals — a turn that produced nothing cannot block the session", async () => {
+  test("accepted + empty tail stays accepted and pauses visibly on initial and repeated recovery (ADR-008 Decision 28)", async () => {
     const log = logPath()
     const store = memoryStore()
     const journal: Record<string, unknown>[] = []
@@ -377,27 +378,24 @@ describe("session continuity: recovery of a lost settlement", () => {
     const driver = makeDriver(store, {
       log,
       journal: (entry) => journal.push(entry),
-      env: { FAKE_ACP_REPLAY: replayFile(DEVIN_FOREIGN, [echo("delivered turn")]) },
+      env: { FAKE_ACP_REPLAY: replayFile(DEVIN_FOREIGN, [echo("delivered turn")], 2) },
     })
 
     const prompt = [userMsg("delivered turn"), userMsg("new work")]
-    const parts = await collect((await driver.doStream(callOptions(sim, "devin", prompt, { ids: ["msg_delivered", "msg_new"] }))).stream)
-
-    expect(partTypes(parts).at(-1)).toBe("finish")
-    expect(sentMethods(log)).toEqual(["initialize", "session/load", "session/prompt"])
-    expect(deliveryTexts(log)).toEqual(["new work"])
-    expect(persistedRows(store, `bindings/${CHILD}`)).toContainEqual(
-      expect.objectContaining({
-        phase: "acknowledged",
-        turn: 1,
-        foreignAck: { turn: 1, stopReason: "recovered" },
-        recoveredAt: expect.any(String),
-      }),
-    )
-    expect(journal).toContainEqual(
-      expect.objectContaining({ event: "reconcile", outcome: "recovered", evidence: "empty-tail" }),
-    )
-    expect(textDeltas(parts)).toContain("[recovered] turn 1 settled from the foreign trajectory (no answer recorded)")
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const parts = await collect((await driver.doStream(callOptions(sim, "devin", prompt, { ids: ["msg_delivered", "msg_new"] }))).stream)
+      expect(partTypes(parts)).toEqual(["stream-start", "error"])
+      expect(errorText(parts)).toContain("ambiguous and paused")
+      expect(errorText(parts)).toContain('phase: "accepted"')
+      expect(bindingAt(store)).toMatchObject({ phase: "accepted", turn: 1, foreignAck: null })
+      expect(bindingAt(store)).not.toHaveProperty("recoveredAt")
+    }
+    expect(sentMethods(log)).toEqual(["initialize", "session/load", "session/load"])
+    expect(sentParams(log, "session/prompt")).toEqual([])
+    expect(journal.filter((entry) => entry["event"] === "reconcile")).toEqual([
+      expect.objectContaining({ event: "reconcile", outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 1 }),
+      expect.objectContaining({ event: "reconcile", outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 1 }),
+    ])
   })
 
   test("tail-mismatch still pauses with its named reason and does not advance the binding", async () => {
@@ -824,7 +822,7 @@ describe("session continuity: harness switch", () => {
     }
   })
 
-  test("both notes are visible as plain text and carry no nonce or foreign answer text", async () => {
+  test("recovery pause and switch note carry no nonce or foreign answer text", async () => {
     const recoverLog = logPath()
     const recoverStore = memoryStore()
     seedAccepted(recoverStore, "delivered turn", ["msg_delivered"])
@@ -833,22 +831,19 @@ describe("session continuity: harness switch", () => {
       log: recoverLog,
       env: { FAKE_ACP_REPLAY: replayFile(DEVIN_FOREIGN, [echo("delivered turn"), assistantChunk("prior answer")]) },
     })
-    const recovered = textDeltas(
-      await collect(
-        (await recoverDriver.doStream(
-          callOptions(recoverSim, "devin", [userMsg("delivered turn"), userMsg("new work")], {
-            ids: ["msg_delivered", "msg_new"],
-          }),
-        )).stream,
-      ),
-    ).filter((delta) => delta.startsWith("[recovered]"))
-
-    expect(recovered).toEqual(["[recovered] turn 1 settled from the foreign trajectory (assistant answer replayed)"])
-    for (const delta of recovered) {
-      expect(delta).not.toContain("prior answer")
-      expect(delta).not.toContain("delivered turn")
-      expect(delta).not.toContain("msg_")
-    }
+    const recoverParts = await collect(
+      (await recoverDriver.doStream(
+        callOptions(recoverSim, "devin", [userMsg("delivered turn"), userMsg("new work")], {
+          ids: ["msg_delivered", "msg_new"],
+        }),
+      )).stream,
+    )
+    expect(partTypes(recoverParts)).toEqual(["stream-start", "error"])
+    const pauseMsg = errorText(recoverParts)
+    expect(pauseMsg).toContain("ambiguous and paused")
+    expect(pauseMsg).not.toContain("prior answer")
+    expect(pauseMsg).not.toContain("delivered turn")
+    expect(pauseMsg).not.toContain("msg_")
 
     const switchLog = logPath()
     const switchStore = memoryStore()

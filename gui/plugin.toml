@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "hmoc-steward-acp"
 name = "ACP Harnesses"
-version = "0.9.0"
+version = "0.9.1"
 contract = "1.22"
 entry = "init.ts"
 capabilities = ["server-rpc"]

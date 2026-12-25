@@ -1,56 +1,124 @@
 import { decodeConfigOptionsResponse } from "./acp-session-catalog"
 import {
-  asRecord,
-  asString,
-  type AcpEvents,
-  type AvailableCommand,
-  type ConfigOption,
-  type ElicitationRequestParams,
-  type PermissionOption,
-  type PermissionRequestParams,
-  type SessionUpdate,
-  type ToolCallFact,
+  asRecord, asString, type AcpEvents, type AcpToolOwnerInput, type AcpToolOwnerResolution,
+  type AvailableCommand, type ConfigOption, type ElicitationRequestParams, type PermissionOption,
+  type PermissionRequestParams, type SessionUpdate, type ToolCallFact,
 } from "./acp-types"
-import {
-  acpJsonRecord,
-  extractCallbackError,
-  isReservedAcpProperty,
-  parseReadTextFileParams,
-  parseWriteTextFileParams,
-} from "./acp-frames"
-import type { WireDialect } from "./wire-dialect"
+import { acpJsonRecord, extractCallbackError, isReservedAcpProperty, parseReadTextFileParams, parseWriteTextFileParams } from "./acp-frames"
+import type { UpdateMeta, WireDialect } from "./wire-dialect-core"
+
+export type ToolCallFactStore = Map<string, Map<string, Map<string, ToolCallFact>>>
 
 export interface AcpInboundRequestContext {
   readonly autoApprove: boolean
   readonly dialect: WireDialect
   readonly events?: AcpEvents
   readonly fsCapabilities: { readonly readTextFile: boolean; readonly writeTextFile: boolean }
-  readonly toolCallFacts: ReadonlyMap<string, ReadonlyMap<string, ToolCallFact>>
+  readonly toolCallFacts: ReadonlyMap<string, ReadonlyMap<string, ReadonlyMap<string, ToolCallFact>>>
   readonly respond: (id: number | string, result: unknown) => void
   readonly respondError: (id: number | string, code: number, message: string, data?: unknown) => void
 }
 
 const TYPED_SESSION_UPDATE_KEYS: ReadonlySet<string> = new Set([
-  "sessionUpdate",
-  "content",
-  "availableCommands",
-  "toolCallId",
-  "title",
-  "status",
-  "kind",
-  "rawInput",
-  "rawOutput",
-  "locations",
-  "entries",
-  "currentModeId",
-  "configOptions",
-  "compactionId",
-  "summary",
-  "error",
+  "sessionUpdate", "content", "availableCommands", "toolCallId", "title", "status", "kind",
+  "rawInput", "rawOutput", "locations", "entries", "currentModeId", "configOptions",
+  "compactionId", "summary", "error",
 ])
 
 const nonBlankField = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim() !== "" ? value : undefined
+
+const resolveFactOwner = (
+  events: AcpEvents | undefined,
+  input: AcpToolOwnerInput,
+): AcpToolOwnerResolution => {
+  if (events?.resolveToolOwner !== undefined) return events.resolveToolOwner(input)
+  const sub = nonBlankField(input.subagentParent)
+  return { kind: "owner", ownerKey: JSON.stringify([input.sessionId, sub ?? null]) }
+}
+
+const deleteOwnerPartition = (store: ToolCallFactStore, sessionId: string, ownerKey: string): void => {
+  const byOwner = store.get(sessionId)
+  if (byOwner === undefined) return
+  byOwner.delete(ownerKey)
+  if (byOwner.size === 0) store.delete(sessionId)
+}
+
+export const observeToolCallFact = (
+  store: ToolCallFactStore,
+  sessionId: string,
+  update: SessionUpdate,
+  updateMeta: UpdateMeta,
+  events: AcpEvents | undefined,
+): void => {
+  if (update.toolCallId === undefined) return
+  const resolved = resolveFactOwner(events, {
+    sessionId,
+    toolCallId: update.toolCallId,
+    ...(updateMeta.subagentParent === undefined ? {} : { subagentParent: updateMeta.subagentParent }),
+    ...(updateMeta.subagentSessionId === undefined ? {} : { subagentSessionId: updateMeta.subagentSessionId }),
+    meta: Reflect.get(update, "_meta"),
+  })
+  if (resolved.kind !== "owner") return
+  const status = update.status
+  if (status === "completed" || status === "failed" || status === "cancelled") {
+    const facts = store.get(sessionId)?.get(resolved.ownerKey)
+    if (facts === undefined) return
+    facts.delete(update.toolCallId)
+    if (facts.size === 0) deleteOwnerPartition(store, sessionId, resolved.ownerKey)
+    return
+  }
+  let byOwner = store.get(sessionId)
+  if (byOwner === undefined) store.set(sessionId, byOwner = new Map())
+  let facts = byOwner.get(resolved.ownerKey)
+  if (facts === undefined) byOwner.set(resolved.ownerKey, facts = new Map())
+  const prior = facts.get(update.toolCallId)
+  if (prior === undefined && facts.size >= 512) {
+    const oldestKey = facts.keys().next().value
+    if (oldestKey !== undefined) facts.delete(oldestKey)
+  }
+  const rawContent: unknown = Reflect.get(update, "content")
+  const nextTitle = nonBlankField(update.title)
+  const nextKind = nonBlankField(update.kind)
+  const nextRawInput = update.rawInput !== undefined && update.rawInput !== null ? update.rawInput : undefined
+  const nextLocations = update.locations !== undefined && update.locations !== null ? update.locations : undefined
+  facts.set(update.toolCallId, {
+    ...(prior ?? {}),
+    ...(nextTitle === undefined ? {} : { title: nextTitle }),
+    ...(nextKind === undefined ? {} : { kind: nextKind }),
+    ...(nextRawInput === undefined ? {} : { rawInput: nextRawInput }),
+    ...(nextLocations === undefined ? {} : { locations: nextLocations }),
+    ...(Array.isArray(rawContent) || rawContent === null ? { content: rawContent } : {}),
+  })
+}
+
+export const clearRootToolCallFacts = (store: ToolCallFactStore, sessionId: string, events: AcpEvents | undefined): void => {
+  const resolved = resolveFactOwner(events, { sessionId })
+  if (resolved.kind === "owner") deleteOwnerPartition(store, sessionId, resolved.ownerKey)
+}
+
+export const clearCompletedSubagentFacts = (
+  store: ToolCallFactStore,
+  sessionId: string,
+  updateMeta: UpdateMeta,
+  events: AcpEvents | undefined,
+): void => {
+  const agentId = updateMeta.subagentCompleted?.agentId ?? updateMeta.subagentId
+  const subagentSessionId = updateMeta.subagentSessionId
+  let ownedCrossSession = false
+  if (agentId !== undefined || (subagentSessionId !== undefined && subagentSessionId !== sessionId)) {
+    const resolved = resolveFactOwner(events, {
+      sessionId,
+      ...(agentId === undefined ? {} : { subagentParent: agentId }),
+      ...(subagentSessionId === undefined ? {} : { subagentSessionId }),
+    })
+    if (resolved.kind === "owner") {
+      deleteOwnerPartition(store, sessionId, resolved.ownerKey)
+      ownedCrossSession = events?.resolveToolOwner !== undefined && subagentSessionId !== undefined && subagentSessionId !== sessionId
+    }
+  }
+  if (ownedCrossSession && subagentSessionId !== undefined) store.delete(subagentSessionId)
+}
 
 const decodeLocations = (
   raw: unknown,
@@ -200,17 +268,9 @@ const decodePermissionToolCall = (raw: unknown): PermissionRequestParams["toolCa
   }
 }
 
-// MH-49 (REQ-HARN-29): the transport boundary only carries a standard v1
-// outcome. Whatever a producer returns — consumer callback or the local
-// auto-answer — a `selected` verdict must name an optionId the card actually
-// offered and `cancelled` is the only other kind reaching this seam (the
-// ND-43 `error` sentinel is intercepted upstream and answered -32603);
-// anything else fails closed to cancelled rather than riding a malformed
-// object onto the wire.
 const wirePermissionOutcome = (produced: unknown, offered: readonly PermissionOption[]): Record<string, unknown> => {
   const record = asRecord(produced)
-  if (record === undefined) return { outcome: "cancelled" }
-  if (record.outcome === "cancelled") return { outcome: "cancelled" }
+  if (record === undefined || record.outcome === "cancelled") return { outcome: "cancelled" }
   if (record.outcome === "selected") {
     const optionId = nonBlankField(record.optionId)
     if (optionId !== undefined && offered.some((o) => (nonBlankField(o.optionId) ?? nonBlankField(o.id)) === optionId)) {
@@ -268,10 +328,22 @@ const handlePermissionRequest = async (
       options,
       requestId: id,
     }
+    const permMeta = ctx.dialect.updateMeta?.({ _meta: request.toolCall?._meta })
+    const resolvedOwner = resolveFactOwner(ctx.events, {
+      sessionId: request.sessionId,
+      ...(request.toolCall?.toolCallId === undefined ? {} : { toolCallId: request.toolCall.toolCallId }),
+      ...(permMeta?.subagentParent === undefined ? {} : { subagentParent: permMeta.subagentParent }),
+      ...(permMeta?.subagentSessionId === undefined ? {} : { subagentSessionId: permMeta.subagentSessionId }),
+      ...(request.toolCall?._meta === undefined ? {} : { meta: request.toolCall._meta }),
+    })
+    if (resolvedOwner.kind === "ambiguous") {
+      ctx.respond(id, { outcome: { outcome: "cancelled" } })
+      return
+    }
     const cached =
-      request.toolCall?.toolCallId === undefined
-        ? undefined
-        : ctx.toolCallFacts.get(request.sessionId)?.get(request.toolCall.toolCallId)
+      resolvedOwner.kind === "owner" && request.toolCall?.toolCallId !== undefined
+        ? ctx.toolCallFacts.get(request.sessionId)?.get(resolvedOwner.ownerKey)?.get(request.toolCall.toolCallId)
+        : undefined
     const delivered: PermissionRequestParams =
       cached === undefined || request.toolCall === undefined
         ? request

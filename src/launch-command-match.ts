@@ -1,8 +1,5 @@
 import { isWindowsPlatform, pathFor, type FallbackSpec } from "./cross-os-platform"
 
-const GROK_BINARY_BASENAME_RE = /^(?:grok|agent-host)(?:\.(?:exe|cmd|ps1))?$/i
-const GROK_BIN_SEGMENT_RE = /[/\\]\.grok[/\\]bin[/\\]/i
-
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
 export const matchesCommandBasename = (basename: string, command: string): boolean =>
@@ -24,9 +21,31 @@ export const isPackageRunnerBinary = (binaryPath: string, platform: string): boo
   )
 }
 
-export const isUnifiedGrokBuildPath = (binaryPath: string, platform: string): boolean => {
-  const base = pathFor(platform).basename(binaryPath)
-  return GROK_BINARY_BASENAME_RE.test(base) || GROK_BIN_SEGMENT_RE.test(binaryPath)
+const basenameLower = (binaryPath: string): string =>
+  (binaryPath.split(/[\\/]/).pop() ?? "").toLowerCase()
+
+const isNpxCommand = (binaryPath: string): boolean => {
+  const base = basenameLower(binaryPath)
+  return base === "npx" || base === "npx.cmd" || base === "npx.exe" || base === "npx.ps1" || base === "npx-cli.js" || base === "npx-cli"
+}
+
+const isBunxCommand = (binaryPath: string): boolean => {
+  const base = basenameLower(binaryPath)
+  return base === "bunx" || base === "bunx.cmd" || base === "bunx.exe" || base === "bunx.ps1"
+}
+
+export const packageRunnerArgv = (
+  bin: string,
+  pkg: string,
+  extra: readonly string[],
+  discovered?: string,
+): readonly string[] => {
+  if (isNpxCommand(bin) || (discovered !== undefined && isNpxCommand(discovered))) {
+    return [bin, "-y", pkg, ...extra]
+  }
+  if (isBunxCommand(bin)) return [bin, pkg, ...extra]
+  if (discovered !== undefined && isBunxCommand(discovered)) return [bin, "x", pkg, ...extra]
+  return [bin, ...extra]
 }
 
 export const stripEnvKeys = (

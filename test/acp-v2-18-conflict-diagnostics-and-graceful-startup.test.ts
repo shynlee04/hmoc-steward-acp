@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { LOCAL_BUILD_TIMEOUT_MS } from "./support/timeouts"
 import { spawnSync } from "node:child_process"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -12,6 +12,7 @@ import * as bridgeCatalogMod from "../src/delegation/bridge-catalog-port"
 import { registerContextReplay } from "../src/delegation/context-replay"
 import { registerHarnessDelegation } from "../src/delegation/native-registration"
 import { RUNTIME_PROFILES, cursorProfile, devinProfile } from "../src/harness-profile"
+import { HARNESS_DIAGNOSTIC_LABELS } from "../src/harness-descriptors.mjs"
 import { createNativeIntegrationBridge } from "../src/opencode/native-integration-bridge"
 import { createOAuthIntegrationController } from "../src/opencode/oauth-integration"
 import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
@@ -232,6 +233,7 @@ describe("ACP-V2-18 conflict-diagnostics: Node-importable pure classifier & reda
     const url = buildCompatConflictIssueUrl({
       kind: "provider-collision",
       harness: "cursor",
+      harnessLabels: HARNESS_DIAGNOSTIC_LABELS,
       opencodeVersion: "2.4.5",
       harnessVersion: "2.0.13",
       platform: "linux",
@@ -249,6 +251,23 @@ describe("ACP-V2-18 conflict-diagnostics: Node-importable pure classifier & reda
     expect(parsed.searchParams.get("opencode_version")).toBe("2.4.5")
     expect(parsed.searchParams.get("harness_version")).toBe("2.0.13")
     expect(parsed.searchParams.get("title")).not.toContain("/Users/alice")
+
+    const unlabeled = new URL(buildCompatConflictIssueUrl({
+      kind: "provider-collision",
+      harness: "cursor",
+      platform: "darwin",
+      arch: "arm64",
+    }))
+    expect(unlabeled.searchParams.get("harness")).toBe("Multiple / Host Contract")
+
+    const unknownHarness = new URL(buildCompatConflictIssueUrl({
+      kind: "provider-collision",
+      harness: "unknown-harness",
+      harnessLabels: HARNESS_DIAGNOSTIC_LABELS,
+      platform: "darwin",
+      arch: "arm64",
+    }))
+    expect(unknownHarness.searchParams.get("harness")).toBe("Multiple / Host Contract")
   }, LOCAL_BUILD_TIMEOUT_MS)
 
   test("buildRedactedDiagnosticsReport and formatRedactedDiagnosticsMarkdown omit issueUrl on recoverable-only reports and emit it on true conflicts", () => {
@@ -1214,7 +1233,162 @@ describe("ACP-V2-18 installer CLI --diagnostics and JSONC invariant conflict URL
     })
     expect(lines).toHaveLength(2)
     expect(lines[0]).toContain(COMPAT_CONFLICT_ISSUE_URL)
-    expect(lines[1]).toContain("npx hmoc-steward-acp --diagnostics")
+    expect(lines[1]).toContain("node bin/hmoc-steward-acp.mjs --diagnostics")
+    expect(lines[1]).not.toContain("npx hmoc-steward-acp")
+    const customLines = formatEditInvariantFailure({
+      packageName: "hmoc-steward-acp",
+      configPath: "/Users/alice/.config/opencode/opencode.json",
+      platform: "darwin",
+      arch: "arm64",
+      isWsl: false,
+      opencodeVersion: "2.4.5",
+      homeDir: "/Users/alice",
+      diagnosticsCommand: "hmoc-steward-acp --diagnostics",
+    })
+    expect(customLines[1]).toContain("hmoc-steward-acp --diagnostics")
+    expect(customLines[1]).not.toContain("node bin/hmoc-steward-acp.mjs")
     expect(formatDiagnosticsCliOutput).toBeTypeOf("function")
+
+    const typedReport = buildRedactedDiagnosticsReport(
+      {
+        package: { name: "hmoc-steward-acp", version: "0.9.0" },
+        host: { platform: "darwin", arch: "arm64", target: "darwin-arm64", isWsl: false, nodeVersion: "22.0.0", bunVersion: null },
+        opencode: {
+          resolved: "/Users/alice/.opencode/bin/opencode",
+          detected: "2.6.7",
+          supported: true,
+          range: ">=2.1.4 <3",
+          status: "supported",
+          desktop: { status: "unknown", reason: "no-desktop-evidence", apps: [] },
+        },
+        harnesses: [],
+        configPath: "/Users/alice/project/opencode.json",
+      },
+      { homeDir: "/Users/alice" },
+    )
+    expect(typedReport.targetConfig).toBe("<HOME>/project/opencode.json")
+    expect(formatRedactedDiagnosticsMarkdown(typedReport, { homeDir: "/Users/alice" })).toContain(
+      "- **Target config:** <HOME>/project/opencode.json",
+    )
+  }, LOCAL_BUILD_TIMEOUT_MS)
+
+  test("L1 entry truthfulness: fixed-checkout guidance, node_modules shim exclusion, explicit target config, non-mutation, and three distinct exit-2 messages (only missing-all allows --force)", () => {
+    const verdict = classifyDiagnosticFault({
+      kind: "provider-collision",
+      harness: "devin",
+      provider: "devin",
+      owner: "npm:other",
+      harnessLabels: HARNESS_DIAGNOSTIC_LABELS,
+    })
+    expect(verdict.nextStep).toContain("node bin/hmoc-steward-acp.mjs --diagnostics")
+    expect(verdict.nextStep).not.toContain("npx hmoc-steward-acp")
+
+    const helpRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--help"], { encoding: "utf8" })
+    expect(helpRun.status, helpRun.stderr).toBe(0)
+    expect(helpRun.stdout).toContain("Usage: node bin/hmoc-steward-acp.mjs")
+    expect(helpRun.stdout).not.toContain("npx hmoc-steward-acp")
+    expect(helpRun.stdout).toContain("dist/tui.js")
+
+    const fShims = makeCliFixture("l1-invoked-shims")
+    const dotBinDir = join(fShims.root, "node_modules", ".bin")
+    const pkgBinDir = join(fShims.root, "node_modules", "hmoc-steward-acp", "bin")
+    mkdirSync(dotBinDir, { recursive: true })
+    mkdirSync(pkgBinDir, { recursive: true })
+    const dotBinLink = join(dotBinDir, "hmoc-steward-acp")
+    const pkgBinLink = join(pkgBinDir, "hmoc-steward-acp.mjs")
+    symlinkSync(INSTALLER_BIN, dotBinLink)
+    symlinkSync(INSTALLER_BIN, pkgBinLink)
+    for (const entryPath of [dotBinLink, pkgBinLink] as const) {
+      const shimHelp = spawnSync(NODE_BIN, [entryPath, "--help"], { encoding: "utf8" })
+      expect(shimHelp.status, shimHelp.stderr).toBe(0)
+      expect(shimHelp.stdout).toContain("Usage: hmoc-steward-acp ")
+      expect(shimHelp.stdout).not.toContain("Usage: node bin/hmoc-steward-acp.mjs")
+      expect(shimHelp.stdout).not.toContain("npx hmoc-steward-acp")
+    }
+
+    const fCheck = makeCliFixture("l1-check-target")
+    fCheck.exe("opencode", "echo 'opencode v2.6.7'")
+    fCheck.exe("devin", "echo 'devin 3000.17.27'")
+    const checkRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--check", "--project", fCheck.project], {
+      env: { PATH: fCheck.bin, HOME: fCheck.home, XDG_CONFIG_HOME: fCheck.xdgConfig, XDG_DATA_HOME: fCheck.xdgData },
+      encoding: "utf8",
+    })
+    expect(checkRun.status, checkRun.stderr).toBe(0)
+    expect(checkRun.stdout).toContain(`target config: ${join(fCheck.project, "opencode.json")} (scope=project)`)
+    expect(existsSync(join(fCheck.project, "opencode.json"))).toBe(false)
+
+    const diagJsonRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--diagnostics", "--json", "--project", fCheck.project], {
+      env: { PATH: fCheck.bin, HOME: fCheck.home, XDG_CONFIG_HOME: fCheck.xdgConfig, XDG_DATA_HOME: fCheck.xdgData },
+      encoding: "utf8",
+    })
+    expect(diagJsonRun.status, diagJsonRun.stderr).toBe(0)
+    expect(existsSync(join(fCheck.project, "opencode.json"))).toBe(false)
+    const diagParsed: unknown = JSON.parse(diagJsonRun.stdout)
+    expect(isPlainRecord(diagParsed) && typeof diagParsed["targetConfig"] === "string").toBe(true)
+    if (isPlainRecord(diagParsed)) {
+      expect(String(diagParsed["targetConfig"])).toContain("opencode.json")
+      expect(String(diagParsed["targetConfig"])).not.toContain("alice-secret-home")
+    }
+
+    const diagMdRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--diagnostics", "--project", fCheck.project], {
+      env: { PATH: fCheck.bin, HOME: fCheck.home, XDG_CONFIG_HOME: fCheck.xdgConfig, XDG_DATA_HOME: fCheck.xdgData },
+      encoding: "utf8",
+    })
+    expect(diagMdRun.status, diagMdRun.stderr).toBe(0)
+    expect(diagMdRun.stdout).toContain("**Target config:**")
+    expect(diagMdRun.stdout).not.toContain("alice-secret-home")
+    expect(existsSync(join(fCheck.project, "opencode.json"))).toBe(false)
+
+    const fConflict = makeCliFixture("l1-exit2-conflict")
+    fConflict.exe("opencode", "echo 'opencode v2.6.7'")
+    fConflict.exe("devin", "echo 'devin 3000.17.27'")
+    const conflictCfg = join(fConflict.project, "opencode.json")
+    const conflictCfgBefore =
+      JSON.stringify({
+        plugins: [
+          { package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "cli" } } } },
+          { package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "language-server" } } } },
+        ],
+      }) + "\n"
+    writeFileSync(conflictCfg, conflictCfgBefore)
+    const conflictRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--project", fConflict.project, "--force"], {
+      env: { PATH: fConflict.bin, HOME: fConflict.home, XDG_CONFIG_HOME: fConflict.xdgConfig, XDG_DATA_HOME: fConflict.xdgData },
+      encoding: "utf8",
+    })
+    expect(conflictRun.status).toBe(2)
+    expect(conflictRun.stderr).toContain("conflicting runtimeVariant")
+    expect(conflictRun.stderr).toContain(conflictCfg)
+    expect(conflictRun.stderr).toContain("--force cannot bypass a runtimeVariant conflict")
+    expect(readFileSync(conflictCfg, "utf8")).toBe(conflictCfgBefore)
+
+    const fInvalid = makeCliFixture("l1-exit2-invalid")
+    fInvalid.exe("opencode", "echo 'opencode v2.6.7'")
+    const invalidRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--project", fInvalid.project, "--force"], {
+      env: {
+        PATH: fInvalid.bin,
+        HOME: fInvalid.home,
+        XDG_CONFIG_HOME: fInvalid.xdgConfig,
+        XDG_DATA_HOME: fInvalid.xdgData,
+        DEVIN_BIN: join(fInvalid.root, "missing-devin-bin"),
+      },
+      encoding: "utf8",
+    })
+    expect(invalidRun.status).toBe(2)
+    expect(invalidRun.stderr).toContain("is not a regular executable file")
+    expect(invalidRun.stderr).toContain(join(fInvalid.project, "opencode.json"))
+    expect(invalidRun.stderr).toContain("--force cannot bypass an invalid explicit claim")
+    expect(existsSync(join(fInvalid.project, "opencode.json"))).toBe(false)
+
+    const fMissing = makeCliFixture("l1-exit2-missing-all")
+    fMissing.exe("opencode", "echo 'opencode v2.6.7'")
+    const missingRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--project", fMissing.project], {
+      env: { PATH: fMissing.bin, HOME: fMissing.home, XDG_CONFIG_HOME: fMissing.xdgConfig, XDG_DATA_HOME: fMissing.xdgData },
+      encoding: "utf8",
+    })
+    expect(missingRun.status).toBe(2)
+    expect(missingRun.stderr).toContain("no usable Harness executable found")
+    expect(missingRun.stderr).toContain(join(fMissing.project, "opencode.json"))
+    expect(missingRun.stderr).toContain("pass --force to wire")
+    expect(existsSync(join(fMissing.project, "opencode.json"))).toBe(false)
   }, LOCAL_BUILD_TIMEOUT_MS)
 })

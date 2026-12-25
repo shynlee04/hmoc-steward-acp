@@ -16,19 +16,11 @@ export const RECOVERABLE_FAULT_KINDS = Object.freeze([
   "user-denied", "network-transient", "workspace-excluded", "optional-hook-absent", "unknown-option-key",
 ])
 
-const HARNESS_TEMPLATE_LABELS = Object.freeze({
-  devin: "Devin (devin)",
-  antigravity: "Antigravity (antigravity)",
-  "claude-acp": "Claude Agent ACP (claude-acp)",
-  cursor: "Cursor / Grok Build (cursor)",
-  "github-copilot": "GitHub Copilot (github-copilot)",
-})
-
 const OS_ARCH_TEMPLATE_OPTIONS = new Set([
   "darwin-arm64", "darwin-x64", "win32-x64", "win32-arm64", "linux-x64", "linux-arm64",
 ])
 
-const DIAG_HINT = "Run `npx hmoc-steward-acp --diagnostics` and attach the redacted report to the compatibility issue."
+const DIAG_HINT = "Run `node bin/hmoc-steward-acp.mjs --diagnostics` from your checkout and attach the redacted report to the compatibility issue."
 const missingBinaryRule = Object.freeze({
   severity: "recoverable",
   summary: (c) =>
@@ -251,9 +243,14 @@ const templateOsArchFor = (platform, arch, isWsl) => {
   return OS_ARCH_TEMPLATE_OPTIONS.has(key) ? key : undefined
 }
 
-const templateHarnessFor = (harness) =>
-  typeof harness === "string" && Object.hasOwn(HARNESS_TEMPLATE_LABELS, harness)
-    ? HARNESS_TEMPLATE_LABELS[harness]
+const templateHarnessFor = (harness, harnessLabels) =>
+  typeof harness === "string" &&
+  harnessLabels !== null &&
+  typeof harnessLabels === "object" &&
+  Object.hasOwn(harnessLabels, harness) &&
+  typeof harnessLabels[harness] === "string" &&
+  harnessLabels[harness].trim() !== ""
+    ? harnessLabels[harness]
     : "Multiple / Host Contract"
 
 const boundField = (value, maxLen, redactOptions) =>
@@ -274,7 +271,7 @@ export function buildCompatConflictIssueUrl(input) {
   const opencodeVersion = boundField(input.opencodeVersion, 64, redactOptions)
   if (opencodeVersion !== undefined) params.set("opencode_version", opencodeVersion)
   if (input.harness !== undefined || input.kind === "host-contract-missing") {
-    params.set("harness", templateHarnessFor(input.harness))
+    params.set("harness", templateHarnessFor(input.harness, input.harnessLabels))
   }
   const harnessVersion = boundField(input.harnessVersion, 64, redactOptions)
   if (harnessVersion !== undefined) params.set("harness_version", harnessVersion)
@@ -348,6 +345,7 @@ export function buildRedactedDiagnosticsReport(input, redactOptions) {
     env: redactOptions?.env,
     platform: redactOptions?.platform ?? input.host?.platform,
   }
+  const harnessLabels = input.harnessLabels ?? redactOptions?.harnessLabels
   const trueConflicts = []
   const recoverableStates = []
   const record = (v) => (v.severity === "true-conflict" ? trueConflicts.push(v) : recoverableStates.push(v))
@@ -379,6 +377,7 @@ export function buildRedactedDiagnosticsReport(input, redactOptions) {
         arch: input.host?.arch,
         isWsl: input.host?.isWsl,
         opencodeVersion: input.opencode?.detected ?? undefined,
+        ...(harnessLabels === undefined ? {} : { harnessLabels }),
         ...rawConflict,
         ...effectiveRedact,
       }),
@@ -393,6 +392,7 @@ export function buildRedactedDiagnosticsReport(input, redactOptions) {
       host: input.host,
       opencode,
       harnesses: input.harnesses ?? [],
+      ...(typeof input.configPath === "string" && input.configPath !== "" ? { targetConfig: input.configPath } : {}),
       ...(input.configError === undefined ? {} : { configError: input.configError }),
       ...(input.invalidClaims === undefined || input.invalidClaims.length === 0 ? {} : { invalidClaims: input.invalidClaims }),
       trueConflicts,
@@ -418,6 +418,7 @@ export function formatRedactedDiagnosticsMarkdown(report, redactOptions) {
     `- **Runtimes:** node ${report.host?.nodeVersion ?? "unknown"}${report.host?.bunVersion ? `, bun ${report.host.bunVersion}` : ""}`,
     `- **OpenCode CLI:** status=${report.opencode?.status ?? "unknown"} verdict=${opencodeVerdictFor(report.opencode)} version=${report.opencode?.detected ?? "null"} range=${report.opencode?.range ?? ">=2.1.4 <3"} path=${report.opencode?.resolved ?? "null"}`,
     `- **OpenCode Desktop:** ${desktopLine}`,
+    ...(typeof report.targetConfig === "string" && report.targetConfig !== "" ? [`- **Target config:** ${report.targetConfig}`] : []),
     "",
     "## Harnesses",
     "",
@@ -451,6 +452,10 @@ export function formatDiagnosticsCliOutput(input, options) {
 
 export function formatEditInvariantFailure(input) {
   const pkg = input.packageName ?? "hmoc-steward-acp"
+  const diagnosticsCmd =
+    typeof input.diagnosticsCommand === "string" && input.diagnosticsCommand.trim() !== ""
+      ? input.diagnosticsCommand.trim()
+      : "node bin/hmoc-steward-acp.mjs --diagnostics"
   const verdict = classifyDiagnosticFault({
     kind: "jsonc-edit-invariant",
     detail: input.configPath,
@@ -462,6 +467,6 @@ export function formatEditInvariantFailure(input) {
   })
   return [
     `[${pkg}] internal edit validation failed — ${input.configPath} was left unchanged. Report this bug: ${verdict.issueUrl}`,
-    `[${pkg}] attach redacted output from: npx ${pkg} --diagnostics`,
+    `[${pkg}] attach redacted output from: ${diagnosticsCmd}`,
   ]
 }

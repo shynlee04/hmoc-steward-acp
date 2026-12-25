@@ -6,6 +6,7 @@ import { decideForeignPermission, foreignPermissionFloor } from "../src/core/per
 import { observedServingVersion } from "../src/opencode/runtime/engine-policy"
 import { createWorkspaceGuard, type WorkspaceGuardIo } from "../src/opencode/workspace-guard"
 import { antigravityProfile } from "../src/harness-antigravity"
+import { ALL_PROTECTED_ANCHORS } from "../src/harnesses/registry"
 
 const shaA = "a".repeat(64)
 const shaB = "b".repeat(64)
@@ -624,7 +625,7 @@ describe("CS-SEC-02: permission floor containment and protected anchors", () => 
   })
 
   test("anchor matching collapses dot segments and keeps home-relative paths home-relative", () => {
-    const floor = foreignPermissionFloor("/repo", "darwin")
+    const floor = foreignPermissionFloor("/repo", "darwin", ALL_PROTECTED_ANCHORS)
     for (const resource of [
       "/repo/.env/.",
       "/repo/./src/../.env",
@@ -640,7 +641,7 @@ describe("CS-SEC-02: permission floor containment and protected anchors", () => 
   })
 
   test("win32 resolves dot segments and folds protected anchors on its own platform", () => {
-    const floor = foreignPermissionFloor("C:\\Repo\\Project", "win32")
+    const floor = foreignPermissionFloor("C:\\Repo\\Project", "win32", ALL_PROTECTED_ANCHORS)
     expect(decideForeignPermission({
       rules: [],
       floor,

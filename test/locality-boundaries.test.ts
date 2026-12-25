@@ -3,7 +3,11 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { dirname, join, normalize, relative } from "node:path"
 import ts from "typescript"
 import { classifyDiagnosticFault } from "../src/core/conflict-diagnostics.mjs"
+import { runCoordinatedDiscovery } from "../src/core/discovery-coordinator"
 import { defineHarnessAdapter, HarnessContractError } from "../src/core/harness-contract"
+import { decideProtectedAnchor, foreignPermissionFloor } from "../src/core/permission-coverage"
+import { planPluginIdMigration } from "../src/core/plugin-id-migration"
+import { BINDING_COMPATIBILITY, HARNESS_DIAGNOSTIC_LABELS } from "../src/harness-descriptors.mjs"
 import {
   ACTIVE_HARNESS_IDS,
   REGISTERED_PROFILE_BY_ID,
@@ -23,11 +27,17 @@ import {
 import * as registry from "../src/harnesses/registry"
 import { HARNESS_ACP_RESOLUTION, RUNTIME_HARNESS_IDS } from "../src/host-detect-fold.mjs"
 import * as plugin from "../src/opencode/plugin"
+import { readSessionBindingDocument } from "../src/opencode/runtime/binding-format"
 import {
   CAPABILITY_DECISION_KEYS,
   SUPPLY_CHAIN_KEYS,
   inspectBuiltinCapabilityDeclarations,
 } from "./support/builtin-capability-guard"
+import {
+  findNeutralVendorLeaks,
+  findOutsideVerticalImporters,
+  NEUTRAL_LOCALITY_TREES,
+} from "./support/harness-locality"
 import { walkCodeFiles } from "./support/import-graph"
 import { syntheticHostedProfile } from "./support/profile"
 import {
@@ -569,8 +579,12 @@ describe("locality-boundaries Check 2: typed adapter entry, prototype-safe looku
 
   test("all built-in profiles declare exhaustive capability and supplyChain decisions without adding runtime keys", () => {
     const profileSources = new Map<string, string>([
-      ["src/harness-profile.ts", readFileSync(join(ROOT, "src/harness-profile.ts"), "utf8")],
-      ["src/harness-antigravity.ts", readFileSync(join(ROOT, "src/harness-antigravity.ts"), "utf8")],
+      ["src/harnesses/registry.ts", readFileSync(join(ROOT, "src/harnesses/registry.ts"), "utf8")],
+      ["src/harnesses/bundles.ts", readFileSync(join(ROOT, "src/harnesses/bundles.ts"), "utf8")],
+      ...ACTIVE_HARNESS_IDS.map((id): [string, string] => [
+        `src/harnesses/${id}/profile.ts`,
+        readFileSync(join(ROOT, `src/harnesses/${id}/profile.ts`), "utf8"),
+      ]),
     ])
     const { declarations, violations } = inspectBuiltinCapabilityDeclarations(profileSources, ACTIVE_HARNESS_IDS)
     expect(violations).toEqual([])
@@ -618,33 +632,68 @@ describe("locality-boundaries Check 2: typed adapter entry, prototype-safe looku
 
     const plantedBad = new Map<string, string>([
       [
-        "src/harness-profile.ts",
+        "src/harnesses/bundles.ts",
+        'import { devinBundle } from "./devin"\nvoid devinBundle\nexport const createHarnessBundleRegistry = (x: unknown) => x\n',
+      ],
+      [
+        "src/harnesses/registry.ts",
         [
-          'const raw = { id: "c" }',
-          'export const pA = { id: "a" }',
-          'export const pB = { id: "b" } satisfies HarnessProfile',
-          'export const pC = raw satisfies BuiltinHarnessProfileDeclaration<"c">',
-          'export const pD = { id: "d" } satisfies BuiltinHarnessProfileDeclaration<"wrong">',
-          'export const pE = { id: "e" } satisfies BuiltinHarnessProfileDeclaration<"e", keyof HarnessCapabilityDecisions>',
-          'export const pF = { id: "f" } satisfies BuiltinHarnessProfileDeclaration<"f", "defaultRank", keyof HarnessSupplyChainPolicy>',
-          'export const pUndef = { id: "undef", defaultRank: undefined, supplyChain: { pinnedArchives: undefined } } satisfies BuiltinHarnessProfileDeclaration<"undef", "defaultRank", "pinnedArchives">',
-          'export const pOk = { id: "ok" } satisfies BuiltinHarnessProfileDeclaration<"ok", "defaultRank", never>',
-          'export const REGISTERED_PROFILE_BY_ID = Object.freeze({ a: pA, b: pB, c: pC, d: pD, e: pE, f: pF, undef: pUndef, shadow: pShadow, fake: pFake, ok: pOk })',
+          'import { createHarnessBundleRegistry } from "./bundles"',
+          'import { aBundle, pA } from "./a"',
+          'import { bBundle, pB } from "./b"',
+          'import { cBundle, pC } from "./c"',
+          'import { dBundle, pD } from "./d"',
+          'import { eBundle, pE } from "./e"',
+          'import { fBundle, pF } from "./f"',
+          'import { undefBundle, pUndef } from "./undef"',
+          'import { shadowBundle, pShadow } from "./shadow"',
+          'import { fakeBundle, pFake } from "./fake"',
+          'import { okBundle, pOk } from "./ok"',
+          "const BUILTIN_BUNDLES = [aBundle, bBundle, cBundle, dBundle, eBundle, fBundle, undefBundle, shadowBundle, fakeBundle, okBundle]",
+          "const REGISTRY = createHarnessBundleRegistry(BUILTIN_BUNDLES)",
+          "export const REGISTERED_PROFILE_BY_ID = Object.freeze({ a: pA, b: pB, c: pC, d: pD, e: pE, f: pF, undef: pUndef, shadow: pShadow, fake: pFake, ok: pOk })",
+          "void REGISTRY",
         ].join("\n"),
       ],
       [
-        "src/harness-shadow.ts",
-        [
-          "type BuiltinHarnessProfileDeclaration<H, C = never, S = never> = Record<string, unknown>",
-          'export const pShadow = { id: "shadow" } satisfies BuiltinHarnessProfileDeclaration<"shadow">',
-        ].join("\n"),
+        "src/harnesses/a/profile.ts",
+        'import type { BuiltinHarnessProfileDeclarationFor } from "../../harness-profile-types"\nexport const pA = { id: "a" }\n',
       ],
       [
-        "src/harness-fake.ts",
-        [
-          'import type { BuiltinHarnessProfileDeclaration } from "./fake-profile"',
-          'export const pFake = { id: "fake" } satisfies BuiltinHarnessProfileDeclaration<"fake">',
-        ].join("\n"),
+        "src/harnesses/b/profile.ts",
+        'import type { BuiltinHarnessProfileDeclarationFor } from "../../harness-profile-types"\nexport const pB = { id: "b" } satisfies HarnessProfile\n',
+      ],
+      [
+        "src/harnesses/c/profile.ts",
+        'import type { BuiltinHarnessProfileDeclarationFor } from "../../harness-profile-types"\nconst raw = { id: "c" }\nexport const pC = raw satisfies BuiltinHarnessProfileDeclarationFor<"c", "c">\n',
+      ],
+      [
+        "src/harnesses/d/profile.ts",
+        'import type { BuiltinHarnessProfileDeclarationFor } from "../../harness-profile-types"\nexport const pD = { id: "d" } satisfies BuiltinHarnessProfileDeclarationFor<"wrong", "d">\n',
+      ],
+      [
+        "src/harnesses/e/profile.ts",
+        'import type { BuiltinHarnessProfileDeclarationFor } from "../../harness-profile-types"\nexport const pE = { id: "e" } satisfies BuiltinHarnessProfileDeclarationFor<"e", "e", keyof HarnessCapabilityDecisions>\n',
+      ],
+      [
+        "src/harnesses/f/profile.ts",
+        'import type { BuiltinHarnessProfileDeclarationFor } from "../../harness-profile-types"\nexport const pF = { id: "f" } satisfies BuiltinHarnessProfileDeclarationFor<"f", "f", "defaultRank", keyof HarnessSupplyChainPolicy>\n',
+      ],
+      [
+        "src/harnesses/undef/profile.ts",
+        'import type { BuiltinHarnessProfileDeclarationFor } from "../../harness-profile-types"\nexport const pUndef = { id: "undef", defaultRank: undefined, supplyChain: { pinnedArchives: undefined } } satisfies BuiltinHarnessProfileDeclarationFor<"undef", "undef", "defaultRank", "pinnedArchives">\n',
+      ],
+      [
+        "src/harnesses/shadow/profile.ts",
+        'type BuiltinHarnessProfileDeclarationFor<H, P, C = never, S = never> = Record<string, unknown>\nexport const pShadow = { id: "shadow" } satisfies BuiltinHarnessProfileDeclarationFor<"shadow", "shadow">\n',
+      ],
+      [
+        "src/harnesses/fake/profile.ts",
+        'import type { BuiltinHarnessProfileDeclarationFor } from "./fake-profile"\nexport const pFake = { id: "fake" } satisfies BuiltinHarnessProfileDeclarationFor<"fake", "fake">\n',
+      ],
+      [
+        "src/harnesses/ok/profile.ts",
+        'import type { BuiltinHarnessProfileDeclarationFor } from "../../harness-profile-types"\nexport const pOk = { id: "ok" } satisfies BuiltinHarnessProfileDeclarationFor<"ok", "ok", "defaultRank", never>\n',
       ],
     ])
     const badCheck = inspectBuiltinCapabilityDeclarations(plantedBad, [
@@ -661,8 +710,11 @@ describe("locality-boundaries Check 2: typed adapter entry, prototype-safe looku
       "missing",
     ])
     expect(badCheck.violations).toEqual([
-      "shadowed-declaration-type:src/harness-fake.ts",
-      "shadowed-declaration-type:src/harness-shadow.ts",
+      "vertical-import-in-bundles:./devin",
+      "missing-bundle-registration:missing",
+      "missing-registry-entry:missing",
+      "shadowed-declaration-type:src/harnesses/fake/profile.ts",
+      "shadowed-declaration-type:src/harnesses/shadow/profile.ts",
       "missing-satisfies:a",
       "wrong-satisfies-target:b",
       "non-literal-profile:c",
@@ -671,9 +723,8 @@ describe("locality-boundaries Check 2: typed adapter entry, prototype-safe looku
       "non-literal-omission:f:supplyChain",
       "omitted-key-present:undef:defaultRank",
       "omitted-key-present:undef:pinnedArchives",
-      "missing-canonical-declaration-import:src/harness-shadow.ts",
-      "missing-canonical-declaration-import:src/harness-fake.ts",
-      "missing-registry-entry:missing",
+      "missing-canonical-declaration-import:src/harnesses/shadow/profile.ts",
+      "missing-canonical-declaration-import:src/harnesses/fake/profile.ts",
     ])
     expect(badCheck.declarations.get("ok")).toEqual({ omittedCapabilities: ["defaultRank"], omittedSupplyChain: [] })
   })
@@ -696,7 +747,11 @@ describe("locality-boundaries Check 2: typed adapter entry, prototype-safe looku
       foldRuntimeIds: RUNTIME_HARNESS_IDS,
       foldResolutionKeys: Object.keys(HARNESS_ACP_RESOLUTION),
       diagnosticHarnessLabel: (id) => {
-        const verdict = classifyDiagnosticFault({ kind: "acp-protocol-incompatible", harness: id })
+        const verdict = classifyDiagnosticFault({
+          kind: "acp-protocol-incompatible",
+          harness: id,
+          harnessLabels: HARNESS_DIAGNOSTIC_LABELS,
+        })
         return new URL(verdict.issueUrl).searchParams.get("harness")
       },
     }
@@ -729,23 +784,68 @@ describe("locality-boundaries Check 2: typed adapter entry, prototype-safe looku
   })
 })
 
-describe("locality-boundaries Check 3: narrow neutral-spine vendor-branch guard", () => {
-  test("neutral TypeScript tiers carry zero vendor-ID branching comparisons (zero exceptions, zero pins)", () => {
-    const neutralFiles = [
-      ...walkMatchingFiles(join(ROOT, "src", "protocol"), /\.ts$/, { recursive: true }),
-      ...walkMatchingFiles(join(ROOT, "src", "core"), /\.ts$/, { recursive: false }),
-      ...walkMatchingFiles(join(ROOT, "src", "opencode"), /\.ts$/, { recursive: true }),
-      ...walkMatchingFiles(join(ROOT, "src", "delegation"), /\.ts$/, { recursive: true }),
-    ]
+describe("locality-boundaries Check 3: four-neutral-tree zero-vendor-leak & ADR-23A outside-allowlist guard", () => {
+  test("all four neutral trees recursively and neutral outside seams carry zero vendor IDs, aliases, imports, regexes, option spellings, or misplaced event parsers", () => {
+    const neutralFiles = NEUTRAL_LOCALITY_TREES.flatMap((tree) =>
+      walkMatchingFiles(join(ROOT, tree), /\.(?:ts|tsx|mjs)$/, { recursive: true }),
+    )
     expect(neutralFiles.length).toBeGreaterThan(0)
     for (const rel of neutralFiles) {
       expect(statSync(join(ROOT, rel)).isFile()).toBe(true)
     }
 
-    const violations = neutralFiles.flatMap((rel) =>
+    const branchViolations = neutralFiles.flatMap((rel) =>
       findVendorBranchViolations(rel, readFileSync(join(ROOT, rel), "utf8")),
     )
-    expect(violations).toEqual([])
+    expect(branchViolations).toEqual([])
+
+    const leakTargets = [
+      ...neutralFiles,
+      "src/harnesses/bundles.ts",
+      "src/harness-ui-descriptors.ts",
+      "src/host-detect-fold.mjs",
+      "bin/hmoc-steward-acp.mjs",
+    ]
+    const vendorLeaks = leakTargets.flatMap((rel) =>
+      findNeutralVendorLeaks(rel, readFileSync(join(ROOT, rel), "utf8")),
+    )
+    expect(vendorLeaks).toEqual([])
+
+    const prodFiles = new Map<string, string>(
+      collectProdFiles().map((rel) => [rel, readFileSync(join(ROOT, rel), "utf8")]),
+    )
+    expect(findOutsideVerticalImporters(prodFiles)).toEqual([])
+  })
+
+  test("planted vendor imports, computed branches, aliases, regexes, option spellings, and event parsers fail while ordinary cursor identifiers, comments, and historical package identities pass", () => {
+    const plantedLeaks = [
+      'import { devinProfile } from "../harnesses/devin"',
+      'const a = "dev" + "in"',
+      'const b = `anti${"gravity"}`',
+      'const c = "claude_bin"',
+      'const d = /agy_acp_server/i',
+      'const e = "tool.execution_start"',
+      'const f = "mcp__claude__read"',
+      'const g = "cursor"',
+      'const h = "grok-build"',
+      'const i = "freebuffSession"',
+      'const j = "devin-acp-lacks-edit-asking-mode"',
+      'const k = new RegExp("copilot", "i")',
+    ].join("\n")
+    const hits = findNeutralVendorLeaks("src/opencode/sample.ts", plantedLeaks)
+    expect(hits.length).toBeGreaterThanOrEqual(12)
+    for (let line = 1; line <= 12; line += 1) {
+      expect(hits.some((entry) => entry.startsWith(`src/opencode/sample.ts:${line}:`)), `expected leak on line ${line}`).toBe(true)
+    }
+
+    const cleanNeutral = [
+      '// comments naming devin, antigravity, claude-acp, cursor, and github-copilot are ignored',
+      "export const advance = (cursor: number): { readonly cursor: number } => ({ cursor: cursor + 1 })",
+      'export const pkg = "hivemind-steward-oc-devin"',
+      'export const disable = "-hivemind-steward-oc-devin"',
+      'export const reason = "the binding\'s consumed cursor proves delivered inputs"',
+    ].join("\n")
+    expect(findNeutralVendorLeaks("src/opencode/sample.ts", cleanNeutral)).toEqual([])
   })
 
   test("valid and invalid controls distinguish planted vendor branches from comments, data-driven checks, and anchor lists", () => {
@@ -896,5 +996,140 @@ describe("locality-boundaries Check 4: single lifecycle owner for engine slot ev
         `${ep}:3:owner-export:evictSlot`, `${ep}:4:owner-export:evictSlot`, `${ep}:4:owner-export:evictSlot`,
       ],
     })
+  })
+})
+
+describe("locality-boundaries Check 5: injected protection union, binding defaults, diagnostic labels, migration roots, and discovery scope", () => {
+  test("full protection union denies sensitive vendor paths even when a harness row is disabled", () => {
+    const floor = foreignPermissionFloor("/workspace/app", "linux", registry.ALL_PROTECTED_ANCHORS)
+    const sensitivePaths = [
+      "/home/alice/.devin/token.json",
+      "/home/alice/.antigravity/auth.json",
+      "/home/alice/.gemini/oauth_creds.json",
+      "/home/alice/.claude/settings.json",
+      "/home/alice/.claude.json",
+      "/home/alice/.cursor/auth.json",
+      "/home/alice/.grok/session.json",
+      "/home/alice/.copilot/hosts.json",
+      "/home/alice/.config/github-copilot/apps.json",
+    ] as const
+    for (const target of sensitivePaths) {
+      const verdict = decideProtectedAnchor({
+        rules: [],
+        floor,
+        action: "read",
+        resources: [target],
+      })
+      expect(verdict?.effect, `expected protected-anchor ask/deny for ${target}`).not.toBe("allow")
+      expect(verdict?.reason, `expected protected-anchor reason for ${target}`).toBe("protected-anchor")
+    }
+  })
+
+  test("unknown diagnostic harness label falls back to Multiple / Host Contract while injected labels format known harnesses", () => {
+    const unknown = classifyDiagnosticFault({
+      kind: "acp-protocol-incompatible",
+      harness: "mystery-harness",
+      harnessLabels: HARNESS_DIAGNOSTIC_LABELS,
+    })
+    expect(new URL(unknown.issueUrl).searchParams.get("harness")).toBe("Multiple / Host Contract")
+
+    const unlabelled = classifyDiagnosticFault({
+      kind: "acp-protocol-incompatible",
+      harness: "devin",
+    })
+    expect(new URL(unlabelled.issueUrl).searchParams.get("harness")).toBe("Multiple / Host Contract")
+  })
+
+  test("binding reader injects legacy default harness, ignores freebuffSession, and rejects corrupt present records", () => {
+    expect(BINDING_COMPATIBILITY).toEqual({
+      missingHarnessDefault: "devin",
+      ignoredSessionKey: "freebuffSession",
+    })
+    const legacy = readSessionBindingDocument({
+      version: 1,
+      childSessionID: "ses_1",
+      foreignSessionID: "fs_1",
+      turn: 1,
+      phase: "acknowledged",
+      digest: "d1",
+      foreignAck: { turn: 1, stopReason: "end_turn" },
+    })
+    expect(legacy.kind).toBe("ok")
+    if (legacy.kind === "ok" && legacy.binding.kind === "owned-trajectory") {
+      expect(legacy.binding.harness).toBe("devin")
+    }
+
+    const ignoredFreebuff = readSessionBindingDocument({
+      version: 1,
+      childSessionID: "ses_1",
+      foreignSessionID: "fs_1",
+      turn: 1,
+      phase: "acknowledged",
+      digest: "d1",
+      foreignAck: { turn: 1, stopReason: "end_turn" },
+      freebuffSession: { sessionId: "fb_1" },
+    })
+    expect(ignoredFreebuff.kind).toBe("ok")
+
+    const corruptFreebuff = readSessionBindingDocument({
+      version: 1,
+      childSessionID: "ses_1",
+      foreignSessionID: "fs_1",
+      turn: 1,
+      phase: "acknowledged",
+      digest: "d1",
+      foreignAck: { turn: 1, stopReason: "end_turn" },
+      freebuffSession: "not-a-record",
+    })
+    expect(corruptFreebuff).toEqual({ kind: "corrupt" })
+
+    const corrupt = readSessionBindingDocument({ version: 1, childSessionID: 123 })
+    expect(corrupt).toEqual({ kind: "corrupt" })
+  })
+
+  test("plugin ID migration includes injected managed roots from registry without hardcoding vendor dirs in core", () => {
+    expect(registry.ALL_MANAGED_MIGRATION_ROOTS).toContain("antigravity-acp")
+    const plan = planPluginIdMigration({
+      legacyRootExists: true,
+      existingReceipt: undefined,
+      legacyEntries: [
+        { relativePath: "antigravity-acp/1.4.3/agy_acp_server.par", kind: "file", mode: 0o755 },
+        { relativePath: "unrecognized-dir/foo.txt", kind: "file", mode: 0o644 },
+      ],
+      existingTargetPaths: new Set(),
+      managedMigrationRoots: registry.ALL_MANAGED_MIGRATION_ROOTS,
+    })
+    expect(plan.files.map((f) => f.relativePath)).toEqual(["antigravity-acp/1.4.3/agy_acp_server.par"])
+    expect(plan.ignoredEntries).toEqual(["unrecognized-dir/foo.txt"])
+  })
+
+  test("coordinated discovery separates provider-catalog vs workspace-observation scope and reports interrupted refresh cleanly", async () => {
+    const abort = new AbortController()
+    abort.abort(new Error("caller interrupted"))
+    const aborted = await runCoordinatedDiscovery({
+      scopeKind: "provider-catalog",
+      signal: abort.signal,
+      storage: { get: async () => undefined, set: async () => undefined },
+      evidenceKey: (harness) => `catalog-evidence/${harness}`,
+      discoveryKey: (harness) => `catalog-discovery/${harness}`,
+      boundTimeout: (ms) => (typeof ms === "number" ? ms : 1000),
+      parseEvidence: () => undefined,
+      probeCandidate: async () => ({
+        outcome: "failed",
+        teardown: "not-spawned",
+        detail: "should not run",
+      }),
+      candidates: [
+        {
+          harness: "synthetic-a",
+          acpBinary: { path: "/bin/synth", version: "1.0.0" },
+          authEpoch: 1,
+          cwd: "/workspace/a",
+        },
+      ],
+    })
+    expect(aborted).toHaveLength(1)
+    expect(aborted[0]?.receipt?.outcome).toBe("failed")
+    expect(aborted[0]?.receipt?.detail).toContain("caller interrupted")
   })
 })

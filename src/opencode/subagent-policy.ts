@@ -13,6 +13,7 @@ import {
   REGISTERED_PROFILES,
   type HarnessProfile,
 } from "../harness-profile"
+import { ALL_PROTECTED_ANCHORS } from "../harnesses/registry"
 import type { ResolvedBridgeMode } from "../project-options"
 
 export type HarnessIdentitySlice = Pick<HarnessProfile, "provider" | "historicalProviders" | "internalAgent">
@@ -175,6 +176,7 @@ const evaluateContinuationRoleTransition = (input: {
   readonly targetProvider: string | undefined
   readonly profiles: readonly HarnessIdentitySlice[]
   readonly foreignCoverage?: NativeForeignCoverage
+  readonly resolveForeignCoverage?: () => NativeForeignCoverage | undefined
   readonly cwd: string
   readonly platform?: string
 }): BridgeContinuationVerdict => {
@@ -199,7 +201,7 @@ const evaluateContinuationRoleTransition = (input: {
     }
   }
   if (!hasFrom || !hasTo || input.toAgent === undefined) return { allowed: true }
-  const floor = foreignPermissionFloor(input.cwd, input.platform)
+  const floor = foreignPermissionFloor(input.cwd, input.platform, ALL_PROTECTED_ANCHORS)
   const frozenRules = mergeEffectivePermissionRules(fromAgentPerms ?? [], childSessionPerms ?? [], {
     tagTrailingHostBrowserAvailabilityDeny: true,
   })
@@ -239,7 +241,7 @@ const evaluateContinuationRoleTransition = (input: {
       const admission = decideScopeAdmission({
         scope: { kind: "resolved", agent: input.toAgent.id, rules: freshRules, complete: true },
         frozen: frozenPolicy,
-        coverage: input.foreignCoverage ?? { channels: [] },
+        coverage: input.resolveForeignCoverage?.() ?? input.foreignCoverage ?? { channels: [] },
         delegatedMode: "delegated",
         harness: effectiveTargetProvider ?? "foreign",
         floor,
@@ -278,6 +280,7 @@ export const authorizeBridgeContinuation = (input: {
   readonly bridgeMode: ResolvedBridgeMode | undefined
   readonly profiles?: readonly HarnessIdentitySlice[]
   readonly foreignCoverage?: NativeForeignCoverage
+  readonly resolveForeignCoverage?: () => NativeForeignCoverage | undefined
   readonly platform?: string
   readonly childSessionPermissions?: readonly NativePermissionRule[]
   readonly requireRolePermissions?: boolean
@@ -384,6 +387,7 @@ export const authorizeBridgeContinuation = (input: {
       profiles,
       cwd: input.cwd ?? ".",
       ...(input.foreignCoverage === undefined ? {} : { foreignCoverage: input.foreignCoverage }),
+      ...(input.resolveForeignCoverage === undefined ? {} : { resolveForeignCoverage: input.resolveForeignCoverage }),
       ...(input.platform === undefined ? {} : { platform: input.platform }),
     })
   }
@@ -402,6 +406,7 @@ export const authorizeBridgeContinuation = (input: {
     profiles,
     cwd: input.cwd ?? ".",
     ...(input.foreignCoverage === undefined ? {} : { foreignCoverage: input.foreignCoverage }),
+    ...(input.resolveForeignCoverage === undefined ? {} : { resolveForeignCoverage: input.resolveForeignCoverage }),
     ...(input.platform === undefined ? {} : { platform: input.platform }),
   })
 }

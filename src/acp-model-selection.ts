@@ -1,7 +1,7 @@
 import type { ReceiptAliasSource, ReceiptSubstitution } from "./continuation-provenance"
 import { acpErrorFacts, asRecord, asString } from "./acp-session-catalog"
-import { TERMINAL_FAILURE_CLASSES } from "./wire-dialect"
-import type { HarnessProfile } from "./harness-profile"
+import { TERMINAL_FAILURE_CLASSES } from "./wire-dialect-core"
+import type { HarnessProfile } from "./harness-profile-types"
 
 export type ModelSelectionAliasSource = ReceiptAliasSource
 

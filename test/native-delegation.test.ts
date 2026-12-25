@@ -894,7 +894,7 @@ describe("native policy review regressions (ND-16 cycle 2)", () => {
     ])
   })
 
-  test("a reconcile load without a mode catalog heals the settlement but fails policy before any prompt", async () => {
+  test("a reconcile load without a mode catalog pauses at accepted with zero policy mutation or prompt (ADR-008)", async () => {
     const calls: string[] = []
     const journal: Record<string, unknown>[] = []
     const store = memoryStore()
@@ -929,16 +929,17 @@ describe("native policy review regressions (ND-16 cycle 2)", () => {
       consumedInputs: ["msg_one", "msg_lost"],
     })
     const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("three")]))).stream)
-    expect(errorText(parts)).toContain("foreign session does not advertise accept-edits mode")
+    expect(errorText(parts)).toContain("ambiguous and paused")
+    expect(errorText(parts)).toContain('phase: "accepted"')
     expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
-      expect.objectContaining({ outcome: "recovered", reason: "recovered-settlement", evidence: "empty-tail", foreignSession: "foreign-reconciled", turn: 2 }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", foreignSession: "foreign-reconciled", turn: 2 }),
     ])
     expect(partTypes(parts)).toEqual(["stream-start", "error"])
     expect(calls).toEqual(["set-mode:accept-edits", "prompt", "load:foreign-reconciled"])
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
-      turn: 2, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "recovered" },
+      turn: 2, phase: "accepted", foreignAck: null,
     })
-    expect(journal.filter((entry) => entry.event === "session-policy-error")).toHaveLength(1)
+    expect(store.data.get(`bindings/${CHILD}`)).not.toHaveProperty("recoveredAt")
   })
 })
 
@@ -3279,23 +3280,23 @@ describe("conservative recovery (ND-18)", () => {
         }
         const owner = await collect((await ownerPending).stream)
         expect(partTypes(owner)).toEqual(["stream-start", "error"])
-        // The overlap is refused before a second load or any wire work. The
-        // owning admission then heals the lost settlement from the verified
-        // echo and pauses on this fixture's missing consumed cursor — not on
-        // the settlement.
-        expect(errorText(owner)).toContain("predates consumed-input tracking")
+        // The overlap is refused before a second load or any wire work. Under
+        // ADR-008 Decision 28 Row 1, the owning admission verifies the echo,
+        // records phase: "accepted", foreignAck: null, and pauses visibly.
+        expect(errorText(owner)).toContain("ambiguous and paused")
+        expect(errorText(owner)).toContain('phase: "accepted"')
         expect(calls).toEqual([`load:${FOREIGN}`])
         expect(effects).toEqual([])
         expect([...store.data.keys()].filter((k) => !k.startsWith("catalog-evidence/"))).toEqual([`bindings/${CHILD}`])
         expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
           ...seed,
-          phase: "acknowledged",
-          foreignAck: { turn: 2, stopReason: "recovered" },
+          phase: "accepted",
+          foreignAck: null,
         })
-        expect(store.data.get(`bindings/${CHILD}`)).toHaveProperty("recoveredAt")
+        expect(store.data.get(`bindings/${CHILD}`)).not.toHaveProperty("recoveredAt")
         expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
           expect.objectContaining({
-            outcome: "recovered", reason: "recovered-settlement", evidence: "empty-tail",
+            outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted",
             childSession: CHILD, foreignSession: FOREIGN, turn: 2,
           }),
         ])
@@ -3417,18 +3418,18 @@ describe("conservative recovery (ND-18)", () => {
     }
     const owner = await collect((await ownerPending).stream)
     expect(partTypes(owner)).toEqual(["stream-start", "error"])
-    // The held load released into a verified echo, so the owner heals its
-    // settlement; it still pauses on this fixture's missing consumed cursor.
-    expect(errorText(owner)).toContain("predates consumed-input tracking")
+    // ADR-008 Decision 28 Row 1: echo-only stays accepted and pauses visibly.
+    expect(errorText(owner)).toContain("ambiguous and paused")
+    expect(errorText(owner)).toContain('phase: "accepted"')
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
-      ...sentBinding, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "recovered" },
+      ...sentBinding, phase: "accepted", foreignAck: null,
     })
-    expect(store.data.get(`bindings/${CHILD}`)).toHaveProperty("recoveredAt")
+    expect(store.data.get(`bindings/${CHILD}`)).not.toHaveProperty("recoveredAt")
     expect(calls).toEqual([`load:${FOREIGN}`, `new:${foreignB}`, `prompt:${foreignB}`])
     expect(effects).toEqual([foreignB])
   })
 
-  test("echo alone heals the lost settlement from an empty tail and never resends the delivered turn", async () => {
+  test("echo alone transitions to accepted and pauses visibly without resending (ADR-008)", async () => {
     const log = logPath()
     const store = memoryStore()
     store.data.set(`bindings/${CHILD}`, sentBinding)
@@ -3438,23 +3439,22 @@ describe("conservative recovery (ND-18)", () => {
     })
     const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("new work")]))).stream)
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
-      ...sentBinding, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "recovered" },
+      ...sentBinding, phase: "accepted", foreignAck: null,
     })
-    expect(store.data.get(`bindings/${CHILD}`)).toHaveProperty("recoveredAt")
+    expect(store.data.get(`bindings/${CHILD}`)).not.toHaveProperty("recoveredAt")
     expect(partTypes(parts)).toEqual(["stream-start", "error"])
-    // The heal settles turn 2; the fixture's missing consumed cursor is the
-    // remaining named pause, and it still never prompts the foreign session.
-    expect(errorText(parts)).toContain("predates consumed-input tracking")
+    expect(errorText(parts)).toContain("ambiguous and paused")
+    expect(errorText(parts)).toContain('phase: "accepted"')
     expect(sentMethods(log)).toEqual(["initialize", "session/load"])
     expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
       expect.objectContaining({
-        outcome: "recovered", reason: "recovered-settlement", evidence: "empty-tail",
+        outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted",
         childSession: CHILD, foreignSession: FOREIGN, turn: 2,
       }),
     ])
   })
 
-  test("echo plus usage heals from the verified echo — usage is not the settlement evidence", async () => {
+  test("echo plus usage transitions to accepted and pauses visibly — usage is not settlement evidence (ADR-008)", async () => {
     const log = logPath()
     const store = memoryStore()
     store.data.set(`bindings/${CHILD}`, sentBinding)
@@ -3462,14 +3462,16 @@ describe("conservative recovery (ND-18)", () => {
     const driver = makeDriver(store, { log, env: { FAKE_ACP_REPLAY: replayFile([echo(), usage]) }, journal: (entry) => journal.push(entry) })
     const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("new work")]))).stream)
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
-      ...sentBinding, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "recovered" },
+      ...sentBinding, phase: "accepted", foreignAck: null,
     })
+    expect(store.data.get(`bindings/${CHILD}`)).not.toHaveProperty("recoveredAt")
     expect(partTypes(parts)).toEqual(["stream-start", "error"])
-    expect(errorText(parts)).toContain("predates consumed-input tracking")
+    expect(errorText(parts)).toContain("ambiguous and paused")
+    expect(errorText(parts)).toContain('phase: "accepted"')
     expect(sentMethods(log)).toEqual(["initialize", "session/load"])
     expect(readLog(log).filter((frame) => frame.direction === "out" && frame.msg?.params?.update)).toHaveLength(2)
     expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
-      expect.objectContaining({ outcome: "recovered", evidence: "empty-tail" }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted" }),
     ])
   })
 
@@ -3526,8 +3528,8 @@ describe("conservative recovery (ND-18)", () => {
       { jsonrpc: "2.0", method: DEVIN_WIRE.method.agentStopped, params: { sessionId: FOREIGN, cause: "complete" } },
     ], "empty-tail"],
   ]
-  for (const [label, notifications, evidence] of nonSettlementReplays) {
-    test(`echo with ${label} heals on the verified echo (${evidence}) without treating the frames as settlement`, async () => {
+  for (const [label, notifications] of nonSettlementReplays) {
+    test(`echo with ${label} transitions to accepted and pauses visibly without treating frames as settlement (ADR-008)`, async () => {
       const log = logPath()
       const effect = join(dirs[dirs.length - 1]!, "effect.txt")
       writeFileSync(effect, "")
@@ -3540,11 +3542,12 @@ describe("conservative recovery (ND-18)", () => {
       })
       const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("new work")]))).stream)
       expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
-        ...sentBinding, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "recovered" },
+        ...sentBinding, phase: "accepted", foreignAck: null,
       })
-      expect(store.data.get(`bindings/${CHILD}`)).toHaveProperty("recoveredAt")
+      expect(store.data.get(`bindings/${CHILD}`)).not.toHaveProperty("recoveredAt")
       expect(partTypes(parts)).toEqual(["stream-start", "error"])
-      expect(errorText(parts)).toContain("predates consumed-input tracking")
+      expect(errorText(parts)).toContain("ambiguous and paused")
+      expect(errorText(parts)).toContain('phase: "accepted"')
       expect(sentMethods(log)).toEqual(["initialize", "session/load"])
       expect(readFileSync(effect, "utf8")).toBe("")
       const emitted = readLog(log).filter((frame) => frame.direction === "out" &&
@@ -3552,7 +3555,7 @@ describe("conservative recovery (ND-18)", () => {
       expect(emitted).toHaveLength(notifications.length)
       expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
         expect.objectContaining({
-          outcome: "recovered", reason: "recovered-settlement", evidence,
+          outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted",
           childSession: CHILD, foreignSession: FOREIGN, turn: 2,
         }),
       ])
@@ -3619,7 +3622,7 @@ describe("conservative recovery (ND-18)", () => {
     expect(refusal).toContain("loadSession")
   })
 
-  test("one verified heal survives re-seating: every later admission re-attaches the same native/foreign IDs with zero prompts or effects", async () => {
+  test("accepted transition survives re-seating and pauses on initial and repeated loads with zero prompts or effects (ADR-008)", async () => {
     const logA = logPath()
     const replay = replayFile([echo(), usage], 2)
     const effect = join(dirs[dirs.length - 1]!, "effect.txt")
@@ -3632,33 +3635,34 @@ describe("conservative recovery (ND-18)", () => {
     for (const text of ["delivered turn", "new work"]) {
       const parts = await collect((await driverA.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg(text)]))).stream)
       expect(partTypes(parts)).toEqual(["stream-start", "error"])
+      expect(errorText(parts)).toContain('phase: "accepted"')
       expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
-        ...sentBinding, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "recovered" },
+        ...sentBinding, phase: "accepted", foreignAck: null,
       })
-      expect(store.data.get(`bindings/${CHILD}`)).toHaveProperty("recoveredAt")
+      expect(store.data.get(`bindings/${CHILD}`)).not.toHaveProperty("recoveredAt")
     }
     await driverA.close()
     const logB = logPath()
     const driverB = makeDriver(store, { log: logB, scenario: "native", env, journal: (entry) => journal.push(entry) })
     const parts = await collect((await driverB.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("more work")]))).stream)
     expect(partTypes(parts)).toEqual(["stream-start", "error"])
-    expect(errorText(parts)).toContain("predates consumed-input tracking")
+    expect(errorText(parts)).toContain('phase: "accepted"')
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
-      ...sentBinding, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "recovered" },
+      ...sentBinding, phase: "accepted", foreignAck: null,
     })
     expect([...store.data.keys()].filter((k) => !k.startsWith("catalog-evidence/"))).toEqual([`bindings/${CHILD}`])
-    expect(sentMethods(logA)).toEqual(["initialize", "session/load"])
-    expect(sentMethods(logB)).toEqual([])
-    expect([...sentParams(logA, "session/load"), ...sentParams(logB, "session/load")].map((params) => params.sessionId)).toEqual([FOREIGN])
+    expect(sentMethods(logA)).toEqual(["initialize", "session/load", "session/load"])
+    expect(sentMethods(logB)).toEqual(["initialize", "session/load"])
+    expect([...sentParams(logA, "session/load"), ...sentParams(logB, "session/load")].map((params) => params.sessionId)).toEqual([FOREIGN, FOREIGN, FOREIGN])
     expect(readFileSync(effect, "utf8")).toBe("")
     expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
-      expect.objectContaining({ outcome: "recovered", reason: "recovered-settlement", evidence: "empty-tail", childSession: CHILD, foreignSession: FOREIGN, turn: 2 }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", childSession: CHILD, foreignSession: FOREIGN, turn: 2 }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", childSession: CHILD, foreignSession: FOREIGN, turn: 2 }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", childSession: CHILD, foreignSession: FOREIGN, turn: 2 }),
     ])
   })
 
-  test("version-1 reader compatibility is directional: legacy phases read, and the old phase gate rejects accepted — the new writer never writes it", async () => {
-    // Frozen rejection predicate from the three-phase readBinding at
-    // 91d80511c3f326a21c30dc80d4a492ba54ae918d; other fields cannot rescue accepted.
+  test("version-1 reader compatibility: legacy phases read and echo-only recovery persists accepted instead of synthetic recovered (ADR-008)", async () => {
     const legacyPhaseReadable = (phase: unknown): boolean =>
       phase === "bound" || phase === "sent" || phase === "acknowledged"
     expect(legacyPhaseReadable("accepted")).toBe(false)
@@ -3678,21 +3682,20 @@ describe("conservative recovery (ND-18)", () => {
       const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("new work")]))).stream)
       expect(parts.at(-1)?.type).toBe(binding.phase === "sent" ? "error" : "finish")
       const written = store.data.get(`bindings/${CHILD}`)
-      expect(written).toMatchObject({
-        version: 1, childSessionID: CHILD, foreignSessionID: FOREIGN,
-        turn: binding.phase === "sent" ? 2 : binding.turn + 1,
-        phase: "acknowledged",
-      })
       if (binding.phase === "sent") {
-        expect(written).toMatchObject({ foreignAck: { turn: 2, stopReason: "recovered" } })
-        expect(errorText(parts)).toContain("predates consumed-input tracking")
+        expect(written).toMatchObject({
+          version: 1, childSessionID: CHILD, foreignSessionID: FOREIGN,
+          turn: 2, phase: "accepted", foreignAck: null,
+        })
+        expect(errorText(parts)).toContain("ambiguous and paused")
+      } else {
+        expect(written).toMatchObject({
+          version: 1, childSessionID: CHILD, foreignSessionID: FOREIGN,
+          turn: binding.turn + 1, phase: "acknowledged",
+        })
       }
-      const phase = typeof written === "object" && written !== null && "phase" in written ? written.phase : undefined
-      expect(legacyPhaseReadable(phase)).toBe(true)
       expect(sentParams(log, "session/new")).toEqual([])
     }
-    // The accepted record's new-reader path is exercised by the re-seating
-    // test above; version 1 never implies old-reader compatibility.
   })
 
   test("legacy reconciled ack without sentText stays historical and paused without probing or admission", async () => {
@@ -3743,7 +3746,7 @@ describe("conservative recovery (ND-18)", () => {
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({ turn: 2, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "end_turn" } })
   })
 
-  test("legacy reconciled ack is superseded by the verified heal and never trusted as settlement", async () => {
+  test("legacy reconciled ack is superseded to accepted and paused on every repeat (ADR-008)", async () => {
     const log = logPath()
     const store = memoryStore()
     const legacy = {
@@ -3762,15 +3765,13 @@ describe("conservative recovery (ND-18)", () => {
       expect(partTypes(parts)).toEqual(["stream-start", "error"])
       expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
         version: 1, childSessionID: CHILD, foreignSessionID: FOREIGN, turn: 2,
-        phase: "acknowledged", foreignAck: { turn: 2, stopReason: "recovered" }, sentText: "delivered turn",
+        phase: "accepted", foreignAck: null, sentText: "delivered turn",
       })
     }
-    expect(sentMethods(log)).toEqual(["initialize", "session/load"])
+    expect(sentMethods(log)).toEqual(["initialize", "session/load", "session/load"])
     expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
-      expect.objectContaining({ outcome: "recovered", reason: "recovered-settlement", evidence: "empty-tail", turn: 2 }),
-    ])
-    expect(journal.filter((entry) => entry.event === "reconcile")).not.toEqual([
-      expect.objectContaining({ legacyAck: legacy.foreignAck }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 2, legacyAck: legacy.foreignAck }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 2 }),
     ])
   })
 })
@@ -3794,7 +3795,7 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
     return raw === "" ? "" : deliveryRowTexts(raw).join("\n\n")
   }
 
-  test("a turn killed after acceptance heals from the replay and continues the same session — never resent", async () => {
+  test("a turn killed after acceptance records accepted and pauses on repeat — never resent (ADR-008)", async () => {
     const { log, transcript } = recoveryPaths()
     const store = memoryStore()
     const journal: Record<string, unknown>[] = []
@@ -3808,8 +3809,6 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
     await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("nd alpha one")]))).stream)
     const bound = store.data.get(`bindings/${CHILD}`) as { foreignSessionID: string }
 
-    // Turn 2: the foreign side durably accepts, then dies mid-flight — the
-    // automatic recovery records acceptance without inventing settlement.
     const crashed = await collect(
       (
         await driver.doStream(
@@ -3822,17 +3821,14 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
       ).stream,
     )
     expect(partTypes(crashed)).toContain("error")
-    // The settle failure reconciles immediately: the durable echo plus an
-    // empty tail heals the lost settlement without inventing an answer.
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
       turn: 2,
-      phase: "acknowledged",
-      foreignAck: { turn: 2, stopReason: "recovered" },
+      phase: "accepted",
+      foreignAck: null,
       sentText: promptTexts(log)[1]!,
     })
-    expect(store.data.get(`bindings/${CHILD}`)).toHaveProperty("recoveredAt")
+    expect(store.data.get(`bindings/${CHILD}`)).not.toHaveProperty("recoveredAt")
 
-    // The healed turn may be followed by new work on the same foreign session.
     const parts = await collect(
       (
         await driver.doStream(
@@ -3846,8 +3842,9 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
         )
       ).stream,
     )
-    expect(partTypes(parts)).not.toContain("error")
-    expect(partTypes(parts).at(-1)).toBe("finish")
+    expect(partTypes(parts)).toEqual(["stream-start", "error"])
+    expect(errorText(parts)).toContain("ambiguous and paused")
+    expect(errorText(parts)).toContain('phase: "accepted"')
     expect(sentMethods(log)).toEqual([
       "initialize",
       "session/new",
@@ -3855,29 +3852,30 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
       "session/prompt",
       "initialize",
       "session/load",
-      "session/prompt",
+      "session/load",
     ])
     const prompts = sentParams(log, "session/prompt")
     expect(prompts.filter((params) => promptText(params).includes("nd alpha two"))).toHaveLength(1)
-    expect(prompts.filter((params) => promptText(params).includes("nd alpha three"))).toHaveLength(1)
-    expect(prompts).toHaveLength(3)
+    expect(prompts).toHaveLength(2)
     expect(sentMethods(log).filter((method) => method === "session/new")).toHaveLength(1)
     expect(sentParams(log, "session/load")).toEqual([
       { sessionId: bound.foreignSessionID, cwd: process.cwd(), mcpServers: [] },
+      { sessionId: bound.foreignSessionID, cwd: process.cwd(), mcpServers: [] },
     ])
     expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
-      expect.objectContaining({ outcome: "recovered", reason: "recovered-settlement", evidence: "assistant-tail", turn: 2, foreignSession: bound.foreignSessionID }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 2, foreignSession: bound.foreignSessionID }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 2, foreignSession: bound.foreignSessionID }),
     ])
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
       foreignSessionID: bound.foreignSessionID,
-      turn: 3,
-      phase: "acknowledged",
-      foreignAck: { turn: 3, stopReason: "end_turn" },
-      sentText: promptTexts(log)[2]!,
+      turn: 2,
+      phase: "accepted",
+      foreignAck: null,
+      sentText: promptTexts(log)[1]!,
     })
   })
 
-  test("a retried identical request after the heal is a duplicate finish, never a resend", async () => {
+  test("a retried identical request after accepted-without-settlement pauses visibly, never resends (ADR-008)", async () => {
     const { log, transcript } = recoveryPaths()
     const store = memoryStore()
     const journal: Record<string, unknown>[] = []
@@ -3897,10 +3895,9 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
     const crashed = await collect((await driver.doStream(crashedOptions)).stream)
     expect(partTypes(crashed)).toContain("error")
 
-    // The prompt already settlement-healed, so the identical request is a
-    // duplicate finish. It never rides the wire a second time.
     const retried = await collect((await driver.doStream(crashedOptions)).stream)
-    expect(partTypes(retried)).toEqual(["stream-start", "finish"])
+    expect(partTypes(retried)).toEqual(["stream-start", "error"])
+    expect(errorText(retried)).toContain('phase: "accepted"')
     expect(sentMethods(log)).toEqual([
       "initialize",
       "session/new",
@@ -3908,14 +3905,16 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
       "session/prompt",
       "initialize",
       "session/load",
+      "session/load",
     ])
     expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
-      expect.objectContaining({ outcome: "recovered", reason: "recovered-settlement", evidence: "assistant-tail", turn: 2 }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 2 }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 2 }),
     ])
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
       turn: 2,
-      phase: "acknowledged",
-      foreignAck: { turn: 2, stopReason: "recovered" },
+      phase: "accepted",
+      foreignAck: null,
     })
   })
 
@@ -3987,7 +3986,7 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
     expect(store.data.get(`bindings/${CHILD}`)).toEqual(ambiguous)
   })
 
-  test("a foreign refusal lands as an error part; a later evidence-backed heal continues without resending it", async () => {
+  test("a foreign refusal lands as an error part; later recovery records accepted and pauses without resending (ADR-008)", async () => {
     const { log, transcript } = recoveryPaths()
     const store = memoryStore()
     const journal: Record<string, unknown>[] = []
@@ -4004,16 +4003,10 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
     expect(partTypes(failed)).toEqual(["stream-start", "response-metadata", "error"])
     const failure = failed[failed.length - 1]
     expect(String(failure?.type === "error" ? failure.error : "")).toContain("foreign turn refused")
-    // The refusal is an ERROR response on the wire — the binding keeps the
-    // delivered marker instead of an ack, and no finish ever implied a
-    // successful turn.
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({ turn: 1, phase: "sent", sentText: promptTexts(log)[0]! })
     const errorResponse = readLog(log).find((frame) => frame.direction === "out" && frame.msg?.error !== undefined)
     expect(errorResponse?.msg?.error?.message).toBe("foreign turn refused")
 
-    // A refusal is not PromptResponse settlement, so the durable row is still
-    // sent. The next admission verifies the echo with an empty tail, heals the
-    // lost settlement, and sends only the new work — never the refused text.
     const parts = await collect(
       (
         await driver.doStream(
@@ -4025,19 +4018,19 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
         )
       ).stream,
     )
-    expect(partTypes(parts)).not.toContain("error")
-    expect(partTypes(parts).at(-1)).toBe("finish")
+    expect(partTypes(parts)).toEqual(["stream-start", "error"])
+    expect(errorText(parts)).toContain('phase: "accepted"')
     expect(sentMethods(log).filter((method) => method === "session/new")).toHaveLength(1)
-    expect(sentParams(log, "session/prompt").map(promptText)).toEqual(["nd delta ND-FAIL", "nd delta two"])
+    expect(sentParams(log, "session/prompt").map(promptText)).toEqual(["nd delta ND-FAIL"])
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
-      turn: 2, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "end_turn" }, sentText: promptTexts(log)[1]!,
+      turn: 1, phase: "accepted", foreignAck: null, sentText: promptTexts(log)[0]!,
     })
     expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
-      expect.objectContaining({ outcome: "recovered", evidence: "empty-tail", turn: 1 }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 1 }),
     ])
   })
 
-  test("an in-flight job whose transport dies surfaces the failure and heals the streamed settlement without resending", async () => {
+  test("an in-flight job whose transport dies surfaces the failure and pauses at accepted without resending (ADR-008)", async () => {
     const { log, transcript } = recoveryPaths()
     const store = memoryStore()
     const driver = makeDriver(store, {
@@ -4049,8 +4042,6 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
     const held = await collect(
       (await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("nd echo ND-HOLD-DIE-300")]))).stream,
     )
-    // The held turn's frames streamed, then the transport died: the job's
-    // outcome is an error part — never a silent hang or a fabricated finish.
     expect(partTypes(held)).toContain("error")
     expect(partTypes(held)).not.toContain("finish")
     const streamed = held
@@ -4058,17 +4049,13 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
       .map((part) => (part.type === "text-delta" ? part.delta : ""))
       .join("")
     expect(streamed).toContain("ND-HELD: nd echo ND-HOLD-DIE-300")
-    // The streamed tail after the echo is inspectable settlement evidence;
-    // the transport death itself still surfaces as an error part.
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
-      turn: 1, phase: "acknowledged", foreignAck: { turn: 1, stopReason: "recovered" }, sentText: promptTexts(log)[0]!,
+      turn: 1, phase: "accepted", foreignAck: null, sentText: promptTexts(log)[0]!,
     })
-    expect(store.data.get(`bindings/${CHILD}`)).toHaveProperty("recoveredAt")
+    expect(store.data.get(`bindings/${CHILD}`)).not.toHaveProperty("recoveredAt")
     expect(sentParams(log, "session/prompt")).toHaveLength(1)
     expect(sentMethods(log).filter((method) => method === "session/new")).toHaveLength(1)
 
-    // The healed turn continues on the same session; the failed text is
-    // never resent and only the new work is prompted.
     const parts = await collect(
       (
         await driver.doStream(
@@ -4080,11 +4067,11 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
         )
       ).stream,
     )
-    expect(partTypes(parts)).not.toContain("error")
-    expect(partTypes(parts).at(-1)).toBe("finish")
-    expect(sentParams(log, "session/prompt").map(promptText)).toEqual(["nd echo ND-HOLD-DIE-300", "nd echo two"])
+    expect(partTypes(parts)).toEqual(["stream-start", "error"])
+    expect(errorText(parts)).toContain('phase: "accepted"')
+    expect(sentParams(log, "session/prompt").map(promptText)).toEqual(["nd echo ND-HOLD-DIE-300"])
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
-      turn: 2, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "end_turn" },
+      turn: 1, phase: "accepted", foreignAck: null,
     })
   })
 
@@ -4134,7 +4121,7 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
     })
   })
 
-  test("MH-26 continuation load: a drifted replay catalog is detected, restored, and the healed trajectory continues — never resent", async () => {
+  test("MH-26 continuation load: a drifted replay catalog is detected, restored, and the settled trajectory continues — never resent", async () => {
     const { dir, log, transcript } = recoveryPaths()
     const store = memoryStore()
     const journal: Record<string, unknown>[] = []
@@ -4148,30 +4135,10 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
 
     await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("nd alpha one")]))).stream)
     const bound = store.data.get(`bindings/${CHILD}`) as { foreignSessionID: string }
-
-    // Turn 2 durably accepts then dies mid-flight — accepted-without-settlement.
-    const crashed = await collect(
-      (
-        await driver.doStream(
-          callOptions(childHeaders(CHILD, "primary"), [
-            userMsg("nd alpha one"),
-            assistantMsg("ND-SECOND turn 1."),
-            userMsg("nd alpha two ND-DIE-AFTER-ACCEPT"),
-          ]),
-        )
-      ).stream,
-    )
-    expect(partTypes(crashed)).toContain("error")
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
-      turn: 2, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "recovered" },
+      turn: 1, phase: "acknowledged", foreignAck: { turn: 1, stopReason: "end_turn" },
     })
 
-    // Between the crash and the continuation attach the foreign session's
-    // recorded catalog drifted: the model facet now reports the wire default
-    // instead of the frozen creation-applied value while still advertising
-    // adaptive. ADR-014 ADR-A: continuation attach automatically reasserts
-    // the frozen model once, lands clean, and continues with new work —
-    // never a resend.
     const recorded = JSON.parse(readFileSync(transcript, "utf8")) as {
       sessions: Record<string, { config: { id?: string; currentValue?: string; options?: { value: string }[] }[] }>
     }
@@ -4181,9 +4148,6 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
     )
     writeFileSync(transcript, `${JSON.stringify(recorded)}\n`)
 
-    // The post-crash reconcile already healed and stayed attached to an
-    // engine that read the pre-drift catalog. A fresh driver forces the
-    // continuation to attach again and observe the drifted transcript.
     await driver.close()
     const driftLog = join(dir, "wire-drift.ndjson")
     const continuation = makeDriver(store, {
@@ -4199,21 +4163,15 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
           callOptions(childHeaders(CHILD, "primary"), [
             userMsg("nd alpha one"),
             assistantMsg("ND-SECOND turn 1."),
-            userMsg("nd alpha two ND-DIE-AFTER-ACCEPT"),
-            assistantMsg("dying mid-turn 2"),
-            userMsg("nd alpha three"),
+            userMsg("nd alpha two"),
           ]),
         )
       ).stream,
     )
     expect(partTypes(parts)).not.toContain("error")
     expect(partTypes(parts).at(-1)).toBe("finish")
-    expect(sentParams(log, "session/prompt").map(promptText)).toEqual([
-      "nd alpha one",
-      "nd alpha two ND-DIE-AFTER-ACCEPT",
-    ])
-    expect(sentParams(driftLog, "session/prompt").map(promptText)).toEqual(["nd alpha three"])
-    // One creation write + one automatic attach reassertion — no extra write ran.
+    expect(sentParams(log, "session/prompt").map(promptText)).toEqual(["nd alpha one"])
+    expect(sentParams(driftLog, "session/prompt").map(promptText)).toEqual(["nd alpha two"])
     expect(sentMethods(log).filter((method) => method === "session/set_config_option")).toHaveLength(1)
     expect(sentParams(driftLog, "session/set_config_option")).toEqual([
       expect.objectContaining({ configId: "model", value: "adaptive" }),
@@ -4231,9 +4189,6 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
       }),
     )
 
-    // When the foreign side rejects config writes during attach reassertion,
-    // continuation pauses without prompting, and the caller's explicit
-    // `restore` write is also rejected (zero prompts).
     const recorded2 = JSON.parse(readFileSync(transcript, "utf8")) as typeof recorded
     const session2 = recorded2.sessions[bound.foreignSessionID]!
     session2.config = session2.config.map((option) =>
@@ -4255,10 +4210,9 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
           callOptions(childHeaders(CHILD, "primary"), [
             userMsg("nd alpha one"),
             assistantMsg("ND-SECOND turn 1."),
-            userMsg("nd alpha two ND-DIE-AFTER-ACCEPT"),
-            assistantMsg("dying mid-turn 2"),
+            userMsg("nd alpha two"),
+            assistantMsg("ND-SECOND turn 2."),
             userMsg("nd alpha three"),
-            userMsg("nd alpha four"),
           ]),
         )
       ).stream,
@@ -4273,9 +4227,8 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
           callOptions(childHeaders(CHILD, "primary"), [
             userMsg("nd alpha one"),
             assistantMsg("ND-SECOND turn 1."),
-            userMsg("nd alpha two ND-DIE-AFTER-ACCEPT"),
-            assistantMsg("dying mid-turn 2"),
-            userMsg("nd alpha three"),
+            userMsg("nd alpha two"),
+            assistantMsg("ND-SECOND turn 2."),
             userMsg(resumeMarker({ pause: pauseNonceOf(refusedNotice), choice: "restore" })),
           ]),
         )
@@ -4298,9 +4251,9 @@ describe("recovery (REQ-NDEL-10, REQ-NDEL-12)", () => {
     expect(journalB.filter((entry) => entry.event === "reconcile")).toEqual([])
     expect(store.data.get(`bindings/${CHILD}`)).toMatchObject({
       foreignSessionID: bound.foreignSessionID,
-      turn: 3,
+      turn: 2,
       phase: "acknowledged",
-      foreignAck: { turn: 3, stopReason: "end_turn" },
+      foreignAck: { turn: 2, stopReason: "end_turn" },
     })
     await driver.close()
   })
@@ -6295,7 +6248,7 @@ describe("MH-42 turn-settlement durability (DFT-F2)", () => {
     expect(errorText(paused)).not.toContain("delivered")
   })
 
-  test("a verified prompt echo heals the ambiguity and continues the same trajectory", async () => {
+  test("a verified prompt echo without settlement records accepted and pauses on repeat (ADR-008)", async () => {
     const { log, transcript } = lanes()
     const store = memoryStore()
     const driver = makeDriver(store, { log, scenario: "recovery", env: { FAKE_ACP_TRANSCRIPT: transcript } })
@@ -6313,9 +6266,9 @@ describe("MH-42 turn-settlement durability (DFT-F2)", () => {
       ).stream,
     )
     expect(readSessionBindingDocument(store.data.get(`bindings/${CHILD}`))).toMatchObject({
-      kind: "ok", binding: { turn: 2, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "recovered" } },
+      kind: "ok", binding: { turn: 2, phase: "accepted", foreignAck: null },
     })
-    const healed = await collect(
+    const paused = await collect(
       (
         await driver.doStream(
           callOptions(childHeaders(CHILD, "primary"), [
@@ -6327,16 +6280,16 @@ describe("MH-42 turn-settlement durability (DFT-F2)", () => {
         )
       ).stream,
     )
-    expect(partTypes(healed)).not.toContain("error")
-    expect(partTypes(healed).at(-1)).toBe("finish")
+    expect(partTypes(paused)).toEqual(["stream-start", "error"])
+    expect(errorText(paused)).toContain('phase: "accepted"')
     expect(sentParams(log, "session/prompt").filter((params) => promptOf(params).includes("charlie two"))).toHaveLength(1)
-    expect(sentParams(log, "session/prompt").filter((params) => promptOf(params).includes("charlie three"))).toHaveLength(1)
+    expect(sentParams(log, "session/prompt").filter((params) => promptOf(params).includes("charlie three"))).toHaveLength(0)
     expect(readSessionBindingDocument(store.data.get(`bindings/${CHILD}`))).toMatchObject({
-      kind: "ok", binding: { turn: 3, phase: "acknowledged", foreignAck: { turn: 3, stopReason: "end_turn" } },
+      kind: "ok", binding: { turn: 2, phase: "accepted", foreignAck: null },
     })
   })
 
-  test("an unrecognised stop reason is a named violation — no finish or fabricated ack; a verified echo heals the prior turn but the violation repeats", async () => {
+  test("an unrecognised stop reason is a named violation — no finish or fabricated ack; echo-only recovery pauses at accepted (ADR-008)", async () => {
     const base = memoryStore()
     const journal: Record<string, unknown>[] = []
     const calls: string[] = []
@@ -6370,10 +6323,6 @@ describe("MH-42 turn-settlement durability (DFT-F2)", () => {
     drivers.push(driver)
 
     const first = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("nd mh42 reconciled")]))).stream)
-    // MH-44: `reconciled` is neither an ACP v1 StopReason nor a preserved
-    // vendor extension, so this turn is a named violation — never a finish,
-    // and never a fabricated settlement. A legacy `reconciled` ack can now
-    // only arrive as a pre-existing durable row, never off the wire.
     expect(partTypes(first)).toEqual(["stream-start", "error"])
     expect(errorText(first)).toContain("reconciled")
     expect(readSessionBindingDocument(base.data.get(`bindings/${CHILD}`))).toMatchObject({ kind: "ok", binding: { turn: 1, phase: "sent", foreignAck: null } })
@@ -6386,28 +6335,21 @@ describe("MH-42 turn-settlement durability (DFT-F2)", () => {
         )
       ).stream,
     )
-    // The invalid stop reason fabricated nothing. The next admission verifies
-    // the durable echo with an empty tail and heals turn 1, then prompts only
-    // the new work — which the stub answers with the same invalid stop reason,
-    // so the new turn is again a named sent violation, never a finish.
     expect(partTypes(second)).toEqual(["stream-start", "error"])
-    expect(errorText(second)).toContain("unrecognised stopReason")
-    expect(calls.filter((call) => call === "prompt")).toHaveLength(2)
+    expect(errorText(second)).toContain('phase: "accepted"')
+    expect(calls.filter((call) => call === "prompt")).toHaveLength(1)
     expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
-      expect.objectContaining({ outcome: "recovered", evidence: "empty-tail", turn: 1 }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 1 }),
     ])
-    // Turn 1 is healed to a recovered ack; the repeated violation leaves turn
-    // 2 sent with the old turn-1 ack as history — never a fabricated turn-2 ack.
-    const turnTwo = readSessionBindingDocument(base.data.get(`bindings/${CHILD}`))
-    expect(turnTwo).toMatchObject({
+    const turnOne = readSessionBindingDocument(base.data.get(`bindings/${CHILD}`))
+    expect(turnOne).toMatchObject({
       kind: "ok", binding: {
-        turn: 2, phase: "sent", foreignAck: { turn: 1, stopReason: "recovered" },
+        turn: 1, phase: "accepted", foreignAck: null,
       },
     })
-    expect(turnTwo.kind === "ok" && turnTwo.binding.kind === "owned-trajectory" ? deliveryRowTexts(turnTwo.binding.sentText ?? "") : []).toEqual(["nd mh42 next"])
   })
 
-  test("a stored sent binding whose replay proves settlement heals and continues on the same foreign session", async () => {
+  test("a stored sent binding with echo-only replay transitions to accepted and pauses without prompting (ADR-008)", async () => {
     const base = memoryStore()
     const journal: Record<string, unknown>[] = []
     const calls: string[] = []
@@ -6441,17 +6383,14 @@ describe("MH-42 turn-settlement durability (DFT-F2)", () => {
     drivers.push(driver)
 
     const parts = await collect((await driver.doStream(callOptions(childHeaders(CHILD, "primary"), [userMsg("nd mh42 continue")]))).stream)
-    // The replay verifies the prompt echo with an empty tail, so the stale
-    // sent snapshot heals into an evidence-backed settlement and the new work
-    // continues on the same foreign session.
-    expect(partTypes(parts)).not.toContain("error")
-    expect(partTypes(parts).at(-1)).toBe("finish")
+    expect(partTypes(parts)).toEqual(["stream-start", "error"])
+    expect(errorText(parts)).toContain('phase: "accepted"')
     expect(journal.filter((entry) => entry.event === "reconcile")).toEqual([
-      expect.objectContaining({ outcome: "recovered", evidence: "empty-tail", turn: 1 }),
+      expect.objectContaining({ outcome: "paused", reason: "echo-verified-settlement-unproven", phase: "accepted", turn: 1 }),
     ])
-    expect(calls).toEqual([`load:${foreign}`, "prompt"])
+    expect(calls).toEqual([`load:${foreign}`])
     expect(base.data.get(`bindings/${CHILD}`)).toMatchObject({
-      turn: 2, phase: "acknowledged", foreignAck: { turn: 2, stopReason: "end_turn" },
+      turn: 1, phase: "accepted", foreignAck: null,
     })
   })
 
@@ -6819,7 +6758,7 @@ describe("NBR-07 foreign-subagent native children", () => {
           newSession: async (cwd) => ({ ...await base.newSession(cwd), sessionId: mints++ === 0 ? a : b }),
           loadSession: async (sid, cwd) => {
             loads.push(sid)
-            if (sid === a) {
+            if (sid === a && bindingAt(store, CHILD)?.phase === "accepted") {
               input.events.onUpdate?.(sid, { sessionUpdate: "user_message_chunk", content: { type: "text", text: String(bindingAt(store, CHILD)?.sentText) } }, {})
               input.events.onUpdate?.(sid, result("historical replay only"), {})
             }
@@ -6857,7 +6796,13 @@ describe("NBR-07 foreign-subagent native children", () => {
     const replayBParts = await drainChildReplay(driver, children.prompts.find((p) => p.sessionID === idB)!)
     const bound = readSessionBindingDocument(bindingAt(store, CHILD))
     if (bound.kind !== "ok") throw new Error("expected A's acknowledged binding")
+    // Reconcile probe on accepted pauses visibly and never leaks replayed tool results.
     store.data.set(`bindings/${CHILD}`, { ...bound.binding, phase: "accepted", foreignAck: null })
+    const paused = await run(CHILD, "start A", "continue A")
+    expect(paused.at(-1)?.type).toBe("error")
+    expect(paused.filter((part) => part.type === "tool-call" || part.type === "tool-result")).toEqual([])
+    // Restore A's genuine acknowledged binding to continue A and exercise replacement switch scoping.
+    store.data.set(`bindings/${CHILD}`, bound.binding)
     const continued = await run(CHILD, "start A", "continue A")
     expect(continued.at(-1)?.type).toBe("finish")
     expect(continued.filter((part) => part.type === "tool-call" || part.type === "tool-result")).toEqual([])
@@ -6883,7 +6828,7 @@ describe("NBR-07 foreign-subagent native children", () => {
     await driver.close()
     expect(bindingAt(store, CHILD)?.foreignSessionID).toBe(replacement)
     expect(prompts).toEqual([a, b, a, replacement])
-    expect(loads).toEqual([a, replacement])
+    expect(loads).toEqual([a, a, replacement])
     expect(mints).toBe(2)
   })
 

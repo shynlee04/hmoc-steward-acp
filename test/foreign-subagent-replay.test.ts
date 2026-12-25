@@ -388,6 +388,11 @@ describe("Slice 2 UAT-1 ForeignSubagentReplayChannel", () => {
         recipient: rootSessionId,
         content: "PASS: standards clean.",
       })
+      await writeJson(join(dataRoot, "brain", rootSessionId, ".system_generated", "subagents", `${childConvId}.json`), {
+        conversationId: childConvId,
+        subagentDescriptor: { typeName: "reviewer", role: "Standards Reviewer" },
+        state: "SUBAGENT_STATE_COMPLETED",
+      })
 
       const childParts = await childPartsPromise
       releaseTurn.resolve()

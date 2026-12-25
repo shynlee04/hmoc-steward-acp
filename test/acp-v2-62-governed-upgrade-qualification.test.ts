@@ -3,10 +3,10 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSyn
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { readArtifactIdentity, realPathOf } from "../src/cross-os-platform"
-import { buildProductionFsTakeoverEvidence } from "../src/engine-launch"
+import { qualificationVerifierFor } from "../src/harnesses/registry"
 import { antigravityProfile } from "../src/harness-antigravity"
-import { claudeAcpProfile } from "../src/harness-profile"
-import { resolveAcpBinary } from "../src/launch-resolution"
+import { claudeAcpProfile, type HarnessProfile } from "../src/harness-profile"
+import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { BINDING_PREFIX, readSessionBindingDocument, type NativeDelegationStore } from "../src/opencode/provider-adapter"
 import { sameArtifactIdentity } from "../src/opencode/runtime/engine-policy"
 import {
@@ -185,91 +185,131 @@ describe("ACP-V2-62 Pass 1 B: governed upgrade provenance, pre-spawn refusal, po
     await ndOk.close()
   })
 
-  test("2. changed artifact omits stale pin.version: stale V1 fs evidence refuses unverified-version-change with fs:false, genuine fresh proof qualifies clientCapabilities.fs and refuses known major bumps pre-spawn", async () => {
+  test("2. production claude withdraws client-fs; synthetic qualified harness enforces stale V1 refusal, fresh V2 qualification, and same-path major-bump pre-spawn refusal", async () => {
     const dir = makeScratch("client-fs-stamp")
-    const mkPkg = (ver: string, wireLog: string, agentVersion?: string) => {
-      const pkgRoot = join(dir, "opt", "homebrew", "Cellar", "claude-agent-acp", ver, "libexec", "lib", "node_modules", "@agentclientprotocol", "claude-agent-acp")
+    const syntheticFsProfile: HarnessProfile = {
+      ...claudeAcpProfile,
+      id: "synthetic-fs",
+      provider: "synthetic-fs",
+      historicalProviders: [],
+      internalAgent: "synthetic-fs-delegate",
+      options: { bin: "synthetic_fs_bin" },
+      launch: {
+        ...claudeAcpProfile.launch,
+        envOverride: "SYNTHETIC_FS_BIN",
+        envOverrideAliases: [],
+        acpVersion: "0.118.1",
+        acpPackage: "@synthetic/fs-acp",
+        defaultCommand: "synthetic-fs-acp",
+        argv: (bin) => [bin],
+      },
+      observation: { tool: "synthetic-fs-observation", metaKey: "synthetic-fs", permissionPrefix: "synthetic-fs-" },
+    }
+    const mkPkg = (
+      ver: string,
+      wireLog: string,
+      agentVersion?: string,
+      pkg: { readonly name: string; readonly binName: string } = { name: "@synthetic/fs-acp", binName: "synthetic-fs-acp" },
+    ) => {
+      const pkgRoot = join(dir, "opt", "homebrew", "Cellar", pkg.binName, ver, "libexec", "lib", "node_modules", ...pkg.name.split("/"))
       const bin = join(pkgRoot, "dist", "index.js")
-      writeForkCapableAcpBin(bin, { agentVersion, wireLog, agentName: "claude-acp", salt: `cfs-${ver}-${agentVersion ?? "omit"}` })
-      writeFileSync(join(pkgRoot, "package.json"), JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: ver, bin: { "claude-agent-acp": "./dist/index.js" } }))
+      writeForkCapableAcpBin(bin, { agentVersion, wireLog, agentName: pkg.binName, salt: `cfs-${pkg.binName}-${ver}-${agentVersion ?? "omit"}` })
+      writeFileSync(join(pkgRoot, "package.json"), JSON.stringify({ name: pkg.name, version: ver, bin: { [pkg.binName]: "./dist/index.js" } }))
       return bin
     }
+
+    // Production claude-acp carries zero receipts even on valid cellar packages.
+    expect(qualificationVerifierFor(claudeAcpProfile.id)?.receiptCount).toBe(0)
+
     const v1Log = join(dir, "cfs-v1.ndjson")
     const v2StaleLog = join(dir, "cfs-v2-stale.ndjson")
     const v2FreshLog = join(dir, "cfs-v2-fresh.ndjson")
     const binV1 = mkPkg("0.118.1", v1Log, "0.118.1")
     const binV2Omit = mkPkg("0.118.2", v2StaleLog, undefined)
-    const link = join(dir, "opt", "homebrew", "bin", "claude-agent-acp")
+    const link = join(dir, "opt", "homebrew", "bin", "synthetic-fs-acp")
     mkdirSync(dirname(link), { recursive: true })
     symlinkSync(binV1, link)
 
-    const freshEvidence = () =>
-      buildProductionFsTakeoverEvidence(
-        claudeAcpProfile,
-        resolveAcpBinary(claudeAcpProfile.launch, { optionBin: link }, dir, { PATH: process.env["PATH"] ?? "" }),
-        true,
-      )
-    const staleV1Evidence = freshEvidence()
-    expect(staleV1Evidence?.acpBinary.version).toBe("0.118.1")
+    const planScope = makePlanScope(dir)
+    const planRules = planScope.kind === "resolved" ? planScope.rules : []
+    const makeTrustedFor = (targetBin: string, version: string, mode: string, rules = planRules, independentChannels: readonly string[] = ["vendor-plan-mode"]) =>
+      buildSyntheticTrustedQualification({
+        harnessId: syntheticFsProfile.id,
+        dialectId: syntheticFsProfile.dialect.id,
+        version,
+        executableSha256: readArtifactIdentity(realPathOf(targetBin)).sha256,
+        resolvedBin: realPathOf(targetBin),
+        argv: [realPathOf(targetBin)],
+        cwd: dir,
+        effectiveMode: mode,
+        rules,
+        independentChannels,
+        actions: [["read", "ask"], ["read", "deny"], ["edit", "ask"], ["edit", "deny"]],
+      })
+
+    const trustedV1 = makeTrustedFor(binV1, "0.118.1", "plan")
 
     const store = makeMemoryStore()
     const parentID = "ses_parent_cfs"
     const sid = "ses_child_cfs"
     const d1 = makeTestDriver({
-      profile: claudeAcpProfile,
+      profile: syntheticFsProfile,
       cwd: dir,
       storage: store,
       bin: link,
       parentID,
-      scope: makePlanScope(dir),
+      scope: planScope,
       permissionBridge: makeAllowPermissionBridge(),
-      fsTakeoverEvidence: freshEvidence,
+      qualificationVerifier: trustedV1.verifier,
+      qualificationEnv: trustedV1.qualificationEnv,
     }, cleanups)
-    const r1 = await collectStreamParts((await d1.doStream(makeCellarTurnCalls(claudeAcpProfile.provider, sid, parentID, "", "plan").turn1)).stream)
+    const r1 = await collectStreamParts((await d1.doStream(makeCellarTurnCalls(syntheticFsProfile.provider, sid, parentID, "", "plan").turn1)).stream)
     expect(r1.errorText).toBe("")
     expect(initClientFsFromWire(v1Log)).toEqual({ readTextFile: true, writeTextFile: true })
     await d1.close()
     const savedV1 = structuredClone(store.map.get(`${BINDING_PREFIX}${sid}`))
     const hashV1 = readArtifactIdentity(binV1).sha256
 
-    // 2a. Stale static V1 evidence on upgraded V2 binary with omitted agentInfo.version:
+    // 2a. Stale V1 receipt on upgraded V2 binary with omitted agentInfo.version:
     // never reuses stale V1 version or fs proof -> fs:false and refuses unverified-version-change.
     unlinkSync(link)
     symlinkSync(binV2Omit, link)
     const staleStore = makeMemoryStore()
     staleStore.map.set(`${BINDING_PREFIX}${sid}`, structuredClone(savedV1))
     const dStale = makeTestDriver({
-      profile: claudeAcpProfile,
+      profile: syntheticFsProfile,
       cwd: dir,
       storage: staleStore,
       bin: link,
       parentID,
-      scope: makePlanScope(dir),
+      scope: planScope,
       permissionBridge: makeAllowPermissionBridge(),
-      fsTakeoverEvidence: staleV1Evidence,
+      qualificationVerifier: trustedV1.verifier,
+      qualificationEnv: trustedV1.qualificationEnv,
     }, cleanups)
-    const rStale = await collectStreamParts((await dStale.doStream(makeCellarTurnCalls(claudeAcpProfile.provider, sid, parentID, r1.text, "plan").cont)).stream)
+    const rStale = await collectStreamParts((await dStale.doStream(makeCellarTurnCalls(syntheticFsProfile.provider, sid, parentID, r1.text, "plan").cont)).stream)
     expect(rStale.errorText).toContain("refusing unverified version change")
     expect(initClientFsFromWire(v2StaleLog)).toEqual({ readTextFile: false, writeTextFile: false })
     await dStale.close()
 
-    // 2b. Genuine fresh V2 buildProductionFsTakeoverEvidence on V2 binary with omitted agentInfo.version:
+    // 2b. Fresh trusted V2 QualificationReceipt on V2 binary with omitted agentInfo.version:
     // supplies verified "0.118.2" proof, qualifies clientCapabilities.fs, and persists upgradedFrom.
     const binV2Fresh = mkPkg("0.118.2", v2FreshLog, undefined)
     unlinkSync(link)
     symlinkSync(binV2Fresh, link)
-    expect(freshEvidence()?.acpBinary.version).toBe("0.118.2")
+    const trustedV2 = makeTrustedFor(binV2Fresh, "0.118.2", "plan")
     const d2 = makeTestDriver({
-      profile: claudeAcpProfile,
+      profile: syntheticFsProfile,
       cwd: dir,
       storage: store,
       bin: link,
       parentID,
-      scope: makePlanScope(dir),
+      scope: planScope,
       permissionBridge: makeAllowPermissionBridge(),
-      fsTakeoverEvidence: freshEvidence,
+      qualificationVerifier: trustedV2.verifier,
+      qualificationEnv: trustedV2.qualificationEnv,
     }, cleanups)
-    const r2 = await collectStreamParts((await d2.doStream(makeCellarTurnCalls(claudeAcpProfile.provider, sid, parentID, r1.text, "plan").cont)).stream)
+    const r2 = await collectStreamParts((await d2.doStream(makeCellarTurnCalls(syntheticFsProfile.provider, sid, parentID, r1.text, "plan").cont)).stream)
     expect(r2.errorText).toBe("")
     expect(initClientFsFromWire(v2FreshLog)).toEqual({ readTextFile: true, writeTextFile: true })
     const afterFresh = readSessionBindingDocument(store.map.get(`${BINDING_PREFIX}${sid}`))
@@ -280,35 +320,34 @@ describe("ACP-V2-62 Pass 1 B: governed upgrade provenance, pre-spawn refusal, po
     }
     await d2.close()
 
-    // 2c. Same-path (non-cellar) major bump proven by fresh manifest evidence refuses before initialize.
+    // 2c. Same-path (non-cellar) major bump proven by fresh trusted receipt refuses before initialize.
     const sameDir = join(dir, "direct-pkg")
     const sameBin = join(sameDir, "dist", "index.js")
     const sameLog1 = join(dir, "same-1.ndjson")
     const sameLogMajor = join(dir, "same-major.ndjson")
-    writeForkCapableAcpBin(sameBin, { agentVersion: "0.118.1", wireLog: sameLog1, agentName: "claude-acp", salt: "same-1" })
-    writeFileSync(join(sameDir, "package.json"), JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: "0.118.1", bin: { "claude-agent-acp": "./dist/index.js" } }))
-    const sameEvidence = () =>
-      buildProductionFsTakeoverEvidence(
-        claudeAcpProfile,
-        resolveAcpBinary(claudeAcpProfile.launch, { optionBin: sameBin }, dir, { PATH: process.env["PATH"] ?? "" }),
-        true,
-      )
+    writeForkCapableAcpBin(sameBin, { agentVersion: "0.118.1", wireLog: sameLog1, agentName: "synthetic-fs", salt: "same-1" })
+    writeFileSync(join(sameDir, "package.json"), JSON.stringify({ name: "@synthetic/fs-acp", version: "0.118.1", bin: { "synthetic-fs-acp": "./dist/index.js" } }))
+    const openRules = [{ action: "*", resource: "*", effect: "allow" as const }]
+    const trustedSameV1 = makeTrustedFor(sameBin, "0.118.1", "default", openRules, [])
     const sameStore = makeMemoryStore()
     const dSame1 = makeTestDriver({
-      profile: claudeAcpProfile, cwd: dir, storage: sameStore, bin: sameBin, parentID,
-      fsTakeoverEvidence: sameEvidence,
+      profile: syntheticFsProfile, cwd: dir, storage: sameStore, bin: sameBin, parentID,
+      qualificationVerifier: trustedSameV1.verifier,
+      qualificationEnv: trustedSameV1.qualificationEnv,
     }, cleanups)
-    const rSame1 = await collectStreamParts((await dSame1.doStream(makeCellarTurnCalls(claudeAcpProfile.provider, "ses_same_maj", parentID, "").turn1)).stream)
+    const rSame1 = await collectStreamParts((await dSame1.doStream(makeCellarTurnCalls(syntheticFsProfile.provider, "ses_same_maj", parentID, "").turn1)).stream)
     expect(rSame1.errorText).toBe("")
     await dSame1.close()
 
-    writeForkCapableAcpBin(sameBin, { agentVersion: "1.0.0", wireLog: sameLogMajor, agentName: "claude-acp", salt: "same-major" })
-    writeFileSync(join(sameDir, "package.json"), JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: "1.0.0", bin: { "claude-agent-acp": "./dist/index.js" } }))
+    writeForkCapableAcpBin(sameBin, { agentVersion: "1.0.0", wireLog: sameLogMajor, agentName: "synthetic-fs", salt: "same-major" })
+    writeFileSync(join(sameDir, "package.json"), JSON.stringify({ name: "@synthetic/fs-acp", version: "1.0.0", bin: { "synthetic-fs-acp": "./dist/index.js" } }))
+    const trustedSameMajor = makeTrustedFor(sameBin, "1.0.0", "default", openRules, [])
     const dSameMajor = makeTestDriver({
-      profile: claudeAcpProfile, cwd: dir, storage: sameStore, bin: sameBin, parentID,
-      fsTakeoverEvidence: sameEvidence,
+      profile: syntheticFsProfile, cwd: dir, storage: sameStore, bin: sameBin, parentID,
+      qualificationVerifier: trustedSameMajor.verifier,
+      qualificationEnv: trustedSameMajor.qualificationEnv,
     }, cleanups)
-    const rSameMajor = await collectStreamParts((await dSameMajor.doStream(makeCellarTurnCalls(claudeAcpProfile.provider, "ses_same_maj", parentID, rSame1.text).cont)).stream)
+    const rSameMajor = await collectStreamParts((await dSameMajor.doStream(makeCellarTurnCalls(syntheticFsProfile.provider, "ses_same_maj", parentID, rSame1.text).cont)).stream)
     expect(rSameMajor.errorText).toContain("major-version bump")
     expect(readWireMethods(sameLogMajor)).toEqual([])
     await dSameMajor.close()

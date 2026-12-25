@@ -380,7 +380,7 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
     expect(c1Serialized).not.toContain("token=abc")
     expect(c1ToolResults.every((tr) => tr.isError === false)).toBe(true)
 
-    // 4. Complete children 1..3 via parent inbox direct message, system idle notice, and SUBAGENT_STATE_KILLED.
+    // 4. Non-terminal progress (direct message / idle notice) never settles children; explicit terminal proof does.
     await writeJson(join(dataRoot, "brain", rootSessionId, ".system_generated", "messages", "reply-1.json"), {
       sender: specs[0].childId,
       recipient: rootSessionId,
@@ -391,6 +391,23 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       recipient: rootSessionId,
       content: "Subagent went idle",
       sourceMetadata: { conversationId: specs[1].childId },
+    })
+    await waitUntil(() =>
+      h.partsOf(c1SessionId).some((p) => p.type === "text-delta" && p.delta.includes("PASS: 0 standards blockers.")) &&
+      h.partsOf(c2SessionId).some((p) => p.type === "text-delta" && p.delta.includes("Subagent went idle")),
+    )
+    expect(h.settledByChild.has(c1SessionId)).toBe(false)
+    expect(h.settledByChild.has(c2SessionId)).toBe(false)
+
+    await writeJson(join(dataRoot, "brain", rootSessionId, ".system_generated", "subagents", `${specs[0].childId}.json`), {
+      conversationId: specs[0].childId,
+      subagentDescriptor: { typeName: specs[0].typeName, role: specs[0].role },
+      state: "SUBAGENT_STATE_COMPLETED",
+    })
+    await writeJson(join(dataRoot, "brain", rootSessionId, ".system_generated", "subagents", `${specs[1].childId}.json`), {
+      conversationId: specs[1].childId,
+      subagentDescriptor: { typeName: specs[1].typeName, role: specs[1].role },
+      state: "SUBAGENT_STATE_COMPLETED",
     })
     await writeJson(join(dataRoot, "brain", rootSessionId, ".system_generated", "subagents", `${specs[2].childId}.json`), {
       conversationId: specs[2].childId,
@@ -914,11 +931,15 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       {},
     )
 
-    await waitUntil(() => h.created.length === 2 && h.settledByChild.size >= 1)
+    await waitUntil(() => h.created.length === 2)
+    const childASessionId = h.created.find((c) => c.title === "Reviewer A (reviewer)")!.id
+    await waitUntil(() =>
+      h.partsOf(childASessionId).some((p) => p.type === "tool-result" && !p.isError && JSON.stringify(p).includes("Message delivered to parent.")),
+    )
+    expect(h.settledByChild.has(childASessionId)).toBe(false)
     await tracker.drain()
 
     expect(h.created.map((c) => c.title).sort()).toEqual(["Reviewer A (reviewer)", "Reviewer B (reviewer)"])
-    const childASessionId = h.created.find((c) => c.title === "Reviewer A (reviewer)")!.id
     const childAResults = h.partsOf(childASessionId).filter((p): p is Extract<LanguageModelV3StreamPart, { type: "tool-result" }> => p.type === "tool-result")
     expect(childAResults.some((r) => JSON.stringify(r).includes("without a terminal"))).toBe(false)
     expect(childAResults.some((r) => !r.isError && JSON.stringify(r).includes("Message delivered to parent."))).toBe(true)
@@ -1093,12 +1114,24 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
         })
       }
 
-      // Complete call_mid mid-turn; keep call_bg running!
+      await writeLines(join(dataRoot, "brain", childMidId, ".system_generated", "logs", "transcript.jsonl"), [
+        { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", content: "Mid Reviewer finished cleanly." },
+      ])
+
+      // Progress then explicit terminal: progress delivery alone never settles the child mid-turn!
       await writeJson(join(dataRoot, "brain", rootSessionId, ".system_generated", "messages", "reply-mid.json"), {
         id: "reply-mid",
         sender: childMidId,
         recipient: rootSessionId,
-        content: "Mid Reviewer finished cleanly.",
+        content: "Halfway, still working.",
+      })
+      await Bun.sleep(80)
+      expect(observedParts.some((p) => p.type === "tool-result" && p.toolCallId === "call_mid")).toBe(false)
+
+      await writeJson(join(dataRoot, "brain", rootSessionId, ".system_generated", "subagents", `${childMidId}.json`), {
+        conversationId: childMidId,
+        subagentDescriptor: { typeName: "reviewer", role: "Mid Reviewer" },
+        state: "SUBAGENT_STATE_COMPLETED",
       })
 
       // call_mid settles LIVE mid-turn while turnGate is still blocked!
@@ -1909,6 +1942,13 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       {},
     )
 
+    await waitUntil(() => h.created.length === 2)
+    expect(h.settledByChild.size).toBe(0)
+    for (const [cid, role, typeName] of [[child1, "Batch A", "reviewer"], [child2, "Batch B", "executor"]] as const) {
+      await writeJson(join(dataRoot, "brain", rootSessionId, ".system_generated", "subagents", `${cid}.json`), {
+        conversationId: cid, subagentDescriptor: { typeName, role }, state: "SUBAGENT_STATE_COMPLETED",
+      })
+    }
     await waitUntil(() => h.settledByChild.size === 2)
     await tracker.drain()
     expect(h.created).toHaveLength(2)
@@ -2050,6 +2090,15 @@ describe("Antigravity 1.5.22 detached subagent streaming and child tool schema b
       sender: childId,
       recipient: rootSessionId,
       content: "Scoped watch complete",
+    })
+    await waitUntil(() =>
+      h.partsOf(expectedChildSessionId).some((p) => p.type === "text-delta" && p.delta.includes("Scoped watch complete")),
+    )
+    expect(h.settledByChild.has(expectedChildSessionId)).toBe(false)
+    await writeJson(join(dataRoot, "brain", rootSessionId, ".system_generated", "subagents", `${childId}.json`), {
+      conversationId: childId,
+      subagentDescriptor: { typeName: "executor", role: "Account Scoped Child" },
+      state: "SUBAGENT_STATE_COMPLETED",
     })
     await waitUntil(() => h.settledByChild.get(expectedChildSessionId)?.state === "completed")
     expect(h.settledByChild.get(expectedChildSessionId)?.text).toContain("Scoped watch complete")

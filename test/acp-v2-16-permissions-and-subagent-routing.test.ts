@@ -1095,7 +1095,10 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
           return { stopReason: "end_turn", text: "parent done", thoughts: "" }
         },
         cancel: async () => { releasePrompt?.() },
-        setMode: async () => ({}),
+        setMode: async (sid, modeId) => {
+          events?.onUpdate?.(sid, { sessionUpdate: "current_mode_update", currentModeId: modeId }, {})
+          return {}
+        },
         setConfigOption: async () => ({}),
         close: async () => { releasePrompt?.() },
       }
@@ -1143,13 +1146,13 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
       return { done, release: () => { releasePrompt?.() } }
     }
 
-    const emitSubagentSpawned = (subagentSessionId: string, agentId: string, toolCallId: string) => {
+    const emitSubagentSpawned = (subagentSessionId: string, agentId: string, toolCallId: string, isBackground = true) => {
       const update: SessionUpdate = { sessionUpdate: "subagent_spawned" }
       const meta: UpdateMeta = {
         subagentSessionId,
         subagentId: agentId,
         subagentToolCallId: toolCallId,
-        subagentStarted: { agentId, title: `Subagent ${agentId}`, isBackground: true },
+        subagentStarted: { agentId, title: `Subagent ${agentId}`, isBackground },
       }
       events!.onUpdate?.("foreign-root-sub", update, meta)
     }
@@ -2223,7 +2226,7 @@ describe("ACP-V2-16 Slice 3A: Mode-B front-facing subagent ask router", () => {
       const abortController = new AbortController()
       const h = createModeBHarness({ cwd, bridge })
       const turn = await h.startActiveTurn(abortController.signal)
-      h.emitSubagentSpawned(`foreign-sub-${mode}`, `ag_${mode}`, `call_${mode}`)
+      h.emitSubagentSpawned(`foreign-sub-${mode}`, `ag_${mode}`, `call_${mode}`, mode !== "parent-abort")
       const askPromise = h.getEvents().onPermission!({
         sessionId: `foreign-sub-${mode}`,
         toolCall: { toolCallId: `tc_${mode}`, kind: "execute", title: "Sub run", rawInput: { command: "echo hi" } },
@@ -2321,7 +2324,7 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
       roleRef: { current: NativeRoleScope },
     ) => {
       let sessionSeq = 0
-      const spawnEngine: SpawnEngine = async () => ({
+      const spawnEngine: SpawnEngine = async (input) => ({
         alive: true,
         newSession: async () => ({
           sessionId: `foreign-sw-${++sessionSeq}`,
@@ -2342,7 +2345,10 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
         }),
         prompt: async () => ({ stopReason: "end_turn", text: "ok", thoughts: "" }),
         cancel: async () => {},
-        setMode: async () => ({}),
+        setMode: async (sid, modeId) => {
+          input.events.onUpdate?.(sid, { sessionUpdate: "current_mode_update", currentModeId: modeId }, {})
+          return {}
+        },
         setConfigOption: async (_sid, _id, value) => ({
           configOptions: [{
             id: "model",
@@ -2902,7 +2908,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         ask: async (input) => ({ kind: "decided", id: input.id, effect: "allow", reply: "once", source: "user" }),
       },
       roleScope: async () => claudeRole,
-      spawnEngine: async () => ({
+      spawnEngine: async (input) => ({
         alive: true,
         newSession: async () => ({
           sessionId: "foreign-b1-claude",
@@ -2916,6 +2922,7 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
         setMode: async (_sid, modeId) => {
           claudeModes.push(modeId)
           claudeCurrentMode = modeId
+          input.events.onUpdate?.(_sid, { sessionUpdate: "current_mode_update", currentModeId: modeId }, {})
           return {}
         },
         setConfigOption: async () => ({}),
@@ -3101,7 +3108,10 @@ describe("ACP-V2-16 Wave 2A review remediation regressions (B-1, B-2, B-3, M-1, 
               return { stopReason: "end_turn", text: "done", thoughts: "" }
             },
             cancel: async () => { releasePrompt?.() },
-            setMode: async () => ({}),
+            setMode: async (sid, modeId) => {
+              events?.onUpdate?.(sid, { sessionUpdate: "current_mode_update", currentModeId: modeId }, {})
+              return {}
+            },
             setConfigOption: async () => ({}),
             close: async () => { releasePrompt?.() },
           }

@@ -7,6 +7,7 @@ import type { SwitchVerdict } from "../native-switch"
 import type { NativeScopePolicy, NativeSessionParentage } from "../../core/permission-policy"
 import { evaluateResumeVerdict } from "../../resume-policy"
 import type { CanonicalHarnessSession, NativeCreationPolicy, NativeDelegationDriverOptions, OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
+import type { TurnAuthorityHandle } from "./admission-authority"
 import type { AdmissionBindingCursor, connectAdmissionEngine } from "./admission-engine"
 import { resumePauseGate } from "./admission-resume"
 import type { TrajectorySwitchCause } from "./admission-switch"
@@ -68,6 +69,7 @@ interface BindAdmissionInput {
   readonly selectionStamp?: NativeSelectionStamp
   readonly cursor: AdmissionBindingCursor
   readonly serving: Awaited<ReturnType<typeof connectAdmissionEngine>>
+  readonly authority?: TurnAuthorityHandle
   readonly qualifiesPlanUpgrade?: (servingEngine: Pick<CanonicalHarnessSession, "provenance">) => boolean
   readonly permissionSelection: AdmittedPermissionModeSelection
 }
@@ -144,7 +146,7 @@ const checkPreAttachMarks = async (
     if (fresh.kind === "unconfirmed") {
       if (!hasUnconfirmed) runtime.unconfirmedForeign.setFor(bound.accountId, bound.foreignSessionID, fresh)
       journalDriftVerdict(runtime, "marked", bound.foreignSessionID, childSessionID, fresh, bound.turn)
-      const gateResult = await resumePauseGate(runtime, { actor, childSessionID, stampRead, deliveredIds, targetKey, session }, bound, fresh)
+      const gateResult = await resumePauseGate(runtime, { actor, childSessionID, stampRead, deliveredIds, targetKey, session, ...(input.authority === undefined ? {} : { authority: input.authority }) }, bound, fresh)
       release()
       return { kind: "stopped" as const, result: gateResult }
     }
@@ -320,7 +322,7 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
     return stoppedError(new Error(settingsRefusalMessage(childSessionID, bound.foreignSessionID, attachedLoad.verdict.drifts, actor)))
   }
   if (attachedLoad.verdict?.kind === "unconfirmed") {
-    const gateResult = await resumePauseGate(runtime, { actor, childSessionID, stampRead, deliveredIds, targetKey, session }, bound, attachedLoad.verdict)
+    const gateResult = await resumePauseGate(runtime, { actor, childSessionID, stampRead, deliveredIds, targetKey, session, ...(input.authority === undefined ? {} : { authority: input.authority }) }, bound, attachedLoad.verdict)
     release()
     return { kind: "stopped" as const, result: gateResult }
   }
@@ -341,7 +343,7 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
 
   const stray = resumeMarkerRows(stampRead.stamp.rows.filter((row) => deliveredIds.has(row.id)), new Set(bound.consumedInputs ?? []))
   if (stray.length > 0) {
-    await persistBinding(runtime, targetKey, { ...bound, consumedInputs: [...(bound.consumedInputs ?? []), ...stray.map((marker) => marker.row.id)] })
+    await persistBinding(runtime, targetKey, { ...bound, consumedInputs: [...(bound.consumedInputs ?? []), ...stray.map((marker) => marker.row.id)] }, input.authority?.guard())
     release()
     journal(runtime, { event: "resume-resolution", outcome: "no-pending-pause", childSession: childSessionID, foreignSession: bound.foreignSessionID, turn: bound.turn })
     return stoppedError(new Error(`native delegation: a native-resume control message has no pending pause on ${actor} ${childSessionID} — refused before the next task prompt`))

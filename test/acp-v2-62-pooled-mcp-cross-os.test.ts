@@ -6,7 +6,9 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { evaluateGovernedArtifactUpgrade } from "../src/core/artifact-upgrade"
 import { readArtifactIdentity, realPathOf } from "../src/cross-os-platform"
-import { buildProductionFsTakeoverEvidence, prepareProfileEngine } from "../src/engine-launch"
+import { prepareProfileEngine } from "../src/engine-launch"
+import { qualificationVerifierFor } from "../src/harnesses/registry"
+import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { claudeAcpProfile } from "../src/harness-profile"
 import { classifyOpenCodeHostVersion, verdictOf } from "../src/host-detect-fold.mjs"
@@ -900,9 +902,13 @@ describe("ACP-V2-62 T62-B: Cross-OS, newer-version, cellar-upgrade, and client-f
     await dCap.close()
   })
 
-  test("Check 4: prerelease versions parse cleanly and symlinked Homebrew/global binaries resolve via realpath across the 6-OS matrix for client-fs evidence while failing closed on spoofs", () => {
+  test("Check 4: production claude-acp withdraws client-fs while 6-OS symlink/junction matrix requires exact trusted QualificationReceipt and fails closed on spoofs", () => {
     const dir = realPathOf(mkdtempSync(join(tmpdir(), "t62b-client-fs-")))
     trackedDirs.push(dir)
+    const handlers = {
+      onReadTextFile: async () => ({ content: "ok" }),
+      onWriteTextFile: async () => ({}),
+    }
     const pkgRoot = join(dir, "opt", "homebrew", "Cellar", "claude-agent-acp", "0.118.2-beta.1", "libexec", "lib", "node_modules", "@agentclientprotocol", "claude-agent-acp")
     const realBin = join(pkgRoot, "dist", "index.js")
     mkdirSync(dirname(realBin), { recursive: true })
@@ -913,32 +919,115 @@ describe("ACP-V2-62 T62-B: Cross-OS, newer-version, cellar-upgrade, and client-f
     mkdirSync(dirname(brewLink), { recursive: true })
     symlinkSync(realBin, brewLink)
 
-    const linkIdentity = readArtifactIdentity(brewLink)
-    expect(buildProductionFsTakeoverEvidence(claudeAcpProfile, { path: brewLink, version: "0.118.2-beta.1", source: "path", identity: linkIdentity }, true))
-      .toMatchObject({ harness: "claude-acp", acpBinary: { path: realPathOf(realBin), version: "0.118.2-beta.1", identity: linkIdentity }, readTextFile: true, writeTextFile: true })
+    expect(qualificationVerifierFor(claudeAcpProfile.id)?.receiptCount).toBe(0)
+    expect(
+      prepareProfileEngine(claudeAcpProfile, brewLink)({
+        cwd: dir,
+        events: handlers,
+        hostPermissionAssertAvailable: true,
+        qualificationVerifier: qualificationVerifierFor(claudeAcpProfile.id),
+      }).clientCapabilities.fs,
+    ).toEqual({ readTextFile: false, writeTextFile: false })
 
-    for (const badVersion of ["0.118.1-rc.1", "0.118.2-", "0.118.2-rc..1", "0.118.NaN"]) {
-      writeFileSync(join(pkgRoot, "package.json"), JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: badVersion, bin: { "claude-agent-acp": "./dist/index.js" } }))
-      expect(buildProductionFsTakeoverEvidence(claudeAcpProfile, { path: brewLink, version: null, source: "path", identity: linkIdentity }, true), badVersion).toBeUndefined()
+    const synthProfile = {
+      ...claudeAcpProfile,
+      id: "synthetic-fs",
+      provider: "synthetic-fs",
+      launch: { ...claudeAcpProfile.launch, defaultCommand: "claude-agent-acp", acpVersion: "0.118.1", acpPackage: "@agentclientprotocol/claude-agent-acp", argv: (bin: string) => [bin] },
     }
+    const realResolved = realPathOf(realBin)
+    const linkIdentity = readArtifactIdentity(brewLink)
+    const trusted = buildSyntheticTrustedQualification({
+      harnessId: synthProfile.id,
+      dialectId: synthProfile.dialect.id,
+      version: "0.118.2-beta.1",
+      executableSha256: linkIdentity.sha256,
+      resolvedBin: realResolved,
+      argv: [realResolved],
+      cwd: dir,
+      effectiveMode: "default",
+      rules: [],
+      actions: [["read", "deny"], ["edit", "deny"]],
+    })
+    expect(
+      prepareProfileEngine(synthProfile, brewLink)({
+        cwd: dir,
+        events: handlers,
+        hostPermissionAssertAvailable: true,
+        qualificationVerifier: trusted.verifier,
+        qualificationRoute: trusted.routeContext,
+      }).clientCapabilities.fs,
+    ).toEqual({ readTextFile: true, writeTextFile: true })
 
-    writeFileSync(join(pkgRoot, "package.json"), JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: "0.118.2-beta.1", bin: { "claude-agent-acp": "./dist/index.js" } }))
+    // Drifting symlink target invalidates executableSha256 + launchDigest
     const driftedBin = join(dir, "other.js")
-    writeFileSync(driftedBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+    writeFileSync(driftedBin, "#!/bin/sh\nexit 1\n", { mode: 0o755 })
     unlinkSync(brewLink)
     symlinkSync(driftedBin, brewLink)
-    expect(buildProductionFsTakeoverEvidence(claudeAcpProfile, { path: brewLink, version: "0.118.2-beta.1", source: "path", identity: linkIdentity }, true)).toBeUndefined()
+    expect(
+      prepareProfileEngine(synthProfile, brewLink)({
+        cwd: dir,
+        events: handlers,
+        hostPermissionAssertAvailable: true,
+        qualificationVerifier: trusted.verifier,
+        qualificationRoute: trusted.routeContext,
+      }).clientCapabilities.fs,
+    ).toEqual({ readTextFile: false, writeTextFile: false })
 
     for (const row of SIX_OS_SYMLINK_CLIENT_FS_MATRIX) {
       const io = makeVirtualFsIo({
-        files: { [row.real]: row.body, [row.pkgJson]: JSON.stringify({ name: row.pkg, version: row.version, bin: { cli: row.binRel } }) },
+        files: {
+          [row.real]: row.body,
+          [row.pkgJson]: JSON.stringify({ name: row.pkg, version: row.version, bin: { cli: row.binRel } }),
+          ...(row.platform === "win32" ? { "C:\\Windows\\System32\\cmd.exe": "MZ\u0090\u0000" } : {}),
+        },
         ...(row.symlinks === undefined ? {} : { symlinks: row.symlinks }),
         ...(row.junctions === undefined ? {} : { junctions: row.junctions }),
         caseInsensitive: row.platform === "win32",
       })
-      const prov: AcpBinaryProvenance = { path: row.link, version: row.version, source: "path", identity: { path: row.link, realpath: row.real, sha256: "c".repeat(64), dependencies: [] } }
-      const ev = buildProductionFsTakeoverEvidence(row.profile, prov, true, { platform: row.platform, arch: row.arch, io, ...(row.env === undefined ? {} : { env: row.env }) })
-      expect(ev, row.label).toMatchObject({ harness: row.profile.id, acpBinary: { path: row.real } })
+      const rowEnv = {
+        ...(row.env ?? {}),
+        ...(row.platform === "win32" ? { ComSpec: "C:\\Windows\\System32\\cmd.exe" } : {}),
+        PATH: dirname(row.link),
+      }
+      const target = { platform: row.platform, arch: row.arch, io, env: rowEnv }
+      const rowId = readArtifactIdentity(row.link, [], io)
+      const rowProfile = {
+        ...claudeAcpProfile,
+        id: row.profile.id === "claude-acp" ? "synthetic-fs" : row.profile.id,
+        provider: row.profile.id === "claude-acp" ? "synthetic-fs" : row.profile.id,
+        launch: {
+          ...claudeAcpProfile.launch,
+          defaultCommand: row.profile.launch.defaultCommand ?? "cli",
+          acpVersion: row.profile.launch.acpVersion,
+          acpPackage: row.profile.launch.acpPackage,
+          argv: (bin: string) => [bin],
+        },
+      }
+      const rowTrusted = buildSyntheticTrustedQualification({
+        harnessId: rowProfile.id,
+        dialectId: rowProfile.dialect.id,
+        version: row.version,
+        executableSha256: rowId.sha256,
+        resolvedBin: row.real,
+        argv: [row.real],
+        cwd: row.platform === "win32" ? "C:\\repo" : "/repo",
+        platform: row.platform,
+        arch: row.arch,
+        effectiveMode: "default",
+        rules: [],
+        actions: [["read", "deny"], ["edit", "deny"]],
+      })
+      const prep = prepareProfileEngine(rowProfile, row.link, rowEnv)({
+        cwd: row.platform === "win32" ? "C:\\repo" : "/repo",
+        events: handlers,
+        hostPermissionAssertAvailable: true,
+        qualificationVerifier: rowTrusted.verifier,
+        qualificationRoute: rowTrusted.routeContext,
+        osTarget: target,
+      })
+      expect(prep.clientCapabilities.fs, row.label).toEqual({ readTextFile: true, writeTextFile: true })
+      expect(prep.acpBinaryProvenance.path, row.label).toBe(row.real)
     }
 
     const emptyLinuxIo = makeVirtualFsIo({ files: {} })

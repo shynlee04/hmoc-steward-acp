@@ -31,7 +31,7 @@ export {
 } from "./native-switch-reconcile"
 
 // The one live-catalog snapshot builder: mode support resolves through
-// resolveAdvertisedMode so URI-addressed catalogs (Copilot `#agent`/`#plan`)
+// resolveAdvertisedMode so URI-addressed catalogs (`#agent`/`#plan`)
 // match bare-slug profile candidates and vice versa.
 export const buildLiveCatalogSnapshot = (input: {
   readonly profile: HarnessProfile

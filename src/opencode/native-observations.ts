@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto"
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { AcpJson, AcpJsonObject, ForeignToolUpdate } from "../acp"
 import type { ForeignReachability } from "../foreign-reachability"
-import type { HarnessProfile } from "../harness-profile"
-import { asString, CAPACITY_FAILURE_REMEDY, standardDialect, type ForeignToolFacts } from "../wire-dialect"
+import type { HarnessProfile } from "../harness-profile-types"
+import { asString, CAPACITY_FAILURE_REMEDY, standardDialect, type ForeignToolFacts } from "../wire-dialect-core"
 import { compactBlock, compactDiffBlock, reportedTextOutput } from "./native-observation-blocks"
+import { ownerScopeForRoot, toolKey, type OwnerScope } from "./tool-owner"
 import {
   boundSummary,
   compactBody,
@@ -27,17 +29,12 @@ type ObservationEffect = { readonly kind: "ignored" } | { readonly kind: "accept
 interface ObservationOptions {
   readonly identity: { readonly childSessionID: string; readonly foreignSessionID: string; readonly turn: number }
   readonly profile: Pick<HarnessProfile, "provider" | "observation" | "dialect">
-  // NBR-10 (REQ-NBR-21): the driver's reachability verdict for one foreign
-  // `status:"failed"` terminal observation — invoked with the same failure
-  // text the card shows, and nothing else. A non-"unclassified" verdict
-  // annotates the result part; anything else leaves it plain. ACP v1
-  // carries no independently proven failure-owned path, so the call's own
-  // request operands (rawInput/locations/diffs) are never passed here —
-  // they describe what the call asked for, not which operation failed.
   readonly reachability?: (failure: {
     readonly toolCallId: string
     readonly text: string
+    readonly ownerScope?: OwnerScope
   }) => ForeignReachability | undefined
+  readonly singleOwnerHistory?: boolean
 }
 
 const FOREIGN_TERMINAL_STATUSES: ReadonlySet<AcpJson> = new Set<AcpJson>(["completed", "failed", "cancelled"])
@@ -46,13 +43,11 @@ type ObservationPresentation =
   | { readonly kind: "waiting" | "settled" }
   | { readonly kind: "called" | "held"; readonly name: string }
 
-// Per-stream fold of one foreign `toolCallId`, bounded by the latest state:
-// merged wire fields (no raw frames), the latest reported blocks, distinct
-// pre-result diffs, a compact lifecycle, and its genuine call/result state.
 interface Observation {
+  readonly rawToolCallId: string
+  readonly ownerScope: OwnerScope
   data: AcpJsonObject
   blocks: readonly AcpJson[]
-  // Latest blocks from a `tool_call_update`; call-time content is a preview, not output.
   outputBlocks: readonly AcpJson[] | undefined
   readonly lifecycle: AcpJsonObject[]
   lastSignature: string | undefined
@@ -61,8 +56,8 @@ interface Observation {
   presentation: ObservationPresentation
 }
 
-const newObservation = (): Observation => ({
-  data: {}, blocks: [], outputBlocks: undefined, lifecycle: [], lastSignature: undefined, diffs: [],
+const newObservation = (rawToolCallId: string, ownerScope: OwnerScope): Observation => ({
+  rawToolCallId, ownerScope, data: {}, blocks: [], outputBlocks: undefined, lifecycle: [], lastSignature: undefined, diffs: [],
   hasCall: false, presentation: { kind: "waiting" },
 })
 
@@ -77,13 +72,12 @@ const missingSignals = (state: Observation, hasDerivedOutput = false): AcpJson[]
 
 const RESERVED_CALL_PREFIX = "steward:"
 
-// Escapes wire toolCallIds that collide with Steward's synthetic call-ID prefix
-// so OpenCode's runner never crashes on duplicate toolCallIds within a turn.
 const wireEmittedCallId = (wireId: string): string =>
   wireId.startsWith(RESERVED_CALL_PREFIX) ? `${RESERVED_CALL_PREFIX}wire:${wireId}` : wireId
 
 export const createNativeObservations = (options: ObservationOptions) => {
   const observations = new Map<string, Observation>()
+  const fallbackScope = ownerScopeForRoot("default", options.identity.foreignSessionID)
   let settledCount = 0
   let capacityCount = 0
   const planSignatures = new Map<string, string>()
@@ -91,10 +85,19 @@ export const createNativeObservations = (options: ObservationOptions) => {
   const correlation = (toolCallId: string): AcpJsonObject => ({
     ...options.identity, toolCallId,
   })
+  const hostCallId = (state: Observation): string => {
+    const escaped = wireEmittedCallId(state.rawToolCallId)
+    if (options.singleOwnerHistory === true || (state.ownerScope.childId === null && state.ownerScope.launchId === "root")) {
+      return escaped
+    }
+    if (state.ownerScope.launchId.startsWith("unresolved:")) {
+      const conflict = [...observations.values()].some((other) => other !== state && other.rawToolCallId === state.rawToolCallId)
+      if (!conflict) return escaped
+    }
+    const suffix = createHash("sha256").update(toolKey(state.ownerScope, "")).digest("hex").slice(0, 12)
+    return `${escaped}::${suffix}`
+  }
 
-  // Card-held structured state: merged fields without raw frames or bodies,
-  // the latest blocks and retained diffs projected to compact measures, a
-  // compact lifecycle and missing signals.
   const snapshot = (state: Observation, hasDerivedOutput = false): AcpJsonObject => {
     const { rawInput, rawOutput, ...named } = state.data
     return {
@@ -108,8 +111,6 @@ export const createNativeObservations = (options: ObservationOptions) => {
     }
   }
 
-  // Results are immutable; late updates have no replacement display. Before
-  // settlement, skip only adjacent duplicates; returning content replaces current state.
   const merge = (state: Observation, observation: ForeignToolUpdate): boolean => {
     if (state.presentation.kind === "settled") return false
     const { raw, blocks, ...detail } = observation.data
@@ -139,10 +140,6 @@ export const createNativeObservations = (options: ObservationOptions) => {
     return true
   }
 
-  // The dialect decodes this state's vendor-spelled operands into typed
-  // facts once per record (MH-14). `call.name` is the reported foreign name
-  // only — never a kind-derived candidate; a dialect without a facts hook
-  // decodes the shared standard table the old raw reads validated.
   const toolFacts = options.profile.dialect.toolFacts ?? standardDialect.toolFacts
   const factsOf = (state: Observation, foreignName: string | undefined): ForeignToolFacts =>
     toolFacts?.({
@@ -153,6 +150,7 @@ export const createNativeObservations = (options: ObservationOptions) => {
       rawOutput: state.data.rawOutput,
       locations: state.data.locations,
       diffs: state.diffs,
+      content: state.outputBlocks ?? state.blocks,
     }) ?? {}
 
   const isExplicitEmptyObject = (raw: unknown): boolean =>
@@ -178,8 +176,6 @@ export const createNativeObservations = (options: ObservationOptions) => {
     const knownRole =
       facts.toolRole ??
       (foreignName === undefined ? undefined : (options.profile.dialect.toolRole?.(foreignName) ?? standardDialect.toolRole?.(foreignName)))
-    // Defer non-terminal streaming tool_call frames across all 5 dialects until
-    // operands/identity arrive (Grok 2.0.15 skeletons, Claude non-role TodoWrite, etc.).
     if (state.diffs.length === 0 && hasNoLocations) {
       if (native.name === "subagent" && isExplicitEmptyObject(state.data.rawInput)) return true
       if (
@@ -190,7 +186,6 @@ export const createNativeObservations = (options: ObservationOptions) => {
         return true
       }
     }
-    // Defer in-flight `kind: "edit"` frames lacking diffs until diff or terminal arrives.
     if (
       state.data.kind === "edit" &&
       native.name === options.profile.observation.tool &&
@@ -210,20 +205,48 @@ export const createNativeObservations = (options: ObservationOptions) => {
     const promoteDiffObservation = state.diffs.length > 1 || (facts.editHunkCount ?? 0) > 1
     const native = nativeToolInput(foreignName, state.data, facts, options.profile.observation.tool, promoteDiffObservation, options.profile.dialect, state.diffs)
     state.presentation = { kind: "called", name: native.name }
-    return { type: "tool-call", toolCallId: wireEmittedCallId(toolCallId), toolName: native.name, input: JSON.stringify(native.input), providerExecuted: true,
+    return { type: "tool-call", toolCallId: hostCallId(state), toolName: native.name, input: JSON.stringify(native.input), providerExecuted: true,
       providerMetadata: { [options.profile.provider]: { [options.profile.observation.metaKey]: snapshot(state) } } }
+  }
+
+  const explicitRawOutputError = (rawOutput: unknown): { readonly failed: true; readonly message?: string } | { readonly failed: false } => {
+    if (typeof rawOutput !== "object" || rawOutput === null || Array.isArray(rawOutput)) return { failed: false }
+    const isErr = Reflect.get(rawOutput, "isError") === true || Reflect.get(rawOutput, "is_error") === true
+    const okFalse = Reflect.get(rawOutput, "ok") === false || Reflect.get(rawOutput, "success") === false
+    const rawErr = Reflect.get(rawOutput, "error")
+    const statusVal = Reflect.get(rawOutput, "status")
+    const statusErr = (statusVal === "error" || statusVal === "failed") && rawErr !== null && rawErr !== false
+    let message: string | undefined
+    let errPresent = false
+    if (typeof rawErr === "string" && rawErr.trim() !== "") {
+      errPresent = true
+      message = rawErr.trim()
+    } else if (rawErr === true) {
+      errPresent = true
+    } else if (typeof rawErr === "object" && rawErr !== null && !Array.isArray(rawErr)) {
+      errPresent = true
+      const msg = Reflect.get(rawErr, "message")
+      if (typeof msg === "string" && msg.trim() !== "") message = msg.trim()
+    }
+    if (!isErr && !okFalse && !errPresent && !statusErr) return { failed: false }
+    if (message === undefined) {
+      const topMsg = Reflect.get(rawOutput, "message")
+      if (typeof topMsg === "string" && topMsg.trim() !== "") message = topMsg.trim()
+    }
+    return message === undefined ? { failed: true } : { failed: true, message }
   }
 
   const recordResult = (state: Observation, toolCallId: string, toolName: string): ObservationResultPart => {
     const foreignName = typeof state.data.foreignToolName === "string" ? state.data.foreignToolName : undefined
     const facts = factsOf(state, foreignName)
-    const failed = state.data.status !== "completed" || state.data.canceled === true
+    const rawOutError = state.data.status === "completed" ? explicitRawOutputError(state.data.rawOutput) : { failed: false as const }
+    const failed = state.data.status !== "completed" || state.data.canceled === true || rawOutError.failed
     const failureClass = failed ? facts.failureClass : undefined
-    // Provider metadata persists provenance without exposing it in the tool card.
     const text = reportedTextOutput(state.outputBlocks)
     const structuredOut = facts.output !== undefined && facts.output !== "" ? facts.output : undefined
     const derivedPlan = !failed && text === "" && structuredOut === undefined ? facts.planText : undefined
-    const upstreamRaw = text !== "" ? text : (structuredOut ?? (failed ? (asString(state.data.status) ?? "") : (derivedPlan ?? "")))
+    const fallbackErrText = rawOutError.failed ? (rawOutError.message ?? "tool reported error") : (asString(state.data.status) ?? "")
+    const upstreamRaw = text !== "" ? text : (structuredOut ?? (failed ? fallbackErrText : (derivedPlan ?? "")))
     const upstreamClean = sanitizeUrlsInText(upstreamRaw)
     const multiHunkDiffText =
       toolName === options.profile.observation.tool &&
@@ -243,12 +266,8 @@ export const createNativeObservations = (options: ObservationOptions) => {
       !failed && combined === ""
         ? synthesizeEmptyObservationOutput(toolName, options.profile.observation.tool, state.data, facts, state.diffs)
         : combined
-    // NBR-10: attribution runs only on a genuine foreign failure — a
-    // `status:"failed"` the foreign side itself reported. Cancelled and
-    // user-stopped calls (`canceled` meta or "cancelled" status) render
-    // through the same failed path but are never boundary evidence.
     const reachability = state.data.status === "failed" && state.data.canceled !== true
-      ? options.reachability?.({ toolCallId, text: upstreamRaw })
+      ? options.reachability?.({ toolCallId, text: upstreamRaw, ownerScope: state.ownerScope })
       : undefined
     const reachabilityNote = reachability === "foreign-boundary"
       ? "[foreign-boundary] the foreign client refused this call — the operation targeted a path outside the session workspace"
@@ -259,7 +278,7 @@ export const createNativeObservations = (options: ObservationOptions) => {
           : undefined
     const base = failureClass === "capacity" ? `${CAPACITY_FAILURE_REMEDY}\n\n${upstream}` : upstream
     const value = reachabilityNote === undefined ? base : `${reachabilityNote}\n\n${base}`
-    const result: ObservationResultPart = { type: "tool-result", toolCallId: wireEmittedCallId(toolCallId), toolName,
+    const result: ObservationResultPart = { type: "tool-result", toolCallId: hostCallId(state), toolName,
       result: { type: failed ? "error" : "text", value },
       isError: failed,
       providerMetadata: { [options.profile.provider]: { [options.profile.observation.metaKey]: { ...snapshot(state, derivedPlan !== undefined), ...(failureClass === undefined ? {} : { failureClass }), ...(reachability === undefined || reachability === "unclassified" ? {} : { reachability }) } } } }
@@ -269,26 +288,32 @@ export const createNativeObservations = (options: ObservationOptions) => {
     return result
   }
 
-  const recordUnsettledResult = (state: Observation, toolCallId: string, toolName: string): ObservationResultPart => {
+  const recordUnsettledResult = (state: Observation, toolCallId: string, toolName: string, reason = "turn-end"): ObservationResultPart => {
     const rawStatus = state.data.status ?? null
+    const terminalReason =
+      reason === "turn-end" ? "turn_end_without_terminal_update" : `turn_${reason}_without_terminal_update`
     const unsettledSnapshot: AcpJsonObject = {
       ...snapshot(state),
       foreignToolCallId: toolCallId,
       rawStatus,
-      terminalReason: "turn_end_without_terminal_update",
+      terminalReason,
     }
+    const value =
+      reason === "turn-end"
+        ? "foreign turn ended without a terminal tool_call_update"
+        : `foreign turn ${reason} before a terminal tool_call_update`
     const result: ObservationResultPart = {
       type: "tool-result",
-      toolCallId: wireEmittedCallId(toolCallId),
+      toolCallId: hostCallId(state),
       toolName,
-      result: { type: "error", value: "foreign turn ended without a terminal tool_call_update" },
+      result: { type: "error", value },
       isError: true,
       providerMetadata: {
         [options.profile.provider]: {
           [options.profile.observation.metaKey]: unsettledSnapshot,
           foreignToolCallId: toolCallId,
           rawStatus,
-          terminalReason: "turn_end_without_terminal_update",
+          terminalReason,
         },
       },
     }
@@ -320,20 +345,18 @@ export const createNativeObservations = (options: ObservationOptions) => {
     state.presentation = { kind: "settled" }
     settledCount += 1
     return {
-      type: "tool-result", toolCallId: wireEmittedCallId(toolCallId), toolName,
+      type: "tool-result", toolCallId: hostCallId(state), toolName,
       result: { type: failed ? "error" : "text", value }, isError: failed,
       providerMetadata: { [options.profile.provider]: { [options.profile.observation.metaKey]: meta } },
     }
   }
 
-  // One genuine providerExecuted call and result per `toolCallId`. Orphan
-  // updates await a real call; unsettled calls settle at turn end with an
-  // honest missing-terminal error tool-result and never receive fabricated
-  // completed/cancelled status. Nothing executes locally or adds telemetry.
-  const observe = (observation: ForeignToolUpdate, holdSpawnAck = false): ObservationEffect => {
-    const state = observations.get(observation.toolCallId) ?? newObservation()
+  const observe = (observation: ForeignToolUpdate, holdSpawnAck = false, ownerScope?: OwnerScope): ObservationEffect => {
+    const scope = ownerScope ?? fallbackScope
+    const key = toolKey(scope, observation.toolCallId)
+    const state = observations.get(key) ?? newObservation(observation.toolCallId, scope)
     if (!merge(state, observation)) return { kind: "ignored" }
-    observations.set(observation.toolCallId, state)
+    observations.set(key, state)
     const parts: ObservationPart[] = []
     if (state.presentation.kind === "waiting" && state.hasCall) {
       const foreignName = typeof state.data.foreignToolName === "string" ? state.data.foreignToolName : undefined
@@ -359,15 +382,18 @@ export const createNativeObservations = (options: ObservationOptions) => {
   }
 
   const settleHeld = (toolCallId: string, outcome?: HeldObservationOutcome): ObservationResultPart | undefined => {
-    const state = observations.get(toolCallId)
-    if (state === undefined || state.presentation.kind !== "held") return undefined
+    let target: Observation | undefined
+    for (const state of observations.values()) {
+      if (state.rawToolCallId !== toolCallId || state.presentation.kind !== "held") continue
+      if (target !== undefined) return undefined
+      target = state
+    }
+    if (target === undefined || target.presentation.kind !== "held") return undefined
     return outcome === undefined
-      ? recordResult(state, toolCallId, state.presentation.name)
-      : recordHeldResult(state, toolCallId, state.presentation.name, outcome)
+      ? recordResult(target, toolCallId, target.presentation.name)
+      : recordHeldResult(target, toolCallId, target.presentation.name, outcome)
   }
 
-  // Dedupes consecutive identical snapshots per planId without altering settledCount
-  // (so plan cards never mask an all-capacity tool-failure verdict).
   const observePlan = (plan: { readonly planId: string; readonly content: string }): ObservationEffect => {
     const signature = JSON.stringify({ planId: plan.planId, content: plan.content })
     if (planSignatures.get(plan.planId) === signature) return { kind: "ignored" }
@@ -424,26 +450,28 @@ export const createNativeObservations = (options: ObservationOptions) => {
 
   const flushUnsettled = (
     resolveHeld?: (toolCallId: string) => HeldObservationOutcome | undefined,
+    options?: { readonly reason?: "turn-end" | "failed" | "cancelled" },
   ): readonly ObservationPart[] => {
     const flushed: ObservationPart[] = []
-    for (const [toolCallId, state] of observations) {
-      if (state.presentation.kind === "waiting" && state.hasCall) flushed.push(recordCall(state, toolCallId))
-      if (state.presentation.kind === "called") flushed.push(recordUnsettledResult(state, toolCallId, state.presentation.name))
+    const reason = options?.reason ?? "turn-end"
+    for (const state of observations.values()) {
+      const rawId = state.rawToolCallId
+      if (state.presentation.kind === "waiting" && state.hasCall) flushed.push(recordCall(state, rawId))
+      if (state.presentation.kind === "called") flushed.push(recordUnsettledResult(state, rawId, state.presentation.name, reason))
       else if (state.presentation.kind === "held") {
-        const outcome = resolveHeld?.(toolCallId)
+        const outcome = resolveHeld?.(rawId)
         flushed.push(
-          outcome === undefined
-            ? recordResult(state, toolCallId, state.presentation.name)
-            : recordHeldResult(state, toolCallId, state.presentation.name, outcome),
+          outcome !== undefined
+            ? recordHeldResult(state, rawId, state.presentation.name, outcome)
+            : reason === "turn-end"
+              ? recordResult(state, rawId, state.presentation.name)
+              : recordUnsettledResult(state, rawId, state.presentation.name, reason),
         )
       }
     }
     return flushed
   }
 
-  // Every recorded tool result was a capacity failure — at least one, and
-  // no other outcome. The settlement seam reads this to keep a turn whose
-  // only work hit model-pool exhaustion from projecting as a clean stop.
   const onlyCapacityFailures = (): boolean => capacityCount > 0 && capacityCount === settledCount
 
   return { observe, observePlan, observePlanRemoved, settleHeld, flushUnsettled, onlyCapacityFailures }

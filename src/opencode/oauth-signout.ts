@@ -10,12 +10,12 @@ import {
   type CrossOsEnv,
   type FallbackSpec,
 } from "../cross-os-platform"
-import type { HarnessProfile, HarnessSignOutSpec } from "../harness-profile"
-import { isPackageRunnerBinary, isUnifiedGrokBuildPath, matchingHomeFallback, matchesCommandBasename, stripEnvKeys } from "../launch-command-match"
+import type { HarnessSignOutSpec } from "../core/harness-bundle"
+import type { HarnessProfile } from "../harness-profile-types"
+import { isPackageRunnerBinary, matchingHomeFallback, matchesCommandBasename, stripEnvKeys } from "../launch-command-match"
 import { resolveExecutable } from "../launch-resolution"
 import { PACKAGE_NAME, PACKAGE_VERSION } from "../package-version"
 import { resolveIsolatedAccountMount, type AuthAccountRecord } from "./harness-auth-state"
-import { isLegacyAgyServerBinary } from "./oauth-login-probe"
 
 export type AcpLogoutRunner = (input: {
   readonly argv: readonly string[]
@@ -149,6 +149,16 @@ const resolveCliLogoutCommand = async (input: {
     }
   }
 
+  if (spec.resolveCommand !== undefined) {
+    return spec.resolveCommand({
+      resolvedBin,
+      platform: osEnv.platform,
+      probeCommand: (cmd) => probeCmd(cmd, matchingHomeFallback(profile.launch.homeFallback, cmd)),
+      hasInjectedRunner,
+      resolveRealpath: (filePath) => realpath(filePath).catch(() => filePath),
+    })
+  }
+
   switch (spec.target.kind) {
     case "cli-companion": {
       const companion = profile.launch.cliCompanion
@@ -161,27 +171,6 @@ const resolveCliLogoutCommand = async (input: {
       if (profile.launch.defaultCommand === undefined) return undefined
       const bin = probeCmd(profile.launch.defaultCommand, matchingHomeFallback(profile.launch.homeFallback, profile.launch.defaultCommand))
       return bin === undefined ? undefined : [bin, ...spec.args]
-    }
-    case "grok-or-cursor": {
-      if (resolvedBin !== undefined) {
-        const base = p.basename(resolvedBin)
-        const targetReal = await realpath(resolvedBin).catch(() => resolvedBin)
-        if (isUnifiedGrokBuildPath(resolvedBin, osEnv.platform) || isUnifiedGrokBuildPath(targetReal, osEnv.platform)) {
-          if (/^grok(?:\.(?:exe|cmd|ps1))?$/i.test(base)) return [resolvedBin, ...spec.args]
-          const grokBin = probeCmd("grok", matchingHomeFallback(profile.launch.homeFallback, "grok"))
-          if (grokBin !== undefined) return [grokBin, ...spec.args]
-          return hasInjectedRunner ? ["grok", ...spec.args] : undefined
-        }
-        return [resolvedBin, ...spec.args]
-      }
-      const candidates = [...new Set([profile.launch.defaultCommand, ...(profile.launch.commands ?? [])])].filter(
-        (cmd): cmd is string => cmd !== undefined,
-      )
-      for (const cmd of candidates) {
-        const bin = probeCmd(cmd, matchingHomeFallback(profile.launch.homeFallback, cmd))
-        if (bin !== undefined) return [bin, ...spec.args]
-      }
-      return undefined
     }
     case "variant-cli": {
       const defaultCmd = profile.launch.variantCommand?.("cli") ?? profile.launch.defaultCommand ?? profile.id
@@ -237,13 +226,24 @@ export const executeProfileSignOut = async (input: ExecuteProfileSignOutInput): 
     if (spec.skipPlatforms?.includes(osEnv.platform)) return false
     if (spec.requiresIsolatedDir === true && accountDir === undefined) return false
     const bin = resolvedBin ?? profile.launch.defaultCommand
-    if (bin === undefined || isLegacyAgyServerBinary(bin, osEnv.platform)) return false
+    if (bin === undefined) return false
+    const mountLayout = profile.accountIsolation?.mountLayout
+    const runningBinaryVariant = mountLayout?.classifyBinaryVariant(bin, osEnv.platform)
+    if (
+      runningBinaryVariant !== undefined &&
+      spec.supportsVariant !== undefined &&
+      !spec.supportsVariant(runningBinaryVariant)
+    ) {
+      return false
+    }
     const mount = resolveIsolatedAccountMount({
       harnessId: profile.id,
-      mountLayout: profile.accountIsolation?.mountLayout,
+      mountLayout,
       accountDir,
       oauthBinaryKind: account.oauthBinaryKind,
-      runningAgyBinaryKind: "agy-cli",
+      resolvedBin: bin,
+      ...(runningBinaryVariant === undefined ? {} : { runningBinaryVariant }),
+      runningBinaryLabel: bin,
       platform: osEnv.platform,
     })
     if (!mount.ok) return false
@@ -266,6 +266,7 @@ export const executeProfileSignOut = async (input: ExecuteProfileSignOutInput): 
     mountLayout: profile.accountIsolation?.mountLayout,
     accountDir,
     oauthBinaryKind: account.oauthBinaryKind,
+    ...(resolvedBin === undefined ? {} : { resolvedBin }),
     platform: osEnv.platform,
   })
   if (!mount.ok || Object.keys(mount.env).length === 0) return false

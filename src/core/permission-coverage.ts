@@ -1,42 +1,24 @@
 import { fileUriToPath, isWindowsPlatform, normalizePathSlashes, pathFor, workspaceIdentity } from "../cross-os-platform"
 import { wildcardMatch as scopeWildcardMatch } from "../host-wildcard-match.mjs"
-import { extractShellPathTokens, PROTECTED_PERMISSION_ANCHORS, stripStockDefaultHostEnvRules } from "./harness-permission-config"
+import type { ProtectedAnchors } from "./harness-bundle"
+import {
+  extractShellPathTokens,
+  GENERIC_PROTECTED_ANCHORS,
+  mergeProtectedAnchors,
+  PROTECTED_PERMISSION_ANCHORS,
+  stripStockDefaultHostEnvRules,
+} from "./harness-permission-config"
 
-export { PROTECTED_PERMISSION_ANCHORS } from "./harness-permission-config"
+export { GENERIC_PROTECTED_ANCHORS, mergeProtectedAnchors, PROTECTED_PERMISSION_ANCHORS } from "./harness-permission-config"
 
 export type NativePermissionRuleProvenance = "role-or-operator" | "host-availability" | "session"
-
-// The persisted scope policy uses this type alias for JSON's implicit index signature.
-export type NativePermissionRule = {
-  readonly action: string
-  readonly resource: string
-  readonly effect: "allow" | "deny" | "ask"
-  readonly provenance?: NativePermissionRuleProvenance
-}
-
+export type NativePermissionRule = { readonly action: string; readonly resource: string; readonly effect: "allow" | "deny" | "ask"; readonly provenance?: NativePermissionRuleProvenance }
 export type NativeRestrictionKind = "deny" | "ask"
-
-export interface ClassRestrictionFlags {
-  readonly hasDeny: boolean
-  readonly hasAsk: boolean
-}
+export interface ClassRestrictionFlags { readonly hasDeny: boolean; readonly hasAsk: boolean }
 
 export type NativeScopePolicy =
-  | {
-    readonly posture: "resolved"
-    readonly agent: string
-    readonly rules: readonly NativePermissionRule[]
-    readonly denied: readonly string[]
-    readonly complete: boolean
-    readonly coverage?: readonly string[]
-  }
-  | {
-    readonly posture: "unestablished"
-    readonly rules: readonly NativePermissionRule[]
-    readonly denied: readonly string[]
-    readonly complete: boolean
-    readonly coverage?: readonly string[]
-  }
+  | { readonly posture: "resolved"; readonly agent: string; readonly rules: readonly NativePermissionRule[]; readonly denied: readonly string[]; readonly complete: boolean; readonly coverage?: readonly string[] }
+  | { readonly posture: "unestablished"; readonly rules: readonly NativePermissionRule[]; readonly denied: readonly string[]; readonly complete: boolean; readonly coverage?: readonly string[] }
 
 export const assertNever = (_value: never, detail?: string): never => {
   throw new Error(`scope-admission: unreachable branch${detail === undefined ? "" : ` (${detail})`}`)
@@ -263,6 +245,7 @@ export interface ForeignPermissionFloor {
   readonly cwd: string
   readonly readGlobal: true
   readonly protected: readonly string[]
+  readonly shellDotAnchors?: readonly string[]
   readonly platform?: string
 }
 
@@ -357,7 +340,9 @@ export const decideProtectedAnchor = (input: {
     for (const resource of input.resources) candidates.push({ path: resource, ruleResource: resource, matchResolved: true })
   } else if (input.action === "shell") {
     for (const command of input.resources) {
-      for (const token of extractShellPathTokens(command)) candidates.push({ path: token, ruleResource: command, matchResolved: false })
+      for (const token of extractShellPathTokens(command, input.floor.shellDotAnchors)) {
+        candidates.push({ path: token, ruleResource: command, matchResolved: false })
+      }
     }
   }
   for (const anchorPath of input.anchorPaths ?? []) candidates.push({ path: anchorPath, ruleResource: anchorPath, matchResolved: true })
@@ -416,12 +401,20 @@ export const decideForeignPermission = (input: {
   )
 }
 
-export const foreignPermissionFloor = (cwd: string, platform?: string): ForeignPermissionFloor => ({
-  cwd,
-  readGlobal: true,
-  protected: PROTECTED_PERMISSION_ANCHORS,
-  platform,
-})
+export const foreignPermissionFloor = (
+  cwd: string,
+  platform?: string,
+  anchors?: ProtectedAnchors,
+): ForeignPermissionFloor => {
+  const merged = anchors === undefined ? GENERIC_PROTECTED_ANCHORS : mergeProtectedAnchors([anchors])
+  return {
+    cwd,
+    readGlobal: true,
+    protected: merged.globs,
+    shellDotAnchors: merged.shellDotAnchors,
+    platform,
+  }
+}
 
 const ADMISSION_PROBE_RESOURCE = "src/.hivemind-admission-probe"
 

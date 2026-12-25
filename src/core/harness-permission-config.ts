@@ -1,12 +1,5 @@
-import {
-  INTERACTIVE_ASK_CLASSES,
-  PROTECTED_PERMISSION_ANCHORS,
-  extractShellPathTokens,
-  foreignToolKindHostAction,
-  stripStockDefaultHostEnvRules,
-} from "./permission-anchors"
-
 export {
+  GENERIC_PROTECTED_ANCHORS,
   INTERACTIVE_ASK_CLASSES,
   NATIVE_NON_SPLIT_KINDS,
   PROTECTED_PERMISSION_ANCHORS,
@@ -14,6 +7,7 @@ export {
   extractShellPathTokens,
   foreignToolKindHostAction,
   isStockDefaultHostEnvRule,
+  mergeProtectedAnchors,
   stripStockDefaultHostEnvRules,
 } from "./permission-anchors"
 export type { StockEnvTripletRule, StockPermissionRuleLike } from "./permission-anchors"
@@ -48,7 +42,7 @@ export type HarnessAskingPosture =
   }
   | {
     readonly kind: "none"
-    readonly reason: "devin-acp-lacks-edit-asking-mode" | "edit-ask-without-asking-mode"
+    readonly reason: string
     readonly readOnlyQa?: HarnessReadOnlyQaConfig
   }
 
@@ -60,6 +54,7 @@ export interface HarnessPermissionMetadata {
   readonly planModes: readonly string[]
   readonly readOnlyQaModes: readonly string[]
   readonly autoApprovingModes: readonly string[]
+  readonly requireObservedExitFromAuto?: boolean
   readonly askingPosture: HarnessAskingPosture
 }
 
@@ -150,13 +145,7 @@ export type AskingCoverageSupportVerdict =
   }
   | {
     readonly kind: "unsupported"
-    readonly reason:
-      | "permission-mediation-unavailable"
-      | "mode-not-asking"
-      | "asking-mode-unadvertised"
-      | "permissions-facet-not-asking"
-      | "devin-acp-lacks-edit-asking-mode"
-      | "edit-ask-without-asking-mode"
+    readonly reason: string
     readonly detail: string
   }
 

@@ -17,6 +17,12 @@ import { emptyUsage } from "./language-stream"
 import type { ProviderRuntime } from "./state"
 import type { LanguageModelV3FinishReason, LanguageModelV3Usage, JSONValue, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 
+export type BridgeFinishOutcome =
+  | { readonly kind: "none" }
+  | { readonly kind: "revoked" }
+  | { readonly kind: "emitted" }
+  | { readonly kind: "note"; readonly parts: readonly LanguageModelV3StreamPart[] }
+
 export const bridgePendingFor = (runtime: ProviderRuntime, key: string): BridgePending => {
   const existing = runtime.bridgePendings.get(key)
   if (existing !== undefined) return existing
@@ -25,20 +31,12 @@ export const bridgePendingFor = (runtime: ProviderRuntime, key: string): BridgeP
   return created
 }
 
-// REQ-NBR-26: the ledger is owned by the binding key that emitted it. A
-// removed or re-incarnated key settles every call it still owns exactly
-// once — a late result for the dead incarnation can then never deliver
-// into a recreated key. The nonce owner dies with the conversation when
-// the retired record is at hand.
 export const retireBridgeLedger = (runtime: ProviderRuntime, key: string, nonce?: string): void => {
   runtime.bridgePendings.get(key)?.settleAll("cancelled")
   runtime.bridgePendings.delete(key)
   if (nonce !== undefined) runtime.bridgeNonceOwner.delete(nonce)
 }
 
-// Promotion carries the winning trajectory's in-flight calls to the
-// canonical key; the replaced trajectory's calls are buried first so a
-// late result for the old incarnation can never answer into it.
 export const promoteBridgeLedger = (runtime: ProviderRuntime, fromKey: string, toKey: string): void => {
   const ledger = runtime.bridgePendings.get(fromKey)
   if (ledger === undefined) return
@@ -47,12 +45,6 @@ export const promoteBridgeLedger = (runtime: ProviderRuntime, fromKey: string, t
   runtime.bridgePendings.set(toKey, ledger)
 }
 
-// One admitted directive at a grant-enabled turn's finish boundary becomes
-// one genuine tool-call part plus `finish{unified:"tool-calls"}`; anything
-// else — disabled grant, dead token, refused or absent directive — leaves
-// the ordinary finish untouched. The nonce index here is per-turn scoped
-// so a replayed turn's identical directive refuses as `nonce-replayed`
-// while a later turn's fresh directive still admits.
 export const bridgeFinishEmit = async (
   runtime: ProviderRuntime,
   turn: { readonly key: string; readonly sent: OwnedTrajectoryBinding },
@@ -61,21 +53,23 @@ export const bridgeFinishEmit = async (
   text: string,
   usage: LanguageModelV3Usage,
   providerMeta: Readonly<Record<string, JSONValue>>,
-  ledgerKey?: string,
-): Promise<readonly LanguageModelV3StreamPart[] | undefined> => {
+  options: {
+    readonly ledgerKey?: string
+    readonly ownsAttempt: () => boolean
+    readonly commitParts: (parts: readonly LanguageModelV3StreamPart[]) => boolean
+  },
+): Promise<BridgeFinishOutcome> => {
+  const { ledgerKey, ownsAttempt, commitParts } = options
+  if (!ownsAttempt()) return { kind: "revoked" }
   const id = turn.sent.childSessionID
   const grant = turn.sent.bridge
-  // The finish the ordinary path would have emitted — the named-outcome
-  // block closes with it verbatim so a refusal costs no finish fidelity.
   const ordinaryFinish = exhausted && reason.unified === "stop" ? { ...reason, unified: "error" as const } : reason
   const parsed = parseBridgeDirective({ text, surface: "assistant-current" })
+  if (!ownsAttempt()) return { kind: "revoked" }
   const delegateFields =
     parsed.kind === "directive" && parsed.directive.fields.capability === "delegate" ? parsed.directive.fields : undefined
-  // MH-47: a `reference:true` request that cannot dispatch is never silent —
-  // one delegate-visible text block names the outcome plus an actionable
-  // reason, and the journal keeps the same evidence. Authority refusals
-  // (nonce/grant) stay journal-only; they never fake a reachability name.
-  const readerRefusalParts = (refusal: string, detail?: string): readonly LanguageModelV3StreamPart[] => {
+  const readerRefusalParts = (refusal: string, detail?: string): BridgeFinishOutcome => {
+    if (!ownsAttempt()) return { kind: "revoked" }
     journal(runtime, {
       event: "bridge-refused",
       session: id,
@@ -85,24 +79,26 @@ export const bridgeFinishEmit = async (
       ...(detail === undefined ? {} : { detail }),
     })
     const noteId = `text-${turn.sent.turn}-bridge-reader`
-    return [
-      { type: "text-start", id: noteId },
-      { type: "text-delta", id: noteId, delta: readerOutcomeNote(refusal, delegateFields?.target, detail) },
-      { type: "text-end", id: noteId },
-      {
-        type: "finish",
-        finishReason: ordinaryFinish,
-        usage,
-        ...(Object.keys(providerMeta).length > 0 ? { providerMetadata: { [runtime.options.profile.provider]: providerMeta } } : {}),
-      },
-    ]
+    return {
+      kind: "note",
+      parts: [
+        { type: "text-start", id: noteId },
+        { type: "text-delta", id: noteId, delta: readerOutcomeNote(refusal, delegateFields?.target, detail) },
+        { type: "text-end", id: noteId },
+        {
+          type: "finish",
+          finishReason: ordinaryFinish,
+          usage,
+          ...(Object.keys(providerMeta).length > 0 ? { providerMetadata: { [runtime.options.profile.provider]: providerMeta } } : {}),
+        },
+      ],
+    }
   }
   if (!isBridgeEnabled(runtime.options.bridge) || grant?.enabled !== true) {
-    if (delegateFields?.reference !== true) return undefined
-    // A disabled bridge cannot foreign-deliver — say so, dispatch nothing.
+    if (delegateFields?.reference !== true) return { kind: "none" }
     return readerRefusalParts("bridge-disabled")
   }
-  if (runtime.bridgeNonceOwner.get(grant.nonce) !== id) return undefined
+  if (runtime.bridgeNonceOwner.get(grant.nonce) !== id) return { kind: "none" }
   const index = {
     owner: (nonce: string) => runtime.bridgeNonceOwner.get(nonce),
     consumed: (nonce: string) => runtime.bridgeEmittedTurn.get(nonce) === turn.sent.turn,
@@ -110,16 +106,11 @@ export const bridgeFinishEmit = async (
       runtime.bridgeEmittedTurn.set(nonce, turn.sent.turn)
     },
   }
-  // ACP-V2-01B continuation safety: the referenced child's OWN identity is
-  // read before any admission that could emit a pointer to it. The read runs
-  // only for a directive naming this binding's live nonce — a forged or
-  // replayed token never reaches a host read. A continuation emits no model,
-  // so this identity is the only fact separating the child from the target
-  // role/route the host builtin would otherwise apply.
   const catalog = await bridgeCatalogNow(runtime, id)
+  if (!ownsAttempt()) return { kind: "revoked" }
   const effectiveGrant = reconcileBridgeGrant(runtime, grant, catalog)
   if (effectiveGrant === undefined) {
-    if (delegateFields?.reference !== true) return undefined
+    if (delegateFields?.reference !== true) return { kind: "none" }
     return readerRefusalParts("bridge-disabled")
   }
   const declaredNonce = parsed.kind === "directive" ? parsed.directive.nonce : undefined
@@ -128,6 +119,7 @@ export const bridgeFinishEmit = async (
     declaredSessionID === undefined || declaredNonce !== effectiveGrant.nonce
       ? undefined
       : await bridgeContinuationNow(runtime, declaredSessionID)
+  if (!ownsAttempt()) return { kind: "revoked" }
   const resolveTurnForeignCoverage = (): NativeForeignCoverage => {
     if (runtime.options.prepareEngine !== undefined) {
       try {
@@ -151,6 +143,7 @@ export const bridgeFinishEmit = async (
     ...(continuation === undefined ? {} : { continuation }),
     foreignCoverage: resolveTurnForeignCoverage(),
   })
+  if (!ownsAttempt()) return { kind: "revoked" }
   if (admission.kind === "unparsed" && admission.reason !== "no-directive") {
     journal(runtime, {
       event: "bridge-unparsed",
@@ -159,16 +152,9 @@ export const bridgeFinishEmit = async (
       ...(admission.capability === undefined ? {} : { capability: admission.capability }),
     })
   }
-  // A fence marker the grammar could not even open — glued to preceding
-  // text or otherwise off its own line — parses as `none` and would leave
-  // zero evidence. The bytes stay ordinary text and nothing dispatches;
-  // the journal names the misplacement so the attempt is not invisible.
   if (parsed.kind === "none" && text.includes(`\`\`\`${BRIDGE_FENCE}`)) {
     journal(runtime, { event: "bridge-unparsed", session: id, reason: "misplaced-fence" })
   }
-  // A parsed directive the grant/catalog refuses is observable — the named
-  // refusal and turn, never the nonce or assistant text. Reference-intent
-  // refusals additionally surface to the caller; authority refusals do not.
   if (admission.kind === "refused") {
     if (delegateFields?.reference === true && !isBridgeGrantRefusal(admission.reason)) {
       return readerRefusalParts(admission.reason, admission.detail)
@@ -185,33 +171,27 @@ export const bridgeFinishEmit = async (
     ...(Object.keys(providerMeta).length === 0 ? {} : { providerMetadata: { [runtime.options.profile.provider]: providerMeta } }),
   })
   if (emit.kind === "note") {
-    // One delegate-visible note per turn, naming the non-authority refusal
-    // or the actionable grammar failure — never the nonce, never the text.
+    if (!ownsAttempt()) return { kind: "revoked" }
     const [note, finish] = emit.parts
     const noteId = `text-${turn.sent.turn}-bridge-note`
-    const parts: readonly LanguageModelV3StreamPart[] = [
-      { type: "text-start", id: noteId },
-      { type: "text-delta", id: noteId, delta: note.text },
-      { type: "text-end", id: noteId },
-      {
-        type: "finish",
-        finishReason: finish.finishReason,
-        usage: finish.usage ?? emptyUsage(),
-        ...(finish.providerMetadata === undefined ? {} : { providerMetadata: finish.providerMetadata }),
-      },
-    ]
-    return parts
+    return {
+      kind: "note",
+      parts: [
+        { type: "text-start", id: noteId },
+        { type: "text-delta", id: noteId, delta: note.text },
+        { type: "text-end", id: noteId },
+        {
+          type: "finish",
+          finishReason: finish.finishReason,
+          usage: finish.usage ?? emptyUsage(),
+          ...(finish.providerMetadata === undefined ? {} : { providerMetadata: finish.providerMetadata }),
+        },
+      ],
+    }
   }
-  if (emit.kind !== "emit" || admission.kind !== "admitted") return undefined
-  index.consume(admission.directive.nonce)
-  bridgePendingFor(runtime, ledgerKey ?? turn.key).record({
-    callId: emit.toolCallId,
-    capability: admission.call.provenance.capability,
-    target: admission.call.provenance.target,
-    turn: turn.sent.turn,
-    state: "pending",
-  })
-  return emit.parts.map((part): LanguageModelV3StreamPart =>
+  if (emit.kind !== "emit" || admission.kind !== "admitted") return { kind: "none" }
+  // Prepare serialized parts before checking authority and mutating nonce/ledger.
+  const serializedParts: readonly LanguageModelV3StreamPart[] = emit.parts.map((part): LanguageModelV3StreamPart =>
     part.type === "tool-call"
       ? {
           type: "tool-call",
@@ -227,4 +207,17 @@ export const bridgeFinishEmit = async (
           ...(part.providerMetadata === undefined ? {} : { providerMetadata: part.providerMetadata }),
         },
   )
+  // Synchronous commit fence: zero awaits or reentrant callbacks between check,
+  // nonce consumption, ledger recording, and stream emission.
+  if (!ownsAttempt()) return { kind: "revoked" }
+  index.consume(admission.directive.nonce)
+  bridgePendingFor(runtime, ledgerKey ?? turn.key).record({
+    callId: emit.toolCallId,
+    capability: admission.call.provenance.capability,
+    target: admission.call.provenance.target,
+    turn: turn.sent.turn,
+    state: "pending",
+  })
+  commitParts(serializedParts)
+  return { kind: "emitted" }
 }

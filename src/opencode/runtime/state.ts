@@ -4,7 +4,7 @@ import { currentSettingsView, isOwnedTrajectoryBinding } from "../../core/native
 import type { ForeignCurrentClaim, ContinuationDriftVerdict } from "../../continuation-provenance"
 import { resolveCrossOsEnv, type ArtifactIdentity, type CrossOsEnv } from "../../cross-os-platform"
 import type { ConfigWriteContext } from "../../core/harness-session"
-import type { EngineFsTakeoverEvidence } from "../../engine-launch"
+import type { BundleQualificationVerifier } from "../../core/qualification-receipt"
 import type { SessionBridge } from "../../core/session-bridge"
 import type { BridgePending } from "../bridge/request"
 import type { NativeLiveTurn } from "../native-fs"
@@ -16,6 +16,7 @@ import type { ForeignSubagentTracker } from "../native-subagent-children"
 import { createPendingSwitchReconcile, createSwitchSupport } from "../native-switch"
 import { createGranularDenyKvStore, type GranularDenyStore } from "../granular-deny-kv"
 import { foreignPermissionFloor, type NativePermissionRule } from "../../core/permission-policy"
+import { ALL_PROTECTED_ANCHORS } from "../../harnesses/registry"
 import type { ToolBridge, ToolProjection } from "../../core/tool-bridge"
 import type { V1SessionInput } from "../../harnesses/v1-session"
 import type {
@@ -25,6 +26,7 @@ import type {
 } from "../../protocol/canonical"
 import type {
   CanonicalHarnessSession,
+  ChildRouteLifetime,
   NativeRetryClock,
   NativeDelegationDriverOptions,
   NativeDelegationEvents,
@@ -32,6 +34,7 @@ import type {
   SessionBinding,
   SessionMcpBridge,
 } from "../provider-types"
+import type { OwnerScope } from "../tool-owner"
 import { writeEvidenceRow } from "./catalog-evidence"
 import type { ModeProvenance } from "./catalog-state"
 import { buildEngineEvents } from "./engine-events"
@@ -85,9 +88,13 @@ export class ProviderRuntime {
   // from an absent entry (no recorded binding): readers must use
   // `has()` / `hasFor()` before falling back to the ambient engine account.
   readonly sessionAccountIds = new AccountPartitionedMap<string | undefined>()
-  readonly subagentSessionToParent = new AccountPartitionedMap<{ readonly parentForeignSessionId: string; readonly agentId: string }>()
+  readonly subagentSessionToParent = new AccountPartitionedMap<{
+    readonly parentForeignSessionId: string
+    readonly agentId: string
+    readonly launchId?: string
+  }>()
   readonly subagentDeltas = new AccountPartitionedMap<{ sessionEvent: string; acp: string }>()
-  readonly toolCallHints = new AccountPartitionedMap<Map<string, { readonly toolName?: string; readonly mcpServer?: string; readonly mcpTool?: string }>>()
+  readonly toolCallHints = new AccountPartitionedMap<Map<string, { readonly toolName?: string; readonly mcpServer?: string; readonly mcpTool?: string; readonly conflicted?: boolean }>>()
   readonly releasingSubagents = new Set<Promise<void>>()
   readonly admittedKeys = new Map<string, string>()
   readonly bridgeNonceOwner = new Map<string, string>()
@@ -114,11 +121,23 @@ export class ProviderRuntime {
     readonly accountId?: string
     readonly scoped?: boolean
     readonly isSubagent?: boolean
+    readonly turnGeneration?: number
+    readonly routeLifetime?: ChildRouteLifetime
+    readonly ownerScope?: OwnerScope
     readonly waiters: Array<(settled: NativeAskSettlement) => void>
     readonly gateWaiters: Map<string, (verdict: { readonly reply: "once" | "always" | "reject"; readonly source: "user" | "policy" }) => void>
   }>()
   readonly pendingByGate = new Map<string, string>()
-  readonly fsGateWaiters = new Map<string, { readonly sessionID: string; readonly resolve: (verdict: FsGateReply) => void }>()
+  readonly fsGateWaiters = new Map<string, {
+    readonly sessionID: string
+    readonly foreignSessionID?: string
+    readonly turnId?: string
+    readonly turnGeneration?: number
+    readonly accountId?: string
+    readonly scoped?: boolean
+    readonly isSubagent?: boolean
+    readonly resolve: (verdict: FsGateReply) => void
+  }>()
   readonly settledAsks = new AccountPartitionedMap<{ readonly foreignSessionID: string; readonly turnId: string; readonly toolCall: string; readonly reply: "once" | "always" | "reject"; readonly detail?: NativeOutcomeDetail; readonly identity: string }>()
   readonly hostDecidedToolCalls = new Map<string, Set<string>>()
   readonly journaledReachability = new Map<string, Set<string>>()
@@ -151,7 +170,6 @@ export class ProviderRuntime {
   readonly activeSelectionReceipts = new Set<string>()
   readonly reconcilePendingSwitch: ReturnType<typeof createPendingSwitchReconcile>
   readonly preservedCanonicalSwitches = new Set<string>()
-  readonly bindingWrites = new Map<string, Promise<void>>()
   retiring = false
   closeStarted = false
   closePromise: Promise<void> | undefined
@@ -166,7 +184,7 @@ export class ProviderRuntime {
   readonly permissionRouter: PermissionRouter
   readonly events: NativeDelegationEvents
   readonly ownershipRegistry: SessionOwnershipRegistry
-  readonly activeOwnershipTurns = new AccountPartitionedMap<{ readonly childSessionID: string; readonly turnId: string; readonly signal?: AbortSignal }>()
+  readonly activeOwnershipTurns = new AccountPartitionedMap<{ readonly childSessionID: string; readonly turnId: string; readonly generation?: number; readonly signal?: AbortSignal }>()
   readonly turnFrontierIds = new AccountPartitionedMap<ReadonlySet<string>>()
   readonly syncedInPlaceBarriers = new AccountPartitionedMap<Set<string>>()
   readonly unregisterOwnershipEviction: () => void
@@ -202,7 +220,6 @@ export class ProviderRuntime {
     this.reconcilePendingSwitch = createPendingSwitchReconcile({
       profile: options.profile,
       journal: (entry) => journal(this, entry),
-      removeRow: (key) => options.storage.remove(key),
       claimForeignBinding: (foreignSessionID, childSessionID, accountId) => {
         this.foreignToChild.setFor(accountId, foreignSessionID, childSessionID)
         this.childAccountIds.set(childSessionID, accountId)
@@ -224,7 +241,7 @@ export class ProviderRuntime {
         }
       },
     }
-    this.permissionFloor = foreignPermissionFloor(this.options.cwd, this.crossOsEnv.platform)
+    this.permissionFloor = foreignPermissionFloor(this.options.cwd, this.crossOsEnv.platform, ALL_PROTECTED_ANCHORS)
     this.granularDenies =
       this.options.granularDenyStore ??
       createGranularDenyKvStore(this.options.storage, { platform: this.crossOsEnv.platform })
@@ -325,6 +342,8 @@ type ChildTurnClaim =
       readonly digest: string
       readonly signal: AbortSignal
       readonly turnId?: string
+      readonly generation?: number
+      readonly attemptId?: string
       readonly inputIds?: ReadonlySet<string>
     }
   | {
@@ -332,9 +351,11 @@ type ChildTurnClaim =
       readonly digest: string
       readonly signal: AbortSignal
       readonly turnId?: string
+      readonly generation?: number
+      readonly attemptId?: string
       readonly inputIds?: ReadonlySet<string>
     }
-  | { readonly phase: "compaction"; readonly signal: AbortSignal; readonly turnId?: string }
+  | { readonly phase: "compaction"; readonly signal: AbortSignal; readonly turnId?: string; readonly generation?: number }
 
 export interface CompactionWaiter {
   readonly startedAt: number
@@ -342,6 +363,7 @@ export interface CompactionWaiter {
   onCompactionUpdate(update: SessionUpdate): void
   onUsageUpdate(update: SessionUpdate, meta: UpdateMeta): void
   onMessageChunk?(update: SessionUpdate, meta: UpdateMeta): void
+  onToolUpdate?(update: SessionUpdate, meta: UpdateMeta): void
 }
 
 declare global {
@@ -356,12 +378,9 @@ export const registerDriverRuntime = (driver: object, runtime: ProviderRuntime):
 
 export const runtimeForDriver = (driver: object): ProviderRuntime | undefined => driverRuntimes.get(driver)
 
-export const resolveFsTakeoverEvidence = (
+export const resolveQualificationVerifier = (
   runtime: Pick<ProviderRuntime, "options">,
-): EngineFsTakeoverEvidence | undefined => {
-  const raw = runtime.options.fsTakeoverEvidence
-  return typeof raw === "function" ? raw() : raw
-}
+): BundleQualificationVerifier | undefined => runtime.options.qualificationVerifier
 
 export const recordModelDefaultEffort = (
   runtime: ProviderRuntime,

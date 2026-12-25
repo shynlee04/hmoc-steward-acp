@@ -1,5 +1,4 @@
 import { wildcardMatch as scopeWildcardMatch } from "../host-wildcard-match.mjs"
-import { parseClaudeMcpName, parseCursorUseToolMcp, type McpToolNameIdentity } from "../mcp-tool-name"
 import { asPlainRecord } from "../protocol/plain-record"
 import type { NativePermissionRule } from "./permission-coverage"
 
@@ -57,7 +56,10 @@ const validateMcpToken = (raw: string | undefined): ValidatedMcpToken => {
   return { kind: "valid", value: trimmed }
 }
 
-export type ParsedMcpIdentity = McpToolNameIdentity
+export interface ParsedMcpIdentity {
+  readonly server: string
+  readonly tool?: string
+}
 
 export const isMcpResourceUri = (raw: string): boolean => /^mcp:\/\//i.test(raw.trim())
 
@@ -90,6 +92,31 @@ export type McpCallResolution =
     readonly candidatePaths: readonly ExtractedMcpPath[]
   }
 
+const parsePrefixedMcpToolName = (name: string | undefined): ParsedMcpIdentity | undefined => {
+  if (name === undefined || !name.startsWith("mcp__")) return undefined
+  const rest = name.slice("mcp__".length)
+  const sep = rest.indexOf("__")
+  if (sep <= 0 || sep + 2 >= rest.length) return undefined
+  return { server: rest.slice(0, sep), tool: rest.slice(sep + 2) }
+}
+
+const parseUseToolMcpWrapper = (
+  name: string | undefined,
+  record: Readonly<Record<string, unknown>>,
+): ParsedMcpIdentity | undefined => {
+  if (name !== "use_tool" && record._toolName !== "use_tool") return undefined
+  for (const key of ["tool", "toolName", "tool_name", "name"] as const) {
+    const val = record[key]
+    if (typeof val !== "string") continue
+    const trimmed = val.trim()
+    const sep = trimmed.indexOf("__")
+    if (sep > 0 && sep + 2 < trimmed.length) {
+      return { server: trimmed.slice(0, sep), tool: trimmed.slice(sep + 2) }
+    }
+  }
+  return undefined
+}
+
 export const isTrustedMcpRequest = (input: {
   readonly hasConflictingRole: boolean
   readonly isPatchTool: boolean
@@ -105,7 +132,7 @@ export const isTrustedMcpRequest = (input: {
   readonly mcpToolHint?: string
 }): boolean => {
   if (input.hasConflictingRole || input.isPatchTool || input.isListTool || input.isGlobTool || input.isWebSearchTool) return false
-  if (parseClaudeMcpName(input.toolNameRaw) !== undefined || parseCursorUseToolMcp(input.toolNameRaw, input.record) !== undefined) return true
+  if (parsePrefixedMcpToolName(input.toolNameRaw) !== undefined || parseUseToolMcpWrapper(input.toolNameRaw, input.record) !== undefined) return true
   if (input.toolNameLower !== undefined && MCP_WRAPPER_NAMES.has(input.toolNameLower)) return true
   if (input.mcpServerHint !== undefined || input.mcpToolHint !== undefined) return true
   const hasServer = input.mcpServerKeys.some((k) => input.record[k] !== undefined)
@@ -126,8 +153,8 @@ export const resolveMcpCall = (input: {
   readonly pathKeys: readonly string[]
   readonly multiPathKeys: readonly string[]
 }): McpCallResolution => {
-  const claudeMcp = parseClaudeMcpName(input.toolNameRaw)
-  const cursorMcp = parseCursorUseToolMcp(input.toolNameRaw, input.record)
+  const prefixedMcp = parsePrefixedMcpToolName(input.toolNameRaw)
+  const useToolMcp = parseUseToolMcpWrapper(input.toolNameRaw, input.record)
   const isWrapper = input.toolNameLower !== undefined && MCP_WRAPPER_NAMES.has(input.toolNameLower)
   const wrapperServer =
     isWrapper && typeof input.record["server"] === "string" && input.record["server"].trim() !== ""
@@ -135,12 +162,12 @@ export const resolveMcpCall = (input: {
       : isWrapper && typeof input.record["Server"] === "string" && input.record["Server"].trim() !== ""
         ? input.record["Server"]
         : undefined
-  const rawServer = claudeMcp?.server ?? cursorMcp?.server ?? input.srvValue ?? wrapperServer ?? input.mcpServerHint
+  const rawServer = input.mcpServerHint ?? prefixedMcp?.server ?? useToolMcp?.server ?? input.srvValue ?? wrapperServer
   const rawTool =
-    claudeMcp?.tool ??
-    cursorMcp?.tool ??
-    input.toolValue ??
     input.mcpToolHint ??
+    prefixedMcp?.tool ??
+    useToolMcp?.tool ??
+    input.toolValue ??
     (input.toolNameLower !== undefined && MCP_RESOURCE_WRAPPER_NAMES.has(input.toolNameLower) ? input.toolNameLower : undefined)
   if (rawServer === undefined && rawTool === undefined && !input.srvNonStandard && !input.toolNonStandard) {
     return { kind: "none" }

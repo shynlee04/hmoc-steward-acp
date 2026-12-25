@@ -1,6 +1,7 @@
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { clearClaimedPostAbortWake, clearRuntimeAbortState, clearSessionAbortState, markForeignSessionTainted } from "./admission-abort"
 import { PENDING_SWITCH_PREFIX } from "./binding-format"
+import { awaitBounded, sessionCancelSettleMs } from "./cancel-deadline"
 import { clearSessionCatalogs, dropSessionCatalog } from "./catalog-state"
 import type { EnginePoolSlot } from "./engine-pool"
 import { evictForeignBinding } from "./foreign-subagents"
@@ -12,40 +13,8 @@ import { releaseFsWaiters } from "./permissions-fs"
 import { accountKeyOf, mapDelete } from "./runtime-account-maps"
 import { hasActiveSlotWork } from "./slot-liveness"
 import type { ProviderRuntime } from "./state"
+import type { TurnStreamFinalizer } from "./turn-finalizer"
 import { clearTurnSinks } from "./turn-sinks"
-
-const SESSION_CANCEL_SETTLE_MS = 5_000
-
-const sessionCancelSettleMs = (): number => {
-  for (const key of ["HMOC_CANCEL_SETTLE_MS", "ND_SESSION_CANCEL_SETTLE_MS"] as const) {
-    const raw = Number(process.env[key])
-    if (Number.isFinite(raw) && raw > 0) return raw
-  }
-  return SESSION_CANCEL_SETTLE_MS
-}
-
-// REQ-HARN-14 amended: that settle wait is bounded — ND_STEER_SETTLE_MS
-// overrides the default for tests; a foreign side ignoring
-// session/cancel surfaces settlement ambiguity inside this window
-// rather than hanging the queued call or pinning the child.
-export const steerSettleDeadlineMs = (): number => {
-  const raw = Number(process.env.ND_STEER_SETTLE_MS)
-  return Number.isFinite(raw) && raw > 0 ? raw : 15_000
-}
-
-const awaitBounded = async (work: Promise<unknown>, deadlineMs: number): Promise<void> => {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    await Promise.race([
-      work.then(() => undefined, () => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, deadlineMs)
-      }),
-    ])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
 
 export type RuntimeSlotEvictionReason = "auth" | "stale" | "cancel-timeout"
 
@@ -145,7 +114,7 @@ export const evictSessionMaps = (runtime: ProviderRuntime, sessionID: string): v
     mapDelete(runtime.noteCollectors, foreignID, entryKey, entryScoped)
     mapDelete(runtime.toolCallHints, foreignID, entryKey, entryScoped)
     mapDelete(runtime.sessionAccountIds, foreignID, entryKey, entryScoped)
-    const deltaPrefix = `${foreignID}\0`
+    const deltaPrefix = `[${JSON.stringify(foreignID)},`
     for (const [ak, key] of runtime.subagentDeltas.scopedEntries()) {
       if (key.startsWith(deltaPrefix) && (!entryScoped || ak === undefined || ak === entryKey)) {
         mapDelete(runtime.subagentDeltas, key, ak, ak !== undefined)
@@ -221,14 +190,21 @@ export interface ForceSettleTimedOutTurnInput {
   readonly hostSessionId?: string
   readonly childSessionID: string
   readonly foreignSessionID: string
+  readonly accountId?: string
+  readonly scoped?: boolean
   readonly turnNumber: number
   readonly turnId: string
+  readonly turnGeneration?: number
   readonly claimSignal: AbortSignal
   readonly streamState: {
     live: boolean
     cancelTimedOut: boolean
+    preemptedForSteer?: boolean
     controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
   }
+  readonly revokeAuthority?: () => void
+  readonly finalizer?: TurnStreamFinalizer
+  readonly finalizeBridgeDropped?: () => void
   readonly disarmForeignTurn: () => void
   readonly emit: unknown
   readonly collectOutcomeNote: unknown
@@ -246,8 +222,10 @@ export const forceSettleTimedOutTurn = async (
 ): Promise<void> => {
   if (input.streamState.cancelTimedOut) return
   input.streamState.cancelTimedOut = true
-  const accountId = runtime.childAccountIds.get(input.childSessionID)
-  const scoped = runtime.childAccountIds.has(input.childSessionID)
+  // Revoke authority synchronously before releasing slots, cancelling asks, or awaiting transport close.
+  input.revokeAuthority?.()
+  const accountId = input.scoped === true ? input.accountId : runtime.childAccountIds.get(input.childSessionID)
+  const scoped = input.scoped === true || runtime.childAccountIds.has(input.childSessionID)
   const slot = runtime.enginePool.slotForForeign(input.foreignSessionID, scoped ? accountKeyOf(accountId) : undefined)
     ?? (scoped ? runtime.enginePool.peekSlot(accountId) : undefined)
     ?? runtime.enginePool.currentSlot()
@@ -263,7 +241,11 @@ export const forceSettleTimedOutTurn = async (
   })
   input.disarmForeignTurn()
   cancelSessionMcpBridgeInFlight(runtime, input.hostSessionId, input.childSessionID)
-  cancelTurnPermissions(runtime, input.foreignSessionID, input.childSessionID, input.turnId)
+  cancelTurnPermissions(runtime, input.foreignSessionID, input.childSessionID, input.turnId, {
+    ...(accountId === undefined ? {} : { accountId }),
+    scoped,
+    ...(input.turnGeneration === undefined ? {} : { turnGeneration: input.turnGeneration }),
+  })
   clearTurnSettledAsks(runtime, input.foreignSessionID, input.turnId, accountId, scoped)
   mapDelete(runtime.turnFrontierIds, `${input.foreignSessionID}:${input.turnNumber}`, accountId, scoped)
   clearTurnSinks(
@@ -271,12 +253,17 @@ export const forceSettleTimedOutTurn = async (
     input.foreignSessionID,
     input.emit,
     input.collectOutcomeNote,
-    (lease) => lease.signal === undefined || lease.signal === input.claimSignal,
+    (lease) =>
+      (lease.signal === undefined || lease.signal === input.claimSignal) &&
+      (input.turnGeneration === undefined || lease.generation === undefined || lease.generation === input.turnGeneration),
     accountId,
     scoped,
   )
   const currentClaim = runtime.inFlight.get(input.childSessionID)
-  if (currentClaim?.signal === input.claimSignal) {
+  if (
+    currentClaim?.signal === input.claimSignal &&
+    (input.turnGeneration === undefined || currentClaim.generation === undefined || currentClaim.generation === input.turnGeneration)
+  ) {
     if (currentClaim.turnId !== undefined) {
       runtime.ownershipRegistry.endTurn(input.childSessionID, runtime.options.profile.id, currentClaim.turnId)
     }
@@ -289,12 +276,23 @@ export const forceSettleTimedOutTurn = async (
   }
   runtime.activeTurnTimeouters.delete(input.childSessionID)
   input.markSettled()
-  const wasLive = input.streamState.live
-  input.streamState.live = false
-  if (wasLive && input.terminalError !== undefined && input.streamState.controller !== undefined) {
-    try { input.streamState.controller.enqueue({ type: "error", error: input.terminalError }) } catch {}
+  if (input.finalizer !== undefined) {
+    input.finalizer.finalize({
+      reason: "cancelled",
+      heldFence: input.streamState.preemptedForSteer === true
+        ? { disposition: "dropped", reason: "revoked" }
+        : { disposition: "released", reason: "interrupted" },
+      terminal: input.terminalError !== undefined ? { kind: "error", error: input.terminalError } : { kind: "silent" },
+    })
+  } else {
+    const wasLive = input.streamState.live
+    input.streamState.live = false
+    if (wasLive && input.terminalError !== undefined && input.streamState.controller !== undefined) {
+      try { input.streamState.controller.enqueue({ type: "error", error: input.terminalError }) } catch {}
+    }
+    try { input.streamState.controller?.close() } catch {}
   }
-  try { input.streamState.controller?.close() } catch {}
+  input.finalizeBridgeDropped?.()
   await recycleUnresponsiveTransport(runtime, slot, input)
   settleIdle(runtime)
 }

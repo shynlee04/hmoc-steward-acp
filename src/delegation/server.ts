@@ -10,10 +10,12 @@ import { catalogEvidenceKey, parseCatalogEvidence } from "../acp-session-core"
 import type { CatalogEvidence } from "../acp-session-core"
 import { resolveAcpBinary, resolveDetectedBinaryPath } from "../launch-resolution"
 import type { AcpBinaryProvenance, ConfiguredLaunch } from "../launch-resolution"
-import { buildProductionFsTakeoverEvidence, prepareProfileEngine } from "../engine-launch"
+import { prepareProfileEngine } from "../engine-launch"
+import { PACKAGE_NAME } from "../package-version"
 import { parseSetupOptions, resolveOptionsBin, resolveOptionsBridgeMode, resolveOptionsGranularDenyPolicy, resolveOptionsRuntimeVariant, type HarnessRuntimeVariant, type ResolvedBridgeMode } from "../project-options"
 import { defaultRuntimeVariantFor, RUNTIME_PROFILES } from "../harness-profile"
-import type { HarnessProfile } from "../harness-profile"
+import { ENFORCEMENT_REVISION_DIGEST, HARNESS_DIAGNOSTIC_LABELS } from "../harness-descriptors.mjs"
+import type { HarnessProfile } from "../harness-profile-types"
 import { boundedJournalMessage, readAuthState } from "../opencode/harness-auth-state"
 import { createGranularDenyKvStore } from "../opencode/granular-deny-kv"
 import { createNativeIntegrationBridge, type NativeIntegrationBridge } from "../opencode/native-integration-bridge"
@@ -22,7 +24,7 @@ import { createOAuthIntegrationController } from "../opencode/oauth-integration"
 import { sessionOwnershipRegistryFor } from "../opencode/provider-adapter"
 import { createProviderSettingsStore, type ProviderSettingsStore } from "../opencode/provider-settings-store"
 import { admitOpenCodeHost, CANONICAL_HARNESS_ADAPTERS, canonicalSessionOpenerFor } from "../opencode/plugin"
-import { detachedChildWatcherFor } from "../harnesses/registry"
+import { ALL_MANAGED_MIGRATION_ROOTS, ALL_PROTECTED_ANCHORS, bundleFor, detachedChildWatcherFor, qualificationVerifierFor } from "../harnesses/registry"
 import { createAccountLaunchCache } from "./account-launch-cache"
 import { createInboxSteerState, inboxSteerStateFor } from "./inbox-steering"
 import { createMountedEventHandler } from "./mounted-events"
@@ -40,13 +42,13 @@ import { createStartupEventPump } from "./startup-events"
 import { checkLegacyDisable, runPluginIdMigration } from "./startup-compat"
 import { bridgeCatalogPort } from "./bridge-catalog-port"
 import { createOpenCodeSubagentPort, emitBridgeShadowingDiagnostics } from "./subagent-port"
+import { parseDurableSeq } from "../core/interrupt-sequencer"
 import { asPlainRecord, isPlainRecord } from "../protocol/plain-record"
 import { admitServerHost, HostCompatibilityError } from "../host-compatibility"
 import { WorkspaceExcludedError, workspaceExclusionFor } from "../workspace-exclusion"
 
 export { PLUGIN_ID }
 export { bridgeCatalogPort, type BridgeCatalogHost } from "./bridge-catalog-port"
-export { buildProductionFsTakeoverEvidence } from "../engine-launch"
 
 // MH-47: host-boundary projections for reader qualification. Every host row
 // is validated once here — a malformed member means the fact is absent, and
@@ -151,7 +153,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
   const activeProfiles = profiles.filter((profile) => canonicalAdapters.has(profile.id))
   const setupOptions = parseSetupOptions(isPlainRecord(ctx.options) ? ctx.options : undefined)
   const migrationTracker = createMigrationSummaryTracker(bridgeJournal)
-  await runPluginIdMigration(osEnv, migrationTracker.journal).catch((error: unknown) => {
+  await runPluginIdMigration(osEnv, migrationTracker.journal, ALL_MANAGED_MIGRATION_ROOTS).catch((error: unknown) => {
     migrationTracker.recordFailure()
     bridgeJournal?.({
       event: "plugin-id-migration-failed",
@@ -222,6 +224,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       opencodeVersion: admission.version,
       arch: osEnv.arch,
       isWsl: isWslEnvironment(osEnv),
+      harnessLabels: HARNESS_DIAGNOSTIC_LABELS,
       ...redactOpts,
     })
     const safeMessage = redactDiagnosticText(err.message, redactOpts).slice(0, 300)
@@ -558,13 +561,18 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     ...(bridgeJournal === undefined ? {} : { bridgeJournal }),
   })
   const cellDeps: DispatchCellDeps = {
+    locationKey,
     resolveEndpoint: async () => {
       const resolved = await hostCapabilities.resolveEndpoint()
       return resolved.kind === "available" ? resolved.endpoint : undefined
     },
     permissionBridge,
     onLifecycleEvent: (event) => {
-      if (!gapEventsOwnedByCell) return
+      const parsed = parseDurableSeq(event)
+      if (parsed.kind === "invalid") return
+      const rec = asPlainRecord(event)
+      const type = typeof rec?.["type"] === "string" ? rec["type"] : ""
+      if (!gapEventsOwnedByCell && parsed.kind === "absent" && !type.startsWith("session.execution.")) return
       void mountedEvents.handleEvent(event).catch((error: unknown) => {
         bridgeJournal?.({ event: "cell-lifecycle-event-failed", message: boundedJournalMessage(error) })
       })
@@ -586,6 +594,9 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       accountDirFor: (accountId) => accountLaunchCache.accountDirFor(profile.id, accountId),
       extraArgsFor: (accountId) => configuredLaunchFor(profile, undefined, accountId).extraArgs,
     })
+    const qualificationVerifier = qualificationVerifierFor(profile.id)
+    const bundleMount = bundleFor(profile.id)?.authMount
+    const enforcementRevision = ENFORCEMENT_REVISION_DIGEST
     const registration = await registerHarnessDelegation({
       ctx,
       pluginId: PLUGIN_ID,
@@ -594,13 +605,19 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       spawnEngine,
       prepareEngine,
       ...(openSession === undefined ? {} : { openSession }),
-      fsTakeoverEvidence: () =>
-        buildProductionFsTakeoverEvidence(
-          profile,
-          acpBinary[profile.id],
-          hostCapabilities.kind === "admitted",
-          osEnv,
-        ),
+      ...(qualificationVerifier === undefined ? {} : { qualificationVerifier }),
+      qualificationEnv: {
+        publisher: PACKAGE_NAME,
+        hostVersion: admission.version ?? "unknown",
+        enforcementRevision,
+        accountScope: (accountId) => accountId ?? "default",
+        authContext: ({ accountId, resolvedBin, platform }) => ({
+          variant: bundleMount?.classifyBinaryVariant(resolvedBin, platform) ?? "default",
+          storedVariant: null,
+          mountIdentity: accountId === undefined ? null : (accountLaunchCache.accountDirFor(profile.id, accountId) ?? null),
+          mountArgs: configuredLaunchFor(profile, undefined, accountId).extraArgs ?? [],
+        }),
+      },
       ...(detachedChildWatcher === undefined ? {} : { detachedChildWatcher }),
       permissionBridge,
       granularDenyStore,
@@ -615,7 +632,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       bridge: resolveLiveBridge(profile.id),
       resolveBridge: () => resolveLiveBridge(profile.id),
       resolveEnabled: () => resolveLiveEnabled(profile.id),
-      bridgeCatalog: bridgeCatalogPort(ctx, undefined, mountedProfiles),
+      bridgeCatalog: bridgeCatalogPort(ctx, undefined, mountedProfiles, undefined, ALL_PROTECTED_ANCHORS),
       cell,
       cellToken: generation,
       cellDeps,
@@ -695,6 +712,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     const verdict = classifyDiagnosticFault({
       kind: "optional-hook-absent",
       detail: `session.hook("fork"): ${detail}`,
+      harnessLabels: HARNESS_DIAGNOSTIC_LABELS,
       ...redactOpts,
     })
     console.warn(`[${PLUGIN_ID}] optional session.hook("fork") unavailable — continuing without fork hook (${verdict.summary})`)

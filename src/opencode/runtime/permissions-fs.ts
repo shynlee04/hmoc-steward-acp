@@ -7,7 +7,7 @@ import { type NativeRoleScope, type NativePermissionRule, assertNever, decidePro
 import type { NativeDelegationDriverOptions } from "../provider-types"
 import { granularDenyDetail, releaseHostCard, userCorrectedDetail } from "./permission-outcomes"
 import { representableActionSave, representableExternalSave } from "./permission-operands"
-import { mapGet, mapHas } from "./runtime-account-maps"
+import { accountKeyOf, mapGet, mapHas } from "./runtime-account-maps"
 import type { FsGateReply, ProviderRuntime } from "./state"
 
 // MH-27/MH-45: the one fresh role-scope read shape both brokered paths
@@ -49,21 +49,56 @@ const fsBrokerRoleRules = async (
   }
 }
 
+interface CapturedFsOwner {
+  readonly foreignSessionId: string
+  readonly accountKey: string | undefined
+  readonly turnId?: string
+  readonly turnGeneration?: number
+  readonly isSubagent: boolean
+}
+
 const activeFsForeignSessionId = (
   runtime: ProviderRuntime,
   sessionID: string,
-): { readonly foreignSessionId: string; readonly accountKey: string | undefined } | undefined => {
+  expected?: CapturedFsOwner,
+): CapturedFsOwner | undefined => {
   if (runtime.closeStarted || runtime.deletedSessions.has(sessionID)) return undefined
-  for (const [accountKey, foreignSessionId, live] of runtime.activeForeignTurns.scopedEntries()) {
-    if (live.nativeSessionID === sessionID && !live.signal?.aborted) {
-      return { foreignSessionId, accountKey }
+  if (expected?.isSubagent !== true) {
+    for (const [accountKey, foreignSessionId, live] of runtime.activeForeignTurns.scopedEntries()) {
+      if (live.nativeSessionID !== sessionID || live.signal?.aborted) continue
+      const liveTurnId = String(live.turnId)
+      const liveGen =
+        mapGet(runtime.activeOwnershipTurns, foreignSessionId, accountKey, accountKey !== undefined)?.generation ??
+        runtime.inFlight.get(sessionID)?.generation
+      if (expected !== undefined) {
+        if (expected.foreignSessionId !== foreignSessionId) continue
+        if (expected.turnId !== undefined && expected.turnId !== liveTurnId) continue
+        if (expected.turnGeneration !== undefined && liveGen !== expected.turnGeneration) continue
+        if (expected.accountKey !== undefined && accountKey !== undefined && expected.accountKey !== accountKey) continue
+      }
+      return {
+        foreignSessionId,
+        accountKey,
+        turnId: liveTurnId,
+        ...(liveGen === undefined ? {} : { turnGeneration: liveGen }),
+        isSubagent: false,
+      }
+    }
+    if (expected !== undefined) return undefined
+  }
+  const childRoute = runtime.permissionRouter.resolveChildFsRouteByNative(sessionID)
+  if (childRoute !== undefined) {
+    return {
+      foreignSessionId: childRoute.parentForeignSessionId,
+      accountKey: childRoute.scoped ? accountKeyOf(childRoute.accountId) : undefined,
+      isSubagent: true,
     }
   }
   return undefined
 }
 
-const hasLiveFsTurn = (runtime: ProviderRuntime, sessionID: string): boolean =>
-  activeFsForeignSessionId(runtime, sessionID) !== undefined
+const hasLiveFsTurn = (runtime: ProviderRuntime, sessionID: string, expected?: CapturedFsOwner): boolean =>
+  activeFsForeignSessionId(runtime, sessionID, expected) !== undefined
 
 const fsBrokerAssert = (
   runtime: ProviderRuntime,
@@ -96,7 +131,7 @@ const fsBrokerAssert = (
   if (input.action !== "external_directory" && input.resources.length === 1) {
     const resource = input.resources[0]!
     const matchedDeny = await runtime.granularDenies.match({ harnessId: runtime.options.profile.id, projectRoot: runtime.options.cwd, accountId: activeAccountId, action: input.action, resource })
-    if (!hasLiveFsTurn(runtime, input.sessionID)) {
+    if (!hasLiveFsTurn(runtime, input.sessionID, active)) {
       throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
     }
     const denyEval = evaluateGranularDenyPrecedence({ rules: liveRules, action: input.action, resource, matchedDeny, platform: runtime.crossOsEnv.platform })
@@ -124,7 +159,16 @@ const fsBrokerAssert = (
     ...(anchorSuppressesSave ? { forceAsk: true } : {}),
   })
   const cardReply = new Promise<FsGateReply>((resolve) => {
-    runtime.fsGateWaiters.set(gateId, { sessionID: input.sessionID, resolve })
+    runtime.fsGateWaiters.set(gateId, {
+      sessionID: input.sessionID,
+      foreignSessionID: foreignSessionId,
+      ...(active.turnId === undefined ? {} : { turnId: active.turnId }),
+      ...(active.turnGeneration === undefined ? {} : { turnGeneration: active.turnGeneration }),
+      ...(noteAccountId === undefined ? {} : { accountId: noteAccountId }),
+      ...(noteScoped ? { scoped: true } : {}),
+      isSubagent: active.isSubagent,
+      resolve,
+    })
   })
   const save =
     input.save === undefined || anchorSuppressesSave
@@ -143,7 +187,7 @@ const fsBrokerAssert = (
             platform: runtime.crossOsEnv.platform,
           })
   const recordPlainUserDecline = async (): Promise<void> => {
-    if (!hasLiveFsTurn(runtime, input.sessionID)) return
+    if (!hasLiveFsTurn(runtime, input.sessionID, active)) return
     if (isEligibleForGranularDenyPersistence({
       policy: runtime.granularDenies.policy,
       slug: input.action === "external_directory" ? "external_directory" : "action",
@@ -203,7 +247,7 @@ const fsBrokerAssert = (
       throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
     }
     const result = raced.result
-    if (!hasLiveFsTurn(runtime, input.sessionID)) {
+    if (!hasLiveFsTurn(runtime, input.sessionID, active)) {
       throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
     }
     if (result.kind === "decided") {
@@ -226,7 +270,7 @@ const fsBrokerAssert = (
       )
     }
     const verdict = await cardReply
-    if ((verdict.reply === "once" || verdict.reply === "always") && hasLiveFsTurn(runtime, input.sessionID)) return
+    if ((verdict.reply === "once" || verdict.reply === "always") && hasLiveFsTurn(runtime, input.sessionID, active)) return
     if (verdict.reply === "reject" && verdict.source === "user") {
       await recordPlainUserDecline()
     }
@@ -259,15 +303,38 @@ export const resolveFsLiveTurn = (
   accountId?: string,
   scoped = accountId !== undefined,
 ): NativeLiveTurn | undefined => {
-  const routed =
-    mapGet(runtime.subagentSessionToParent, foreignSessionId, accountId, scoped)?.parentForeignSessionId ??
-    foreignSessionId
-  return mapGet(runtime.activeForeignTurns, routed, accountId, scoped)
+  if (runtime.closeStarted) return undefined
+  const direct = mapGet(runtime.activeForeignTurns, foreignSessionId, accountId, scoped)
+  if (direct !== undefined && !direct.signal?.aborted && !runtime.deletedSessions.has(direct.nativeSessionID)) {
+    return direct
+  }
+  return runtime.permissionRouter.resolveChildFsTurnByForeign(foreignSessionId, accountId, scoped)
 }
 
-export const releaseFsWaiters = (runtime: ProviderRuntime, childSessionID?: string): void => {
+export interface FsWaiterReleaseFilter {
+  readonly foreignSessionID?: string
+  readonly turnId?: string
+  readonly turnGeneration?: number
+  readonly accountId?: string
+  readonly scoped?: boolean
+  readonly includeSubagents?: boolean
+}
+
+export const releaseFsWaiters = (
+  runtime: ProviderRuntime,
+  childSessionID?: string,
+  filter?: FsWaiterReleaseFilter,
+): void => {
+  const expectedAccountKey = filter?.scoped === true ? accountKeyOf(filter.accountId) : undefined
   for (const [id, waiter] of [...runtime.fsGateWaiters.entries()]) {
     if (childSessionID !== undefined && waiter.sessionID !== childSessionID) continue
+    if (filter !== undefined) {
+      if (filter.includeSubagents !== true && waiter.isSubagent === true) continue
+      if (filter.foreignSessionID !== undefined && waiter.foreignSessionID !== filter.foreignSessionID) continue
+      if (filter.turnId !== undefined && waiter.turnId !== filter.turnId) continue
+      if (filter.turnGeneration !== undefined && waiter.turnGeneration !== filter.turnGeneration) continue
+      if (filter.scoped === true && waiter.scoped === true && accountKeyOf(waiter.accountId) !== expectedAccountKey) continue
+    }
     runtime.fsGateWaiters.delete(id)
     waiter.resolve({ reply: "reject", source: "lifecycle" })
     releaseHostCard(runtime, waiter.sessionID, id)

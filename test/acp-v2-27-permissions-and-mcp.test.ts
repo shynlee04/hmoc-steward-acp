@@ -681,13 +681,11 @@ describe("ACP-V2-27 M-1..M-5: Native OpenCode MCP naming, Cursor use_tool, Copil
     const partsPromise = collectStream(stream)
     await waitFor(() => promptStarted, "copilot prompt started")
 
-    const copObs = copilotDialect.notification?.("github.com/copilot/sessionEvent", {
+    capturedEvents!.onNotification?.("github.com/copilot/sessionEvent", {
       sessionId: "cop-1",
       type: "tool.execution_start",
       data: { toolCallId: "tc-mcp-exec", toolName: "fs_read", mcpServerName: "filesystem", mcpToolName: "read_file" },
     })
-    expect(copObs).toBeDefined()
-    capturedEvents!.onObservation?.(copObs!)
 
     // Deliver kind="execute" tool_call (was previously blocked by isProtectedKind in engine-events.ts:291-295!)
     capturedEvents!.onUpdate?.(

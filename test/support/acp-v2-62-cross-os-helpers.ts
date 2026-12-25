@@ -6,7 +6,8 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import type { LanguageModelV3CallOptions, LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { HarnessOwnedPolicyEvidence } from "../../src/core/permission-policy"
 import type { PlatformIo } from "../../src/cross-os-platform"
-import { prepareProfileEngine, type EngineFsTakeoverEvidence, type FsTakeoverProfileView } from "../../src/engine-launch"
+import type { BundleQualificationVerifier, RouteQualificationEnv } from "../../src/core/qualification-receipt"
+import { prepareProfileEngine, type EngineFsTakeoverEvidence } from "../../src/engine-launch"
 import { claudeAcpProfile, type HarnessProfile } from "../../src/harness-profile"
 import { NATIVE_CONSUMED_KEY, consumedStamp } from "../../src/opencode/native-inputs"
 import { canonicalSessionOpenerFor, createNativeDelegationDriver } from "../../src/opencode/plugin"
@@ -331,6 +332,8 @@ export const makeTestDriver = (
     readonly parentID: string
     readonly scope?: NativeRoleScope
     readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence | (() => EngineFsTakeoverEvidence | undefined)
+    readonly qualificationVerifier?: BundleQualificationVerifier
+    readonly qualificationEnv?: RouteQualificationEnv
     readonly harnessPolicyEvidence?: HarnessOwnedPolicyEvidence
     readonly permissionBridge?: NativePermissionBridge
     readonly assertPermission?: () => Promise<void>
@@ -353,6 +356,8 @@ export const makeTestDriver = (
     ...(openSession === undefined ? {} : { openSession }),
     spawnEngine: (input) => prepareEngine(input).spawn(),
     ...(opts.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: opts.fsTakeoverEvidence }),
+    ...(opts.qualificationVerifier === undefined ? {} : { qualificationVerifier: opts.qualificationVerifier }),
+    ...(opts.qualificationEnv === undefined ? {} : { qualificationEnv: opts.qualificationEnv }),
     ...(opts.harnessPolicyEvidence === undefined ? {} : { harnessPolicyEvidence: opts.harnessPolicyEvidence }),
     ...(opts.permissionBridge === undefined ? {} : { permissionBridge: opts.permissionBridge }),
     ...(opts.assertPermission === undefined ? {} : { assertPermission: opts.assertPermission }),
@@ -552,23 +557,30 @@ export const MANAGED_CELLAR_UPGRADE_CASES = [
   },
 ] as const
 
-const COPILOT_QUALIFIED_VIEW: FsTakeoverProfileView = {
-  id: "github-copilot",
-  launch: { defaultCommand: "copilot", acpVersion: "1.0.129", acpPackage: "@github/copilot" },
-  clientFsTakeover: { readTextFile: true, writeTextFile: true, evidence: "test copilot client-fs" },
+export interface SixOsClientFsProfile {
+  readonly id: string
+  readonly launch: {
+    readonly defaultCommand: string
+    readonly acpVersion: string
+    readonly acpPackage: string
+  }
 }
 
-const CALVER_QUALIFIED_VIEW: FsTakeoverProfileView = {
+const COPILOT_QUALIFIED_VIEW: SixOsClientFsProfile = {
+  id: "github-copilot",
+  launch: { defaultCommand: "copilot", acpVersion: "1.0.129", acpPackage: "@github/copilot" },
+}
+
+const CALVER_QUALIFIED_VIEW: SixOsClientFsProfile = {
   id: "calver-peer",
   launch: { defaultCommand: "calver-peer", acpVersion: "2026.12.10", acpPackage: "@vendor/calver-peer" },
-  clientFsTakeover: { readTextFile: true, writeTextFile: true, evidence: "test calver client-fs" },
 }
 
 export interface SixOsClientFsCase {
   readonly label: string
   readonly platform: string
   readonly arch: string
-  readonly profile: FsTakeoverProfileView
+  readonly profile: SixOsClientFsProfile | HarnessProfile
   readonly pkg: string
   readonly version: string
   readonly link: string

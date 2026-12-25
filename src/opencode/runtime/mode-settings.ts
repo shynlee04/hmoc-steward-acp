@@ -13,8 +13,7 @@ import type { ProviderRuntime } from "./state"
 
 interface PermissionsFacetAssertion { readonly id: string; readonly value: string }
 
-const follows = (later: number | undefined, earlier: number | undefined): boolean =>
-  later !== undefined && earlier !== undefined && later > earlier
+const follows = (later: number | undefined, earlier: number | undefined): boolean => later !== undefined && earlier !== undefined && later > earlier
 
 interface BypassAssertionTarget {
   readonly restoreFromPlan: boolean
@@ -31,10 +30,8 @@ type BaselineModeProfile = Pick<
 export const nonExecuteBaselineCandidates = (profile: BaselineModeProfile): readonly string[] => {
   const meta = profile.permissionMetadata
   const delegated = modeCandidateList(profile.delegatedMode, profile.delegatedModes)
-  const askingOnly = modeCandidateList(
-    meta?.askingPosture.kind === "mode" ? meta.askingPosture.askingMode : profile.askingMode,
-    meta?.askingPosture.kind === "mode" ? meta.askingPosture.askingModes : profile.askingModes,
-  ).filter((mode) => !isModeMatching(mode, delegated))
+  const askingOnly = modeCandidateList(meta?.askingPosture.kind === "mode" ? meta.askingPosture.askingMode : profile.askingMode, meta?.askingPosture.kind === "mode" ? meta.askingPosture.askingModes : profile.askingModes)
+    .filter((mode) => !isModeMatching(mode, delegated))
   return modeCandidateList(profile.planMode, [
     ...(profile.planModes ?? []),
     ...(meta?.readOnlyQaModes ?? []),
@@ -80,9 +77,7 @@ export const resolveBypassAssertionTarget = (input: {
     restoreFromPlan,
     restoringBaseline,
     targetAssertedMode: restoringBaseline ? (restoreBaseline ?? input.profile.delegatedMode) : selection.mode,
-    targetModeCandidates: restoringBaseline
-      ? (restoreBaseline !== undefined ? [restoreBaseline] : delegatedCandidates)
-      : selection.modeCandidates,
+    targetModeCandidates: restoringBaseline ? (restoreBaseline !== undefined ? [restoreBaseline] : delegatedCandidates) : selection.modeCandidates,
   }
 }
 
@@ -268,6 +263,7 @@ export const assertBypass = async (
   harnessOwned: boolean,
   options?: {
     readonly forceModeRestore?: boolean
+    readonly restricted?: boolean
     readonly modeCandidates?: readonly string[]
     readonly permissionsFacet?: PermissionsFacetAssertion
     readonly onConfirmed?: (verify: () => void, confirmedMode: string) => void
@@ -335,8 +331,19 @@ export const assertBypass = async (
   try {
     const entry = mapGet(runtime.sessionCatalogs, foreignSessionID, accountId, effectiveScoped)
     const availableModes = entry?.mode?.availableModeIds ?? []
-    const resolvedMode = resolveProfileMode(availableModes, delegatedMode, options?.modeCandidates)
-    const targetMode = resolvedMode ?? delegatedMode
+    const observedMode = entry?.mode?.currentModeId
+    const meta = runtime.options.profile.permissionMetadata
+    const restricted = options?.restricted === true
+    const autoApproving = meta?.autoApprovingModes ?? []
+    const candidates = options?.modeCandidates === undefined || !restricted
+      ? options?.modeCandidates
+      : options.modeCandidates.filter((mode) => !isModeMatching(mode, autoApproving))
+    const keepObserved = options?.forceModeRestore !== true && observedMode !== undefined &&
+      candidates !== undefined && availableModes.some((id) => modesMatch(id, observedMode)) && isModeMatching(observedMode, candidates)
+    const targetMode = (keepObserved ? observedMode : resolveProfileMode(availableModes, delegatedMode, candidates)) ?? delegatedMode
+    if (restricted && isModeMatching(targetMode, autoApproving) && !isModeMatching(targetMode, meta?.delegatedMode)) {
+      throw new Error(`restricted delegated route refuses auto-approving mode '${targetMode}'`)
+    }
     // Mode catalog must advertise the target mode before any write.
     assertDelegatedMode(runtime.options.profile, availableModes, targetMode)
     const confirmedPosture = (): BypassPolicyProvenance => {
@@ -465,8 +472,12 @@ export const assertBypass = async (
       noteModeObservation(runtime, foreignSessionID, source, accountId, effectiveScoped)
       return await confirmPosture()
     }
-    // Successful standard acknowledgment (possibly `{}`): the switch is
-    // proven; the observed values stay exactly as last reported.
+    if (
+      meta?.requireObservedExitFromAuto === true && !isModeMatching(targetMode, meta.autoApprovingModes) &&
+      (latestMode?.currentModeId === undefined || (!modesMatch(latestMode.currentModeId, targetMode) && isModeMatching(latestMode.currentModeId, meta.autoApprovingModes)))
+    ) {
+      throw new Error(`foreign session did not confirm leaving auto-approving mode '${latestMode?.currentModeId ?? "unknown"}' for '${targetMode}'`)
+    }
     if (provenanceAfter !== undefined) {
       mapSet(runtime.modeProvenance, foreignSessionID, { ...provenanceAfter, acknowledged: "session/set_mode", acknowledgedMode: targetMode }, accountId, effectiveScoped)
     } else {

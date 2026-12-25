@@ -1,6 +1,59 @@
 # Changelog
 
+## 0.9.1 — 2026-12-25
+
+Patch release publishing `hmoc-steward-acp@0.9.1` to npm (`dist-tag: latest`,
+without Sigstore provenance attestation) alongside public GitHub tag `v0.9.1`,
+superseding the GitHub-only `v0.9.0` tag prior to npm publication. Hardens
+harness runtime boundaries, warm plugin snapshot reloads, cancellation
+evidence retention, CLI prerequisite and diagnostic reporting, and end-user
+onboarding guidance across all five active Harnesses on OpenCode `v2.6.7`.
+Automated Tiers 1 through 3 environment verification passed; owner interactive
+Tier 4 UAT remains pending.
+
+### Added
+
+- **Restored npm primary installation alongside GitHub source fallback:**
+  Install globally with `opencode plugin add hmoc-steward-acp@0.9.1` or wire
+  and diagnose with `npx hmoc-steward-acp` (`--check`, `--diagnostics`,
+  `--project`, `--force`), while retaining full `v0.9.1` GitHub clone-and-build
+  instructions and safety guardrails across English and Vietnamese guides and
+  the bundled onboarding skill.
+- **Installer target-config reporting and canonical provider projection:**
+  `hmoc-steward-acp --check` and `--diagnostics` now report the resolved
+  target OpenCode configuration path (`targetConfig`) for both global and
+  project scopes, project canonical OpenCode provider IDs
+  (`github-copilot-acp`) in post-install guidance, and emit the pinned
+  `@github/copilot-language-server@1.582.0` runner fallback when
+  `runtimeVariant: "language-server"` is configured.
+- **Opt-in installed-host verification suite:** Added public-safe opt-in
+  installed OpenCode `2.6.7` journey tests (`test/uat-installed-host.test.ts`)
+  covering five-provider startup, effort facets, bridge exposure, restart and
+  compaction continuity, permissions, and zero-prompt direct `agy acp`
+  handshakes without altering default `bun test`.
+
+### Changed
+
+- **Unified Harness adapter structure and standalone `agy 1.6.4` alignment:**
+  Consolidated per-Harness adapter boundaries across Devin, Antigravity,
+  Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot, enforced strict
+  ACP `initialize` capability qualification and tool-fact ownership, aligned
+  baseline verification to standalone `agy 1.6.4`, and documented the single
+  canonical five-vendor prerequisite and official sign-in table with `Node >= 22`
+  requirements and work-identity guidance.
+
+### Fixed
+
+- **Warm plugin snapshot reload and cancellation continuity:** Upgraded
+  process-scoped ownership registries before admitting turns after a live
+  watched plugin switch, preserved subagent bridge evidence when a reader
+  cancels mid-turn, flushed unsettled tool results before terminal turn errors,
+  and tightened non-auto mode transition and restart recovery across all five
+  providers.
+
 ## 0.9.0 — 2026-12-24
+
+*(Tagged on private and public GitHub mirrors and superseded by `0.9.1` prior to npm publication.)*
 
 Minor release unifying the plugin registration ID (`hmoc-steward-acp`), aligning
 with OpenCode `v2.6.7` and Psychoscript Desktop GUI, switching the loopback

@@ -391,6 +391,8 @@ describe("ACP-V2-61: native build-agent onboarding skill, hmoc_steward_doctor to
     expect(synthetic.sessionID).toBe("ses_doctor_1")
     expect(synthetic.description).toMatch(/^ACP Doctor: 5 harnesses \(1 ready, 0 missing, 0 conflicts\)/)
     expect((synthetic.description ?? "").length).toBeLessThanOrEqual(160)
+    expect(synthetic.description).not.toContain("npx hmoc-steward-acp")
+    expect(synthetic.description).toContain("node bin/hmoc-steward-acp.mjs --diagnostics (from checkout)")
     expect(synthetic.description).not.toMatch(/[\r\n]/)
     expect(synthetic.resume).toBe(false)
     expect(synthetic.metadata).toEqual({ source: "native-delegation", kind: "acp-doctor-report" })
@@ -427,6 +429,8 @@ describe("ACP-V2-61: native build-agent onboarding skill, hmoc_steward_doctor to
         binaryPath: null,
         versionPosture: "unknown",
       })
+      expect(String(collidedDevin["nextSafeCommand"])).toContain("node bin/hmoc-steward-acp.mjs --diagnostics from your hmoc-steward-acp checkout")
+      expect(String(collidedDevin["nextSafeCommand"])).not.toContain("npx hmoc-steward-acp")
       const collidedDiag = requireRecord(collidedReport["diagnostics"], "collided diagnostics")
       const trueConflicts = requireArray(collidedDiag["trueConflicts"], "trueConflicts")
       expect(trueConflicts.length).toBeGreaterThanOrEqual(1)

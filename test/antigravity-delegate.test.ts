@@ -3841,20 +3841,39 @@ describe("Antigravity cold attach and pre-action coverage", () => {
     expect(errorText(child2Turn)).toBe("")
     expect(sentStrict(agyLog, "session/new")).toHaveLength(1)
 
-    const turn2 = await collect(
-      (await driver2.doStream(
-        callOptions(childHeaders(CHILD, "primary"), [
-          userMsg("turn 1 on par"),
-          { role: "assistant", content: [{ type: "text", text: "ok" }] },
-          userMsg("turn 2 reconcile pinned par"),
-        ]),
-      )).stream,
-    )
-    expect(errorText(turn2)).toBe("")
-    expect(turn2.at(-1)?.type).toBe("finish")
-    expect(sentStrict(parLog, "session/load")).toHaveLength(1)
-    expect(sentStrict(parLog, "session/prompt")).toHaveLength(2)
-    expect(sentStrict(agyLog, "session/load")).toEqual([])
+    const reconcilePrompt = [
+      userMsg("turn 1 on par"),
+      { role: "assistant" as const, content: [{ type: "text" as const, text: "ok" }] },
+      userMsg("turn 2 reconcile pinned par"),
+    ]
+    // ADR-008 Decision 28 Row 1 (reinstated by ADR-23B): recycling idle `agy`
+    // to pinned PAR verifies the exact Turn 1 echo via `session/load`, persists
+    // `phase: "accepted"` with `foreignAck: null`, and pauses visibly on both
+    // initial and repeated recovery without resending or drifting onto `agy`.
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const turn2 = await collect(
+        (await driver2.doStream(callOptions(childHeaders(CHILD, "primary"), reconcilePrompt))).stream,
+      )
+      expect(errorText(turn2)).toContain("ambiguous and paused")
+      expect(errorText(turn2)).toContain('phase: "accepted"')
+      expect(turn2.at(-1)?.type).toBe("error")
+      expect(sentStrict(parLog, "session/load")).toHaveLength(attempt)
+      expect(sentStrict(parLog, "session/prompt")).toHaveLength(1)
+      expect(sentStrict(agyLog, "session/load")).toEqual([])
+      expect(sentStrict(agyLog, "session/prompt")).toHaveLength(1)
+
+      const persisted = readSessionBindingDocument(store.data.get(`bindings/${CHILD}`))
+      expect(persisted.kind).toBe("ok")
+      if (persisted.kind !== "ok" || persisted.binding.kind !== "owned-trajectory") {
+        throw new Error("expected ok owned-trajectory binding for CHILD after pinned PAR reconcile")
+      }
+      expect(persisted.binding.phase).toBe("accepted")
+      expect(persisted.binding.foreignAck).toBeNull()
+      expect(persisted.binding.turn).toBe(1)
+      expect(persisted.binding.recoveredAt).toBeUndefined()
+      expect(persisted.binding.harnessPolicy?.acpBinary.realpath).toBe(realPathOf(parBin))
+      expect(persisted.binding.harnessPolicy?.acpBinary.realpath).not.toBe(realPathOf(agyBin))
+    }
   })
 
   test("symlinked ~/.local/bin/agy pointing to a non-agy target retains acp argv across cold pinned continuation", async () => {

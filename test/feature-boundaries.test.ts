@@ -23,8 +23,8 @@ const COMPOSITION = new Set<string>([
   "bin/hmoc-steward-acp.mjs",
 ])
 const FOUNDATION = new Set([
-  "acp",
   "acp-frames",
+  "acp-initialize",
   "acp-legacy-writes",
   "acp-model-selection",
   "acp-requests",
@@ -37,59 +37,74 @@ const FOUNDATION = new Set([
   "cross-os-archive",
   "cross-os-platform",
   "cross-os-process",
+  "harness-descriptors",
+  "harness-profile-types",
+  "harness-ui-descriptors",
   "host-detect-fold",
   "host-wildcard-match",
   "installer-config-scope",
   "launch-command-match",
   "launch-resolution",
-  "mcp-tool-name",
   "model-capabilities",
   "operator-instructions",
   "package-version",
-  "project-options",
-  "engine-launch",
   "engine-port",
   "foreign-reachability",
-  "harness-antigravity",
-  "harness-profile",
-  "harness-ui-descriptors",
   "host-compatibility",
   "process-ownership",
   "resume-policy",
-  "wire-dialect",
   "wire-dialect-core",
   "wire-dialect-output",
-  "wire-dialect-registry",
+  "wire-dialect-subagent",
   "workspace-exclusion",
+])
+const HARNESS_ROOT_COMPAT = new Set([
+  "acp",
+  "engine-launch",
+  "project-options",
+  "harness-antigravity",
+  "harness-profile",
+  "wire-dialect",
+  "wire-dialect-registry",
 ])
 const CORE = new Set([
   "src/core/artifact-upgrade.ts",
+  "src/core/binding-document.ts",
+  "src/core/catalog-context.ts",
   "src/core/catalog-evidence.ts",
   "src/core/catalog-metadata.ts",
+  "src/core/catalog-scope.ts",
   "src/core/conflict-diagnostics.mjs",
   "src/core/config-precedence.ts",
   "src/core/detached-subagent-watcher.ts",
   "src/core/discovery.ts",
+  "src/core/discovery-coordinator.ts",
   "src/core/discovery-helpers.ts",
+  "src/core/discovery-probe.ts",
   "src/core/granular-deny-store.ts",
-  "src/core/native-binding.ts",
-  "src/core/model-ref.ts",
+  "src/core/harness-bundle.ts",
   "src/core/harness-contract.ts",
   "src/core/harness-permission-config.ts",
-  "src/core/legacy-disable.ts",
-  "src/core/permission-anchors.ts",
-  "src/core/plugin-id-migration.ts",
   "src/core/harness-session.ts",
+  "src/core/index.ts",
+  "src/core/interrupt-sequencer.ts",
+  "src/core/legacy-disable.ts",
   "src/core/mode-policy.ts",
+  "src/core/model-ref.ts",
+  "src/core/native-binding.ts",
   "src/core/permission-action.ts",
-  "src/core/permission-mcp.ts",
-  "src/core/permission-policy.ts",
+  "src/core/permission-anchors.ts",
   "src/core/permission-coverage.ts",
+  "src/core/permission-mcp.ts",
   "src/core/permission-narrowing.ts",
+  "src/core/permission-policy.ts",
+  "src/core/plugin-id-migration.ts",
+  "src/core/qualification-receipt.ts",
   "src/core/scoped-lock.ts",
   "src/core/session-bridge.ts",
   "src/core/tool-bridge.ts",
   "src/core/trajectory-transition-planner.ts",
+  "src/core/turn-authority.ts",
 ])
 
 // Owner-approved Phase 2 exception set: these two core leaves predate the
@@ -143,11 +158,16 @@ const ownerOf = (rel: string): Classification => {
   if (CORE.has(rel)) return "foundation"
   if (rel.startsWith("src/")) {
     const leaf = rel.slice("src/".length)
-    // A foundation module may carry a node-distributable `.mjs` body (the
-    // packaged seam `bin/` consumes); its basename classifies identically.
-    if (!leaf.includes("/") && FOUNDATION.has(leaf.replace(/\.(?:tsx?|jsx?|m[jt]s|c[jt]s)$/, ""))) return "foundation"
+    const stem = leaf.replace(/\.(?:tsx?|jsx?|m[jt]s|c[jt]s)$/, "")
+    if (!leaf.includes("/") && FOUNDATION.has(stem)) return "foundation"
+    if (!leaf.includes("/") && HARNESS_ROOT_COMPAT.has(stem)) return "harnesses"
   }
   return "unowned"
+}
+
+const verticalFolderOf = (rel: string): string | undefined => {
+  const match = /^src\/harnesses\/([^/]+)\//.exec(rel)
+  return match?.[1]
 }
 
 const legacyReachOf = (root: string, importerRel: string, spec: string): BoundaryViolation | undefined => {
@@ -188,6 +208,10 @@ export interface BoundaryViolation {
   | "phase2-v1-wire"
   | "gui-isolation"
   | "gui-forbidden-import"
+  | "harness-sibling-reach"
+  | "bundles-forbidden-import"
+  | "v1-session-value-reach"
+  | "compat-vertical-bypass"
   readonly file: string
   readonly spec?: string
   readonly target?: string
@@ -284,6 +308,26 @@ const scanTree = (root: string): BoundaryViolation[] => {
       }
       if (owner === "gui") {
         violations.push({ kind: "gui-isolation", file: rel, spec, target })
+        continue
+      }
+      if (rel === "src/harnesses/bundles.ts") {
+        if (verticalFolderOf(target) !== undefined || target === "src/acp.ts" || target === "src/engine-launch.ts" || target === "src/harnesses/v1-session.ts") {
+          violations.push({ kind: "bundles-forbidden-import", file: rel, spec, target })
+          continue
+        }
+      }
+      if (rel === "src/harnesses/v1-session.ts" && !edge.typeOnly && (target === "src/acp.ts" || target === "src/engine-launch.ts")) {
+        violations.push({ kind: "v1-session-value-reach", file: rel, spec, target })
+        continue
+      }
+      const importerVertical = verticalFolderOf(rel)
+      const targetVertical = verticalFolderOf(target)
+      if (importerVertical !== undefined && targetVertical !== undefined && importerVertical !== targetVertical) {
+        violations.push({ kind: "harness-sibling-reach", file: rel, spec, target })
+        continue
+      }
+      if (importer === "harnesses" && importerVertical === undefined && rel !== "src/harnesses/registry.ts" && targetVertical !== undefined) {
+        violations.push({ kind: "compat-vertical-bypass", file: rel, spec, target })
         continue
       }
       if (owner === "unowned" || owner === importer) continue
@@ -613,15 +657,90 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
     })
   })
 
-  test("feature-boundary-rejects-foundation-import: a literal foundation→delegation edge inside a copied real tree is refused", () => {
+  test("feature-boundary-rejects-foundation-import: a literal foundation→delegation or foundation→harness-compat edge inside a copied real tree is refused", () => {
     const dir = copiedTree()
-    inject(dir, "src/acp.ts", "./delegation/server")
+    inject(dir, "src/acp-types.ts", "./delegation/server")
+    inject(dir, "src/acp-types.ts", "./acp")
+    inject(dir, "src/harness-profile-types.ts", "./harness-profile")
+    inject(dir, "src/harness-ui-descriptors.ts", "./harness-profile")
+    inject(dir, "src/wire-dialect-core.ts", "./wire-dialect")
+    inject(dir, "src/engine-port.ts", "./engine-launch")
     const violations = scanTree(dir)
     expect(violations).toContainEqual({
       kind: "foundation-to-feature",
-      file: "src/acp.ts",
+      file: "src/acp-types.ts",
       spec: "./delegation/server",
       target: "src/delegation/server.ts",
+    })
+    expect(violations).toContainEqual({
+      kind: "foundation-to-feature",
+      file: "src/acp-types.ts",
+      spec: "./acp",
+      target: "src/acp.ts",
+    })
+    expect(violations).toContainEqual({
+      kind: "foundation-to-feature",
+      file: "src/harness-profile-types.ts",
+      spec: "./harness-profile",
+      target: "src/harness-profile.ts",
+    })
+    expect(violations).toContainEqual({
+      kind: "foundation-to-feature",
+      file: "src/harness-ui-descriptors.ts",
+      spec: "./harness-profile",
+      target: "src/harness-profile.ts",
+    })
+    expect(violations).toContainEqual({
+      kind: "foundation-to-feature",
+      file: "src/wire-dialect-core.ts",
+      spec: "./wire-dialect",
+      target: "src/wire-dialect.ts",
+    })
+    expect(violations).toContainEqual({
+      kind: "foundation-to-feature",
+      file: "src/engine-port.ts",
+      spec: "./engine-launch",
+      target: "src/engine-launch.ts",
+    })
+  })
+
+  test("feature-boundary-harness-isolation: forbids vertical sibling imports, bundles transport/vertical imports, v1-session value imports, and root compat vertical bypasses", () => {
+    const dir = copiedTree()
+    inject(dir, "src/harnesses/devin/profile.ts", "../cursor/profile")
+    inject(dir, "src/harnesses/bundles.ts", "./devin")
+    inject(dir, "src/harnesses/bundles.ts", "../acp")
+    injectCode(dir, "src/harnesses/v1-session.ts", 'import { Acp } from "../acp"\nvoid Acp')
+    inject(dir, "src/harness-profile.ts", "./harnesses/devin/profile")
+    const violations = scanTree(dir)
+    expect(violations).toContainEqual({
+      kind: "harness-sibling-reach",
+      file: "src/harnesses/devin/profile.ts",
+      spec: "../cursor/profile",
+      target: "src/harnesses/cursor/profile.ts",
+    })
+    expect(violations).toContainEqual({
+      kind: "bundles-forbidden-import",
+      file: "src/harnesses/bundles.ts",
+      spec: "./devin",
+      target: "src/harnesses/devin/index.ts",
+    })
+    expect(violations).toContainEqual({
+      kind: "bundles-forbidden-import",
+      file: "src/harnesses/bundles.ts",
+      spec: "../acp",
+      target: "src/acp.ts",
+    })
+    expect(violations).toContainEqual({
+      kind: "v1-session-value-reach",
+      file: "src/harnesses/v1-session.ts",
+      spec: "../acp",
+      target: "src/acp.ts",
+    })
+    expect(violations).toContainEqual({
+      kind: "compat-vertical-bypass",
+      file: "src/harness-profile.ts",
+      spec: "./harnesses/devin/profile",
+      target: "src/harnesses/devin/profile.ts",
     })
   })
 
@@ -662,7 +781,7 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
     const dir = copiedTree()
     injectCode(dir, "native-delegate-provider.mjs", 'const leak = await import("./src/delegation/server.ts")')
     injectCode(dir, "bin/hmoc-steward-acp.mjs", 'import "../src/delegation/server.ts"')
-    inject(dir, "src/acp.ts", "../native-delegate-provider.mjs")
+    inject(dir, "src/acp-types.ts", "../native-delegate-provider.mjs")
     inject(dir, "src/delegation/dispatch-cell.ts", "../../bin/hmoc-steward-acp.mjs")
     injectCode(dir, "bin/stray-unowned.mjs", "export const stray = 1")
     injectCode(dir, "src/stray-unowned.mjs", "export const stray = 1")
@@ -681,7 +800,7 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
     })
     expect(violations).toContainEqual({
       kind: "reaches-composition",
-      file: "src/acp.ts",
+      file: "src/acp-types.ts",
       spec: "../native-delegate-provider.mjs",
       target: "native-delegate-provider.mjs",
     })
@@ -703,40 +822,40 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
 
   test("feature-boundary-rejects-template-and-computed-imports: template interpolation containing a delegation import and computed import/require are refused", () => {
     const dir = copiedTree()
-    injectCode(dir, "src/acp.ts", 'const templateResult = `${await import("./delegation/server")}`')
-    injectCode(dir, "src/acp.ts", 'const importPath = "./delegation/server"; import(importPath)')
-    injectCode(dir, "src/acp.ts", 'const requirePath = "./delegation/server"; require(requirePath)')
+    injectCode(dir, "src/acp-types.ts", 'const templateResult = `${await import("./delegation/server")}`')
+    injectCode(dir, "src/acp-types.ts", 'const importPath = "./delegation/server"; import(importPath)')
+    injectCode(dir, "src/acp-types.ts", 'const requirePath = "./delegation/server"; require(requirePath)')
     const violations = scanTree(dir)
     expect(violations).toContainEqual({
       kind: "foundation-to-feature",
-      file: "src/acp.ts",
+      file: "src/acp-types.ts",
       spec: "./delegation/server",
       target: "src/delegation/server.ts",
     })
     expect(violations).toContainEqual({
       kind: "dynamic-specifier",
-      file: "src/acp.ts",
+      file: "src/acp-types.ts",
       spec: "importPath",
     })
     expect(violations).toContainEqual({
       kind: "dynamic-specifier",
-      file: "src/acp.ts",
+      file: "src/acp-types.ts",
       spec: "requirePath",
     })
   })
 
   test("feature-boundary-controls-and-prose: escaped, type query, tsx, comment and path normalization edges are caught while text prose is ignored", () => {
     const dir = copiedTree()
-    injectCode(dir, "src/acp.ts", 'require(`./delegation/server`)')
-    injectCode(dir, "src/acp.ts", 'import type { Entry } from ".\\u002fdelegation/server"')
-    injectCode(dir, "src/acp.ts", 'type ImportedEntry = import("./delegation/server").Entry')
+    injectCode(dir, "src/acp-types.ts", 'require(`./delegation/server`)')
+    injectCode(dir, "src/acp-types.ts", 'import type { Entry } from ".\\u002fdelegation/server"')
+    injectCode(dir, "src/acp-types.ts", 'type ImportedEntry = import("./delegation/server").Entry')
     injectCode(dir, "tui.tsx", 'const view = <text>{`${import("./src/delegation/server")}`}</text>')
-    injectCode(dir, "src/acp.ts", '/*\n  multiline comment\n*/\nimport /* inline comment */ type { Lane } from "./delegation/server"')
+    injectCode(dir, "src/acp-types.ts", '/*\n  multiline comment\n*/\nimport /* inline comment */ type { Lane } from "./delegation/server"')
     injectCode(dir, "index.ts", 'import "./src/delegation/../delegation/server"')
     const violations = scanTree(dir)
     expect(violations).toContainEqual({
       kind: "foundation-to-feature",
-      file: "src/acp.ts",
+      file: "src/acp-types.ts",
       spec: "./delegation/server",
       target: "src/delegation/server.ts",
     })
@@ -754,7 +873,7 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
     })
 
     const proseDir = copiedTree()
-    injectCode(proseDir, "src/acp.ts", 'const prose = "import(\\"./delegation/server\\")"; const templateProse = `import("./delegation/server")`; const regex = /import\\("\\.\\.\\/delegation\\/server"\\)/; const division = 6 / 2;')
+    injectCode(proseDir, "src/acp-types.ts", 'const prose = "import(\\"./delegation/server\\")"; const templateProse = `import("./delegation/server")`; const regex = /import\\("\\.\\.\\/delegation\\/server"\\)/; const division = 6 / 2;')
     const proseViolations = scanTree(proseDir)
     expect(proseViolations).toEqual([])
   })

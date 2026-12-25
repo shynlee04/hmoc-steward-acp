@@ -7,11 +7,11 @@ import {
   type LocalEdge,
 } from "./import-graph"
 
-// Exact residual cyclic-edge debt after isolating clearTurnSinks. Narrowing
-// only: every listed edge must stay live, stale entries must be removed, and
-// any new cyclic edge (self-loop or intra-component) is rejected.
+// Exact residual cyclic-edge debt after isolating clearTurnSinks and
+// cancel-deadline. Narrowing only: every listed edge must stay live, stale
+// entries must be removed, and any new cyclic edge (self-loop or
+// intra-component) is rejected.
 export const RUNTIME_RESIDUAL_CYCLIC_EDGES = [
-  "src/opencode/runtime/admission-abort.ts -> src/opencode/runtime/lifecycle.ts",
   "src/opencode/runtime/admission-abort.ts -> src/opencode/runtime/mcp-bridge-session.ts",
   "src/opencode/runtime/engine-events.ts -> src/opencode/runtime/permission-outcomes.ts",
   "src/opencode/runtime/engine-events.ts -> src/opencode/runtime/permission-requests.ts",
@@ -44,11 +44,11 @@ export const RUNTIME_RESIDUAL_CYCLIC_EDGES = [
   "src/opencode/runtime/state.ts -> src/opencode/runtime/permission-router.ts",
 ] as const
 
-// Frozen identity pin of the reviewed 31 residual edges so edits cannot hide
+// Frozen identity pin of the reviewed 30 residual edges so edits cannot hide
 // additions, equal-count substitutions, or removals without narrowing this pin.
 export const FROZEN_RUNTIME_RESIDUAL_CYCLIC_EDGES_PIN = {
-  count: 31,
-  sha256: "e1ce3523ace1bae9df6cc598af524004ae7b97a9e35368882d0ee7aae8143a18",
+  count: 30,
+  sha256: "5d685c0b3f75349cac30039ddce1b7ec05c5867882cdbc0aece8db6171db6ab4",
 } as const
 
 export const MAX_RESIDUAL_CYCLIC_MODULES = 11

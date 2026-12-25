@@ -13,6 +13,7 @@ import {
 } from "../src/harness-profile"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { claudeAcpAdapter } from "../src/harnesses/claude-acp"
+import { copilotSessionEventAdapter } from "../src/harnesses/github-copilot"
 import { resolveAcpBinary, resolveDetectedBinaryPath, resolveLaunch } from "../src/launch-resolution"
 import { claudeAcpDialect, copilotDialect } from "../src/wire-dialect"
 import { nativeProviderPackage } from "../src/delegation/native-registration"
@@ -567,20 +568,20 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
       subagentStarted: { agentId: "agent_7", title: "Audit auth" },
     })
 
-    expect(copilotDialect.notification?.("github.com/copilot/sessionEvent", {
+    expect(copilotSessionEventAdapter("github.com/copilot/sessionEvent", {
       type: "subagent.started",
       sessionId: "ses_c1",
       data: { agentId: "sub_1", agentDisplayName: "Reviewer", parentAgentId: "root" },
-    })).toEqual({
-      type: "copilotEvent",
-      event: {
-        eventType: "subagent.started",
+    })).toEqual([
+      {
+        kind: "child-start",
         sessionId: "ses_c1",
         agentId: "sub_1",
-        agentName: "Reviewer",
-        parentAgentId: "root",
+        background: false,
+        title: "Reviewer",
       },
-    })
+    ])
+    expect(copilotDialect.notification).toBeUndefined()
     expect(copilotDialect.refineError?.({ code: -32002, message: "Session not found" })).toMatchObject({
       loadFailure: "not-found",
       retryable: false,

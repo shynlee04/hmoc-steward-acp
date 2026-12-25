@@ -1,4 +1,5 @@
 import { decideForeignPermission, decideProtectedAnchor, foreignPermissionFloor } from "../core/permission-policy"
+import { ALL_PROTECTED_ANCHORS } from "../harnesses/registry"
 import type {
   ForeignPermissionDecision,
   ForeignPermissionFloor,
@@ -177,7 +178,7 @@ export const createForeignPermissionMediator = (input: {
   // still confines each token to the single evaluation it was minted for.
   readonly registry?: Map<string, ForeignAskStage>
 }): ForeignPermissionMediator => {
-  const floor = foreignPermissionFloor(input.cwd, input.platform)
+  const floor = foreignPermissionFloor(input.cwd, input.platform, ALL_PROTECTED_ANCHORS)
   const registry = input.registry ?? new Map<string, ForeignAskStage>()
 
   const evaluate = (evaluation: ForeignPermissionEvaluation): void => {

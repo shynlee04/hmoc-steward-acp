@@ -1,15 +1,33 @@
 import type { McpServerEntry } from "../../acp"
 import { asRecord } from "../../acp-session-catalog"
-import type { NativeForeignCoverage } from "../../core/permission-policy"
-import { resolveLiveEngineFsCoverage } from "../../engine-launch"
+import { findCatalogFacet, type ForeignSessionCatalog } from "../../acp-session-core"
+import {
+  evaluateVendorPlanModeStage,
+  isModeMatching,
+  modeCandidateList,
+  modesMatch,
+  withVendorPlanModeCoverage,
+  type AdmittedPermissionModeSelection,
+} from "../../core/mode-policy"
+import {
+  INTERACTIVE_ASK_CLASSES,
+  withAskingModeCoverage,
+  withBridgeSubagentCoverage,
+  withDenyOnlyModeCoverage,
+  type NativeForeignCoverage,
+  type NativePermissionRule,
+} from "../../core/permission-policy"
+import { mergeIndependentForeignCoverage, resolveLiveEngineFsCoverage } from "../../engine-launch"
+import type { HarnessProfile } from "../../harness-profile-types"
 import { startSessionMcpBridge } from "../mcp-bridge/server"
 import { OPENCODE_SUBAGENT_CANCEL_TOOL_NAME } from "../mcp-bridge/subagent-cancel-tool"
 import { OPENCODE_SUBAGENT_TOOL_NAME } from "../mcp-bridge/subagent-tool"
 import type { CanonicalHarnessSession, SessionMcpBridge } from "../provider-types"
 import { PENDING_SWITCH_PREFIX } from "./binding-format"
 import { bridgeContinuationNow, bridgeDepthAllowed, hasSameProviderCustomAgents, isBridgeEnabled } from "./bridge-grants"
-import { resolveAdmissionCoverage } from "./engine-policy"
-import { resolveFsTakeoverEvidence, type ProviderRuntime } from "./state"
+import { buildRuntimeQualificationInput, resolveAdmissionCoverage, runtimeRouteInputsFor } from "./engine-policy"
+import { accountKeyOf } from "./runtime-account-maps"
+import { resolveQualificationVerifier, type ProviderRuntime } from "./state"
 
 const sessionAcceptsHttpMcp = (
   session: Pick<CanonicalHarnessSession, "capabilities">,
@@ -84,31 +102,174 @@ export const cancelSessionMcpBridgeInFlight = (
   }
 }
 
+const resolveBoundForeignSessionID = (
+  runtime: ProviderRuntime,
+  parentSessionID: string,
+  accountId: string | undefined,
+  explicitForeignSessionID?: string,
+): string | undefined => {
+  const expectedKey = accountKeyOf(accountId)
+  let fallback: string | undefined
+  for (const [entryKey, foreignID, childID] of runtime.foreignToChild.scopedEntries()) {
+    if (childID !== parentSessionID) continue
+    if (entryKey === expectedKey) return foreignID
+    if (entryKey === undefined && fallback === undefined) fallback = foreignID
+  }
+  return fallback ?? explicitForeignSessionID
+}
+
+const livePermissionsFacetValue = (
+  catalog: ForeignSessionCatalog | undefined,
+  profile: HarnessProfile,
+  selection: AdmittedPermissionModeSelection | undefined,
+): { readonly id: string; readonly value: string } | undefined => {
+  const facetConfig = profile.permissionMetadata?.askingPosture.kind === "permissions-facet"
+    ? profile.permissionMetadata.askingPosture.facet
+    : undefined
+  if (facetConfig === undefined) return undefined
+  if (catalog !== undefined) {
+    const live = catalog.permissions ?? (() => {
+      const raw = findCatalogFacet(catalog.rawConfigOptions, "permissions", profile)
+      return raw === undefined
+        ? undefined
+        : { optionId: raw.id, currentValue: raw.currentValue, values: (raw.options ?? []).map((opt) => opt.value) }
+    })()
+    if (
+      live !== undefined &&
+      live.optionId === facetConfig.id &&
+      live.currentValue === facetConfig.askingValue &&
+      live.values.includes(facetConfig.askingValue)
+    ) {
+      return { id: live.optionId, value: live.currentValue }
+    }
+    return undefined
+  }
+  return selection?.kind === "asking" ? selection.permissionsFacet : undefined
+}
+
 const resolveBridgeForeignCoverage = (
   runtime: ProviderRuntime,
   session: Pick<CanonicalHarnessSession, "capabilities" | "provenance">,
-  accountId?: string,
+  input: {
+    readonly parentSessionID: string
+    readonly accountId?: string
+    readonly foreignSessionID?: string
+    readonly permissionSelection?: AdmittedPermissionModeSelection
+  },
 ): NativeForeignCoverage => {
-  const fsTakeoverEvidence = resolveFsTakeoverEvidence(runtime)
-  if (runtime.options.prepareEngine !== undefined || fsTakeoverEvidence !== undefined) {
+  const verifier = resolveQualificationVerifier(runtime)
+  const profile = runtime.options.profile
+  const metadata = profile.permissionMetadata
+  const resolvedAccountId = input.accountId ?? runtime.enginePool.slotForSession(session)?.accountId
+  const foreignSessionID = resolveBoundForeignSessionID(
+    runtime,
+    input.parentSessionID,
+    resolvedAccountId,
+    input.foreignSessionID,
+  )
+  const rules: readonly NativePermissionRule[] =
+    foreignSessionID === undefined
+      ? []
+      : (runtime.enforcedScopes.getFor(resolvedAccountId, foreignSessionID) ?? [])
+  const liveCatalog =
+    foreignSessionID === undefined
+      ? undefined
+      : runtime.sessionCatalogs.getFor(resolvedAccountId, foreignSessionID)
+  const modeProv =
+    foreignSessionID === undefined
+      ? undefined
+      : runtime.modeProvenance.getFor(resolvedAccountId, foreignSessionID)
+  const effectiveMode =
+    modeProv?.acknowledgedMode ??
+    liveCatalog?.mode?.currentModeId ??
+    input.permissionSelection?.mode ??
+    profile.delegatedMode
+  const availableModes = liveCatalog?.mode?.availableModeIds
+  const permissionMediationAvailable = runtime.options.permissionBridge !== undefined
+  const permissionsFacet = livePermissionsFacetValue(liveCatalog, profile, input.permissionSelection)
+  const planMode = metadata?.planMode ?? profile.planMode
+  const planModes = metadata?.planModes ?? profile.planModes
+  const planCandidates = modeCandidateList(planMode, planModes)
+  const inPlanMode = planCandidates.length > 0 && isModeMatching(effectiveMode, planCandidates)
+  const qaConfig = metadata?.askingPosture.kind === "none" ? metadata.askingPosture.readOnlyQa : undefined
+  const denyOnlySelection: AdmittedPermissionModeSelection | undefined =
+    input.permissionSelection?.kind === "read-only-mode" && modesMatch(effectiveMode, input.permissionSelection.mode)
+      ? input.permissionSelection
+      : qaConfig !== undefined && qaConfig.modes.some((candidate) => modesMatch(effectiveMode, candidate))
+        ? {
+            kind: "read-only-mode",
+            mode: effectiveMode,
+            modeCandidates: qaConfig.modes,
+            regime: "delegated",
+            coveredDenyClasses: qaConfig.coveredDenyClasses,
+            requiresLiveModeVerification: qaConfig.requiresLiveModeVerification,
+          }
+        : undefined
+  const coverageOf = (coverage: NativeForeignCoverage | undefined): NativeForeignCoverage | undefined => {
+    let current = coverage
+    if (inPlanMode) {
+      const planVerdict = evaluateVendorPlanModeStage({
+        harness: profile.id,
+        ...(planMode === undefined ? {} : { planMode }),
+        ...(planModes === undefined ? {} : { planModes }),
+        permissionMediationAvailable: runtime.fsCapable && permissionMediationAvailable,
+        ...(availableModes === undefined ? {} : { availableModeIds: availableModes }),
+      })
+      if (planVerdict.kind === "admitted") {
+        current = withVendorPlanModeCoverage(current, { harness: profile.id, verdict: planVerdict })
+      }
+    }
+    current = withBridgeSubagentCoverage(current, {
+      bridgeOptionEnabled: isBridgeEnabled(runtime.options.bridge),
+      grantEnabled: true,
+    })
+    current = withAskingModeCoverage(current, {
+      harness: profile.id,
+      metadata,
+      mode: effectiveMode,
+      permissionMediationAvailable,
+      actions: permissionMediationAvailable ? INTERACTIVE_ASK_CLASSES : ["edit"],
+      denyInterception: false,
+      ...(availableModes === undefined ? {} : { availableModeIds: availableModes }),
+      ...(permissionsFacet === undefined ? {} : { permissionsFacet }),
+    })
+    return denyOnlySelection === undefined
+      ? current
+      : withDenyOnlyModeCoverage(current, {
+          harness: profile.id,
+          selection: denyOnlySelection,
+          ...(metadata === undefined ? {} : { metadata }),
+        })
+  }
+  const routeInputs = runtimeRouteInputsFor(runtime, rules, effectiveMode, coverageOf, resolvedAccountId)
+  const qualificationRoute = buildRuntimeQualificationInput(runtime, routeInputs)
+  let baseCoverage: NativeForeignCoverage | undefined = runtime.options.foreignCoverage
+  if (runtime.options.prepareEngine !== undefined || verifier !== undefined) {
     if (session.provenance !== undefined && session.capabilities.clientCapabilities !== undefined) {
-      return resolveLiveEngineFsCoverage(
-        runtime.options.profile,
+      const liveFs = resolveLiveEngineFsCoverage(
+        profile,
         {
           acpBinaryProvenance: session.provenance,
+          launchedArgv: session.capabilities.launchedArgv,
+          initialized: session.capabilities.initialized,
           clientCapabilities: session.capabilities.clientCapabilities,
         },
         {
           events: runtime.events,
           hostPermissionAssertAvailable: runtime.fsCapable,
-          ...(fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence }),
+          ...(verifier === undefined ? {} : { qualificationVerifier: verifier }),
+          ...(qualificationRoute === undefined ? {} : { qualificationRoute }),
         },
+        runtime.crossOsEnv.platform,
       )
+      baseCoverage = mergeIndependentForeignCoverage(runtime.options.foreignCoverage, liveFs)
+    } else {
+      baseCoverage =
+        resolveAdmissionCoverage(runtime, undefined, resolvedAccountId, input.parentSessionID, routeInputs).effectiveCoverage ??
+        runtime.options.foreignCoverage
     }
-    const resolvedAccountId = accountId ?? runtime.enginePool.slotForSession(session)?.accountId
-    return resolveAdmissionCoverage(runtime, undefined, resolvedAccountId).effectiveCoverage ?? runtime.options.foreignCoverage ?? { channels: [] }
   }
-  return runtime.options.foreignCoverage ?? { channels: [] }
+  return coverageOf(baseCoverage) ?? { channels: [] }
 }
 
 // ADR-19B / ADR-021: return Steward's active per-session loopback bridge server name(s)
@@ -150,6 +311,8 @@ export const openRuntimeSessionMcpBridge = async (
     readonly bridgeKey: string
     readonly parentSessionID: string
     readonly accountId?: string
+    readonly foreignSessionID?: string
+    readonly permissionSelection?: AdmittedPermissionModeSelection
   },
 ): Promise<{ readonly bridge?: SessionMcpBridge; readonly mcpServers?: readonly McpServerEntry[] }> => {
   const port = runtime.options.subagentPort
@@ -206,7 +369,7 @@ export const openRuntimeSessionMcpBridge = async (
     resolveBridge: () => runtime.options.bridge,
     readContinuation: (sessionID) => bridgeContinuationNow(runtime, sessionID),
     checkDepthAllowed: (sessionID) => bridgeDepthAllowed(runtime, sessionID),
-    foreignCoverage: resolveBridgeForeignCoverage(runtime, session, input.accountId),
+    resolveForeignCoverage: () => resolveBridgeForeignCoverage(runtime, session, input),
     ...(toolMeta === undefined ? {} : { toolMeta }),
   })
   if (isClosedOrDeleted(runtime, input.parentSessionID, input.bridgeKey)) {

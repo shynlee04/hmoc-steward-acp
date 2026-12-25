@@ -55,6 +55,7 @@ import type { HarnessEngine } from "../src/engine-port"
 import { createMemorySecretStore } from "./support/memory-secret-store"
 import { createTestContext } from "./support/context"
 import { simulatedNativeIds } from "./support/native-inputs"
+import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { rootParentage } from "./support/parentage"
 
 type IntegrationDomain = Plugin.Context["integration"]
@@ -2093,6 +2094,20 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
     const stampB = { path: idB.path, version: "1.0.0", identity: idB }
     let executedSubagents = 0
 
+    const trustedA = buildSyntheticTrustedQualification({
+      harnessId: "devin",
+      dialectId: devinProfile.dialect.id,
+      version: "1.0.0",
+      executableSha256: idA.sha256,
+      resolvedBin: idA.realpath,
+      argv: [idA.realpath, "acp"],
+      cwd: dir,
+      accountScope: "acct_a",
+      effectiveMode: devinProfile.delegatedMode,
+      rules: [],
+      actions: [["read", "deny"], ["edit", "deny"]],
+    })
+
     const driver = createNativeDelegationDriver({
       profile: devinProfile,
       cwd: dir,
@@ -2100,18 +2115,17 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
       sessionParentage: rootParentage,
       bridge: true,
       assertPermission: async () => {},
-      fsTakeoverEvidence: {
-        harness: "devin",
-        acpBinary: stampA,
-        readTextFile: true,
-        writeTextFile: true,
-        evidence: "only account A binary has verified fs takeover",
+      qualificationVerifier: trustedA.verifier,
+      qualificationEnv: {
+        ...trustedA.qualificationEnv,
+        accountScope: (acct) => acct ?? "default",
       },
       prepareEngine: (input) => ({
         acpBinaryProvenance: input.accountId === "acct_a" ? stampA : stampB,
+        preparedArgv: [input.accountId === "acct_a" ? idA.realpath : idB.realpath, "acp"],
         clientCapabilities: { fs: { readTextFile: input.accountId === "acct_a", writeTextFile: input.accountId === "acct_a" } },
         foreignCoverage: input.accountId === "acct_a"
-          ? { channels: [{ id: "client-fs", actions: ["read", "edit", "write"], evidence: "account A fs coverage" }], notes: [] }
+          ? { channels: [{ id: "client-fs", actions: ["read", "edit"], denyInterception: true, denyActions: ["read", "edit"], evidence: "account A fs coverage" }], notes: [] }
           : { channels: [], notes: [] },
         spawn: async () => { throw new Error("unused") },
       }),
@@ -2171,6 +2185,7 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
           provenance: stamp,
           capabilities: {
             clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
+            launchedArgv: [stamp.path, "acp"],
             initialized: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } },
           },
           close: client.close,

@@ -1,23 +1,59 @@
 import { randomUUID } from "node:crypto"
-import { standardDialect, type SessionUpdate } from "../../acp"
+import type { AcpToolOwnerResolution, SessionUpdate } from "../../acp-types"
+import { standardDialect } from "../../wire-dialect-core"
 import { FOREIGN_ASK_TOKEN_META } from "../foreign-permission"
-import { createNativeFsMediator, defaultFsIo } from "../native-fs"
-import { decideProtectedAnchor, foreignEffectVerdict } from "../../core/permission-policy"
+import { createNativeFsMediator, defaultFsIo, type NativeLiveTurn } from "../native-fs"
+import { decideProtectedAnchor, foreignEffectVerdict, type NativePermissionRule } from "../../core/permission-policy"
 import { createToolBridge, guardHarnessHost, HostCallbackRefused } from "../../core/tool-bridge"
+import { bundleFor } from "../../harnesses/registry"
 import { translateV1SessionUpdate } from "../../protocol/v1-translator"
 import type { NativeDelegationEvents } from "../provider-types"
+import { ownerScopeForRoot, ownerScopeKey } from "../tool-owner"
 import { recordCatalogObservation } from "./catalog-evidence"
 import { adoptWriteResponse, learnCatalogUpdate, learnConfigUpdate } from "./catalog-state"
-import { claimSubagentDelta, handleCopilotSessionEvent } from "./copilot-events"
+import { resolveChildRouteLiveTurn, resolveVerifiedChildEffectRules } from "./child-route-lifetime"
+import {
+  claimSubagentDelta,
+  clearChildLaunch,
+  deleteToolHint,
+  handleSessionFacts,
+  readToolHint,
+  recordChildLaunch,
+  resolveHintOwnerScope,
+} from "./session-events"
 import { releaseHostCard } from "./permission-outcomes"
 import { bridgePermission } from "./permission-requests"
 import { resolveFsLiveTurn, fsAssertFor } from "./permissions-fs"
-import { accountKeyOf, mapDelete, mapGet, mapHas, mapSet } from "./runtime-account-maps"
+import { accountKeyOf, mapGet, mapHas, mapSet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
 const tagRpcRefusal = (error: unknown): never => {
   if (error instanceof HostCallbackRefused) throw Object.assign(error, { code: -32000 })
   throw error
+}
+
+const childFsRefusal = (sessionId: string): Error =>
+  Object.assign(
+    new Error(`native fs mediation refused: foreign session "${sessionId}" has no active bound native turn`),
+    { code: -32602 },
+  )
+
+const subagentRouteOwner = (
+  runtime: ProviderRuntime,
+  routedSessionId: string,
+  subRoute: { readonly parentForeignSessionId: string; readonly agentId: string; readonly launchId?: string } | undefined,
+  explicitParent: string | undefined,
+  accountId: string | undefined,
+): AcpToolOwnerResolution => {
+  const scope = resolveHintOwnerScope(runtime, {
+    routedSessionId,
+    subRoute,
+    ...(explicitParent === undefined ? {} : { agentId: explicitParent }),
+    accountId,
+  })
+  return scope === undefined
+    ? { kind: "ambiguous", reason: "unresolvable-subagent-owner" }
+    : { kind: "owner", ownerKey: ownerScopeKey(scope) }
 }
 
 export const buildEngineEvents = (
@@ -27,6 +63,7 @@ export const buildEngineEvents = (
   const scoped = scope.length > 0
   const accountId = scope[0]
   const poolAccountKey = scoped ? accountKeyOf(accountId) : undefined
+  const sessionEventAdapter = runtime.options.sessionEventAdapter ?? bundleFor(runtime.options.profile.id)?.sessionEventAdapter
   const workspaceOpt = runtime.options.workspaceGuard === undefined ? {} : { workspaceGuard: runtime.options.workspaceGuard }
   const guardIo = runtime.options.workspaceGuard?.io
   const fsIoOpt = guardIo === undefined ? {} : { io: { ...defaultFsIo, ...guardIo } }
@@ -81,14 +118,66 @@ export const buildEngineEvents = (
     : undefined
 
   return {
+    resolveToolOwner: (input) => {
+      const subRoute = mapGet(runtime.subagentSessionToParent, input.sessionId, accountId, scoped)
+      if (subRoute !== undefined && runtime.permissionRouter.childRouteFor(input.sessionId, accountId, scoped) === undefined) {
+        return { kind: "ambiguous", reason: "disconnected-subagent-route" }
+      }
+      const meta = runtime.options.profile.dialect.updateMeta?.({ _meta: input.meta })
+      const explicitParent = input.subagentParent ?? meta?.subagentParent
+      const namedId = input.subagentSessionId !== undefined && input.subagentSessionId !== input.sessionId ? input.subagentSessionId : undefined
+      const namedChild = namedId === undefined ? undefined : mapGet(runtime.subagentSessionToParent, namedId, accountId, scoped)
+      if (namedId !== undefined && (namedChild === undefined || namedChild.parentForeignSessionId !== input.sessionId)) {
+        return { kind: "ambiguous", reason: "unowned-subagent-session" }
+      }
+      if (subRoute !== undefined) {
+        if (explicitParent !== undefined && explicitParent !== subRoute.agentId) {
+          return { kind: "ambiguous", reason: "conflicting-subagent-owner" }
+        }
+        return subagentRouteOwner(runtime, subRoute.parentForeignSessionId, subRoute, explicitParent, accountId)
+      }
+      if (namedChild !== undefined) {
+        if (explicitParent !== undefined && explicitParent !== namedChild.agentId) {
+          return { kind: "ambiguous", reason: "conflicting-subagent-owner" }
+        }
+        return subagentRouteOwner(runtime, input.sessionId, namedChild, explicitParent, accountId)
+      }
+      if (explicitParent !== undefined) {
+        if (!mapHas(runtime.foreignToChild, input.sessionId, accountId, scoped)) {
+          return { kind: "ambiguous", reason: "unbound-parent-session" }
+        }
+        const scope = resolveHintOwnerScope(runtime, {
+          routedSessionId: input.sessionId,
+          subRoute: undefined,
+          agentId: explicitParent,
+          accountId,
+        })
+        return scope === undefined
+          ? { kind: "ambiguous", reason: "unknown-or-ambiguous-child-launch" }
+          : { kind: "owner", ownerKey: ownerScopeKey(scope) }
+      }
+      if (!mapHas(runtime.foreignToChild, input.sessionId, accountId, scoped)) {
+        return { kind: "unattributed" }
+      }
+      return { kind: "owner", ownerKey: ownerScopeKey(ownerScopeForRoot(accountKeyOf(accountId), input.sessionId)) }
+    },
     // The pre-action enforcement surface a covered channel calls. An
     // unarmed foreign session denies — a covered channel must never
     // silently permit work the scope gate never admitted.
     onForeignEffect: async (input) => {
-      const routedSessionId =
-        mapGet(runtime.subagentSessionToParent, input.sessionId, accountId, scoped)?.parentForeignSessionId ??
-        input.sessionId
-      const rules = mapGet(runtime.enforcedScopes, routedSessionId, accountId, scoped)
+      const subRoute = mapGet(runtime.subagentSessionToParent, input.sessionId, accountId, scoped)
+      let rules: readonly NativePermissionRule[] | undefined
+      let live: NativeLiveTurn | undefined
+      if (subRoute !== undefined) {
+        rules = await resolveVerifiedChildEffectRules(runtime, input.sessionId, accountId, scoped)
+        if (rules === undefined) {
+          return { kind: "deny", reason: `foreign session ${input.sessionId} carries no admitted scope` }
+        }
+        live = runtime.permissionRouter.resolveChildFsTurnByForeign(input.sessionId, accountId, scoped)
+      } else {
+        rules = mapGet(runtime.enforcedScopes, input.sessionId, accountId, scoped)
+        live = mapGet(runtime.activeForeignTurns, input.sessionId, accountId, scoped)
+      }
       if (rules === undefined) {
         return { kind: "deny", reason: `foreign session ${input.sessionId} carries no admitted scope` }
       }
@@ -104,8 +193,10 @@ export const buildEngineEvents = (
               : baseVerdict
       if (verdict.kind !== "ask") return verdict
       const bridge = runtime.options.permissionBridge
-      const live = mapGet(runtime.activeForeignTurns, routedSessionId, accountId, scoped)
       if (runtime.closeStarted || bridge === undefined || live === undefined || live.signal?.aborted) {
+        return { kind: "deny", reason: `${verdict.reason} — no active host permission bridge/turn available` }
+      }
+      if (subRoute !== undefined && resolveChildRouteLiveTurn(runtime, input.sessionId, accountId, scoped) === undefined) {
         return { kind: "deny", reason: `${verdict.reason} — no active host permission bridge/turn available` }
       }
       const gateId = `per_fe_${randomUUID().slice(0, 16)}`
@@ -164,6 +255,7 @@ export const buildEngineEvents = (
     },
     onUpdate: (sessionId, update, meta) => {
       const subRoute = mapGet(runtime.subagentSessionToParent, sessionId, accountId, scoped)
+      if (subRoute !== undefined && runtime.permissionRouter.childRouteFor(sessionId, accountId, scoped) === undefined) return
       const routedSessionId = subRoute?.parentForeignSessionId ?? sessionId
       const baseMeta = subRoute !== undefined && meta.subagentParent === undefined ? { ...meta, subagentParent: subRoute.agentId } : meta
       if (subRoute === undefined) {
@@ -181,13 +273,16 @@ export const buildEngineEvents = (
           mapGet(runtime.compactionWaiters, sessionId, accountId, scoped)?.onUsageUpdate(update, baseMeta)
         } else if (update.sessionUpdate === "agent_message_chunk") {
           mapGet(runtime.compactionWaiters, sessionId, accountId, scoped)?.onMessageChunk?.(update, baseMeta)
+        } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+          mapGet(runtime.compactionWaiters, sessionId, accountId, scoped)?.onToolUpdate?.(update, baseMeta)
         }
       }
       if (
+        subRoute === undefined &&
         !mapHas(runtime.foreignToChild, routedSessionId, accountId, scoped) &&
         !mapHas(runtime.sinks, routedSessionId, accountId, scoped)
       ) {
-        if (subRoute === undefined && mapHas(runtime.sessionCatalogs, sessionId, accountId, scoped)) {
+        if (mapHas(runtime.sessionCatalogs, sessionId, accountId, scoped)) {
           learnCatalogUpdate(runtime, sessionId, update, accountId, scoped)
         }
         return
@@ -199,6 +294,12 @@ export const buildEngineEvents = (
       }
       let effectiveMeta = baseMeta
       let effectiveUpdate: SessionUpdate = update
+      if (effectiveMeta.subagentIdConflict !== true && effectiveMeta.subagentStarted?.agentId !== undefined) {
+        const launchToolCallId =
+          effectiveMeta.subagentToolCallId ??
+          (typeof effectiveUpdate.toolCallId === "string" ? effectiveUpdate.toolCallId : undefined)
+        recordChildLaunch(runtime, routedSessionId, effectiveMeta.subagentStarted.agentId, launchToolCallId, accountId)
+      }
       if (
         effectiveMeta.subagentParent !== undefined &&
         (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
@@ -222,10 +323,19 @@ export const buildEngineEvents = (
         }
       }
       const isToolEvent = update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update"
+      const hintOwnerScope = isToolEvent && typeof update.toolCallId === "string"
+        ? resolveHintOwnerScope(runtime, {
+            routedSessionId,
+            subRoute,
+            ...(effectiveMeta.subagentParent === undefined ? {} : { agentId: effectiveMeta.subagentParent }),
+            accountId,
+          })
+        : undefined
       if (isToolEvent && typeof update.toolCallId === "string") {
         const hint =
-          mapGet(runtime.toolCallHints, sessionId, accountId, scoped)?.get(update.toolCallId) ??
-          (subRoute === undefined ? undefined : mapGet(runtime.toolCallHints, routedSessionId, accountId, scoped)?.get(update.toolCallId))
+          hintOwnerScope === undefined
+            ? undefined
+            : readToolHint(runtime, hintOwnerScope, update.toolCallId, accountId, scoped)
         if (hint !== undefined) {
           if (hint.toolName !== undefined && effectiveMeta.toolName === undefined && typeof update.name !== "string") {
             effectiveMeta = { ...effectiveMeta, toolName: hint.toolName }
@@ -298,18 +408,16 @@ export const buildEngineEvents = (
       const sink = mapGet(runtime.sinks, routedSessionId, accountId, scoped)
       if (sink !== undefined) sink(effectiveUpdate, effectiveMeta, projection)
       else mapGet(runtime.subagentsByForeign, routedSessionId, accountId, scoped)?.idleUpdate(effectiveUpdate, effectiveMeta)
+      if (effectiveMeta.subagentCompleted?.agentId !== undefined) {
+        clearChildLaunch(runtime, routedSessionId, effectiveMeta.subagentCompleted.agentId, accountId, scoped)
+      }
       if (
         isToolEvent &&
         typeof update.toolCallId === "string" &&
+        hintOwnerScope !== undefined &&
         (update.status === "completed" || update.status === "failed" || update.status === "cancelled")
       ) {
-        for (const hintScope of subRoute === undefined ? [sessionId] : [sessionId, routedSessionId]) {
-          const hints = mapGet(runtime.toolCallHints, hintScope, accountId, scoped)
-          if (hints !== undefined) {
-            hints.delete(update.toolCallId)
-            if (hints.size === 0) mapDelete(runtime.toolCallHints, hintScope, accountId, scoped)
-          }
-        }
+        deleteToolHint(runtime, hintOwnerScope, update.toolCallId, accountId, scoped)
       }
     },
     onPermission: (request) => {
@@ -326,15 +434,16 @@ export const buildEngineEvents = (
       ? {}
       : {
           onElicitation: async (request) => {
-            const routedSessionId =
-              mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)?.parentForeignSessionId ??
-              request.sessionId
-            const hostSessionID = mapGet(runtime.foreignToChild, routedSessionId, accountId, scoped)
+            const subRoute = mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)
+            const resolved = subRoute === undefined ? undefined : resolveChildRouteLiveTurn(runtime, request.sessionId, accountId, scoped)
+            if (subRoute !== undefined && resolved === undefined) return { action: "decline" }
+            const hostSessionID = resolved?.route.childSessionID ?? (subRoute === undefined ? mapGet(runtime.foreignToChild, request.sessionId, accountId, scoped) : undefined)
+            const signal = resolved?.liveTurn.signal ?? (subRoute === undefined ? mapGet(runtime.activeForeignTurns, request.sessionId, accountId, scoped)?.signal : undefined)
             const formBridge = runtime.options.formBridge
-            if (hostSessionID === undefined || formBridge === undefined) {
+            if (hostSessionID === undefined || formBridge === undefined) return { action: "decline" }
+            if (subRoute !== undefined && resolveChildRouteLiveTurn(runtime, request.sessionId, accountId, scoped) === undefined) {
               return { action: "decline" }
             }
-            const signal = mapGet(runtime.activeForeignTurns, routedSessionId, accountId, scoped)?.signal
             return formBridge.ask({
               sessionID: hostSessionID,
               message: request.message,
@@ -347,9 +456,11 @@ export const buildEngineEvents = (
       ? {}
       : {
           onReadTextFile: (request) => {
-            const routedSessionId =
-              mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)?.parentForeignSessionId ??
-              request.sessionId
+            const subRoute = mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)
+            if (subRoute !== undefined && resolveChildRouteLiveTurn(runtime, request.sessionId, accountId, scoped) === undefined) {
+              return Promise.reject(childFsRefusal(request.sessionId))
+            }
+            const routedSessionId = subRoute?.parentForeignSessionId ?? request.sessionId
             const live = mapGet(runtime.activeForeignTurns, routedSessionId, accountId, scoped)
             if (live !== undefined && !live.signal?.aborted) {
               mapGet(runtime.turnAcceptance, routedSessionId, accountId, scoped)?.("fs-read")
@@ -357,9 +468,11 @@ export const buildEngineEvents = (
             return guardedFs.readTextFile!(request).catch(tagRpcRefusal)
           },
           onWriteTextFile: async (request) => {
-            const routedSessionId =
-              mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)?.parentForeignSessionId ??
-              request.sessionId
+            const subRoute = mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)
+            if (subRoute !== undefined && resolveChildRouteLiveTurn(runtime, request.sessionId, accountId, scoped) === undefined) {
+              throw childFsRefusal(request.sessionId)
+            }
+            const routedSessionId = subRoute?.parentForeignSessionId ?? request.sessionId
             const live = mapGet(runtime.activeForeignTurns, routedSessionId, accountId, scoped)
             if (live !== undefined && !live.signal?.aborted) {
               mapGet(runtime.turnAcceptance, routedSessionId, accountId, scoped)?.("fs-write")
@@ -368,16 +481,13 @@ export const buildEngineEvents = (
             return {}
           },
         }),
-    // MH-26: the ONLY actual-serving evidence — a dialect-observed
-    // agent-stopped carrying the turn's own reported model label for an
-    // OWNED foreign session. A config acknowledgment or a catalog current
-    // never reaches this channel; a harness whose dialect emits no
-    // equivalent keeps `servingWitness` absent — honest, never fabricated.
+    onNotification: (method, params) => {
+      if (sessionEventAdapter === undefined) return
+      const facts = sessionEventAdapter(method, params)
+      if (facts.length === 0) return
+      handleSessionFacts(runtime, facts, accountId, scoped)
+    },
     onObservation: (observation) => {
-      if (observation.type === "copilotEvent") {
-        handleCopilotSessionEvent(runtime, observation.event, accountId, scoped)
-        return
-      }
       if (observation.type !== "agentStopped") return
       const sessionId = observation.stop.sessionId
       const model = observation.stop.stats?.modelLabel

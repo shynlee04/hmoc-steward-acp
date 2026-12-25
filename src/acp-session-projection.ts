@@ -1,5 +1,5 @@
-import type { HarnessProfile } from "./harness-profile"
-import type { SessionVendorCatalog } from "./wire-dialect"
+import type { HarnessProfile } from "./harness-profile-types"
+import type { SessionVendorCatalog } from "./wire-dialect-core"
 import {
   catalogBinaryStampEqual,
   catalogBinaryStampMatchesOneWay,

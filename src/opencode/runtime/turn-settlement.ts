@@ -1,15 +1,17 @@
 import type { SessionUpdate, UpdateMeta, PromptOutcome } from "../../acp"
-import { currentSettingsView, type InputDisposition } from "../../core/native-binding"
+import { currentSettingsView, isOwnedTrajectoryBinding, type InputDisposition } from "../../core/native-binding"
 import { parseBridgeDirective, BRIDGE_FENCE } from "../bridge/directive"
 import type { createNativeObservations } from "../native-observations"
 import type { ForeignSubagentTracker } from "../native-subagent-children"
 import { classifyForeignReachability } from "../../foreign-reachability"
 import { LaunchResolutionError } from "../../launch-resolution"
-import { CAPACITY_FAILURE_REMEDY } from "../../wire-dialect"
+import { CAPACITY_FAILURE_REMEDY } from "../../wire-dialect-core"
 import type { OwnedTrajectoryBinding } from "../provider-types"
+import { ownerScopeForRoot, toolKey, type OwnerScope } from "../tool-owner"
 import { clearTaintedForeignSession } from "./admission-abort"
+import { cancelEvidenceGuard } from "./admission-authority"
 import { persistSettlement, reconcileAmbiguous } from "./binding-recovery"
-import { persistBinding } from "./binding-storage"
+import { persistBinding, promotePendingSwitchBinding } from "./binding-storage"
 import { isBridgeEnabled } from "./bridge-grants"
 import { retireBridgeLedger, promoteBridgeLedger, bridgeFinishEmit } from "./bridge-turn"
 import { detectForeignCompactionCapability } from "./compaction-sync"
@@ -32,13 +34,13 @@ import { cancelTurnPermissions } from "./permission-requests"
 import { hasTurnSideEffects, type TurnSideEffects } from "./quota-failover"
 import { accountKeyOf } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
+import { createTurnStreamFinalizer, type TurnStreamFinalizer } from "./turn-finalizer"
 import type { Turn } from "./turn-stream"
 import { clearTurnSinks } from "./turn-sinks"
 import { knownModelContextLimit, projectTurnUsage } from "./turn-stream-usage"
 import type { LanguageModelV3Usage, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 
 export interface TurnStreamState {
-  // Cancellation and updates can still change these values during settlement awaits.
   clientCancelled: boolean
   preemptedForSteer: boolean
   cancelTimedOut: boolean
@@ -57,23 +59,36 @@ export interface TurnStreamState {
   readonly sideEffects?: TurnSideEffects
 }
 
+export const recordBridgeDroppedFallback = (
+  runtime: ProviderRuntime,
+  turn: Pick<Turn, "childSessionID" | "sent">,
+  streamState: Pick<TurnStreamState, "turnText" | "bridgeTurnDone" | "bridgeHeldJournaled">,
+  reason: "errored" | "interrupted",
+): void => {
+  if (streamState.bridgeTurnDone || streamState.bridgeHeldJournaled || !isBridgeEnabled(runtime.options.bridge) || turn.sent.bridge?.enabled !== true || !streamState.turnText.includes(`\`\`\`${BRIDGE_FENCE}`)) return
+  streamState.bridgeTurnDone = true
+  journal(runtime, { event: "bridge-dropped", session: turn.childSessionID, turn: turn.sent.turn, reason })
+}
+
 export const createTurnReachabilityObserver = (
   runtime: ProviderRuntime,
-  turn: Turn,
+  turn: Pick<Turn, "childSessionID"> & { readonly sent: Pick<Turn["sent"], "foreignSessionID" | "turn" | "accountId"> },
   streamState: TurnStreamState,
-) => ({ toolCallId, text }: { readonly toolCallId: string; readonly text: string }) => {
+) => ({ toolCallId, text, ownerScope }: { readonly toolCallId: string; readonly text: string; readonly ownerScope?: OwnerScope }) => {
+  const scope = ownerScope ?? ownerScopeForRoot(accountKeyOf(turn.sent.accountId), turn.sent.foreignSessionID)
+  const scopedKey = toolKey(scope, toolCallId)
   let journaled = runtime.journaledReachability.get(turn.childSessionID)
-  if (journaled?.has(toolCallId) === true) return undefined
+  if (journaled?.has(scopedKey) === true) return undefined
   const reachability = classifyForeignReachability({
     env: runtime.crossOsEnv,
     text,
     cwd: runtime.options.cwd,
     denialText: runtime.options.profile.dialect.denialText,
-    hostDecided: runtime.hostDecidedToolCalls.get(turn.childSessionID)?.has(toolCallId) === true,
+    hostDecided: runtime.hostDecidedToolCalls.get(turn.childSessionID)?.has(scopedKey) === true,
   })
   if (reachability === "unclassified") return undefined
   if (journaled === undefined) runtime.journaledReachability.set(turn.childSessionID, journaled = new Set())
-  journaled.add(toolCallId)
+  journaled.add(scopedKey)
   if (reachability === "foreign-boundary") streamState.reachabilityDenials += 1
   journal(runtime, {
     event: "foreign-reachability",
@@ -94,21 +109,43 @@ export const recoverFailedTurn = async (
   sideEffects: TurnSideEffects,
   error: unknown,
 ): Promise<unknown> => {
+  if (activeTurn.authority !== undefined && !activeTurn.authority.ownsForCancelEvidence()) return error
   if (activeTurn.retry.needsReconcile()) {
+    if (activeTurn.authority !== undefined && !activeTurn.authority.owns()) return error
     try {
       await reconcileAmbiguous(runtime, activeTurn.sent, activeTurn.key, activeTurn.retry, {
         ...(activeTurn.authorizeReconcileSession === undefined ? {} : { authorizeServingSession: activeTurn.authorizeReconcileSession }),
+        ...(activeTurn.authority === undefined ? {} : { authority: activeTurn.authority }),
       })
     } catch (recoveryError) {
-      if (terminalForeignFailure(recoveryError, runtime.options.profile.crossAccountLoadPatterns) || recoveryError instanceof LaunchResolutionError || recoveryError instanceof TrajectoryAdmissionRefusal) {
+      if (
+        terminalForeignFailure(recoveryError, runtime.options.profile.crossAccountLoadPatterns) ||
+        recoveryError instanceof LaunchResolutionError ||
+        recoveryError instanceof TrajectoryAdmissionRefusal
+      ) {
         return recoveryError
       }
     }
     return error
   }
   if (activeTurn.retry.promptDelivery() !== "possible" && !hasTurnSideEffects(sideEffects)) {
-    await persistBinding(runtime, activeTurn.key, activeTurn.prior).catch(() => { })
-    if (activeTurn.promotion !== undefined) {
+    const guard = activeTurn.authority === undefined
+      ? undefined
+      : cancelEvidenceGuard(activeTurn.authority, activeTurn.promotion !== undefined ? activeTurn.key : undefined)
+    await persistBinding(
+      runtime,
+      activeTurn.key,
+      (previous) =>
+        previous.kind === "ok" &&
+        isOwnedTrajectoryBinding(previous.binding) &&
+        previous.binding.harness === activeTurn.sent.harness &&
+        previous.binding.foreignSessionID === activeTurn.sent.foreignSessionID &&
+        previous.binding.turn === activeTurn.sent.turn
+          ? activeTurn.prior
+          : undefined,
+      guard,
+    ).catch(() => {})
+    if (activeTurn.promotion !== undefined && (activeTurn.authority === undefined || activeTurn.authority.ownsForCancelEvidence())) {
       runtime.enginePool.unbindHost(activeTurn.hostSessionId, activeTurn.sent.foreignSessionID, accountKeyOf(activeTurn.sent.accountId))
       await closeSessionMcpBridge(runtime, activeTurn.hostSessionId)
     }
@@ -120,11 +157,12 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
   readonly disarmForeignTurn: () => void
   readonly foreignSubagents: ForeignSubagentTracker | undefined
   readonly turn: Turn
+  readonly turnId?: string
+  readonly finalizer?: TurnStreamFinalizer
   readonly settleHeldFence: (disposition: "released" | "dropped", reason: string) => void
   readonly closeBlocks: () => void
   readonly observations: ReturnType<typeof createNativeObservations>
   readonly enqueue: (part: LanguageModelV3StreamPart) => void
-  readonly closeBlock: (kind: "text" | "reasoning") => void
   readonly turnOutcomeNotes: NativeOutcomeDetail[]
   readonly onAbort: () => void
   readonly emit: (update: SessionUpdate, meta: UpdateMeta) => void
@@ -132,24 +170,50 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
   readonly streamState: TurnStreamState
 }, outcomeValue: PromptOutcome | undefined, error: unknown): Promise<void> => {
   const {
-    disarmForeignTurn, foreignSubagents, turn, settleHeldFence, closeBlocks, observations,
-    enqueue, closeBlock, turnOutcomeNotes, onAbort, emit, collectOutcomeNote, streamState,
+    disarmForeignTurn, foreignSubagents, turn, turnId, settleHeldFence, closeBlocks, observations,
+    enqueue, turnOutcomeNotes, onAbort, emit, collectOutcomeNote, streamState,
   } = input
+  const finalizer = input.finalizer ?? createTurnStreamFinalizer({
+    stopUpdates: () => { disarmForeignTurn(); foreignSubagents?.bindHeldSink?.(undefined) },
+    settleHeldFence,
+    closeBlocks,
+    flushUnsettled: (resolveHeld, opts) => observations.flushUnsettled(resolveHeld, opts),
+    resolveHeldOutcome: (id, cancelled) => foreignSubagents?.heldOutcome?.(id, cancelled),
+    isWritable: () => streamState.live && streamState.controller !== undefined,
+    enqueue,
+    closeStream: () => {
+      const wasLive = streamState.live
+      streamState.live = false
+      if (wasLive && streamState.controller !== undefined) { try { streamState.controller.close() } catch {} }
+    },
+  })
   disarmForeignTurn()
   foreignSubagents?.bindHeldSink?.(undefined)
-  // Antigravity detached children are correlated from disk, so a trailing drain
-  // must poll while they are still "running" before flush() settles the turn's
-  // foreground calls. The second drain then only awaits the persistence queues
-  // flush() enqueued, keeping child records and the durable ack ordered.
   await foreignSubagents?.drain()
-  // NBR-07: still-open non-background foreign subagent calls settle as
-  // failed — the turn ended without their terminal update (the
-  // observation card's own verdict). A cancelled turn keeps its own reason.
   foreignSubagents?.flush({ cancelled: streamState.clientCancelled || turn.retry.signal.aborted })
   await foreignSubagents?.drain({ poll: false })
-  // MH-48: one receipt per settled turn — the wire's own thought-frame
-  // count paired with the frozen applied-effort receipt when one exists,
-  // so "confirmed applied" and "streamed reasoning" never conflate.
+  const cleanupLocal = (): void => {
+    turn.retry.signal.removeEventListener("abort", onAbort)
+    runtime.turnFrontierIds.deleteFor(turn.sent.accountId, `${turn.sent.foreignSessionID}:${turn.sent.turn}`)
+    cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID, turnId, {
+      ...(turn.sent.accountId === undefined ? {} : { accountId: turn.sent.accountId }),
+      scoped: true,
+      ...(turn.authority === undefined ? {} : { turnGeneration: turn.authority.key.generation }),
+    })
+    const gen = turn.authority?.key.generation
+    clearTurnSinks(runtime, turn.sent.foreignSessionID, emit, collectOutcomeNote,
+      (lease) => (lease.signal === undefined || lease.signal === turn.retry.signal) && (gen === undefined || lease.generation === undefined || lease.generation === gen),
+      turn.sent.accountId, true)
+    const currentClaim = runtime.inFlight.get(turn.childSessionID)
+    if (currentClaim?.signal === turn.retry.signal && (gen === undefined || currentClaim.generation === undefined || currentClaim.generation === gen)) {
+      runtime.inFlight.delete(turn.childSessionID)
+      runtime.admissionAccountIds.delete(turn.childSessionID)
+    }
+  }
+  if (streamState.cancelTimedOut || finalizer.isFinalized()) {
+    cleanupLocal()
+    return
+  }
   const thinkingReceipt = currentSettingsView(turn.sent).creationApplied?.receipts?.thinking
   journal(runtime, {
     event: "turn-thoughts",
@@ -160,13 +224,8 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
     thoughtChars: streamState.thoughtChars,
     ...(thinkingReceipt === undefined ? {} : { thinking: thinkingReceipt }),
   })
-  // A response this client cannot read as a reason is a turn failure, not
-  // a completion: same honest error path as a wire fault, and no ack
-  // persisted for work the peer did not provably finish.
   const stopVerdict =
     outcomeValue === undefined ? undefined : stopReasonVerdict(outcomeValue.stopReason, streamState.clientCancelled)
-  // A settled turn carries the raw reason the verdict resolved — the
-  // peer's own string, never a substitute.
   const settledStopReason = stopVerdict?.kind === "violation" ? undefined : stopVerdict?.raw
   const settledError = stopVerdict?.kind === "violation" ? stopVerdict.error : error
   let outcomeNotesEmitted = false
@@ -205,11 +264,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
       disposition,
       canReplayPreTokenCancel,
     })
-    const {
-      inputDispositions: _priorDispositions,
-      replayableCancelledInputs: _priorReplayable,
-      ...sentBase
-    } = turn.sent
+    const { inputDispositions: _priorDispositions, replayableCancelledInputs: _priorReplayable, ...sentBase } = turn.sent
     const capability = detectForeignCompactionCapability(
       runtime, turn.sent.foreignSessionID, turn.sent.supportsCompact, turn.sent.compactKind, turn.sent.accountId, true,
     )
@@ -222,73 +277,72 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
       foreignAck: { turn: turn.sent.turn, stopReason: settledStopReason },
       ...(capability.kind === "none" ? {} : { supportsCompact: true, compactKind: capability.kind }),
     }
-    await persistSettlement(runtime, turn.key, acked)
+    const ownsActive = (): boolean =>
+      !streamState.cancelTimedOut &&
+      !finalizer.isFinalized() &&
+      (turn.authority === undefined ? !turn.retry.signal.aborted : turn.authority.owns())
+    const canPersistCancelAck =
+      !ownsActive() &&
+      !streamState.cancelTimedOut &&
+      turn.authority !== undefined &&
+      turn.authority.ownsForCancelEvidence() &&
+      (turn.promotion === undefined || settledStopReason === "cancelled")
+    if (ownsActive()) {
+      const baseGuard = turn.authority?.guard(turn.promotion !== undefined ? turn.key : undefined)
+      const settleGuard = baseGuard !== undefined && turn.promotion === undefined
+        ? { ...baseGuard, afterSetCheckAuthority: turn.authority!.ownsForCancelEvidence }
+        : baseGuard
+      await persistSettlement(runtime, turn.key, acked, settleGuard)
+    } else if (canPersistCancelAck) {
+      const cancelGuard = cancelEvidenceGuard(turn.authority!, turn.promotion !== undefined ? turn.key : undefined)
+      await persistSettlement(runtime, turn.key, acked, cancelGuard, { requireSameAttempt: true })
+    }
     const activeTurn = runtime.ownershipRegistry.activeStateOf(turn.childSessionID)?.activeTurn
     const activeLease = runtime.activeOwnershipTurns.getFor(turn.sent.accountId, turn.sent.foreignSessionID)
     const ownsActiveLease =
-      !streamState.cancelTimedOut &&
-      !turn.retry.signal.aborted &&
-      activeTurn !== undefined &&
-      activeTurn.harness === runtime.options.profile.id &&
+      ownsActive() && activeTurn !== undefined && activeTurn.harness === runtime.options.profile.id &&
       (turn.ownershipTurnId === undefined || activeTurn.turnId === turn.ownershipTurnId) &&
-      activeLease !== undefined &&
-      activeLease.signal === turn.retry.signal &&
+      activeLease !== undefined && activeLease.signal === turn.retry.signal &&
       (turn.ownershipTurnId === undefined || activeLease.turnId === turn.ownershipTurnId)
     if (ownsActiveLease) {
-      runtime.ownershipRegistry.evictOtherDrivers(turn.childSessionID, {
-        kind: "harness",
-        harness: runtime.options.profile.id,
-      })
+      runtime.ownershipRegistry.evictOtherDrivers(turn.childSessionID, { kind: "harness", harness: runtime.options.profile.id })
     }
-    // F2: a switch candidate promotes to the canonical key only now —
-    // the seeded prompt is acknowledged, the transition commits, and
-    // the replaced trajectory's ownership is released. A crash before
-    // this leaves `sent`/`acknowledged` under pending-switch/, which
-    // the admission path reconciles without ever resending. The pending
-    // row is removed and the replaced session's claims evicted ONLY
-    // after the canonical write lands — a failed promote with a
-    // successful remove would silently lose the committed transition.
-    // The ledger key the turn's bridge emit must own: when the pending
-    // switch promotes, its calls live under the canonical key.
     let promotedKey: string | undefined
-    if (turn.promotion !== undefined) {
-      const promoted = await persistBinding(runtime, turn.promotion.canonicalKey, acked)
+    if (
+      turn.promotion !== undefined &&
+      ownsActive() &&
+      disposition === "completed" &&
+      settledStopReason !== "cancelled"
+    ) {
+      const promoted = await promotePendingSwitchBinding(runtime, {
+        canonicalKey: turn.promotion.canonicalKey,
+        pendingSwitchKey: turn.key,
+        candidate: acked,
+        ...(turn.sent.switchPredecessor === undefined ? {} : { expectedPredecessor: turn.sent.switchPredecessor }),
+        ...(turn.authority === undefined ? {} : { checkAuthority: turn.authority.owns, turnKey: turn.authority.key }),
+      })
         .then(() => true)
-        .catch((error: unknown) => {
+        .catch((promotionError: unknown) => {
           journal(runtime, {
             event: "promotion-write-failed",
             session: turn.childSessionID,
             foreignSession: turn.sent.foreignSessionID,
-            message: error instanceof Error ? error.message : String(error),
+            message: promotionError instanceof Error ? promotionError.message : String(promotionError),
           })
           return false
         })
-      if (promoted) {
-        await runtime.options.storage.remove(turn.key).catch(() => { })
+      if (promoted && ownsActive()) {
         clearTaintedForeignSession(runtime, turn.childSessionID, turn.promotion.replaces)
         evictForeignBinding(runtime, turn.promotion.replaces, turn.childSessionID, turn.prior.accountId, true)
         runtime.enginePool.rebindHost(turn.hostSessionId, turn.childSessionID)
         await promoteSessionMcpBridge(runtime, turn.hostSessionId, turn.childSessionID)
-        // The replaced trajectory's bridge calls die with its key; any
-        // ledger still under the pending key then carries to the
-        // canonical key the promoted row now owns — the emit below
-        // records into that same ledger.
         retireBridgeLedger(runtime, turn.promotion.canonicalKey)
         promoteBridgeLedger(runtime, turn.key, turn.promotion.canonicalKey)
         promotedKey = turn.promotion.canonicalKey
       }
     }
-    if (stopVerdict?.kind !== "finish" || turn.retry.signal.aborted) settleHeldFence("released", "interrupted")
-    closeBlocks()
-    const heldCancelled = streamState.clientCancelled || turn.retry.signal.aborted
-    for (const part of observations.flushUnsettled((id) => foreignSubagents?.heldOutcome?.(id, heldCancelled))) enqueue(part)
-    // A turn whose only substantive outcome is capacity-failed tool
-    // calls is not a clean stop. `end_turn` stays in `raw` as the wire's
-    // provenance; `unified` reports the semantic outcome from the
-    // existing vocabulary — no retry, fallback or downgrade follows.
-    const exhausted = !streamState.producedText && observations.onlyCapacityFailures()
     const aborted = turn.retry.signal.aborted
-    if (!aborted && stopVerdict?.kind === "interrupted") flushOutcomeNotes()
+    const revokedOnFinish = !ownsActive() && (streamState.preemptedForSteer || turn.authority !== undefined)
     const { reason, skipBridgeFinish } = resolveInterruptedOrCompletedFinish({
       stopVerdict,
       aborted,
@@ -299,48 +353,20 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
     if (!aborted && stopVerdict?.kind === "interrupted") {
       recordInterruptedUsageJournal(runtime, turn, streamState.usage, { aborted: false, stopReason: settledStopReason })
     }
-    if (reason !== undefined) {
-      const finishProviderMeta = {
-        ...(exhausted ? { failureClass: "capacity" as const } : {}),
-      }
-      // NBR-11: a grant-enabled turn's whole assistant text is admitted once at its
-      // finish boundary. Skip bridgeFinishEmit on steer/cancelled settlements.
-      const bridgeEmit = skipBridgeFinish
-        ? undefined
-        : await bridgeFinishEmit(runtime, turn, reason, exhausted, streamState.turnText, streamState.usage, finishProviderMeta, promotedKey)
-      streamState.bridgeTurnDone = true
-      // NBR-14: a directive the bridge answered (tool card or refusal
-      // note) stays hidden; any other held fence returns verbatim — and
-      // the journal names the real reason: a grammar-read directive the
-      // bridge could not answer is `unanswerable`, not `not-a-directive`.
-      const bridgeParsed = parseBridgeDirective({ text: streamState.turnText, surface: "assistant-current" })
-      const answered = bridgeEmit !== undefined && bridgeParsed.kind === "directive"
-      settleHeldFence(answered ? "dropped" : "released", answered ? "directive" : bridgeParsed.kind === "directive" ? "unanswerable" : "not-a-directive")
-      closeBlock("text")
+    const emitTrailerNotes = (): void => {
       flushOutcomeNotes()
-      // NBR-10 (REQ-NBR-21): one summary note when at least one
-      // confirmed foreign-boundary denial landed this turn — additive
-      // plaintext only; the structured output is untouched and the
-      // warning never gates the turn.
       if (streamState.reachabilityDenials > 0) {
         const noteId = `text-${turn.sent.turn}-${streamState.blockSeq++}`
         enqueue({ type: "text-start", id: noteId })
         enqueue({ type: "text-delta", id: noteId, delta: `[reachability] ${runtime.options.profile.dialect.displayName} refused ${streamState.reachabilityDenials} tool call${streamState.reachabilityDenials === 1 ? "" : "s"} outside the session workspace — journaled as foreign-reachability; the turn was not interrupted` })
         enqueue({ type: "text-end", id: noteId })
       }
-      // Continuity: recovery/switch provenance rides its own plain-text block.
-      // The notes are authored here, so they carry neither the prompt
-      // nonce nor any foreign assistant text.
       for (const note of turn.driverNotes ?? []) {
         const noteId = `text-${turn.sent.turn}-${streamState.blockSeq++}`
         enqueue({ type: "text-start", id: noteId })
         enqueue({ type: "text-delta", id: noteId, delta: note })
         enqueue({ type: "text-end", id: noteId })
       }
-      // MH-48: effort confirmed applied but the wire streamed zero
-      // thought frames this turn — one honest status line, never a
-      // reasoning part, never on a cancelled turn, and never a claim
-      // the provider is silent.
       if (
         streamState.thoughtChunks === 0 &&
         thinkingReceipt?.appliedState === "confirmed" &&
@@ -353,43 +379,108 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
         enqueue({ type: "text-delta", id: statusId, delta: `[reasoning] thinking effort "${thinkingReceipt.applied ?? thinkingReceipt.requested}" confirmed applied; no reasoning stream was received for this turn` })
         enqueue({ type: "text-end", id: statusId })
       }
-      const finalReason = resolveCancelFinishUnified(reason, streamState.emittedVisibleOutput === true)
-      if (bridgeEmit !== undefined) {
-        for (const part of bridgeEmit) enqueue(part)
-      } else {
-        enqueue({
-          type: "finish",
-          finishReason: exhausted && finalReason.raw !== "cancelled" && finalReason.unified === "stop" ? { ...finalReason, unified: "error" } : finalReason,
-          usage: streamState.usage,
-          ...(Object.keys(finishProviderMeta).length > 0 ? { providerMetadata: { [runtime.options.profile.provider]: finishProviderMeta } } : {}),
+    }
+    const finalizeRevokedTurn = (): void => {
+      finalizer.finalize({
+        reason: "cancelled",
+        heldFence: { disposition: "dropped", reason: "revoked" },
+        afterFlush: flushOutcomeNotes,
+        terminal: () => {
+          const baseReason = streamState.preemptedForSteer
+            ? { unified: "stop" as const, raw: "cancelled" }
+            : reason
+          if (baseReason === undefined) return { kind: "silent" }
+          const cancelFinish = resolveCancelFinishUnified(baseReason, streamState.emittedVisibleOutput === true)
+          return { kind: "finish", part: { type: "finish", finishReason: cancelFinish, usage: streamState.usage } }
+        },
+      })
+    }
+    if (reason !== undefined && !revokedOnFinish) {
+      const exhausted = !streamState.producedText && observations.onlyCapacityFailures()
+      const finishProviderMeta = { ...(exhausted ? { failureClass: "capacity" as const } : {}) }
+      const ownsBridgeAttempt = (): boolean => ownsActive() && !streamState.preemptedForSteer && !finalizer.isFinalized()
+      const bridgeOutcome = skipBridgeFinish
+        ? ({ kind: "none" } as const)
+        : await bridgeFinishEmit(runtime, turn, reason, exhausted, streamState.turnText, streamState.usage, finishProviderMeta, {
+            ...(promotedKey === undefined ? {} : { ledgerKey: promotedKey }),
+            ownsAttempt: ownsBridgeAttempt,
+            commitParts: (parts) =>
+              finalizer.finalize({
+                reason: "turn-end",
+                heldFence: { disposition: "dropped", reason: "directive" },
+                afterFlush: emitTrailerNotes,
+                terminal: { kind: "parts", parts },
+              }),
+          })
+      streamState.bridgeTurnDone = true
+      if (bridgeOutcome.kind === "revoked") {
+        finalizeRevokedTurn()
+      } else if (bridgeOutcome.kind !== "emitted") {
+        const bridgeParsed = parseBridgeDirective({ text: streamState.turnText, surface: "assistant-current" })
+        const answered = bridgeOutcome.kind === "note" && bridgeParsed.kind === "directive"
+        const finalReason = resolveCancelFinishUnified(reason, streamState.emittedVisibleOutput === true)
+        const finalizeReason =
+          finalReason.raw === "cancelled" || streamState.clientCancelled || aborted ? "cancelled" : "turn-end"
+        finalizer.finalize({
+          reason: finalizeReason,
+          heldFence: {
+            disposition: answered ? "dropped" : "released",
+            reason: answered ? "directive" : bridgeParsed.kind === "directive" ? "unanswerable" : "not-a-directive",
+          },
+          afterFlush: emitTrailerNotes,
+          terminal: () => {
+            if (bridgeOutcome.kind === "note") return { kind: "parts", parts: bridgeOutcome.parts }
+            const effectiveReason = resolveCancelFinishUnified(reason, streamState.emittedVisibleOutput === true)
+            return {
+              kind: "finish",
+              part: {
+                type: "finish",
+                finishReason:
+                  exhausted && effectiveReason.raw !== "cancelled" && effectiveReason.unified === "stop"
+                    ? { ...effectiveReason, unified: "error" }
+                    : effectiveReason,
+                usage: streamState.usage,
+                ...(Object.keys(finishProviderMeta).length > 0
+                  ? { providerMetadata: { [runtime.options.profile.provider]: finishProviderMeta } }
+                  : {}),
+              },
+            }
+          },
         })
+        if (exhausted) {
+          journal(runtime, {
+            event: "turn-error",
+            childSession: turn.childSessionID,
+            foreignSession: turn.sent.foreignSessionID,
+            turn: turn.sent.turn,
+            message: `${CAPACITY_FAILURE_REMEDY} — every foreign tool result reported model capacity`,
+          })
+        }
       }
-      if (exhausted) {
-        journal(runtime, {
-          event: "turn-error",
-          childSession: turn.childSessionID,
-          foreignSession: turn.sent.foreignSessionID,
-          turn: turn.sent.turn,
-          message: `${CAPACITY_FAILURE_REMEDY} — every foreign tool result reported model capacity`,
-        })
-      }
+    } else if (revokedOnFinish && (streamState.preemptedForSteer || reason !== undefined)) {
+      finalizeRevokedTurn()
     } else {
-      flushOutcomeNotes()
+      finalizer.finalize({
+        reason: "cancelled",
+        heldFence: { disposition: "released", reason: "interrupted" },
+        afterFlush: flushOutcomeNotes,
+        terminal: { kind: "silent" },
+      })
     }
   } else {
-    settleHeldFence("released", "errored")
-    closeBlocks()
-    flushOutcomeNotes()
     if (turn.retry.signal.aborted) {
       recordInterruptedUsageJournal(runtime, turn, streamState.usage, { aborted: true })
     }
     const overflowSlot = runtime.enginePool.slotForForeign(turn.sent.foreignSessionID, accountKeyOf(turn.sent.accountId)) ?? runtime.enginePool.peekSlot(turn.sent.accountId)
     await runtime.switchSupport.recordContextOverflow(settledError, { ...turn, sent: currentSettingsView(turn.sent) }, { accountId: turn.sent.accountId, boundAuthEpoch: overflowSlot?.boundAuthEpoch ?? runtime.knownAuthEpoch, provenance: turn.session.provenance })
     const presented = await presentForeignError(runtime, settledError, turn.sent.accountId)
-    enqueue({ type: "error", error: presented })
-    // The host may supersede an errored assistant message on retry —
-    // the durable journal keeps the failure on record regardless
-    // (REQ-NDEL-12).
+    const errorReason = streamState.clientCancelled || turn.retry.signal.aborted ? "cancelled" : "failed"
+    finalizer.finalize({
+      reason: errorReason,
+      heldFence: { disposition: "released", reason: "errored" },
+      afterFlush: flushOutcomeNotes,
+      terminal: { kind: "error", error: presented },
+    })
     journal(runtime, {
       event: "turn-error",
       childSession: turn.childSessionID,
@@ -398,33 +489,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
       message: presented instanceof Error ? presented.message : String(presented),
     })
   }
-  // ND-41 (REQ-NDEL-12): a turn that settled errored, interrupted or
-  // aborted never reached its finish boundary, so a fence-shaped
-  // fragment in its text dies with it — unparsed, undispatched, and
-  // (until now) unrecorded. One bounded row names the session and
-  // turn so the dropped intent stays auditable: never the nonce, the
-  // directive body, the catalog or the allowed targets. Admission ran
-  // for every other outcome, so those turns keep their own rows.
-  if (!streamState.bridgeTurnDone && !streamState.bridgeHeldJournaled && isBridgeEnabled(runtime.options.bridge) && turn.sent.bridge?.enabled === true && streamState.turnText.includes(`\`\`\`${BRIDGE_FENCE}`)) {
-    streamState.bridgeTurnDone = true
-    journal(runtime, {
-      event: "bridge-dropped",
-      session: turn.childSessionID,
-      turn: turn.sent.turn,
-      reason: settledStopReason === undefined ? "errored" : "interrupted",
-    })
-  }
-  turn.retry.signal.removeEventListener("abort", onAbort)
-  runtime.turnFrontierIds.deleteFor(turn.sent.accountId, `${turn.sent.foreignSessionID}:${turn.sent.turn}`)
-  cancelTurnPermissions(runtime, turn.sent.foreignSessionID, turn.childSessionID)
-  clearTurnSinks(runtime, turn.sent.foreignSessionID, emit, collectOutcomeNote, turn.retry.signal, turn.sent.accountId, true)
-  if (runtime.inFlight.get(turn.childSessionID)?.signal === turn.retry.signal) {
-    runtime.inFlight.delete(turn.childSessionID)
-    runtime.admissionAccountIds.delete(turn.childSessionID)
-  }
-  if (streamState.live && streamState.controller !== undefined) {
-    try {
-      streamState.controller.close()
-    } catch { }
-  }
+  recordBridgeDroppedFallback(runtime, turn, streamState, settledStopReason === undefined ? "errored" : "interrupted")
+  cleanupLocal()
+  turn.authority?.revoke("settled")
 }

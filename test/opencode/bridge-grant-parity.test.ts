@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { withAskingModeCoverage } from "../../src/core/permission-policy"
 import { antigravityProfile } from "../../src/harness-antigravity"
+import { claudeAcpProfile } from "../../src/harnesses/claude-acp"
 import { devinProfile } from "../../src/harness-profile"
 import { BRIDGE_FENCE } from "../../src/opencode/bridge/directive"
 import {
@@ -21,8 +22,10 @@ import {
   mintBridgeGrant,
   reconcileBridgeGrant,
 } from "../../src/opencode/runtime/bridge-grants"
+import { openRuntimeSessionMcpBridge } from "../../src/opencode/runtime/mcp-bridge-session"
 import { ProviderRuntime } from "../../src/opencode/runtime/state"
 import { authorizeBridgeContinuation } from "../../src/opencode/subagent-policy"
+import { buildSyntheticTrustedQualification } from "../support/acp-v2-70-peers"
 
 const memoryStorage = (): NativeDelegationStore => {
   const map = new Map<string, unknown>()
@@ -854,5 +857,194 @@ describe("M4 R4.3: bridge-grants refresh, suppressInstructions & continuation pa
       requireRolePermissions: true,
     })
     expect(missingPermissions).toMatchObject({ allowed: false, reason: "continuation-agent-mismatch" })
+  })
+
+  test("B3 dynamic resolveBridgeForeignCoverage reflects post-session/new foreignSessionID enforcedScopes, live mode, and asking-mode/hivemind-bridge channels on every continuation check", async () => {
+    const dir = "/tmp/repo-b3-live-cov"
+    const parentSessionID = "ses_b3_parent"
+    const foreignSessionID = "fs_b3_post_new"
+    const accountId = "acct_b3"
+    const binIdentity = { path: "/fake/claude-acp-b3", realpath: "/fake/claude-acp-b3", sha256: "b".repeat(64), dependencies: [] as const }
+    const binStamp = { path: binIdentity.path, version: "1.0.0", identity: binIdentity }
+    const tightenedRules = [
+      { action: "*", resource: "*", effect: "allow" as const },
+      { action: "read", resource: "*", effect: "deny" as const },
+    ]
+    const trusted = buildSyntheticTrustedQualification({
+      harnessId: "claude-acp",
+      dialectId: claudeAcpProfile.dialect.id,
+      version: "1.0.0",
+      executableSha256: binIdentity.sha256,
+      resolvedBin: binIdentity.realpath,
+      argv: [binIdentity.realpath],
+      cwd: dir,
+      accountScope: accountId,
+      effectiveMode: "default",
+      rules: tightenedRules,
+      independentChannels: ["hivemind-bridge", "asking-mode"],
+      actions: [["read", "deny"]],
+    })
+
+    let executed = 0
+    const runtime = new ProviderRuntime({
+      profile: claudeAcpProfile,
+      cwd: dir,
+      storage: memoryStorage(),
+      bridge: true,
+      sessionParentage: async () => ({ kind: "root" }),
+      permissionBridge: { ask: async (input) => ({ kind: "asked", id: input.id }) },
+      qualificationVerifier: trusted.verifier,
+      qualificationEnv: { ...trusted.qualificationEnv, accountScope: (acct) => acct ?? "default" },
+      spawnEngine: async () => { throw new Error("unused") },
+      bridgeContinuation: async () => ({
+        kind: "identified",
+        identity: {
+          parentID: parentSessionID,
+          agent: "claude-acp-delegate",
+          model: { providerID: "claude-acp", id: "claude-opus-4-6" },
+        },
+      }),
+      subagentPort: {
+        listAgents: async () => [
+          {
+            id: "claude-acp-delegate",
+            mode: "subagent",
+            providerID: "claude-acp",
+            modelID: "claude-opus-4-6",
+            permissions: [{ action: "*", resource: "*", effect: "allow" }],
+          },
+          {
+            id: "claude-edit-ask",
+            mode: "subagent",
+            providerID: "claude-acp",
+            modelID: "claude-opus-4-6",
+            permissions: [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "edit", resource: "*", effect: "ask" },
+            ],
+          },
+          {
+            id: "claude-subagent-ask",
+            mode: "subagent",
+            providerID: "claude-acp",
+            modelID: "claude-opus-4-6",
+            permissions: [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "subagent", resource: "*", effect: "ask" },
+            ],
+          },
+          {
+            id: "claude-read-deny",
+            mode: "subagent",
+            providerID: "claude-acp",
+            modelID: "claude-opus-4-6",
+            permissions: tightenedRules,
+          },
+        ],
+        executeSubagent: async () => {
+          executed += 1
+          return { sessionID: "ses_b3_child", status: "running", output: "ok" }
+        },
+      },
+    })
+
+    const fakeSession = {
+      provenance: binStamp,
+      capabilities: {
+        clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
+        launchedArgv: [binIdentity.realpath],
+        initialized: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } },
+      },
+    }
+
+    // Open MCP bridge BEFORE session/new under auto-approving mode "auto" (foreignToChild, enforcedScopes, and sessionCatalogs are all empty!).
+    const opened = await openRuntimeSessionMcpBridge(runtime, fakeSession, {
+      bridgeKey: parentSessionID,
+      parentSessionID,
+      accountId,
+      permissionSelection: { kind: "delegated", mode: "auto", modeCandidates: ["auto"], regime: "delegated" },
+    })
+    expect(opened.bridge).toBeDefined()
+
+    const callBridge = async (agent: string, id: number): Promise<{ readonly isError?: boolean; readonly text: string }> => {
+      const resp = await fetch(opened.bridge!.url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${opened.bridge!.token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id,
+          method: "tools/call",
+          params: {
+            name: "opencode_subagent",
+            arguments: { agent, prompt: "continue", sessionID: "ses_b3_child" },
+          },
+        }),
+      })
+      const json: unknown = await resp.json()
+      const res = typeof json === "object" && json !== null ? Reflect.get(json, "result") : undefined
+      const isError = typeof res === "object" && res !== null && Reflect.get(res, "isError") === true
+      const content = typeof res === "object" && res !== null ? Reflect.get(res, "content") : undefined
+      const first = Array.isArray(content) ? content[0] : undefined
+      const text = typeof first === "object" && first !== null && typeof Reflect.get(first, "text") === "string"
+        ? String(Reflect.get(first, "text"))
+        : ""
+      return { isError, text }
+    }
+
+    try {
+      // Pre-session/new (mode = auto, no enforcedScopes): edit:ask and read:deny MUST refuse fail-closed.
+      const preEdit = await callBridge("claude-edit-ask", 1)
+      expect(preEdit.isError).toBe(true)
+      expect(preEdit.text).toContain("role-tightened-uncovered")
+
+      const preRead = await callBridge("claude-read-deny", 2)
+      expect(preRead.isError).toBe(true)
+      expect(preRead.text).toContain("role-tightened-uncovered")
+
+      // Subagent ask IS covered dynamically by hivemind-bridge channel while bridge is active.
+      const subagentAsk = await callBridge("claude-subagent-ask", 3)
+      expect(subagentAsk.isError).toBe(false)
+      expect(executed).toBe(1)
+
+      // Simulate post-session/new binding, live mode "default" (asking posture), and foreignSessionID-keyed enforcedScopes (NOT parentSessionID!).
+      runtime.foreignToChild.setFor(accountId, foreignSessionID, parentSessionID)
+      runtime.sessionCatalogs.setFor(accountId, foreignSessionID, {
+        mode: { source: "modes", currentModeId: "default", availableModeIds: ["default", "auto", "plan"] },
+        rawConfigOptions: [],
+        otherOptions: new Map(),
+      })
+      runtime.enforcedScopes.setFor(accountId, foreignSessionID, tightenedRules)
+
+      // Without reopening the bridge, live mode "default" activates asking-mode coverage (allowing edit:ask)
+      // AND foreignSessionID-keyed enforcedScopes + live mode + independentChannels match trusted client-fs qualification (allowing read:deny)!
+      const postEdit = await callBridge("claude-edit-ask", 4)
+      expect(postEdit.isError).toBe(false)
+      expect(executed).toBe(2)
+
+      const postRead = await callBridge("claude-read-deny", 5)
+      expect(postRead.isError).toBe(false)
+      expect(executed).toBe(3)
+
+      // Subsequent mutation of enforcedScopes back to unqualified rules and mode back to "auto" are immediately reflected (never frozen!).
+      runtime.enforcedScopes.setFor(accountId, foreignSessionID, [{ action: "*", resource: "*", effect: "allow" }])
+      const postUnqualifiedRead = await callBridge("claude-read-deny", 6)
+      expect(postUnqualifiedRead.isError).toBe(true)
+      expect(postUnqualifiedRead.text).toContain("role-tightened-uncovered")
+
+      runtime.sessionCatalogs.setFor(accountId, foreignSessionID, {
+        mode: { source: "modes", currentModeId: "auto", availableModeIds: ["default", "auto", "plan"] },
+        rawConfigOptions: [],
+        otherOptions: new Map(),
+      })
+      const postAutoEdit = await callBridge("claude-edit-ask", 7)
+      expect(postAutoEdit.isError).toBe(true)
+      expect(postAutoEdit.text).toContain("role-tightened-uncovered")
+      expect(executed).toBe(3)
+    } finally {
+      await opened.bridge!.close()
+    }
   })
 })

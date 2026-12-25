@@ -549,6 +549,37 @@ describe("ACP-V2-45 installer parity", () => {
     expect(result.code, result.err).toBe(0)
     expect(result.err).toContain("no `copilot-language-server` on PATH")
   }, INSTALLER_TIMEOUT_MS)
+
+  test("L2 post-install output prints provider ID github-copilot-acp, includes Antigravity /connect alongside agy acp --login, and lists pinned runner fallbacks separately without downloading runners", () => {
+    const f = installerFixture("l2-post-install")
+    const npxSentinel = join(f.root, "npx-invoked")
+    writeFileSync(join(f.bin, "npx"), `#!/bin/sh\necho invoked > ${JSON.stringify(npxSentinel)}\nexit 99\n`, { mode: 0o755 })
+    const result = runInstaller(["--project", f.project], f)
+    expect(result.code, result.err).toBe(0)
+    expect(existsSync(npxSentinel)).toBe(false)
+    expect(result.out).toContain("antigravity (`agy acp --login` / `/connect`)")
+    expect(result.out).toContain("github-copilot-acp (`copilot login`)")
+    expect(result.out).not.toContain("github-copilot (`copilot login`)")
+    expect(result.out).toContain("pinned runner fallback")
+    expect(result.out).toContain("claude-acp (`npx -y @agentclientprotocol/claude-agent-acp@0.118.1`)")
+    expect(result.out).toContain("github-copilot-acp (`npx -y @github/copilot@1.0.129 --acp`)")
+    expect(result.out).not.toContain("github-copilot (`npx -y")
+
+    const fLs = installerFixture("l2-post-install-ls")
+    const npxLsSentinel = join(fLs.root, "npx-ls-invoked")
+    writeFileSync(join(fLs.bin, "npx"), `#!/bin/sh\necho invoked > ${JSON.stringify(npxLsSentinel)}\nexit 99\n`, { mode: 0o755 })
+    writeFileSync(
+      join(fLs.project, "opencode.json"),
+      JSON.stringify({
+        plugins: [{ package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "language-server" } } } }],
+      }) + "\n",
+    )
+    const lsResult = runInstaller(["--project", fLs.project], fLs)
+    expect(lsResult.code, lsResult.err).toBe(0)
+    expect(existsSync(npxLsSentinel)).toBe(false)
+    expect(lsResult.out).toContain("github-copilot-acp (`npx -y @github/copilot-language-server@1.582.0 --acp`)")
+    expect(lsResult.out).not.toContain("@github/copilot@1.0.129")
+  }, INSTALLER_TIMEOUT_MS)
 })
 
 describe("ACP-V2-45 repair: api-key verification isolation against a real fake peer", () => {

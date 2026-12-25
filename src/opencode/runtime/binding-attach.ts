@@ -31,6 +31,7 @@ export interface AttachForeignSessionInput {
   readonly hostSessionId?: string
   readonly allowNeverPromptedFallback?: boolean
   readonly forceLoadForReplay?: boolean
+  readonly probeOnly?: boolean
   readonly driftJournalTag?: "load" | "reconcile"
   readonly onReplayUpdate?: (update: SessionUpdate) => void
   readonly verifyReplayed?: () => { readonly ok: true } | { readonly ok: false; readonly reason: string }
@@ -154,6 +155,7 @@ export async function attachForeignSession(
   const mcp = await openRuntimeSessionMcpBridge(runtime, session, {
     bridgeKey: hostSessionId,
     parentSessionID: sessionID,
+    foreignSessionID,
     ...(binding.accountId === undefined ? {} : { accountId: binding.accountId }),
   })
   const effectiveMcpServers = input.mcpServers ?? mcp.mcpServers
@@ -266,6 +268,30 @@ export async function attachForeignSession(
     if (!replayCheck.ok) {
       await closeOpenedMcp()
       return { kind: "replay-rejected", reason: replayCheck.reason }
+    }
+  }
+  if (input.probeOnly === true) {
+    // ADR-008 recovery probe: read-only replay verification — zero settings
+    // mutations, zero retained attachment, and zero leaked MCP bridge.
+    await closeOpenedMcp()
+    const frozen = frozenCreationSettings(currentSettingsView(binding))
+    const catalog = runtime.sessionCatalogs.getFor(binding.accountId, foreignSessionID)
+    const verdict = evaluateResumeVerdict(frozen, catalog)
+    if (verdict.kind === "refused") runtime.refusedForeign.setFor(binding.accountId, foreignSessionID, verdict)
+    journalDriftVerdict(runtime, input.driftJournalTag ?? "reconcile", foreignSessionID, sessionID, verdict, binding.turn)
+    const snapshot = liveCatalogSnapshotOf(runtime, foreignSessionID, binding)
+    return {
+      kind: "attached",
+      settings: {
+        ...(catalog?.model?.currentValue === undefined ? {} : { model: catalog.model.currentValue }),
+        ...(catalog?.thinking?.currentValue === undefined ? {} : { thinking: catalog.thinking.currentValue }),
+      },
+      ...(snapshot === undefined ? {} : { catalog: snapshot }),
+      loaded,
+      observedAt,
+      verdict,
+      mcpActive: false,
+      alreadyAttached: false,
     }
   }
   const activeSlot = resolveAccountSlot(runtime, binding.accountId, input.session)

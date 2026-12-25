@@ -444,7 +444,10 @@ export const failoverPromptOnQuota = async (
     return { kind: "aborted", prior: nextPrior }
   }
   try {
-    await interruptible(persistBinding(runtime, turn.key, nextSent), signal)
+    await interruptible(
+      persistBinding(runtime, turn.key, nextSent, turn.authority?.guard(turn.promotion !== undefined ? turn.key : undefined)),
+      signal,
+    )
   } catch (persistError) {
     if (signal.aborted) return { kind: "aborted", prior: nextPrior }
     throw persistError

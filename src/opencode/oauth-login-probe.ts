@@ -14,8 +14,9 @@ import {
   type CrossOsEnv,
 } from "../cross-os-platform"
 import { prepareProfileEngine } from "../engine-launch"
-import type { HarnessCliCommandSpec, HarnessProfile } from "../harness-profile"
-import { isPackageRunnerBinary, isUnifiedGrokBuildPath, matchesCommandBasename } from "../launch-command-match"
+import type { HarnessCliCommandSpec } from "../core/harness-bundle"
+import type { HarnessProfile } from "../harness-profile-types"
+import { isPackageRunnerBinary, matchesCommandBasename } from "../launch-command-match"
 import type { ConfiguredLaunch, ExecutableTarget } from "../launch-resolution"
 import {
   boundedJournalMessage,
@@ -24,9 +25,6 @@ import {
 } from "./harness-auth-state"
 
 const DEFAULT_LOGIN_PROBE_TIMEOUT_MS = 15_000
-
-export const isLegacyAgyServerBinary = (binaryPath: string, platform: string): boolean =>
-  /^agy_acp_server/i.test(pathFor(platform).basename(binaryPath))
 
 export const formatShellCmd = (
   env: Readonly<Record<string, string>>,
@@ -56,6 +54,18 @@ export const resolveManualSignInCommand = async (
     target: { kind: "acp-or-default" },
     args: ["auth", "login"],
   }
+  if (spec.resolveCommand !== undefined) {
+    const variant =
+      resolvedBin === null
+        ? undefined
+        : profile.accountIsolation?.mountLayout?.classifyBinaryVariant(resolvedBin, platform)
+    return spec.resolveCommand({
+      resolvedBin,
+      platform,
+      ...(variant === undefined ? {} : { variant }),
+      resolveRealpath: (filePath) => realpath(filePath).catch(() => filePath),
+    })
+  }
   const base = resolvedBin === null ? "" : pathFor(platform).basename(resolvedBin)
   switch (spec.target.kind) {
     case "cli-companion": {
@@ -75,21 +85,7 @@ export const resolveManualSignInCommand = async (
       const runnerArgv = profile.launch.argv(runner).filter((arg) => !stripFlags.has(arg))
       return [...runnerArgv, ...spec.args]
     }
-    case "grok-or-cursor": {
-      if (resolvedBin !== null) {
-        const targetReal = await realpath(resolvedBin).catch(() => resolvedBin)
-        if (isUnifiedGrokBuildPath(resolvedBin, platform) || isUnifiedGrokBuildPath(targetReal, platform)) {
-          if (/^grok(?:\.(?:exe|cmd|ps1))?$/i.test(base)) return [resolvedBin, ...spec.args]
-          return ["grok", ...spec.args]
-        }
-        return [resolvedBin, ...spec.args]
-      }
-      return [profile.launch.defaultCommand ?? profile.id, ...spec.args]
-    }
     case "acp-or-default": {
-      if (spec.legacyServerArgs !== undefined && resolvedBin !== null && isLegacyAgyServerBinary(resolvedBin, platform)) {
-        return [resolvedBin, ...spec.legacyServerArgs]
-      }
       if (spec.acpSubcommand !== undefined) {
         const companionCmd = profile.launch.cliCompanion?.command ?? profile.launch.defaultCommand ?? profile.id
         if (resolvedBin !== null && matchesCommandBasename(base, companionCmd)) {
@@ -132,7 +128,12 @@ const buildExternalIsolatedLoginCommand = async (
   oauthBinaryKind: OAuthBinaryKind = "external",
 ): Promise<string> => {
   const mount = resolveIsolatedAccountMount({
-    harnessId: profile.id, mountLayout: profile.accountIsolation?.mountLayout, accountDir, oauthBinaryKind, platform,
+    harnessId: profile.id,
+    mountLayout: profile.accountIsolation?.mountLayout,
+    accountDir,
+    oauthBinaryKind,
+    resolvedBin: resolvedBin ?? "",
+    platform,
   })
   if (!mount.ok) throw new Error(mount.reason)
   const mountEnv = mount.env
@@ -221,18 +222,15 @@ export const probeManualAccountAuth: ManualAccountAuthProber = async (input) => 
   }
 
   const bin = preflight.acpBinaryProvenance.path ?? (hasExplicitBin ? resolvedBin : profile.launch.defaultCommand ?? profile.id)
-  const runningAgyBinaryKind: "agy-cli" | "agy-par" | undefined =
-    profile.accountIsolation?.mountLayout?.mode === "agy-dual"
-      ? (isLegacyAgyServerBinary(bin, osEnv.platform) || (hasExplicitBin && isLegacyAgyServerBinary(resolvedBin, osEnv.platform))
-        ? "agy-par"
-        : "agy-cli")
-      : undefined
+  const mountLayout = profile.accountIsolation?.mountLayout
+  const runningBinaryVariant = mountLayout?.classifyBinaryVariant(bin, osEnv.platform)
   const mount = resolveIsolatedAccountMount({
     harnessId: profile.id,
-    mountLayout: profile.accountIsolation?.mountLayout,
+    mountLayout,
     accountDir,
     oauthBinaryKind,
-    runningAgyBinaryKind,
+    resolvedBin: bin,
+    ...(runningBinaryVariant === undefined ? {} : { runningBinaryVariant }),
     runningBinaryLabel: bin,
     platform: osEnv.platform,
   })

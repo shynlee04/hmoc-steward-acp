@@ -13,6 +13,7 @@ import {
   type HarnessProfile,
 } from "../src/harness-profile"
 import { decodeAntigravityTranscriptArgs } from "../src/harnesses/antigravity/child-disk"
+import { copilotSessionEventAdapter } from "../src/harnesses/github-copilot/session-events"
 import { createV1CanonicalClient } from "../src/harnesses/v1-session"
 import { registerHarnessDelegation } from "../src/delegation/native-registration"
 import { consumedStamp, NATIVE_CONSUMED_KEY } from "../src/opencode/native-inputs"
@@ -885,18 +886,24 @@ describe("Wave B: 5-harness native tool mapping, observation projection, and tru
     expect(namelessTask?.options?.subagentType).toBeUndefined()
     expect(namelessTask?.options?.background).toBe(true)
 
-    // Top-level params.agentId in notification is decoded onto CopilotSessionEvent
-    const ev = copilotDialect.notification?.("github.com/copilot/sessionEvent", {
-      sessionId: "gh-root-1",
-      agentId: "gh-sub-1",
-      type: "assistant.message_delta",
-      data: { deltaContent: "hi" },
-    })
-    expect(ev?.type).toBe("copilotEvent")
-    if (ev?.type === "copilotEvent") {
-      expect(ev.event.agentId).toBe("gh-sub-1")
-      expect(ev.event.delta).toBe("hi")
-    }
+    // Top-level params.agentId in sessionEvent is decoded by the Copilot session event adapter
+    expect(
+      copilotSessionEventAdapter("github.com/copilot/sessionEvent", {
+        sessionId: "gh-root-1",
+        agentId: "gh-sub-1",
+        type: "assistant.message_delta",
+        data: { deltaContent: "hi" },
+      }),
+    ).toEqual([
+      {
+        kind: "child-delta",
+        sessionId: "gh-root-1",
+        agentId: "gh-sub-1",
+        channel: "text",
+        text: "hi",
+      },
+    ])
+    expect(copilotDialect.notification).toBeUndefined()
   })
 })
 
@@ -1255,10 +1262,7 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
             overrideMeta ?? copilotDialect.updateMeta?.(update) ?? {},
           )
         const emitCopilot = (params: Record<string, unknown>) => {
-          const decoded = copilotDialect.notification?.("github.com/copilot/sessionEvent", params)
-          if (decoded?.type === "copilotEvent") {
-            events?.onObservation?.({ type: "copilotEvent", event: decoded.event })
-          }
+          events?.onNotification?.("github.com/copilot/sessionEvent", params)
         }
         // Enrich a nameless root tool call via tool.execution_start!
         emitCopilot({
@@ -1682,8 +1686,7 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
             overrideMeta ?? copilotDialect.updateMeta?.(update) ?? {},
           )
         const emitCopilot = (params: Record<string, unknown>) => {
-          const decoded = copilotDialect.notification?.("github.com/copilot/sessionEvent", params)
-          if (decoded?.type === "copilotEvent") events?.onObservation?.({ type: "copilotEvent", event: decoded.event })
+          events?.onNotification?.("github.com/copilot/sessionEvent", params)
         }
 
         if (turn === 1) {
@@ -1881,8 +1884,7 @@ describe("Wave C: Dialect capability negotiation and 5-harness subagent lifecycl
             overrideMeta ?? copilotDialect.updateMeta?.(update) ?? {},
           )
         const emitCopilot = (params: Record<string, unknown>) => {
-          const decoded = copilotDialect.notification?.("github.com/copilot/sessionEvent", params)
-          if (decoded?.type === "copilotEvent") events?.onObservation?.({ type: "copilotEvent", event: decoded.event })
+          events?.onNotification?.("github.com/copilot/sessionEvent", params)
         }
 
         // 1. Omitted `kind` on tool_call_update MUST NOT strip protected kind "execute" from initial tool_call.

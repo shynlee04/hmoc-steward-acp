@@ -6,6 +6,7 @@ import type { effectiveEditRule, NativeForeignCoverage, NativeRoleScope, NativeS
 import { isDeliverableKind, type readConsumedStamp } from "../native-inputs"
 import type { NativeSelectionStamp } from "../selection-provenance"
 import type { CanonicalHarnessSession, NativeDelegationDriverOptions, NativeCreationPolicy, OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
+import type { TurnAuthorityHandle } from "./admission-authority"
 import type { AdmissionBindingCursor, connectAdmissionEngine } from "./admission-engine"
 import { persistBinding } from "./binding-storage"
 import { verifyServingEngineCoverage, type HarnessPolicyUpgradeReceipt } from "./engine-policy"
@@ -107,6 +108,7 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
   readonly key: string
   readonly driverNotes: string[]
   readonly serving: Awaited<ReturnType<typeof connectAdmissionEngine>>
+  readonly authority?: TurnAuthorityHandle
   readonly ownershipTurnId?: string
   readonly stampRead?: Extract<ReturnType<typeof readConsumedStamp>, { kind: "ok" }>
   readonly plan?: { readonly replayedInputs?: readonly string[] }
@@ -150,6 +152,7 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
     runtime.options.workspaceGuard?.setPlanWriteAllowed?.(foreignSessionID, false)
   }
   signal.throwIfAborted()
+  input.authority?.require("before-assert-bypass")
   effectiveModel =
     effectiveModel ??
     runtime.sessionCatalogs.getFor(accountId, foreignSessionID)?.model?.currentValue ??
@@ -161,6 +164,7 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
   let confirmedMode: string | undefined
   const policy = await assertBypass(runtime, session, hostSessionId, foreignSessionID, targetAssertedMode, input.serving.harnessOwnedPolicy, {
     forceModeRestore: restoreFromPlan,
+    restricted: (sent.scopePolicy?.denied?.length ?? 0) > 0,
     ...(targetModeCandidates === undefined ? {} : { modeCandidates: targetModeCandidates }),
     ...(permissionsFacet === undefined ? {} : { permissionsFacet }),
     onConfirmed: (verify, mode) => {
@@ -171,6 +175,7 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
     scoped: true,
   })
   signal.throwIfAborted()
+  input.authority?.require("after-assert-bypass")
   runtime.options.workspaceGuard?.setPlanWriteAllowed?.(foreignSessionID, allowPlanWrite)
   const nonExecuteCandidates = nonExecuteBaselineCandidates(runtime.options.profile)
   const recordRestoredBaseline =
@@ -197,7 +202,14 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
   // that is safe to resend (ADR-008). The rows this turn serves leave
   // the queue at the same durable boundary — the folded prompt is now
   // committed and can never re-queue to a sibling's dispatch.
-  await persistBinding(runtime, targetKey, effectiveSent)
+  input.authority?.require("before-sent-persist")
+  await persistBinding(
+    runtime,
+    targetKey,
+    effectiveSent,
+    input.authority?.guard(isSwitch ? targetKey : undefined),
+  )
+  input.authority?.require("after-sent-persist")
   if (input.harnessPolicyUpgrade !== undefined) {
     journal(runtime, {
       event: "harness-policy-upgraded",
@@ -292,10 +304,12 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
     ...(effectiveSent.consumedInputs ?? []),
     ...frontierInputIds,
   ])
+  input.authority?.require("before-begin-turn")
   runtime.ownershipRegistry.beginTurn({
     sessionID: childSessionID,
     harness: runtime.options.profile.id,
     turnId,
+    ...(input.authority === undefined ? {} : { generation: input.authority.key.generation }),
     transportRef,
     modeAgent,
     startedAt: Date.now(),
@@ -303,7 +317,12 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
     ...(defaultEffort === undefined ? {} : { defaultEffort }),
     ...(servedInputIds.size === 0 ? {} : { consumedInputIds: servedInputIds }),
   })
-  runtime.activeOwnershipTurns.setFor(accountId, foreignSessionID, { childSessionID, turnId, signal })
+  runtime.activeOwnershipTurns.setFor(accountId, foreignSessionID, {
+    childSessionID,
+    turnId,
+    ...(input.authority === undefined ? {} : { generation: input.authority.key.generation }),
+    signal,
+  })
   runtime.turnFrontierIds.setFor(accountId, `${foreignSessionID}:${effectiveSent.turn}`, frontierInputIds)
   return {
     stream: turnStream(runtime, {
@@ -324,6 +343,7 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
       effectiveModel,
       retry,
       claim,
+      ...(input.authority === undefined ? {} : { authority: input.authority }),
       ownershipTurnId: turnId,
       ...(servedInputIds.size === 0 ? {} : { servedInputIds }),
       ...(isSwitch && bound !== undefined

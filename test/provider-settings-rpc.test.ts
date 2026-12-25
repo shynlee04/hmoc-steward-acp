@@ -2036,4 +2036,77 @@ process.stdin.on("end", () => process.exit(0));
       await oauth.dispose()
     }
   })
+
+  test("L2 precedence: a fresh UI edit survives over active declarative options until the corresponding declarative option changes", async () => {
+    const dir = makeTempDir("steward-acp-l2-precedence-")
+    const declBinV1 = join(dir, "mock-devin-v1")
+    const uiBin = join(dir, "mock-devin-ui")
+    const declBinV2 = join(dir, "mock-devin-v2")
+    for (const [p, label] of [[declBinV1, "v1"], [uiBin, "ui"], [declBinV2, "v2"]] as const) {
+      writeFileSync(p, `#!/bin/sh\necho 'devin 3000.17.27 (${label})'\n`)
+      chmodSync(p, 0o755)
+    }
+
+    const storage = hostStorage()
+    const host = pluginHostDouble({ storage, directory: dir })
+    const osEnv = resolveCrossOsEnv({ env: process.env, homedir: dir })
+    let activeDeclarative: { readonly binaryPath: string } = { binaryPath: declBinV1 }
+    const settingsStore = createProviderSettingsStore({
+      storage,
+      secretStore: createMemorySecretStore(),
+      osEnv,
+      activeProjectDirectory: dir,
+      declarativeFor: (harnessId) => (harnessId === "devin" ? activeDeclarative : {}),
+    })
+    const oauth = createOAuthIntegrationController({
+      profiles: [devinProfile],
+      storage,
+      settingsStore,
+      cwd: dir,
+      accountsRoot: join(dir, "accounts"),
+      osEnv,
+      resolveBinary: () => declBinV1,
+      onAuthChanged: async () => {},
+    })
+    const reg = await registerStewardProviderRpc({
+      rpc: host.context.rpc,
+      hostLabel: "precedence-host",
+      cwd: dir,
+      profiles: [devinProfile],
+      settingsStore,
+      oauth,
+      storage,
+      acpBinary: {},
+      resolveBinaryFor: (_profile, explicitBin) => ({ path: explicitBin ?? declBinV1, version: null, source: "options" }),
+      resolveDetectedFor: () => null,
+      resolveBridgeFor: () => true,
+      onCatalogInvalidate: async () => {},
+      onProviderReload: async () => {},
+      osEnv,
+    })
+
+    try {
+      const initial = await settingsStore.getEffectiveOverrideDetail({ kind: "project", directory: dir }, "devin")
+      expect(initial.override.binaryPath).toBe(declBinV1)
+      expect(initial.sources.binaryPath).toBe("declarative")
+
+      await invokeRpc(host, "providers.setBinaryPath", {
+        scope: { kind: "project", directory: dir },
+        harnessId: "devin",
+        binaryPath: uiBin,
+      })
+
+      const afterUiEdit = await settingsStore.getEffectiveOverrideDetail({ kind: "project", directory: dir }, "devin")
+      expect(afterUiEdit.override.binaryPath).toBe(uiBin)
+      expect(afterUiEdit.sources.binaryPath).toBe("project-kv")
+
+      activeDeclarative = { binaryPath: declBinV2 }
+      const afterDeclChange = await settingsStore.getEffectiveOverrideDetail({ kind: "project", directory: dir }, "devin")
+      expect(afterDeclChange.override.binaryPath).toBe(declBinV2)
+      expect(afterDeclChange.sources.binaryPath).toBe("declarative")
+    } finally {
+      await reg.dispose()
+      await oauth.dispose()
+    }
+  })
 })

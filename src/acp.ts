@@ -1,17 +1,18 @@
 import { spawn, type Subprocess } from "bun"
 import { isWindowsPlatform, mergePlatformEnv, normalizeSpawnArgv, resolveCrossOsEnv } from "./cross-os-platform"
-import { PACKAGE_NAME, PACKAGE_VERSION } from "./package-version"
 import { PLUGIN_ID, sharedProcessOwnership, type OwnedProcessRecord, type ProcessOwnership } from "./process-ownership"
 import { declaredFallbackTargets, resolveExecutable, rethrowLaunchError } from "./launch-resolution"
 import { decodeConfigOptionsResponse, hasAmbiguousDuplicateConfigOption } from "./acp-session-catalog"
 import { resolveSanitizedMcpServers, type McpServerEntry, type SanitizedMcpServer } from "./acp-model-selection"
 import type { CatalogBinaryStamp } from "./core/catalog-evidence"
-import { decodeAuthStatusNotification, decodeTokenUsage, type AcpAuthStatusObservation, type WireDialect } from "./wire-dialect"
+import { decodeAuthStatusNotification, decodeTokenUsage, type AcpAuthStatusObservation, type WireDialect } from "./wire-dialect-core"
+import { createSubagentUpdateNormalizer } from "./wire-dialect-subagent"
 import {
   asBoolean,
   asRecord,
   asString,
   AcpError,
+  type AcpDiagnosticOptions,
   type AcpEvents,
   type AcpJsonObject,
   type AcpOptions,
@@ -33,7 +34,6 @@ import {
   AttachmentFrames,
   composeSpawnEnv,
   explicitSpawnEnvFor,
-  parseInitializeResult,
   parseSessionModes,
   requireAcpJsonRecord,
   scrubSpawnEnv,
@@ -41,9 +41,19 @@ import {
   stripLoaderEnv,
 } from "./acp-frames"
 import {
+  buildInitializeParams,
+  createDiagnosticInitializeInspection,
+  validateRuntimeInitializeResult,
+  type DiagnosticInitializeInspection,
+} from "./acp-initialize"
+import {
+  clearCompletedSubagentFacts,
+  clearRootToolCallFacts,
   decodeSessionUpdate,
   handleInboundAcpRequest,
+  observeToolCallFact,
   type AcpInboundRequestContext,
+  type ToolCallFactStore,
 } from "./acp-requests"
 import { LegacyModelWriteCache, decodeLegacyModelsOption, summarizeSkippedConfigOptions } from "./acp-legacy-writes"
 
@@ -63,7 +73,7 @@ export type {
   UsageDimension,
   WireDialect,
   WireObservation,
-} from "./wire-dialect"
+} from "./wire-dialect-core"
 export { antigravityDialect, devinDialect, standardDialect } from "./wire-dialect"
 export { decodeConfigOptionsResponse } from "./acp-session-catalog"
 export type { ConfigResponseDecode } from "./acp-session-catalog"
@@ -99,6 +109,8 @@ export type {
   WriteTextFileParams,
   WriteTextFileResult,
 } from "./acp-types"
+export type { AcpDiagnosticOptions } from "./acp-types"
+export type { DiagnosticInitializeInspection } from "./acp-initialize"
 export { bindExplicitSpawnEnv, foreignToolUpdate, parseAcpJson, parseInitializeResult, scrubSpawnEnv, stripLoaderEnv, toolBlocks } from "./acp-frames"
 
 const preparedSpawnEnvs = new WeakSet<NodeJS.ProcessEnv>()
@@ -129,7 +141,8 @@ export class Acp {
   private readonly fsCapabilities: { readonly readTextFile: boolean; readonly writeTextFile: boolean }
   private readonly planCapability: boolean
   private readonly subagentsCapability: boolean
-  private readonly toolCallFacts = new Map<string, Map<string, ToolCallFact>>()
+  private readonly toolCallFacts: ToolCallFactStore = new Map()
+  private readonly subagentNormalizer = createSubagentUpdateNormalizer()
   private readonly loadingSessions = new Map<string, number>()
   private readonly sessionCommands = new Map<string, ReadonlyArray<AvailableCommand>>()
   // Legacy `models`-sourced sessions route model writes through `session/set_model`
@@ -172,28 +185,33 @@ export class Acp {
   // The artifact the launch resolved and spawned — scope evidence for
   // catalog observation rows, set by the spawn caller (engine-launch).
   readonly acpBinaryProvenance: CatalogBinaryStamp | undefined
+  readonly acpLaunchedArgv: readonly string[]
 
   private constructor(
     proc: Subprocess<"pipe", "pipe", "pipe">,
-    options: AcpOptions,
+    options: AcpOptions | AcpDiagnosticOptions,
     private readonly owned: { ownership: ProcessOwnership; record: Promise<OwnedProcessRecord> },
   ) {
+    const diagnostic = options.mode === "diagnostic"
     this.proc = proc
-    this.autoApprove = options.autoApprove
-    this.events = options.events
+    this.autoApprove = diagnostic ? false : options.autoApprove
+    this.events = diagnostic ? undefined : options.events
     // REQ-NBR-03 / PROH-13: a client fs capability is advertised and handled
     // only when explicitly requested AND its callback is installed.
-    this.fsCapabilities = {
-      readTextFile:
-        options.clientCapabilities?.fs?.readTextFile === true && typeof options.events?.onReadTextFile === "function",
-      writeTextFile:
-        options.clientCapabilities?.fs?.writeTextFile === true && typeof options.events?.onWriteTextFile === "function",
-    }
+    this.fsCapabilities = diagnostic
+      ? { readTextFile: false, writeTextFile: false }
+      : {
+          readTextFile:
+            options.clientCapabilities?.fs?.readTextFile === true && typeof options.events?.onReadTextFile === "function",
+          writeTextFile:
+            options.clientCapabilities?.fs?.writeTextFile === true && typeof options.events?.onWriteTextFile === "function",
+        }
     this.planCapability =
-      options.clientCapabilities?.plan === true && typeof options.events?.onUpdate === "function"
+      !diagnostic && options.clientCapabilities?.plan === true && typeof options.events?.onUpdate === "function"
     this.subagentsCapability =
-      options.clientCapabilities?.subagents === true && typeof options.events?.onUpdate === "function"
+      !diagnostic && options.clientCapabilities?.subagents === true && typeof options.events?.onUpdate === "function"
     this.acpBinaryProvenance = options.acpBinaryProvenance
+    this.acpLaunchedArgv = Object.freeze([...options.argv])
     this.requestTimeoutMs = options.requestTimeoutMs ?? 600_000
     this.dialect = options.dialect
     void this.drain(proc.stdout)
@@ -205,7 +223,9 @@ export class Acp {
     })
   }
 
-  static async spawn(options: AcpOptions): Promise<Acp> {
+  static async spawn(options: AcpDiagnosticOptions): Promise<DiagnosticInitializeInspection>
+  static async spawn(options: AcpOptions): Promise<Acp>
+  static async spawn(options: AcpOptions | AcpDiagnosticOptions): Promise<Acp | DiagnosticInitializeInspection> {
     // MH-25: scrub known secrets once at the spawn boundary; prepared launch
     // envs skip ambient process.env re-merge so stripped vendor secrets stay stripped.
     const dialect = options.dialect
@@ -277,26 +297,18 @@ export class Acp {
     )
     const client = new Acp(proc, options, { ownership, record })
     try {
-      const dialectCaps = client.subagentsCapability ? dialect.clientCapabilities?.() : undefined
-      const initializeResult = await client.request("initialize", {
-        protocolVersion: 1,
-        clientCapabilities: {
-          fs: client.fsCapabilities,
-          terminal: false,
-          session: { configOptions: { boolean: {} } },
-          ...(client.planCapability ? { plan: {} } : {}),
-          ...(options.events?.onElicitation !== undefined ? { elicitation: { form: {} } } : {}),
-          ...(dialectCaps?.subagents === undefined ? {} : { subagents: dialectCaps.subagents }),
-          ...(dialectCaps?.meta === undefined ? {} : { _meta: dialectCaps.meta }),
-        },
-        clientInfo: { name: PACKAGE_NAME, version: PACKAGE_VERSION },
-      })
-      const initialized = parseInitializeResult(initializeResult)
-      const selected = initialized?.protocolVersion
-      if (selected !== undefined && Number.isSafeInteger(selected) && selected !== 1) {
-        throw new Error(`ACP initialize selected protocol ${selected}; this connection offered protocol 1`)
+      const initializeResult = await client.request("initialize", buildInitializeParams({
+        fs: client.fsCapabilities,
+        plan: client.planCapability,
+        subagents: client.subagentsCapability,
+        elicitation: options.mode !== "diagnostic" && options.events?.onElicitation !== undefined,
+        dialect,
+      }))
+      if (options.mode === "diagnostic") {
+        await client.close()
+        return createDiagnosticInitializeInspection(initializeResult)
       }
-      client.initializedResult = initialized
+      client.initializedResult = validateRuntimeInitializeResult(initializeResult)
     } catch (error) {
       await client.close()
       throw error
@@ -528,12 +540,14 @@ export class Acp {
       return true
     } finally {
       this.toolCallFacts.delete(sessionId)
+      this.subagentNormalizer.clearParent(sessionId)
       this.legacyModels.delete(sessionId)
     }
   }
 
   clearToolCallFacts(sessionId: string): void {
     this.toolCallFacts.delete(sessionId)
+    this.subagentNormalizer.clearParent(sessionId)
     this.legacyModels.delete(sessionId)
   }
 
@@ -568,7 +582,7 @@ export class Acp {
     } finally {
       signal?.removeEventListener("abort", onAbort)
       this.prompts.delete(sessionId)
-      this.toolCallFacts.delete(sessionId)
+      clearRootToolCallFacts(this.toolCallFacts, sessionId, this.events)
     }
   }
 
@@ -685,6 +699,7 @@ export class Acp {
     }
     this.failPending(this.exitError)
     this.toolCallFacts.clear()
+    this.subagentNormalizer.clearAll()
     this.legacyModels.clear()
   }
 
@@ -908,7 +923,8 @@ export class Acp {
       if (update.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string") {
         this.legacyModels.applyMode(sessionId, update.currentModeId)
       }
-      const updateMeta = this.dialect.updateMeta?.(update) ?? {}
+      const dialectMeta = this.dialect.updateMeta?.(update) ?? {}
+      const updateMeta = this.subagentNormalizer.normalize(sessionId, update, dialectMeta)
       const pending = this.prompts.get(sessionId)
       if (pending) {
         if (update.sessionUpdate === "agent_message_chunk" && typeof update.content?.text === "string" && update.content.text) {
@@ -923,44 +939,10 @@ export class Acp {
         update.toolCallId !== undefined &&
         !this.loadingSessions.has(sessionId)
       ) {
-        const status = update.status
-        if (status === "completed" || status === "failed" || status === "cancelled") {
-          const facts = this.toolCallFacts.get(sessionId)
-          if (facts !== undefined) {
-            facts.delete(update.toolCallId)
-            if (facts.size === 0) this.toolCallFacts.delete(sessionId)
-          }
-        } else {
-          const facts = this.toolCallFacts.get(sessionId) ?? new Map<string, ToolCallFact>()
-          if (!this.toolCallFacts.has(sessionId)) this.toolCallFacts.set(sessionId, facts)
-          const prior = facts.get(update.toolCallId)
-          if (prior === undefined && facts.size >= 512) {
-            const oldestKey = facts.keys().next().value
-            if (oldestKey !== undefined) facts.delete(oldestKey)
-          }
-          // Declared `SessionUpdate.content` is the message-chunk shape; the
-          // tool-call content array is read raw — array (incl. []) replaces,
-          // null replaces with null, anything else leaves the fact unchanged.
-          const rawContent: unknown = Reflect.get(update, "content")
-          const nonBlankStr = (value: unknown): string | undefined =>
-            typeof value === "string" && value.trim() !== "" ? value : undefined
-          const nextTitle = nonBlankStr(update.title)
-          const nextKind = nonBlankStr(update.kind)
-          const nextRawInput = update.rawInput !== undefined && update.rawInput !== null ? update.rawInput : undefined
-          const nextLocations = update.locations !== undefined && update.locations !== null ? update.locations : undefined
-          facts.set(update.toolCallId, {
-            ...(prior ?? {}),
-            ...(nextTitle === undefined ? {} : { title: nextTitle }),
-            ...(nextKind === undefined ? {} : { kind: nextKind }),
-            ...(nextRawInput === undefined ? {} : { rawInput: nextRawInput }),
-            ...(nextLocations === undefined ? {} : { locations: nextLocations }),
-            ...(Array.isArray(rawContent) || rawContent === null ? { content: rawContent } : {}),
-          })
-        }
+        observeToolCallFact(this.toolCallFacts, sessionId, update, updateMeta, this.events)
       }
       if (updateMeta.subagentCompleted !== undefined) {
-        if (!this.prompts.has(sessionId)) this.toolCallFacts.delete(sessionId)
-        if (updateMeta.subagentSessionId !== undefined) this.toolCallFacts.delete(updateMeta.subagentSessionId)
+        clearCompletedSubagentFacts(this.toolCallFacts, sessionId, updateMeta, this.events)
       }
       if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
         this.sessionCommands.set(sessionId, update.availableCommands)
@@ -983,8 +965,8 @@ export class Acp {
     // Extension methods become typed observations through the dialect; an
     // unrecognized method yields no observation. The raw passthrough stays
     // for diagnostics/fixtures only.
+    this.events?.onNotification?.(method, params)
     const observation = this.dialect.notification?.(method, params)
     if (observation !== undefined) this.events?.onObservation?.(observation)
-    this.events?.onNotification?.(method, params)
   }
 }

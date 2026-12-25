@@ -30,6 +30,7 @@ import {
   copyRegularFileNoFollow,
   readRegularFileNoFollow,
   resolveCrossOsEnv,
+  resolveGlobalOpenCodeConfigDir,
   resolveHome,
   resolveOsDirs,
   resolveSupportedTarget,
@@ -154,6 +155,85 @@ describe("cross-os-platform F2/F3: target path semantics, env keys, roots and ti
       home: "/Users/o",
       config: "/Users/o/.config/opencode",
       data: "/Users/o/.local/share/opencode",
+    })
+  }, 10_000)
+
+  test("resolveGlobalOpenCodeConfigDir prioritizes OPENCODE_CONFIG_DIR, then XDG primary, then existing win32 APPDATA/opencode fallback on a win32 host", () => {
+    expect(
+      resolveGlobalOpenCodeConfigDir(
+        ctxFor("darwin-arm64", { HOME: "/Users/o", XDG_CONFIG_HOME: "/xdg", OPENCODE_CONFIG_DIR: "/custom/oc" }),
+      ),
+    ).toBe("/custom/oc")
+    expect(
+      resolveGlobalOpenCodeConfigDir(
+        ctxFor("win32-x64", { USERPROFILE: "C:\\Users\\o", APPDATA: "C:\\Users\\o\\AppData\\Roaming", OPENCODE_CONFIG_DIR: "D:\\oc-cfg" }),
+      ),
+    ).toBe("D:\\oc-cfg")
+    expect(
+      resolveGlobalOpenCodeConfigDir(ctxFor("darwin-arm64", { HOME: "/Users/o", XDG_CONFIG_HOME: "/xdg" })),
+    ).toBe("/xdg/opencode")
+    expect(
+      resolveGlobalOpenCodeConfigDir(ctxFor("darwin-arm64", { HOME: "/Users/o" })),
+    ).toBe("/Users/o/.config/opencode")
+    if (process.platform !== "win32") {
+      expect(
+        resolveGlobalOpenCodeConfigDir(
+          ctxFor("win32-x64", { USERPROFILE: "C:\\Users\\o", APPDATA: "C:\\Users\\o\\AppData\\Roaming" }),
+        ),
+      ).toBe("C:\\Users\\o\\.config\\opencode")
+    }
+
+    const moduleUrl = new URL("../src/cross-os-platform.mjs", import.meta.url).href
+    const script = `
+import { mock } from "bun:test";
+import * as realFs from "node:fs";
+const existing = new Set();
+mock.module("node:fs", () => ({
+  ...realFs,
+  existsSync: (target) => existing.has(String(target)),
+}));
+Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+const { resolveGlobalOpenCodeConfigDir } = await import(${JSON.stringify(moduleUrl)});
+const env = { USERPROFILE: "C:\\\\Users\\\\o", APPDATA: "C:\\\\Users\\\\o\\\\AppData\\\\Roaming" };
+const xdgPrimary = "C:\\\\Users\\\\o\\\\.config\\\\opencode";
+const appDataAlt = "C:\\\\Users\\\\o\\\\AppData\\\\Roaming\\\\opencode";
+
+existing.clear();
+const bothAbsent = resolveGlobalOpenCodeConfigDir({ platform: "win32", arch: "x64", env, homedir: "C:\\\\Users\\\\o" });
+
+existing.clear();
+existing.add(appDataAlt);
+const fallbackWhenPrimaryAbsent = resolveGlobalOpenCodeConfigDir({ platform: "win32", arch: "x64", env, homedir: "C:\\\\Users\\\\o" });
+
+existing.clear();
+existing.add(xdgPrimary);
+existing.add(appDataAlt);
+const primaryWinsWhenPresent = resolveGlobalOpenCodeConfigDir({ platform: "win32", arch: "x64", env, homedir: "C:\\\\Users\\\\o" });
+
+const explicitWins = resolveGlobalOpenCodeConfigDir({
+  platform: "win32",
+  arch: "x64",
+  env: { ...env, OPENCODE_CONFIG_DIR: "E:\\\\explicit-oc" },
+  homedir: "C:\\\\Users\\\\o",
+});
+
+console.log(JSON.stringify({ bothAbsent, fallbackWhenPrimaryAbsent, primaryWinsWhenPresent, explicitWins }));
+`
+    const res = Bun.spawnSync(["bun", "--no-env-file", "-e", script])
+    expect(res.exitCode, res.stderr.toString()).toBe(0)
+    const observed = z
+      .object({
+        bothAbsent: z.string(),
+        fallbackWhenPrimaryAbsent: z.string(),
+        primaryWinsWhenPresent: z.string(),
+        explicitWins: z.string(),
+      })
+      .parse(JSON.parse(res.stdout.toString().trim().split("\n").pop() ?? ""))
+    expect(observed).toEqual({
+      bothAbsent: "C:\\Users\\o\\.config\\opencode",
+      fallbackWhenPrimaryAbsent: "C:\\Users\\o\\AppData\\Roaming\\opencode",
+      primaryWinsWhenPresent: "C:\\Users\\o\\.config\\opencode",
+      explicitWins: "E:\\explicit-oc",
     })
   }, 10_000)
 

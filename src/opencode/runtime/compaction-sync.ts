@@ -4,7 +4,7 @@ import { currentSettingsView, isOwnedTrajectoryBinding } from "../../core/native
 import { asPlainRecord, isPlainRecord } from "../../protocol/plain-record"
 import type { CanonicalHarnessSession, NativeDelegationDriver, OwnedTrajectoryBinding } from "../provider-types"
 import { cleanPersistedOwnedBinding, PENDING_SWITCH_PREFIX, readSessionBindingDocument } from "./binding-format"
-import { persistBinding, readSessionBinding } from "./binding-storage"
+import { persistBinding, readBindingKey, readSessionBinding, StorageDurabilityUncertainError } from "./binding-storage"
 import {
   awaitRaceTimeout,
   buildCompactionSyncedResult,
@@ -12,6 +12,7 @@ import {
   decodeCompactionSummary,
   isCompactionSettlementObserved,
 } from "./compaction-codec"
+import { createCompactionToolTracker, hasPositiveNativeCompactionCapability } from "./compaction-verdict"
 import { journal } from "./journal"
 import { accountKeyOf, mapGet, mapHas } from "./runtime-account-maps"
 import { normalizeSteerSelection } from "./session-ownership"
@@ -53,13 +54,7 @@ export const detectForeignCompactionCapability = (
 ): ForeignCompactionCapability => {
   const slotSession = slotForAccount(runtime, foreignSessionID, accountId, scoped)?.session
   const client: CompactCapableClient | undefined = slotSession?.client
-  const caps = asPlainRecord(slotSession?.capabilities?.initialized?.agentCapabilities)
-  const sessionCaps = caps !== undefined ? asPlainRecord(caps["sessionCapabilities"]) : undefined
-  const sessionObj = caps !== undefined ? asPlainRecord(caps["session"]) : undefined
-  const nativeAdvertised =
-    caps?.["compaction"] === true || isPlainRecord(caps?.["compaction"]) ||
-    sessionCaps?.["compaction"] === true || isPlainRecord(sessionCaps?.["compaction"]) ||
-    sessionObj?.["compaction"] === true || isPlainRecord(sessionObj?.["compaction"])
+  const nativeAdvertised = hasPositiveNativeCompactionCapability(slotSession?.capabilities?.initialized?.agentCapabilities)
   if (nativeAdvertised && typeof client?.compactSession === "function") return { kind: "acp-native" }
   if (mapHas(runtime.foreignCommands, foreignSessionID, accountId, scoped)) {
     const compact = (mapGet(runtime.foreignCommands, foreignSessionID, accountId, scoped) ?? []).find(
@@ -117,6 +112,7 @@ const dispatchAndAwaitCompaction = async (input: {
     if (activeId === undefined) { activeId = id; return true }
     return id === activeId
   }
+  const toolTracker = createCompactionToolTracker()
   const waiter: CompactionWaiter = {
     startedAt: Date.now(),
     onSummaryChunk: (update) => {
@@ -127,6 +123,9 @@ const dispatchAndAwaitCompaction = async (input: {
     onMessageChunk: (update, meta) => {
       if (meta.subagentParent !== undefined) return
       if (typeof update.content?.text === "string" && update.content.text !== "") agentChunks.push(update.content.text)
+    },
+    onToolUpdate: (update, meta) => {
+      toolTracker.onToolUpdate(update, meta)
     },
     onCompactionUpdate: (update) => {
       if (!matchId(update.compactionId)) return
@@ -255,6 +254,8 @@ const dispatchAndAwaitCompaction = async (input: {
     if (controller.signal.aborted) {
       return { ok: false, reason: timedOut ? "compaction-timeout" : "compaction-cancelled" }
     }
+    const toolVerdict = toolTracker.verdict()
+    if (!toolVerdict.ok) return { ok: false, reason: toolVerdict.reason }
     const slashFallback = capability.kind === "slash-command"
       ? (settledText !== undefined && settledText !== "" ? settledText : agentChunks.join(""))
       : ""
@@ -287,7 +288,12 @@ export const runSyncedCompaction = async (
 ): Promise<CompactionSyncResult> => {
   const runtime = driver === undefined ? undefined : runtimeForDriver(driver)
   if (runtime === undefined) return { kind: "fallback", reason: "no-runtime" }
-  const { read, key } = await readSessionBinding(runtime, input.sessionID)
+  let readResult: Awaited<ReturnType<typeof readSessionBinding>>
+  try { readResult = await readSessionBinding(runtime, input.sessionID) } catch (error) {
+    if (error instanceof StorageDurabilityUncertainError) return { kind: "fallback", reason: "storage-durability-uncertain" }
+    throw error
+  }
+  const { read, key } = readResult
   if (read.kind !== "ok") return { kind: "fallback", reason: `binding-${read.kind}` }
   if (!isOwnedTrajectoryBinding(read.binding) || read.binding.harness !== runtime.options.profile.id) {
     return { kind: "fallback", reason: "not-owned-trajectory" }
@@ -303,26 +309,18 @@ export const runSyncedCompaction = async (
   }
   const isBusy = () =>
     runtime.inFlight.has(input.sessionID) || runtime.settlingTurns.has(input.sessionID) || runtime.activeForeignTurns.hasFor(accountId, foreignSessionID)
-  // Claim the turn, settlement, foreign-turn and compaction slots in one
-  // synchronous step before the first await. A microtask gap here lets a
-  // concurrent admission observe `inFlight` empty while the compaction lock is
-  // already visible, so both writers interleave on one foreign session.
+  // Claim turn, settlement, foreign-turn, and compaction slots synchronously before the first await.
   if (isBusy() || runtime.compactionLocks.hasFor(accountId, foreignSessionID)) return { kind: "fallback", reason: "busy" }
   if (bound.phase !== "acknowledged") {
     return { kind: "fallback", reason: `binding-phase-${bound.phase}` }
   }
   let pendingSwitchRaw: unknown
   try {
-    pendingSwitchRaw = await runtime.options.storage.get(`${PENDING_SWITCH_PREFIX}${input.sessionID}`)
+    pendingSwitchRaw = await readBindingKey(runtime, `${PENDING_SWITCH_PREFIX}${input.sessionID}`)
   } catch (error) {
-    journal(runtime, {
-      event: "compaction-sync-fallback",
-      session: input.sessionID,
-      foreignSession: foreignSessionID,
-      reason: "pending-switch-read-failed",
-      message: error instanceof Error ? error.message : String(error),
-    })
-    return { kind: "fallback", reason: "pending-switch-read-failed" }
+    const reason = error instanceof StorageDurabilityUncertainError ? "storage-durability-uncertain" : "pending-switch-read-failed"
+    journal(runtime, { event: "compaction-sync-fallback", session: input.sessionID, foreignSession: foreignSessionID, reason, message: error instanceof Error ? error.message : String(error) })
+    return { kind: "fallback", reason }
   }
   if (pendingSwitchRaw !== undefined) {
     const pendingSwitch = readSessionBindingDocument(pendingSwitchRaw)

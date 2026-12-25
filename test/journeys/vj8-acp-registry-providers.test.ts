@@ -77,6 +77,7 @@ describe("VJ-8 ACP registry multi-harness vertical slice (devin, antigravity, cl
       const cwd = makeTempDir(`vj8-${harnessId}-`)
       const seenUpdates: Array<{ readonly sessionId: string; readonly update: SessionUpdate; readonly meta: UpdateMeta }> = []
       const seenObservations: WireObservation[] = []
+      const seenNotifications: Array<{ readonly method: string; readonly params: unknown }> = []
 
       // 1. Canonical opener spawning test/fake-acp.ts over real stdio JSON-RPC with each harness's explicit dialect.
       const prepareFakeAcp = (input: EngineLaunchInput): PreparedEngineLaunch => {
@@ -124,6 +125,9 @@ describe("VJ-8 ACP registry multi-harness vertical slice (devin, antigravity, cl
           },
           onObservation: (observation) => {
             seenObservations.push(observation)
+          },
+          onNotification: (method, params) => {
+            seenNotifications.push({ method, params })
           },
         },
       })
@@ -184,14 +188,17 @@ describe("VJ-8 ACP registry multi-harness vertical slice (devin, antigravity, cl
         } else if (harnessId === "github-copilot") {
           expect(resolvedToolRole).toBe("shell")
           expect(toolCallEntry.meta.toolName).toBe("bash")
-          expect(seenObservations).toContainEqual({
-            type: "copilotEvent",
-            event: {
-              eventType: "tool.execution_start",
-              sessionId: created.sessionId,
-              toolCallId: "call-fake-1",
-              toolName: "bash",
-            },
+          expect(seenObservations).toEqual([])
+          const copilotEvents = seenNotifications.flatMap((entry) => {
+            if (entry.method !== "github.com/copilot/sessionEvent" || !isRecord(entry.params)) return []
+            return [entry.params]
+          })
+          expect(
+            copilotEvents.find((params) => params.type === "tool.execution_start"),
+          ).toMatchObject({
+            type: "tool.execution_start",
+            sessionId: created.sessionId,
+            data: { toolCallId: "call-fake-1", toolName: "bash" },
           })
         }
 
@@ -242,18 +249,25 @@ describe("VJ-8 ACP registry multi-harness vertical slice (devin, antigravity, cl
                     entry.meta.toolName === "view",
                 ),
               ).toBe(true)
+              const copilotEvents = seenNotifications.flatMap((entry) => {
+                if (entry.method !== "github.com/copilot/sessionEvent" || !isRecord(entry.params)) return []
+                return [entry.params]
+              })
               expect(
-                seenObservations.some(
-                  (obs) => obs.type === "copilotEvent" && obs.event.eventType === "subagent.started" && obs.event.agentId === "sub-1",
+                copilotEvents.some(
+                  (params) =>
+                    params.type === "subagent.started" &&
+                    isRecord(params.data) &&
+                    params.data.agentId === "sub-1",
                 ),
               ).toBe(true)
               expect(
-                seenObservations.some(
-                  (obs) =>
-                    obs.type === "copilotEvent" &&
-                    obs.event.eventType === "subagent.completed" &&
-                    obs.event.agentId === "sub-1" &&
-                    obs.event.success === true,
+                copilotEvents.some(
+                  (params) =>
+                    params.type === "subagent.completed" &&
+                    isRecord(params.data) &&
+                    params.data.agentId === "sub-1" &&
+                    params.data.success === true,
                 ),
               ).toBe(true)
             }

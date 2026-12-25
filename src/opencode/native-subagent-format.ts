@@ -11,8 +11,10 @@ import {
   type DetachedSubagentWatcherFactory,
 } from "../core/detached-subagent-watcher"
 import type { CrossOsEnv } from "../cross-os-platform"
+import type { OwnerScope } from "../core/harness-bundle"
 import type { HarnessProfile } from "../harness-profile"
 import { standardDialect, type ForeignToolFacts, type WireDialect } from "../wire-dialect"
+import type { NativeLiveTurn } from "./native-fs"
 import type {
   ForeignSubagentReplayRegistry,
   ReplayProgressChannel,
@@ -25,7 +27,6 @@ import {
   subagentCardDescription,
 } from "./native-observation-format"
 import type { ForeignObservedChildBinding, SessionBinding } from "./provider-types"
-
 export type ForeignSubagentRecord = {
   readonly parentSessionID: string
   readonly foreignSessionId: string
@@ -85,13 +86,15 @@ export interface ForeignSubagentTrackerDeps {
   readonly bindingKey: (childID: string) => string
   readonly replay: ForeignSubagentReplayRegistry
   readonly env?: CrossOsEnv
+  readonly accountScope?: string
   readonly detachedChildWatcher?: DetachedSubagentWatcherFactory
   readonly detachedChildPollMs?: number
   readonly onRegisterChildSession?: (subagentSessionId: string, agentId: string) => void
   readonly onUnregisterChildSession?: (subagentSessionId: string) => void
   readonly onChildBackgrounded?: (childSessionID: string) => void
+  readonly resolveChildLiveTurn?: (input: { readonly childSessionID: string; readonly agentId: string; readonly launchId: string; readonly signal: AbortSignal }) => NativeLiveTurn | undefined
+  readonly resolveChildOwnerScope?: (input: { readonly agentId: string; readonly launchId: string; readonly toolCallId: string }) => OwnerScope | undefined
 }
-
 export const foreignChildDigest = (parentSessionID: string, foreignSessionID: string, toolCallId: string): string =>
   createHash("sha256").update(`${parentSessionID}\n${foreignSessionID}\n${toolCallId}`).digest("hex")
 export const foreignChildSessionID = (digest: string): string => `ses_fsub${digest.slice(0, 20)}`
@@ -123,7 +126,7 @@ export interface ForeignSubagentLifecycleOptions {
 
 export interface ForeignSubagentTracker {
   readonly observe: (observation: ForeignToolUpdate, meta: UpdateMeta) => void
-  readonly observeTool: (observation: ForeignToolUpdate) => boolean
+  readonly observeTool: (observation: ForeignToolUpdate, ownerScope?: OwnerScope) => boolean
   readonly observeLifecycleEvent?: (meta: UpdateMeta, options?: ForeignSubagentLifecycleOptions) => void
   readonly idleUpdate: (update: SessionUpdate, meta: UpdateMeta) => void
   readonly progress: (

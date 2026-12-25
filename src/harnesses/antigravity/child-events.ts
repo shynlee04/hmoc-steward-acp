@@ -29,6 +29,7 @@ export interface PendingChildTool {
   readonly wireToolCallId?: string
   readonly name: string
   readonly rawInput: Readonly<Record<string, DetachedJson>>
+  delivered?: boolean
 }
 
 const takePendingTool = (pendingTools: PendingChildTool[], step: Record<string, unknown>): PendingChildTool | undefined => {
@@ -118,7 +119,7 @@ export const processAntigravityTranscriptLine = (
       return
     }
     const tool = takePendingTool(child.pendingTools, step)
-    if (tool === undefined) return
+    if (tool === undefined || tool.delivered === true) return
     const status: DetachedSubagentToolStatus =
       stepStatus === "FAILED" || stepStatus === "ERROR"
         ? "failed"

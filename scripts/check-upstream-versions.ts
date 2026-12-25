@@ -2,14 +2,14 @@
 // scripts/check-upstream-versions.ts — Upstream release alignment checker.
 //
 // Compares pinned versions across package.json, optional scripts/development-baseline.json,
-// src/harness-profile.ts, and src/host-detect-fold.mjs against upstream releases
-// and classifies every delta strictly into:
+// vertical harness detect/profile declarations, and generated src/harness-descriptors.mjs
+// against upstream releases and classifies every delta strictly into:
 //   - "aligned"             (exit 0)
 //   - "informational-drift" (patch/minor within supported range or pin-held; exit 0)
 //   - "true-conflict"       (major bump, unsupported host range, or missing contract; exit 2)
 //
 // In public checkouts without scripts/development-baseline.json, pins fall back
-// to package.json, src/host-detect-fold.mjs, and tracked-upstream contracts.
+// to package.json, src/harness-descriptors.mjs, and tracked-upstream contracts.
 //
 // Usage:
 //   bun scripts/check-upstream-versions.ts [--json | --markdown] [--check-docs] [--baseline <file>] [--root <dir>]
@@ -281,7 +281,7 @@ function toPinHoldNote(hold: z.infer<typeof upstreamHoldSubsetSchema> | undefine
 }
 
 function readDeclaredAcpVersions(rootDir: string): Record<string, string> {
-  const relPath = "src/host-detect-fold.mjs"
+  const relPath = "src/harness-descriptors.mjs"
   const source = readContainedTextFileSync(rootDir, relPath)
   const blockMatch =
     /export\s+const\s+DECLARED_ACP_VERSIONS\s*=\s*(?:Object\.freeze\s*\(\s*)?\{([\s\S]*?)\}\s*\)?/.exec(source)
@@ -301,11 +301,11 @@ function readDeclaredAcpVersions(rootDir: string): Record<string, string> {
   return versions
 }
 
-function readMatch(source: string, pattern: RegExp, label: string): string {
+function readMatch(source: string, pattern: RegExp, label: string, relPath: string): string {
   const match = pattern.exec(source)
   const value = match?.[1]?.trim()
   if (value === undefined || value.length === 0) {
-    throw new Error(`unable to locate ${label} in src/harness-profile.ts`)
+    throw new Error(`unable to locate ${label} in ${relPath}`)
   }
   return value
 }
@@ -330,14 +330,33 @@ export function readRepoVersionPins(rootDir: string, baselinePath?: string): Rep
     baseline = baselineSubsetSchema.parse(baselineRaw)
   }
 
-  const profileSource = readContainedTextFileSync(rootDir, "src/harness-profile.ts")
-  const claudeAcp = readMatch(profileSource, /const\s+CLAUDE_ACP_VERSION\s*=\s*"([^"]+)"/, "CLAUDE_ACP_VERSION")
-  const cursorAcp = readMatch(profileSource, /const\s+CURSOR_ACP_VERSION\s*=\s*"([^"]+)"/, "CURSOR_ACP_VERSION")
-  const copilotCli = readMatch(profileSource, /const\s+COPILOT_CLI_VERSION\s*=\s*"([^"]+)"/, "COPILOT_CLI_VERSION")
+  const claudeDetectPath = "src/harnesses/claude-acp/detect.mjs"
+  const cursorDetectPath = "src/harnesses/cursor/detect.mjs"
+  const copilotDetectPath = "src/harnesses/github-copilot/detect.mjs"
+  const copilotProfilePath = "src/harnesses/github-copilot/profile.ts"
+  const claudeAcp = readMatch(
+    readContainedTextFileSync(rootDir, claudeDetectPath),
+    /const\s+CLAUDE_ACP_VERSION\s*=\s*"([^"]+)"/,
+    "CLAUDE_ACP_VERSION",
+    claudeDetectPath,
+  )
+  const cursorAcp = readMatch(
+    readContainedTextFileSync(rootDir, cursorDetectPath),
+    /const\s+CURSOR_ACP_VERSION\s*=\s*"([^"]+)"/,
+    "CURSOR_ACP_VERSION",
+    cursorDetectPath,
+  )
+  const copilotCli = readMatch(
+    readContainedTextFileSync(rootDir, copilotDetectPath),
+    /const\s+COPILOT_CLI_VERSION\s*=\s*"([^"]+)"/,
+    "COPILOT_CLI_VERSION",
+    copilotDetectPath,
+  )
   const copilotLanguageServer = readMatch(
-    profileSource,
+    readContainedTextFileSync(rootDir, copilotProfilePath),
     /const\s+COPILOT_LS_PACKAGE\s*=\s*"@github\/copilot-language-server@([^"]+)"/,
     "COPILOT_LS_PACKAGE",
+    copilotProfilePath,
   )
 
   const requirePin = (value: string | undefined, label: string): string => {
@@ -378,25 +397,25 @@ export function readRepoVersionPins(rootDir: string, baselinePath?: string): Rep
   if (declaredAcpVersions["claude-acp"] !== claudeAcp) {
     declaredMismatches.set(
       "claude-agent-acp",
-      `repo-pin-mismatch: harness-profile=${claudeAcp} vs host-detect-fold=${declaredAcpVersions["claude-acp"] ?? "missing"}`,
+      `repo-pin-mismatch: claude-acp/detect.mjs=${claudeAcp} vs harness-descriptors=${declaredAcpVersions["claude-acp"] ?? "missing"}`,
     )
   }
   if (declaredAcpVersions.cursor !== cursorAcp) {
     declaredMismatches.set(
       "cursor-acp-registry",
-      `repo-pin-mismatch: harness-profile=${cursorAcp} vs host-detect-fold=${declaredAcpVersions.cursor ?? "missing"}`,
+      `repo-pin-mismatch: cursor/detect.mjs=${cursorAcp} vs harness-descriptors=${declaredAcpVersions.cursor ?? "missing"}`,
     )
   }
   if (declaredAcpVersions["github-copilot"] !== copilotCli) {
     declaredMismatches.set(
       "github-copilot-cli",
-      `repo-pin-mismatch: harness-profile=${copilotCli} vs host-detect-fold=${declaredAcpVersions["github-copilot"] ?? "missing"}`,
+      `repo-pin-mismatch: github-copilot/detect.mjs=${copilotCli} vs harness-descriptors=${declaredAcpVersions["github-copilot"] ?? "missing"}`,
     )
   }
   if (baseline !== undefined && declaredAcpVersions.antigravity !== baseline.selectedAcp.version) {
     declaredMismatches.set(
       "antigravity-acp-registry",
-      `repo-pin-mismatch: development-baseline=${baseline.selectedAcp.version} vs host-detect-fold=${declaredAcpVersions.antigravity ?? "missing"}`,
+      `repo-pin-mismatch: development-baseline=${baseline.selectedAcp.version} vs harness-descriptors=${declaredAcpVersions.antigravity ?? "missing"}`,
     )
   }
   if (opentuiCore !== baselineOpentuiCore || opentuiCore !== opentuiSolid) {
@@ -677,8 +696,8 @@ export async function checkUpstreamVersions(
     ? "scripts/development-baseline.json + package.json"
     : "package.json devDependencies.@opencode/plugin"
   const antigravityAcpPinSource = pins.baselinePresent
-    ? "scripts/development-baseline.json + src/host-detect-fold.mjs"
-    : "src/host-detect-fold.mjs"
+    ? "scripts/development-baseline.json + src/harness-descriptors.mjs"
+    : "src/harness-descriptors.mjs"
 
   const opentuiPinHold: PinHoldNote = {
     heldTo: "opencode",
@@ -743,11 +762,11 @@ export async function checkUpstreamVersions(
     withManifestHold({ id: "devin-cli", label: "Devin CLI", sourceKind: "devin-changelog", sourceUrl: "https://docs.devin.ai/cli/changelog/stable.md", pinSource: pins.devinCli === null ? "tracked-upstream" : "scripts/development-baseline.json", pinnedVersion: pins.devinCli }),
     withManifestHold({ id: "antigravity-cli", label: "Antigravity CLI (google-antigravity/antigravity-cli)", sourceKind: "github-release", sourceUrl: "https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest", pinSource: pins.antigravityCli === null ? "tracked-upstream" : "scripts/development-baseline.json", pinnedVersion: pins.antigravityCli }),
     withManifestHold({ id: "antigravity-acp-registry", label: "acp-registry antigravity-acp", sourceKind: "acp-registry", sourceUrl: "https://raw.githubusercontent.com/agentclientprotocol/registry/main/antigravity-acp/agent.json", pinSource: antigravityAcpPinSource, pinnedVersion: pins.antigravityAcp }),
-    npmSpec("claude-agent-acp", "@agentclientprotocol/claude-agent-acp", "src/harness-profile.ts + src/host-detect-fold.mjs", pins.claudeAcp),
-    { ...npmSpec("cursor-grok-cli", "@xai-official/grok", "src/harness-profile.ts", null), label: "Grok Build CLI (@xai-official/grok)" },
-    withManifestHold({ id: "cursor-acp-registry", label: "acp-registry cursor", sourceKind: "acp-registry", sourceUrl: "https://raw.githubusercontent.com/agentclientprotocol/registry/main/cursor/agent.json", pinSource: "src/harness-profile.ts + src/host-detect-fold.mjs", pinnedVersion: pins.cursorAcp, versionScheme: "calver" }),
-    npmSpec("github-copilot-cli", "@github/copilot", "src/harness-profile.ts + src/host-detect-fold.mjs", pins.copilotCli),
-    npmSpec("github-copilot-language-server", "@github/copilot-language-server", "src/harness-profile.ts", pins.copilotLanguageServer),
+    npmSpec("claude-agent-acp", "@agentclientprotocol/claude-agent-acp", "src/harnesses/claude-acp/detect.mjs + src/harness-descriptors.mjs", pins.claudeAcp),
+    { ...npmSpec("cursor-grok-cli", "@xai-official/grok", "src/harnesses/cursor/profile.ts", null), label: "Grok Build CLI (@xai-official/grok)" },
+    withManifestHold({ id: "cursor-acp-registry", label: "acp-registry cursor", sourceKind: "acp-registry", sourceUrl: "https://raw.githubusercontent.com/agentclientprotocol/registry/main/cursor/agent.json", pinSource: "src/harnesses/cursor/detect.mjs + src/harness-descriptors.mjs", pinnedVersion: pins.cursorAcp, versionScheme: "calver" }),
+    npmSpec("github-copilot-cli", "@github/copilot", "src/harnesses/github-copilot/detect.mjs + src/harness-descriptors.mjs", pins.copilotCli),
+    npmSpec("github-copilot-language-server", "@github/copilot-language-server", "src/harnesses/github-copilot/profile.ts", pins.copilotLanguageServer),
   ]
 
   const seenTargetIds = new Set(specs.map((spec) => spec.id))

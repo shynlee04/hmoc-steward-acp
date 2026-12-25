@@ -1,11 +1,18 @@
 // Neutral engine-launch leaf: the one owner of Harness ACP engine spawning.
 // It imports no host plugin, delegation driver, or Harness profile module.
-import { existsSync, readFileSync } from "node:fs"
 import { Acp, bindExplicitSpawnEnv, markPreparedSpawnEnv, scrubSpawnEnv, stripLoaderEnv } from "./acp"
-import { asPlainRecord } from "./protocol/plain-record"
 import { stripIsolatedAccountEnv } from "./acp-frames"
 import type { CatalogBinaryStamp } from "./acp-session-core"
-import { catalogBinaryStampEqual } from "./acp-session-core"
+import type { InitializeResult } from "./acp-types"
+import {
+  evaluateTrustedQualification,
+  QUALIFICATION_DIGESTS,
+  type BundleQualificationVerifier,
+  type ClientFsAction,
+  type RouteQualificationContext,
+  type RouteQualificationEnv,
+  type RouteQualificationInput,
+} from "./core/qualification-receipt"
 import type { EngineSpawnInput } from "./engine-port"
 import {
   LaunchResolutionError,
@@ -33,12 +40,11 @@ import {
   resolveCrossOsEnv,
   verifyArtifactIdentity,
   verifyExecutableFile,
-  workspaceIdentity,
   type CrossOsEnv,
   type PlatformIo,
 } from "./cross-os-platform"
 import { stripEnvKeys } from "./launch-command-match"
-import type { WireDialect } from "./wire-dialect"
+import type { WireDialect } from "./wire-dialect-core"
 
 // The narrowed structural view the factory actually reads — a profile's
 // launch contract, wire dialect and install copy, never the
@@ -60,257 +66,13 @@ export interface EngineFsTakeoverEvidence {
   readonly evidence: string
 }
 
-export interface FsTakeoverProfileView {
-  readonly id: string
-  readonly launch?: {
-    readonly defaultCommand?: string
-    readonly acpVersion?: string
-    readonly acpPackage?: string
-  }
-  readonly clientFsTakeover?: {
-    readonly readTextFile: boolean
-    readonly writeTextFile: boolean
-    readonly evidence: string
-  }
-}
-
-interface ParsedFloorVersion {
-  readonly major: number
-  readonly minor: number
-  readonly patch: number
-  readonly prerelease: readonly string[] | null
-}
-
-const PRERELEASE_ID_RE = /^[0-9A-Za-z-]+$/
-const DIGITS_ONLY_RE = /^\d+$/
-const BUILD_META_SUFFIX_RE = /\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/
-const SEMVER_WITH_PRERELEASE_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/
-
-const parseSemverWithPrerelease = (raw: string): ParsedFloorVersion | undefined => {
-  const trimmed = raw.trim()
-  if (trimmed === "") return undefined
-  const withoutBuild = trimmed.replace(BUILD_META_SUFFIX_RE, "")
-  if (withoutBuild.includes("+")) return undefined
-  const match = SEMVER_WITH_PRERELEASE_RE.exec(withoutBuild)
-  if (match === null) return undefined
-  const major = Number(match[1])
-  const minor = Number(match[2])
-  const patch = Number(match[3])
-  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return undefined
-  let prerelease: readonly string[] | null = null
-  if (match[4] !== undefined) {
-    const parts = match[4].split(".")
-    if (parts.some((part) => part === "" || !PRERELEASE_ID_RE.test(part))) return undefined
-    prerelease = parts
-  }
-  return { major, minor, patch, prerelease }
-}
-
-const comparePrereleaseIdentifiers = (left: readonly string[], right: readonly string[]): number => {
-  const len = Math.min(left.length, right.length)
-  for (let i = 0; i < len; i += 1) {
-    const a = left[i]!
-    const b = right[i]!
-    if (a === b) continue
-    const aNum = DIGITS_ONLY_RE.test(a)
-    const bNum = DIGITS_ONLY_RE.test(b)
-    if (aNum && bNum) {
-      const aBig = BigInt(a)
-      const bBig = BigInt(b)
-      if (aBig !== bBig) return aBig > bBig ? 1 : -1
-      continue
-    }
-    if (aNum) return -1
-    if (bNum) return 1
-    return a > b ? 1 : -1
-  }
-  return left.length === right.length ? 0 : left.length > right.length ? 1 : -1
-}
-
-const compareParsedFloorVersion = (left: ParsedFloorVersion, right: ParsedFloorVersion): number => {
-  if (left.major !== right.major) return left.major - right.major
-  if (left.minor !== right.minor) return left.minor - right.minor
-  if (left.patch !== right.patch) return left.patch - right.patch
-  if (left.prerelease === null && right.prerelease === null) return 0
-  if (left.prerelease === null) return 1
-  if (right.prerelease === null) return -1
-  return comparePrereleaseIdentifiers(left.prerelease, right.prerelease)
-}
-
-const versionAtLeastFloor = (declared: string, floor: string | undefined): boolean => {
-  if (floor === undefined) return false
-  const actual = parseSemverWithPrerelease(declared)
-  const minimum = parseSemverWithPrerelease(floor)
-  if (actual === undefined || minimum === undefined) return false
-  return compareParsedFloorVersion(actual, minimum) >= 0
-}
-
-const normalizeManifestRelPath = (raw: string): string | undefined => {
-  const trimmed = raw.trim().replaceAll("\\", "/")
-  if (trimmed === "" || trimmed.startsWith("/") || /^[A-Za-z]:/.test(trimmed)) return undefined
-  const stripped = trimmed.replace(/^(?:\.\/)+/, "")
-  if (stripped === "") return undefined
-  const segments = stripped.split("/").filter((seg) => seg !== "" && seg !== ".")
-  if (segments.length === 0 || segments.some((seg) => seg === "..")) return undefined
-  return segments.join("/")
-}
-
-const readManifestJson = (manifestPath: string, io: PlatformIo | undefined): Record<string, unknown> | undefined => {
-  try {
-    let rawText: string
-    if (io !== undefined) {
-      if (io.readFile === undefined) return undefined
-      rawText = new TextDecoder().decode(io.readFile(manifestPath))
-    } else {
-      if (!existsSync(manifestPath)) return undefined
-      rawText = readFileSync(manifestPath, "utf8")
-    }
-    return asPlainRecord(JSON.parse(rawText))
-  } catch {
-    return undefined
-  }
-}
-
-const foldIdentityForPlatform = (value: string, platform: string): string => {
-  const norm = workspaceIdentity(value, platform)
-  return isWindowsPlatform(platform) ? norm.toLowerCase() : norm
-}
-
-// A direct local install qualifies only when its symlink-resolved realpath
-// lives inside the exact pinned package and that package's manifest names the
-// same package, carries a valid version (including prereleases strictly above
-// floor) at or above the floor, and points its bin entry at this very file.
-// Renamed wrappers, wrong-scope packages, below-floor prereleases, and path
-// traversal bin targets fail closed.
-const manifestBindsExecutable = (
-  resolvedExecutable: string,
-  expectedPackage: string,
-  floor: string,
-  ctx: CrossOsEnv,
-  io: PlatformIo | undefined,
-): boolean => {
-  const p = pathFor(ctx.platform)
-  const win = isWindowsPlatform(ctx.platform)
-  let dir = p.dirname(resolvedExecutable)
-  for (let depth = 0; depth < 16; depth += 1) {
-    const rawRel = p.relative(dir, resolvedExecutable).replaceAll("\\", "/")
-    const relative = normalizeManifestRelPath(rawRel)
-    if (relative !== undefined && !relative.split("/").includes("node_modules")) {
-      const manifest = readManifestJson(p.join(dir, "package.json"), io)
-      if (
-        manifest !== undefined &&
-        manifest["name"] === expectedPackage &&
-        typeof manifest["version"] === "string" &&
-        versionAtLeastFloor(manifest["version"], floor)
-      ) {
-        const bin = manifest["bin"]
-        const binTargets = typeof bin === "string"
-          ? [bin]
-          : bin !== null && typeof bin === "object" && !Array.isArray(bin)
-            ? Object.values(bin).filter((value): value is string => typeof value === "string")
-            : []
-        const relCmp = win ? relative.toLowerCase() : relative
-        const matched = binTargets.some((target) => {
-          const normalized = normalizeManifestRelPath(target)
-          if (normalized === undefined) return false
-          return (win ? normalized.toLowerCase() : normalized) === relCmp
-        })
-        if (matched) return true
-      }
-    }
-    const parent = p.dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  return false
-}
-
-// Genuine-proof gate for client-fs takeover: a frozen artifact identity or
-// a canonical-looking basename certifies nothing about which binary is
-// running. Certification requires a digest-verified managed source, an
-// exact pinned package spec at a valid version at or above the floor, or a
-// symlink-resolved realpath bound to that package's manifest bin + version.
-const hasGenuineFsBinaryProof = (
-  profile: FsTakeoverProfileView,
-  provenance: AcpBinaryProvenance,
-  resolvedExecutable: string,
-  ctx: CrossOsEnv,
-  io: PlatformIo | undefined,
-): boolean => {
-  const floor = profile.launch?.acpVersion
-  if (provenance.version !== null && !versionAtLeastFloor(provenance.version, floor)) return false
-  if (provenance.package !== undefined) {
-    const expectedPackage = profile.launch?.acpPackage
-    if (expectedPackage === undefined || floor === undefined) return false
-    const match = /^((?:@[^/@]+\/)?[^@/]+)@([^@/]+)$/.exec(provenance.package.trim())
-    return match !== null && match[1] === expectedPackage && versionAtLeastFloor(match[2] ?? "", floor)
-  }
-  if (provenance.source === "managed") return true
-  const expectedPackage = profile.launch?.acpPackage
-  if (expectedPackage === undefined || floor === undefined) return false
-  return manifestBindsExecutable(resolvedExecutable, expectedPackage, floor, ctx, io)
-}
-
-export const buildProductionFsTakeoverEvidence = (
-  profile: FsTakeoverProfileView,
-  provenance: AcpBinaryProvenance | undefined,
-  hostAdmitted: boolean,
-  osTarget?: ExecutableTarget & { readonly env?: NodeJS.ProcessEnv },
-): EngineFsTakeoverEvidence | undefined => {
-  const qualification = profile.clientFsTakeover
-  if (
-    qualification === undefined ||
-    !hostAdmitted ||
-    provenance === undefined ||
-    provenance.path === null ||
-    provenance.identity === undefined ||
-    provenance.packageRunnerFallback === true
-  ) {
-    return undefined
-  }
-  const ctx = resolveCrossOsEnv({
-    platform: osTarget?.platform,
-    arch: osTarget?.arch,
-    homedir: osTarget?.homedir,
-    ...(osTarget?.env === undefined ? {} : { env: osTarget.env }),
-  })
-  let resolvedExecutable: string
-  try {
-    resolvedExecutable = realPathOf(provenance.path, ctx, osTarget?.io)
-  } catch {
-    return undefined
-  }
-  if (
-    foldIdentityForPlatform(resolvedExecutable, ctx.platform) !==
-    foldIdentityForPlatform(provenance.identity.realpath, ctx.platform)
-  ) {
-    return undefined
-  }
-  if (!verifyExecutableFile(resolvedExecutable, ctx, osTarget?.io).ok) {
-    return undefined
-  }
-  if (!hasGenuineFsBinaryProof(profile, provenance, resolvedExecutable, ctx, osTarget?.io)) {
-    return undefined
-  }
-  return {
-    harness: profile.id,
-    acpBinary: {
-      path: resolvedExecutable,
-      version: provenance.version,
-      identity: provenance.identity,
-      ...(provenance.package === undefined ? {} : { package: provenance.package }),
-    },
-    readTextFile: qualification.readTextFile,
-    writeTextFile: qualification.writeTextFile,
-    evidence: qualification.evidence,
-  }
-}
-
 export interface PreparedForeignCoverageChannel {
   readonly id: string
   readonly actions: readonly string[]
   readonly evidence: string
   readonly askMediation?: "host-owned"
+  readonly denyInterception?: boolean
+  readonly denyActions?: readonly string[]
 }
 
 export interface PreparedForeignCoverage {
@@ -321,11 +83,15 @@ export interface PreparedForeignCoverage {
 // The same shape the driver's NativeSpawnEngine accepts
 // (native-delegation.ts): the shared engine-port spawn input plus a
 // verified frozen launch claim for bound-child engine reconnection and
-// optional evidenced client fs/* takeover inputs.
+// trusted bundle qualification verifier inputs.
 export interface EngineLaunchInput extends EngineSpawnInput {
   readonly launch?: Extract<LaunchOutcome, { readonly kind: "resolved" }>
   readonly hostPermissionAssertAvailable?: boolean
+  // Untrusted legacy caller assertion field — accepted structurally for
+  // negative forgery tests, never trusted to confer client-fs coverage.
   readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence
+  readonly qualificationVerifier?: BundleQualificationVerifier
+  readonly qualificationRoute?: RouteQualificationInput
   readonly requestTimeoutMs?: number
   readonly extraArgs?: readonly string[]
   readonly osTarget?: ExecutableTarget
@@ -336,6 +102,7 @@ export interface PreparedEngineLaunch {
   readonly acpBinaryProvenance: CatalogBinaryStamp & {
     readonly bundledCli?: readonly BundledCliIdentity[]
   }
+  readonly preparedArgv?: readonly string[]
   readonly clientCapabilities: {
     readonly fs: {
       readonly readTextFile: boolean
@@ -394,11 +161,49 @@ function rewordLaunchError(
   throw error
 }
 
+const computeMeasuredDependencyDigest = (
+  provenance: CatalogBinaryStamp,
+  route: RouteQualificationContext,
+  platform: string | undefined,
+): string | undefined => {
+  const deps = provenance.identity?.dependencies ?? []
+  try {
+    if (route.dependencyEntries !== undefined) {
+      if (deps.length > 0) {
+        const entryHashes = new Set(route.dependencyEntries.map(([, sha]) => sha))
+        if (deps.some((dep) => dep.sha256 === null || !entryHashes.has(dep.sha256))) return undefined
+      }
+      return QUALIFICATION_DIGESTS.dependency(route.dependencyEntries)
+    }
+    if (deps.length === 0) return QUALIFICATION_DIGESTS.dependency([])
+    const p = pathFor(platform)
+    const baseDir = p.dirname(provenance.identity?.realpath ?? provenance.path)
+    const derived: Array<readonly [string, string]> = []
+    for (const dep of deps) {
+      if (dep.realpath === null || dep.sha256 === null) return undefined
+      const rel = p.relative(baseDir, dep.realpath).replaceAll("\\", "/")
+      if (rel === "" || rel.startsWith("..") || rel.startsWith("/")) return undefined
+      derived.push([`dep/${rel}`, dep.sha256])
+    }
+    return QUALIFICATION_DIGESTS.dependency(derived)
+  } catch {
+    return undefined
+  }
+}
+
 function resolveEffectiveFsDecision(
   view: Pick<EngineLaunchView, "id">,
   provenance: CatalogBinaryStamp,
-  input: Pick<EngineLaunchInput, "events" | "hostPermissionAssertAvailable" | "fsTakeoverEvidence" | "clientCapabilities">,
-  platform?: string,
+  argv: readonly string[],
+  input: Pick<
+    EngineLaunchInput,
+    "events" | "hostPermissionAssertAvailable" | "qualificationVerifier" | "qualificationRoute" | "clientCapabilities"
+  >,
+  options?: {
+    readonly platform?: string
+    readonly packageRunnerFallback?: boolean
+    readonly initialized?: InitializeResult
+  },
 ): {
   readonly clientCapabilities: {
     readonly fs: {
@@ -410,47 +215,117 @@ function resolveEffectiveFsDecision(
   }
   readonly foreignCoverage: PreparedForeignCoverage
 } {
-  const evidence = input.fsTakeoverEvidence
   const hasHostAssert = input.hostPermissionAssertAvailable === true
-  const normalizePath = (value: string): string => {
-    const norm = workspaceIdentity(value, platform)
-    return isWindowsPlatform(platform) ? norm.toLowerCase() : norm
-  }
-  const stampMatches =
-    evidence !== undefined &&
-    evidence.harness === view.id &&
-    evidence.acpBinary.identity !== undefined &&
-    catalogBinaryStampEqual(evidence.acpBinary, provenance, normalizePath) &&
-    evidence.evidence.trim() !== ""
+  const resolvedBin = provenance.identity?.realpath
+  const route =
+    typeof input.qualificationRoute === "function"
+      ? resolvedBin === undefined
+        ? undefined
+        : input.qualificationRoute({ resolvedBin, argv, provenanceVersion: provenance.version })
+      : input.qualificationRoute
+  const protocolVersion = options?.initialized?.protocolVersion ?? route?.protocolVersion ?? 1
 
+  let askActions: readonly ClientFsAction[] = []
+  let denyActions: readonly ClientFsAction[] = []
+  let matchedEvidenceDigests: readonly string[] = []
+
+  if (
+    hasHostAssert &&
+    options?.packageRunnerFallback !== true &&
+    input.qualificationVerifier !== undefined &&
+    route !== undefined &&
+    provenance.identity !== undefined &&
+    resolvedBin !== undefined &&
+    protocolVersion === 1
+  ) {
+    const depDigest = computeMeasuredDependencyDigest(provenance, route, options?.platform)
+    let launchDigest: string | undefined
+    try {
+      const effectiveArgv = argv.length > 0 ? argv : (route.argv ?? [])
+      launchDigest = QUALIFICATION_DIGESTS.launch({
+        target: route.target,
+        variant: route.variant,
+        resolvedBin,
+        argv: effectiveArgv,
+        envPairs: route.envPairs ?? [],
+        mountArgs: route.mountArgs ?? [],
+      })
+    } catch {
+      launchDigest = undefined
+    }
+    if (depDigest !== undefined && launchDigest !== undefined) {
+      const liveHandshakeVer = options?.initialized?.agentInfo?.version?.trim()
+      const measuredVersion =
+        liveHandshakeVer !== undefined && liveHandshakeVer.length > 0
+          ? liveHandshakeVer
+          : (route.versionOverride ?? provenance.version)
+      const decision = evaluateTrustedQualification(input.qualificationVerifier, {
+        harnessId: view.id,
+        variant: route.variant,
+        version: measuredVersion,
+        executableSha256: provenance.identity.sha256,
+        dependencyDigest: depDigest,
+        target: route.target,
+        launchDigest,
+        accountScope: route.accountScope,
+        publisher: route.publisher,
+        hostVersion: route.hostVersion,
+        enforcementRevision: route.enforcementRevision,
+        protocolVersion,
+        dialectId: route.dialectId,
+        authContextDigest: route.authContextDigest,
+        policyDigest: route.policyDigest,
+        effectiveMode: route.effectiveMode,
+        now: route.now,
+      })
+      if (decision.status === "qualified") {
+        askActions = decision.askActions
+        denyActions = decision.denyActions
+        matchedEvidenceDigests = decision.matchedEvidenceDigests
+      }
+    }
+  }
+
+  const allMatched = new Set<ClientFsAction>([...askActions, ...denyActions])
   const requestedRead = input.clientCapabilities?.fs?.readTextFile !== false
   const requestedWrite = input.clientCapabilities?.fs?.writeTextFile !== false
-  const readTextFile =
-    stampMatches &&
+  const hasReadCallback = typeof input.events.onReadTextFile === "function"
+  const hasWriteCallback = typeof input.events.onWriteTextFile === "function"
+  const externalDirectoryBacked =
     hasHostAssert &&
     requestedRead &&
-    evidence.readTextFile === true &&
-    typeof input.events.onReadTextFile === "function"
+    requestedWrite &&
+    allMatched.has("external_directory") &&
+    hasReadCallback &&
+    hasWriteCallback
+  const readTextFile =
+    hasHostAssert &&
+    requestedRead &&
+    hasReadCallback &&
+    (allMatched.has("read") || externalDirectoryBacked)
   const writeTextFile =
-    stampMatches &&
     hasHostAssert &&
     requestedWrite &&
-    evidence.writeTextFile === true &&
-    typeof input.events.onWriteTextFile === "function"
+    hasWriteCallback &&
+    (allMatched.has("edit") || externalDirectoryBacked)
 
-  const actions: string[] = []
-  if (readTextFile) actions.push("read")
-  if (writeTextFile) actions.push("edit")
-  if (readTextFile || writeTextFile) actions.push("external_directory")
+  const filterBacked = (actions: readonly ClientFsAction[]): readonly ClientFsAction[] =>
+    actions.filter((action) =>
+      action === "read" ? readTextFile : action === "edit" ? writeTextFile : readTextFile && writeTextFile,
+    )
+  const effectiveAsk = filterBacked(askActions)
+  const effectiveDeny = filterBacked(denyActions)
 
   const channels: PreparedForeignCoverageChannel[] =
-    actions.length > 0 && evidence !== undefined
+    effectiveAsk.length > 0 || effectiveDeny.length > 0
       ? [
           {
             id: "client-fs",
-            actions: Object.freeze(actions),
-            evidence: evidence.evidence,
-            askMediation: "host-owned",
+            actions: Object.freeze(effectiveAsk.length > 0 ? [...effectiveAsk] : [...effectiveDeny]),
+            evidence: `trusted-qualification-receipt:${matchedEvidenceDigests.join(",")}`,
+            ...(effectiveAsk.length > 0 ? { askMediation: "host-owned" as const } : {}),
+            denyInterception: effectiveDeny.length > 0,
+            denyActions: Object.freeze([...effectiveDeny]),
           },
         ]
       : []
@@ -458,20 +333,17 @@ function resolveEffectiveFsDecision(
   const notes: string[] =
     channels.length > 0
       ? [
-          `${view.id}: client capabilities advertise fs:{readTextFile:${String(readTextFile)},writeTextFile:${String(writeTextFile)}} terminal:false under verified artifact ${provenance.path}`,
+          `${view.id}: client capabilities advertise fs:{readTextFile:${String(readTextFile)},writeTextFile:${String(writeTextFile)}} terminal:false under trusted qualification receipt for ${provenance.path}`,
         ]
       : [
-          `${view.id}: client capabilities advertise fs:false terminal:false — no evidenced client fs/terminal takeover applies to selected acpBinary ${provenance.path}; residual session/request_permission asks are agent-discretion and never a pre-action boundary`,
+          `${view.id}: client capabilities advertise fs:false terminal:false — no trusted qualification receipt covers selected acpBinary ${provenance.path}; residual session/request_permission asks are agent-discretion and never a pre-action boundary`,
         ]
 
   const plan = input.clientCapabilities?.plan === true && typeof input.events.onUpdate === "function"
   const subagents = input.clientCapabilities?.subagents === true && typeof input.events.onUpdate === "function"
   return {
     clientCapabilities: Object.freeze({
-      fs: Object.freeze({
-        readTextFile,
-        writeTextFile,
-      }),
+      fs: Object.freeze({ readTextFile, writeTextFile }),
       ...(plan ? { plan: true } : {}),
       ...(subagents ? { subagents: true } : {}),
     }),
@@ -482,10 +354,108 @@ function resolveEffectiveFsDecision(
   }
 }
 
+export const buildRouteQualificationContext = (input: {
+  readonly harnessId: string
+  readonly dialectId: string
+  readonly platform: string
+  readonly arch: string
+  readonly authEpoch: number
+  readonly accountId?: string
+  readonly effectiveMode: string | undefined
+  readonly orderedRules: readonly (readonly [string, string, "allow" | "deny" | "ask"])[]
+  readonly protectedPaths: readonly string[]
+  readonly independentChannels: readonly string[]
+  readonly env: RouteQualificationEnv
+  readonly resolvedBin: string
+  readonly argv?: readonly string[]
+  readonly versionOverride?: string
+  readonly fallbackVariant?: string
+}): RouteQualificationContext | undefined => {
+  if (input.effectiveMode === undefined || input.effectiveMode.trim() === "" || input.effectiveMode === "unknown") {
+    return undefined
+  }
+  const accountScope = input.env.accountScope?.(input.accountId) ?? (input.accountId ?? "default")
+  const auth = input.env.authContext?.({
+    ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
+    authEpoch: input.authEpoch,
+    resolvedBin: input.resolvedBin,
+    platform: input.platform,
+  })
+  const variant = auth?.variant ?? input.fallbackVariant ?? ""
+  if (variant.trim() === "") return undefined
+  try {
+    const authContextDigest = QUALIFICATION_DIGESTS.authContext({
+      harnessId: input.harnessId,
+      accountScope,
+      authEpoch: input.authEpoch,
+      storedVariant: auth?.storedVariant ?? null,
+      mountIdentity: auth?.mountIdentity ?? null,
+    })
+    const policyDigest = QUALIFICATION_DIGESTS.policy({
+      effectiveMode: input.effectiveMode,
+      orderedRules: input.orderedRules,
+      protectedPaths: input.protectedPaths,
+      channels: input.independentChannels,
+    })
+    return {
+      target: `${input.platform}-${input.arch}`,
+      variant,
+      accountScope,
+      publisher: input.env.publisher,
+      hostVersion: input.env.hostVersion,
+      enforcementRevision: input.env.enforcementRevision,
+      protocolVersion: 1,
+      dialectId: input.dialectId,
+      authContextDigest,
+      policyDigest,
+      effectiveMode: input.effectiveMode,
+      now: input.env.now?.() ?? new Date().toISOString(),
+      ...(input.argv === undefined ? {} : { argv: input.argv }),
+      ...(auth?.dependencyEntries === undefined ? {} : { dependencyEntries: auth.dependencyEntries }),
+      ...(auth?.envPairs === undefined ? {} : { envPairs: auth.envPairs }),
+      ...(auth?.mountArgs === undefined ? {} : { mountArgs: auth.mountArgs }),
+      ...(input.versionOverride !== undefined
+        ? { versionOverride: input.versionOverride }
+        : auth?.version !== undefined
+          ? { versionOverride: auth.version }
+          : {}),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+export const mergeIndependentForeignCoverage = (
+  base: { readonly channels: readonly PreparedForeignCoverageChannel[] } | undefined,
+  fsCoverage: PreparedForeignCoverage,
+): { readonly channels: readonly PreparedForeignCoverageChannel[]; readonly notes?: readonly string[] } => {
+  const independent = (base?.channels ?? []).filter((c) => c.id !== "client-fs")
+  return independent.length === 0
+    ? fsCoverage
+    : { channels: [...independent, ...fsCoverage.channels], notes: fsCoverage.notes }
+}
+
+export const advertisedFsExceedsCoverage = (
+  caps: { readonly fs?: { readonly readTextFile: boolean; readonly writeTextFile: boolean } } | undefined,
+  coverage: { readonly channels: readonly PreparedForeignCoverageChannel[] },
+): boolean => {
+  const fs = caps?.fs
+  if (fs === undefined || (!fs.readTextFile && !fs.writeTextFile)) return false
+  const channel = coverage.channels.find((c) => c.id === "client-fs")
+  if (channel === undefined) return true
+  const actions = new Set([...channel.actions, ...(channel.denyActions ?? [])])
+  return (
+    (fs.readTextFile && !actions.has("read") && !actions.has("external_directory")) ||
+    (fs.writeTextFile && !actions.has("edit") && !actions.has("external_directory"))
+  )
+}
+
 export const resolveLiveEngineFsCoverage = (
   view: Pick<EngineLaunchView, "id">,
   engine: {
     readonly acpBinaryProvenance?: CatalogBinaryStamp
+    readonly launchedArgv?: readonly string[]
+    readonly initialized?: InitializeResult
     readonly clientCapabilities?: {
       readonly fs: {
         readonly readTextFile: boolean
@@ -495,7 +465,11 @@ export const resolveLiveEngineFsCoverage = (
       readonly subagents?: boolean
     }
   },
-  input: Pick<EngineLaunchInput, "events" | "hostPermissionAssertAvailable" | "fsTakeoverEvidence">,
+  input: Pick<
+    EngineLaunchInput,
+    "events" | "hostPermissionAssertAvailable" | "fsTakeoverEvidence" | "qualificationVerifier" | "qualificationRoute"
+  >,
+  platform?: string,
 ): PreparedForeignCoverage => {
   if (engine.acpBinaryProvenance === undefined || engine.clientCapabilities === undefined) {
     return Object.freeze({
@@ -505,12 +479,22 @@ export const resolveLiveEngineFsCoverage = (
       ]),
     })
   }
-  return resolveEffectiveFsDecision(view, engine.acpBinaryProvenance, {
-    events: input.events,
-    hostPermissionAssertAvailable: input.hostPermissionAssertAvailable,
-    fsTakeoverEvidence: input.fsTakeoverEvidence,
-    clientCapabilities: engine.clientCapabilities,
-  }).foreignCoverage
+  return resolveEffectiveFsDecision(
+    view,
+    engine.acpBinaryProvenance,
+    engine.launchedArgv ?? [],
+    {
+      events: input.events,
+      hostPermissionAssertAvailable: input.hostPermissionAssertAvailable,
+      qualificationVerifier: input.qualificationVerifier,
+      qualificationRoute: input.qualificationRoute,
+      clientCapabilities: engine.clientCapabilities,
+    },
+    {
+      platform,
+      initialized: engine.initialized,
+    },
+  ).foreignCoverage
 }
 
 const pinnedArtifactLaunches = new WeakSet<object>()
@@ -786,10 +770,14 @@ export const prepareProfileEngine = (
         ...launch.argv,
         ...(input.extraArgs ?? []),
       ])
-      const decision = resolveEffectiveFsDecision(view, acpBinaryProvenance, input, launchCtx.platform)
+      const decision = resolveEffectiveFsDecision(view, acpBinaryProvenance, preparedArgv, input, {
+        platform: launchCtx.platform,
+        packageRunnerFallback: resolved.outcome.resolvedViaPackageRunner === true,
+      })
 
       return Object.freeze({
         acpBinaryProvenance,
+        preparedArgv,
         clientCapabilities: decision.clientCapabilities,
         foreignCoverage: decision.foreignCoverage,
         resolvedLaunch: launch,

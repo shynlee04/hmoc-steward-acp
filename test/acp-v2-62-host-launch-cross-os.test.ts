@@ -6,11 +6,14 @@ import type { LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/
 import { buildRedactedDiagnosticsReport, formatRedactedDiagnosticsMarkdown } from "../src/core/conflict-diagnostics.mjs"
 import { computeBytesSha256, readArtifactIdentity, realPathOf, resolveCrossOsEnv } from "../src/cross-os-platform"
 import { classifyHostOpenCodePosture, nextSafeCommandFor } from "../src/delegation/doctor-report"
+import { registerHarnessDelegation } from "../src/delegation/native-registration"
 import { registerOnboardingSurfaces } from "../src/delegation/onboarding-surfaces"
 import { setupDelegation } from "../src/delegation/server"
-import { buildProductionFsTakeoverEvidence, prepareProfileEngine, type FsTakeoverProfileView } from "../src/engine-launch"
+import { prepareProfileEngine } from "../src/engine-launch"
+import { qualificationVerifierFor } from "../src/harnesses/registry"
+import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { antigravityProfile } from "../src/harness-antigravity"
-import { claudeAcpProfile, githubCopilotProfile, RUNTIME_PROFILES } from "../src/harness-profile"
+import { claudeAcpProfile, githubCopilotProfile, RUNTIME_PROFILES, type HarnessProfile } from "../src/harness-profile"
 import { classifyOpenCodeHostVersion, formatMissingHarnessHint, verdictOf } from "../src/host-detect-fold.mjs"
 import { resolveAcpBinary, type AcpBinaryProvenance } from "../src/launch-resolution"
 import { createOAuthIntegrationController } from "../src/opencode/oauth-integration"
@@ -48,10 +51,24 @@ afterEach(async () => {
   cleanupTrackedDirs(trackedDirs)
 })
 
-const COPILOT_FS_VIEW: FsTakeoverProfileView = {
-  id: "github-copilot",
-  launch: { defaultCommand: "copilot", acpVersion: "1.0.129", acpPackage: "@github/copilot" },
-  clientFsTakeover: { readTextFile: true, writeTextFile: true, evidence: "test copilot client-fs" },
+const SYNTHETIC_FS_PROFILE: HarnessProfile = {
+  ...claudeAcpProfile,
+  id: "synthetic-fs",
+  provider: "synthetic-fs",
+  historicalProviders: [],
+  internalAgent: "synthetic-fs-delegate",
+  options: { bin: "synthetic_fs_bin" },
+  launch: {
+    ...claudeAcpProfile.launch,
+    envOverride: "SYNTHETIC_FS_BIN",
+    envOverrideAliases: [],
+    acpVersion: "0.118.1",
+    acpPackage: "@synthetic/fs-acp",
+    defaultCommand: "synthetic-fs-acp",
+    fallbackCommands: ["npx"],
+    argv: (bin) => [bin],
+  },
+  observation: { tool: "synthetic-fs-observation", metaKey: "synthetic-fs", permissionPrefix: "synthetic-fs-" },
 }
 
 const makeDirectDoctorDeps = (input: {
@@ -188,22 +205,21 @@ describe("ACP-V2-62 Pass 1 C: host version classification, Windows/WSL client-fs
     expect(isPlainRecord(crashParsed) && isPlainRecord(crashParsed["opencode"]) && crashParsed["opencode"]["verdict"] === "mismatch").toBe(true)
   }, INSTALLER_TIMEOUT_MS)
 
-  test("Issue 3a: realistic Windows junctions, PATHEXT, opaque .cmd/.exe shims (no trust from adjacent package), pinned package proof, and WSL /mnt/c with prepareProfileEngine + buildProductionFsTakeoverEvidence", () => {
+  test("Issue 3a: realistic Windows junctions, PATHEXT, opaque .cmd/.exe shims, pinned package proof, and WSL /mnt/c with prepareProfileEngine + trusted QualificationReceipt", () => {
     const cmdExe = "C:\\Windows\\System32\\cmd.exe"
     const handlers = {
       onReadTextFile: async () => ({ content: "ok" }),
       onWriteTextFile: async () => ({}),
     }
 
-    // 1. Realistic Windows directory junction -> runnable .exe (MZ) inside qualified package
-    const scoopExeLink = "C:\\Users\\u\\scoop\\apps\\claude-agent-acp\\current\\bin\\claude-agent-acp.exe"
-    const scoopExeReal = "C:\\Users\\u\\scoop\\apps\\claude-agent-acp\\0.119.0-beta.2\\bin\\claude-agent-acp.exe"
-    const scoopExePkg = "C:\\Users\\u\\scoop\\apps\\claude-agent-acp\\0.119.0-beta.2\\package.json"
-    const winExeIo = makeVirtualFsIo({
+    // 1. Production claude-acp carries zero receipts even on Scoop junction .exe; synthetic trusted receipt passes.
+    const claudeScoopReal = "C:\\Users\\u\\scoop\\apps\\claude-agent-acp\\0.119.0-beta.2\\bin\\claude-agent-acp.exe"
+    const claudeScoopPkg = "C:\\Users\\u\\scoop\\apps\\claude-agent-acp\\0.119.0-beta.2\\package.json"
+    const claudeWinIo = makeVirtualFsIo({
       files: {
         [cmdExe]: MZ_PE_BYTES,
-        [scoopExeReal]: MZ_PE_BYTES,
-        [scoopExePkg]: JSON.stringify({
+        [claudeScoopReal]: MZ_PE_BYTES,
+        [claudeScoopPkg]: JSON.stringify({
           name: "@agentclientprotocol/claude-agent-acp",
           version: "0.119.0-beta.2",
           bin: { "claude-agent-acp": "bin/claude-agent-acp.exe" },
@@ -214,24 +230,71 @@ describe("ACP-V2-62 Pass 1 C: host version classification, Windows/WSL client-fs
       },
       caseInsensitive: true,
     })
-    const winExeEnv = {
+    const claudeWinEnv = {
       PATH: "C:\\Users\\u\\scoop\\apps\\claude-agent-acp\\current\\bin",
       PATHEXT: ".COM;.EXE;.BAT;.CMD",
       ComSpec: cmdExe,
       USERPROFILE: "C:\\Users\\u",
     }
-    const winExeTarget = { platform: "win32", arch: "x64", homedir: "C:\\Users\\u", env: winExeEnv, io: winExeIo }
-    const winExeProv = resolveAcpBinary(claudeAcpProfile.launch, {}, "C:\\Users\\u\\repo", winExeEnv, undefined, winExeTarget)
-    expect(winExeProv.path).toBe(scoopExeReal)
-    expect(winExeProv.version).toBe("0.119.0-beta.2")
-    const winExeEv = buildProductionFsTakeoverEvidence(claudeAcpProfile, winExeProv, true, winExeTarget)
-    expect(winExeEv).toBeDefined()
-    expect(winExeEv?.acpBinary.path).toBe(scoopExeReal)
-    const prepWinExe = prepareProfileEngine(claudeAcpProfile, undefined, winExeEnv)({
+    const claudeWinTarget = { platform: "win32", arch: "x64", homedir: "C:\\Users\\u", env: claudeWinEnv, io: claudeWinIo }
+    expect(qualificationVerifierFor(claudeAcpProfile.id)?.receiptCount).toBe(0)
+    const prepClaudeWin = prepareProfileEngine(claudeAcpProfile, undefined, claudeWinEnv)({
       cwd: "C:\\Users\\u\\repo",
       events: handlers,
       hostPermissionAssertAvailable: true,
-      fsTakeoverEvidence: winExeEv,
+      qualificationVerifier: qualificationVerifierFor(claudeAcpProfile.id),
+      osTarget: claudeWinTarget,
+    })
+    expect(prepClaudeWin.clientCapabilities.fs).toEqual({ readTextFile: false, writeTextFile: false })
+    expect(prepClaudeWin.foreignCoverage.channels).toEqual([])
+
+    const scoopExeReal = "C:\\Users\\u\\scoop\\apps\\synthetic-fs-acp\\0.119.0-beta.2\\bin\\synthetic-fs-acp.exe"
+    const scoopExePkg = "C:\\Users\\u\\scoop\\apps\\synthetic-fs-acp\\0.119.0-beta.2\\package.json"
+    const winExeIo = makeVirtualFsIo({
+      files: {
+        [cmdExe]: MZ_PE_BYTES,
+        [scoopExeReal]: MZ_PE_BYTES,
+        [scoopExePkg]: JSON.stringify({
+          name: "@synthetic/fs-acp",
+          version: "0.119.0-beta.2",
+          bin: { "synthetic-fs-acp": "bin/synthetic-fs-acp.exe" },
+        }),
+      },
+      junctions: {
+        "C:\\Users\\u\\scoop\\apps\\synthetic-fs-acp\\current": "C:\\Users\\u\\scoop\\apps\\synthetic-fs-acp\\0.119.0-beta.2",
+      },
+      caseInsensitive: true,
+    })
+    const winExeEnv = {
+      PATH: "C:\\Users\\u\\scoop\\apps\\synthetic-fs-acp\\current\\bin",
+      PATHEXT: ".COM;.EXE;.BAT;.CMD",
+      ComSpec: cmdExe,
+      USERPROFILE: "C:\\Users\\u",
+    }
+    const winExeTarget = { platform: "win32", arch: "x64", homedir: "C:\\Users\\u", env: winExeEnv, io: winExeIo }
+    const winExeProv = resolveAcpBinary(SYNTHETIC_FS_PROFILE.launch, {}, "C:\\Users\\u\\repo", winExeEnv, undefined, winExeTarget)
+    expect(winExeProv.path).toBe(scoopExeReal)
+    expect(winExeProv.version).toBe("0.119.0-beta.2")
+    const winExeTrusted = buildSyntheticTrustedQualification({
+      harnessId: SYNTHETIC_FS_PROFILE.id,
+      dialectId: SYNTHETIC_FS_PROFILE.dialect.id,
+      version: "0.119.0-beta.2",
+      executableSha256: winExeProv.identity!.sha256,
+      resolvedBin: scoopExeReal,
+      argv: [scoopExeReal],
+      cwd: "C:\\Users\\u\\repo",
+      platform: "win32",
+      arch: "x64",
+      effectiveMode: "default",
+      rules: [],
+      actions: [["read", "ask"], ["read", "deny"], ["edit", "ask"], ["edit", "deny"]],
+    })
+    const prepWinExe = prepareProfileEngine(SYNTHETIC_FS_PROFILE, undefined, winExeEnv)({
+      cwd: "C:\\Users\\u\\repo",
+      events: handlers,
+      hostPermissionAssertAvailable: true,
+      qualificationVerifier: winExeTrusted.verifier,
+      qualificationRoute: winExeTrusted.routeContext,
       osTarget: winExeTarget,
     })
     expect(prepWinExe.commandProcessor).toBeUndefined()
@@ -263,32 +326,36 @@ describe("ACP-V2-62 Pass 1 C: host version classification, Windows/WSL client-fs
       USERPROFILE: "C:\\Users\\u",
     }
     const winCmdTarget = { platform: "win32", arch: "arm64", homedir: "C:\\Users\\u", env: winCmdEnv, io: winCmdIo }
-    const winCmdProv: AcpBinaryProvenance = {
-      path: "C:\\Users\\u\\scoop\\apps\\copilot\\current\\bin\\copilot.cmd",
+    const winCmdProfile = { ...githubCopilotProfile, launch: { ...githubCopilotProfile.launch, acpPackage: "@github/copilot" } }
+    const winCmdIdentity = readArtifactIdentity("C:\\Users\\u\\scoop\\apps\\copilot\\current\\bin\\copilot.cmd", [], winCmdIo)
+    const winCmdTrusted = buildSyntheticTrustedQualification({
+      harnessId: winCmdProfile.id,
+      dialectId: winCmdProfile.dialect.id,
       version: "1.0.130-beta.1",
-      source: "path",
-      identity: readArtifactIdentity("C:\\Users\\u\\scoop\\apps\\copilot\\current\\bin\\copilot.cmd", [], winCmdIo),
-    }
-    const winCmdEv = buildProductionFsTakeoverEvidence(COPILOT_FS_VIEW, winCmdProv, true, winCmdTarget)
-    expect(winCmdEv?.acpBinary.path).toBe(scoopCmdReal)
-    const prepWinCmd = prepareProfileEngine(
-      { ...githubCopilotProfile, launch: { ...githubCopilotProfile.launch, acpPackage: "@github/copilot" } },
-      undefined,
-      winCmdEnv,
-    )({
+      executableSha256: winCmdIdentity.sha256,
+      resolvedBin: scoopCmdReal,
+      argv: winCmdProfile.launch.argv(scoopCmdReal, scoopCmdReal, "win32"),
+      cwd: "C:\\Users\\u\\repo",
+      platform: "win32",
+      arch: "arm64",
+      effectiveMode: "default",
+      rules: [],
+      actions: [["read", "deny"], ["edit", "deny"]],
+    })
+    const prepWinCmd = prepareProfileEngine(winCmdProfile, undefined, winCmdEnv)({
       cwd: "C:\\Users\\u\\repo",
       events: handlers,
       hostPermissionAssertAvailable: true,
-      fsTakeoverEvidence: winCmdEv,
+      qualificationVerifier: winCmdTrusted.verifier,
+      qualificationRoute: winCmdTrusted.routeContext,
       osTarget: winCmdTarget,
     })
     expect(prepWinCmd.commandProcessor).toBe(cmdExe)
     expect(prepWinCmd.clientCapabilities.fs).toEqual({ readTextFile: true, writeTextFile: true })
 
-    // Custom PATHEXT omitting .CMD fails closed in both evidence and prepareProfileEngine
+    // Custom PATHEXT omitting .CMD fails closed in prepareProfileEngine
     const noCmdEnv = { ...winCmdEnv, PATHEXT: ".EXE" }
     const noCmdTarget = { ...winCmdTarget, env: noCmdEnv }
-    expect(buildProductionFsTakeoverEvidence(COPILOT_FS_VIEW, winCmdProv, true, noCmdTarget)).toBeUndefined()
     expect(() =>
       prepareProfileEngine(githubCopilotProfile, undefined, noCmdEnv)({
         cwd: "C:\\Users\\u\\repo",
@@ -297,18 +364,18 @@ describe("ACP-V2-62 Pass 1 C: host version classification, Windows/WSL client-fs
       }),
     ).toThrow()
 
-    // 3. Fake Windows .cmd -> .js symlink fails closed under default PATHEXT in both evidence and prepareProfileEngine
-    const fakeWinLink = "C:\\Users\\u\\AppData\\Local\\Volta\\bin\\claude-agent-acp.cmd"
-    const fakeWinRealJs = "C:\\Users\\u\\AppData\\Local\\Volta\\tools\\image\\packages\\@agentclientprotocol\\claude-agent-acp\\dist\\index.js"
-    const fakeWinPkg = "C:\\Users\\u\\AppData\\Local\\Volta\\tools\\image\\packages\\@agentclientprotocol\\claude-agent-acp\\package.json"
+    // 3. Fake Windows .cmd -> .js symlink fails closed under default PATHEXT
+    const fakeWinLink = "C:\\Users\\u\\AppData\\Local\\Volta\\bin\\synthetic-fs-acp.cmd"
+    const fakeWinRealJs = "C:\\Users\\u\\AppData\\Local\\Volta\\tools\\image\\packages\\@synthetic\\fs-acp\\dist\\index.js"
+    const fakeWinPkg = "C:\\Users\\u\\AppData\\Local\\Volta\\tools\\image\\packages\\@synthetic\\fs-acp\\package.json"
     const fakeWinIo = makeVirtualFsIo({
       files: {
         [cmdExe]: MZ_PE_BYTES,
         [fakeWinRealJs]: "#!/usr/bin/env node\nconsole.log('ok')\n",
         [fakeWinPkg]: JSON.stringify({
-          name: "@agentclientprotocol/claude-agent-acp",
+          name: "@synthetic/fs-acp",
           version: "0.119.0",
-          bin: { "claude-agent-acp": "dist/index.js" },
+          bin: { "synthetic-fs-acp": "dist/index.js" },
         }),
       },
       symlinks: { [fakeWinLink]: fakeWinRealJs },
@@ -316,34 +383,32 @@ describe("ACP-V2-62 Pass 1 C: host version classification, Windows/WSL client-fs
     })
     const fakeWinEnv = { PATH: "C:\\Users\\u\\AppData\\Local\\Volta\\bin", PATHEXT: ".COM;.EXE;.BAT;.CMD", ComSpec: cmdExe, USERPROFILE: "C:\\Users\\u" }
     const fakeWinTarget = { platform: "win32", arch: "x64", homedir: "C:\\Users\\u", env: fakeWinEnv, io: fakeWinIo }
-    const fakeWinProv = resolveAcpBinary(claudeAcpProfile.launch, {}, "C:\\Users\\u\\repo", fakeWinEnv, undefined, fakeWinTarget)
-    expect(buildProductionFsTakeoverEvidence(claudeAcpProfile, fakeWinProv, true, fakeWinTarget)).toBeUndefined()
     expect(() =>
-      prepareProfileEngine(claudeAcpProfile, undefined, fakeWinEnv)({
+      prepareProfileEngine(SYNTHETIC_FS_PROFILE, undefined, fakeWinEnv)({
         cwd: "C:\\Users\\u\\repo",
         events: handlers,
         osTarget: fakeWinTarget,
       }),
     ).toThrow(/not a regular executable|non-executable|PATHEXT/i)
 
-    // 4. Realistic opaque npm .cmd shim, Volta .exe shim, and unbound wrapper beside package.json ALL fail closed (no trust from adjacent package alone)
-    const npmShimCmd = "C:\\Users\\u\\AppData\\Roaming\\npm\\claude-agent-acp.cmd"
-    const adjacentPkgJson = "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@agentclientprotocol\\claude-agent-acp\\package.json"
-    const adjacentDistJs = "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@agentclientprotocol\\claude-agent-acp\\dist\\index.js"
-    const voltaShimExe = "C:\\Users\\u\\AppData\\Local\\Volta\\bin\\claude-agent-acp.exe"
-    const voltaAdjPkg = "C:\\Users\\u\\AppData\\Local\\Volta\\tools\\image\\packages\\@agentclientprotocol\\claude-agent-acp\\package.json"
-    const sideWrapperCmd = "C:\\Users\\u\\pkg\\claude-agent-acp.cmd"
+    // 4. Realistic opaque npm .cmd shim, Volta .exe shim, and unbound wrapper beside package.json ALL fail closed without a matching receipt
+    const npmShimCmd = "C:\\Users\\u\\AppData\\Roaming\\npm\\synthetic-fs-acp.cmd"
+    const adjacentPkgJson = "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@synthetic\\fs-acp\\package.json"
+    const adjacentDistJs = "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@synthetic\\fs-acp\\dist\\index.js"
+    const voltaShimExe = "C:\\Users\\u\\AppData\\Local\\Volta\\bin\\synthetic-fs-acp.exe"
+    const voltaAdjPkg = "C:\\Users\\u\\AppData\\Local\\Volta\\tools\\image\\packages\\@synthetic\\fs-acp\\package.json"
+    const sideWrapperCmd = "C:\\Users\\u\\pkg\\synthetic-fs-acp.cmd"
     const sidePkgJson = "C:\\Users\\u\\pkg\\package.json"
     const shimIo = makeVirtualFsIo({
       files: {
         [cmdExe]: MZ_PE_BYTES,
-        [npmShimCmd]: '@echo off\r\nnode "%~dp0\\node_modules\\@agentclientprotocol\\claude-agent-acp\\dist\\index.js" %*\r\n',
+        [npmShimCmd]: '@echo off\r\nnode "%~dp0\\node_modules\\@synthetic\\fs-acp\\dist\\index.js" %*\r\n',
         [adjacentDistJs]: "#!/usr/bin/env node\n",
-        [adjacentPkgJson]: JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: "0.119.0", bin: { "claude-agent-acp": "dist/index.js" } }),
+        [adjacentPkgJson]: JSON.stringify({ name: "@synthetic/fs-acp", version: "0.119.0", bin: { "synthetic-fs-acp": "dist/index.js" } }),
         [voltaShimExe]: MZ_PE_BYTES,
-        [voltaAdjPkg]: JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: "0.119.0", bin: { "claude-agent-acp": "dist/index.js" } }),
+        [voltaAdjPkg]: JSON.stringify({ name: "@synthetic/fs-acp", version: "0.119.0", bin: { "synthetic-fs-acp": "dist/index.js" } }),
         [sideWrapperCmd]: "@echo off\r\necho spoof\r\n",
-        [sidePkgJson]: JSON.stringify({ name: "@agentclientprotocol/claude-agent-acp", version: "0.119.0", bin: { "claude-agent-acp": "dist/index.js" } }),
+        [sidePkgJson]: JSON.stringify({ name: "@synthetic/fs-acp", version: "0.119.0", bin: { "synthetic-fs-acp": "dist/index.js" } }),
       },
       caseInsensitive: true,
     })
@@ -354,15 +419,14 @@ describe("ACP-V2-62 Pass 1 C: host version classification, Windows/WSL client-fs
     ]) {
       const env = { PATH: item.pathDir, PATHEXT: ".COM;.EXE;.BAT;.CMD", ComSpec: cmdExe, USERPROFILE: "C:\\Users\\u" }
       const target = { platform: "win32", arch: "x64", homedir: "C:\\Users\\u", env, io: shimIo }
-      const prov = resolveAcpBinary(claudeAcpProfile.launch, {}, "C:\\Users\\u\\repo", env, undefined, target)
+      const prov = resolveAcpBinary(SYNTHETIC_FS_PROFILE.launch, {}, "C:\\Users\\u\\repo", env, undefined, target)
       expect(prov.path, item.label).toBe(item.expectedBin)
-      const ev = buildProductionFsTakeoverEvidence(claudeAcpProfile, prov, true, target)
-      expect(ev, item.label).toBeUndefined()
-      const prep = prepareProfileEngine(claudeAcpProfile, undefined, env)({
+      const prep = prepareProfileEngine(SYNTHETIC_FS_PROFILE, undefined, env)({
         cwd: "C:\\Users\\u\\repo",
         events: handlers,
         hostPermissionAssertAvailable: true,
-        fsTakeoverEvidence: ev,
+        qualificationVerifier: winExeTrusted.verifier,
+        qualificationRoute: winExeTrusted.routeContext,
         osTarget: target,
       })
       expect(prep.commandProcessor, item.label).toBe(item.expectCmdProc)
@@ -370,109 +434,112 @@ describe("ACP-V2-62 Pass 1 C: host version classification, Windows/WSL client-fs
       expect(prep.foreignCoverage.channels, item.label).toEqual([])
     }
 
-    // 5. Positive qualified pinned package proof on Windows (explicit npx.cmd, non-fallback)
-    const winNpxCmd = "C:\\Program Files\\nodejs\\npx.cmd"
-    const npxIo = makeVirtualFsIo({
-      files: { [cmdExe]: MZ_PE_BYTES, [winNpxCmd]: "@echo off\r\nnode npx-cli.js %*\r\n" },
-      caseInsensitive: true,
-    })
-    const npxEnv = { PATH: "C:\\Program Files\\nodejs", PATHEXT: ".COM;.EXE;.BAT;.CMD", ComSpec: cmdExe, USERPROFILE: "C:\\Users\\u" }
-    const npxTarget = { platform: "win32", arch: "x64", homedir: "C:\\Users\\u", env: npxEnv, io: npxIo }
-    const npxProv: AcpBinaryProvenance = {
-      path: winNpxCmd,
-      version: "0.118.2-beta.1",
-      source: "options",
-      package: "@agentclientprotocol/claude-agent-acp@0.118.2-beta.1",
-      identity: { path: winNpxCmd, realpath: winNpxCmd, sha256: computeBytesSha256(new TextEncoder().encode("@echo off\r\nnode npx-cli.js %*\r\n")), dependencies: [] },
-    }
-    expect(buildProductionFsTakeoverEvidence(claudeAcpProfile, npxProv, true, npxTarget)).toMatchObject({
-      harness: "claude-acp",
-      acpBinary: { path: winNpxCmd, package: "@agentclientprotocol/claude-agent-acp@0.118.2-beta.1" },
-      readTextFile: true,
-      writeTextFile: true,
-    })
-
-    // 6. WSL /mnt/c scenarios: MZ .exe qualifies under WSL when manifest-bound, fails without WSL, and opaque /mnt/c shim fails closed
-    const wslExeLink = "/mnt/c/Users/u/scoop/apps/claude-agent-acp/current/bin/claude-agent-acp.exe"
-    const wslExeReal = "/mnt/c/Users/u/scoop/apps/claude-agent-acp/0.118.2-rc.1/bin/claude-agent-acp.exe"
-    const wslPkgJson = "/mnt/c/Users/u/scoop/apps/claude-agent-acp/0.118.2-rc.1/package.json"
-    const wslOpaqueExe = "/mnt/c/Users/u/AppData/Local/Volta/bin/claude-agent-acp.exe"
-    const wslAdjPkg = "/mnt/c/Users/u/AppData/Local/Volta/tools/image/packages/@agentclientprotocol/claude-agent-acp/package.json"
+    // 5. WSL /mnt/c scenarios: MZ .exe qualifies under WSL on synthetic harness when receipt matches, fails without WSL, opaque /mnt/c shim fails closed
+    const wslExeLink = "/mnt/c/Users/u/scoop/apps/synthetic-fs-acp/current/bin/synthetic-fs-acp.exe"
+    const wslExeReal = "/mnt/c/Users/u/scoop/apps/synthetic-fs-acp/0.118.2-rc.1/bin/synthetic-fs-acp.exe"
+    const wslPkgJson = "/mnt/c/Users/u/scoop/apps/synthetic-fs-acp/0.118.2-rc.1/package.json"
+    const wslOpaqueExe = "/mnt/c/Users/u/AppData/Local/Volta/bin/synthetic-fs-acp.exe"
+    const wslAdjPkg = "/mnt/c/Users/u/AppData/Local/Volta/tools/image/packages/@synthetic/fs-acp/package.json"
     const wslIo = makeVirtualFsIo({
       files: {
         [wslExeReal]: MZ_PE_BYTES,
         [wslPkgJson]: JSON.stringify({
-          name: "@agentclientprotocol/claude-agent-acp",
+          name: "@synthetic/fs-acp",
           version: "0.118.2-rc.1",
-          bin: { "claude-agent-acp": "bin/claude-agent-acp.exe" },
+          bin: { "synthetic-fs-acp": "bin/synthetic-fs-acp.exe" },
         }),
         [wslOpaqueExe]: MZ_PE_BYTES,
         [wslAdjPkg]: JSON.stringify({
-          name: "@agentclientprotocol/claude-agent-acp",
+          name: "@synthetic/fs-acp",
           version: "0.118.2-rc.1",
-          bin: { "claude-agent-acp": "bin/claude-agent-acp.exe" },
+          bin: { "synthetic-fs-acp": "bin/synthetic-fs-acp.exe" },
         }),
       },
       junctions: {
-        "/mnt/c/Users/u/scoop/apps/claude-agent-acp/current": "/mnt/c/Users/u/scoop/apps/claude-agent-acp/0.118.2-rc.1",
+        "/mnt/c/Users/u/scoop/apps/synthetic-fs-acp/current": "/mnt/c/Users/u/scoop/apps/synthetic-fs-acp/0.118.2-rc.1",
       },
     })
-    const wslEnv = { PATH: "/mnt/c/Users/u/scoop/apps/claude-agent-acp/current/bin", HOME: "/home/u", WSL_DISTRO_NAME: "Ubuntu" }
+    const wslEnv = { PATH: "/mnt/c/Users/u/scoop/apps/synthetic-fs-acp/current/bin", HOME: "/home/u", WSL_DISTRO_NAME: "Ubuntu" }
     const wslTarget = { platform: "linux", arch: "x64", homedir: "/home/u", env: wslEnv, io: wslIo }
-    const wslProv = resolveAcpBinary(claudeAcpProfile.launch, { optionBin: wslExeLink }, "/home/u/repo", wslEnv, undefined, wslTarget)
-    const wslEv = buildProductionFsTakeoverEvidence(claudeAcpProfile, wslProv, true, wslTarget)
-    expect(wslEv?.acpBinary.path).toBe(wslExeReal)
-    const prepWslOk = prepareProfileEngine(claudeAcpProfile, wslExeLink, wslEnv)({
+    const wslProv = resolveAcpBinary(SYNTHETIC_FS_PROFILE.launch, { optionBin: wslExeLink }, "/home/u/repo", wslEnv, undefined, wslTarget)
+    const wslTrusted = buildSyntheticTrustedQualification({
+      harnessId: SYNTHETIC_FS_PROFILE.id,
+      dialectId: SYNTHETIC_FS_PROFILE.dialect.id,
+      version: "0.118.2-rc.1",
+      executableSha256: wslProv.identity!.sha256,
+      resolvedBin: wslExeReal,
+      argv: [wslExeReal],
+      cwd: "/home/u/repo",
+      platform: "linux",
+      arch: "x64",
+      effectiveMode: "default",
+      rules: [],
+      actions: [["read", "deny"], ["edit", "deny"]],
+    })
+    const prepWslOk = prepareProfileEngine(SYNTHETIC_FS_PROFILE, wslExeLink, wslEnv)({
       cwd: "/home/u/repo",
       events: handlers,
       hostPermissionAssertAvailable: true,
-      fsTakeoverEvidence: wslEv,
+      qualificationVerifier: wslTrusted.verifier,
+      qualificationRoute: wslTrusted.routeContext,
       osTarget: wslTarget,
     })
     expect(prepWslOk.clientCapabilities.fs).toEqual({ readTextFile: true, writeTextFile: true })
 
-    // Plain Linux (no WSL env) rejects /mnt/c MZ .exe in both evidence and prepareProfileEngine
-    const plainLinuxEnv = { PATH: "/mnt/c/Users/u/scoop/apps/claude-agent-acp/current/bin", HOME: "/home/u" }
+    // Plain Linux (no WSL env) rejects /mnt/c MZ .exe in prepareProfileEngine
+    const plainLinuxEnv = { PATH: "/mnt/c/Users/u/scoop/apps/synthetic-fs-acp/current/bin", HOME: "/home/u" }
     const plainLinuxTarget = { platform: "linux", arch: "x64", homedir: "/home/u", env: plainLinuxEnv, io: wslIo }
-    expect(buildProductionFsTakeoverEvidence(claudeAcpProfile, wslProv, true, plainLinuxTarget)).toBeUndefined()
     expect(() =>
-      prepareProfileEngine(claudeAcpProfile, wslExeLink, plainLinuxEnv)({
+      prepareProfileEngine(SYNTHETIC_FS_PROFILE, wslExeLink, plainLinuxEnv)({
         cwd: "/home/u/repo",
         events: handlers,
         osTarget: plainLinuxTarget,
       }),
     ).toThrow(/non-executable|executable header/i)
 
-    // Opaque /mnt/c shim under WSL with adjacent package launches but fails closed on client-fs evidence
-    const wslOpaqueProv = resolveAcpBinary(claudeAcpProfile.launch, { optionBin: wslOpaqueExe }, "/home/u/repo", wslEnv, undefined, wslTarget)
-    const wslOpaqueEv = buildProductionFsTakeoverEvidence(claudeAcpProfile, wslOpaqueProv, true, wslTarget)
-    expect(wslOpaqueEv).toBeUndefined()
-    const prepWslOpaque = prepareProfileEngine(claudeAcpProfile, wslOpaqueExe, wslEnv)({
+    // Opaque /mnt/c shim under WSL fails closed on mismatched receipt
+    const prepWslOpaque = prepareProfileEngine(SYNTHETIC_FS_PROFILE, wslOpaqueExe, wslEnv)({
       cwd: "/home/u/repo",
       events: handlers,
       hostPermissionAssertAvailable: true,
-      fsTakeoverEvidence: wslOpaqueEv,
+      qualificationVerifier: wslTrusted.verifier,
+      qualificationRoute: wslTrusted.routeContext,
       osTarget: wslTarget,
     })
     expect(prepWslOpaque.clientCapabilities.fs).toEqual({ readTextFile: false, writeTextFile: false })
     expect(prepWslOpaque.foreignCoverage.channels).toEqual([])
+    void computeBytesSha256
   })
 
-  test("Issue 3b: src/delegation/server.ts passes captured osEnv into buildProductionFsTakeoverEvidence during live turn coverage", async () => {
+  test("Issue 3b: production claude refuses uncovered reader-deny pre-spawn while synthetic qualified harness honors captured osEnv across WSL env mutation", async () => {
     const dir = realPathOf(mkdtempSync(join(tmpdir(), "t62c-server-osenv-")))
     trackedDirs.push(dir)
     const journalPath = join(dir, "bridge-journal.ndjson")
-    const pkgRoot = join(dir, "node_modules", "@agentclientprotocol", "claude-agent-acp")
-    const mzExe = join(pkgRoot, "bin", "claude-agent-acp.exe")
-    mkdirSync(dirname(mzExe), { recursive: true })
-    writeFileSync(mzExe, MZ_PE_BYTES, { mode: 0o755 })
-    chmodSync(mzExe, 0o755)
+    const claudePkgRoot = join(dir, "node_modules", "@agentclientprotocol", "claude-agent-acp")
+    const claudeMzExe = join(claudePkgRoot, "bin", "claude-agent-acp.exe")
+    mkdirSync(dirname(claudeMzExe), { recursive: true })
+    writeFileSync(claudeMzExe, MZ_PE_BYTES, { mode: 0o755 })
+    chmodSync(claudeMzExe, 0o755)
     writeFileSync(
-      join(pkgRoot, "package.json"),
+      join(claudePkgRoot, "package.json"),
       JSON.stringify({
         name: "@agentclientprotocol/claude-agent-acp",
         version: "0.118.2",
         bin: { "claude-agent-acp": "bin/claude-agent-acp.exe" },
+      }),
+    )
+
+    const synthPkgRoot = join(dir, "node_modules", "@synthetic", "fs-acp")
+    const synthMzExe = join(synthPkgRoot, "bin", "synthetic-fs-acp.exe")
+    mkdirSync(dirname(synthMzExe), { recursive: true })
+    writeFileSync(synthMzExe, MZ_PE_BYTES, { mode: 0o755 })
+    chmodSync(synthMzExe, 0o755)
+    writeFileSync(
+      join(synthPkgRoot, "package.json"),
+      JSON.stringify({
+        name: "@synthetic/fs-acp",
+        version: "0.118.2",
+        bin: { "synthetic-fs-acp": "bin/synthetic-fs-acp.exe" },
       }),
     )
 
@@ -488,7 +555,7 @@ describe("ACP-V2-62 Pass 1 C: host version classification, Windows/WSL client-fs
       const host = pluginHostDouble({
         directory: dir,
         storage: hostStorage(),
-        options: { claude_bin: mzExe },
+        options: { claude_bin: claudeMzExe },
         sessionGet: "child-row",
         childModelProviderID: claudeAcpProfile.provider,
         agentGet: async ({ agentID }) =>
@@ -505,18 +572,108 @@ describe("ACP-V2-62 Pass 1 C: host version classification, Windows/WSL client-fs
       })
       const teardown = await setupDelegation(host.context)
       cleanups.push(teardown)
-      const driver = host.languages.get(claudeAcpProfile.provider)
-      expect(driver).toBeDefined()
+      const claudeDriver = host.languages.get(claudeAcpProfile.provider)
+      expect(claudeDriver).toBeDefined()
 
-      // Mutate ambient process.env AFTER setupDelegation captured osEnv.
-      // server.ts must pass captured osEnv (with WSL_DISTRO_NAME) into
-      // buildProductionFsTakeoverEvidence so read:deny clears the client-fs
-      // coverage gate and reaches spawn (logging ENOEXEC on Darwin) rather
-      // than failing closed pre-spawn with fs:false.
+      // Production claude-acp has no client-fs evidence -> refuses reader-deny pre-spawn.
+      const claudePrompt: LanguageModelV3Message[] = [{ role: "user", content: [{ type: "text", text: "check withdrawn claude" }] }]
+      const claudeStream = await claudeDriver!.doStream({
+        prompt: claudePrompt,
+        abortSignal: AbortSignal.timeout(400),
+        headers: {
+          "x-opencode-session-id": "ses_t62c_claude_withdrawn",
+          "x-opencode-parent-session-id": "ses_parent_osenv",
+          [NATIVE_DELEGATION_KIND_HEADER]: "primary",
+        },
+        providerOptions: simulatedNativeIds(claudeAcpProfile.provider).providerOptions(claudePrompt, {
+          role: { agent: "reader-deny", system: "", updates: [] },
+        }),
+      })
+      const claudeParts: LanguageModelV3StreamPart[] = []
+      const claudeReader = claudeStream.stream.getReader()
+      for (;;) {
+        const { done, value } = await claudeReader.read()
+        if (done) break
+        claudeParts.push(value)
+      }
+      const claudeError = claudeParts.find((part) => part.type === "error")
+      expect(claudeError?.type).toBe("error")
+      if (claudeError?.type === "error") {
+        expect(String(claudeError.error)).toContain("fs:false")
+      }
+
+      // Synthetic qualified harness preserves captured osEnv threading after ambient WSL_DISTRO_NAME is removed.
+      const capturedOsEnv = resolveCrossOsEnv({ env: { ...process.env } })
+      const synthProv = resolveAcpBinary(
+        SYNTHETIC_FS_PROFILE.launch,
+        { optionBin: synthMzExe },
+        dir,
+        { PATH: process.env["PATH"] ?? "", WSL_DISTRO_NAME: "Ubuntu" },
+        undefined,
+        capturedOsEnv,
+      )
+      const synthJournal: Record<string, unknown>[] = []
+      const synthHost = pluginHostDouble({
+        directory: dir,
+        storage: hostStorage(),
+        sessionGet: "child-row",
+        childModelProviderID: SYNTHETIC_FS_PROFILE.provider,
+        agentGet: async ({ agentID }) =>
+          agentID === "reader-deny"
+            ? {
+                data: {
+                  permissions: [
+                    { action: "*", resource: "*", effect: "allow" },
+                    { action: "read", resource: "*", effect: "deny" },
+                  ],
+                },
+              }
+            : { data: undefined },
+      })
+      const synthPrep = prepareProfileEngine(
+        SYNTHETIC_FS_PROFILE,
+        () => ({ optionBin: synthMzExe }),
+        { ...capturedOsEnv.env },
+      )
+      const synthTrusted = buildSyntheticTrustedQualification({
+        harnessId: SYNTHETIC_FS_PROFILE.id,
+        dialectId: SYNTHETIC_FS_PROFILE.dialect.id,
+        version: "0.118.2",
+        executableSha256: synthProv.identity!.sha256,
+        resolvedBin: realPathOf(synthMzExe),
+        argv: [realPathOf(synthMzExe)],
+        cwd: dir,
+        platform: "linux",
+        arch: capturedOsEnv.arch,
+        effectiveMode: "default",
+        rules: [
+          { action: "*", resource: "*", effect: "allow" },
+          { action: "read", resource: "*", effect: "deny" },
+        ],
+        actions: [["read", "deny"]],
+      })
+      const synthReg = await registerHarnessDelegation({
+        ctx: synthHost.context,
+        pluginId: "hmoc-steward-acp-test",
+        profile: SYNTHETIC_FS_PROFILE,
+        crossOsEnv: capturedOsEnv,
+        prepareEngine: synthPrep,
+        spawnEngine: (input) => synthPrep(input).spawn(),
+        qualificationVerifier: synthTrusted.verifier,
+        qualificationEnv: synthTrusted.qualificationEnv,
+        bridgeJournal: (entry) => synthJournal.push(entry),
+        registerPromptHook: false,
+        registerForkHook: false,
+      })
+      cleanups.push(async () => {
+        await synthReg.driver.close()
+        for (const d of synthReg.disposables) await d.dispose()
+      })
+
       delete process.env["WSL_DISTRO_NAME"]
 
       const prompt: LanguageModelV3Message[] = [{ role: "user", content: [{ type: "text", text: "check wsl osEnv" }] }]
-      const result = await driver!.doStream({
+      const result = await synthReg.driver.doStream({
         prompt,
         abortSignal: AbortSignal.timeout(400),
         headers: {
@@ -524,7 +681,7 @@ describe("ACP-V2-62 Pass 1 C: host version classification, Windows/WSL client-fs
           "x-opencode-parent-session-id": "ses_parent_osenv",
           [NATIVE_DELEGATION_KIND_HEADER]: "primary",
         },
-        providerOptions: simulatedNativeIds(claudeAcpProfile.provider).providerOptions(prompt, {
+        providerOptions: simulatedNativeIds(SYNTHETIC_FS_PROFILE.provider).providerOptions(prompt, {
           role: { agent: "reader-deny", system: "", updates: [] },
         }),
       })
@@ -536,31 +693,11 @@ describe("ACP-V2-62 Pass 1 C: host version classification, Windows/WSL client-fs
         parts.push(value)
       }
       expect(parts.find((part) => part.type === "error")).toBeUndefined()
-      expect(existsSync(journalPath)).toBe(true)
-      const journalRows = readFileSync(journalPath, "utf8")
-        .split("\n")
-        .filter((line) => line.trim() !== "")
-        .map((line) => asPlainRecord(JSON.parse(line)))
-      const spawnRetry = journalRows.find(
-        (entry) => entry?.["event"] === "retry" && entry?.["childSession"] === "ses_t62c_osenv_1",
+      const spawnRetry = synthJournal.find(
+        (entry) => entry["event"] === "retry" && entry["childSession"] === "ses_t62c_osenv_1",
       )
       expect(spawnRetry).toBeDefined()
       expect(String(spawnRetry?.["provenance"] ?? "")).toContain("ENOEXEC")
-
-      const claudeProv = resolveAcpBinary(
-        claudeAcpProfile.launch,
-        { optionBin: mzExe },
-        dir,
-        { PATH: process.env["PATH"] ?? "", WSL_DISTRO_NAME: "Ubuntu" },
-        undefined,
-        { platform: "linux", arch: process.arch },
-      )
-      expect(
-        buildProductionFsTakeoverEvidence(claudeAcpProfile, claudeProv, true, { platform: "linux", arch: process.arch, env: { WSL_DISTRO_NAME: "Ubuntu" } }),
-      ).toBeDefined()
-      expect(
-        buildProductionFsTakeoverEvidence(claudeAcpProfile, claudeProv, true, { platform: "linux", arch: process.arch, env: {} }),
-      ).toBeUndefined()
     } finally {
       if (origPlatform !== undefined) Object.defineProperty(process, "platform", origPlatform)
       if (savedWsl === undefined) delete process.env["WSL_DISTRO_NAME"]

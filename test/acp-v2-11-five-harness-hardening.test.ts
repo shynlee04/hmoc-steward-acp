@@ -391,38 +391,33 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
         }),
         loadSession: async () => ({}),
         prompt: async (sessionId) => {
-          input.events.onObservation?.({
-            type: "copilotEvent",
-            event: {
-              eventType: "subagent.started",
-              sessionId,
-              agentId: "ag-dedup-1",
+          input.events.onNotification?.("github.com/copilot/sessionEvent", {
+            type: "subagent.started",
+            sessionId,
+            agentId: "ag-dedup-1",
+            data: {
               toolCallId: "tc-sub-dedup",
               agentName: "Reviewer",
               agentDescription: "Review PR",
             },
           })
           await Bun.sleep(25)
-          input.events.onObservation?.({
-            type: "copilotEvent",
-            event: {
-              eventType: "assistant.message_delta",
-              sessionId,
-              agentId: "ag-dedup-1",
-              delta: "unique-token ",
-            },
+          input.events.onNotification?.("github.com/copilot/sessionEvent", {
+            type: "assistant.message_delta",
+            sessionId,
+            agentId: "ag-dedup-1",
+            data: { deltaContent: "unique-token " },
           })
           input.events.onUpdate?.(
             sessionId,
             { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "unique-token " } },
             { subagentParent: "ag-dedup-1" },
           )
-          input.events.onObservation?.({
-            type: "copilotEvent",
-            event: {
-              eventType: "subagent.completed",
-              sessionId,
-              agentId: "ag-dedup-1",
+          input.events.onNotification?.("github.com/copilot/sessionEvent", {
+            type: "subagent.completed",
+            sessionId,
+            agentId: "ag-dedup-1",
+            data: {
               toolCallId: "tc-sub-dedup",
               summary: "",
             },
@@ -492,11 +487,10 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
         prompt: async (sessionId, content) => {
           const text = typeof content === "string" ? content : ""
           if (text.trim() === "/compact") {
-            input.events.onObservation?.({
-              type: "copilotEvent",
-              event: {
-                eventType: "session.compaction_complete",
-                sessionId,
+            input.events.onNotification?.("github.com/copilot/sessionEvent", {
+              type: "session.compaction_complete",
+              sessionId,
+              data: {
                 outcome: "cancelled",
                 summaryContent: "stale partial summary",
               },
@@ -2163,14 +2157,18 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
           }),
           loadSession: async () => ({}),
           prompt: async (sessionId) => {
-            input.events.onObservation?.({
-              type: "copilotEvent",
-              event: { eventType: "subagent.started", sessionId, agentId: "ag-modeb", toolCallId: "tc-modeb-sub", agentName: "Worker" },
+            input.events.onNotification?.("github.com/copilot/sessionEvent", {
+              type: "subagent.started",
+              sessionId,
+              agentId: "ag-modeb",
+              data: { toolCallId: "tc-modeb-sub", agentName: "Worker" },
             })
             await Bun.sleep(25)
-            input.events.onObservation?.({
-              type: "copilotEvent",
-              event: { eventType: "tool.execution_start", sessionId, agentId: "ag-modeb", toolCallId: "tc-modeb-tool", toolName: "read_file", mcpServerName: "docs", mcpToolName: "search" },
+            input.events.onNotification?.("github.com/copilot/sessionEvent", {
+              type: "tool.execution_start",
+              sessionId,
+              agentId: "ag-modeb",
+              data: { toolCallId: "tc-modeb-tool", toolName: "read_file", mcpServerName: "docs", mcpToolName: "search" },
             })
             input.events.onUpdate?.(
               sessionId,
@@ -2182,9 +2180,11 @@ describe("ACP-V2-11: Five-harness dialect, auth vault, permission, watcher & mul
               { sessionUpdate: "tool_call_update", toolCallId: "tc-modeb-tool", status: "completed", rawOutput: { ok: true } },
               { subagentParent: "ag-modeb" },
             )
-            input.events.onObservation?.({
-              type: "copilotEvent",
-              event: { eventType: "subagent.completed", sessionId, agentId: "ag-modeb", toolCallId: "tc-modeb-sub", summary: "done" },
+            input.events.onNotification?.("github.com/copilot/sessionEvent", {
+              type: "subagent.completed",
+              sessionId,
+              agentId: "ag-modeb",
+              data: { toolCallId: "tc-modeb-sub", summary: "done" },
             })
             return { stopReason: "end_turn", text: "done", thoughts: "" }
           },

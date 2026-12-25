@@ -6,7 +6,7 @@ import { dispatchCellFor, dispatchLocationKey } from "../src/delegation/dispatch
 import type { DispatchCellDeps, DispatchGeneration, ProviderDispatchCell } from "../src/delegation/dispatch-cell"
 import { openNativeWorkEvents, type NativeWorkEventSubscription } from "../src/delegation/work-events"
 import { dispatchHostPermissionEvent } from "../src/opencode/host-permission"
-import { sessionOwnershipRegistryFor } from "../src/opencode/runtime/session-ownership"
+import { createSessionOwnershipRegistry, sessionOwnershipRegistryFor } from "../src/opencode/runtime/session-ownership"
 import type { ActiveTurnLease, SessionOwnershipRegistry } from "../src/opencode/runtime/session-ownership"
 import type { HostPermissionAsked, HostPermissionEvaluate, HostPermissionReply, NativeDelegationDriver } from "../src/opencode/provider-adapter"
 import {
@@ -2901,7 +2901,7 @@ rl.on("line", (line) => {
     expect(detectForeignCompactionCapability(rt, "f-cmp-1")).toEqual({ kind: "acp-native" })
   })
 
-  test.each([true, false])("binding-recovery needs a matching echo on resume-only peers (echo=%s)", async (echo) => {
+  test.each([true, false])("binding-recovery pauses unproven resume-only peers without resumeSession per ADR-008 Decision 28 (echo=%s)", async (echo) => {
     const resumeMethods: Array<{ readonly preferResume?: boolean }> = []
     let prompts = 0
     let onUpdateCb: ((sid: string, update: { readonly sessionUpdate: string; readonly content?: { readonly type?: string; readonly text?: string } }) => void) | undefined
@@ -2968,13 +2968,10 @@ rl.on("line", (line) => {
       },
       "bindings/ses_rec_resume",
     )
-    expect(resumeMethods).toEqual([{ preferResume: true }])
+    expect(resumeMethods).toEqual([])
     expect(prompts).toBe(0)
-    if (echo) expect(outcome.kind).toBe("healed")
-    else {
-      expect(outcome).toMatchObject({ kind: "paused", phase: "sent", reason: "no-user-echo", proof: "unproven" })
-      expect(recRt.enginePool.slotForForeign("f-rec-resume-1")).toBeUndefined()
-    }
+    expect(outcome).toMatchObject({ kind: "paused", phase: "sent", reason: "resume-only-unproven", proof: "unproven" })
+    expect(recRt.enginePool.slotForForeign("f-rec-resume-1")).toBeUndefined()
   })
 })
 
@@ -3986,5 +3983,171 @@ describe("ACP-V2-67 Pass 2 remediation: dispatch-cell upgrade events, witness pa
     expect(background.has("ses_cycle_bg")).toBe(false)
     expect(adapter.isBackgroundSubagent("ses_cycle_bg")).toBe(false)
     expect(cleared).toEqual(["ses_cycle_bg"])
+  })
+})
+
+describe("ACP-V2-71 hot-reload reuse: old 12-method facades gain TurnAuthority without losing state", () => {
+  const AUTHORITY_KEYS = ["allocateTurnAuthority", "ownsTurnAuthority", "endTurnAuthority", "currentTurnAuthority"] as const
+  const BAG_KEY = Symbol.for("hmoc.steward.ownership.bag.v2")
+  const RAW_KEY = Symbol.for("hmoc.steward.ownership.rawLegacy")
+  const registries = (globalThis.__hmocStewardOwnershipRegistriesV1 ??= new Map())
+  const loc = (label: string): string =>
+    `["/tmp/hmoc-71-${label}-${Date.now()}-${Math.random().toString(36).slice(2)}",null]`
+  const lease = (sessionID: string, turnId: string, generation?: number): ActiveTurnLease => ({
+    sessionID, harness: "devin", turnId,
+    ...(generation === undefined ? {} : { generation }),
+    transportRef: "devin/swe-2", modeAgent: "build", startedAt: 1,
+  })
+  const objectAt = (value: unknown, label: string): object => {
+    if (typeof value !== "object" || value === null) throw new Error(`missing ${label}`)
+    return value
+  }
+  const bagOf = (handle: SessionOwnershipRegistry): object => objectAt(Reflect.get(handle, BAG_KEY), "bag")
+  const freshImpl = (): object => objectAt(Reflect.get(bagOf(createSessionOwnershipRegistry()), "impl"), "impl")
+  const removeKeys = (target: object, keys: readonly string[]): void => {
+    for (const key of keys) expect(Reflect.deleteProperty(target, key)).toBe(true)
+  }
+  const oldImpl = (): object => {
+    const impl = freshImpl()
+    removeKeys(impl, AUTHORITY_KEYS)
+    return impl
+  }
+  const stripOldShape = (container: object, facade: object): object => {
+    const impl = objectAt(Reflect.get(container, "impl"), "container impl")
+    removeKeys(impl, AUTHORITY_KEYS)
+    removeKeys(facade, AUTHORITY_KEYS)
+    removeKeys(container, ["generations", "authorities"])
+    const desc = { value: impl, writable: true, configurable: true, enumerable: true }
+    expect(Reflect.defineProperty(container, "impl", desc)).toBe(true)
+    return impl
+  }
+  const plantRaw = (locKey: string, raw: object): void => {
+    const setFn = Reflect.get(registries, "set")
+    expect(typeof setFn).toBe("function")
+    Reflect.apply(setFn, registries, [locKey, raw])
+  }
+  const sidecarOf = (raw: object): object => {
+    const sidecars = globalThis.__hmocStewardOwnershipLegacySidecarsV1
+    if (sidecars === undefined) throw new Error("missing sidecars")
+    return objectAt(sidecars.get(raw), "sidecar")
+  }
+  const seed = (handle: SessionOwnershipRegistry, sessionID: string, turnId: string, backgroundID: string): string[] => {
+    handle.beginTurn(lease(sessionID, turnId))
+    handle.markBackgroundSubagent(backgroundID)
+    const cleared: string[] = []
+    handle.registerBackgroundClearListener((id) => cleared.push(id))
+    return cleared
+  }
+  const expectFencing = (handle: SessionOwnershipRegistry, staleImpl: object, container: object, sessionID: string): void => {
+    const first = handle.allocateTurnAuthority(sessionID, "turn_1", "attempt_1")
+    expect(handle.ownsTurnAuthority(first, "attempt_1")).toBe(true)
+    expect(handle.ownsTurnAuthority(first, "stale_attempt")).toBe(false)
+    handle.beginTurn(lease(sessionID, "turn_1", first.generation))
+    handle.beginTurn(lease(sessionID, "turn_stale", first.generation - 1))
+    expect(handle.activeStateOf(sessionID)?.activeTurn?.turnId).toBe("turn_1")
+    const second = handle.allocateTurnAuthority(sessionID, "turn_2", "attempt_2")
+    expect(second.generation).toBeGreaterThan(first.generation)
+    expect(handle.ownsTurnAuthority(first, "attempt_1")).toBe(false)
+    expect(handle.currentTurnAuthority(sessionID)).toBe(second)
+    Reflect.set(container, "impl", staleImpl)
+    expect(Reflect.get(container, "impl")).not.toBe(staleImpl)
+    expect(handle.ownsTurnAuthority(second, "attempt_2")).toBe(true)
+    const third = handle.allocateTurnAuthority(sessionID, "turn_3", "attempt_3")
+    expect(third.generation).toBeGreaterThan(second.generation)
+    handle.forgetSession(sessionID)
+    expect(handle.currentTurnAuthority(sessionID)?.state).toBe("cancelled")
+  }
+  test("fresh current registry rejects old 12-method impl re-entry and keeps state usable", () => {
+    const fresh = sessionOwnershipRegistryFor(loc("fresh-old"))
+    const bag = bagOf(fresh)
+    const cleared = seed(fresh, "ses_fresh_state", "turn_state", "ses_fresh_bg")
+    const stale = oldImpl()
+    Reflect.set(bag, "impl", stale)
+    expect(Reflect.get(bag, "impl")).not.toBe(stale)
+    expect(fresh.activeStateOf("ses_fresh_state")?.activeTurn?.turnId).toBe("turn_state")
+    fresh.clearBackgroundSubagent("ses_fresh_bg")
+    expect(cleared).toEqual(["ses_fresh_bg"])
+    expectFencing(fresh, stale, bag, "ses_fresh_auth")
+  })
+  test("fresh current registry accepts d8a11724 16-method impl then rejects old re-entry without another fresh lookup", () => {
+    const fresh = sessionOwnershipRegistryFor(loc("fresh-d8"))
+    const bag = bagOf(fresh)
+    const d8Impl = freshImpl()
+    expect(Reflect.set(bag, "impl", d8Impl)).toBe(true)
+    expect(Reflect.get(bag, "impl")).toBe(d8Impl)
+    const stale = oldImpl()
+    Reflect.set(bag, "impl", stale)
+    expect(Reflect.get(bag, "impl")).toBe(d8Impl)
+    expectFencing(fresh, stale, bag, "ses_d8_auth")
+  })
+  test("upgrades cached old 12-method bag in place preserving identity, state, listeners, and fencing", () => {
+    const locKey = loc("old-bag")
+    const seeded = sessionOwnershipRegistryFor(locKey)
+    const bag = bagOf(seeded)
+    const cleared = seed(seeded, "ses_old_bag", "turn_old_bag", "ses_old_bag_bg")
+    const stale = stripOldShape(bag, seeded)
+    const upgraded = sessionOwnershipRegistryFor(locKey)
+    expect(upgraded).toBe(seeded)
+    expect(Reflect.get(bag, "generations")).toBeInstanceOf(Map)
+    expect(Reflect.get(bag, "authorities")).toBeInstanceOf(Map)
+    expect(upgraded.activeStateOf("ses_old_bag")?.activeTurn?.turnId).toBe("turn_old_bag")
+    expect(upgraded.isBackgroundSubagent("ses_old_bag_bg")).toBe(true)
+    upgraded.clearBackgroundSubagent("ses_old_bag_bg")
+    expect(cleared).toEqual(["ses_old_bag_bg"])
+    expectFencing(upgraded, stale, bag, "ses_old_bag_auth")
+  })
+  test("upgrades cached old 12-method legacy sidecar in place preserving identity, raw hooks, listeners, and fencing", () => {
+    const locKey = loc("old-legacy")
+    const raw = makeLegacyPreAdr022OwnershipClosure()
+    plantRaw(locKey, raw)
+    const seeded = sessionOwnershipRegistryFor(locKey)
+    const cleared = seed(seeded, "ses_legacy", "turn_legacy", "ses_legacy_bg")
+    const sidecar = sidecarOf(raw)
+    const stale = stripOldShape(sidecar, seeded)
+    const upgraded = sessionOwnershipRegistryFor(locKey)
+    expect(upgraded).toBe(seeded)
+    expect(Reflect.get(upgraded, RAW_KEY)).toBe(raw)
+    expect(Reflect.get(sidecar, "generations")).toBeInstanceOf(Map)
+    expect(Reflect.get(sidecar, "authorities")).toBeInstanceOf(Map)
+    expect(upgraded.activeStateOf("ses_legacy")?.activeTurn?.turnId).toBe("turn_legacy")
+    const rawClear = Reflect.get(raw, "clearBackgroundSubagent")
+    expect(typeof rawClear).toBe("function")
+    if (typeof rawClear === "function") Reflect.apply(rawClear, raw, ["ses_legacy_bg"])
+    expect(upgraded.isBackgroundSubagent("ses_legacy_bg")).toBe(false)
+    expect(cleared).toEqual(["ses_legacy_bg"])
+    expectFencing(upgraded, stale, sidecar, "ses_legacy_auth")
+  })
+  test("replaces nonextensible old bag and legacy facades with trampolines over the same preserved state", () => {
+    const bagLocKey = loc("nonext-bag")
+    const bagSeeded = sessionOwnershipRegistryFor(bagLocKey)
+    const bag = bagOf(bagSeeded)
+    const bagCleared = seed(bagSeeded, "ses_nonext_bag", "turn_nonext_bag", "ses_nonext_bag_bg")
+    const bagStale = stripOldShape(bag, bagSeeded)
+    Object.preventExtensions(bagSeeded)
+    const bagUpgraded = sessionOwnershipRegistryFor(bagLocKey)
+    expect(bagUpgraded).not.toBe(bagSeeded)
+    expect(Reflect.get(bagUpgraded, BAG_KEY)).toBe(bag)
+    expect(registries.get(bagLocKey)).toBe(bagUpgraded)
+    expect(bagUpgraded.activeStateOf("ses_nonext_bag")?.activeTurn?.turnId).toBe("turn_nonext_bag")
+    bagUpgraded.clearBackgroundSubagent("ses_nonext_bag_bg")
+    expect(bagCleared).toEqual(["ses_nonext_bag_bg"])
+    expectFencing(bagUpgraded, bagStale, bag, "ses_nonext_bag_auth")
+
+    const legLocKey = loc("nonext-leg")
+    const raw = makeLegacyPreAdr022OwnershipClosure()
+    plantRaw(legLocKey, raw)
+    const legSeeded = sessionOwnershipRegistryFor(legLocKey)
+    const legCleared = seed(legSeeded, "ses_nonext_leg", "turn_nonext_leg", "ses_nonext_leg_bg")
+    const sidecar = sidecarOf(raw)
+    const legStale = stripOldShape(sidecar, legSeeded)
+    Object.preventExtensions(legSeeded)
+    const legUpgraded = sessionOwnershipRegistryFor(legLocKey)
+    expect(legUpgraded).not.toBe(legSeeded)
+    expect(Reflect.get(legUpgraded, RAW_KEY)).toBe(raw)
+    expect(registries.get(legLocKey)).toBe(legUpgraded)
+    expect(legUpgraded.activeStateOf("ses_nonext_leg")?.activeTurn?.turnId).toBe("turn_nonext_leg")
+    legUpgraded.clearBackgroundSubagent("ses_nonext_leg_bg")
+    expect(legCleared).toEqual(["ses_nonext_leg_bg"])
+    expectFencing(legUpgraded, legStale, sidecar, "ses_nonext_leg_auth")
   })
 })

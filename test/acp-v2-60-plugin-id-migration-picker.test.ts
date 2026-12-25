@@ -21,6 +21,7 @@ import { createCatalogPublisher } from "../src/delegation/catalog-publish"
 import { setupDelegation } from "../src/delegation/server"
 import { runPluginIdMigration } from "../src/delegation/startup-compat"
 import { antigravityManagedRoot } from "../src/harness-antigravity"
+import { ALL_MANAGED_MIGRATION_ROOTS } from "../src/harnesses/registry"
 import { githubCopilotProfile, REGISTERED_PROFILES } from "../src/harness-profile"
 import { createAccountDirOps } from "../src/opencode/account-dir-ops"
 import { isWindowsPlatform, resolveCrossOsEnv } from "../src/cross-os-platform"
@@ -339,6 +340,7 @@ describe("idempotent on-disk migration from legacy plugin ID", () => {
     const plan = planPluginIdMigration({
       legacyRootExists: true,
       existingReceipt: undefined,
+      managedMigrationRoots: ALL_MANAGED_MIGRATION_ROOTS,
       legacyEntries: [
         { relativePath: "provider-secrets.json", kind: "file", mode: 0o644 },
         { relativePath: "antigravity-acp/1.4.3/agy_acp_server.par", kind: "file", mode: 0o755 },
@@ -352,6 +354,21 @@ describe("idempotent on-disk migration from legacy plugin ID", () => {
       ],
       existingTargetPaths: new Set(),
     })
+    const withoutManagedRoots = planPluginIdMigration({
+      legacyRootExists: true,
+      existingReceipt: undefined,
+      legacyEntries: [
+        { relativePath: "provider-secrets.json", kind: "file", mode: 0o644 },
+        { relativePath: "antigravity-acp/1.4.3/agy_acp_server.par", kind: "file", mode: 0o755 },
+      ],
+      existingTargetPaths: new Set(),
+    })
+    expect(withoutManagedRoots.files).toEqual([
+      { relativePath: "provider-secrets.json", kind: "file", mode: 0o600 },
+    ])
+    expect(withoutManagedRoots.ignoredEntries).toEqual([
+      "antigravity-acp/1.4.3/agy_acp_server.par",
+    ])
     expect(plan.status).toBe("migrated")
     expect(plan.shouldWriteReceipt).toBe(true)
     expect(plan.files).toEqual([

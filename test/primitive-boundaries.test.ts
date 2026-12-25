@@ -113,7 +113,15 @@ describe("structural boundary lint (Wave 1 deep modules)", () => {
     { label: "direct homedir() call outside the cross-os-platform seam", regex: /\bhomedir\s*\(/ },
   ]
 
-  const FACET_OWNERS = new Set(["src/acp-session-catalog.ts", "src/acp-session-core.ts", "src/harness-profile.ts"])
+  const FACET_OWNERS = new Set([
+    "src/acp-session-catalog.ts",
+    "src/acp-session-core.ts",
+    "src/harnesses/devin/profile.ts",
+    "src/harnesses/antigravity/profile.ts",
+    "src/harnesses/claude-acp/profile.ts",
+    "src/harnesses/cursor/profile.ts",
+    "src/harnesses/github-copilot/profile.ts",
+  ])
   // The wire spellings themselves — a quoted string literal. (Persisted
   // journal field names that merely share the spelling, e.g. the
   // session-policy row's `thought_level:` key, are not option-id
@@ -240,7 +248,7 @@ describe("structural boundary lint (Wave 1 deep modules)", () => {
     ).not.toEqual([])
   }, BASELINE_TIMEOUT_MS)
 
-  test("bans hardcoded effort-facet option ids outside src/acp-session-core.ts and src/harness-profile.ts", () => {
+  test("bans hardcoded effort-facet option ids outside src/acp-session-core.ts, src/acp-session-catalog.ts, and vertical harness profiles", () => {
     expect(scanFacetLiterals(scanFiles())).toEqual([])
   }, BASELINE_TIMEOUT_MS)
 

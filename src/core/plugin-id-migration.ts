@@ -3,10 +3,9 @@ import { isPlainRecord } from "../protocol/plain-record"
 
 export const MIGRATION_RECEIPT_FILE = ".migrated-from-legacy-v1.json"
 
-export const MIGRATION_ROOT_ENTRIES = [
+const MIGRATION_ROOT_ENTRIES = [
   "provider-secrets.json",
   "accounts",
-  "antigravity-acp",
   "owned-processes",
 ] as const
 
@@ -70,13 +69,29 @@ export interface PluginIdMigrationSummary {
   readonly migratedAt: string | null
 }
 
-const ALLOWED_ROOT_SET: ReadonlySet<string> = new Set(MIGRATION_ROOT_ENTRIES)
 const FILE_ONLY_ROOT = "provider-secrets.json"
-const EXECUTABLE_PREFIX = "antigravity-acp/"
+
+export const isValidManagedMigrationRoot = (value: string): boolean => {
+  if (value === "" || value !== value.trim() || /[\0\p{Cc}]/u.test(value)) return false
+  if (value === "." || value === ".." || value === FILE_ONLY_ROOT) return false
+  if (value.includes("/") || value.includes("\\") || value.includes(":")) return false
+  return true
+}
+
+export const mergeMigrationRoots = (managedMigrationRoots: readonly string[] = []): readonly string[] => {
+  const out: string[] = [...MIGRATION_ROOT_ENTRIES]
+  const seen = new Set<string>(out)
+  for (const root of managedMigrationRoots) {
+    if (!isValidManagedMigrationRoot(root) || seen.has(root)) continue
+    seen.add(root)
+    out.push(root)
+  }
+  return Object.freeze(out)
+}
 
 const compareCodepoint = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0)
 
-const isSafeRelativePath = (relPath: string): boolean => {
+const isSafeRelativePath = (relPath: string, allowedRoots: ReadonlySet<string>): boolean => {
   if (relPath === "" || /[\0\p{Cc}]/u.test(relPath)) return false
   if (relPath.startsWith("/") || relPath.endsWith("/") || relPath.includes("\\") || /^[A-Za-z]:/.test(relPath)) {
     return false
@@ -84,14 +99,21 @@ const isSafeRelativePath = (relPath: string): boolean => {
   const segments = relPath.split("/")
   if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) return false
   const top = segments[0]
-  if (top === undefined || !ALLOWED_ROOT_SET.has(top)) return false
+  if (top === undefined || !allowedRoots.has(top)) return false
   if (top === FILE_ONLY_ROOT && segments.length > 1) return false
   return true
 }
 
-const resolveMode = (relativePath: string, kind: "file" | "directory", sourceMode: number): number => {
+const resolveMode = (
+  relativePath: string,
+  kind: "file" | "directory",
+  sourceMode: number,
+  executableRoots: ReadonlySet<string>,
+): number => {
   if (kind === "directory") return 0o700
-  if (relativePath.startsWith(EXECUTABLE_PREFIX)) {
+  const slashIdx = relativePath.indexOf("/")
+  const top = slashIdx === -1 ? undefined : relativePath.slice(0, slashIdx)
+  if (top !== undefined && executableRoots.has(top)) {
     return (sourceMode & 0o100) !== 0 ? 0o700 : 0o600
   }
   return 0o600
@@ -179,9 +201,15 @@ export const planPluginIdMigration = (input: {
   readonly existingReceipt: PluginIdMigrationReceipt | undefined
   readonly legacyEntries: readonly MigrationSourceEntry[]
   readonly existingTargetPaths: ReadonlySet<string>
+  readonly managedMigrationRoots?: readonly string[]
 }): PluginIdMigrationPlan => {
   const fromPluginId = input.fromPluginId ?? LEGACY_PLUGIN_ID
   const toPluginId = input.toPluginId ?? PLUGIN_ID
+  const allowedRoots = new Set(mergeMigrationRoots(input.managedMigrationRoots))
+  const sharedRoots = new Set<string>(MIGRATION_ROOT_ENTRIES)
+  const executableRoots = new Set<string>(
+    (input.managedMigrationRoots ?? []).filter((root) => isValidManagedMigrationRoot(root) && !sharedRoots.has(root)),
+  )
   const empty = (status: PluginIdMigrationStatus): PluginIdMigrationPlan => ({
     status,
     fromPluginId,
@@ -225,7 +253,7 @@ export const planPluginIdMigration = (input: {
     if (
       entry.kind === "symlink" ||
       entry.kind === "other" ||
-      !isSafeRelativePath(entry.relativePath) ||
+      !isSafeRelativePath(entry.relativePath, allowedRoots) ||
       isDescendantOfAny(entry.relativePath, blockedPrefixes)
     ) {
       ignoredEntries.push(entry.relativePath)
@@ -254,7 +282,7 @@ export const planPluginIdMigration = (input: {
     fileOps.push({
       relativePath: entry.relativePath,
       kind: "file",
-      mode: resolveMode(entry.relativePath, "file", entry.mode),
+      mode: resolveMode(entry.relativePath, "file", entry.mode, executableRoots),
     })
   }
 
@@ -263,7 +291,7 @@ export const planPluginIdMigration = (input: {
     .map((relativePath) => ({
       relativePath,
       kind: "directory",
-      mode: resolveMode(relativePath, "directory", 0o700),
+      mode: resolveMode(relativePath, "directory", 0o700, executableRoots),
     }))
 
   const hasMigratableContent =

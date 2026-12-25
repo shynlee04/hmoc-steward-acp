@@ -1,4 +1,5 @@
 import type { Plugin } from "@opencode/plugin"
+import { parseDurableSeq, type InterruptSequenceDecision } from "../core/interrupt-sequencer"
 import { asPlainRecord } from "../protocol/plain-record"
 import type { HostFormBridge } from "../opencode/form-bridge"
 import { boundedJournalMessage } from "../opencode/harness-auth-state"
@@ -10,7 +11,7 @@ import { clearInboxSteerSession, handleInboxSteerEvent, type InboxSteerState } f
 import { safeReadSession, type ChildSteerPromptTarget } from "./native-registration"
 import {
   type createStewardExecutionTracker,
-  durableSeqOf,
+  executionSequenceKindOf,
   isReplayedHostEvent,
   ownProp,
   providerIDOfRow,
@@ -111,12 +112,29 @@ export const createMountedEventHandler = (deps: MountedEventHandlerDeps) => {
     const rawType = ownProp(event, "type")
     const eventType = typeof rawType === "string" ? rawType : undefined
     if (eventType === undefined) return
-    for (const observe of selectionEventObservers) observe(rawEvent)
+    const isReplayed = isReplayedHostEvent(event)
+    const parsedSeq = parseDurableSeq(event)
+    // S4 ingress gate: drop invalid, replayed, and non-increasing events
+    // before any observer, tracker mutation, await, wake, cancel, epoch, or permission action.
+    if (isReplayed || parsedSeq.kind === "invalid") return
     const eventData = asPlainRecord(ownProp(event, "data"))
     const rawSessionID = eventData === undefined ? undefined : ownProp(eventData, "sessionID")
     const eventSessionID = typeof rawSessionID === "string" && rawSessionID.length > 0 ? rawSessionID : undefined
-    const isReplayed = isReplayedHostEvent(event)
-    const durableSeq = durableSeqOf(event)
+    const execSeqKind = executionSequenceKindOf(eventType)
+    let seqDecision: Extract<InterruptSequenceDecision, { readonly kind: "accept" }> | undefined
+    if (execSeqKind !== undefined && eventSessionID !== undefined) {
+      const evaluated = executionTracker.evaluateEventSequence(eventSessionID, execSeqKind, parsedSeq, false)
+      if (evaluated.kind === "drop") return
+      seqDecision = evaluated
+    } else if (
+      eventType.startsWith("session.inbox.") &&
+      eventSessionID !== undefined &&
+      parsedSeq.kind === "valid" &&
+      parsedSeq.seq <= (inboxSteerState.inboxSequences.get(eventSessionID) ?? -1)
+    ) {
+      return
+    }
+    for (const observe of selectionEventObservers) observe(rawEvent)
     if (formBridge?.observeEvent?.(rawEvent) === true) return
     if (await activeIntegrationBridge.handleEvent(rawEvent).catch((error: unknown) => {
       bridgeJournal?.({ event: "integration-event-failed", message: boundedJournalMessage(error) })
@@ -157,8 +175,8 @@ export const createMountedEventHandler = (deps: MountedEventHandlerDeps) => {
     if (eventType === "session.model.selected" || eventType === "session.step.started") {
       if (eventSessionID !== undefined) {
         const verdict = eventType === "session.step.started"
-          ? executionTracker.onStepStarted(eventSessionID, providerIDOfRow(eventData), isReplayed, durableSeq)
-          : executionTracker.onModelSelected(eventSessionID, providerIDOfRow(eventData), isReplayed)
+          ? executionTracker.onStepStarted(eventSessionID, providerIDOfRow(eventData), false)
+          : executionTracker.onModelSelected(eventSessionID, providerIDOfRow(eventData), false)
         if (verdict === "native") evictIfNativeUnowned(eventSessionID, eventData)
       }
       return
@@ -182,8 +200,7 @@ export const createMountedEventHandler = (deps: MountedEventHandlerDeps) => {
       const syncOwned =
         hasActiveStewardOwnership(eventSessionID) ||
         [...dispatchCells].some((cell) => cell.driverFor(eventSessionID)?.ownsChild(eventSessionID) === true)
-      const startToken = executionTracker.onExecutionStarted(eventSessionID, durableSeq, isReplayed, syncOwned)
-      if (startToken === undefined) return
+      const startToken = executionTracker.applyExecutionStarted(eventSessionID, syncOwned)
       const execRow = await safeReadSession(sessionApi, eventSessionID)
       let reconciled = false
       try {
@@ -216,14 +233,16 @@ export const createMountedEventHandler = (deps: MountedEventHandlerDeps) => {
     if (
       eventType !== "session.execution.succeeded" &&
       eventType !== "session.execution.failed" &&
-      eventType !== "session.execution.interrupted"
+      eventType !== "session.execution.interrupted" &&
+      eventType !== "session.execution.cancelled" &&
+      eventType !== "session.execution.deleted"
     ) {
       return
     }
-    if (!executionTracker.onExecutionTerminal(eventSessionID, durableSeq, isReplayed)) return
-    if (eventType === "session.execution.interrupted" && executionTracker.acceptInterrupted(eventSessionID, durableSeq)) {
+    executionTracker.applyExecutionTerminal(eventSessionID)
+    if (seqDecision?.authorizeDurableInterrupt === true) {
       for (const cell of dispatchCells) {
-        void cell.interruptSession(eventSessionID, durableSeq).catch((error: unknown) =>
+        void cell.interruptSession(eventSessionID, seqDecision.seq).catch((error: unknown) =>
           bridgeJournal?.({ event: "session-interrupt-failed", session: eventSessionID, message: boundedJournalMessage(error) }),
         )
       }

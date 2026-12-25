@@ -9,14 +9,15 @@ import {
 } from "../core/legacy-disable"
 import {
   createMigrationReceipt,
+  mergeMigrationRoots,
   MIGRATION_RECEIPT_FILE,
-  MIGRATION_ROOT_ENTRIES,
   parseMigrationReceipt,
   planPluginIdMigration,
   serializeMigrationReceipt,
   summarizePluginIdMigration,
   type MigrationSourceEntry,
 } from "../core/plugin-id-migration"
+import { ALL_MANAGED_MIGRATION_ROOTS } from "../harnesses/registry"
 import {
   atomicRenameWithRetry,
   copyRegularFileNoFollow,
@@ -177,6 +178,7 @@ const writeAtomicFile = async (
 const runPluginIdMigrationSerialized = async (
   osEnv: CrossOsEnv,
   bridgeJournal?: (entry: Record<string, unknown>) => void,
+  managedMigrationRoots: readonly string[] = ALL_MANAGED_MIGRATION_ROOTS,
 ): Promise<void> => {
   const p = pathFor(osEnv.platform)
   const redactOpts = { homeDir: resolveHome(osEnv), env: osEnv.env, platform: osEnv.platform }
@@ -242,10 +244,16 @@ const runPluginIdMigrationSerialized = async (
         }
       }
     }
-    for (const root of MIGRATION_ROOT_ENTRIES) await walk(root)
+    for (const root of mergeMigrationRoots(managedMigrationRoots)) await walk(root)
   }
 
-  const plan = planPluginIdMigration({ legacyRootExists, existingReceipt, legacyEntries, existingTargetPaths })
+  const plan = planPluginIdMigration({
+    legacyRootExists,
+    existingReceipt,
+    legacyEntries,
+    existingTargetPaths,
+    managedMigrationRoots,
+  })
   if (plan.directories.length === 0 && plan.files.length === 0 && !plan.shouldWriteReceipt) {
     const summary = summarizePluginIdMigration({ plan, receipt: alreadyCompleted ? existingReceipt : undefined })
     if (summary.status !== "not-needed" || plan.ignoredEntries.length > 0) {
@@ -367,6 +375,7 @@ const runPluginIdMigrationSerialized = async (
 export const runPluginIdMigration = async (
   osEnv: CrossOsEnv,
   bridgeJournal?: (entry: Record<string, unknown>) => void,
+  managedMigrationRoots: readonly string[] = ALL_MANAGED_MIGRATION_ROOTS,
 ): Promise<void> => {
   if (!isHostPlatformFs(osEnv.platform)) return
   const p = pathFor(osEnv.platform)
@@ -375,7 +384,7 @@ export const runPluginIdMigration = async (
   const previous = migrationInFlight.get(key)
   const run = (previous ?? Promise.resolve())
     .catch(() => {})
-    .then(() => runPluginIdMigrationSerialized(osEnv, bridgeJournal))
+    .then(() => runPluginIdMigrationSerialized(osEnv, bridgeJournal, managedMigrationRoots))
   const tracked = run.finally(() => {
     if (migrationInFlight.get(key) === tracked) migrationInFlight.delete(key)
   })

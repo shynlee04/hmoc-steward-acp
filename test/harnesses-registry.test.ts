@@ -34,7 +34,7 @@ import {
 } from "../src/harnesses/registry"
 import { claudeAcpAdapter } from "../src/harnesses/claude-acp"
 import { cursorAdapter } from "../src/harnesses/cursor"
-import { githubCopilotAdapter } from "../src/harnesses/github-copilot"
+import { githubCopilotAdapter, copilotSessionEventAdapter } from "../src/harnesses/github-copilot"
 import { resolveLaunch } from "../src/launch-resolution"
 import { type NativeForeignChildrenPort } from "../src/opencode/native-subagent-children"
 import {
@@ -375,30 +375,30 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     })
     expect(resolveOptionsRuntimeVariant(parsedVariant, "github-copilot")).toBe("language-server")
 
-    // github.com/copilot/sessionEvent notification decoding.
-    const notif = copilotDialect.notification?.("github.com/copilot/sessionEvent", {
-      type: "subagent.started",
-      sessionId: "copilot-ses-1",
-      data: {
-        agentId: "ag_cp_1",
-        agentDisplayName: "Copilot Researcher",
-        parentAgentId: "tc_root_1",
-        toolCallId: "tc_cp_1",
-        toolName: "task",
-      },
-    })
-    expect(notif).toEqual({
-      type: "copilotEvent",
-      event: {
-        eventType: "subagent.started",
+    // github.com/copilot/sessionEvent notification decoding via the session-event adapter.
+    expect(
+      copilotSessionEventAdapter("github.com/copilot/sessionEvent", {
+        type: "subagent.started",
+        sessionId: "copilot-ses-1",
+        data: {
+          agentId: "ag_cp_1",
+          agentDisplayName: "Copilot Researcher",
+          parentAgentId: "tc_root_1",
+          toolCallId: "tc_cp_1",
+          toolName: "task",
+        },
+      }),
+    ).toEqual([
+      {
+        kind: "child-start",
         sessionId: "copilot-ses-1",
         agentId: "ag_cp_1",
-        agentName: "Copilot Researcher",
-        parentAgentId: "tc_root_1",
+        background: false,
         toolCallId: "tc_cp_1",
-        toolName: "task",
+        title: "Copilot Researcher",
       },
-    })
+    ])
+    expect(copilotDialect.notification).toBeUndefined()
 
     const compactionMeta = copilotDialect.updateMeta?.({
       sessionUpdate: "compaction_update",
@@ -414,10 +414,9 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     expect(compactionMeta?.inputTokens).toBe(320)
     expect(compactionMeta?.outputTokens).toBe(64)
 
-    // Lost-session error classification.
+    // Lost-session error classification; session-lock contention stays transient retryable.
     for (const msg of [
       "Session not found: abc",
-      "session lock unavailable",
       "Unknown session id",
       "Session does not exist",
     ]) {
@@ -425,6 +424,10 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
       expect(err.loadFailure).toBe("not-found")
       expect(err.retryable).toBe(false)
     }
+    const locked = new AcpError(-32002, "session lock unavailable", undefined, "session/load", copilotDialect)
+    expect(locked.loadFailure).toBeUndefined()
+    expect(locked.retryable).toBe(true)
+    expect(locked.failureClass).toBe("retryable")
     expect(devinDialect.id).toBe("devin")
   })
 

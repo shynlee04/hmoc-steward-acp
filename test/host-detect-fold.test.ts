@@ -9,11 +9,15 @@ import { fileURLToPath } from "node:url"
 import {
   ACP_VERSION_SURFACES,
   CLI_VERSION_SURFACES,
+  HARNESS_ACP_RESOLUTION,
   TESTED_BASELINES,
   UNVERIFIED_SURFACE,
+  declaredAcpVersionFor,
+  formatMissingHarnessHint,
   parseVersionReport,
   verdictOf,
 } from "../src/host-detect-fold.mjs"
+import { HARNESS_MANAGED_ARTIFACTS } from "../src/harness-descriptors.mjs"
 import { ANTIGRAVITY_REGISTRY } from "../src/harness-antigravity"
 
 const INSTALLER = fileURLToPath(new URL("../bin/hmoc-steward-acp.mjs", import.meta.url))
@@ -96,6 +100,35 @@ describe("host-detect-fold: the fold's pure leaves are owned once", () => {
   test("the shipped baseline map carries the registry pin — pinned equal to the profile's declared version, never a second spelling", () => {
     expect(TESTED_BASELINES.antigravity).toBe(ANTIGRAVITY_REGISTRY.version)
     expect(TESTED_BASELINES.devin).toBeUndefined()
+  })
+
+  test("prototype-chain keys never leak through descriptor records or fold lookups", () => {
+    expect(Object.getPrototypeOf(ACP_VERSION_SURFACES)).toBeNull()
+    expect(Object.getPrototypeOf(CLI_VERSION_SURFACES)).toBeNull()
+    expect(Object.getPrototypeOf(TESTED_BASELINES)).toBeNull()
+    expect(Object.getPrototypeOf(HARNESS_ACP_RESOLUTION)).toBeNull()
+    expect(Object.getPrototypeOf(HARNESS_MANAGED_ARTIFACTS)).toBeNull()
+    for (const key of ["constructor", "toString", "__proto__"] as const) {
+      expect(Object.hasOwn(ACP_VERSION_SURFACES, key), key).toBe(false)
+      expect(Object.hasOwn(TESTED_BASELINES, key), key).toBe(false)
+      expect(Object.hasOwn(HARNESS_ACP_RESOLUTION, key), key).toBe(false)
+      expect(Object.hasOwn(HARNESS_MANAGED_ARTIFACTS, key), key).toBe(false)
+      expect(ACP_VERSION_SURFACES[key] ?? UNVERIFIED_SURFACE, key).toEqual(UNVERIFIED_SURFACE)
+      expect(declaredAcpVersionFor(key), key).toBeNull()
+      expect(declaredAcpVersionFor(key, "darwin", "arm64"), key).toBeNull()
+      expect(declaredAcpVersionFor(key, "darwin", "arm64", "/usr/local/bin/agy"), key).toBeNull()
+      expect(TESTED_BASELINES[key], key).toBeUndefined()
+      expect(HARNESS_ACP_RESOLUTION[key], key).toBeUndefined()
+      expect(HARNESS_MANAGED_ARTIFACTS[key], key).toBeUndefined()
+      const hint = formatMissingHarnessHint(key, "linux")
+      expect(hint.startsWith(`${key} (`), key).toBe(true)
+      expect(hint, key).toContain(`no \`${key}\` on PATH`)
+      expect(hint, key).not.toContain("managed")
+      expect(hint, key).not.toContain("function")
+    }
+    const filteredHint = formatMissingHarnessHint("constructor", "linux", "custom-bin")
+    expect(filteredHint).toContain("no `custom-bin` on PATH")
+    expect(filteredHint).not.toContain("managed")
   })
 
   test("the installer imports the fold .mjs — no local mirror of the parse, verdict, surfaces or baselines", () => {

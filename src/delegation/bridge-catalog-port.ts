@@ -10,9 +10,11 @@ import {
   validateFileUriToPath,
   type CrossOsEnv,
 } from "../cross-os-platform"
-import { STEWARD_DATA_IDS } from "../core/permission-anchors"
+import type { ProtectedAnchors } from "../core/harness-bundle"
+import { GENERIC_PROTECTED_ANCHORS, STEWARD_DATA_IDS } from "../core/permission-anchors"
 import { scopeWildcardMatch } from "../core/permission-policy"
 import { RUNTIME_PROFILES } from "../harness-profile"
+import { ALL_PROTECTED_ANCHORS } from "../harnesses/registry"
 import type { BridgeCatalog, BridgePermissionRule, BridgeToolRow } from "../opencode/bridge/request"
 import { isPlainRecord } from "../protocol/plain-record"
 
@@ -76,13 +78,17 @@ const decodeReferencePath = (raw: string, platform: string): string | undefined 
 
 interface SensitiveAnchors { readonly dataRoots: readonly string[]; readonly exact: ReadonlySet<string>; readonly subtrees: readonly string[] }
 
-const PROTECTED_HOME_EXACT_TAILS = [".claude.json", ".netrc", ".git-credentials", ".npmrc", ".vault-token", ".pypirc", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml", ".config/gcloud/credentials.db", ".config/gcloud/application_default_credentials.json", ".azure/accessTokens.json", ".azure/msal_token_cache.json"] as const
+const PROTECTED_HOME_EXACT_TAILS = [".netrc", ".git-credentials", ".npmrc", ".vault-token", ".pypirc", ".docker/config.json", ".kube/config", ".config/gh/hosts.yml", ".config/gcloud/credentials.db", ".config/gcloud/application_default_credentials.json", ".azure/accessTokens.json", ".azure/msal_token_cache.json"] as const
 const XDG_EXACT_TAILS = ["gh/hosts.yml", "gcloud/credentials.db", "gcloud/application_default_credentials.json"] as const
 const DATA_SUBTREE_TAILS = ["log", "tool-output", "shell", "snapshot", ...STEWARD_DATA_IDS] as const
-const HOME_SUBTREE_TAILS = ["Library/Application Support/opencode", ...STEWARD_DATA_IDS.map(id => `Library/Application Support/${id}`), ".ssh", ".aws", ".gnupg", ".devin", ".config/devin", ".antigravity", ".config/antigravity", ".gemini", ".claude", ".config/claude", ".cursor", ".config/cursor", ".grok", ".config/grok", ".copilot", ".config/copilot", ".config/github-copilot", ".codex", ".config/codex"] as const
-const XDG_SUBTREE_TAILS = ["devin", "antigravity", "claude", "cursor", "grok", "copilot", "github-copilot", "codex"] as const
+const HOME_SUBTREE_TAILS = ["Library/Application Support/opencode", ...STEWARD_DATA_IDS.map(id => `Library/Application Support/${id}`), ".ssh", ".aws", ".gnupg", ".codex", ".config/codex"] as const
+const XDG_SUBTREE_TAILS = ["codex"] as const
 
-const sensitiveReferenceAnchors = (osEnv: CrossOsEnv, realpathOf?: (target: string) => string): SensitiveAnchors => {
+const sensitiveReferenceAnchors = (
+  osEnv: CrossOsEnv,
+  protectedAnchors: ProtectedAnchors,
+  realpathOf?: (target: string) => string,
+): SensitiveAnchors => {
   // Anchors fold through the host-match identity: win32 `Wildcard.match`
   // runs "si", so a differently-cased spelling of a protected store is the
   // same store to the host. POSIX keeps case-exact identity (MH-45).
@@ -90,6 +96,8 @@ const sensitiveReferenceAnchors = (osEnv: CrossOsEnv, realpathOf?: (target: stri
   const p = pathFor(osEnv.platform)
   const fold = (value: string): string => hostMatchIdentity(normalizeLexical(value), osEnv.platform)
   const dataRoots = new Set<string>(), exact = new Set<string>(), subtrees = new Set<string>()
+  const homeSubtreeTails = [...HOME_SUBTREE_TAILS, ...GENERIC_PROTECTED_ANCHORS.homeTails, ...protectedAnchors.homeTails]
+  const xdgSubtreeTails = [...XDG_SUBTREE_TAILS, ...GENERIC_PROTECTED_ANCHORS.xdgTails, ...protectedAnchors.xdgTails]
   const addForRoots = (d: string, c: string, h: string, xc: string): void => {
     dataRoots.add(d)
     const db = `${d}/opencode.db`
@@ -98,8 +106,8 @@ const sensitiveReferenceAnchors = (osEnv: CrossOsEnv, realpathOf?: (target: stri
     for (const tail of XDG_EXACT_TAILS) exact.add(`${xc}/${tail}`)
     subtrees.add(c)
     for (const tail of DATA_SUBTREE_TAILS) subtrees.add(`${d}/${tail}`)
-    for (const tail of HOME_SUBTREE_TAILS) subtrees.add(fold(`${h}/${tail}`))
-    for (const tail of XDG_SUBTREE_TAILS) subtrees.add(`${xc}/${tail}`)
+    for (const tail of homeSubtreeTails) subtrees.add(fold(`${h}/${tail}`))
+    for (const tail of xdgSubtreeTails) subtrees.add(fold(`${xc}/${tail}`))
   }
   const data = fold(dirs.data), config = fold(dirs.config), home = fold(dirs.home), xdgConfig = fold(p.dirname(dirs.config))
   addForRoots(data, config, home, xdgConfig)
@@ -154,9 +162,10 @@ const referenceResources = (
   rows: readonly unknown[],
   cwd: string,
   osEnv: CrossOsEnv,
+  protectedAnchors: ProtectedAnchors,
   realpathOf?: (target: string) => string,
 ): string[] => {
-  const anchors = sensitiveReferenceAnchors(osEnv, realpathOf)
+  const anchors = sensitiveReferenceAnchors(osEnv, protectedAnchors, realpathOf)
   const p = pathFor(osEnv.platform)
   const root = normalizeLexical(cwd)
   const realRoot = tryRealpathWithTail(cwd, osEnv.platform, realpathOf) ?? root
@@ -225,6 +234,7 @@ export const bridgeCatalogPort =
     osEnv: CrossOsEnv = resolveCrossOsEnv(),
     profiles = RUNTIME_PROFILES,
     realpathOf?: (target: string) => string,
+    protectedAnchors: ProtectedAnchors = ALL_PROTECTED_ANCHORS,
   ) =>
     async (sessionID: string): Promise<BridgeCatalog> => {
       // The SESSION row names the project every scoped read runs under. The
@@ -309,7 +319,7 @@ export const bridgeCatalogPort =
         ...bridgeToolSurface({ registry, agents, session: sessionRow }),
         ...(sessionDirectory === undefined || references === undefined
           ? {}
-          : { references: referenceResources(references, sessionDirectory, osEnv, realpathOf) }),
+          : { references: referenceResources(references, sessionDirectory, osEnv, protectedAnchors, realpathOf) }),
         ...(parentSessionRules === undefined ? {} : { parentSessionRules }),
       }
     }

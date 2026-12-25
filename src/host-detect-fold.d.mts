@@ -72,13 +72,14 @@ export interface HarnessAcpResolution {
   readonly installPackage?: string
   readonly variantCommand?: string
   readonly variantInstallPackage?: string
+  readonly variantInstallVersion?: string
   readonly defaultRuntimeVariant?: "cli" | "language-server"
   readonly signInLabel?: string
   readonly fallbackCommands?: readonly string[]
   readonly commands?: readonly string[]
   readonly configAliases?: readonly string[]
   readonly homeFallback: readonly {
-    readonly base: string
+    readonly base: "home" | "localAppData"
     readonly relPath: string
     readonly extensions?: readonly string[]
   }[]

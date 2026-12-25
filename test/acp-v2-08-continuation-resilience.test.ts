@@ -38,6 +38,8 @@ import { runtimeForDriver } from "../src/opencode/runtime/state"
 import { sentMethods, sentParams } from "./journeys/support"
 import { FAKE_BIN } from "./support/engine"
 import { simulatedNativeIds } from "./support/native-inputs"
+import type { BundleQualificationVerifier, RouteQualificationEnv } from "../src/core/qualification-receipt"
+import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { rootParentage, verifiedChildParentage } from "./support/parentage"
 import { hostStorage, pluginHostDouble, setHostAppVersion } from "./support/plugin-host"
 import { readCapturedEnv, restoreSavedEnv, setEnv, SPAWN_ENV_FIXTURE } from "./support/spawn-env"
@@ -113,6 +115,8 @@ const createProfileDriver = (opts: {
   readonly scope?: NativeRoleScope
   readonly permissionBridge?: NativePermissionBridge
   readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence
+  readonly qualificationVerifier?: BundleQualificationVerifier
+  readonly qualificationEnv?: RouteQualificationEnv
   readonly assertPermission?: () => Promise<void>
 }): NativeDelegationDriver => {
   const prepareEngine = prepareProfileEngine(opts.profile, opts.bin, { ...process.env, ...opts.env })
@@ -130,6 +134,8 @@ const createProfileDriver = (opts: {
     ...(openSession === undefined ? {} : { openSession }),
     spawnEngine: (input) => prepareEngine(input).spawn(),
     ...(opts.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: opts.fsTakeoverEvidence }),
+    ...(opts.qualificationVerifier === undefined ? {} : { qualificationVerifier: opts.qualificationVerifier }),
+    ...(opts.qualificationEnv === undefined ? {} : { qualificationEnv: opts.qualificationEnv }),
     ...(opts.assertPermission === undefined ? {} : { assertPermission: opts.assertPermission }),
     ...(opts.permissionBridge === undefined ? {} : { permissionBridge: opts.permissionBridge }),
     roleScope: async () => roleScope,
@@ -1918,17 +1924,22 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
           { action: "read", resource: "*", effect: "deny" },
         ],
       }
-      const stampedProvenance = prepareProfileEngine(antigravityProfile, bin, { PATH: process.env.PATH ?? "" })({
+      const preparedV1 = prepareProfileEngine(antigravityProfile, bin, { PATH: process.env.PATH ?? "" })({
         cwd: dir,
         events: {},
-      }).acpBinaryProvenance
-      const evidenceV1: EngineFsTakeoverEvidence = {
-        harness: "antigravity",
-        acpBinary: stampedProvenance,
-        readTextFile: true,
-        writeTextFile: true,
-        evidence: "verified v1 fs takeover",
-      }
+      })
+      const trustedV1 = buildSyntheticTrustedQualification({
+        harnessId: antigravityProfile.id,
+        dialectId: antigravityProfile.dialect.id,
+        version: "1.5.24",
+        executableSha256: preparedV1.acpBinaryProvenance.identity!.sha256,
+        resolvedBin: preparedV1.acpBinaryProvenance.identity!.realpath,
+        argv: preparedV1.preparedArgv ?? [preparedV1.acpBinaryProvenance.identity!.realpath],
+        cwd: dir,
+        effectiveMode: antigravityProfile.delegatedMode,
+        rules: restrictedScope.kind === "resolved" ? restrictedScope.rules : [],
+        actions: [["read", "deny"], ["edit", "deny"]],
+      })
 
       const driver1 = createProfileDriver({
         profile: antigravityProfile,
@@ -1941,7 +1952,8 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
           FAKE_ACP_LOG: join(dir, "wire-1.ndjson"),
         },
         scope: restrictedScope,
-        fsTakeoverEvidence: evidenceV1,
+        qualificationVerifier: trustedV1.verifier,
+        qualificationEnv: trustedV1.qualificationEnv,
         assertPermission: async () => {},
         parentage: verifiedChildParentage("ses_parent_cap"),
       })
@@ -1979,7 +1991,8 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
           FAKE_ACP_LOG: wire2,
         },
         scope: restrictedScope,
-        fsTakeoverEvidence: evidenceV1,
+        qualificationVerifier: trustedV1.verifier,
+        qualificationEnv: trustedV1.qualificationEnv,
         assertPermission: async () => {},
         parentage: verifiedChildParentage("ses_parent_cap"),
       })

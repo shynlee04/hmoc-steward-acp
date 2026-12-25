@@ -132,7 +132,11 @@ const implOf = (sidecar: LegacyDispatchCellSidecar): DispatchCellImpl => {
   return impl
 }
 
-export const upgradeLegacyDispatchCell = (existing: object, fallbackModelId: string): ProviderDispatchCell | undefined => {
+export const upgradeLegacyDispatchCell = (
+  existing: object,
+  fallbackModelId: string,
+  locationKey?: string,
+): ProviderDispatchCell | undefined => {
   const raw = unwrapRawLegacyDispatchCell(existing)
   if (!isLegacyDispatchCell(raw)) return undefined
   const sidecars = (globalThis.__hmocStewardDispatchLegacySidecarsV1 ??= new WeakMap())
@@ -142,6 +146,9 @@ export const upgradeLegacyDispatchCell = (existing: object, fallbackModelId: str
     sidecars.set(raw, sidecar)
   } else {
     sidecar.impl = buildLegacyDispatchCellImpl(sidecar)
+  }
+  if (locationKey !== undefined && sidecar.deps !== undefined && sidecar.deps.locationKey === undefined) {
+    sidecar.deps = { ...sidecar.deps, locationKey }
   }
   patchLegacyDispatchEvents(sidecar)
   if (sidecar.adapter === undefined) {

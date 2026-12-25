@@ -1,5 +1,5 @@
 import type { HarnessEngine } from "./engine-port"
-import type { HarnessProfile } from "./harness-profile"
+import type { HarnessProfile } from "./harness-profile-types"
 import { modesMatch } from "./core/mode-policy"
 import {
   acpErrorFacts,

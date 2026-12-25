@@ -43,14 +43,23 @@ export interface DetachedSubagentCorrelatedEvent {
   readonly extraMetadata?: Readonly<Record<string, DetachedJson>>
 }
 
+export type ChildProgress = Readonly<{
+  readonly kind: "progress"
+  readonly childId: string
+  readonly text: string
+  readonly channel: DetachedSubagentProgressChannel
+}>
+
+export type ChildTerminal = Readonly<{
+  readonly kind: "completed"
+  readonly childId: string
+  readonly state: DetachedSubagentTerminal
+  readonly summary: string
+}>
+
 export type DetachedSubagentWatcherEvent =
   | DetachedSubagentCorrelatedEvent
-  | {
-    readonly kind: "progress"
-    readonly childId: string
-    readonly text: string
-    readonly channel: DetachedSubagentProgressChannel
-  }
+  | ChildProgress
   | {
     readonly kind: "tool-call"
     readonly childId: string
@@ -67,12 +76,7 @@ export type DetachedSubagentWatcherEvent =
     readonly status: DetachedSubagentToolStatus
     readonly output: string
   }
-  | {
-    readonly kind: "completed"
-    readonly childId: string
-    readonly state: DetachedSubagentTerminal
-    readonly summary: string
-  }
+  | ChildTerminal
 
 export interface DetachedSubagentWatcherCallbacks {
   readonly onCorrelated: (
@@ -133,6 +137,9 @@ export interface DetachedSubagentOutcome {
 export interface DetachedHeldChildView {
   readonly childID: string
   readonly title?: string
+  readonly background?: boolean
+  readonly paused?: boolean
+  readonly detachedLive?: boolean
   readonly lifecycle: "running" | "launch-acknowledged" | "foreground-ended" | "terminal"
   readonly terminalState?: DetachedSubagentTerminal
   readonly terminalSummary?: string
@@ -164,11 +171,15 @@ export const summarizeHeldDetachedOutcome = (
 ): DetachedSubagentOutcome | undefined => {
   if (children.length === 0) return undefined
   const childSessionIDs = children.map((c) => c.childID)
-  const anyChildRunning = children.some((c) => c.lifecycle === "running" || c.lifecycle === "launch-acknowledged")
+  const isChildActive = (c: DetachedHeldChildView): boolean =>
+    c.lifecycle === "running" || c.lifecycle === "launch-acknowledged"
+  const anyChildRunning = children.some(isChildActive)
   if (anyChildRunning || (!opts.atTurnEnd && opts.hasPendingLaunch)) {
     if (!opts.atTurnEnd) return undefined
+    const anyDetachedActive = children.some((c) =>
+      isChildActive(c) && (c.detachedLive === true || (c.detachedLive === undefined && (c.background === true || c.paused === true))))
     const ids = childSessionIDs.join(", ")
-    return opts.cancelled
+    return opts.cancelled && !anyDetachedActive
       ? { state: "cancelled", output: `Subagent cancelled (sessionID: ${ids})`, childSessionIDs }
       : { state: "running", output: `Subagent running in background (sessionID: ${ids})`, childSessionIDs }
   }

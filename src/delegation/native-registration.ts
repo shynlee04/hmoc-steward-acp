@@ -26,6 +26,7 @@ import { createNativeSelectionObserver } from "../opencode/selection-provenance"
 import type { NativeSelectionReceipt } from "../opencode/selection-provenance"
 import type { NativeForeignChildrenPort } from "../opencode/native-subagent-children"
 import type { DetachedSubagentWatcherFactory } from "../core/detached-subagent-watcher"
+import type { BundleQualificationVerifier, RouteQualificationEnv } from "../core/qualification-receipt"
 import type { EngineFsTakeoverEvidence } from "../engine-launch"
 import type { NativeFsAssertInput } from "../opencode/native-fs"
 import type { WorkspaceGuard } from "../opencode/workspace-guard"
@@ -283,6 +284,8 @@ export interface NativeRegistrationDeps {
   readonly prepareEngine?: NativePrepareEngine
   readonly openSession?: OpenHarnessSession
   readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence | (() => EngineFsTakeoverEvidence | undefined)
+  readonly qualificationVerifier?: BundleQualificationVerifier
+  readonly qualificationEnv?: RouteQualificationEnv
   readonly assertPermission?: (input: NativeFsAssertInput) => Promise<void>
   readonly workspaceGuard?: WorkspaceGuard
   readonly permissionBridge?: NativePermissionBridge
@@ -622,6 +625,8 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
     ...(deps.openSession === undefined ? {} : { openSession: deps.openSession }),
     ...(deps.detachedChildWatcher === undefined ? {} : { detachedChildWatcher: deps.detachedChildWatcher }),
     ...(deps.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: deps.fsTakeoverEvidence }),
+    ...(deps.qualificationVerifier === undefined ? {} : { qualificationVerifier: deps.qualificationVerifier }),
+    ...(deps.qualificationEnv === undefined ? {} : { qualificationEnv: deps.qualificationEnv }),
     ...(assertPermission === undefined ? {} : { assertPermission }),
     ...(deps.workspaceGuard === undefined ? {} : { workspaceGuard: deps.workspaceGuard }),
     ...(deps.permissionBridge === undefined ? {} : { permissionBridge: deps.permissionBridge }),

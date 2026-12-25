@@ -1,8 +1,8 @@
 import { readdir } from "node:fs/promises"
 import {
   mergeDetachedLaunchMetadata,
+  type ChildProgress,
   type DetachedJson,
-  type DetachedSubagentTerminal,
   type DetachedSubagentWatcherFactory,
   type DetachedSubagentWatcherOptions,
   type DetachedSubagentWatcherPort,
@@ -12,10 +12,8 @@ import {
   ANTIGRAVITY_NATIVE_ID_RE,
   MAX_DETACHED_CHILDREN,
   antigravityManagedPath,
-  antigravityTerminalFromRecord,
   isAntigravityDetachedLaunch,
   isAntigravityForceCancelNotice,
-  matchAntigravityChildSystemNotice,
   readAntigravityInbox,
   readAntigravitySubagentRecord,
   readAntigravitySwarmMembers,
@@ -24,11 +22,8 @@ import {
   type AntigravityInboxMessage,
   type AntigravitySwarmMember,
 } from "./child-disk"
-import {
-  antigravityTrackOptions,
-  processAntigravityTranscriptLine,
-  type PendingChildTool,
-} from "./child-events"
+import { antigravityTrackOptions, processAntigravityTranscriptLine, type PendingChildTool } from "./child-events"
+import { foldAntigravityChildEvidence } from "./child-evidence"
 
 const DEFAULT_POLL_MS = 250
 const DEFAULT_UNRESOLVED_GRACE_POLLS = 20
@@ -59,6 +54,7 @@ interface ActiveChildState {
   lastAssistantText: string
   lastErrorText: string
   transcriptCanceled: boolean
+  readonly emittedMessageKeys: Set<string>
 }
 
 export interface AntigravityChildWatcherOptions extends DetachedSubagentWatcherOptions {
@@ -205,6 +201,7 @@ export const createAntigravityChildWatcher = (
         lastAssistantText: "",
         lastErrorText: "",
         transcriptCanceled: false,
+        emittedMessageKeys: new Set(),
       })
       options.onEvent({
         kind: "correlated",
@@ -231,99 +228,83 @@ export const createAntigravityChildWatcher = (
       if (stopped) return
       await tailTranscript(child, false)
       if (stopped) return
-      let terminal: DetachedSubagentTerminal | undefined
-      let summary = ""
-      let directMsg: AntigravityInboxMessage | undefined
-      let forceCanceled = false
-      const swarm = swarmMembers.get(childId)
-      if (swarm !== undefined) {
-        if (swarm.killed) terminal = "cancelled"
-        else if (swarm.stopped) terminal = "completed"
-      }
-      if (terminal === undefined && parentInbox !== undefined) {
-        let errorNotice: string | undefined
-        let idleNotice: string | undefined
-        for (let i = parentInbox.length - 1; i >= 0; i -= 1) {
-          const msg = parentInbox[i]!
-          if (!child.isSwarm && directMsg === undefined && msg.sender === childId) directMsg = msg
-          const matched = matchAntigravityChildSystemNotice(msg, childId)
-          if (matched?.state === "error" && errorNotice === undefined) errorNotice = matched.content
-          else if (matched?.state === "completed" && idleNotice === undefined) idleNotice = matched.content
-        }
-        if (errorNotice !== undefined) {
-          terminal = "error"
-          summary = errorNotice
-        } else if (!child.isSwarm && directMsg !== undefined) {
-          terminal = "completed"
-          summary = (directMsg.content ?? "").trim()
-        } else if (!child.isSwarm && idleNotice !== undefined) {
-          terminal = "completed"
-          summary = child.lastAssistantText || idleNotice
-        }
-      }
-      if (terminal === undefined) {
-        const disk = await readAntigravitySubagentRecord(rootReal, options.rootSessionId, childId, platform)
-        terminal = antigravityTerminalFromRecord(disk?.state)
-      }
-      if (terminal === undefined && parentInbox !== undefined) {
-        const hasNewForceCancel = parentInbox.some((m) => {
-          if (!isAntigravityForceCancelNotice(m)) return false
-          const noticeMs = m.timestamp === undefined ? Number.NaN : Date.parse(m.timestamp)
-          if (child.launchTimestampMs !== undefined && Number.isFinite(noticeMs)) {
-            return noticeMs >= child.launchTimestampMs
-          }
-          if (m.id !== undefined && child.priorPollForceCancelIds.has(m.id)) return false
-          if (child.launchMtimeMs !== undefined && m.mtimeMs !== undefined && m.mtimeMs !== child.launchMtimeMs) {
-            return m.mtimeMs > child.launchMtimeMs
-          }
-          return m.id === undefined || !child.seenForceCancelIds.has(m.id)
-        })
-        if (hasNewForceCancel) {
-          terminal = "cancelled"
-          forceCanceled = true
-        }
-      }
-      if (terminal === undefined && child.transcriptCanceled) terminal = "cancelled"
+      const record = await readAntigravitySubagentRecord(rootReal, options.rootSessionId, childId, platform)
+      if (stopped) return
+      const evidence = foldAntigravityChildEvidence({
+        childId,
+        isSwarm: child.isSwarm,
+        swarm: swarmMembers.get(childId),
+        record,
+        parentInbox,
+        transcriptCanceled: child.transcriptCanceled,
+        ...(child.launchTimestampMs === undefined ? {} : { launchTimestampMs: child.launchTimestampMs }),
+        ...(child.launchMtimeMs === undefined ? {} : { launchMtimeMs: child.launchMtimeMs }),
+        priorPollForceCancelIds: child.priorPollForceCancelIds,
+        seenForceCancelIds: child.seenForceCancelIds,
+      })
+      let terminal = evidence.terminal
       if (terminal !== undefined) {
         await tailTranscript(child, true)
         if (stopped) return
-        // Reconcile the race where parent inbox lands before child's transcript flushes the send_message result.
-        if (directMsg !== undefined) {
-          for (let i = child.pendingTools.length - 1; i >= 0; i -= 1) {
-            const pendingTool = child.pendingTools[i]!
-            if (pendingTool.name !== "send_message") continue
-            child.pendingTools.splice(i, 1)
-            options.onEvent({
-              kind: "tool-result",
-              childId: child.childId,
-              toolCallId: pendingTool.toolCallId,
-              name: pendingTool.name,
-              rawInput: pendingTool.rawInput,
-              status: "completed",
-              output: "Message delivered to parent.",
-            })
-            break
-          }
+        if (child.transcriptCanceled && terminal.state !== "cancelled") {
+          terminal = undefined
         }
-        if (forceCanceled) {
-          for (const bgTool of child.backgroundTasks.values()) {
-            options.onEvent({
-              kind: "tool-result",
-              childId: child.childId,
-              toolCallId: bgTool.toolCallId,
-              name: bgTool.name,
-              rawInput: bgTool.rawInput,
-              status: "cancelled",
-              output: "Background task stopped due to user force cancellation.",
-            })
-          }
-          child.backgroundTasks.clear()
-        }
-        active.delete(childId)
-        const finalSummary =
-          summary !== "" ? summary : (terminal === "error" ? (child.lastErrorText || child.lastAssistantText) : child.lastAssistantText)
-        options.onEvent({ kind: "completed", childId, state: terminal, summary: finalSummary })
       }
+      const emitDelivery = (delivery: { readonly key: string; readonly text: string }): void => {
+        if (child.emittedMessageKeys.has(delivery.key)) return
+        child.emittedMessageKeys.add(delivery.key)
+        const pendingTool = child.pendingTools.find((entry) => entry.name === "send_message" && entry.delivered !== true)
+        if (pendingTool !== undefined) {
+          pendingTool.delivered = true
+          options.onEvent({
+            kind: "tool-result",
+            childId: child.childId,
+            toolCallId: pendingTool.toolCallId,
+            name: pendingTool.name,
+            rawInput: pendingTool.rawInput,
+            status: "completed",
+            output: "Message delivered to parent.",
+          })
+        }
+        if (delivery.text.trim() !== "") {
+          options.onEvent({ kind: "progress", childId: child.childId, text: delivery.text, channel: "text" })
+        }
+      }
+      for (const event of evidence.progress) {
+        if (child.emittedMessageKeys.has(event.key)) continue
+        child.emittedMessageKeys.add(event.key)
+        const progress: ChildProgress = {
+          kind: "progress",
+          childId: event.childId,
+          text: event.text,
+          channel: event.channel,
+        }
+        options.onEvent(progress)
+      }
+      for (const delivery of evidence.deliveries) emitDelivery(delivery)
+      if (terminal === undefined) continue
+      if (terminal.forceCanceled) {
+        for (const bgTool of child.backgroundTasks.values()) {
+          options.onEvent({
+            kind: "tool-result",
+            childId: child.childId,
+            toolCallId: bgTool.toolCallId,
+            name: bgTool.name,
+            rawInput: bgTool.rawInput,
+            status: "cancelled",
+            output: "Background task stopped due to user force cancellation.",
+          })
+        }
+        child.backgroundTasks.clear()
+      }
+      active.delete(childId)
+      const finalSummary =
+        terminal.summary !== ""
+          ? terminal.summary
+          : terminal.state === "error"
+            ? (child.lastErrorText || child.lastAssistantText)
+            : child.lastAssistantText
+      options.onEvent({ kind: "completed", childId, state: terminal.state, summary: finalSummary })
     }
   }
 

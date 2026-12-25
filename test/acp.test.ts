@@ -349,12 +349,29 @@ describe("Acp over scripted fake", () => {
     expect((Object.prototype as Record<string, unknown>)["polluted"]).toBeUndefined()
   })
 
-  test("a malformed initialize payload yields honest sparse facts — never a crash or invented fields (SET-02)", async () => {
-    const log = logPath()
-    const acp = await spawnFake(log, { env: { FAKE_ACP_INIT_MALFORMED: "1" } })
-    expect(acp.initialized).toEqual({})
-    const session = await acp.newSession(process.cwd())
-    expect(session.sessionId).toContain("fake-session")
+  test("a malformed initialize payload is rejected on runtime spawn and yields honest sparse facts in diagnostic mode (SET-02)", async () => {
+    const runtimeLog = logPath()
+    await expect(spawnFake(runtimeLog, { env: { FAKE_ACP_INIT_MALFORMED: "1" } })).rejects.toThrow(/initialize|protocol/i)
+    expect(sentMethods(runtimeLog)).toEqual(["initialize"])
+
+    const diagLog = logPath()
+    const inspection = await Acp.spawn({
+      argv: [FAKE, "acp"],
+      cwd: process.cwd(),
+      autoApprove: false,
+      requestTimeoutMs: 5_000,
+      mode: "diagnostic",
+      env: {
+        FAKE_ACP_LOG: diagLog,
+        FAKE_ACP_SCENARIO: "basic",
+        FAKE_ACP_INIT_MALFORMED: "1",
+      },
+      dialect: devinDialect,
+    })
+    expect(inspection.mode).toBe("diagnostic")
+    expect(inspection.closed).toBe(true)
+    expect(inspection.initialized).toEqual({})
+    expect(sentMethods(diagLog)).toEqual(["initialize"])
   })
 
   test("an initialize _meta rides the parsed result verbatim as vendor extension data (SET-02)", async () => {

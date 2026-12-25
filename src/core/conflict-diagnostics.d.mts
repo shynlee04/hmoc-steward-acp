@@ -44,6 +44,7 @@ export interface DiagnosticRedactionOptions {
   readonly homeDir?: string
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly platform?: string
+  readonly harnessLabels?: Readonly<Record<string, string>>
 }
 
 export interface DiagnosticFaultInput extends DiagnosticRedactionOptions {
@@ -143,9 +144,11 @@ export interface DiagnosticsReportInput {
     readonly desktop: DiagnosticsDesktopProbe
   }
   readonly harnesses: readonly DiagnosticsHarnessEntry[]
+  readonly configPath?: string
   readonly configError?: string
   readonly invalidClaims?: readonly string[]
   readonly conflicts?: readonly DiagnosticFaultInput[]
+  readonly harnessLabels?: Readonly<Record<string, string>>
 }
 
 export interface RedactedDiagnosticsReport {
@@ -154,6 +157,7 @@ export interface RedactedDiagnosticsReport {
   readonly host: DiagnosticsReportInput["host"]
   readonly opencode: DiagnosticsReportInput["opencode"] & { readonly verdict: OpenCodeHostVerdict }
   readonly harnesses: readonly DiagnosticsHarnessEntry[]
+  readonly targetConfig?: string
   readonly configError?: string
   readonly invalidClaims?: readonly string[]
   readonly trueConflicts: readonly TrueConflictVerdict[]
@@ -192,4 +196,5 @@ export function formatEditInvariantFailure(input: {
   readonly isWsl?: boolean
   readonly opencodeVersion?: string
   readonly homeDir?: string
+  readonly diagnosticsCommand?: string
 }): readonly [string, string]

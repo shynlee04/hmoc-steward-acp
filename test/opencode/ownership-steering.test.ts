@@ -1410,9 +1410,15 @@ describe("M3 R1/R3: SessionOwnershipRegistry, cross-driver eviction, exception-f
         ),
       )).stream,
     )
-    expect(ppParts.filter((p) => p.type === "error")).toEqual([])
-    // First roleReadCount came from beforeForeignReconcile; switchCause !== undefined invalidated prePermission -> second read!
-    expect(roleReadCount).toBe(2)
+    // Under ADR-008 Decision 28 Row 1, beforeForeignReconcile still runs
+    // permission admission once before session/load, then echo-only reconcile
+    // persists phase: "accepted" and pauses visibly without prompting or switching.
+    expect(ppParts.some((p) => p.type === "error")).toBe(true)
+    expect(roleReadCount).toBe(1)
+    expect(readSessionBindingDocument(await storage.get(`bindings/${swChild}`))).toMatchObject({
+      kind: "ok",
+      binding: { phase: "accepted", foreignAck: null },
+    })
   })
 
   test("cancelled fresh-mint & compaction-rotation never mark replayed history or barrier IDs as cancelled", async () => {

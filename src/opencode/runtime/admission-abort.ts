@@ -8,16 +8,9 @@ import { BINDING_PREFIX, PENDING_SWITCH_PREFIX } from "./binding-format"
 import type { RuntimeServingSession } from "./engine-session"
 import { journal } from "./journal"
 import { errorStream, finishedStream } from "./language-stream"
-import { steerSettleDeadlineMs } from "./lifecycle"
+import { abortSettleWaitMs, raceBoundedInterruptible, steerSettleDeadlineMs } from "./cancel-deadline"
 import { cancelSessionMcpBridgeInFlight } from "./mcp-bridge-session"
 import type { ProviderRuntime } from "./state"
-
-const DEFAULT_ABORT_SETTLE_WAIT_MS = 5_000
-
-const abortSettleWaitMs = (): number => {
-  const raw = Number(process.env.HMOC_ABORT_SETTLE_WAIT_MS)
-  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_ABORT_SETTLE_WAIT_MS
-}
 
 interface TaintedForeignSession {
   readonly foreignSessionID: string
@@ -102,30 +95,6 @@ const hasInterruptibleSessionState = (runtime: ProviderRuntime, state: RuntimeAb
   runtime.mcpBridges.has(sessionID) ||
   runtime.mcpBridges.has(`${PENDING_SWITCH_PREFIX}${sessionID}`) ||
   hasForeignTurn(runtime, sessionID, false)
-
-const raceBoundedInterruptible = async (
-  waiter: Promise<unknown> | undefined,
-  ms: number,
-  signal?: AbortSignal,
-): Promise<void> => {
-  if (signal?.aborted || ms <= 0) return
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let onAbort: (() => void) | undefined
-  const bounded = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, ms)
-    timer.unref?.()
-    if (signal !== undefined) {
-      onAbort = () => resolve()
-      signal.addEventListener("abort", onAbort, { once: true })
-    }
-  })
-  try {
-    await (waiter !== undefined ? Promise.race([waiter.then(() => undefined, () => undefined), bounded]) : bounded)
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-    if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort)
-  }
-}
 
 export const registerActiveSessionStream = (
   runtime: ProviderRuntime,
@@ -216,9 +185,13 @@ export const interruptSession = async (
         tasks.push(cancel().catch(() => {}))
       }
     }
-    for (const [accountKey, foreignSessionID, turn] of runtime.activeForeignTurns.scopedEntries()) {
-      if (turn.nativeSessionID !== sessionID) continue
-      runtime.permissionRouter.abortParentSubagents(foreignSessionID, accountKey, true)
+    const capturedTurns = [...runtime.activeForeignTurns.scopedEntries()]
+      .filter(([, , turn]) => turn.nativeSessionID === sessionID)
+      .map(([accountKey, foreignSessionID, turn]) => ({ accountKey, foreignSessionID, turn }))
+    for (const { accountKey, foreignSessionID, turn } of capturedTurns) {
+      if (runtime.activeForeignTurns.getFor(accountKey, foreignSessionID)?.turnId === turn.turnId) {
+        runtime.permissionRouter.abortParentSubagents(foreignSessionID, accountKey, true)
+      }
       if (turn.cancelTurn !== undefined) {
         tasks.push(Promise.resolve(turn.cancelTurn(undefined)).catch(() => {}))
       }

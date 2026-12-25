@@ -6,18 +6,30 @@ import ts from "typescript"
 const ROOT = join(import.meta.dirname, "..")
 const IS_PRIVATE_CHECKOUT = existsSync(join(ROOT, ".publicignore"))
 const REQUIRED = [
+  "src/core/index.ts",
+  "src/core/harness-bundle.ts",
   "src/core/permission-narrowing.ts",
   "src/core/permission-policy.ts",
   "src/core/session-bridge.ts",
   "src/core/tool-bridge.ts",
   "src/core/trajectory-transition-planner.ts",
+  "src/harnesses/bundles.ts",
+  "src/harnesses/registry.ts",
   "src/harnesses/antigravity/index.ts",
   "src/harnesses/devin/index.ts",
+  "src/harnesses/claude-acp/index.ts",
+  "src/harnesses/cursor/index.ts",
+  "src/harnesses/github-copilot/index.ts",
   "src/opencode/plugin.ts",
   "src/opencode/host-capabilities.ts",
   "src/opencode/workspace-guard.ts",
   "src/opencode/provider-adapter.ts",
   "src/protocol/permission.ts",
+] as const
+const WAVE_B_SUB500_HELPERS = [
+  "src/acp-requests.ts",
+  "src/delegation/session-hooks.ts",
+  "src/delegation/bridge-catalog-port.ts",
 ] as const
 const PREVIEW_PROTOCOL_REQUIRED = [
   "src/protocol/v1-permission.ts",
@@ -451,44 +463,100 @@ describe("Phase 3 module boundaries", () => {
       .map((path) => ({ path, lines: lineCount(readFileSync(path, "utf8")) }))
       .filter((entry) => entry.lines > 1000)
     expect(oversized).toEqual([])
+    expect(lineCount("const line = 1\n".repeat(1001))).toBeGreaterThan(1000)
+    expect(lineCount("const line = 1\n".repeat(1000))).toBe(1000)
   })
 
-  test("every Phase 3 module stays below 500 LOC and has zero escape hatches", () => {
+  test("every Phase 3 module (recursively across src/{opencode,harnesses,core,protocol}) and Wave B helpers stay below 500 LOC with zero escape hatches", () => {
     const files = [
       ...sourceFiles(join(ROOT, "src", "opencode")),
       ...sourceFiles(join(ROOT, "src", "harnesses")),
-      ...[
-        "artifact-upgrade.ts",
-        "config-precedence.ts",
-        "conflict-diagnostics.mjs",
-        "detached-subagent-watcher.ts",
-        "discovery-helpers.ts",
-        "granular-deny-store.ts",
-        "harness-contract.ts",
-        "harness-permission-config.ts",
-        "harness-session.ts",
-        "legacy-disable.ts",
-        "mode-policy.ts",
-        "permission-action.ts",
-        "permission-mcp.ts",
-        "permission-narrowing.ts",
-        "permission-policy.ts",
-        "permission-coverage.ts",
-        "plugin-id-migration.ts",
-        "session-bridge.ts",
-        "tool-bridge.ts",
-        "trajectory-transition-planner.ts",
-      ]
-        .map((name) => join(ROOT, "src", "core", name))
-        .filter((path) => existsSync(path)),
+      ...sourceFiles(join(ROOT, "src", "core")),
       ...sourceFiles(join(ROOT, "src", "protocol")),
+      ...WAVE_B_SUB500_HELPERS.map((rel) => join(ROOT, rel)),
     ]
-    expect(files.length).toBeGreaterThanOrEqual(REQUIRED.length)
+    expect(files.length).toBeGreaterThanOrEqual(REQUIRED.length + WAVE_B_SUB500_HELPERS.length)
     for (const path of files) {
+      expect(existsSync(path)).toBe(true)
       const rel = relative(ROOT, path).replaceAll("\\", "/")
       const source = readFileSync(path, "utf8")
       expect({ path: rel, violations: moduleViolations(source, rel) }).toEqual({ path: rel, violations: [] })
     }
+    for (const rel of WAVE_B_SUB500_HELPERS) {
+      const plantedOversize = `${"const line = 1\n".repeat(500)}`
+      expect(moduleViolations(plantedOversize, rel)).toEqual(["size"])
+    }
+  })
+
+  test("core SPI and vertical harness modules carry zero runtime devDependency imports (including transitive zod)", () => {
+    const pkgRaw: unknown = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"))
+    const devDepNames = new Set<string>(
+      typeof pkgRaw === "object" && pkgRaw !== null && "devDependencies" in pkgRaw && typeof pkgRaw.devDependencies === "object" && pkgRaw.devDependencies !== null
+        ? Object.keys(pkgRaw.devDependencies)
+        : [],
+    )
+    expect(devDepNames.has("zod")).toBe(true)
+
+    const barePkgOf = (spec: string): string | undefined => {
+      if (spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("node:") || spec === "bun" || spec.startsWith("bun:")) {
+        return undefined
+      }
+      if (spec.startsWith("@")) {
+        const parts = spec.split("/")
+        return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : spec
+      }
+      return spec.split("/")[0]
+    }
+
+    const findDevDepReaches = (
+      entryRels: readonly string[],
+      readSource: (rel: string) => string = (rel) => readFileSync(join(ROOT, rel), "utf8"),
+    ): string[] => {
+      const visited = new Set<string>()
+      const queue = [...entryRels]
+      const hits: string[] = []
+      while (queue.length > 0) {
+        const rel = queue.shift()!
+        if (visited.has(rel)) continue
+        visited.add(rel)
+        for (const spec of importSpecifiersOf(readSource(rel), rel)) {
+          const pkg = barePkgOf(spec)
+          if (pkg !== undefined && devDepNames.has(pkg)) {
+            hits.push(`${rel}->${spec}`)
+            continue
+          }
+          if (!spec.startsWith("./") && !spec.startsWith("../")) continue
+          const target = resolveLocalImport(ROOT, rel, spec)
+          if (target !== undefined) queue.push(target)
+        }
+      }
+      return hits.sort()
+    }
+
+    const entryRels = [
+      "src/core/index.ts",
+      "src/core/harness-bundle.ts",
+      ...(existsSync(join(ROOT, "src", "core", "qualification-receipt.ts")) ? ["src/core/qualification-receipt.ts"] : []),
+      ...sourceFiles(join(ROOT, "src", "harnesses"))
+        .map((abs) => relative(ROOT, abs).replaceAll("\\", "/"))
+        .filter((rel) => /^src\/harnesses\/[^/]+\//.test(rel)),
+    ].sort()
+    expect(entryRels.length).toBeGreaterThanOrEqual(27)
+    expect(findDevDepReaches(entryRels)).toEqual([])
+
+    const plantedZod = findDevDepReaches(["src/core/harness-bundle.ts"], (rel) =>
+      rel === "src/core/harness-bundle.ts"
+        ? `${readFileSync(join(ROOT, rel), "utf8")}\nimport { z } from "zod"\nvoid z\n`
+        : readFileSync(join(ROOT, rel), "utf8"),
+    )
+    expect(plantedZod).toEqual(["src/core/harness-bundle.ts->zod"])
+
+    const plantedVerticalZod = findDevDepReaches(["src/harnesses/devin/index.ts"], (rel) =>
+      rel === "src/harnesses/devin/profile.ts"
+        ? `${readFileSync(join(ROOT, rel), "utf8")}\nimport { z } from "zod/v4"\nvoid z\n`
+        : readFileSync(join(ROOT, rel), "utf8"),
+    )
+    expect(plantedVerticalZod).toEqual(["src/harnesses/devin/profile.ts->zod/v4"])
   })
 
   test("planted size, any, suppression, double-cast, unknown-cast, never-cast, eslint-disable, and legacy imports fail while typed clean code passes", () => {

@@ -2,16 +2,16 @@
 // ACP engine satisfies. The native delegation driver consumes it whole and
 // narrows it to its CanonicalHarnessSession. Wire details
 // stay inside ./acp — this port names only the method surface.
+import type { McpServerEntry } from "./acp-model-selection"
 import type {
   AcpClientCapabilities,
   AcpEvents,
   AcpJsonObject,
   LoadSessionResult,
-  McpServerEntry,
   NewSessionResult,
   PromptContent,
   PromptOutcome,
-} from "./acp"
+} from "./acp-types"
 
 export interface HarnessEngine {
   readonly alive: boolean

@@ -33,9 +33,9 @@ import type {
   SessionMode,
 } from "./acp-types"
 import { asPlainRecord as asRecord } from "./protocol/plain-record"
-import { TERMINAL_FAILURE_CLASSES } from "./wire-dialect"
-import type { FailureClass, SessionVendorCatalog } from "./wire-dialect"
-import type { HarnessProfile } from "./harness-profile"
+import { TERMINAL_FAILURE_CLASSES } from "./wire-dialect-core"
+import type { FailureClass, SessionVendorCatalog } from "./wire-dialect-core"
+import type { HarnessProfile } from "./harness-profile-types"
 import {
   optionMetaOf,
 } from "./core/catalog-evidence"

@@ -1,10 +1,10 @@
-import { normalizeSteerSelection, serializeChildSteer, type SessionOwnershipRegistry } from "../opencode/provider-adapter"
+import { parseDurableSeq } from "../core/interrupt-sequencer"
+import { normalizeSteerSelection, serializeChildSteer, type SessionOwnershipRegistry, type SessionOwnershipState } from "../opencode/provider-adapter"
 import type { NativeDelegationDriver } from "../opencode/provider-adapter"
 import type { HarnessProfile } from "../harness-profile"
 import { asPlainRecord } from "../protocol/plain-record"
 import type { ProviderDispatchCell } from "./dispatch-cell"
 import {
-  durableSeqOf,
   isReplayedHostEvent,
   MAX_TRACKED_INBOX_PER_SESSION,
   MAX_TRACKED_SESSIONS,
@@ -196,10 +196,11 @@ const deleteConfirmedUser = (state: InboxSteerState, sessionID: string, inboxID:
 
 const isReplayOrDuplicate = (state: InboxSteerState, event: Record<string, unknown>, sessionID: string): boolean => {
   if (isReplayedHostEvent(event)) return true
-  const seq = durableSeqOf(event)
-  if (seq !== undefined) {
-    if (seq <= (state.inboxSequences.get(sessionID) ?? -1)) return true
-    touchLruMap(state.inboxSequences, sessionID, seq, MAX_TRACKED_SESSIONS)
+  const parsed = parseDurableSeq(event)
+  if (parsed.kind === "invalid") return true
+  if (parsed.kind === "valid") {
+    if (parsed.seq <= (state.inboxSequences.get(sessionID) ?? -1)) return true
+    touchLruMap(state.inboxSequences, sessionID, parsed.seq, MAX_TRACKED_SESSIONS)
   }
   return false
 }
@@ -210,10 +211,16 @@ const findOwningDriver = (
   ownershipRegistry?: SessionOwnershipRegistry,
 ): NativeDelegationDriver | undefined => {
   const activeHarness = ownershipRegistry?.activeStateOf(sessionID)?.activeTurn?.harness
-  for (const target of targets) {
-    if (activeHarness !== undefined && target.profile.id !== undefined && target.profile.id !== activeHarness) {
-      continue
+  const eligible = targets.filter(
+    (target) => activeHarness === undefined || target.profile.id === undefined || target.profile.id === activeHarness,
+  )
+  for (const target of eligible) {
+    for (const owner of target.cell.owners()) {
+      if (owner.inFlightClaim(sessionID) !== undefined) return owner
     }
+    if (target.driver.inFlightClaim(sessionID) !== undefined) return target.driver
+  }
+  for (const target of eligible) {
     for (const owner of target.cell.owners()) {
       if (owner.ownsChild(sessionID)) return owner
     }
@@ -248,9 +255,10 @@ export const handleInboxSteerEvent = (
 
   if (type === "session.inbox.delivered" || type === "session.inbox.cancelled") {
     if (isReplayedHostEvent(event)) return true
-    const seq = durableSeqOf(event)
-    if (seq !== undefined && seq > (state.inboxSequences.get(sessionID) ?? -1)) {
-      touchLruMap(state.inboxSequences, sessionID, seq, MAX_TRACKED_SESSIONS)
+    const parsed = parseDurableSeq(event)
+    if (parsed.kind === "invalid") return true
+    if (parsed.kind === "valid" && parsed.seq > (state.inboxSequences.get(sessionID) ?? -1)) {
+      touchLruMap(state.inboxSequences, sessionID, parsed.seq, MAX_TRACKED_SESSIONS)
     }
     const rawInboxID = ownProp(data, "inboxID")
     const inboxID = nonEmptyString(rawInboxID) ? rawInboxID : undefined
@@ -351,15 +359,23 @@ export const handleInboxSteerEvent = (
   ) {
     return true
   }
-  const driver = findOwningDriver(targets, sessionID, ownershipRegistry)
-  const isConsumedByActiveTurn = (): boolean =>
-    ownershipRegistry?.activeStateOf(sessionID)?.activeTurn?.consumedInputIds?.has(inboxID) === true ||
-    driver?.hasConsumedActiveInput?.(sessionID, inboxID) === true
-  if (isConsumedByActiveTurn()) {
+  const initialDriver = findOwningDriver(targets, sessionID, ownershipRegistry)
+  const isConsumedByActiveTurn = (candidate?: NativeDelegationDriver): boolean => {
+    if (ownershipRegistry?.activeStateOf(sessionID)?.activeTurn?.consumedInputIds?.has(inboxID) === true) return true
+    if (candidate?.hasConsumedActiveInput?.(sessionID, inboxID) === true) return true
+    for (const target of targets) {
+      for (const owner of target.cell.owners()) {
+        if (owner.hasConsumedActiveInput?.(sessionID, inboxID) === true) return true
+      }
+      if (target.driver.hasConsumedActiveInput?.(sessionID, inboxID) === true) return true
+    }
+    return false
+  }
+  if (isConsumedByActiveTurn(initialDriver)) {
     options?.onInboxSettled?.(sessionID, inboxID)
     return true
   }
-  const expectedTurnId = ownership?.activeTurn?.turnId
+  const initialExpectedTurnId = ownership?.activeTurn?.turnId
   const key = detailKey(sessionID, inboxID)
   const stillPending = (): boolean => {
     if (state.confirmedUserInbox.get(sessionID)?.has(inboxID) !== true) return false
@@ -367,40 +383,66 @@ export const handleInboxSteerEvent = (
     const current = deliveryMapFor(state).get(key)
     return current !== undefined && current.delivery === "steer" && current.revision === promotionRevision
   }
-  if (driver === undefined) {
-    if (expectedTurnId === undefined && stillPending() && options?.isSessionRunning?.(sessionID) === true) {
+  if (initialDriver === undefined) {
+    if (initialExpectedTurnId === undefined && stillPending() && options?.isSessionRunning?.(sessionID) === true) {
       options.onPreAdmissionSteer?.(sessionID, inboxID)
     }
     return true
   }
 
-  const selection = normalizeSteerSelection(rawSelection, driver.provider)
-  void serializeChildSteer(driver, {
-    childSessionID: sessionID,
-    ...(selection === undefined ? {} : { selection }),
-    messageID: inboxID,
-    ...(metadata === undefined ? {} : { metadata }),
-    explicitSteer: true,
-    stillPending,
-    ...(expectedTurnId === undefined ? {} : { expectedTurnId }),
-  })
-    .then((outcome) => {
-      if (outcome !== "idle") return
-      if (isConsumedByActiveTurn()) {
+  void (async () => {
+    const tried = new Set<NativeDelegationDriver>()
+    let driver: NativeDelegationDriver | undefined = initialDriver
+    let expectedTurnId: string | undefined = initialExpectedTurnId
+    while (driver !== undefined && !tried.has(driver)) {
+      tried.add(driver)
+      if (isConsumedByActiveTurn(driver)) {
         options?.onInboxSettled?.(sessionID, inboxID)
         return
       }
+      if (!stillPending()) return
+      const selection = normalizeSteerSelection(rawSelection, driver.provider)
+      const outcome = await serializeChildSteer(driver, {
+        childSessionID: sessionID,
+        ...(selection === undefined ? {} : { selection }),
+        messageID: inboxID,
+        ...(metadata === undefined ? {} : { metadata }),
+        explicitSteer: true,
+        stillPending,
+        ...(expectedTurnId === undefined ? {} : { expectedTurnId }),
+      })
+      if (outcome === "preempted") return
+      if (isConsumedByActiveTurn(driver)) {
+        options?.onInboxSettled?.(sessionID, inboxID)
+        return
+      }
+      if (!stillPending()) return
+      const latestOwnership: SessionOwnershipState | undefined = ownershipRegistry?.activeStateOf(sessionID)
       if (
-        expectedTurnId === undefined &&
+        latestOwnership !== undefined &&
+        (latestOwnership.foreignExecuted.has(sessionID) || latestOwnership.activeTurn?.turnId.startsWith("replay_") === true)
+      ) {
+        return
+      }
+      // S6: re-resolve if a new owning driver claimed while the stale idle driver was suspended.
+      const nextDriver = findOwningDriver(targets, sessionID, ownershipRegistry)
+      if (nextDriver !== undefined && !tried.has(nextDriver)) {
+        driver = nextDriver
+        expectedTurnId = latestOwnership?.activeTurn?.turnId
+        continue
+      }
+      if (
+        (outcome === "idle" || outcome === "skipped") &&
+        latestOwnership?.activeTurn === undefined &&
         stillPending() &&
-        ownershipRegistry?.activeStateOf(sessionID)?.activeTurn === undefined &&
         options?.isSessionRunning?.(sessionID) === true
       ) {
         options.onPreAdmissionSteer?.(sessionID, inboxID)
       }
-    })
-    .catch((error: unknown) => {
-      onError?.(sessionID, error)
-    })
+      return
+    }
+  })().catch((error: unknown) => {
+    onError?.(sessionID, error)
+  })
   return true
 }

@@ -30,8 +30,16 @@ import type {
   NativeDelegationDriver,
 } from "../opencode/provider-adapter"
 import type { NativeCheckpoint } from "../opencode/native-checkpoint"
+import { parseDurableSeq } from "../core/interrupt-sequencer"
 import { createDispatchCellTrampoline, upgradeLegacyDispatchCell } from "./dispatch-cell-upgrade"
-import { isTrackedLifecycleOrInboxEvent } from "./steward-execution-tracker"
+import {
+  evaluateDurableExecutionSequence,
+  executionSequenceKindOf,
+  isReplayedHostEvent,
+  isTrackedLifecycleOrInboxEvent,
+  stewardExecutionTrackerFor,
+  type StewardExecutionTrackerState,
+} from "./steward-execution-tracker"
 
 export interface DispatchLocation {
   readonly directory: string
@@ -66,6 +74,7 @@ export interface DispatchCellDeps {
   // never re-opens regardless of this bound.
   readonly eventsReopenCooldownMs?: number
   readonly onLifecycleEvent?: (event: unknown) => void
+  readonly locationKey?: string
 }
 
 // Who asks for the work-owned event channel. A real request "caller" is
@@ -212,6 +221,7 @@ interface DispatchCellState {
   deps: DispatchCellDeps | undefined
   journalSink: DispatchCellDeps["journal"]
   lifecycleSink?: DispatchCellDeps["onLifecycleEvent"]
+  locationKey?: string
   events: DispatchCellEvents
   readonly establishedFeeds: WeakSet<AbortController>
   readonly armedEvaluateTokens: Set<object>
@@ -391,7 +401,28 @@ const buildDispatchCellImpl = (
     noteQuiescence()
   }
 
+  let localTrackerState: StewardExecutionTrackerState | undefined
+  const standaloneTrackerState = (): StewardExecutionTrackerState => {
+    const key = bag.locationKey ?? bag.deps?.locationKey
+    if (key !== undefined) return stewardExecutionTrackerFor(key)
+    localTrackerState ??= {
+      runningStewardExecutions: new Set(),
+      knownStewardSessions: new Set(),
+      durableHighWater: new Map(),
+      startedSequences: new Map(),
+      terminalSequences: new Map(),
+      interruptedSequences: new Map(),
+      pendingStartTokens: new Map(),
+      pendingPreAdmissionSteers: new Map(),
+      nextStartToken: 0,
+    }
+    return localTrackerState
+  }
+
   const deliverEvent = (event: OpenCodeEvent): void => {
+    const isReplayed = isReplayedHostEvent(event)
+    const parsedSeq = parseDurableSeq(event)
+    if (isReplayed || parsedSeq.kind === "invalid") return
     if (
       dispatchHostPermissionEvent(event, {
         onAsked: (asked) => {
@@ -410,20 +441,35 @@ const buildDispatchCellImpl = (
     ) {
       return
     }
-    if (isTrackedLifecycleOrInboxEvent(event)) {
-      try {
-        bag.lifecycleSink?.(event)
-      } catch {}
+    if (bag.lifecycleSink !== undefined) {
+      if (isTrackedLifecycleOrInboxEvent(event)) {
+        try {
+          bag.lifecycleSink(event)
+        } catch {}
+      }
+      return
     }
     const data = asPlainRecord(event.data)
-    if (TERMINAL_EVENT.test(event.type)) {
-      const childSessionID = asString(data?.sessionID)
-      if (childSessionID === undefined) return
-      if (event.type === "session.execution.interrupted") {
-        const durableSeq = event.durable?.seq
-        const seq = typeof durableSeq === "number" && Number.isSafeInteger(durableSeq) ? durableSeq : undefined
-        void getImpl().interruptSession(childSessionID, seq).catch(() => {})
+    const childSessionID = asString(data?.sessionID)
+    const seqKind = executionSequenceKindOf(event.type)
+    if (seqKind !== undefined && childSessionID !== undefined) {
+      const decision = evaluateDurableExecutionSequence(
+        standaloneTrackerState(),
+        childSessionID,
+        seqKind,
+        parsedSeq,
+        false,
+      )
+      if (decision.kind === "drop") return
+      if (decision.authorizeDurableInterrupt) {
+        void getImpl().interruptSession(childSessionID, decision.seq).catch(() => {})
       }
+      if (TERMINAL_EVENT.test(event.type)) {
+        getImpl().deliverTerminal(asString(data?.parentID), childSessionID)
+      }
+      return
+    }
+    if (TERMINAL_EVENT.test(event.type) && childSessionID !== undefined) {
       getImpl().deliverTerminal(asString(data?.parentID), childSessionID)
     }
   }
@@ -652,6 +698,7 @@ const buildDispatchCellImpl = (
       bag.deps = generationDeps
       bag.journalSink = generationDeps.journal
       bag.lifecycleSink = generationDeps.onLifecycleEvent
+      if (generationDeps.locationKey !== undefined) bag.locationKey = generationDeps.locationKey
       journal({ event: "dispatch-cell.adopt", owners: owners.size })
     },
     async retire(token) {
@@ -729,7 +776,7 @@ const buildDispatchCellImpl = (
   }
 }
 
-export const createDispatchCell = (provider: string, modelId: string): ProviderDispatchCell => {
+export const createDispatchCell = (provider: string, modelId: string, locationKey?: string): ProviderDispatchCell => {
   const state: DispatchCellState = {
     version: 2,
     provider,
@@ -743,6 +790,7 @@ export const createDispatchCell = (provider: string, modelId: string): ProviderD
     deps: undefined,
     journalSink: undefined,
     lifecycleSink: undefined,
+    ...(locationKey === undefined ? {} : { locationKey }),
     events: { kind: "idle" },
     establishedFeeds: new WeakSet(),
     armedEvaluateTokens: new Set(),
@@ -809,16 +857,17 @@ export const dispatchCellFor = (
   if (existing !== undefined) {
     const bag: unknown = Reflect.get(existing, DISPATCH_CELL_BAG_V2)
     if (isDispatchCellStateBag(bag)) {
+      bag.locationKey = locationKey
       bag.impl = buildDispatchCellImpl(bag, () => bag.impl)
       return existing
     }
-    const upgraded = upgradeLegacyDispatchCell(existing, modelId)
+    const upgraded = upgradeLegacyDispatchCell(existing, modelId, locationKey)
     if (upgraded !== undefined) {
       if (upgraded !== existing) perProvider.set(locationKey, upgraded)
       return upgraded
     }
   }
-  const created = createDispatchCell(provider, modelId)
+  const created = createDispatchCell(provider, modelId, locationKey)
   perProvider.set(locationKey, created)
   return created
 }

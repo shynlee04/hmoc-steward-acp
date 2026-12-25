@@ -9,6 +9,7 @@ import {
   type SubagentLaunchMetadata,
   type SubagentTerminal,
 } from "./native-subagent-format"
+import { toolKey, type OwnerScope } from "./tool-owner"
 
 export interface TrackedSubagent {
   readonly toolCallId: string
@@ -35,6 +36,7 @@ export interface TrackedSubagent {
 export interface ChildTool {
   readonly owner: TrackedSubagent
   readonly id: string
+  readonly ownerScope: OwnerScope
   state: "waiting" | "open" | "terminal"
 }
 
@@ -59,6 +61,11 @@ export interface SubagentRoutingPorts {
   readonly seenProgress: Map<string, Set<string>>
   readonly childTools: Map<string, ChildTool>
   readonly journaledOrphans: Set<string>
+  readonly ownerScopeFor: (input: {
+    readonly child?: TrackedSubagent
+    readonly agentId?: string
+    readonly toolCallId: string
+  }) => OwnerScope | undefined
   readonly log: (event: string, fields?: Record<string, unknown>) => void
   readonly isReleasing: () => boolean
   readonly spawnTracked: (toolCallId: string, launch: SubagentLaunchMetadata, sourceToolCallId?: string) => TrackedSubagent
@@ -75,7 +82,7 @@ export interface SubagentRouting {
     summary: string,
     opts?: FinalizeOptions,
   ) => void
-  readonly routeChildToolUpdate: (observation: ForeignToolUpdate, scope: "active" | "idle") => boolean
+  readonly routeChildToolUpdate: (observation: ForeignToolUpdate, scope: "active" | "idle", ownerScope?: OwnerScope) => boolean
   readonly applySubagentProgress: (
     meta: UpdateMeta,
     rawText: string,
@@ -87,6 +94,9 @@ export interface SubagentRouting {
     handlers: IdleUpdateHandlers,
   ) => void
 }
+
+const isRootOwnerScope = (scope: OwnerScope | undefined): boolean =>
+  scope !== undefined && scope.childId === null && scope.launchId === "root"
 
 export const createSubagentRouting = (ports: SubagentRoutingPorts): SubagentRouting => {
   const { tracked, pendingCorrelated, agentCalls, seenProgress, childTools, journaledOrphans, log } = ports
@@ -114,7 +124,7 @@ export const createSubagentRouting = (ports: SubagentRoutingPorts): SubagentRout
     }
   }
 
-  // Claude Mode A stamps child tools/chunks with `parentToolUseId = launchToolCallId`
+  // Mode A stamps child tools/chunks with `parentToolUseId = launchToolCallId`
   // before any `agentId` arrives. Promote the pending launch into a provisional child
   // so inner tools route to `ses_fsub*` instead of leaking into the parent timeline.
   const resolveOrPromoteParent = (parent: string | undefined, scope: "active" | "idle"): TrackedSubagent | undefined => {
@@ -129,27 +139,75 @@ export const createSubagentRouting = (ports: SubagentRoutingPorts): SubagentRout
     return promoted
   }
 
-  const orphan = (toolCallId: string, subagentParent?: string): void => {
-    if (journaledOrphans.has(toolCallId)) return
-    journaledOrphans.add(toolCallId)
+  const orphan = (toolCallId: string, subagentParent?: string, ownerScope?: OwnerScope): void => {
+    const key = ownerScope === undefined
+      ? JSON.stringify([null, toolCallId, subagentParent ?? null])
+      : toolKey(ownerScope, toolCallId)
+    if (journaledOrphans.has(key)) return
+    journaledOrphans.add(key)
     log("foreign-subagent-tool-orphan", { toolCallId, subagentParent })
   }
 
-  const routeChildToolUpdate = (observation: ForeignToolUpdate, scope: "active" | "idle"): boolean => {
+  const routeChildToolUpdate = (
+    observation: ForeignToolUpdate,
+    scope: "active" | "idle",
+    ownerScopeOverride?: OwnerScope,
+  ): boolean => {
     if (ports.isReleasing()) return false
     const id = observation.toolCallId
-    if (tracked.has(id) || pendingCorrelated.has(id)) return false
     const parent = wireSubagentParent(observation)
-    let tool = childTools.get(id)
-    if (tool === undefined) {
-      const t = resolveOrPromoteParent(parent, scope)
-      if (t === undefined) {
-        if (parent !== undefined && scope === "active") orphan(id, parent)
+    if (parent === undefined) {
+      if (isRootOwnerScope(ownerScopeOverride) && observation.event === "call") return false
+      if (tracked.has(id) || pendingCorrelated.has(id)) return false
+    }
+    let tool: ChildTool | undefined
+    let owner: TrackedSubagent | undefined
+    let ownerScope: OwnerScope | undefined
+    if (parent !== undefined) {
+      owner = resolveOrPromoteParent(parent, scope)
+      if (owner === undefined) {
+        if (
+          ownerScopeOverride === undefined &&
+          observation.event === "update" &&
+          [...childTools.values()].some((entry) => entry.id === id)
+        ) {
+          log("foreign-subagent-parent-mismatch", { toolCallId: id, subagentParent: parent })
+          return true
+        }
+        ownerScope = ports.ownerScopeFor({ agentId: parent, toolCallId: id })
+        if (scope === "active") orphan(id, parent, ownerScope)
         return false
       }
-      tool = { owner: t, id, state: "waiting" }
-      childTools.set(id, tool)
-    } else if (parent !== undefined ? trackedAgent(parent) !== tool.owner : observation.event === "call") {
+      ownerScope = ports.ownerScopeFor({
+        child: owner,
+        agentId: owner.agentId ?? parent,
+        toolCallId: owner.toolCallId,
+      })
+    } else if (ownerScopeOverride !== undefined && !isRootOwnerScope(ownerScopeOverride)) {
+      ownerScope = ownerScopeOverride
+      tool = childTools.get(toolKey(ownerScope, id))
+      owner = tool?.owner
+    } else {
+      const matches = [...childTools.values()].filter((entry) => entry.id === id)
+      if (matches.length > 1 || (matches.length === 1 && observation.event === "call")) {
+        log("foreign-subagent-parent-mismatch", { toolCallId: id })
+        return true
+      }
+      tool = matches[0]
+      owner = tool?.owner
+      ownerScope = tool?.ownerScope
+      if (tool === undefined) return false
+    }
+    if (owner === undefined || ownerScope === undefined) {
+      if (parent !== undefined && scope === "active") orphan(id, parent, ownerScope)
+      return false
+    }
+    const key = toolKey(ownerScope, id)
+    tool ??= childTools.get(key)
+    if (tool === undefined) {
+      tool = { owner, id, ownerScope, state: "waiting" }
+      childTools.set(key, tool)
+    } else if (tool.owner !== owner) {
       log("foreign-subagent-parent-mismatch", { toolCallId: id, ...(parent === undefined ? {} : { subagentParent: parent }) })
       return true
     }
@@ -159,10 +217,10 @@ export const createSubagentRouting = (ports: SubagentRoutingPorts): SubagentRout
       tool.state = "open"
       t.openTools.add(tool)
     }
-    t.replay.pushTool(observation)
+    t.replay.pushTool(observation, ownerScope)
     const terminal = subagentTerminalState(observation, {})
     if (terminal === undefined) return true
-    if (tool.state === "waiting") orphan(id, parent)
+    if (tool.state === "waiting") orphan(id, parent, ownerScope)
     if (t.lifecycle === "terminal" || t.lifecycle === "foreground-ended") {
       log("foreign-subagent-late-tool", { childSession: t.childID, toolCallId: id })
     }

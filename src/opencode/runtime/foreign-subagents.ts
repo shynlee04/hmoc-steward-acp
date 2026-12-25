@@ -4,6 +4,12 @@ import { wireSubagentParent } from "../native-subagent-format"
 import { readSessionBindingDocument, BINDING_PREFIX } from "./binding-format"
 import { persistBinding } from "./binding-storage"
 import { dropSessionCatalog } from "./catalog-state"
+import {
+  childRouteLiveTurn,
+  resolveHintOwnerScope,
+  verifyChildRouteDetach,
+  type ChildRouteDetachIdentity,
+} from "./child-route-lifetime"
 import { journal } from "./journal"
 import { accountKeyOf, mapDelete, mapGet, mapHas, mapSet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
@@ -121,9 +127,44 @@ export const subagentTrackerFor = (
       onRegisterChildSession: (subagentSessionId, registration) => {
         runtime.permissionRouter.registerChildSession(subagentSessionId, registration, effectiveAccountId, effectiveScoped)
       },
+      onChildRouteDetachRequest: async (identity: ChildRouteDetachIdentity) => {
+        const verified = await verifyChildRouteDetach({
+          identity,
+          readParentage: runtime.options.sessionParentage,
+          activeRoute: () => runtime.permissionRouter.childRouteFor(identity.subagentSessionId, effectiveAccountId, effectiveScoped),
+          isClosed: () => runtime.closeStarted,
+        })
+        if (verified) {
+          runtime.permissionRouter.promoteChildRouteToDetached(identity, effectiveAccountId, effectiveScoped)
+        }
+        return verified
+      },
+      resolveChildLiveTurn: ({ childSessionID, agentId, launchId, signal }) =>
+        childRouteLiveTurn({
+          childSessionID,
+          cwd: runtime.options.cwd,
+          turnId: launchId,
+          signal,
+          agent: runtime.options.profile.internalAgent,
+        }),
+      resolveChildOwnerScope: ({ agentId, launchId, toolCallId }) =>
+        resolveHintOwnerScope(runtime, {
+          routedSessionId: foreignSessionID,
+          subRoute: { parentForeignSessionId: foreignSessionID, agentId, launchId },
+          accountId: effectiveAccountId,
+        }) ?? resolveHintOwnerScope(runtime, {
+          routedSessionId: foreignSessionID,
+          subRoute: { parentForeignSessionId: foreignSessionID, agentId: toolCallId, launchId },
+          accountId: effectiveAccountId,
+        }),
+      accountScope: accountKeyOf(effectiveAccountId),
       onUnregisterChildSession: (subagentSessionId) => {
         runtime.permissionRouter.unregisterChildSession(subagentSessionId, foreignSessionID, effectiveAccountId, effectiveScoped)
         ;(runtime.enginePool.slotForForeign(foreignSessionID, poolKey)?.session ?? runtime.session)?.client.clearToolCallFacts?.(subagentSessionId)
+      },
+      isChildDetachedAndLive: (subagentSessionId) => {
+        const route = runtime.permissionRouter.childRouteFor(subagentSessionId, effectiveAccountId, effectiveScoped)
+        return route !== undefined && route.routeLifetime === "independent-detached" && !route.abortController.signal.aborted
       },
       onChildBackgrounded: (subagentChildID) => {
         runtime.ownershipRegistry.setForeignExecuted(childSessionID, subagentChildID, false)

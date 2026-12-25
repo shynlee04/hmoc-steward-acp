@@ -418,7 +418,7 @@ describe("R1.1 / R1.4 / R1.6: subagents capability, compactSession, and Mode B t
     expect(seen[3]?.toolCall).toEqual({ toolCallId: "concurrent-tc", kind: "execute", rawInput: { command: "echo concurrent" } })
   })
 
-  test("CS-SEC-04: subagentCompleted notification and clearToolCallFacts drop non-prompt Mode B toolCallFacts", async () => {
+  test("CS-SEC-04 / S7: owner-scoped subagentCompleted and clearToolCallFacts drop non-prompt Mode B toolCallFacts without wiping siblings", async () => {
     const dir = tempDir()
     const agentPath = join(dir, "mode-b-cleanup-agent.mjs")
     writeFileSync(
@@ -441,20 +441,30 @@ describe("R1.1 / R1.4 / R1.6: subagents capability, compactSession, and Mode B t
         '    if (text === "phase-subagent-completed") {',
         "      stage = 1;",
         '      update("sess-child-sub", { sessionUpdate: "tool_call", toolCallId: "open-sub-1", kind: "execute", title: "Open Sub Tool", rawInput: { command: "ls" } });',
-        `      update("sess-child-sub", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" }, _meta: { ${JSON.stringify(DEVIN_WIRE.meta.subagentCompleted)}: { agentId: "sub_b_1", success: true } } });`,
-        '      return send({ jsonrpc: "2.0", id: "perm-sub-after", method: "session/request_permission", params: { sessionId: "sess-child-sub", toolCall: { toolCallId: "open-sub-1", _meta: { probe: "after-subagent-completed" } }, options: OPTIONS } });',
+        '      update("sess-child-sibling", { sessionUpdate: "tool_call", toolCallId: "open-sib-1", kind: "read", title: "Sibling Read", rawInput: { path: "sibling.ts" } });',
+        `      update("sess-child-sub", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "forged" }, _meta: { ${JSON.stringify(DEVIN_WIRE.meta.subagentCompleted)}: { agentId: "sub_forged", success: true } } });`,
+        '      return send({ jsonrpc: "2.0", id: "perm-sub-forged", method: "session/request_permission", params: { sessionId: "sess-child-sub", toolCall: { toolCallId: "open-sub-1", _meta: { probe: "after-forged-completed" } }, options: OPTIONS } });',
         "    }",
         '    if (text === "phase-seed-open") {',
-        "      stage = 2;",
+        "      stage = 4;",
         '      update("sess-child-manual", { sessionUpdate: "tool_call", toolCallId: "open-manual-1", kind: "edit", title: "Open Edit", rawInput: { path: "a.ts" } });',
         '      return send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });',
         "    }",
         '    if (text === "phase-ask-manual") {',
-        "      stage = 3;",
+        "      stage = 5;",
         '      return send({ jsonrpc: "2.0", id: "perm-manual-after", method: "session/request_permission", params: { sessionId: "sess-child-manual", toolCall: { toolCallId: "open-manual-1", _meta: { probe: "after-manual-clear" } }, options: OPTIONS } });',
         "    }",
         "  }",
-        '  if ((msg.id === "perm-sub-after" || msg.id === "perm-manual-after") && msg.result !== undefined) {',
+        '  if (msg.id === "perm-sub-forged" && msg.result !== undefined && stage === 1) {',
+        "    stage = 2;",
+        `    update("sess-child-sub", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" }, _meta: { ${JSON.stringify(DEVIN_WIRE.meta.subagentCompleted)}: { agentId: "sub_b_1", success: true } } });`,
+        '    return send({ jsonrpc: "2.0", id: "perm-sub-after", method: "session/request_permission", params: { sessionId: "sess-child-sub", toolCall: { toolCallId: "open-sub-1", _meta: { probe: "after-subagent-completed" } }, options: OPTIONS } });',
+        "  }",
+        '  if (msg.id === "perm-sub-after" && msg.result !== undefined && stage === 2) {',
+        "    stage = 3;",
+        '    return send({ jsonrpc: "2.0", id: "perm-sib-after", method: "session/request_permission", params: { sessionId: "sess-child-sibling", toolCall: { toolCallId: "open-sib-1", _meta: { probe: "sibling-preserved" } }, options: OPTIONS } });',
+        "  }",
+        '  if ((msg.id === "perm-sib-after" || msg.id === "perm-manual-after") && msg.result !== undefined) {',
         '    send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });',
         "    promptId = null;",
         "  }",
@@ -462,6 +472,11 @@ describe("R1.1 / R1.4 / R1.6: subagents capability, compactSession, and Mode B t
       ].join("\n"),
     )
 
+    const childOwners = new Map<string, string>([
+      ["sess-child-sub", "sub_b_1"],
+      ["sess-child-sibling", "sub_b_2"],
+      ["sess-child-manual", "sub_manual"],
+    ])
     const seen: PermissionRequestParams[] = []
     const acp = await Acp.spawn({
       argv: [process.execPath, agentPath],
@@ -470,6 +485,18 @@ describe("R1.1 / R1.4 / R1.6: subagents capability, compactSession, and Mode B t
       requestTimeoutMs: 5_000,
       dialect: devinDialect,
       events: {
+        // S7 (ACP-V2-70 / ADR-23B): Mode B child sessions resolve to their
+        // registered owner partition; conflicting agent attribution fails closed.
+        resolveToolOwner: (input) => {
+          const ownedAgent = childOwners.get(input.sessionId)
+          if (ownedAgent !== undefined) {
+            if (input.subagentParent !== undefined && input.subagentParent !== ownedAgent) {
+              return { kind: "ambiguous", reason: "conflicting-subagent-owner" }
+            }
+            return { kind: "owner", ownerKey: JSON.stringify(["default", "sess-parent-cleanup", ownedAgent, ownedAgent]) }
+          }
+          return { kind: "owner", ownerKey: JSON.stringify(["default", input.sessionId, "root", null]) }
+        },
         onPermission: async (params) => {
           seen.push(params)
           return { outcome: "selected", optionId: "allow-1" }
@@ -480,15 +507,34 @@ describe("R1.1 / R1.4 / R1.6: subagents capability, compactSession, and Mode B t
 
     const created = await acp.newSession(dir)
     await acp.prompt(created.sessionId, "phase-subagent-completed")
+    expect(seen).toHaveLength(3)
+    // Conflicting subagentCompleted ("sub_forged") must not clear sub_b_1's facts.
     expect(seen[0]?.toolCall).toEqual({
       toolCallId: "open-sub-1",
+      _meta: { probe: "after-forged-completed" },
+      kind: "execute",
+      title: "Open Sub Tool",
+      rawInput: { command: "ls" },
+    })
+    // Matching owned subagentCompleted ("sub_b_1") clears sub_b_1's Mode B facts.
+    expect(seen[1]?.toolCall).toEqual({
+      toolCallId: "open-sub-1",
       _meta: { probe: "after-subagent-completed" },
+    })
+    // Sibling Mode B child facts survive sub_b_1's completion untouched.
+    expect(seen[2]?.toolCall).toEqual({
+      toolCallId: "open-sib-1",
+      _meta: { probe: "sibling-preserved" },
+      kind: "read",
+      title: "Sibling Read",
+      rawInput: { path: "sibling.ts" },
     })
 
     await acp.prompt(created.sessionId, "phase-seed-open")
     acp.clearToolCallFacts("sess-child-manual")
     await acp.prompt(created.sessionId, "phase-ask-manual")
-    expect(seen[1]?.toolCall).toEqual({
+    expect(seen).toHaveLength(4)
+    expect(seen[3]?.toolCall).toEqual({
       toolCallId: "open-manual-1",
       _meta: { probe: "after-manual-clear" },
     })

@@ -802,7 +802,7 @@ for await (const chunk of Bun.stdin.stream()) {
         ask: async (input) => ({ kind: "decided", id: input.id, effect: "allow", reply: "once", source: "user" }),
       },
       roleScope: async () => currentScope,
-      spawnEngine: async () => ({
+      spawnEngine: async ({ events }) => ({
         alive: true,
         newSession: async () => ({
           sessionId: `for_ultra_${++sessionSeq}`,
@@ -822,7 +822,10 @@ for await (const chunk of Bun.stdin.stream()) {
           return { stopReason: "end_turn", text: `ok-${sid}`, thoughts: "" }
         },
         cancel: async () => {},
-        setMode: async () => ({}),
+        setMode: async (sid, modeId) => {
+          events.onUpdate?.(sid, { sessionUpdate: "current_mode_update", currentModeId: modeId }, {})
+          return {}
+        },
         setConfigOption: async () => ({}),
         close: async () => {},
       }),

@@ -1,9 +1,21 @@
 import {
+  createTurnAuthority,
+  end as endTurnAuthorityState,
+  owns as ownsTurnAuthorityState,
+  type EndState,
+  type TurnAuthority,
+  type TurnKey,
+} from "../../core/turn-authority"
+import {
   createOwnershipTrampoline,
+  installOwnershipAuthorityImpl,
   notifyBackgroundClearListeners,
+  patchOwnershipAuthorityFacade,
   registerIdempotentBackgroundClearListener,
   upgradeLegacyOwnershipRegistry,
 } from "./session-ownership-upgrade"
+
+export type { EndState, TurnAuthority, TurnKey }
 
 export type DriverIdentity =
   | { readonly kind: "harness"; readonly harness: string }
@@ -24,6 +36,7 @@ export interface ActiveTurnLease {
   readonly sessionID: string
   readonly harness: string
   readonly turnId: string
+  readonly generation?: number
   readonly transportRef: string
   readonly modeAgent: string
   readonly startedAt: number
@@ -151,6 +164,10 @@ export const shouldQueueSteer = (input: SteerDecisionInput): boolean => {
 }
 
 export interface SessionOwnershipRegistry {
+  allocateTurnAuthority(sessionID: string, turnId: string, attemptId?: string): TurnAuthority
+  ownsTurnAuthority(key: TurnKey, attemptId?: string): boolean
+  endTurnAuthority(key: TurnKey, reason: EndState, attemptId?: string): TurnAuthority | undefined
+  currentTurnAuthority(sessionID: string): TurnAuthority | undefined
   beginTurn(lease: ActiveTurnLease): void
   endTurn(sessionID: string, harness: string, turnId: string): void
   setForegroundSubagent(parentSessionID: string, childSessionID: string, active: boolean): void
@@ -180,6 +197,8 @@ interface OwnershipStateData {
   readonly listeners: Map<string, Set<(sessionID: string) => void>>
   readonly backgroundSubagents: Set<string>
   readonly backgroundClearListeners: Set<(childSessionID: string) => void>
+  readonly generations: Map<string, number>
+  readonly authorities: Map<string, TurnAuthority>
 }
 
 interface OwnershipStateBag extends OwnershipStateData {
@@ -187,7 +206,7 @@ interface OwnershipStateBag extends OwnershipStateData {
 }
 
 const buildSessionOwnershipImpl = (bag: OwnershipStateData): SessionOwnershipRegistry => {
-  const { entries, listeners, backgroundSubagents, backgroundClearListeners } = bag
+  const { entries, listeners, backgroundSubagents, backgroundClearListeners, generations, authorities } = bag
 
   const getOrCreate = (sessionID: string): MutableOwnershipEntry => {
     let entry = entries.get(sessionID)
@@ -238,7 +257,41 @@ const buildSessionOwnershipImpl = (bag: OwnershipStateData): SessionOwnershipReg
   }
 
   return {
+    allocateTurnAuthority(sessionID, turnId, attemptId) {
+      const prior = authorities.get(sessionID)
+      if (prior !== undefined && prior.state === "active") {
+        authorities.set(sessionID, endTurnAuthorityState(prior, prior, "superseded"))
+      }
+      const generation = (generations.get(sessionID) ?? 0) + 1
+      generations.set(sessionID, generation)
+      const authority = createTurnAuthority({ sessionID, generation, turnId }, attemptId)
+      authorities.set(sessionID, authority)
+      return authority
+    },
+    ownsTurnAuthority(key, attemptId) {
+      return ownsTurnAuthorityState(authorities.get(key.sessionID), key, attemptId)
+    },
+    endTurnAuthority(key, reason, attemptId) {
+      const current = authorities.get(key.sessionID)
+      if (current === undefined) return undefined
+      const updated = endTurnAuthorityState(current, key, reason, attemptId)
+      if (updated !== current) authorities.set(key.sessionID, updated)
+      return updated
+    },
+    currentTurnAuthority(sessionID) {
+      return authorities.get(sessionID)
+    },
     beginTurn(lease) {
+      if (
+        lease.generation !== undefined &&
+        !ownsTurnAuthorityState(authorities.get(lease.sessionID), {
+          sessionID: lease.sessionID,
+          generation: lease.generation,
+          turnId: lease.turnId,
+        })
+      ) {
+        return
+      }
       evictOtherDrivers(lease.sessionID, { kind: "harness", harness: lease.harness })
       const entry = getOrCreate(lease.sessionID)
       entry.activeTurn = lease
@@ -320,6 +373,10 @@ const buildSessionOwnershipImpl = (bag: OwnershipStateData): SessionOwnershipReg
     },
     evictOtherDrivers,
     forgetSession(sessionID) {
+      const currentAuthority = authorities.get(sessionID)
+      if (currentAuthority !== undefined && currentAuthority.state === "active") {
+        authorities.set(sessionID, endTurnAuthorityState(currentAuthority, currentAuthority, "cancelled"))
+      }
       entries.delete(sessionID)
       const removedBackground = backgroundSubagents.delete(sessionID)
       for (const [parentID, entry] of [...entries.entries()]) {
@@ -332,18 +389,10 @@ const buildSessionOwnershipImpl = (bag: OwnershipStateData): SessionOwnershipReg
   }
 }
 
-export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
-  const data: OwnershipStateData = {
-    version: 2,
-    entries: new Map(),
-    listeners: new Map(),
-    backgroundSubagents: new Set(),
-    backgroundClearListeners: new Set(),
-  }
-  const bag: OwnershipStateBag = Object.assign(data, {
-    impl: buildSessionOwnershipImpl(data),
-  })
-  const trampoline = createOwnershipTrampoline(() => bag.impl)
+const attachOwnershipBag = (
+  trampoline: SessionOwnershipRegistry,
+  bag: OwnershipStateBag,
+): SessionOwnershipRegistry => {
   Object.defineProperty(trampoline, OWNERSHIP_BAG_V2, {
     value: bag,
     enumerable: false,
@@ -351,6 +400,23 @@ export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
     writable: false,
   })
   return trampoline
+}
+
+export const createSessionOwnershipRegistry = (): SessionOwnershipRegistry => {
+  const data: OwnershipStateData = {
+    version: 2,
+    entries: new Map(),
+    listeners: new Map(),
+    backgroundSubagents: new Set(),
+    backgroundClearListeners: new Set(),
+    generations: new Map(),
+    authorities: new Map(),
+  }
+  const bag: OwnershipStateBag = Object.assign(data, {
+    impl: buildSessionOwnershipImpl(data),
+  })
+  installOwnershipAuthorityImpl(bag, bag.impl)
+  return attachOwnershipBag(createOwnershipTrampoline(() => bag.impl), bag)
 }
 
 const isOwnershipStateBag = (value: unknown): value is OwnershipStateBag => {
@@ -362,6 +428,8 @@ const isOwnershipStateBag = (value: unknown): value is OwnershipStateBag => {
     Reflect.get(value, "listeners") instanceof Map &&
     Reflect.get(value, "backgroundSubagents") instanceof Set &&
     Reflect.get(value, "backgroundClearListeners") instanceof Set &&
+    Reflect.get(value, "generations") instanceof Map &&
+    Reflect.get(value, "authorities") instanceof Map &&
     typeof impl === "object" &&
     impl !== null
   )
@@ -379,9 +447,20 @@ export const sessionOwnershipRegistryFor = (locationKey: string): SessionOwnersh
   const existing = registries.get(locationKey)
   if (existing !== undefined) {
     const bag: unknown = Reflect.get(existing, OWNERSHIP_BAG_V2)
+    if (typeof bag === "object" && bag !== null) {
+      if (!(Reflect.get(bag, "generations") instanceof Map)) {
+        Reflect.set(bag, "generations", new Map<string, number>())
+      }
+      if (!(Reflect.get(bag, "authorities") instanceof Map)) {
+        Reflect.set(bag, "authorities", new Map<string, TurnAuthority>())
+      }
+    }
     if (isOwnershipStateBag(bag)) {
-      bag.impl = buildSessionOwnershipImpl(bag)
-      return existing
+      installOwnershipAuthorityImpl(bag, buildSessionOwnershipImpl(bag))
+      if (patchOwnershipAuthorityFacade(existing, () => bag.impl)) return existing
+      const replaced = attachOwnershipBag(createOwnershipTrampoline(() => bag.impl), bag)
+      registries.set(locationKey, replaced)
+      return replaced
     }
     const upgraded = upgradeLegacyOwnershipRegistry(existing)
     if (upgraded !== undefined) {

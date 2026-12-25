@@ -4,12 +4,19 @@ import type { NativeDelegationDriver, NativeDelegationDriverOptions } from "./pr
 import { doStream } from "./runtime/admission"
 import { interruptSession, preemptAdmission } from "./runtime/admission-abort"
 import { cleanPersistedOwnedBinding } from "./runtime/binding-format"
-import { persistBinding, readSessionBinding } from "./runtime/binding-storage"
+import {
+  StorageDurabilityUncertainError,
+  persistBinding,
+  readBindingKey,
+  readSessionBinding,
+  reconcileUncertainStorage,
+} from "./runtime/binding-storage"
 import { observeAuthEpoch, recycleIdleDriverEngine, refreshEngineEnvironment } from "./runtime/engine-auth"
 import { readNativeCheckpoint, inspectChild } from "./runtime/inspection"
 import { journal } from "./runtime/journal"
 import { emptyUsage } from "./runtime/language-stream"
-import { steerSettleDeadlineMs, isDriverIdleForAuthRecycle, closeDriver, forgetSession, settleIdle } from "./runtime/lifecycle"
+import { steerSettleDeadlineMs } from "./runtime/cancel-deadline"
+import { isDriverIdleForAuthRecycle, closeDriver, forgetSession, settleIdle } from "./runtime/lifecycle"
 import { repliesDroppedDetail } from "./runtime/permission-outcomes"
 import { settleRequest } from "./runtime/permission-requests"
 import { handleHostPermissionReply } from "./runtime/permission-router"
@@ -71,13 +78,27 @@ export const createNativeDelegationDriver = (
         ...(responseModelId === undefined ? {} : { response: { modelId: responseModelId } }),
       }
     },
-    childCheckpoint: (childSessionID) => readNativeCheckpoint(runtime, childSessionID),
+    childCheckpoint: async (childSessionID) => {
+      try {
+        return await readNativeCheckpoint(runtime, childSessionID)
+      } catch (error) {
+        if (error instanceof StorageDurabilityUncertainError) {
+          return { kind: "corrupt", key: error.storageKeys[0] }
+        }
+        throw error
+      }
+    },
     childInspection: (childSessionID) => inspectChild(runtime, childSessionID),
     childState: async (childSessionID) => {
-      const inspection = await inspectChild(runtime, childSessionID)
-      if (inspection.kind !== "bound") return "unknown"
-      if (inspection.busy) return "busy"
-      return inspection.paused ? "paused-ambiguous" : "settled"
+      try {
+        const inspection = await inspectChild(runtime, childSessionID)
+        if (inspection.kind !== "bound") return "unknown"
+        if (inspection.busy) return "busy"
+        return inspection.paused ? "paused-ambiguous" : "settled"
+      } catch (error) {
+        if (error instanceof StorageDurabilityUncertainError) return "paused-ambiguous"
+        throw error
+      }
     },
     inFlightClaim: (childSessionID) => {
       const phase = runtime.inFlight.get(childSessionID)?.phase
@@ -172,6 +193,7 @@ export const createNativeDelegationDriver = (
       return false
     },
     forgetSession: (sessionID) => forgetSession(runtime, sessionID),
+    reconcileStorageDurability: (sessionID) => reconcileUncertainStorage(runtime, sessionID),
     noteChildTerminal: (childSessionID) => runtime.ownershipRegistry.clearBackgroundSubagent(childSessionID),
     isIdle: () => isDriverIdleForAuthRecycle(runtime),
     hasRetirementHold: () => false,
@@ -199,6 +221,15 @@ export const createNativeDelegationDriver = (
 }
 
 export { runSyncedCompaction, COMPACTION_SYNC_TIMEOUT_MS } from "./runtime/compaction-sync"
+
+export const readGuardedBindingKey = async (
+  driver: NativeDelegationDriver,
+  key: string,
+): Promise<unknown> => {
+  const runtime = runtimeForDriver(driver)
+  if (runtime === undefined) return undefined
+  return readBindingKey(runtime, key)
+}
 
 export const isRunningForeignObservedChild = async (
   driver: NativeDelegationDriver,

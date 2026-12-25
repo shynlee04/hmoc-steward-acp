@@ -8,7 +8,12 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parse } from "jsonc-parser"
-import { antigravityProfile, resolveAntigravityBinaryName } from "../src/harness-antigravity"
+import {
+  ANTIGRAVITY_REGISTRY,
+  antigravityManagedRoot,
+  antigravityProfile,
+  resolveAntigravityBinaryName,
+} from "../src/harness-antigravity"
 import {
   claudeAcpProfile,
   cursorProfile,
@@ -17,6 +22,10 @@ import {
   REGISTERED_PROFILES,
   RUNTIME_PROFILES,
 } from "../src/harness-profile"
+import { HARNESS_BUNDLES } from "../src/harnesses/registry"
+import {
+  HARNESS_MANAGED_ARTIFACTS,
+} from "../src/harness-descriptors.mjs"
 import { packageSpecFromArgv, resolveLaunch } from "../src/launch-resolution"
 import {
   DECLARED_ACP_VERSIONS,
@@ -187,19 +196,15 @@ describe("REL-01 installer", () => {
     expect(delegation).toContain("export { PLUGIN_ID }")
     const identity = readFileSync(fileURLToPath(new URL("../src/process-ownership.ts", import.meta.url)), "utf8")
     expect(identity).toContain('PLUGIN_ID = "hmoc-steward-acp"')
-    const profiles = readFileSync(fileURLToPath(new URL("../src/harness-profile.ts", import.meta.url)), "utf8")
     // REQ-HARN-33: the Provider namespace is the Harness id; the historical
-    // `devin-native` ID stays declared as the read-compatibility alias.
-    expect(profiles).toContain('provider: "devin"')
-    expect(profiles).toContain('historicalProviders: ["devin-native"]')
-    expect(profiles).toContain('sentinelModel: "nd-delegate"')
-    const antigravity = readFileSync(
-      fileURLToPath(new URL("../src/harness-antigravity.ts", import.meta.url)),
-      "utf8",
-    )
-    expect(antigravity).toContain('provider: "antigravity"')
-    expect(antigravity).toContain('historicalProviders: ["antigravity-native"]')
-    expect(antigravity).toContain("PLUGIN_ID")
+    // `devin-native` / `antigravity-native` IDs stay declared as read-compatibility aliases.
+    expect(devinProfile.provider).toBe("devin")
+    expect(devinProfile.historicalProviders).toEqual(["devin-native"])
+    expect(devinProfile.sentinelModel).toBe("nd-delegate")
+    expect(antigravityProfile.provider).toBe("antigravity")
+    expect(antigravityProfile.historicalProviders).toEqual(["antigravity-native"])
+    expect(antigravityManagedRoot({ XDG_DATA_HOME: "/tmp/xdg-data" })).toContain(PLUGIN_ID)
+    expect(antigravityManagedRoot({ XDG_DATA_HOME: "/tmp/xdg-data" })).toContain("antigravity-acp")
   }, INSTALLER_TIMEOUT_MS)
 
   test("installer-scope-flag: --scope project writes the cwd config and refuses conflicting or unknown scopes untouched", () => {
@@ -358,10 +363,9 @@ describe("REL-01 installer", () => {
       // Managed install under XDG_DATA_HOME satisfies Antigravity alone on targets with a measured
       // per-member manifest (macOS/Windows); archive-only targets (Linux 1.5.2) fail closed until
       // `agy` or `AGY_ACP_BIN` is present, matching runtime `verifyManagedSelection`.
-      const agySrc = readFileSync(fileURLToPath(new URL("../src/harness-antigravity.ts", import.meta.url)), "utf8")
-      const agyVersion = agySrc.match(/version: "([^"]+)"/)?.[1]
+      const agyVersion = ANTIGRAVITY_REGISTRY.version
       expect(agyVersion).toBe("1.4.3")
-      const managed = join(f.xdgData, "opencode", "hmoc-steward-acp", "antigravity-acp", agyVersion ?? "")
+      const managed = join(f.xdgData, "opencode", "hmoc-steward-acp", "antigravity-acp", agyVersion)
       mkdirSync(managed, { recursive: true })
       const managedExe = exe(managed, AGY_CMD)
       chmodSync(managedExe, 0o755)
@@ -407,25 +411,28 @@ describe("REL-01 installer", () => {
     }
   }, INSTALLER_TIMEOUT_MS)
 
-  test("installer-managed-path-parity: the installer's managed Antigravity path matches the profile's declared facts", () => {
+  test("installer-managed-path-parity: the installer's managed Antigravity path matches the bundle and generated descriptors", () => {
     const f = fixture("managed-parity")
     try {
       opencodeStub(f.bin)
-      // Derived from the profile's actual declared bytes, not a respecified
-      // copy: registry version + managed-root segments.
-      const agySrc = readFileSync(fileURLToPath(new URL("../src/harness-antigravity.ts", import.meta.url)), "utf8")
-      const version = agySrc.match(/version: "([^"]+)"/)?.[1]
+      const version = ANTIGRAVITY_REGISTRY.version
       expect(version).toBe("1.4.3")
-      expect(agySrc).toContain('PLUGIN_ID, "antigravity-acp"')
+      const agyBundle = HARNESS_BUNDLES.find((bundle) => bundle.adapter.id === "antigravity")
+      expect(agyBundle).toBeDefined()
+      const managedDescriptor = HARNESS_MANAGED_ARTIFACTS["antigravity"]
+      expect(managedDescriptor).toBeDefined()
+      expect(managedDescriptor?.managedArtifactDir).toBe(agyBundle?.detect.managedArtifactDir)
+      expect(managedDescriptor?.managedBinaryNames).toEqual(agyBundle?.detect.managedBinaryNames)
+      expect(DECLARED_ACP_VERSIONS["antigravity"]).toBe(version)
+      expect(antigravityManagedRoot(envFor(f))).toBe(
+        join(f.xdgData, "opencode", PLUGIN_ID, managedDescriptor?.managedArtifactDir ?? "", version),
+      )
       const installerSrc = readFileSync(INSTALLER, "utf8")
-      expect(installerSrc).toContain("harness-antigravity.ts") // sync pointer
-      // The version literal rides the fold's declared table — the managed
-      // dir's identity comes from DECLARED_ACP_VERSIONS.antigravity.
-      const foldSrc = readFileSync(fileURLToPath(new URL("../src/host-detect-fold.mjs", import.meta.url)), "utf8")
-      expect(installerSrc).toContain("DECLARED_ACP_VERSIONS.antigravity")
-      expect(foldSrc).toContain(`"${version}"`)
+      expect(installerSrc).toContain("HARNESS_MANAGED_ARTIFACTS")
+      expect(installerSrc).toContain("DECLARED_ACP_VERSIONS")
+      expect(installerSrc).not.toContain("AGY_BINARY_NAME")
 
-      const managed = join(f.xdgData, "opencode", "hmoc-steward-acp", "antigravity-acp", version ?? "")
+      const managed = join(f.xdgData, "opencode", PLUGIN_ID, managedDescriptor?.managedArtifactDir ?? "", version)
       mkdirSync(managed, { recursive: true })
       exe(managed, AGY_CMD)
       const r = run(["--project", f.project], envFor(f))
@@ -486,68 +493,95 @@ describe("REL-01 installer", () => {
     }
   }, INSTALLER_TIMEOUT_MS)
 
-  test("installer-vendor-fact-parity: the installer's plain-JS vendor tables match the profile declarations", () => {
-    // The installer is plain-Node ESM and cannot import TypeScript, so MH-33
-    // left it carrying its own copies of the vendor facts. Nothing else
-    // compares those copies against their declared owners, so a profile edit
-    // could drift from the installer silently. Compare both directions.
+  test("installer-vendor-fact-parity: generated descriptors, vertical bundles, and installer stay identical with planted drift rejection", () => {
     const installerSrc = readFileSync(INSTALLER, "utf8")
+    expect(installerSrc).toContain("harness-descriptors.mjs")
+    expect(installerSrc).toContain("declaredAcpVersionFor")
+    expect(installerSrc).not.toContain('"1.5.2"')
+    expect(installerSrc).not.toContain("AGY_BINARY_NAME")
 
-    const agyTable = installerSrc.match(/const AGY_BINARY_NAME = \{([^}]*)\}/)?.[1] ?? ""
-    for (const platform of ["darwin", "win32"]) {
-      expect(agyTable).toContain(`${platform}: "${resolveAntigravityBinaryName(platform)}"`)
+    const compareDescriptorsToBundles = (
+      bundles: typeof HARNESS_BUNDLES,
+      resolutionTable: typeof HARNESS_ACP_RESOLUTION,
+      declaredTable: typeof DECLARED_ACP_VERSIONS,
+      managedTable: typeof HARNESS_MANAGED_ARTIFACTS,
+    ): string[] => {
+      const drifts: string[] = []
+      for (const bundle of bundles) {
+        const id = bundle.adapter.id
+        const actualRes = resolutionTable[id]
+        if (JSON.stringify(actualRes) !== JSON.stringify(bundle.detect.resolution)) {
+          drifts.push(`${id}: resolution mismatch`)
+        }
+        const actualDeclared = declaredTable[id] ?? null
+        if (actualDeclared !== bundle.detect.declared) {
+          drifts.push(`${id}: declared version mismatch (${String(actualDeclared)} !== ${String(bundle.detect.declared)})`)
+        }
+        const actualManaged = managedTable[id]
+        if (bundle.detect.managedBinaryNames !== undefined) {
+          if (JSON.stringify(actualManaged?.managedBinaryNames) !== JSON.stringify(bundle.detect.managedBinaryNames)) {
+            drifts.push(`${id}: managedBinaryNames mismatch`)
+          }
+          if (actualManaged?.managedArtifactDir !== bundle.detect.managedArtifactDir) {
+            drifts.push(`${id}: managedArtifactDir mismatch`)
+          }
+        }
+      }
+      return drifts
     }
 
-    // All 5 profile fallback/command/variant tables ride the fold's HARNESS_ACP_RESOLUTION —
-    // the bin holds no vendor-fact copies anymore.
-    const foldSrc = readFileSync(fileURLToPath(new URL("../src/host-detect-fold.mjs", import.meta.url)), "utf8")
-    const resolutionSection = foldSrc.slice(foldSrc.indexOf("export const HARNESS_ACP_RESOLUTION"))
-    for (const profile of REGISTERED_PROFILES) {
-      const escapedId = profile.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-      const pattern = new RegExp(`\\n  "?${escapedId}"?: Object\\.freeze\\(\\{([\\s\\S]*?)\\n  \\}\\),`)
-      const fallbackBlock = resolutionSection.match(pattern)?.[1] ?? ""
-      expect(fallbackBlock, profile.id).not.toBe("")
+    expect(
+      compareDescriptorsToBundles(HARNESS_BUNDLES, HARNESS_ACP_RESOLUTION, DECLARED_ACP_VERSIONS, HARNESS_MANAGED_ARTIFACTS),
+    ).toEqual([])
+
+    const agyManaged = HARNESS_MANAGED_ARTIFACTS["antigravity"]
+    for (const platform of ["darwin", "win32"] as const) {
+      expect(agyManaged?.managedBinaryNames?.[platform]).toBe(resolveAntigravityBinaryName(platform))
+    }
+    expect(agyManaged?.managedBinaryNames?.["linux"]).toBeUndefined()
+
+    for (const bundle of HARNESS_BUNDLES) {
+      const profile = bundle.profile
+      const spec = HARNESS_ACP_RESOLUTION[profile.id]
+      expect(spec, profile.id).toBeDefined()
       const declared = profile.launch.homeFallback ?? []
       expect(declared.length, profile.id).toBeGreaterThan(0)
-
-      const installerPairs = [...fallbackBlock.matchAll(/base: "([^"]+)", relPath: "([^"]+)"/g)].map(
-        (m) => `${m[1]} ${m[2]}`,
+      expect((spec?.homeFallback ?? []).map((s) => `${s.base} ${s.relPath}`), profile.id).toEqual(
+        declared.map((s) => `${s.base} ${s.relPath}`),
       )
-      expect(installerPairs, profile.id).toEqual(declared.map((s) => `${s.base} ${s.relPath}`))
-
-      const installerExtensions = [...fallbackBlock.matchAll(/extensions: (?:Object\.freeze\(\[|\[)([^\]]*)/g)].map((m) =>
-        (m[1] ?? "").replace(/"/g, "").replace(/\s+/g, ""),
-      )
-      expect(installerExtensions, profile.id).toEqual(
-        declared.filter((s) => s.extensions !== undefined).map((s) => (s.extensions ?? []).join(",")),
-      )
-
-      const fallbackMatch = fallbackBlock.match(/fallbackCommands: Object\.freeze\(\[([^\]]*)\]\)/)
-      const installerFallbacks = fallbackMatch === null
-        ? []
-        : [...fallbackMatch[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!)
-      expect(installerFallbacks, `${profile.id} fallbackCommands`).toEqual([...(profile.launch.fallbackCommands ?? [])])
-
-      const commandsMatch = fallbackBlock.match(/commands: Object\.freeze\(\[([^\]]*)\]\)/)
-      const installerCommands = commandsMatch === null
-        ? []
-        : [...commandsMatch[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!)
-      expect(installerCommands, `${profile.id} commands`).toEqual([...(profile.launch.commands ?? [])])
-
-      const variantMatch = fallbackBlock.match(/variantCommand: "([^"]+)"/)?.[1]
-      expect(variantMatch, `${profile.id} variantCommand`).toBe(profile.launch.variantCommand?.("language-server"))
+      expect(
+        (spec?.homeFallback ?? []).filter((s) => s.extensions !== undefined).map((s) => (s.extensions ?? []).join(",")),
+        profile.id,
+      ).toEqual(declared.filter((s) => s.extensions !== undefined).map((s) => (s.extensions ?? []).join(",")))
+      expect(spec?.fallbackCommands ?? [], `${profile.id} fallbackCommands`).toEqual([...(profile.launch.fallbackCommands ?? [])])
+      expect(spec?.commands ?? [], `${profile.id} commands`).toEqual([...(profile.launch.commands ?? [])])
+      expect(spec?.variantCommand, `${profile.id} variantCommand`).toBe(profile.launch.variantCommand?.("language-server"))
 
       if (profile.id === "antigravity") {
         expect(profile.launch.acpVersionForTarget?.("darwin", "arm64")).toBe("1.4.3")
         expect(profile.launch.acpVersionForTarget?.("win32", "x64")).toBe("1.4.3")
         expect(profile.launch.acpVersionForTarget?.("linux", "x64")).toBe("1.5.2")
-        expect(installerSrc).toContain("declaredAcpVersionFor")
-        expect(installerSrc).not.toContain('"1.5.2"')
-        expect(foldSrc).toContain("DECLARED_ACP_VERSIONS_BY_TARGET")
+        expect(DECLARED_ACP_VERSIONS_BY_TARGET["antigravity"]).toEqual(bundle.detect.byTarget)
       } else {
         expect(profile.launch.acpVersionForTarget).toBeUndefined()
       }
     }
+
+    // Planted drift control: drifting a single bundle version or managed binary name must fail parity.
+    const driftedDeclared = { ...DECLARED_ACP_VERSIONS, "claude-acp": "9.9.9-drifted" }
+    expect(
+      compareDescriptorsToBundles(HARNESS_BUNDLES, HARNESS_ACP_RESOLUTION, driftedDeclared, HARNESS_MANAGED_ARTIFACTS),
+    ).toContain("claude-acp: declared version mismatch (9.9.9-drifted !== 0.118.1)")
+    const driftedManaged = {
+      ...HARNESS_MANAGED_ARTIFACTS,
+      antigravity: {
+        ...HARNESS_MANAGED_ARTIFACTS["antigravity"],
+        managedBinaryNames: { darwin: "wrong_binary.par", win32: "agy_acp_server.exe" },
+      },
+    }
+    expect(
+      compareDescriptorsToBundles(HARNESS_BUNDLES, HARNESS_ACP_RESOLUTION, DECLARED_ACP_VERSIONS, driftedManaged),
+    ).toContain("antigravity: managedBinaryNames mismatch")
   }, INSTALLER_TIMEOUT_MS)
 
   test("installer-detection-registry-parity: the fold's registered harness tables match the profile declarations", () => {

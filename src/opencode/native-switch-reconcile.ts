@@ -45,11 +45,20 @@ export interface SwitchBinding {
 export interface SwitchCandidateBinding extends SwitchBinding {
   readonly turn: number
   readonly phase: "bound" | "sent" | "accepted" | "acknowledged"
+  readonly foreignAck?: { readonly turn: number; readonly stopReason: string } | null
   readonly switchPredecessor?: {
     readonly foreignSessionID: string
     readonly turn: number
   }
 }
+
+const defaultSettlementObserved = (candidate: SwitchCandidateBinding): boolean =>
+  candidate.phase === "acknowledged" &&
+  candidate.foreignAck !== undefined &&
+  candidate.foreignAck !== null &&
+  candidate.foreignAck.turn === candidate.turn &&
+  candidate.foreignAck.stopReason !== "reconciled" &&
+  candidate.foreignAck.stopReason !== "recovered"
 
 export type PendingSwitchRead<B extends SwitchCandidateBinding> =
   | { readonly kind: "absent" }
@@ -63,7 +72,6 @@ export type PendingSwitchReconcile<B extends SwitchCandidateBinding> =
 export const createPendingSwitchReconcile = (deps: {
   readonly profile: HarnessProfile
   readonly journal: (entry: Record<string, unknown>) => void
-  readonly removeRow: (key: string) => Promise<void>
   readonly claimForeignBinding: (foreignSessionID: string, childSessionID: string, accountId?: string) => void
   readonly evictForeignBinding: (foreignSessionID: string, childSessionID: string, accountId?: string) => void
 }) => {
@@ -74,6 +82,8 @@ export const createPendingSwitchReconcile = (deps: {
     readonly bound: B | undefined
     readonly readCandidate: () => Promise<PendingSwitchRead<B>>
     readonly persistCanonical: (key: string, record: B) => Promise<void>
+    readonly removeRow: (key: string) => Promise<void>
+    readonly settlementObserved?: (candidate: B) => boolean
   }): Promise<PendingSwitchReconcile<B>> => {
     const { bound } = input
     const pendingSwitch = await input.readCandidate()
@@ -116,7 +126,7 @@ export const createPendingSwitchReconcile = (deps: {
           candidate.turn === bound.turn))
     ) {
       deps.journal({ event: "discarded-switch-residue", session: input.childSessionID, foreignSession: candidate.foreignSessionID })
-      await deps.removeRow(input.pendingSwitchKey).catch(() => { })
+      await input.removeRow(input.pendingSwitchKey)
       return { kind: "resolved", bound }
     }
     if (
@@ -133,8 +143,34 @@ export const createPendingSwitchReconcile = (deps: {
       }
     }
     if (candidate.phase === "acknowledged") {
+      const isSettled = input.settlementObserved ?? defaultSettlementObserved
+      if (!isSettled(candidate)) {
+        deps.journal({
+          event: "paused",
+          reason: "unverified-pending-switch-ack",
+          session: input.childSessionID,
+          foreignSession: candidate.foreignSessionID,
+          ...(candidate.foreignAck == null ? {} : { stopReason: candidate.foreignAck.stopReason }),
+        })
+        return {
+          kind: "paused",
+          error: new Error(
+            `native delegation: pending switch candidate at ${input.pendingSwitchKey} carries inadmissible ack evidence — paused with canonical trajectory intact`,
+          ),
+        }
+      }
+      if (candidate.foreignAck?.stopReason === "cancelled") {
+        deps.evictForeignBinding(candidate.foreignSessionID, input.childSessionID, candidate.accountId)
+        deps.journal({
+          event: "discarded-cancelled-switch-candidate",
+          session: input.childSessionID,
+          foreignSession: candidate.foreignSessionID,
+        })
+        await input.removeRow(input.pendingSwitchKey)
+        return { kind: "resolved", bound }
+      }
       await input.persistCanonical(input.canonicalKey, candidate)
-      await deps.removeRow(input.pendingSwitchKey).catch(() => { })
+      await input.removeRow(input.pendingSwitchKey)
       if (bound.foreignSessionID !== candidate.foreignSessionID) {
         deps.evictForeignBinding(bound.foreignSessionID, input.childSessionID, bound.accountId)
       }
@@ -143,7 +179,7 @@ export const createPendingSwitchReconcile = (deps: {
     }
     deps.evictForeignBinding(candidate.foreignSessionID, input.childSessionID, candidate.accountId)
     deps.journal({ event: "discarded-switch-candidate", session: input.childSessionID, foreignSession: candidate.foreignSessionID })
-    await deps.removeRow(input.pendingSwitchKey).catch(() => { })
+    await input.removeRow(input.pendingSwitchKey)
     return { kind: "resolved", bound }
   }
 }

@@ -8,10 +8,18 @@ import {
   classifyConsentPostError,
   consentPostErrorCode,
 } from "../opencode/host-permission"
+import { parseDurableSeq } from "../core/interrupt-sequencer"
 import { asPlainRecord } from "../protocol/plain-record"
 import type { NativeDelegationDriver } from "../opencode/provider-adapter"
 import { openNativeWorkEvents, type NativeWorkEventSubscription } from "./work-events"
-import { isTrackedLifecycleOrInboxEvent } from "./steward-execution-tracker"
+import {
+  evaluateDurableExecutionSequence,
+  executionSequenceKindOf,
+  isReplayedHostEvent,
+  isTrackedLifecycleOrInboxEvent,
+  stewardExecutionTrackerFor,
+  type StewardExecutionTrackerState,
+} from "./steward-execution-tracker"
 
 export type WorkEventIntent = "caller" | "observer"
 
@@ -21,6 +29,7 @@ export interface WorkEventChannelDeps {
   readonly journal?: (entry: Record<string, unknown>) => void
   readonly eventsReopenCooldownMs?: number
   readonly onLifecycleEvent?: (event: unknown) => void
+  readonly locationKey?: string
 }
 
 export interface WorkEventChannelHooks {
@@ -135,22 +144,58 @@ export const createWorkEventChannel = (hooks: WorkEventChannelHooks): WorkEventC
     hooks.noteQuiescence()
   }
 
+  let localTrackerState: StewardExecutionTrackerState | undefined
+  const standaloneTrackerState = (locationKey: string | undefined): StewardExecutionTrackerState => {
+    if (locationKey !== undefined) return stewardExecutionTrackerFor(locationKey)
+    localTrackerState ??= {
+      runningStewardExecutions: new Set(),
+      knownStewardSessions: new Set(),
+      durableHighWater: new Map(),
+      startedSequences: new Map(),
+      terminalSequences: new Map(),
+      interruptedSequences: new Map(),
+      pendingStartTokens: new Map(),
+      pendingPreAdmissionSteers: new Map(),
+      nextStartToken: 0,
+    }
+    return localTrackerState
+  }
+
   const deliverEvent = (event: OpenCodeEvent): void => {
+    const isReplayed = isReplayedHostEvent(event)
+    const parsedSeq = parseDurableSeq(event)
+    if (isReplayed || parsedSeq.kind === "invalid") return
     if (hooks.onPermissionEvent(event)) return
-    if (isTrackedLifecycleOrInboxEvent(event)) {
-      try {
-        hooks.getDeps()?.onLifecycleEvent?.(event)
-      } catch {}
+    const deps = hooks.getDeps()
+    if (deps?.onLifecycleEvent !== undefined) {
+      if (isTrackedLifecycleOrInboxEvent(event)) {
+        try {
+          deps.onLifecycleEvent(event)
+        } catch {}
+      }
+      return
     }
     const data = asPlainRecord(event.data)
-    if (TERMINAL_EVENT.test(event.type)) {
-      const childSessionID = asString(data?.sessionID)
-      if (childSessionID === undefined) return
-      if (event.type === "session.execution.interrupted") {
-        const durableSeq = event.durable?.seq
-        const seq = typeof durableSeq === "number" && Number.isSafeInteger(durableSeq) ? durableSeq : undefined
-        void Promise.resolve(hooks.interruptSession(childSessionID, seq)).catch(() => {})
+    const childSessionID = asString(data?.sessionID)
+    const seqKind = executionSequenceKindOf(event.type)
+    if (seqKind !== undefined && childSessionID !== undefined) {
+      const decision = evaluateDurableExecutionSequence(
+        standaloneTrackerState(deps?.locationKey),
+        childSessionID,
+        seqKind,
+        parsedSeq,
+        false,
+      )
+      if (decision.kind === "drop") return
+      if (decision.authorizeDurableInterrupt) {
+        void Promise.resolve(hooks.interruptSession(childSessionID, decision.seq)).catch(() => {})
       }
+      if (TERMINAL_EVENT.test(event.type)) {
+        hooks.deliverTerminal(asString(data?.parentID), childSessionID)
+      }
+      return
+    }
+    if (TERMINAL_EVENT.test(event.type) && childSessionID !== undefined) {
       hooks.deliverTerminal(asString(data?.parentID), childSessionID)
     }
   }

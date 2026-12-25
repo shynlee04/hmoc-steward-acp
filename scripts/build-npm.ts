@@ -95,7 +95,36 @@ const validateGuiPlugin = async (rootDir: string): Promise<void> => {
   if (check.exitCode !== 0) throw new Error(`gui/init.ts typecheck failed (exit ${check.exitCode})`)
 }
 
+const validatePackageExports = async (rootDir: string): Promise<void> => {
+  const pkgRaw: unknown = JSON.parse(await readFile(join(rootDir, "package.json"), "utf8"))
+  if (!isRecord(pkgRaw) || !isRecord(pkgRaw["exports"])) {
+    throw new Error("package.json: missing exports object")
+  }
+  for (const [subpath, target] of Object.entries(pkgRaw["exports"])) {
+    if (typeof target !== "string" || target.length === 0) {
+      throw new Error(`package.json: invalid exports target for ${subpath}`)
+    }
+    if (subpath === "./tui") continue
+    const rel = target.replace(/^\.\//, "")
+    if (!existsSync(join(rootDir, rel))) {
+      throw new Error(`package.json: exports[${JSON.stringify(subpath)}] target missing: ${target}`)
+    }
+  }
+  const renderer = join(rootDir, "scripts", "render-harness-descriptors.ts")
+  if (existsSync(renderer)) {
+    const check = Bun.spawnSync([process.execPath, "--no-env-file", renderer, "--check", "--root", rootDir], {
+      cwd: rootDir,
+      stdout: "inherit",
+      stderr: "inherit",
+    })
+    if (check.exitCode !== 0) {
+      throw new Error(`harness descriptor projection out of sync (exit ${check.exitCode})`)
+    }
+  }
+}
+
 if (import.meta.main) {
+  await validatePackageExports(DEFAULT_ROOT)
   await validateGuiPlugin(DEFAULT_ROOT)
   const tuiResult = await Bun.build({
     entrypoints: [join(DEFAULT_ROOT, "tui.tsx")],

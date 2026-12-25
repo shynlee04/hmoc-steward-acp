@@ -460,3 +460,146 @@ describe("ND-41 aborted bridge turn — one honest journal row per fence", () =>
     expect(journal.filter((entry) => entry.event === "bridge-dropped")).toHaveLength(0)
   })
 })
+
+describe("ACP-V2-71 S8 held-fence finalization across timeout, revoked, and errored closed streams", () => {
+  test("a cancel timeout on a closed stream still journals the held fence once and never contradicts it", async () => {
+    const prev = process.env.HMOC_CANCEL_SETTLE_MS
+    process.env.HMOC_CANCEL_SETTLE_MS = "25"
+    const store = memoryStore()
+    const journal: Record<string, unknown>[] = []
+    const captured: { events?: AcpEvents } = {}
+    const promptEntered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<PromptOutcome>()
+    const driver = makeDriver(store, stubEngine(captured, {
+      prompt: async (sid) => {
+        emitText(captured, sid, FENCE_FRAGMENT)
+        promptEntered.resolve()
+        return gate.promise
+      },
+    }), (entry) => journal.push(entry))
+    try {
+      const result = await driver.doStream(callOptions(CHILD, [userMsg("delegate this task")]))
+      await promptEntered.promise
+      await result.stream.cancel()
+
+      expect(journal.filter((entry) => entry.event === "bridge-held")).toEqual([
+        { t: "bridge", event: "bridge-held", session: CHILD, turn: 1, disposition: "released", reason: "interrupted", text: FENCE_FRAGMENT },
+      ])
+      expect(journal.filter((entry) => entry.event === "bridge-dropped")).toHaveLength(0)
+
+      gate.resolve({ stopReason: "cancelled", text: "", thoughts: "" })
+      await driver.close()
+      expect(journal.filter((entry) => entry.event === "bridge-held")).toHaveLength(1)
+      expect(journal.filter((entry) => entry.event === "bridge-dropped")).toHaveLength(0)
+    } finally {
+      gate.resolve({ stopReason: "cancelled", text: "", thoughts: "" })
+      if (prev === undefined) delete process.env.HMOC_CANCEL_SETTLE_MS
+      else process.env.HMOC_CANCEL_SETTLE_MS = prev
+    }
+  })
+
+  test("a steered revoked turn whose reader is gone journals its dropped fence once and never bridge-dropped", async () => {
+    const store = memoryStore()
+    const journal: Record<string, unknown>[] = []
+    const captured: { events?: AcpEvents } = {}
+    const promptEntered = Promise.withResolvers<void>()
+    const cancelObserved = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<PromptOutcome>()
+    const driver = makeDriver(store, stubEngine(captured, {
+      prompt: async (sid) => {
+        emitText(captured, sid, FENCE_FRAGMENT)
+        promptEntered.resolve()
+        return gate.promise
+      },
+      onCancel: () => cancelObserved.resolve(),
+    }), (entry) => journal.push(entry))
+    try {
+      const result = await driver.doStream(callOptions(CHILD, [userMsg("delegate this task")]))
+      await promptEntered.promise
+      const preempt = driver.preemptTurn?.(CHILD, { emitCancelFinish: true })
+      expect(preempt).toBeDefined()
+      await cancelObserved.promise
+      const cancelled = result.stream.cancel()
+      gate.resolve({ stopReason: "cancelled", text: "", thoughts: "" })
+      await cancelled
+      await preempt
+
+      expect(journal.filter((entry) => entry.event === "bridge-held")).toEqual([
+        { t: "bridge", event: "bridge-held", session: CHILD, turn: 1, disposition: "dropped", reason: "revoked", text: FENCE_FRAGMENT },
+      ])
+      expect(journal.filter((entry) => entry.event === "bridge-dropped")).toHaveLength(0)
+    } finally {
+      gate.resolve({ stopReason: "cancelled", text: "", thoughts: "" })
+    }
+  })
+
+  test("an errored turn after its reader is gone still journals the held fence's errored release once", async () => {
+    const store = memoryStore()
+    const journal: Record<string, unknown>[] = []
+    const captured: { events?: AcpEvents } = {}
+    const promptEntered = Promise.withResolvers<void>()
+    const cancelObserved = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<PromptOutcome>()
+    const driver = makeDriver(store, stubEngine(captured, {
+      prompt: async (sid) => {
+        emitText(captured, sid, FENCE_FRAGMENT)
+        promptEntered.resolve()
+        return gate.promise
+      },
+      onCancel: () => cancelObserved.resolve(),
+    }), (entry) => journal.push(entry))
+    try {
+      const result = await driver.doStream(callOptions(CHILD, [userMsg("delegate this task")]))
+      await promptEntered.promise
+      const cancelled = result.stream.cancel()
+      await cancelObserved.promise
+      gate.reject(stepInterrupted())
+      await cancelled
+
+      expect(journal.filter((entry) => entry.event === "bridge-held")).toEqual([
+        { t: "bridge", event: "bridge-held", session: CHILD, turn: 1, disposition: "released", reason: "errored", text: FENCE_FRAGMENT },
+      ])
+      expect(journal.filter((entry) => entry.event === "bridge-dropped")).toHaveLength(0)
+    } finally {
+      gate.resolve({ stopReason: "cancelled", text: "", thoughts: "" })
+    }
+  })
+
+  test("a mid-line unheld bridge marker on a cancel timeout journals one interrupted bridge-dropped row", async () => {
+    const prev = process.env.HMOC_CANCEL_SETTLE_MS
+    process.env.HMOC_CANCEL_SETTLE_MS = "25"
+    const store = memoryStore()
+    const journal: Record<string, unknown>[] = []
+    const captured: { events?: AcpEvents } = {}
+    const promptEntered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<PromptOutcome>()
+    const driver = makeDriver(store, stubEngine(captured, {
+      prompt: async (sid) => {
+        emitText(captured, sid, `the answer:\`\`\`${BRIDGE_FENCE}\n{"capability":"delegate","nonce":"80cfe8dd`)
+        promptEntered.resolve()
+        return gate.promise
+      },
+    }), (entry) => journal.push(entry))
+    try {
+      const result = await driver.doStream(callOptions(CHILD, [userMsg("delegate this task")]))
+      await promptEntered.promise
+      await result.stream.cancel()
+
+      expect(journal.filter((entry) => entry.event === "bridge-held")).toHaveLength(0)
+      expect(journal.filter((entry) => entry.event === "bridge-dropped")).toEqual([
+        { t: "bridge", event: "bridge-dropped", session: CHILD, turn: 1, reason: "interrupted" },
+      ])
+
+      gate.resolve({ stopReason: "cancelled", text: "", thoughts: "" })
+      await driver.close()
+      expect(journal.filter((entry) => entry.event === "bridge-held")).toHaveLength(0)
+      expect(journal.filter((entry) => entry.event === "bridge-dropped")).toEqual([
+        { t: "bridge", event: "bridge-dropped", session: CHILD, turn: 1, reason: "interrupted" },
+      ])
+    } finally {
+      gate.resolve({ stopReason: "cancelled", text: "", thoughts: "" })
+      if (prev === undefined) delete process.env.HMOC_CANCEL_SETTLE_MS
+      else process.env.HMOC_CANCEL_SETTLE_MS = prev
+    }
+  })
+})

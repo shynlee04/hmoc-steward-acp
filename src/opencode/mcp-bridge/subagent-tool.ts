@@ -85,6 +85,7 @@ export interface SubagentToolContext {
   readonly readContinuation?: (sessionID: string) => Promise<BridgeContinuationRead>
   readonly checkDepthAllowed?: (sessionID: string) => Promise<{ readonly allowed: true } | { readonly allowed: false; readonly reason: string }>
   readonly foreignCoverage?: NativeForeignCoverage
+  readonly resolveForeignCoverage?: () => NativeForeignCoverage | undefined
   readonly toolMeta?: Readonly<Record<string, unknown>>
 }
 
@@ -298,8 +299,12 @@ export const createOpenCodeSubagentHandler = (
       const continuationAgents = agents.map(toContinuationAgentRow)
       const targetContinuationAgent = continuationAgents.find((row) => row.id === agent)
       const effectiveTargetProvider = requestedProvider ?? target?.providerID ?? cont.identity.model?.providerID
+      const scopedResolveCoverage =
+        effectiveTargetProvider === ctx.harnessProviderID ? ctx.resolveForeignCoverage : undefined
       const scopedForeignCoverage =
-        effectiveTargetProvider === ctx.harnessProviderID ? ctx.foreignCoverage : undefined
+        effectiveTargetProvider === ctx.harnessProviderID && scopedResolveCoverage === undefined
+          ? ctx.foreignCoverage
+          : undefined
       const contVerdict = authorizeBridgeContinuation({
         parentSessionID: ctx.parentSessionID,
         cwd: ctx.cwd,
@@ -315,6 +320,7 @@ export const createOpenCodeSubagentHandler = (
         activeInternalAgent: ctx.internalAgent,
         bridgeMode,
         ...(scopedForeignCoverage === undefined ? {} : { foreignCoverage: scopedForeignCoverage }),
+        ...(scopedResolveCoverage === undefined ? {} : { resolveForeignCoverage: scopedResolveCoverage }),
         ...(agents.some((row) => row.permissions !== undefined) ? { requireRolePermissions: true } : {}),
       })
       if (!contVerdict.allowed) {

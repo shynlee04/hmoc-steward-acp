@@ -23,7 +23,7 @@ const PKG = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as
   name: string
   version: string
 }
-const INSTALL_SPEC = `git clone --depth 1 --branch v${PKG.version} https://github.com/shynlee04/hmoc-steward-acp.git`
+const INSTALL_SPEC = `opencode plugin add ${PKG.name}@${PKG.version}`
 
 const GUIDE_PAIRS = [
   {
@@ -81,6 +81,7 @@ const GUIDE_PAIRS = [
     vi: "docs/agent-install.vi.md",
     requiredTokens: [
       INSTALL_SPEC,
+      "npx hmoc-steward-acp",
       "node bin/hmoc-steward-acp.mjs",
       "--check",
       "--project",
@@ -708,7 +709,12 @@ describe("REL-04 essential user documentation language policy", () => {
     // Retired hosted guidance is not current user guidance. Release history
     // in CHANGELOG.md is exempt; the shipped user docs must not route users
     // to a removed view command or page.
-    const HOSTED_ROUTE_RE = /(?:^|[^A-Za-z0-9_-])\/(?:devin|antigravity)(?![A-Za-z0-9_-])/
+    // Exclude URL scheme `//` (e.g., https://antigravity.google/...) while
+    // still rejecting slash route commands like `/devin` or `/antigravity`.
+    const HOSTED_ROUTE_RE = /(?:^|[^A-Za-z0-9_/-])\/(?:devin|antigravity)(?![A-Za-z0-9_-])/
+    expect(HOSTED_ROUTE_RE.test("Run `/antigravity` now")).toBe(true)
+    expect(HOSTED_ROUTE_RE.test("Run /devin.")).toBe(true)
+    expect(HOSTED_ROUTE_RE.test("https://antigravity.google/docs/overview/?tab=cli")).toBe(false)
     for (const relDocPath of ALL_DOC_FILES) {
       const content = readFileSync(join(REPO_ROOT, relDocPath), "utf8")
       expect(content, `${relDocPath} still guides a removed hosted view`).not.toMatch(
@@ -839,12 +845,8 @@ describe("REL-04 essential user documentation language policy", () => {
     ])
     const viDocsSet: ReadonlySet<string> = new Set(VIETNAMESE_DOCS.map((doc) => doc.file))
 
-    const pinRe = new RegExp(`(?:--branch |tag \`|thẻ \`|\\()v(${semverFragment})`, "g")
-    const npmLeakTokens = [
-      `opencode plugin add ${PKG.name}`,
-      `npx ${PKG.name}`,
-      `npmjs.com/package/${PKG.name}`,
-    ] as const
+    const npmPinRe = new RegExp(`${PKG.name}@(${semverFragment})`, "g")
+    const gitBranchPinRe = new RegExp(`--branch v(${semverFragment})`, "g")
     const enDocVersionRe = new RegExp(`Documentation for \`(${semverFragment})\``, "g")
     const viDocVersionRe = new RegExp(`Tài liệu cho \`(${semverFragment})\``, "g")
     const viSyncBannerRe = new RegExp(`phiên bản \`(${semverFragment})\``)
@@ -852,16 +854,15 @@ describe("REL-04 essential user documentation language policy", () => {
     for (const file of ALL_DOC_FILES) {
       const content = readFileSync(join(REPO_ROOT, file), "utf8")
 
-      for (const leak of npmLeakTokens) {
-        expect(content, `${file} must not advertise npm install token ${leak} during GitHub-only distribution`).not.toContain(leak)
-      }
-
-      const pins = [...content.matchAll(pinRe)].map((match) => match[1])
+      const npmPins = [...content.matchAll(npmPinRe)].map((match) => match[1])
       if (docsRequiringInstallPin.has(file)) {
-        expect(pins.length, `${file} must carry at least one v<version> GitHub install pin`).toBeGreaterThanOrEqual(1)
+        expect(npmPins.length, `${file} must carry at least one ${PKG.name}@<version> npm install pin`).toBeGreaterThanOrEqual(1)
       }
-      for (const pin of pins) {
-        expect(pin, `${file} GitHub install pin v${pin} must match package.json ${PKG.version}`).toBe(PKG.version)
+      for (const pin of npmPins) {
+        expect(pin, `${file} npm install pin ${PKG.name}@${pin} must match package.json ${PKG.version}`).toBe(PKG.version)
+      }
+      for (const match of content.matchAll(gitBranchPinRe)) {
+        expect(match[1], `${file} GitHub --branch v${match[1]} must match package.json ${PKG.version}`).toBe(PKG.version)
       }
 
       const enVersions = [...content.matchAll(enDocVersionRe)].map((match) => match[1])
@@ -886,23 +887,23 @@ describe("REL-04 essential user documentation language policy", () => {
     }
 
     const badgeSpecs = [
-      { file: "README.md", altLabel: "GitHub release v" },
-      { file: "docs/README.vi.md", altLabel: "Phiên bản GitHub v" },
+      { file: "README.md", altLabel: "npm version " },
+      { file: "docs/README.vi.md", altLabel: "Phiên bản npm " },
     ] as const
-    const badgeUrlRe = new RegExp(`https://img\\.shields\\.io/badge/GitHub-v(${semverFragment})-`, "g")
+    const badgeUrlRe = new RegExp(`https://img\\.shields\\.io/badge/npm-(${semverFragment})-`, "g")
     for (const { file, altLabel } of badgeSpecs) {
       const content = readFileSync(join(REPO_ROOT, file), "utf8")
       const badgeUrls = [...content.matchAll(badgeUrlRe)].map((match) => match[1])
-      expect(badgeUrls.length, `${file} must include shields.io GitHub release badge`).toBeGreaterThanOrEqual(1)
+      expect(badgeUrls.length, `${file} must include shields.io npm badge`).toBeGreaterThanOrEqual(1)
       for (const ver of badgeUrls) {
-        expect(ver, `${file} shields.io GitHub badge URL version must match package.json`).toBe(PKG.version)
+        expect(ver, `${file} shields.io npm badge URL version must match package.json`).toBe(PKG.version)
       }
 
       const altRe = new RegExp(`alt="${altLabel}(${semverFragment})"`, "g")
       const altVersions = [...content.matchAll(altRe)].map((match) => match[1])
-      expect(altVersions.length, `${file} must include GitHub badge alt text`).toBeGreaterThanOrEqual(1)
+      expect(altVersions.length, `${file} must include npm badge alt text`).toBeGreaterThanOrEqual(1)
       for (const ver of altVersions) {
-        expect(ver, `${file} GitHub badge alt text version must match package.json`).toBe(PKG.version)
+        expect(ver, `${file} npm badge alt text version must match package.json`).toBe(PKG.version)
       }
     }
 
@@ -915,12 +916,140 @@ describe("REL-04 essential user documentation language policy", () => {
 
     const security = readFileSync(join(REPO_ROOT, "SECURITY.md"), "utf8")
     const securityMatches = [
-      ...security.matchAll(new RegExp(`\`(${semverFragment})\` \\(\`v${PKG.version.replaceAll(".", "\\.")}\`\\) is distributed from the public GitHub repository`, "g")),
+      ...security.matchAll(new RegExp(`\`(${semverFragment})\` is published to npm without Sigstore provenance attestation`, "g")),
     ].map((m) => m[1])
     expect(securityMatches.length, "SECURITY.md must state the current release version").toBeGreaterThanOrEqual(1)
     for (const ver of securityMatches) {
       expect(ver, "SECURITY.md release notice version must match package.json").toBe(PKG.version)
     }
+  })
+
+  test("L1/L2 entry truthfulness, canonical five-vendor table, and reconciled precedence wording hold across user docs and onboarding skill (EN + VI)", () => {
+    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8")
+    const agentInstall = readFileSync(join(REPO_ROOT, "docs/agent-install.md"), "utf8")
+    const quickstart = readFileSync(join(REPO_ROOT, "docs/quickstart.md"), "utf8")
+    const operations = readFileSync(join(REPO_ROOT, "docs/operations.md"), "utf8")
+    const support = readFileSync(join(REPO_ROOT, "docs/support.md"), "utf8")
+    const skill = readFileSync(join(REPO_ROOT, "skills/hmoc-steward-acp-onboarding/SKILL.md"), "utf8")
+    const readmeVi = readFileSync(join(REPO_ROOT, "docs/README.vi.md"), "utf8")
+    const agentInstallVi = readFileSync(join(REPO_ROOT, "docs/agent-install.vi.md"), "utf8")
+    const quickstartVi = readFileSync(join(REPO_ROOT, "docs/quickstart.vi.md"), "utf8")
+    const operationsVi = readFileSync(join(REPO_ROOT, "docs/operations.vi.md"), "utf8")
+    const supportVi = readFileSync(join(REPO_ROOT, "docs/support.vi.md"), "utf8")
+
+    const fencedShellBlocks = (markdown: string): string[] => {
+      const blocks: string[] = []
+      const re = /^`{3,}(?:bash|sh|powershell)\s*\r?\n([\s\S]*?)^`{3,}\s*$/gm
+      let match: RegExpExecArray | null
+      while ((match = re.exec(markdown)) !== null) blocks.push(match[1]!)
+      return blocks
+    }
+    const assertMutuallyExclusiveWiringBlocks = (name: string, content: string): void => {
+      for (const block of fencedShellBlocks(content)) {
+        const lines = block.split("\n").map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("#"))
+        const isGlobalWire = (l: string): boolean =>
+          ((l.includes("bin/hmoc-steward-acp.mjs") && l.includes("--spec")) ||
+            (l.startsWith("npx hmoc-steward-acp") && !l.includes("--check") && !l.includes("--diagnostics"))) &&
+          !l.includes("--project") &&
+          !l.includes("--scope project")
+        const isProjectWire = (l: string): boolean =>
+          ((l.includes("bin/hmoc-steward-acp.mjs") && l.includes("--spec")) ||
+            (l.startsWith("npx hmoc-steward-acp") && !l.includes("--check") && !l.includes("--diagnostics"))) &&
+          l.includes("--project")
+        const hasGlobalWire = lines.some(isGlobalWire)
+        const hasProjectWire = lines.some(isProjectWire)
+        expect(hasGlobalWire && hasProjectWire, `${name} must not mix global and --project wiring in one fenced block`).toBe(false)
+      }
+    }
+
+    // L1 EN + VI: separate checkout diagnosis from acquisition, mutually exclusive scopes,
+    // scope-preserving --project commands, WSL + offline/incomplete stop-without-rewiring,
+    // source checkout vs published tag distinction, disable-selector preservation, and 3 exit-2 causes.
+    for (const [name, content] of [
+      ["README.md", readme],
+      ["docs/agent-install.md", agentInstall],
+      ["docs/quickstart.md", quickstart],
+      ["skills/hmoc-steward-acp-onboarding/SKILL.md", skill],
+      ["docs/README.vi.md", readmeVi],
+      ["docs/agent-install.vi.md", agentInstallVi],
+      ["docs/quickstart.vi.md", quickstartVi],
+    ] as const) {
+      assertMutuallyExclusiveWiringBlocks(name, content)
+      expect(content, `${name} must include project-scoped --check`).toContain("node bin/hmoc-steward-acp.mjs --check --project")
+      expect(content, `${name} must include project-scoped --diagnostics`).toContain("node bin/hmoc-steward-acp.mjs --diagnostics --project")
+      expect(content, `${name} must include project-scoped --force`).toContain("--project /path/to/repo --force")
+      expect(content, `${name} must include WSL server-environment rule`).toMatch(/WSL/i)
+      expect(content, `${name} must include incomplete/offline dist/tui.js stop-without-rewiring rule`).toContain("dist/tui.js")
+      expect(content, `${name} must distinguish earlier v0.9.0 tag from current source checkout`).toContain("v0.9.0")
+      expect(content, `${name} must mention resolved .opencode/opencode.jsonc project config`).toContain(".opencode/opencode.jsonc")
+      expect(content, `${name} must preserve disable selectors`).toContain('"-hmoc-steward-acp"')
+      expect(content, `${name} must preserve legacy disable selector`).toContain('"-hivemind-steward-oc-devin"')
+    }
+    expect(readme).toContain("proves neither `dist/tui.js` presence nor")
+    expect(agentInstall).toContain("$env:LOCALAPPDATA\\hmoc-steward-acp")
+    expect(agentInstall).toContain("--spec (Get-Location).Path")
+    expect(agentInstallVi).toContain("$env:LOCALAPPDATA\\hmoc-steward-acp")
+    expect(agentInstallVi).toContain("--spec (Get-Location).Path")
+    expect(quickstart).toContain("OPENCODE_CONFIG_DIR")
+    expect(quickstart).toContain("XDG")
+    expect(quickstart).toContain("%APPDATA%\\opencode")
+    expect(quickstart).not.toContain("or `node bin/hmoc-steward-acp.mjs --diagnostics` for a redacted")
+    expect(quickstartVi).toContain("OPENCODE_CONFIG_DIR")
+    expect(quickstartVi).toContain("XDG")
+    expect(quickstartVi).toContain("%APPDATA%\\opencode")
+    expect(quickstartVi).not.toContain("hoặc chạy `node bin/hmoc-steward-acp.mjs --diagnostics` để xem")
+    expect(readme).not.toContain('Pass `--force` to `node bin/hmoc-steward-acp.mjs --spec "$(pwd)"` to wire')
+    expect(readmeVi).not.toContain('Truyền `--force` cho `node bin/hmoc-steward-acp.mjs --spec "$(pwd)"` để ghi')
+    expect(skill).toContain("neither `dist/tui.js` presence nor")
+    expect(skill).toContain("Conflicting `runtimeVariant`")
+    expect(skill).toContain("Invalid explicit override")
+    expect(skill).toContain("Missing all five Harnesses")
+
+    // L2 EN + VI: canonical five-vendor table with verified official vendor links, Node >= 22 caveat,
+    // separate on-demand runner fallback, and J25 vendor identity verification guidance.
+    const officialUrls = [
+      "https://docs.devin.ai/cli",
+      "https://github.com/google-antigravity/antigravity-cli/blob/main/README.md",
+      "https://github.com/agentclientprotocol/claude-agent-acp",
+      "https://docs.grok.com/build",
+      "https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli",
+    ] as const
+    expect(support).toContain("## Five-vendor prerequisites and official sign-in")
+    expect(supportVi).toContain("## Điều kiện tiên quyết và đăng nhập chính thức của năm nhà cung cấp")
+    for (const officialUrl of officialUrls) {
+      expect(support, `docs/support.md missing official vendor link ${officialUrl}`).toContain(officialUrl)
+      expect(supportVi, `docs/support.vi.md missing official vendor link ${officialUrl}`).toContain(officialUrl)
+    }
+    expect(support).toContain("Node >= 22")
+    expect(support).toContain("on-demand only")
+    expect(support).toContain("Neither the discovered model catalog nor user-chosen account labels")
+    expect(supportVi).toContain("Node >= 22")
+    expect(supportVi).toContain("chỉ theo yêu cầu")
+    expect(supportVi).toContain("không chứng thực danh tính nhà cung cấp")
+
+    for (const [name, content] of [
+      ["README.md", readme],
+      ["docs/quickstart.md", quickstart],
+      ["docs/operations.md", operations],
+      ["skills/hmoc-steward-acp-onboarding/SKILL.md", skill],
+    ] as const) {
+      expect(content, `${name} must link canonical five-vendor table`).toContain("#five-vendor-prerequisites-and-official-sign-in")
+      expect(content, `${name} must reconcile fresh UI edit precedence wording`).toContain(
+        "survives per field until the corresponding declarative `opencode.json(c)` option changes",
+      )
+    }
+    const viSupportAnchor = "#điều-kiện-tiên-quyết-và-đăng-nhập-chính-thức-của-năm-nhà-cung-cấp"
+    for (const [name, content] of [
+      ["docs/README.vi.md", readmeVi],
+      ["docs/quickstart.vi.md", quickstartVi],
+      ["docs/operations.vi.md", operationsVi],
+    ] as const) {
+      expect(content, `${name} must link canonical VI five-vendor table`).toContain(viSupportAnchor)
+      expect(content, `${name} must reconcile VI fresh UI edit precedence wording`).toContain(
+        "cho đến khi tùy chọn khai báo tương ứng trong `opencode.json(c)` thay đổi",
+      )
+    }
+    expect(agentInstallVi).toContain(viSupportAnchor)
   })
 })
 

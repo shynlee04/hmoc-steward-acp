@@ -1,0 +1,36 @@
+export const ANTIGRAVITY_DETECT = Object.freeze({
+  harnessId: "antigravity",
+  resolution: Object.freeze({
+    envOverride: "AGY_ACP_BIN",
+    precedence: "env-first",
+    optionBin: "antigravity_bin",
+    defaultCommand: "agy",
+    acpSubcommand: Object.freeze(["acp"]),
+    signInLabel: "agy acp --login",
+    homeFallback: Object.freeze([
+      Object.freeze({ base: "home", relPath: ".local/bin/agy", extensions: Object.freeze([".exe", ".cmd"]) }),
+      Object.freeze({ base: "localAppData", relPath: "agy/bin/agy.exe" }),
+      Object.freeze({ base: "localAppData", relPath: "Microsoft/WindowsApps/agy.exe" }),
+    ]),
+    managedInstall: true,
+  }),
+  acp: Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
+  cli: Object.freeze({ kind: "argv", argv: Object.freeze(["--version"]) }),
+  declared: "1.4.3",
+  tested: "1.4.3",
+  byTarget: Object.freeze({
+    "darwin-arm64": "1.4.3",
+    "darwin-x64": "1.4.3",
+    "win32-x64": "1.4.3",
+    "win32-arm64": "1.4.3",
+    "linux-x64": "1.5.2",
+    "linux-arm64": "1.5.2",
+  }),
+  managedArtifactDir: "antigravity-acp",
+  managedBinaryNames: Object.freeze({
+    darwin: "agy_acp_server.par",
+    win32: "agy_acp_server.exe",
+  }),
+  cliCompanionPrefix: "agy",
+  managedBinaryPrefix: "agy_acp_server",
+})

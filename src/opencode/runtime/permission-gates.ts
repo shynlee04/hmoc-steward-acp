@@ -32,6 +32,7 @@ import { activePermissionTurn, pinnedAskId, settleRequest, gateIdFor } from "./p
 import { resolveVerifiedSubagentScope, type SubagentPermissionTarget } from "./permission-router"
 import { readFreshRoleScope } from "./permissions-fs"
 import { mapGet, mapHas } from "./runtime-account-maps"
+import { readToolHint, resolveHintOwnerScope } from "./session-events"
 import type { ProviderRuntime } from "./state"
 import { stat } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -97,23 +98,33 @@ const planGates = async (
 ): Promise<GatePlanResult> => {
   const env = runtime.crossOsEnv
   const dialect = runtime.options.profile.dialect
-  const routedSessionId =
-    mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)?.parentForeignSessionId ??
-    request.sessionId
-  const toolCallHint = typeof request.toolCall?.toolCallId === "string"
-    ? mapGet(runtime.toolCallHints, routedSessionId, accountId, scoped)?.get(request.toolCall.toolCallId)
+  const rawSubRoute = mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)
+  const subRoute = rawSubRoute !== undefined && runtime.permissionRouter.routeLifetimeOf(request.sessionId, accountId, scoped) !== undefined ? rawSubRoute : undefined
+  const routedSessionId = subRoute?.parentForeignSessionId ?? request.sessionId
+  const meta = dialect.updateMeta?.({ _meta: request.toolCall?._meta })
+  const hintOwnerScope = typeof request.toolCall?.toolCallId === "string"
+    ? resolveHintOwnerScope(runtime, {
+        routedSessionId,
+        subRoute,
+        ...(meta?.subagentParent === undefined ? {} : { agentId: meta.subagentParent }),
+        accountId,
+      })
     : undefined
+  const toolCallHint =
+    typeof request.toolCall?.toolCallId === "string" && hintOwnerScope !== undefined
+      ? readToolHint(runtime, hintOwnerScope, request.toolCall.toolCallId, accountId, scoped)
+      : undefined
   const directName = typeof request.toolCall?.name === "string" && request.toolCall.name.trim() !== ""
     ? request.toolCall.name
     : undefined
-  const meta = dialect.updateMeta?.({ _meta: request.toolCall?._meta })
   const foreignName = meta?.toolName ?? directName ?? toolCallHint?.toolName
-  const nameHints = foreignName !== undefined || request.toolCall?.rawInput !== undefined
+  const nameHints = foreignName !== undefined || request.toolCall?.rawInput !== undefined || request.toolCall?.title !== undefined || request.toolCall?.content !== undefined
     ? dialect.toolFacts?.({
         ...(foreignName === undefined ? {} : { name: foreignName }),
         kind: request.toolCall?.kind,
         title: request.toolCall?.title,
         rawInput: request.toolCall?.rawInput,
+        ...(request.toolCall?.content === undefined ? {} : { content: request.toolCall.content }),
       })
     : undefined
   const toolRole = (foreignName === undefined ? undefined : dialect.toolRole?.(foreignName)) ?? nameHints?.toolRole
@@ -212,6 +223,7 @@ export const runGates = (
   childSessionID: string,
   turnId: string,
   subagentTarget?: SubagentPermissionTarget,
+  accountScope?: { readonly accountId?: string; readonly scoped?: boolean },
 ): void => {
   const toolCall = bindingText(request.toolCall?.toolCallId) ?? ""
   const metaKey = runtime.options.profile.observation.metaKey
@@ -221,8 +233,9 @@ export const runGates = (
     const optionId = option.optionId ?? option.id
     return [{ ...(optionId === undefined ? {} : { optionId }), ...warning }]
   })
-  const accountId = runtime.childAccountIds.get(childSessionID)
-  const scoped = runtime.childAccountIds.has(childSessionID)
+  const ownerSessionID = subagentTarget?.parentNativeSessionId ?? childSessionID
+  const accountId = accountScope === undefined ? runtime.childAccountIds.get(ownerSessionID) : accountScope.accountId
+  const scoped = accountScope === undefined ? runtime.childAccountIds.has(ownerSessionID) : (accountScope.scoped ?? accountScope.accountId !== undefined)
   const routedSessionId =
     subagentTarget?.parentForeignSessionId ??
     mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)?.parentForeignSessionId ??
@@ -264,13 +277,9 @@ export const runGates = (
         if (verified.kind === "unknown") {
           const detail = unknownAgentContextDetail(runtime, toolCall, childSessionID, verified.agentID, verified.reason)
           journal(runtime, {
-            event: "refuse",
-            askId: pinnedAskId(key),
-            toolCall,
-            reason: detail.reason,
+            event: "refuse", askId: pinnedAskId(key), toolCall, reason: detail.reason,
             ...(verified.agentID === undefined ? {} : { agent: verified.agentID }),
-            childSession: childSessionID,
-            cause: verified.reason,
+            childSession: childSessionID, cause: verified.reason,
           })
           if (runtime.pendingByRequest.has(key)) settleRequest(runtime, key, "reject", detail)
           return
@@ -365,6 +374,11 @@ export const runGates = (
           ...(isSubagentFallback ? { enforceStagedScope: true } : {}),
           ...(stageForceAsk ? { forceAsk: true } : {}),
         })
+        const offersAllowAlways = (request.options ?? []).some((o) => o.kind === "allow_always")
+        const vendorPersistenceDisclosure =
+          effectiveSave !== undefined && offersAllowAlways
+            ? `Selecting always may persist approval inside ${runtime.options.profile.dialect.displayName} beyond OpenCode rules`
+            : undefined
         let result: NativeAskResult
         try {
           result = await bridge.ask({
@@ -377,6 +391,7 @@ export const runGates = (
               [`${runtime.options.profile.observation.metaKey}.title`]: request.toolCall?.title ?? "",
               [`${runtime.options.profile.observation.metaKey}.gate`]: gate.slug,
               ...(ambientMcp ? { "hmoc.ambientMcp": true } : {}),
+              ...(vendorPersistenceDisclosure === undefined ? {} : { "hmoc.vendorPersistenceDisclosure": vendorPersistenceDisclosure }),
               ...(token === undefined ? {} : { [FOREIGN_ASK_TOKEN_META]: token }),
               ...(securityWarnings.length === 0 ? {} : { [`${metaKey}.securityWarnings`]: securityWarnings }),
             },

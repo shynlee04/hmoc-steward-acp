@@ -16,6 +16,7 @@ import {
   evaluateResumeVerdict,
 } from "../../resume-policy"
 import type { OwnedTrajectoryBinding } from "../provider-types"
+import type { TurnAuthorityHandle } from "./admission-authority"
 import { persistBinding } from "./binding-storage"
 import { initConfigWrite } from "./creation-settings"
 import type { RuntimeServingSession } from "./engine-session"
@@ -31,8 +32,9 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
   readonly deliveredIds: Set<string>
   readonly targetKey: string
   readonly session: RuntimeServingSession
+  readonly authority?: TurnAuthorityHandle
 }, pausedBinding: OwnedTrajectoryBinding, paused: Extract<ContinuationDriftVerdict, { readonly kind: "unconfirmed" }>): Promise<LanguageModelV3StreamResult> => {
-  const { childSessionID, stampRead, deliveredIds, targetKey, session } = input
+  const { childSessionID, stampRead, deliveredIds, targetKey, session, authority } = input
   const sid = pausedBinding.foreignSessionID
   const accountId = pausedBinding.accountId
   const nonce = resumePauseNonce(sid, paused)
@@ -68,7 +70,7 @@ export const resumePauseGate = async (runtime: ProviderRuntime, input: {
     await persistBinding(runtime, targetKey, {
       ...nextBinding,
       ...(nextTransportRef === undefined ? {} : { currentTransportRef: nextTransportRef }),
-    })
+    }, authority?.guard())
   }
   const stillPaused = async (
     frozen: FrozenCreationSettings,

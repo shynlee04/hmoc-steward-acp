@@ -1,4 +1,5 @@
 import type { Acp, AcpJsonObject, AcpSystemPromptInput, ConfigOption, InitializeResult, LoadSessionResult, McpServerEntry, NewSessionResult, PromptContent, PromptOutcome } from "../acp"
+import { assertRuntimeEngineNotDiagnostic } from "../acp-initialize"
 import { readLegacyWriteAck } from "../acp-legacy-writes"
 import { decodeConfigOptionsResponse, hasAmbiguousDuplicateConfigOption } from "../acp-session-catalog"
 import { asRecord, systemPromptCapabilityOf } from "../acp-types"
@@ -128,7 +129,7 @@ export type V1CanonicalClient = Omit<
   readonly clearToolCallFacts?: (sessionId: string) => void
 }
 
-export type V1CanonicalSession = HarnessSession<Partial<Pick<Acp, "clientCapabilities" | "initialized">>, V1CanonicalClient>
+export type V1CanonicalSession = HarnessSession<Partial<Pick<Acp, "clientCapabilities" | "initialized"> & { readonly launchedArgv?: readonly string[] }>, V1CanonicalClient>
 
 type V1Settlement = CanonicalTurnSettlement & { readonly observation: V1TurnObservation }
 
@@ -187,6 +188,7 @@ export const createV1CanonicalClient = (
   systemPromptMeta?: (systemPrompt: string) => AcpJsonObject,
   sessionMcpMeta?: WireDialect["sessionMcpMeta"],
 ): V1CanonicalClient => {
+  assertRuntimeEngineNotDiagnostic(engine, `${harnessLabel} v1-session`)
   const flights = new Map<string, Flight>()
   const delegatesLegacyModelWrites = engine.handlesLegacyModelWrites === true
   const legacyModelSessions = new Map<string, { readonly model: ConfigOption; readonly others: ReadonlyArray<ConfigOption> }>()
@@ -465,7 +467,7 @@ export const createV1CanonicalClient = (
 
 export const wrapV1HarnessEngine = (
   harnessLabel: string,
-  engine: SignalCapableV1Engine & Partial<Pick<Acp, "acpBinaryProvenance" | "clientCapabilities" | "initialized">>,
+  engine: SignalCapableV1Engine & Partial<Pick<Acp, "acpBinaryProvenance" | "acpLaunchedArgv" | "clientCapabilities" | "initialized">>,
   systemPromptMeta?: (systemPrompt: string) => AcpJsonObject,
   sessionMcpMeta?: WireDialect["sessionMcpMeta"],
 ): V1CanonicalSession => {
@@ -477,6 +479,7 @@ export const wrapV1HarnessEngine = (
     capabilities: {
       ...(engine.clientCapabilities === undefined ? {} : { clientCapabilities: engine.clientCapabilities }),
       ...(engine.initialized === undefined ? {} : { initialized: engine.initialized }),
+      ...(engine.acpLaunchedArgv === undefined ? {} : { launchedArgv: engine.acpLaunchedArgv }),
     },
     close: client.close,
   }

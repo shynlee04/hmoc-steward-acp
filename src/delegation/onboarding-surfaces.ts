@@ -8,6 +8,7 @@ import {
 import type { PluginIdMigrationStatus, PluginIdMigrationSummary } from "../core/plugin-id-migration"
 import { isWslEnvironment, resolveHome, type CrossOsEnv } from "../cross-os-platform"
 import { defaultRuntimeVariantFor, type HarnessProfile } from "../harness-profile"
+import { HARNESS_DIAGNOSTIC_LABELS } from "../harness-descriptors.mjs"
 import { harnessUiDescriptor } from "../harness-ui-descriptors"
 import { HOST_VERSION_RANGE } from "../host-compatibility"
 import { declaredAcpVersionFor, TESTED_BASELINES, verdictOf } from "../host-detect-fold.mjs"
@@ -21,7 +22,7 @@ import type { ProviderConfigSources, ProviderScope } from "../protocol/provider-
 import {
   classifyHostOpenCodePosture, classifyVersionPosture, createDoctorInputSchema, createDoctorOutputSchema,
   decodeDiagnosticsSummary, formatDoctorMarkdown, formatDoctorSummaryLine,
-  GOOGLE_AI_PLAN_NOTE, nextSafeCommandFor, parseCommandHarnessArg, parseDoctorInput, parseSkillDocument,
+  nextSafeCommandFor, parseCommandHarnessArg, parseDoctorInput, parseSkillDocument,
   resolveHarnessFilter, sanitizeMarkdownInline,
   type DoctorAuthStatus, type DoctorHarnessReport, type DoctorReport,
 } from "./doctor-report"
@@ -222,7 +223,7 @@ export const registerOnboardingSurfaces = async (ctx: PluginContext, deps: Onboa
     for (const profile of selected) {
       const detail = await deps.settingsStore.getEffectiveOverrideDetail(deps.activeScope, profile.id)
       byHarness[profile.id] = detail.sources
-      const provenance = deps.acpBinary[profile.id]
+      const provenance = Object.hasOwn(deps.acpBinary, profile.id) ? deps.acpBinary[profile.id] : undefined
       const rawPath = provenance?.packageRunnerFallback === true ? null : (provenance?.path ?? null)
       const detectedVersion = rawPath === null ? null : (provenance?.version ?? null)
       const authDoc = await readAuthState(deps.storage, profile.id).catch(() => undefined)
@@ -259,7 +260,9 @@ export const registerOnboardingSurfaces = async (ctx: PluginContext, deps: Onboa
       const declaredVersion = isManagedProfile && !isManagedSelection
         ? null
         : declaredAcpVersionFor(profile.id, deps.osEnv.platform, deps.osEnv.arch, rawPath ?? undefined)
-      const baselineCandidate = TESTED_BASELINES[profile.id] ?? null
+      const baselineCandidate = Object.hasOwn(TESTED_BASELINES, profile.id)
+        ? (TESTED_BASELINES[profile.id] ?? null)
+        : null
       const testedBaseline = declaredVersion !== null && (!isManagedProfile || (isManagedSelection && baselineCandidate === declaredVersion))
         ? baselineCandidate
         : null
@@ -269,6 +272,7 @@ export const registerOnboardingSurfaces = async (ctx: PluginContext, deps: Onboa
       const runtimeVariant = detail.override.runtimeVariant ?? defaultRuntimeVariantFor(profile.id)
       if (collided) conflicts.push({ kind: "provider-collision", harness: profile.id, provider: profile.provider, owner: collidedOwner })
       if (authStatus === "signed-out") conflicts.push({ kind: "signed-out", harness: profile.id })
+      const uiDescriptor = harnessUiDescriptor(profile.id)
       harnessReports.push({
         harnessId: profile.id, providerId: profile.provider,
         displayName: profile.copy.providerName.trim() || profile.dialect.displayName,
@@ -283,7 +287,8 @@ export const registerOnboardingSurfaces = async (ctx: PluginContext, deps: Onboa
         activeAccountLabel,
         configSources: detail.sources,
         nextSafeCommand: nextSafeCommandFor({ profile, binaryPath: rawPath, authStatus, collided, enabled, runtimeVariant, platform: deps.osEnv.platform, arch: deps.osEnv.arch }),
-        ...(harnessUiDescriptor(profile.id).defaultAuthKind === "oauth-personal" ? { googleAiPlanNote: GOOGLE_AI_PLAN_NOTE } : {}),
+        ...(uiDescriptor.doctorProviderNote === undefined ? {} : { googleAiPlanNote: uiDescriptor.doctorProviderNote }),
+        ...(uiDescriptor.doctorProviderNoteHeading === undefined ? {} : { doctorProviderNoteHeading: uiDescriptor.doctorProviderNoteHeading }),
       })
       if (!collided) {
         diagHarnesses.push({
@@ -310,8 +315,8 @@ export const registerOnboardingSurfaces = async (ctx: PluginContext, deps: Onboa
       harnesses: diagHarnesses,
       ...(conflicts.length === 0 ? {} : { conflicts }),
     }
-    const diagnosticsJson = formatDiagnosticsCliOutput(diagnosticsInput, { ...redactOpts, json: true })
-    const diagnosticsMarkdown = formatDiagnosticsCliOutput(sanitizeDiagnosticsInputForMarkdown(diagnosticsInput, redactOpts), { ...redactOpts, json: false })
+    const diagnosticsJson = formatDiagnosticsCliOutput(diagnosticsInput, { ...redactOpts, harnessLabels: HARNESS_DIAGNOSTIC_LABELS, json: true })
+    const diagnosticsMarkdown = formatDiagnosticsCliOutput(sanitizeDiagnosticsInputForMarkdown(diagnosticsInput, redactOpts), { ...redactOpts, harnessLabels: HARNESS_DIAGNOSTIC_LABELS, json: false })
     const hostVersion = opencodePosture.detected ?? (opencodePosture.status === "missing" ? "unknown" : "unparsed")
     const report: DoctorReport = redactDiagnosticValue({
       packageVersion: PACKAGE_VERSION, pluginId: PLUGIN_ID, hostVersion, migration: deps.migrationSummary,
@@ -347,7 +352,7 @@ export const registerOnboardingSurfaces = async (ctx: PluginContext, deps: Onboa
           editor.add({
             name: DOCTOR_TOOL_NAME,
             description:
-              "Strictly read-only, zero-mutation ACP diagnostics for Hivemind Steward: inspects versions, migration/disable posture, config precedence, per-harness binary/auth/account status, Google AI Plan vs Antigravity guidance, and compatibility conflict verdicts without writes, login spawns, or prompts.",
+              "Strictly read-only, zero-mutation ACP diagnostics for Hivemind Steward: inspects versions, migration/disable posture, config precedence, per-harness binary/auth/account status, provider notes, and compatibility conflict verdicts without writes, login spawns, or prompts.",
             input: createDoctorInputSchema(deps.profiles, redactOpts),
             output: createDoctorOutputSchema(),
             options: { codemode: false },

@@ -1291,7 +1291,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           rules: mixedDenyAskRules,
           complete: true,
         }),
-        spawnEngine: async () => {
+        spawnEngine: async ({ events }) => {
           spawns += 1
           return {
             alive: true,
@@ -1304,8 +1304,9 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
             }),
             prompt: async () => ({ stopReason: "end_turn", text: "mixed ok", thoughts: "" }),
             cancel: async () => {},
-            setMode: async (_sid, mode) => {
+            setMode: async (sid, mode) => {
               modes.push(mode)
+              events.onUpdate?.(sid, { sessionUpdate: "current_mode_update", currentModeId: mode }, {})
               return {}
             },
             setConfigOption: async () => ({}),
@@ -1381,7 +1382,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           ask: async (input) => ({ kind: "decided", id: input.id, effect: "allow", reply: "once", source: "user" }),
         },
         roleScope: async () => rootRoleState.current,
-        spawnEngine: async () => ({
+        spawnEngine: async ({ events }) => ({
           alive: true,
           newSession: async () => {
             const seq = ++switchSessionSeq
@@ -1411,8 +1412,9 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           }),
           prompt: async () => ({ stopReason: "end_turn", text: "switch ok", thoughts: "" }),
           cancel: async () => {},
-          setMode: async (_sid, mode) => {
+          setMode: async (sid, mode) => {
             switchModes.push(mode)
+            events.onUpdate?.(sid, { sessionUpdate: "current_mode_update", currentModeId: mode }, {})
             return {}
           },
           setConfigOption: async (_sid, _id, value) => ({
@@ -1535,7 +1537,7 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           ask: async (input) => ({ kind: "decided", id: input.id, effect: "allow", reply: "once", source: "user" }),
         },
         roleScope: async () => roleRef.current,
-        spawnEngine: async () => ({
+        spawnEngine: async ({ events }) => ({
           alive: true,
           newSession: async () => ({
             sessionId: `foreign-vj9-boundary-${++seq}`,
@@ -1559,7 +1561,10 @@ describe("VJ-9 (0.7.1): Grok Build, Copilot Free 1.0.121, normalized permissions
           }),
           prompt: async () => ({ stopReason: "end_turn", text: "ok", thoughts: "" }),
           cancel: async () => {},
-          setMode: async () => ({}),
+          setMode: async (sid, mode) => {
+            events.onUpdate?.(sid, { sessionUpdate: "current_mode_update", currentModeId: mode }, {})
+            return {}
+          },
           setConfigOption: async (_sid, _id, value) => ({
             configOptions: [
               {

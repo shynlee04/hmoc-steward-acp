@@ -27,6 +27,7 @@ export type DoctorHarnessReport = {
   readonly activeAccountLabel: string | null
   readonly configSources: ProviderConfigSources
   readonly nextSafeCommand: string
+  readonly doctorProviderNoteHeading?: string
   readonly googleAiPlanNote?: string
 }
 
@@ -61,9 +62,6 @@ export type ParsedSkillDocument = { readonly name?: string; readonly description
 export type ParsedCommandHarnessArg =
   | { readonly ok: true; readonly harness?: string }
   | { readonly ok: false; readonly reason: "too-many-args"; readonly rawText: string }
-
-export const GOOGLE_AI_PLAN_NOTE =
-  "OpenCode's built-in google-ai-plan provider is separate from Steward's Antigravity ACP provider (antigravity/*), which routes through your local Antigravity CLI / ACP server. Check each provider's current official documentation for supported account plans, available models, and privacy terms."
 
 type ParsedVersion = {
   readonly numeric: readonly number[]
@@ -309,7 +307,7 @@ export const nextSafeCommandFor = (input: {
   readonly platform: string
   readonly arch?: string
 }): string => {
-  if (input.collided) return "Disable the conflicting provider plugin in opencode.json or run npx hmoc-steward-acp --diagnostics"
+  if (input.collided) return "Disable the conflicting provider plugin in opencode.json or run node bin/hmoc-steward-acp.mjs --diagnostics from your hmoc-steward-acp checkout"
   if (!input.enabled) return "/acp-harnesses"
   const signInCmd = input.profile.accountIsolation?.signInLabel ?? input.profile.copy.signIn
   if (input.binaryPath === null) {
@@ -396,7 +394,7 @@ export const formatDoctorSummaryLine = (report: DoctorReport, redactOpts: Diagno
   const ready = report.harnesses.filter((h) => h.enabled && !h.collided && h.binaryPath !== null && h.authStatus === "signed-in").length
   const missing = report.harnesses.filter((h) => !h.collided && h.binaryPath === null).length
   const conflicts = report.diagnostics.trueConflicts.length
-  const raw = `ACP Doctor: ${total} ${total === 1 ? "harness" : "harnesses"} (${ready} ready, ${missing} missing, ${conflicts} ${conflicts === 1 ? "conflict" : "conflicts"}) — run hmoc_steward_doctor or npx hmoc-steward-acp --diagnostics for full details`
+  const raw = `ACP Doctor: ${total} ${total === 1 ? "harness" : "harnesses"} (${ready} ready, ${missing} missing, ${conflicts} ${conflicts === 1 ? "conflict" : "conflicts"}) — run hmoc_steward_doctor or node bin/hmoc-steward-acp.mjs --diagnostics (from checkout)`
   return sanitizeMarkdownInline(redactDiagnosticText(raw, redactOpts), 160)
 }
 
@@ -419,7 +417,10 @@ export const formatDoctorMarkdown = (
       `  - Config sources: ${src}`,
       `  - Next safe command: \`${safe(h.nextSafeCommand, 200)}\``,
     )
-    if (h.googleAiPlanNote !== undefined) lines.push(`  - Google AI Plan vs Antigravity: ${h.googleAiPlanNote}`)
+    if (h.googleAiPlanNote !== undefined) {
+      const heading = safe(h.doctorProviderNoteHeading ?? "Provider note", 80)
+      lines.push(`  - ${heading}: ${h.googleAiPlanNote}`)
+    }
   }
   lines.push("", neutralizeJsonCodeFences(redactDiagnosticText(diagnosticsMarkdown, redactOpts)))
   return redactDiagnosticText(lines.join("\n"), redactOpts)

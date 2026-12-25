@@ -1,17 +1,20 @@
 // Recorded per-Harness sign-in KV document (`auth-state/<harnessId>`): honesty
 // about auth without storing credential material (MH-25, REQ-HARN-08).
 // Uses `type` aliases (not `interface`) to satisfy Schema.Json for ctx.storage.
+import type { AuthMountDescriptor } from "../core/harness-bundle"
 import { createScopedLockPool } from "../core/scoped-lock"
-import { isWindowsPlatform, pathFor } from "../cross-os-platform"
-import { REGISTERED_PROFILES, type IsolatedMountLayout } from "../harness-profile"
+import { pathFor, resolveCrossOsEnv } from "../cross-os-platform"
+import { bundleFor } from "../harnesses/registry"
 import { isPlainRecord } from "../protocol/plain-record"
 import { sanitizeUrlsInText } from "./native-observation-format"
 
-export type OAuthBinaryKind = "agy-cli" | "agy-par" | "vendor-cli" | "api-key" | "external"
+export type OAuthBinaryKind = string
 export type AccountAuthStatus = "verified" | "pending-login" | "auth-failed"
 
+const OAUTH_BINARY_KIND_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
+
 export const isOAuthBinaryKind = (value: unknown): value is OAuthBinaryKind =>
-  value === "agy-cli" || value === "agy-par" || value === "vendor-cli" || value === "api-key" || value === "external"
+  typeof value === "string" && OAUTH_BINARY_KIND_RE.test(value)
 
 const isAccountAuthStatus = (value: unknown): value is AccountAuthStatus =>
   value === "verified" || value === "pending-login" || value === "auth-failed"
@@ -453,44 +456,43 @@ export type IsolatedAccountMount =
 export const resolveIsolatedAccountMount = (input: {
   readonly harnessId: string
   readonly accountDir: string | undefined
-  readonly mountLayout?: IsolatedMountLayout
+  readonly mountLayout?: AuthMountDescriptor | null
   readonly oauthBinaryKind?: OAuthBinaryKind
-  readonly runningAgyBinaryKind?: "agy-cli" | "agy-par"
+  readonly resolvedBin?: string
+  readonly runningBinaryVariant?: string
   readonly runningBinaryLabel?: string
   readonly accountLabel?: string
   readonly platform?: string
 }): IsolatedAccountMount => {
   const { harnessId, accountDir } = input
   if (accountDir === undefined) return { ok: true, env: {} }
-  const p = pathFor(input.platform)
-  const winEnv: Readonly<Record<string, string>> = isWindowsPlatform(input.platform)
-    ? { APPDATA: p.join(accountDir, "appdata"), LOCALAPPDATA: p.join(accountDir, "localappdata") }
-    : {}
-  const xdgEnv = { XDG_CONFIG_HOME: p.join(accountDir, "config"), XDG_DATA_HOME: p.join(accountDir, "data"), ...winEnv }
-  const layout = input.mountLayout ?? REGISTERED_PROFILES.find((entry) => entry.id === harnessId)?.accountIsolation?.mountLayout
-  if (layout === undefined) return { ok: true, env: xdgEnv }
-  if (layout.mode === "claude-config-dir") return { ok: true, env: { CLAUDE_CONFIG_DIR: accountDir, ...winEnv } }
-  if (layout.mode === "copilot-home-xdg") return { ok: true, env: { COPILOT_HOME: accountDir, ...xdgEnv } }
-  if (layout.mode === "cursor-grok-xdg") return { ok: true, env: { CURSOR_CONFIG_DIR: accountDir, GROK_HOME: accountDir, ...xdgEnv } }
-  if (layout.mode === "xdg-all") {
-    return { ok: true, env: xdgEnv, ...(layout.extraArgs?.length ? { extraArgs: layout.extraArgs } : {}) }
-  }
-  const _exhaustive: "agy-dual" = layout.mode
-  void _exhaustive
-  const running = input.runningAgyBinaryKind ?? "agy-cli"
-  const stored = input.oauthBinaryKind
-  if ((stored === "agy-cli" && running === "agy-par") || (stored === "agy-par" && running === "agy-cli")) {
-    const acct = input.accountLabel ?? "active account"
-    const binNote = input.runningBinaryLabel ? ` (${input.runningBinaryLabel})` : ""
+  const layout =
+    input.mountLayout === undefined
+      ? (bundleFor(harnessId)?.authMount ?? null)
+      : input.mountLayout
+  if (layout === null) return { ok: true, env: {} }
+  const platform = input.platform ?? resolveCrossOsEnv().platform
+  const resolvedBin = input.resolvedBin ?? ""
+  const variant = input.runningBinaryVariant ?? layout.classifyBinaryVariant(resolvedBin, platform)
+  if (variant === undefined || variant.trim() === "") {
     return {
       ok: false,
-      reason: `${harnessId}: account "${acct}" was signed in with "${stored}" OAuth storage, which conflicts with the active "${running}" binary${binNote}. Switch the Antigravity binary back to "${stored}" or reconnect this account via /connect or /acp-harnesses.`,
+      reason: `${harnessId}: unable to classify binary variant for isolated account mount`,
     }
   }
-  if (running === "agy-par") return { ok: true, env: { GEMINI_HOME: accountDir, AGY_ACP_FORCE_FILE_STORAGE: "1", ...winEnv } }
+  const result = layout.resolveMount({
+    accountDir,
+    platform,
+    resolvedBin,
+    variant,
+    ...(input.oauthBinaryKind === undefined ? {} : { storedVariant: input.oauthBinaryKind }),
+    ...(input.accountLabel === undefined ? {} : { accountLabel: input.accountLabel }),
+    ...(input.runningBinaryLabel === undefined ? {} : { runningBinaryLabel: input.runningBinaryLabel }),
+  })
+  if (!result.ok) return result
   return {
     ok: true,
-    env: { ...winEnv },
-    extraArgs: ["--gemini-dir", accountDir, ...(layout.xdgDataSuffix ? ["--app-data-dir", layout.xdgDataSuffix] : [])],
+    env: result.env,
+    ...(result.extraArgs.length > 0 ? { extraArgs: result.extraArgs } : {}),
   }
 }

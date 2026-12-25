@@ -1,19 +1,13 @@
 // Pre-turn catalog discovery (REQ-HM-05/06): bounded startup observation of
 // session/new catalogs with zero prompts, sign-ins, MCP servers, or bindings.
-import type { ConfigOption, McpServerEntry, NewSessionResult } from "../acp"
+import type { ConfigOption, NewSessionResult } from "../acp-types"
+import type { McpServerEntry } from "../acp-model-selection"
 import { acpErrorFacts, extractCatalogFacetEvidence, findCatalogFacet } from "../acp-session-core"
 import type { EffortProfile } from "../acp-session-core"
-import type { SessionVendorCatalog } from "../wire-dialect"
+import type { SessionVendorCatalog } from "../wire-dialect-core"
 import type { ArtifactIdentity } from "../cross-os-platform"
 import { LaunchResolutionError } from "../launch-resolution"
-import { isPlainRecord } from "../protocol/plain-record"
-import {
-  catalogBinaryStampEqual,
-  catalogEvidenceKey,
-  evaluateCatalogEvidenceScope,
-  normalizeWorkspaceIdentity,
-  parseCatalogEvidence,
-} from "./catalog-evidence"
+import { catalogEvidenceKey, parseCatalogEvidence } from "./catalog-evidence"
 import type {
   CatalogBinaryStamp,
   CatalogEvidence,
@@ -22,9 +16,6 @@ import type {
   CatalogScopeKind,
 } from "./catalog-evidence"
 import {
-  CATALOG_DISCOVERY_DISCLOSURE,
-  artifactIdentityKey,
-  discoveryErrorDetail,
   normalizeObservedModelContextLimits,
   parseDiscoveryReceipt,
   retainCatalogEvidenceUpdates,
@@ -34,7 +25,8 @@ import {
   type DiscoveryTeardown,
   type ObservedModelContextLimit,
 } from "./discovery-helpers"
-import { catalogEvidenceLocks } from "./scoped-lock"
+import { runCoordinatedDiscovery } from "./discovery-coordinator"
+import { probeDiscoveryCandidate } from "./discovery-probe"
 
 const CATALOG_DISCOVERY_PREFIX = "catalog-discovery/"
 export const catalogDiscoveryKey = (harnessId: string): string => `${CATALOG_DISCOVERY_PREFIX}${harnessId}`
@@ -42,13 +34,7 @@ export const catalogDiscoveryKey = (harnessId: string): string => `${CATALOG_DIS
 const PROBE_DEFAULT_TIMEOUT_MS = 15_000
 const PROBE_MIN_TIMEOUT_MS = 100
 const SESSION_PROBE_MAX_TIMEOUT_MS = 15_000
-// Bound on waiting for a spawn that lands just after the probe aborts, so its
-// owned process can be closed before the receipt records the teardown.
-const SPAWN_SETTLEMENT_GRACE_MS = 500
 
-// Clamp only — the tool boundary validates the selector's TYPE first
-// (index.ts); a non-number arriving here still falls back to the default
-// rather than spawning an unbounded wait.
 export const boundSessionProbeTimeout = (requested: unknown): number => {
   if (requested === undefined) return PROBE_DEFAULT_TIMEOUT_MS
   if (typeof requested !== "number" || !Number.isFinite(requested)) return PROBE_DEFAULT_TIMEOUT_MS
@@ -141,7 +127,12 @@ export const extractSessionCatalog = (
 
 export const buildScopedCatalogEvidence = (input: {
   readonly harness: string
-  readonly acpBinary: { readonly path: string; readonly version: string | null; readonly identity?: ArtifactIdentity; readonly package?: string }
+  readonly acpBinary: {
+    readonly path: string
+    readonly version: string | null
+    readonly identity?: ArtifactIdentity
+    readonly package?: string
+  }
   readonly authEpoch: number
   readonly accountId?: string
   readonly cwd: string
@@ -166,13 +157,24 @@ export const buildScopedCatalogEvidence = (input: {
     accountId,
     cwd,
     ...(catalog.models.length > 0 || catalog.currentModel !== null || catalog.catalog !== undefined
-      ? { model: { choices: [...catalog.models], ...(catalog.currentModel === null ? {} : { current: catalog.currentModel }), ...(catalog.catalog === undefined ? {} : { catalog: catalog.catalog }) } }
+      ? {
+          model: {
+            choices: [...catalog.models],
+            ...(catalog.currentModel === null ? {} : { current: catalog.currentModel }),
+            ...(catalog.catalog === undefined ? {} : { catalog: catalog.catalog }),
+          },
+        }
       : {}),
     ...(catalog.thinking.length > 0 || catalog.currentThinking !== null
       ? { thinking: { choices: [...catalog.thinking], ...(catalog.currentThinking === null ? {} : { current: catalog.currentThinking }) } }
       : {}),
     ...(catalog.permissions.length > 0 || catalog.currentPermissions !== null
-      ? { permissions: { choices: [...catalog.permissions], ...(catalog.currentPermissions === null ? {} : { current: catalog.currentPermissions }) } }
+      ? {
+          permissions: {
+            choices: [...catalog.permissions],
+            ...(catalog.currentPermissions === null ? {} : { current: catalog.currentPermissions }),
+          },
+        }
       : {}),
     ...(catalog.vendorCatalog === undefined ? {} : { vendorCatalog: catalog.vendorCatalog }),
     ...(catalog.modelContextLimits === undefined
@@ -202,87 +204,11 @@ export const buildScopedCatalogEvidence = (input: {
   }
 }
 
-// --- Discovery receipt ------------------------------------------------------
-
 export type CatalogDiscoveryOutcome = DiscoveryOutcome
 export type CatalogDiscoveryTeardown = DiscoveryTeardown
 export type CatalogDiscoveryReceipt = DiscoveryReceiptShape
 export const parseCatalogDiscoveryReceipt = (raw: unknown): CatalogDiscoveryReceipt | undefined =>
   parseDiscoveryReceipt(raw)
-
-// --- Suppression ------------------------------------------------------------
-
-const DISCOVERY_RETRY_SUPPRESSION_MS = 5 * 60_000
-
-interface CatalogDiscoveryExpectation {
-  readonly harness: string
-  readonly acpBinary: CatalogBinaryStamp | null
-  readonly authEpoch: number
-  readonly accountId?: string
-  readonly cwd: string
-}
-
-const receiptScopeMatches = (
-  receipt: CatalogDiscoveryReceipt,
-  expected: CatalogDiscoveryExpectation,
-  scopeKind: CatalogScopeKind,
-): boolean => {
-  if (receipt.harness !== expected.harness || receipt.authEpoch !== expected.authEpoch) return false
-  if (expected.accountId !== undefined && receipt.accountId !== expected.accountId) return false
-  if (scopeKind === "workspace-observation" && normalizeWorkspaceIdentity(receipt.cwd) !== normalizeWorkspaceIdentity(expected.cwd)) {
-    return false
-  }
-  if (expected.acpBinary === null) return receipt.acpBinary === undefined
-  return receipt.acpBinary !== undefined && catalogBinaryStampEqual(receipt.acpBinary, expected.acpBinary)
-}
-
-interface CatalogDiscoverySuppressionInput {
-  readonly now: Date
-  readonly expected: CatalogDiscoveryExpectation
-  readonly evidence: unknown
-  readonly receipt: unknown
-  readonly scopeKind: CatalogScopeKind
-}
-
-const freshEvidenceForScope = (
-  raw: unknown,
-  expected: CatalogDiscoveryExpectation,
-  scopeKind: CatalogScopeKind,
-): CatalogEvidence | undefined => {
-  if (expected.acpBinary === null) return undefined
-  const evidence = parseCatalogEvidence(raw)
-  if (evidence === undefined || evidence.harness !== expected.harness) return undefined
-  const scopeBase = {
-    harness: expected.harness,
-    acpBinary: expected.acpBinary,
-    authEpoch: expected.authEpoch,
-    ...(expected.accountId === undefined ? {} : { accountId: expected.accountId }),
-  }
-  const target = scopeKind === "provider-catalog"
-    ? { kind: "provider-catalog" as const, ...scopeBase }
-    : { kind: "workspace-observation" as const, ...scopeBase, cwd: expected.cwd }
-  const verdict = evaluateCatalogEvidenceScope(evidence, target)
-  return verdict.status === "fresh" && verdict.sessionAuthVerified !== false ? evidence : undefined
-}
-
-// A fresh same-scope CatalogEvidence document suppresses a repeat probe; a
-// non-observed receipt suppresses retries for five minutes in the same scope.
-// Any artifact, auth-epoch, workspace (under workspace-observation) or Harness
-// change invalidates suppression, and a malformed or cross-Harness document is
-// never reused.
-const discoverySuppressesProbe = (input: CatalogDiscoverySuppressionInput): boolean => {
-  const { now, expected, scopeKind } = input
-  if (freshEvidenceForScope(input.evidence, expected, scopeKind) !== undefined) return true
-  const receipt = parseCatalogDiscoveryReceipt(input.receipt)
-  if (receipt === undefined || receipt.outcome === "observed") return false
-  if (!receiptScopeMatches(receipt, expected, scopeKind)) return false
-  const attempted = Date.parse(receipt.attemptedAt)
-  if (!Number.isFinite(attempted)) return false
-  const age = now.getTime() - attempted
-  return age >= 0 && age < DISCOVERY_RETRY_SUPPRESSION_MS
-}
-
-// --- Bounded runner ---------------------------------------------------------
 
 export interface CatalogDiscoveryEngine {
   newSession(cwd: string, mcpServers?: readonly McpServerEntry[]): Promise<NewSessionResult>
@@ -301,18 +227,11 @@ export interface CatalogDiscoveryCandidate {
   readonly authEpoch: number
   readonly accountId?: string
   readonly cwd: string
-  // Resolution is deferred into the bounded run: a throwing prepare is a
-  // launch-unresolved receipt, never a setup failure.
   readonly prepare?: () => CatalogDiscoveryPreparedEngine
-  // A recorded `signed-out` state skips the probe and writes a receipt; the
-  // runner never mutates vendor or plugin auth state.
   readonly skip?: "signed-out"
   readonly timeoutMs?: number
 }
 
-// The setup owner's already-read facts for one eligible profile. Structural
-// on purpose: the setup owner filters with its own registry predicate, and
-// core takes no dependency on that registry shape.
 export interface StartupDiscoveryProfile {
   readonly harness: string
   readonly profile: EffortProfile
@@ -325,8 +244,6 @@ export interface StartupDiscoveryProfile {
   readonly authEpoch: number
   readonly accountId?: string
   readonly cwd: string
-  // The recorded sign-in state the setup owner already holds. Deriving the
-  // `signed-out` skip here keeps the runner from re-reading auth state.
   readonly signIn?: "signed-in" | "signed-out"
   readonly prepare: () => CatalogDiscoveryPreparedEngine
 }
@@ -334,16 +251,15 @@ export interface StartupDiscoveryProfile {
 const startupDiscoveryCandidate = (input: StartupDiscoveryProfile): CatalogDiscoveryCandidate => ({
   harness: input.harness,
   profile: input.profile,
-  // An unresolved artifact path is the honest null stamp, never a
-  // partial stamp the suppression key would treat as a real scope.
-  acpBinary: input.acpBinary.path === null
-    ? null
-    : {
-      path: input.acpBinary.path,
-      version: input.acpBinary.version,
-      ...(input.acpBinary.identity === undefined ? {} : { identity: input.acpBinary.identity }),
-      ...(input.acpBinary.package === undefined ? {} : { package: input.acpBinary.package }),
-    },
+  acpBinary:
+    input.acpBinary.path === null
+      ? null
+      : {
+          path: input.acpBinary.path,
+          version: input.acpBinary.version,
+          ...(input.acpBinary.identity === undefined ? {} : { identity: input.acpBinary.identity }),
+          ...(input.acpBinary.package === undefined ? {} : { package: input.acpBinary.package }),
+        },
   authEpoch: input.authEpoch,
   ...(input.accountId === undefined ? {} : { accountId: input.accountId }),
   cwd: input.cwd,
@@ -366,12 +282,7 @@ export interface CatalogDiscoveryPorts {
   readonly storage: CatalogDiscoveryStorage
   readonly now?: () => Date
   readonly journal?: (subject: string, detail: string) => void
-  // Optional caller cancellation (disposal, superseding auth epoch, or tests);
-  // bounded by each candidate's `timeoutMs`.
   readonly signal?: AbortSignal
-  // Decision 147: provider-catalog coalesces single-flight discovery and fresh
-  // evidence reuse across workspaces sharing `(harness, acpBinary, authEpoch)`;
-  // defaults to strict `workspace-observation` for direct callers.
   readonly scopeKind?: CatalogScopeKind
 }
 
@@ -382,538 +293,40 @@ export interface CatalogDiscoveryResult {
   readonly suppressed: boolean
 }
 
-interface DeadlineState {
-  readonly controller: AbortController
-  timedOut: boolean
-}
-
-const startDeadline = (
-  harness: string,
-  timeoutMs: number,
-  signal: AbortSignal | undefined,
-): { readonly deadline: DeadlineState; readonly stop: () => void } => {
-  const deadline: DeadlineState = { controller: new AbortController(), timedOut: false }
-  const timeout = setTimeout(() => {
-    deadline.timedOut = true
-    deadline.controller.abort(new Error(`${harness}: startup catalog discovery timed out`))
-  }, timeoutMs)
-  const external = () => deadline.controller.abort(signal?.reason)
-  if (signal?.aborted === true) external()
-  else signal?.addEventListener("abort", external, { once: true })
-  return {
-    deadline,
-    stop: () => {
-      clearTimeout(timeout)
-      signal?.removeEventListener("abort", external)
-    },
-  }
-}
-
-const raceAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> =>
-  new Promise<T>((resolve, reject) => {
-    if (signal.aborted) {
-      reject(signal.reason)
-      return
-    }
-    const onAbort = () => reject(signal.reason)
-    signal.addEventListener("abort", onAbort, { once: true })
-    void promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort)
-        resolve(value)
-      },
-      (error: unknown) => {
-        signal.removeEventListener("abort", onAbort)
-        reject(error)
-      },
-    )
-  })
-
-const errorDetail = discoveryErrorDetail
-
-const carrierPresent = (catalog: SessionCatalogSnapshot): boolean =>
-  catalog.models.length > 0 || catalog.currentModel !== null || catalog.modes.length > 0 ||
-  catalog.permissions.length > 0 || catalog.currentPermissions !== null ||
-  catalog.catalog !== undefined || (catalog.vendorCatalog?.availableModelIds.length ?? 0) > 0 ||
-  (catalog.modelContextLimits?.length ?? 0) > 0
-
-const outcomeOfError = (error: unknown, deadline: DeadlineState): CatalogDiscoveryOutcome => {
-  if (deadline.timedOut) return "timeout"
+const classifyDiscoveryError = (error: unknown, timedOut: boolean, aborted: boolean): CatalogDiscoveryOutcome => {
+  if (timedOut) return "timeout"
   if (error instanceof LaunchResolutionError) return "launch-unresolved"
-  if (!deadline.controller.signal.aborted) {
+  if (!aborted) {
     const facts = acpErrorFacts(error)
     if (facts?.failureClass === "auth" || facts?.permanentFailure === "authentication required") return "auth-required"
   }
   return "failed"
 }
 
-interface ProbeOwnership {
-  engine?: CatalogDiscoveryEngine
-  engineClosed: boolean
-  spawnAttempted: boolean
-  spawnRejected: boolean
-  spawnUnconfirmed: boolean
-  sessionClosed: boolean
-  closeFailure: boolean
-}
-
-const newProbeOwnership = (): ProbeOwnership => ({
-  engineClosed: false, spawnAttempted: false, spawnRejected: false,
-  spawnUnconfirmed: false, sessionClosed: false, closeFailure: false,
-})
-
-interface CatalogProbeRun {
-  readonly outcome: CatalogDiscoveryOutcome
-  readonly evidence?: CatalogEvidence
-  readonly foreignSessionID?: string
-  readonly observedAt?: string
-  readonly detail?: string
-}
-
-interface CandidateRun extends CatalogProbeRun {
-  readonly teardown: CatalogDiscoveryTeardown
-  readonly callerAborted?: boolean
-}
-
-interface ProbeAttempt {
-  readonly candidate: CatalogDiscoveryCandidate
-  readonly deadline: DeadlineState
-  readonly ownership: ProbeOwnership
-  readonly journal: (subject: string, detail: string) => void
-}
-
-type SpawnSettlement =
-  | { readonly kind: "spawned"; readonly engine: CatalogDiscoveryEngine }
-  | { readonly kind: "rejected"; readonly error: unknown }
-
-// The settlement promise never rejects: a late spawn rejection is a decoded
-// outcome, so no caller can leave an unhandled rejection behind.
-const settleSpawn = (spawning: Promise<CatalogDiscoveryEngine>): Promise<SpawnSettlement> =>
-  spawning.then(
-    (engine): SpawnSettlement => ({ kind: "spawned", engine }),
-    (error): SpawnSettlement => ({ kind: "rejected", error }),
-  )
-
-// A probe that is already bounded may still own a spawn that lands just after
-// the abort. Wait a short bounded grace so the engine can be closed before the
-// receipt records the teardown; `undefined` means the spawn stayed unsettled.
-const settleSpawnWithinGrace = async (settlement: Promise<SpawnSettlement>): Promise<SpawnSettlement | undefined> => {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const grace = new Promise<undefined>((resolve) => {
-    timer = setTimeout(() => resolve(undefined), SPAWN_SETTLEMENT_GRACE_MS)
+export const runCatalogDiscovery = async (
+  ports: CatalogDiscoveryPorts,
+): Promise<readonly CatalogDiscoveryResult[]> =>
+  runCoordinatedDiscovery<CatalogDiscoveryCandidate, CatalogEvidence>({
+    candidates: ports.candidates,
+    storage: ports.storage,
+    evidenceKey: catalogEvidenceKey,
+    discoveryKey: catalogDiscoveryKey,
+    parseEvidence: parseCatalogEvidence,
+    boundTimeout: boundSessionProbeTimeout,
+    probeCandidate: (candidate, now, timeoutMs, signal) =>
+      probeDiscoveryCandidate<NewSessionResult, SessionCatalogSnapshot, CatalogEvidence>(candidate, timeoutMs, {
+        storage: ports.storage,
+        evidenceKey: catalogEvidenceKey,
+        parsePriorEvidence: parseCatalogEvidence,
+        extractCatalog: (session, observedAt) => extractSessionCatalog(session, observedAt, candidate.profile),
+        buildEvidence: buildScopedCatalogEvidence,
+        classifyError: classifyDiscoveryError,
+        now,
+        signal,
+        ...(ports.journal === undefined ? {} : { journal: ports.journal }),
+      }),
+    ...(ports.now === undefined ? {} : { now: ports.now }),
+    ...(ports.journal === undefined ? {} : { journal: ports.journal }),
+    ...(ports.signal === undefined ? {} : { signal: ports.signal }),
+    ...(ports.scopeKind === undefined ? {} : { scopeKind: ports.scopeKind }),
   })
-  try {
-    return await Promise.race([settlement, grace])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
-}
-
-const teardownOf = (ownership: ProbeOwnership): CatalogDiscoveryTeardown => {
-  const engineSeen = ownership.engine !== undefined
-  if (!ownership.spawnAttempted || (ownership.spawnRejected && !engineSeen)) return "not-spawned"
-  if (!engineSeen || ownership.spawnUnconfirmed) return "close-failed"
-  if (ownership.closeFailure) return "close-failed"
-  return ownership.sessionClosed ? "session-closed+process-closed" : "process-closed"
-}
-
-const closeOwnedEngine = async (attempt: ProbeAttempt): Promise<boolean> => {
-  const engine = attempt.ownership.engine
-  if (engine === undefined || attempt.ownership.engineClosed) return true
-  attempt.ownership.engineClosed = true
-  try {
-    await engine.close()
-    return true
-  } catch (error) {
-    attempt.journal(
-      `catalog-discovery "${attempt.candidate.harness}"`,
-      `owned-process-close failed: ${errorDetail(error)}`,
-    )
-    return false
-  }
-}
-
-const adoptLateSpawn = async (settlement: Promise<SpawnSettlement>, attempt: ProbeAttempt): Promise<void> => {
-  const { candidate, ownership, journal } = attempt
-  const late = await settleSpawnWithinGrace(settlement)
-  if (late === undefined) {
-    ownership.spawnUnconfirmed = true
-    journal(`catalog-discovery "${candidate.harness}"`, `spawn did not settle within ${SPAWN_SETTLEMENT_GRACE_MS}ms; process closure unconfirmed`)
-    void settlement.then((outcome) => {
-      if (outcome.kind === "spawned") {
-        ownership.engine = outcome.engine
-        void closeOwnedEngine(attempt)
-        return
-      }
-      journal(`catalog-discovery "${candidate.harness}"`, `late spawn rejected after the teardown bound: ${errorDetail(outcome.error)}`)
-    })
-    return
-  }
-  if (late.kind === "spawned") {
-    ownership.engine = late.engine
-    return
-  }
-  ownership.spawnRejected = true
-  journal(`catalog-discovery "${candidate.harness}"`, `spawn failed after abort: ${errorDetail(late.error)}`)
-}
-
-const spawnOwnedEngine = async (
-  prepared: CatalogDiscoveryPreparedEngine,
-  attempt: ProbeAttempt,
-): Promise<CatalogDiscoveryEngine> => {
-  let spawning: Promise<CatalogDiscoveryEngine>
-  try {
-    spawning = prepared.spawn()
-  } catch (error) {
-    attempt.ownership.spawnRejected = true
-    throw error
-  }
-  attempt.ownership.spawnAttempted = true
-  const settlement = settleSpawn(spawning)
-  let spawned: SpawnSettlement
-  try {
-    spawned = await raceAbort(settlement, attempt.deadline.controller.signal)
-  } catch (error) {
-    await adoptLateSpawn(settlement, attempt)
-    throw error
-  }
-  if (spawned.kind === "rejected") {
-    attempt.ownership.spawnRejected = true
-    throw spawned.error
-  }
-  attempt.ownership.engine = spawned.engine
-  return spawned.engine
-}
-
-const closeAdvertisedSession = async (
-  engine: CatalogDiscoveryEngine,
-  sessionId: string,
-  attempt: ProbeAttempt,
-): Promise<void> => {
-  if (engine.closeSessionIfAdvertised === undefined) return
-  try {
-    const closed = await raceAbort(engine.closeSessionIfAdvertised(sessionId), attempt.deadline.controller.signal)
-    if (closed) attempt.ownership.sessionClosed = true
-  } catch (error) {
-    attempt.ownership.closeFailure = true
-    attempt.journal(`catalog-discovery "${attempt.candidate.harness}"`, `session/close failed: ${errorDetail(error)}`)
-  }
-}
-
-const readPriorEvidence = async (
-  attempt: ProbeAttempt,
-  storage: CatalogDiscoveryStorage,
-): Promise<CatalogEvidence | undefined> => {
-  const { candidate, journal } = attempt
-  const priorRaw = await storage.get(catalogEvidenceKey(candidate.harness)).catch(() => undefined)
-  const parsedPrior = parseCatalogEvidence(priorRaw)
-  const prior = parsedPrior !== undefined && parsedPrior.harness === candidate.harness ? parsedPrior : undefined
-  if (priorRaw !== undefined && prior === undefined) {
-    journal(
-      `catalog-discovery "${candidate.harness}"`,
-      "ignored stored catalog evidence for another Harness or failed decode",
-    )
-  }
-  return prior
-}
-
-const classifyCatalogProbe = async (
-  attempt: ProbeAttempt,
-  foreignSessionID: string,
-  catalog: SessionCatalogSnapshot,
-  storage: CatalogDiscoveryStorage,
-): Promise<CatalogProbeRun> => {
-  const { candidate, journal } = attempt
-  const observedAt = catalog.observedAt
-  const hasCarrier = carrierPresent(catalog)
-  const unauthenticated = catalog.sessionAuthVerified === false
-  if (!hasCarrier && !unauthenticated) {
-    return { outcome: "no-catalog", foreignSessionID, observedAt }
-  }
-  const outcome: CatalogDiscoveryOutcome = unauthenticated ? "auth-required" : "observed"
-  const unauthDetail = hasCarrier
-    ? "session/new reported unauthenticated"
-    : "session/new reported unauthenticated with no catalog carrier"
-  if (candidate.acpBinary === null) {
-    return {
-      outcome: unauthenticated ? "auth-required" : "failed",
-      foreignSessionID,
-      observedAt,
-      detail: unauthenticated ? unauthDetail : "session/new carried a catalog without a resolved artifact stamp",
-    }
-  }
-  const acpBinary = candidate.acpBinary
-  let evidence: CatalogEvidence | undefined
-  try {
-    evidence = await catalogEvidenceLocks.run(storage, candidate.harness, async () => {
-      const prior = await readPriorEvidence(attempt, storage)
-      if (prior?.authEpoch !== undefined && prior.authEpoch > candidate.authEpoch) {
-        journal(
-          `catalog-discovery "${candidate.harness}"`,
-          `skipped stale catalog evidence write for authEpoch ${candidate.authEpoch} (stored ${prior.authEpoch})`,
-        )
-        return undefined
-      }
-      const built = buildScopedCatalogEvidence({
-        harness: candidate.harness,
-        acpBinary,
-        authEpoch: candidate.authEpoch,
-        accountId: candidate.accountId ?? "default",
-        cwd: candidate.cwd,
-        catalog,
-        ...(prior === undefined ? {} : { priorUpdates: prior.updates }),
-      })
-      await storage.set(catalogEvidenceKey(candidate.harness), built)
-      return built
-    })
-  } catch (error) {
-    journal(`catalog-discovery "${candidate.harness}"`, `catalog evidence write failed: ${errorDetail(error)}`)
-    return unauthenticated
-      ? { outcome: "auth-required", foreignSessionID, observedAt, detail: unauthDetail }
-      : { outcome: "failed", foreignSessionID, observedAt, detail: "catalog evidence could not be persisted" }
-  }
-  return {
-    outcome,
-    foreignSessionID,
-    observedAt,
-    ...(unauthenticated ? { detail: unauthDetail } : {}),
-    ...(evidence === undefined ? {} : { evidence }),
-  }
-}
-
-const failedProbeRun = (error: unknown, deadline: DeadlineState): CatalogProbeRun => {
-  const outcome = outcomeOfError(error, deadline)
-  return {
-    outcome,
-    ...(outcome === "failed" || outcome === "launch-unresolved" ? { detail: errorDetail(error) } : {}),
-  }
-}
-
-const runProbe = async (
-  attempt: ProbeAttempt,
-  ports: CatalogDiscoveryPorts,
-  now: () => Date,
-): Promise<CatalogProbeRun> => {
-  const { candidate, deadline, journal } = attempt
-  deadline.controller.signal.throwIfAborted()
-  if (candidate.prepare === undefined) {
-    return { outcome: "launch-unresolved" }
-  }
-  let prepared: CatalogDiscoveryPreparedEngine
-  try {
-    prepared = candidate.prepare()
-  } catch (error) {
-    // prepare() only resolves and verifies the launch, so any throw here is
-    // an unresolved launch, never an observed foreign failure.
-    journal(`catalog-discovery "${candidate.harness}"`, `prepare refused: ${errorDetail(error)}`)
-    return { outcome: "launch-unresolved", detail: errorDetail(error) }
-  }
-  deadline.controller.signal.throwIfAborted()
-  const engine = await spawnOwnedEngine(prepared, attempt)
-  if (deadline.controller.signal.aborted) throw deadline.controller.signal.reason
-  const session = await raceAbort(engine.newSession(candidate.cwd, []), deadline.controller.signal)
-  const observedAt = now().toISOString()
-  const catalog = extractSessionCatalog(session, observedAt, candidate.profile)
-  await closeAdvertisedSession(engine, session.sessionId, attempt)
-  deadline.controller.signal.throwIfAborted()
-  return classifyCatalogProbe(attempt, session.sessionId, catalog, ports.storage)
-}
-
-const probeCandidate = async (
-  candidate: CatalogDiscoveryCandidate,
-  ports: CatalogDiscoveryPorts,
-  now: () => Date,
-  timeoutMs: number,
-): Promise<CandidateRun> => {
-  const { deadline, stop } = startDeadline(candidate.harness, timeoutMs, ports.signal)
-  const attempt: ProbeAttempt = {
-    candidate,
-    deadline,
-    ownership: newProbeOwnership(),
-    journal: ports.journal ?? (() => { }),
-  }
-  let result: CatalogProbeRun = { outcome: "failed" }
-  try {
-    result = await runProbe(attempt, ports, now)
-  } catch (error) {
-    result = failedProbeRun(error, deadline)
-  } finally {
-    stop()
-    if (!(await closeOwnedEngine(attempt))) attempt.ownership.closeFailure = true
-  }
-  const callerAborted = ports.signal?.aborted === true && !deadline.timedOut
-  return { ...result, teardown: teardownOf(attempt.ownership), ...(callerAborted ? { callerAborted: true } : {}) }
-}
-
-const hasNewerStoredEpoch = async (
-  storage: CatalogDiscoveryStorage,
-  harness: string,
-  authEpoch: number,
-): Promise<boolean> => {
-  const receipt = parseCatalogDiscoveryReceipt(await storage.get(catalogDiscoveryKey(harness)).catch(() => undefined))
-  if (receipt !== undefined && receipt.harness === harness && receipt.authEpoch > authEpoch) return true
-  const evidence = parseCatalogEvidence(await storage.get(catalogEvidenceKey(harness)).catch(() => undefined))
-  return evidence !== undefined && evidence.harness === harness && evidence.authEpoch !== undefined && evidence.authEpoch > authEpoch
-}
-
-const buildReceipt = (
-  candidate: CatalogDiscoveryCandidate,
-  attemptedAt: string,
-  timeoutMs: number,
-  run: Pick<CandidateRun, "outcome" | "teardown" | "foreignSessionID" | "observedAt" | "detail">,
-): CatalogDiscoveryReceipt => ({
-  v: 1,
-  harness: candidate.harness,
-  attemptedAt,
-  source: "session/new",
-  timeoutMs,
-  ...(candidate.acpBinary === null ? {} : { acpBinary: candidate.acpBinary }),
-  authEpoch: candidate.authEpoch,
-  accountId: candidate.accountId ?? "default",
-  cwd: candidate.cwd,
-  disclosure: CATALOG_DISCOVERY_DISCLOSURE,
-  outcome: run.outcome,
-  teardown: run.teardown,
-  ...(run.foreignSessionID === undefined ? {} : { foreignSessionID: run.foreignSessionID }),
-  ...(run.observedAt === undefined ? {} : { observedAt: run.observedAt }),
-  ...(run.detail === undefined ? {} : { detail: run.detail }),
-})
-
-const runCandidate = async (
-  candidate: CatalogDiscoveryCandidate,
-  ports: CatalogDiscoveryPorts,
-): Promise<CatalogDiscoveryResult> => {
-  const now = ports.now ?? (() => new Date())
-  const attemptedAt = now().toISOString()
-  // One clamp owns both the deadline and the recorded receipt, so an
-  // injected out-of-range timeout cannot mint an undecodable receipt or an
-  // unbounded wait.
-  const timeoutMs = boundSessionProbeTimeout(candidate.timeoutMs)
-  const expectation: CatalogDiscoveryExpectation = {
-    harness: candidate.harness,
-    acpBinary: candidate.acpBinary,
-    authEpoch: candidate.authEpoch,
-    accountId: candidate.accountId ?? "default",
-    cwd: candidate.cwd,
-  }
-  const scopeKind: CatalogScopeKind = ports.scopeKind ?? "workspace-observation"
-  const evidence = await ports.storage.get(catalogEvidenceKey(candidate.harness)).catch(() => undefined)
-  const priorReceipt = await ports.storage.get(catalogDiscoveryKey(candidate.harness)).catch(() => undefined)
-  if (discoverySuppressesProbe({ now: now(), expected: expectation, evidence, receipt: priorReceipt, scopeKind })) {
-    const freshEvidence = freshEvidenceForScope(evidence, expectation, scopeKind)
-    return { harness: candidate.harness, suppressed: true, ...(freshEvidence === undefined ? {} : { evidence: freshEvidence }) }
-  }
-  const run: CandidateRun = candidate.skip === "signed-out"
-    ? { outcome: "auth-required", teardown: "not-spawned", detail: "recorded signed-out state — no probe attempted" }
-    : await probeCandidate(candidate, ports, now, timeoutMs)
-  const receipt = buildReceipt(candidate, attemptedAt, timeoutMs, run)
-  const skipPersistReceipt = run.callerAborted === true && run.outcome === "failed"
-  if (!skipPersistReceipt) {
-    try {
-      await catalogEvidenceLocks.run(ports.storage, candidate.harness, async () => {
-        if (await hasNewerStoredEpoch(ports.storage, candidate.harness, candidate.authEpoch)) return
-        await ports.storage.set(catalogDiscoveryKey(candidate.harness), receipt)
-      })
-    } catch (error) {
-      ports.journal?.(`catalog-discovery "${candidate.harness}"`, `receipt write failed: ${errorDetail(error)}`)
-    }
-  }
-  return { harness: candidate.harness, receipt, suppressed: false, ...(run.evidence === undefined ? {} : { evidence: run.evidence }) }
-}
-
-interface InFlightDiscovery {
-  readonly key: string
-  readonly run: Promise<CatalogDiscoveryResult>
-  readonly probeAbort: AbortController
-  activeCallers: number
-}
-
-const inFlight = new Map<string, InFlightDiscovery>()
-
-// Deterministic single-flight key: under `provider-catalog`, multiple
-// workspaces in one host server share one probe for `(harness, authEpoch,
-// accountId, acpBinary)`; under `workspace-observation`, `cwd` stays part of the key.
-const inFlightKey = (candidate: CatalogDiscoveryCandidate, scopeKind: CatalogScopeKind): string =>
-  JSON.stringify(
-    scopeKind === "provider-catalog"
-      ? [scopeKind, candidate.harness, candidate.authEpoch, candidate.accountId ?? "default", candidate.skip ?? null, artifactIdentityKey(candidate.acpBinary)]
-      : [scopeKind, candidate.harness, candidate.authEpoch, candidate.accountId ?? "default", candidate.skip ?? null, normalizeWorkspaceIdentity(candidate.cwd), artifactIdentityKey(candidate.acpBinary)],
-  )
-
-const abortedDiscoveryResult = (
-  candidate: CatalogDiscoveryCandidate,
-  ports: CatalogDiscoveryPorts,
-  reason: unknown,
-): CatalogDiscoveryResult => ({
-  harness: candidate.harness,
-  suppressed: false,
-  receipt: buildReceipt(
-    candidate,
-    (ports.now ?? (() => new Date()))().toISOString(),
-    boundSessionProbeTimeout(candidate.timeoutMs),
-    { outcome: "failed", teardown: "not-spawned", detail: errorDetail(reason ?? new Error("discovery caller aborted")) },
-  ),
-})
-
-const attachCaller = (
-  entry: InFlightDiscovery,
-  candidate: CatalogDiscoveryCandidate,
-  ports: CatalogDiscoveryPorts,
-): Promise<CatalogDiscoveryResult> => {
-  const signal = ports.signal
-  if (signal === undefined) return entry.run
-  return new Promise<CatalogDiscoveryResult>((resolve, reject) => {
-    let settled = false
-    const finish = (cb: () => void): void => {
-      if (settled) return
-      settled = true
-      signal.removeEventListener("abort", onAbort)
-      cb()
-    }
-    const onAbort = (): void => {
-      entry.activeCallers = Math.max(0, entry.activeCallers - 1)
-      if (entry.activeCallers === 0) {
-        if (inFlight.get(entry.key) === entry) inFlight.delete(entry.key)
-        entry.probeAbort.abort(signal.reason)
-        return
-      }
-      finish(() => resolve(abortedDiscoveryResult(candidate, ports, signal.reason)))
-    }
-    if (signal.aborted) {
-      onAbort()
-      if (settled) return
-    } else {
-      signal.addEventListener("abort", onAbort, { once: true })
-    }
-    void entry.run.then(
-      (result) => finish(() => resolve(result)),
-      (error: unknown) => finish(() => reject(error)),
-    )
-  })
-}
-
-const startCandidate = (candidate: CatalogDiscoveryCandidate, ports: CatalogDiscoveryPorts): Promise<CatalogDiscoveryResult> => {
-  if (ports.signal?.aborted === true) {
-    return Promise.resolve(abortedDiscoveryResult(candidate, ports, ports.signal.reason))
-  }
-  const key = inFlightKey(candidate, ports.scopeKind ?? "workspace-observation")
-  const existing = inFlight.get(key)
-  if (existing !== undefined && !existing.probeAbort.signal.aborted) {
-    existing.activeCallers += 1
-    return attachCaller(existing, candidate, ports)
-  }
-  const probeAbort = new AbortController()
-  const run = runCandidate(candidate, { ...ports, signal: probeAbort.signal })
-  const entry: InFlightDiscovery = { key, run, probeAbort, activeCallers: 1 }
-  inFlight.set(key, entry)
-  const release = () => {
-    if (inFlight.get(key) === entry) inFlight.delete(key)
-  }
-  void run.then(release, release)
-  return attachCaller(entry, candidate, ports)
-}
-
-// One single-flight promise per Harness/scope: concurrent setup replays join
-// the same bounded run instead of minting duplicate foreign sessions.
-export const runCatalogDiscovery = async (ports: CatalogDiscoveryPorts): Promise<readonly CatalogDiscoveryResult[]> =>
-  Promise.all(ports.candidates.map((candidate) => startCandidate(candidate, ports)))

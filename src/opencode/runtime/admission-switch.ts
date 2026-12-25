@@ -2,15 +2,24 @@ import { splitCompositeSelection } from "../../core/model-ref"
 import { currentSettingsView, isForeignObservedChildBinding, isOwnedTrajectoryBinding } from "../../core/native-binding"
 import { assertNever, type NativeSessionParentage } from "../../core/permission-policy"
 import { planTrajectoryTransition, type TrajectoryTransitionDecision } from "../../core/trajectory-transition-planner"
+import { TurnAuthorityRevokedError } from "../../core/turn-authority"
 import type { readConsumedStamp } from "../native-inputs"
 import type { NativeSelectionStamp } from "../selection-provenance"
 import { buildLiveCatalogSnapshot, type SwitchVerdict } from "../native-switch"
 import type { SessionBinding } from "../provider-types"
 import { isForeignSessionTainted } from "./admission-abort"
+import type { TurnAuthorityHandle } from "./admission-authority"
 import { latestBarrierInHistory } from "./admission-inputs"
 import { PENDING_SWITCH_PREFIX, readSessionBindingDocument, switchedOutKeyFor } from "./binding-format"
-import { isRefusedPreSendPendingSwitch, pendingSwitchVerifiable } from "./binding-recovery"
-import { persistBinding } from "./binding-storage"
+import { isRefusedPreSendPendingSwitch, pendingSwitchVerifiable, settlementObserved } from "./binding-recovery"
+import {
+  persistBinding,
+  preserveBindingCopy,
+  promotePendingSwitchBinding,
+  readBindingKey,
+  removeBindingKey,
+  StorageDurabilityUncertainError,
+} from "./binding-storage"
 import { promoteBridgeLedger, retireBridgeLedger } from "./bridge-turn"
 import { journal } from "./journal"
 import { interruptible, errorStream } from "./language-stream"
@@ -37,10 +46,11 @@ export const preservePendingSwitchOccupant = async (
     readonly signal: AbortSignal
     readonly reason: "foreign-harness-switch" | "foreign-leftover-overwrite"
     readonly rejectCorrupt?: boolean
+    readonly authority?: TurnAuthorityHandle
     readonly formatError: (preserveKey: string, detail: string, replacedHarness: string) => string
   },
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: Error }> => {
-  const { childSessionID, candidate, signal, reason, rejectCorrupt, formatError } = input
+  const { childSessionID, candidate, signal, reason, rejectCorrupt, authority, formatError } = input
   if (candidate.kind === "absent") return { ok: true }
   if (candidate.kind === "corrupt") {
     if (rejectCorrupt === true) {
@@ -66,12 +76,16 @@ export const preservePendingSwitchOccupant = async (
   )
   let wrote = false
   try {
-    // A row already preserved at this exact trajectory key is immutable history.
-    const existing = await interruptible(runtime.options.storage.get(preserveKey), signal)
-    if (existing === undefined) {
-      await interruptible(runtime.options.storage.set(preserveKey, candidate.record), signal)
-      wrote = true
-    }
+    const copied = await interruptible(
+      preserveBindingCopy(runtime, {
+        sourceKey: `${PENDING_SWITCH_PREFIX}${childSessionID}`,
+        preserveKey,
+        fallbackRecord: candidate.record,
+        ...(authority === undefined ? {} : { checkAuthority: authority.owns, turnKey: authority.key }),
+      }),
+      signal,
+    )
+    wrote = copied.wrote
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
     journal(runtime, {
@@ -107,38 +121,27 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
   readonly stampRead?: Extract<ReturnType<typeof readConsumedStamp>, { kind: "ok" }>
   readonly foreignResume?: boolean
   readonly activeAuthAccountId?: string
+  readonly authority?: TurnAuthorityHandle
 }) => {
-  const { call, childSessionID, signal, release, key, selectionStamp } = input
+  const { call, childSessionID, signal, release, key, selectionStamp, authority } = input
   let { bound } = input
   const requestedModel = headerValue(call.headers, NATIVE_DELEGATION_MODEL_HEADER)
-  // NBR-06 (decision 115) + session continuity: an idle bound trajectory
-  // rebinds as a FRESH foreign session when the requested identity differs
-  // — a foreign-harness record is a switch (never a refusal and never a
-  // reconcile of the other harness's trajectory), a differing explicit
-  // model selection is a model switch. The bound trajectory is never
-  // mutated in place; the seed is the stamp's verified transcript plus
-  // every prior consumed id, delivered exactly once. A same-binding
-  // admission keeps the delta planner.
-  // The switch signal is the wire ref (`x-steward-model-id`) — the
-  // explicitSelection CLAIM carries a public continuation's supplied
-  // selection for zero-write mediation only, never a switch (the tool
-  // forwards the child's own ref on that seam).
   const wireModel = requestedModel !== undefined && requestedModel !== runtime.delegateModel ? requestedModel : undefined
-  // F2 recovery: reconcile a leftover switch candidate before the
-  // verdict reads `bound` — the seam's paused outcomes release the
-  // admission claim here, its resolved bound is the canonical row.
   const pendingSwitchKey = `${PENDING_SWITCH_PREFIX}${childSessionID}`
   const priorForeignSessionID = bound?.foreignSessionID
-  // Continuity: when the canonical row names ANOTHER harness this admission
-  // is a switch. A pending candidate is resumed only when THIS driver minted
-  // it against the current canonical row — an interrupted switch this
-  // driver can still verify. A candidate from the previous harness, or one
-  // whose predecessor names a trajectory no longer canonical, is preserved
-  // untouched and journaled: switching away and back must not wedge on it.
   const harnessSwitch = bound !== undefined && bound.harness !== runtime.options.profile.id
-  const pendingCandidate = harnessSwitch
-    ? readSessionBindingDocument(await interruptible(runtime.options.storage.get(pendingSwitchKey), signal))
-    : undefined
+  let pendingCandidate: ReturnType<typeof readSessionBindingDocument> | undefined
+  if (harnessSwitch) {
+    try {
+      pendingCandidate = readSessionBindingDocument(await interruptible(readBindingKey(runtime, pendingSwitchKey), signal))
+    } catch (error) {
+      if (error instanceof StorageDurabilityUncertainError) {
+        release()
+        return { kind: "stopped" as const, result: { stream: errorStream(error) } }
+      }
+      throw error
+    }
+  }
   const resumablePending =
     harnessSwitch &&
     pendingCandidate !== undefined &&
@@ -150,6 +153,7 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
       candidate: pendingCandidate,
       signal,
       reason: "foreign-harness-switch",
+      ...(authority === undefined ? {} : { authority }),
       formatError: (pendingPreserveKey, detail, replacedHarness) =>
         `native delegation: harness switch ${replacedHarness} -> ${runtime.options.profile.id} cannot preserve ${pendingPreserveKey} — refused before any foreign effects (${detail})`,
     })
@@ -158,17 +162,43 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
       return { kind: "stopped" as const, result: { stream: errorStream(preserved.error) } }
     }
   }
-  const pendingReconcile: { kind: "resolved"; bound: SessionBinding | undefined } | { kind: "paused"; error: Error } =
-    harnessSwitch && !resumablePending
-      ? { kind: "resolved", bound }
-      : await runtime.reconcilePendingSwitch({
-          childSessionID,
-          pendingSwitchKey,
-          canonicalKey: key,
-          bound,
-          readCandidate: async () => readSessionBindingDocument(await interruptible(runtime.options.storage.get(pendingSwitchKey), signal)),
-          persistCanonical: (key, binding) => persistBinding(runtime, key, binding),
-        })
+  let pendingReconcile: { kind: "resolved"; bound: SessionBinding | undefined } | { kind: "paused"; error: Error }
+  try {
+    pendingReconcile =
+      harnessSwitch && !resumablePending
+        ? { kind: "resolved", bound }
+        : await runtime.reconcilePendingSwitch({
+            childSessionID,
+            pendingSwitchKey,
+            canonicalKey: key,
+            bound,
+            readCandidate: async () => readSessionBindingDocument(await interruptible(readBindingKey(runtime, pendingSwitchKey), signal)),
+            persistCanonical: (targetKey, binding) =>
+              isOwnedTrajectoryBinding(binding)
+                ? promotePendingSwitchBinding(runtime, {
+                    canonicalKey: targetKey,
+                    pendingSwitchKey,
+                    candidate: binding,
+                    ...(binding.switchPredecessor === undefined ? {} : { expectedPredecessor: binding.switchPredecessor }),
+                    ...(authority === undefined ? {} : { checkAuthority: authority.owns, turnKey: authority.key }),
+                  })
+                : persistBinding(runtime, targetKey, binding, authority?.guard(pendingSwitchKey)),
+            removeRow: async (targetKey) => {
+              try {
+                await removeBindingKey(runtime, targetKey, authority?.guard(pendingSwitchKey))
+              } catch (error) {
+                if (error instanceof TurnAuthorityRevokedError || error instanceof StorageDurabilityUncertainError) throw error
+              }
+            },
+            settlementObserved: (candidate) => isOwnedTrajectoryBinding(candidate) && settlementObserved(candidate),
+          })
+  } catch (error) {
+    if (error instanceof StorageDurabilityUncertainError) {
+      release()
+      return { kind: "stopped" as const, result: { stream: errorStream(error) } }
+    }
+    throw error
+  }
   if (pendingReconcile.kind === "paused") {
     release()
     return { kind: "stopped" as const, result: { stream: errorStream(pendingReconcile.error) } }
@@ -411,9 +441,18 @@ export const planTrajectorySwitch = async (runtime: ProviderRuntime, input: {
   // place on the bound session — never while a `pending-switch/`
   // candidate is unresolved, where no in-place write may run.
   if (inPlace !== undefined) {
-    const occupant = readSessionBindingDocument(await interruptible(runtime.options.storage.get(pendingSwitchKey), signal))
+    let occupant: ReturnType<typeof readSessionBindingDocument>
+    try {
+      occupant = readSessionBindingDocument(await interruptible(readBindingKey(runtime, pendingSwitchKey), signal))
+    } catch (error) {
+      if (error instanceof StorageDurabilityUncertainError) {
+        release()
+        return { kind: "stopped" as const, result: { stream: errorStream(error) } }
+      }
+      throw error
+    }
     if (isRefusedPreSendPendingSwitch(occupant)) {
-      await interruptible(runtime.options.storage.remove(pendingSwitchKey).catch(() => {}), signal)
+      await interruptible(removeBindingKey(runtime, pendingSwitchKey, authority?.guard(pendingSwitchKey)).catch(() => {}), signal)
     } else if (occupant.kind !== "absent") {
       release()
       journal(runtime, {

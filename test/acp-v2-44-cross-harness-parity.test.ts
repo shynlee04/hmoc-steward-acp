@@ -9,7 +9,10 @@ import {
   normalizeForeignPermissionCall,
   type NativePermissionRule,
 } from "../src/core/permission-policy"
-import { buildProductionFsTakeoverEvidence } from "../src/engine-launch"
+import { prepareProfileEngine } from "../src/engine-launch"
+import type { HarnessProfile } from "../src/harness-profile"
+import { qualificationVerifierFor } from "../src/harnesses/registry"
+import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { claudeAcpProfile } from "../src/harness-profile"
 import type { AcpBinaryProvenance } from "../src/launch-resolution"
@@ -313,90 +316,123 @@ describe("ACP-V2-44: MCP resource wrapper parity and parser dedup behavior", () 
   })
 })
 
-const makePackageBin = (opts: { readonly version?: string; readonly fileRel?: string; readonly binRel?: string } = {}): string => {
+const makePackageBin = (opts: {
+  readonly pkgName?: string
+  readonly binName?: string
+  readonly version?: string
+  readonly fileRel?: string
+  readonly binRel?: string
+} = {}): string => {
   const dir = mkdtempSync(join(tmpdir(), "acp-v2-44-pkg-"))
   tempDirs.push(dir)
-  const root = join(dir, "node_modules/@agentclientprotocol/claude-agent-acp")
+  const pkgName = opts.pkgName ?? "@synthetic/fs-acp"
+  const binName = opts.binName ?? "synthetic-fs-acp"
+  const root = join(dir, "node_modules", ...pkgName.split("/"))
   const fileRel = opts.fileRel ?? "dist/index.js"
   const binPath = join(root, fileRel)
   mkdirSync(dirname(binPath), { recursive: true })
   writeFileSync(binPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
   chmodSync(binPath, 0o755)
   writeFileSync(join(root, "package.json"), JSON.stringify({
-    name: "@agentclientprotocol/claude-agent-acp",
+    name: pkgName,
     version: opts.version ?? "0.118.1",
-    bin: { "claude-agent-acp": opts.binRel ?? fileRel },
+    bin: { [binName]: opts.binRel ?? fileRel },
   }))
   return realPathOf(binPath)
 }
 
-describe("ACP-V2-44: claude-acp client-fs certification requires genuine package proof", () => {
-  test("renamed wrappers, wrong-scope packages, prereleases, and version-only claims fail closed; manifest-bound and managed installs qualify", () => {
-    const custom = makeBin("custom-wrapper")
-    expect(buildProductionFsTakeoverEvidence(claudeAcpProfile, provenanceFor(custom), true)).toBeUndefined()
-
-    const renamedCanonical = makeBin("claude-agent-acp")
-    expect(buildProductionFsTakeoverEvidence(claudeAcpProfile, provenanceFor(renamedCanonical), true)).toBeUndefined()
-
-    const oldCanonical = makeBin("claude-agent-acp")
+describe("ACP-V2-44 & ADR-23C V1: production claude-acp withdraws client-fs while synthetic trusted bundle enforces QualificationReceipt proof", () => {
+  test("production claude-acp carries zero receipts regardless of package/manifest/managed provenance; synthetic trusted bundle requires exact matching executableSha256 and version", () => {
+    expect(claudeAcpProfile.clientFsTakeover).toBeUndefined()
+    expect(qualificationVerifierFor(claudeAcpProfile.id)?.receiptCount).toBe(0)
+    const handlers = {
+      onReadTextFile: async () => ({ content: "ok" }),
+      onWriteTextFile: async () => ({}),
+    }
+    const claudeGenuine = makePackageBin({
+      pkgName: "@agentclientprotocol/claude-agent-acp",
+      binName: "claude-agent-acp",
+    })
     expect(
-      buildProductionFsTakeoverEvidence(claudeAcpProfile, provenanceFor(oldCanonical, { version: "0.1.0" }), true),
-    ).toBeUndefined()
-
-    const versionOnly = makeBin("my-claude-bin")
-    expect(
-      buildProductionFsTakeoverEvidence(claudeAcpProfile, provenanceFor(versionOnly, { version: "0.118.1" }), true),
-    ).toBeUndefined()
+      prepareProfileEngine(claudeAcpProfile, claudeGenuine)({
+        cwd: dirname(claudeGenuine),
+        events: handlers,
+        hostPermissionAssertAvailable: true,
+        qualificationVerifier: qualificationVerifierFor(claudeAcpProfile.id),
+      }).clientCapabilities.fs,
+    ).toEqual({ readTextFile: false, writeTextFile: false })
 
     const genuine = makePackageBin()
-    const genuineEvidence = buildProductionFsTakeoverEvidence(
-      claudeAcpProfile,
-      provenanceFor(genuine, { source: "default" }),
-      true,
-    )
-    expect(genuineEvidence).toMatchObject({ harness: "claude-acp", readTextFile: true, writeTextFile: true })
+    const cwd = dirname(genuine)
+    const synthProfile: HarnessProfile = {
+      ...claudeAcpProfile,
+      id: "synthetic-fs",
+      provider: "synthetic-fs",
+      launch: {
+        ...claudeAcpProfile.launch,
+        acpVersion: "0.118.1",
+        acpPackage: "@synthetic/fs-acp",
+        defaultCommand: "synthetic-fs-acp",
+        argv: (bin) => [bin],
+      },
+    }
+    const trusted = buildSyntheticTrustedQualification({
+      harnessId: synthProfile.id,
+      dialectId: synthProfile.dialect.id,
+      version: "0.118.1",
+      executableSha256: readArtifactIdentity(genuine).sha256,
+      resolvedBin: genuine,
+      argv: [genuine],
+      cwd,
+      effectiveMode: "default",
+      rules: [],
+      actions: [["read", "deny"], ["edit", "deny"]],
+    })
+    expect(
+      prepareProfileEngine(synthProfile, genuine)({
+        cwd,
+        events: handlers,
+        hostPermissionAssertAvailable: true,
+        qualificationVerifier: trusted.verifier,
+        qualificationRoute: trusted.routeContext,
+      }).clientCapabilities.fs,
+    ).toEqual({ readTextFile: true, writeTextFile: true })
+
+    // Spoofed/other executable, old version, wrong binary bytes, or missing verifier all fail closed
+    const otherBin = makeBin("synthetic-fs-acp")
+    expect(
+      prepareProfileEngine(synthProfile, otherBin)({
+        cwd,
+        events: handlers,
+        hostPermissionAssertAvailable: true,
+        qualificationVerifier: trusted.verifier,
+        qualificationRoute: trusted.routeContext,
+      }).clientCapabilities.fs,
+    ).toEqual({ readTextFile: false, writeTextFile: false })
 
     const oldManifest = makePackageBin({ version: "0.1.0" })
     expect(
-      buildProductionFsTakeoverEvidence(claudeAcpProfile, provenanceFor(oldManifest, { source: "default" }), true),
-    ).toBeUndefined()
+      prepareProfileEngine(synthProfile, oldManifest)({
+        cwd,
+        events: handlers,
+        hostPermissionAssertAvailable: true,
+        qualificationVerifier: trusted.verifier,
+        qualificationRoute: { ...trusted.routeContext, versionOverride: undefined },
+      }).clientCapabilities.fs,
+    ).toEqual({ readTextFile: false, writeTextFile: false })
 
-    const binMismatch = makePackageBin({ binRel: "dist/other.js" })
+    // Static profile.clientFsTakeover metadata without a trusted receipt confers zero coverage
+    const staticOnlyProfile: HarnessProfile = {
+      ...synthProfile,
+      clientFsTakeover: { readTextFile: true, writeTextFile: true, evidence: "untrusted static claim" },
+    }
     expect(
-      buildProductionFsTakeoverEvidence(claudeAcpProfile, provenanceFor(binMismatch, { source: "default" }), true),
-    ).toBeUndefined()
-
-    const packaged = makeBin("node")
-    expect(
-      buildProductionFsTakeoverEvidence(
-        claudeAcpProfile,
-        provenanceFor(packaged, { version: "0.118.1", package: "@agentclientprotocol/claude-agent-acp@0.118.1" }),
-        true,
-      ),
-    ).toMatchObject({ harness: "claude-acp" })
-
-    const wrongScope = makeBin("node")
-    expect(
-      buildProductionFsTakeoverEvidence(
-        claudeAcpProfile,
-        provenanceFor(wrongScope, { version: "0.118.1", package: "@evil/claude-agent-acp@0.118.1" }),
-        true,
-      ),
-    ).toBeUndefined()
-
-    const prerelease = makeBin("node")
-    expect(
-      buildProductionFsTakeoverEvidence(
-        claudeAcpProfile,
-        provenanceFor(prerelease, { version: "0.118.1-beta.1", package: "@agentclientprotocol/claude-agent-acp@0.118.1-beta.1" }),
-        true,
-      ),
-    ).toBeUndefined()
-
-    const managed = makeBin("managed-bin")
-    expect(
-      buildProductionFsTakeoverEvidence(claudeAcpProfile, provenanceFor(managed, { source: "managed" }), true),
-    ).toMatchObject({ harness: "claude-acp" })
+      prepareProfileEngine(staticOnlyProfile, genuine)({
+        cwd,
+        events: handlers,
+        hostPermissionAssertAvailable: true,
+      }).clientCapabilities.fs,
+    ).toEqual({ readTextFile: false, writeTextFile: false })
   })
 })
 

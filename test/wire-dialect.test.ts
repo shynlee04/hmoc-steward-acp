@@ -1,9 +1,9 @@
 // MH-01 S0a (REQ-HARN-01, REQ-HARN-02, REQ-HARN-05): the wire-dialect
 // boundary, the normalized failure class, Devin parity and the selectable
-// fake dialect. Vendor wire keys must live only in src/wire-dialect.ts,
-// test/fake-acp.ts, test/support/dialect-fixtures.ts and test/fixtures/** —
-// the falsifier below scans executable source (comments stripped) for
-// scattered literals.
+// fake dialect. Vendor wire keys must live only in the per-Harness dialect
+// owners (src/harnesses/<id>/dialect.ts), test/fake-acp.ts,
+// test/support/dialect-fixtures.ts and test/fixtures/** — the falsifier below
+// scans executable source (comments stripped) for scattered literals.
 import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -102,7 +102,11 @@ const vendorLiterals = (source: string): string[] => {
 }
 
 const SCAN_ALLOWED = new Set([
-  "src/wire-dialect.ts",
+  "src/harnesses/antigravity/dialect.ts",
+  "src/harnesses/claude-acp/dialect.ts",
+  "src/harnesses/cursor/dialect.ts",
+  "src/harnesses/devin/dialect.ts",
+  "src/harnesses/github-copilot/dialect.ts",
   "test/fake-acp.ts",
   "test/support/dialect-fixtures.ts",
   // The scanner's own self-check strings are deliberate sensitivity probes.

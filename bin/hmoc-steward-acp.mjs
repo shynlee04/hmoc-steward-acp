@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Installer + prerequisite check for hmoc-steward-acp.
 //
-//   npx hmoc-steward-acp                 # verify clients, wire global scope
-//   npx hmoc-steward-acp --project [dir] # wire <dir>/opencode.json instead
-//   npx hmoc-steward-acp --check         # prerequisites only, no writes
-//   npx hmoc-steward-acp --spec github:owner/repo --project .
+//   node bin/hmoc-steward-acp.mjs --spec "$(pwd)"                 # verify clients, wire global scope
+//   node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project [dir] # wire <dir>/opencode.json instead
+//   node bin/hmoc-steward-acp.mjs --check [--project dir]         # prerequisites only, no writes
+//   node bin/hmoc-steward-acp.mjs --diagnostics [--json]          # redacted report, no writes
 //
-// Exit codes: 0 ok · 1 opencode missing/not a supported v2 · 2 no usable Harness executable · 3 config error
+// Exit codes: 0 ok · 1 opencode missing/not a supported v2 · 2 conflict, invalid override, or no usable Harness · 3 config error
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs"
 import path from "node:path"
 import { applyEdits, findNodeAtLocation, modify, parse, parseTree } from "jsonc-parser"
@@ -23,6 +23,7 @@ import {
   RUNTIME_HARNESS_IDS, TESTED_BASELINES, UNVERIFIED_SURFACE, classifyOpenCodeHostVersion, declaredAcpVersionFor,
   formatMissingHarnessHint, parseVersionReport, verdictOf,
 } from "../src/host-detect-fold.mjs"
+import { HARNESS_DIAGNOSTIC_LABELS, HARNESS_MANAGED_ARTIFACTS, HARNESS_PROVIDER_IDS, HARNESS_UI_DESCRIPTORS } from "../src/harness-descriptors.mjs"
 import { formatDiagnosticsCliOutput, formatEditInvariantFailure } from "../src/core/conflict-diagnostics.mjs"
 import {
   canonicalJson,
@@ -33,7 +34,7 @@ import {
 } from "../src/installer-config-scope.mjs"
 
 const PKG = "hmoc-steward-acp"
-const VERSION = "0.9.0"
+const VERSION = "0.9.1"
 // Canonical plugin registration id (src/delegation/server.ts PLUGIN_ID).
 // Minus-prefixed plugin entries are remove directives matched against this id
 // by the host — they are never install-family specs and are preserved byte-identical.
@@ -45,12 +46,27 @@ const FMT = { formattingOptions: { tabSize: 2, insertSpaces: true } }
 
 const family = familyOfPluginSpec
 
-const USAGE = `Usage: npx ${PKG} [--scope global|project] [--project [dir]] [--spec <spec>] [--check] [--diagnostics [--json]] [--force] [--version]`
+const invokedCmd = (() => {
+  const entry = process.argv[1]
+  if (typeof entry === "string" && entry !== "") {
+    const normalized = entry.replaceAll("\\", "/")
+    if (
+      normalized === "bin/hmoc-steward-acp.mjs" ||
+      (normalized.endsWith("/bin/hmoc-steward-acp.mjs") && !/(?:^|\/)node_modules\//.test(normalized))
+    ) {
+      return "node bin/hmoc-steward-acp.mjs"
+    }
+  }
+  return PKG
+})()
+
+const USAGE = `Usage: ${invokedCmd} [--scope global|project] [--project [dir]] [--spec <spec>] [--check] [--diagnostics [--json]] [--force] [--version]`
 const HELP_LINES = [
   USAGE,
   `  --scope project is the same as --project alone (cwd); --project <dir> selects the directory.`,
+  `  --check prints read-only host/Harness detection and the resolved target config path (does not verify dist/tui.js or sign-in).`,
   `  --diagnostics emits a redacted compatibility report (--json for raw JSON) without modifying config.`,
-  `  The entry is appended after existing plugins (legacy entries upgrade in place); --force wires even if no Harness CLI is detected.`,
+  `  The entry is appended after existing plugins (legacy entries upgrade in place); --force applies only when no Harness CLI is detected.`,
 ]
 
 const fail = (code, lines) => {
@@ -191,21 +207,22 @@ const appendArrayProperty = (text, objectNode, key, rows) => {
 // The managed artifact's registry pin applies only to the installer-selected
 // managed path. An owner-selected Antigravity binary has no version witness.
 // Keep the table in sync with ANTIGRAVITY_REGISTRY.version and TESTED_BASELINES.
-const AGY_ACP_VERSION = DECLARED_ACP_VERSIONS.antigravity
-const isAgyCliCompanion = (resolved) => {
+const isCliCompanionPath = (id, resolved) => {
   if (typeof resolved !== "string") return false
+  const prefix = HARNESS_MANAGED_ARTIFACTS[id]?.cliCompanionPrefix
+  if (typeof prefix !== "string" || prefix === "") return false
   const base = (resolved.split(/[\\/]/).pop() ?? "").toLowerCase()
-  return /^agy(?:$|[.-])/.test(base)
+  const lower = prefix.toLowerCase()
+  return base === lower || base.startsWith(`${lower}.`) || base.startsWith(`${lower}-`)
 }
 const harnessPosture = async (id, resolved, managedSelection = false) => {
   const acpSurface = ACP_VERSION_SURFACES[id] ?? UNVERIFIED_SURFACE
   const surface =
-    id === "antigravity" &&
     !managedSelection &&
     resolved !== undefined &&
     acpSurface.kind === "none" &&
-    isAgyCliCompanion(resolved)
-      ? CLI_VERSION_SURFACES.antigravity ?? acpSurface
+    isCliCompanionPath(id, resolved)
+      ? CLI_VERSION_SURFACES[id] ?? acpSurface
       : acpSurface
   let detected = null
   let detectedDetail
@@ -228,14 +245,17 @@ const harnessPosture = async (id, resolved, managedSelection = false) => {
   }
   const targetDeclared = declaredAcpVersionFor(id, hostCtx.platform, hostCtx.arch, resolved)
   const spec = HARNESS_ACP_RESOLUTION[id]
+  const artifactSpec = HARNESS_MANAGED_ARTIFACTS[id]
   const resolvedBase = typeof resolved === "string" ? (resolved.split(/[\\/]/).pop() ?? "").toLowerCase() : ""
   const linuxArchiveManaged =
-    id === "antigravity" &&
+    artifactSpec !== undefined &&
+    typeof artifactSpec.managedArtifactDir === "string" &&
+    typeof artifactSpec.managedBinaryPrefix === "string" &&
     hostCtx.platform === "linux" &&
     typeof resolved === "string" &&
     targetDeclared !== null &&
-    resolved.replaceAll("\\", "/").includes(`/antigravity-acp/${targetDeclared}/`) &&
-    /^agy_acp_server/.test(resolvedBase)
+    resolved.replaceAll("\\", "/").includes(`/${artifactSpec.managedArtifactDir}/${targetDeclared}/`) &&
+    resolvedBase.startsWith(artifactSpec.managedBinaryPrefix.toLowerCase())
   const versionWitness = (spec?.managedInstall !== true || managedSelection) && !linuxArchiveManaged
   const declared = linuxArchiveManaged ? targetDeclared : (versionWitness ? targetDeclared : null)
   const testedBaseline = linuxArchiveManaged ? null : (versionWitness ? TESTED_BASELINES[id] ?? null : null)
@@ -376,22 +396,23 @@ for (const id of RUNTIME_HARNESS_IDS) {
 }
 const runtimeVariantByHarness = {}
 const runtimeVariantConflicts = []
+const malformedOptionClaims = []
 for (const e of entries) {
   if (e === null || typeof e !== "object" || Array.isArray(e) || typeof e.package !== "string") continue
   if (!thisPluginEntry(e.package)) continue
   const options = e.options
   if (options === undefined) continue
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
-    addClaim(optionClaims, "antigravity", "option options", options)
+    malformedOptionClaims.push({ label: "option options", bin: options })
     continue
   }
   const harnesses = options.harnesses
   if (harnesses !== undefined) {
     if (harnesses === null || typeof harnesses !== "object" || Array.isArray(harnesses)) {
-      addClaim(optionClaims, "antigravity", "option harnesses", harnesses)
+      malformedOptionClaims.push({ label: "option harnesses", bin: harnesses })
     } else {
       for (const id of RUNTIME_HARNESS_IDS) {
-        const keys = new Set([id, ...(HARNESS_ACP_RESOLUTION[id]?.configAliases ?? []), ...(id === "claude-acp" ? ["claude"] : [])])
+        const keys = new Set([id, ...(HARNESS_ACP_RESOLUTION[id]?.configAliases ?? [])])
         for (const key of keys) {
           if (typeof key !== "string" || key === "") continue
           const row = harnesses[key]
@@ -424,7 +445,7 @@ for (const e of entries) {
 // papers over. Valid claims resolve in each harness's declared precedence
 // order (`configured-first` vs `env-first`).
 const resolvedClaim = {}
-const invalidClaims = []
+const invalidClaims = [...malformedOptionClaims]
 for (const id of RUNTIME_HARNESS_IDS) {
   const envFor = envClaims.filter((c) => c.harness === id)
   const optFor = optionClaims.filter((c) => c.harness === id)
@@ -442,13 +463,14 @@ for (const id of RUNTIME_HARNESS_IDS) {
 }
 if (runtimeVariantConflicts.length > 0 && !cli.diagnostics) {
   fail(2, [
-    ...runtimeVariantConflicts.map((id) => `[${PKG}] conflicting runtimeVariant for ${id}: multiple plugin entries disagree; set exactly one of "cli" / "language-server".`),
+    ...runtimeVariantConflicts.map((id) => `[${PKG}] conflicting runtimeVariant for ${id} in ${configPath}: multiple plugin entries disagree; set exactly one of "cli" / "language-server".`),
+    `Resolve the conflicting runtimeVariant entries in ${configPath} — --force cannot bypass a runtimeVariant conflict.`,
   ])
 }
 if (invalidClaims.length && !cli.diagnostics) {
   fail(2, [
     ...invalidClaims.map((c) => `[${PKG}] ${c.label}=${JSON.stringify(c.bin)} is not a regular executable file.`),
-    `Fix the override or remove it — --force cannot bypass an invalid explicit claim.`,
+    `Fix or remove the invalid explicit override (target config: ${configPath}) — --force cannot bypass an invalid explicit claim.`,
   ])
 }
 
@@ -462,17 +484,23 @@ if (invalidClaims.length && !cli.diagnostics) {
 // Only measured per-member managed artifacts can pass runtime verifyManagedSelection.
 // Linux 1.5.2 provides an archive-level digest offer only (no per-member manifest),
 // so it must not be promoted as a launch-ready managedAgy fallback.
-const AGY_BINARY_NAME = { darwin: "agy_acp_server.par", win32: "agy_acp_server.exe" }
-const managedAgy = (() => {
+const resolveManagedHarnessBinary = (id) => {
+  const artifactSpec = HARNESS_MANAGED_ARTIFACTS[id]
+  if (artifactSpec === undefined || typeof artifactSpec.managedArtifactDir !== "string" || artifactSpec.managedBinaryNames === undefined) {
+    return undefined
+  }
   try {
     const targetKey = resolveSupportedTarget(hostCtx.platform, hostCtx.arch)
     const os = platformOfTarget(targetKey)
-    if (os === undefined || AGY_BINARY_NAME[os] === undefined) return undefined
-    const agyVersion = (targetKey !== undefined && DECLARED_ACP_VERSIONS_BY_TARGET.antigravity?.[targetKey]) || AGY_ACP_VERSION
+    if (os === undefined) return undefined
+    const binaryName = artifactSpec.managedBinaryNames[os]
+    if (typeof binaryName !== "string" || binaryName === "") return undefined
+    const version = (targetKey !== undefined && DECLARED_ACP_VERSIONS_BY_TARGET[id]?.[targetKey]) || DECLARED_ACP_VERSIONS[id]
+    if (typeof version !== "string" || version === "") return undefined
     const data = resolveOsDirs(hostCtx).data
     const managedBinaryAt = (pluginId) => {
-      const dir = resolveManagedArtifactDir(data, pluginId, "antigravity-acp", agyVersion, os)
-      return resolveManagedAcpBinaryPath(dir, AGY_BINARY_NAME[os])
+      const dir = resolveManagedArtifactDir(data, pluginId, artifactSpec.managedArtifactDir, version, os)
+      return resolveManagedAcpBinaryPath(dir, binaryName)
     }
     const canonical = managedBinaryAt(PLUGIN_ID)
     if (safeIsExeFile(canonical)) return canonical
@@ -482,7 +510,7 @@ const managedAgy = (() => {
   } catch {
     return undefined
   }
-})()
+}
 // Per-harness acp-binary resolution driven by the fold's declared launch
 // contract — explicit claim (per-harness precedence) → declared PATH commands →
 // declared home fallbacks → managed install fallback. A single harness probe
@@ -519,8 +547,9 @@ for (const id of RUNTIME_HARNESS_IDS) {
       resolvedHarness[id] = expandFallbackCandidates(fallbackSpecs, hostCtx).find((candidate) => safeIsExeFile(candidate))
     }
     if (resolvedHarness[id] === undefined && spec.managedInstall === true) {
-      resolvedHarness[id] = managedAgy
-      managedHarness[id] = managedAgy !== undefined
+      const managedBin = resolveManagedHarnessBinary(id)
+      resolvedHarness[id] = managedBin
+      managedHarness[id] = managedBin !== undefined
     }
   } catch (error) {
     console.error(`[${PKG}] warn: ${id} detection failed (${error instanceof Error ? error.message : String(error)}).`)
@@ -541,6 +570,7 @@ if (cli.diagnostics) {
       {
         package: { name: PKG, version: VERSION },
         host: { platform: hostCtx.platform, arch: hostCtx.arch, target: resolveSupportedTarget(hostCtx.platform, hostCtx.arch) ?? "unsupported", isWsl: isWslEnvironment(hostCtx), nodeVersion: process.versions.node, bunVersion: process.versions.bun ?? null },
+        configPath,
         opencode: {
           resolved: opencode ?? null,
           detected: hostVersionText ?? (reportedVersion.replace(/\s+/g, " ").slice(0, 120) || null),
@@ -554,17 +584,17 @@ if (cli.diagnostics) {
         ...(configError === undefined ? {} : { configError }),
         ...(invalidClaims.length === 0 ? {} : { invalidClaims: invalidClaims.map((c) => `${c.label}=${String(c.bin)}`) }),
       },
-      { homeDir: resolveHome(hostCtx), env: hostCtx.env, platform: hostCtx.platform, json: cli.json },
+      { homeDir: resolveHome(hostCtx), env: hostCtx.env, platform: hostCtx.platform, json: cli.json, harnessLabels: HARNESS_DIAGNOSTIC_LABELS },
     ),
   )
   process.exit(0)
 }
 if (missing.length === RUNTIME_HARNESS_IDS.length && !cli.force) {
   fail(2, [
-    `[${PKG}] no usable Harness executable found:`,
+    `[${PKG}] no usable Harness executable found (target config: ${configPath}):`,
     ...missing.map((m) => `  - ${m}`),
     `The plugin needs at least one Harness. Install a CLI or set a bin override, then re-run.`,
-    `Pass --force to wire the plugin anyway.`,
+    `Only this missing-all-Harnesses condition allows explicit deferred wiring: pass --force to wire ${configPath} before installing a Harness CLI.`,
   ])
 }
 for (const m of missing) console.error(`[${PKG}] warn: no usable ${m}.`)
@@ -572,6 +602,7 @@ for (const m of missing) console.error(`[${PKG}] warn: no usable ${m}.`)
 if (cli.check) {
   const summary = RUNTIME_HARNESS_IDS.map((id) => `${id} ${resolvedHarness[id] ?? "(missing)"}`).join(" · ")
   console.log(`[${PKG}] ok: opencode v${hostVersionText} · ${summary}`)
+  console.log(`[${PKG}] target config: ${configPath} (scope=${projectScope ? "project" : "global"})`)
   // Detection fold (REQ-SETUP-35/36): the same posture fields the journey
   // reports, composed over the shared spawn and plist primitives — no
   // second version-probe path.
@@ -624,11 +655,18 @@ for (const p of plans) {
   const editPath = p.kind === "add-object" ? ["plugins", p.i, "package"] : ["plugins", p.i]
   cur = applyEdits(cur, modify(cur, editPath, spec, FMT))
 }
-const failEditInvariant = () =>
-  fail(3, formatEditInvariantFailure({
+const failEditInvariant = () => {
+  const scopeFlag = projectScope
+    ? cli.projectDir !== undefined && cli.projectDir !== ""
+      ? ` --project ${JSON.stringify(cli.projectDir)}`
+      : " --project"
+    : ""
+  return fail(3, formatEditInvariantFailure({
     packageName: PKG, configPath, platform: hostCtx.platform, arch: hostCtx.arch,
     isWsl: isWslEnvironment(hostCtx), opencodeVersion: hostVersionText ?? undefined, homeDir: resolveHome(hostCtx),
+    diagnosticsCommand: `${invokedCmd} --diagnostics${scopeFlag}`,
   }))
+}
 if (dropped.size) {
   const treeErrors = []
   const tree = parseTree(cur, treeErrors, { allowTrailingComma: true })
@@ -795,6 +833,41 @@ if (cur === text) {
 }
 
 console.log(`[${PKG}] next: activate with the "Reload configuration" action (location.reload) or \`opencode reload\` — the same host operation, no service restart for config writes (unwatched local dependencies may still need one).`)
-console.log(
-  `[${PKG}] auth if prompted: devin (\`devin auth login\`), antigravity (\`agy\` / OpenCode /connect), claude-acp (\`claude auth login\`), cursor (\`grok login\` / \`cursor-agent login\`), github-copilot-acp (\`copilot login\`).`,
-)
+const formatSignInCommands = (id, label) => {
+  const parts = label.split(" / ").map((part) => `\`${part}\``)
+  if (HARNESS_UI_DESCRIPTORS[id]?.defaultAuthKind === "oauth-personal") {
+    parts.push("`/connect`")
+  }
+  return parts.join(" / ")
+}
+const providerLabelFor = (id) => (Object.hasOwn(HARNESS_PROVIDER_IDS, id) ? HARNESS_PROVIDER_IDS[id] : id)
+const authSummary = RUNTIME_HARNESS_IDS
+  .map((id) => {
+    const signIn = HARNESS_ACP_RESOLUTION[id]?.signInLabel
+    const label = providerLabelFor(id)
+    return signIn ? `${label} (${formatSignInCommands(id, signIn)})` : label
+  })
+  .join(", ")
+console.log(`[${PKG}] auth if prompted: ${authSummary}.`)
+const runnerFallbacks = RUNTIME_HARNESS_IDS.flatMap((id) => {
+  const spec = HARNESS_ACP_RESOLUTION[id]
+  if (!Array.isArray(spec?.fallbackCommands) || !spec.fallbackCommands.includes("npx")) return []
+  const activeVariant = runtimeVariantByHarness[id] ?? spec.defaultRuntimeVariant
+  const isVariant =
+    activeVariant === "language-server" &&
+    typeof spec.variantInstallPackage === "string" &&
+    spec.variantInstallPackage !== ""
+  const pkg = isVariant ? spec.variantInstallPackage : typeof spec.installPackage === "string" ? spec.installPackage : undefined
+  if (pkg === undefined) return []
+  const ver = isVariant
+    ? typeof spec.variantInstallVersion === "string" && spec.variantInstallVersion !== ""
+      ? spec.variantInstallVersion
+      : undefined
+    : DECLARED_ACP_VERSIONS[id]
+  const pinned = ver ? `${pkg}@${ver}` : pkg
+  const sub = Array.isArray(spec.acpSubcommand) && spec.acpSubcommand.length > 0 ? ` ${spec.acpSubcommand.join(" ")}` : ""
+  return [`${providerLabelFor(id)} (\`npx -y ${pinned}${sub}\`)`]
+})
+if (runnerFallbacks.length > 0) {
+  console.log(`[${PKG}] pinned runner fallback (on-demand only, never auto-downloaded at startup): ${runnerFallbacks.join(", ")}.`)
+}

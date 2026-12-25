@@ -1278,7 +1278,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           harnessId: "antigravity",
           accountDir: acctDir,
           oauthBinaryKind: kind,
-          runningAgyBinaryKind: "agy-cli",
+          runningBinaryVariant: "agy-cli",
           platform: "darwin",
         })
         expect(res).toEqual({
@@ -1294,7 +1294,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
           harnessId: "antigravity",
           accountDir: acctDir,
           oauthBinaryKind: kind,
-          runningAgyBinaryKind: "agy-par",
+          runningBinaryVariant: "agy-par",
           platform: "darwin",
         })
         expect(res).toEqual({
@@ -1308,7 +1308,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         harnessId: "antigravity",
         accountDir: acctDir,
         oauthBinaryKind: "agy-cli",
-        runningAgyBinaryKind: "agy-par",
+        runningBinaryVariant: "agy-par",
         runningBinaryLabel: "/opt/agy_acp_server.par",
         accountLabel: "Work Google",
         platform: "darwin",
@@ -1326,7 +1326,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         harnessId: "antigravity",
         accountDir: acctDir,
         oauthBinaryKind: "agy-par",
-        runningAgyBinaryKind: "agy-cli",
+        runningBinaryVariant: "agy-cli",
         runningBinaryLabel: "/usr/local/bin/agy",
         accountLabel: "Legacy Par",
         platform: "darwin",

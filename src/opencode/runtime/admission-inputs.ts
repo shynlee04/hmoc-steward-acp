@@ -7,9 +7,11 @@ import { type readConsumedStamp, planSeed, planDelivery, readBridgeResults } fro
 import type { SwitchVerdict } from "../native-switch"
 import type { NativeSessionParentage } from "../../core/permission-policy"
 import { operatorInstructionsSection } from "../../operator-instructions"
-import type { NativeCreationPolicy, SessionBinding, SessionBindingRead } from "../provider-types"
+import type { NativeCreationPolicy, SessionBinding } from "../provider-types"
+import type { TurnAuthorityHandle } from "./admission-authority"
 import type { TrajectorySwitchCause } from "./admission-switch"
-import { switchedOutKeyFor, readSessionBindingDocument } from "./binding-format"
+import { switchedOutKeyFor } from "./binding-format"
+import { preserveBindingCopy } from "./binding-storage"
 import { isBridgeEnabled } from "./bridge-grants"
 import { bridgePendingFor } from "./bridge-turn"
 import { CreationAdmissionRefusal } from "./creation-settings"
@@ -86,12 +88,12 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   readonly release: () => void
   readonly childSessionID: string
   readonly signal: AbortSignal
-  readonly recoveryNote: string | undefined
   readonly switchVerdict: SwitchVerdict
   readonly wireModel: string | undefined
   readonly activeAuthAccountId?: string
+  readonly authority?: TurnAuthorityHandle
 }) => {
-  const { bound, switchCause, foreignResume, stampRead, call, key, release, childSessionID, signal, recoveryNote, switchVerdict, wireModel } = input
+  const { bound, switchCause, foreignResume, stampRead, call, key, release, childSessionID, signal, switchVerdict, wireModel, authority } = input
   const ownedBound = bound !== undefined && isOwnedTrajectoryBinding(bound) ? bound : undefined
   const freshTrajectory = bound === undefined || switchCause !== undefined || foreignResume
   const escapeSlashCommands = runtime.options.profile.dialect.escapeSlashCommands === true
@@ -159,24 +161,18 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   if (plan.baselineDiverged === true) {
     journal(runtime, { event: "role-baseline-diverged", session: childSessionID, stampedBaseline: stampRead.stamp.role.system })
   }
-  // The switch note below claims the prior trajectory is preserved. Make
-  // that true before the note or any foreign effect exists: copy the
-  // exact canonical row to the switched-out keyspace now, and refuse the
-  // switch by name when the copy cannot be guaranteed. This eager copy
-  // also covers the later promotion write, which skips a row this driver
-  // already preserved.
   if ((switchCause === "harness" || switchCause === "account-switch" || switchCause === "tainted-session") && bound !== undefined) {
     const preserveKey = switchedOutKeyFor(childSessionID, bound.harness, bound.foreignSessionID)
-    let previous: SessionBindingRead
     try {
-      previous = readSessionBindingDocument(await interruptible(runtime.options.storage.get(key), signal))
-      if (previous.kind !== "ok") {
-        throw new Error(`the replaced row is ${previous.kind}`)
-      }
-      // A row already preserved at this exact trajectory key is immutable
-      // history — retain it verbatim rather than overwrite it.
-      const existing = await interruptible(runtime.options.storage.get(preserveKey), signal)
-      if (existing === undefined) await interruptible(runtime.options.storage.set(preserveKey, previous.record), signal)
+      await interruptible(
+        preserveBindingCopy(runtime, {
+          sourceKey: key,
+          preserveKey,
+          requireOkSource: true,
+          ...(authority === undefined ? {} : { checkAuthority: authority.owns, turnKey: authority.key }),
+        }),
+        signal,
+      )
     } catch (error) {
       release()
       const detail = error instanceof Error ? error.message : String(error)
@@ -206,10 +202,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
     : switchCause === "account-switch" && bound !== undefined
       ? `[switched] account ${ownedBound?.accountId ?? "default"} -> ${input.activeAuthAccountId ?? "default"}; new trajectory started, prior trajectory preserved`
       : undefined
-  const driverNotes = [
-    ...(recoveryNote === undefined ? [] : [recoveryNote]),
-    ...(switchNote === undefined ? [] : [switchNote]),
-  ]
+  const driverNotes = switchNote === undefined ? [] : [switchNote]
   // MH-63: a deliberate `#variant` resolving to the bound trajectory's
   // current state acknowledges its actual resolution — the requested
   // variant, the resolved outcome and the evidence — rather than

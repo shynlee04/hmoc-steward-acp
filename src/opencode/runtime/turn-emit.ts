@@ -6,7 +6,10 @@ import type { ForeignSubagentTracker } from "../native-subagent-children"
 import type { TurnSideEffects } from "./quota-failover"
 import { shouldHoldEmptySubagentSpawnAck } from "./foreign-subagents"
 import { journal } from "./journal"
+import { accountKeyOf } from "./runtime-account-maps"
+import { resolveHintOwnerScope } from "./session-events"
 import type { ProviderRuntime } from "./state"
+import { ownerScopeForChild, ownerScopeForRoot, toolKey, type OwnerScope } from "../tool-owner"
 import type { TurnStreamState } from "./turn-settlement"
 import type { Turn } from "./turn-stream"
 import type { createUsageBoundTracker } from "./turn-stream-usage"
@@ -43,6 +46,19 @@ export type TurnUpdateEmit = (update: SessionUpdate, meta: UpdateMeta, projectio
 export const createTurnUpdateEmitter = (input: TurnUpdateEmitterInput): TurnUpdateEmit => {
   const { runtime, turn, sideEffects, streamState, observations, foreignSubagents, usageTracker } = input
   const parentToolCalls = new Set<string>()
+  const observationOwnerScope = (meta: UpdateMeta): OwnerScope => {
+    const current = input.activeTurn()
+    const accountId = current.sent.accountId
+    const foreignId = current.sent.foreignSessionID
+    if (meta.subagentParent === undefined) return ownerScopeForRoot(accountKeyOf(accountId), foreignId)
+    const resolved = resolveHintOwnerScope(runtime, {
+      routedSessionId: foreignId,
+      subRoute: undefined,
+      agentId: meta.subagentParent,
+      accountId,
+    })
+    return resolved ?? ownerScopeForChild(accountKeyOf(accountId), foreignId, `unresolved:${meta.subagentParent}`, meta.subagentParent)
+  }
   return (update, meta, projection) => {
     if (input.attemptSettled()) return
     const projectedText = projection?.parts.find((part) => part.kind === "text")?.text
@@ -129,17 +145,22 @@ export const createTurnUpdateEmitter = (input: TurnUpdateEmitterInput): TurnUpda
     const observation = foreignToolUpdate(toolUpdate, meta)
     if (observation !== undefined) {
       turn.retry.observeAcceptance()
-      if (!parentToolCalls.has(observation.toolCallId) && foreignSubagents?.observeTool(observation) === true) {
+      const ownerScope = observationOwnerScope(meta)
+      const scopedKey = toolKey(ownerScope, observation.toolCallId)
+      if (!parentToolCalls.has(scopedKey) && foreignSubagents?.observeTool(observation, ownerScope) === true) {
         sideEffects.subagentEvents += 1
         return
       }
       sideEffects.toolCalls += 1
-      const effect = observations.observe(observation, shouldHoldEmptySubagentSpawnAck(runtime, foreignSubagents, observation, meta))
+      const effect = observations.observe(observation, shouldHoldEmptySubagentSpawnAck(runtime, foreignSubagents, observation, meta), ownerScope)
       foreignSubagents?.observe(observation, meta)
       if (effect.kind === "accepted") {
+        if (ownerScope.childId === null && ownerScope.launchId === "root" && observation.event === "call") {
+          parentToolCalls.add(scopedKey)
+        }
         input.closeBlocks()
         for (const part of effect.parts) {
-          if (part.type === "tool-call") parentToolCalls.add(observation.toolCallId)
+          if (part.type === "tool-call") parentToolCalls.add(scopedKey)
           input.enqueue(part)
         }
       }

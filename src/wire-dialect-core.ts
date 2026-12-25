@@ -22,9 +22,17 @@ export const asBoolean = (value: unknown): boolean | undefined => (typeof value 
 
 export type AcpAuthStatusState = "authenticated" | "unauthenticated" | "not_required" | "unknown"
 
+export interface AcpAuthStatusAccount {
+  readonly id?: string
+  readonly email?: string
+  readonly name?: string
+  readonly authenticated?: boolean
+}
+
 export interface AcpAuthStatusObservation {
   readonly state: AcpAuthStatusState
   readonly source: string
+  readonly accounts?: readonly AcpAuthStatusAccount[]
 }
 
 export interface ModelContextLimit {
@@ -53,12 +61,6 @@ export interface SubagentCompleted {
   readonly summary?: string
 }
 
-// usage_update `_meta.responseDimensions` serializes each metric as
-// {uid, group_title, kind:{Metric:{label,value:string}|CumulativeMetric:{label,
-// value:number,prefix,tail,plural_tail}}} — the Rust enum spelling. The
-// turn_stats notification carries the same data in the TypeScript spelling
-// ({label, kind:{type:"metric"|"cumulativeMetric",...}}); both normalize here
-// so nothing downstream sees either wire shape.
 export interface UsageDimension {
   readonly uid?: string
   readonly group?: string
@@ -69,7 +71,6 @@ export interface UsageDimension {
   readonly pluralTail?: string
 }
 
-// Every vendor `_meta` fact consumers may read, parsed once at the boundary.
 export interface TokenUsage {
   readonly inputTokens?: number
   readonly outputTokens?: number
@@ -160,43 +161,11 @@ export interface OutputLine {
   readonly sessionId?: string
 }
 
-export interface CopilotSessionEvent {
-  readonly eventType: string
-  readonly sessionId?: string
-  readonly agentId?: string
-  readonly agentName?: string
-  readonly agentType?: string
-  readonly agentDescription?: string
-  readonly executionMode?: string
-  readonly model?: string
-  readonly cancelled?: boolean
-  readonly parentAgentId?: string
-  readonly delta?: string
-  readonly toolCallId?: string
-  readonly toolName?: string
-  readonly mcpServerName?: string
-  readonly mcpToolName?: string
-  readonly summary?: string
-  readonly summaryContent?: string
-  readonly error?: string
-  readonly success?: boolean
-  readonly outcome?: string
-}
-
-// Typed extension observations — what used to reach consumers as raw vendor
-// method names. Consumers switch on `type`; an unrecognized method is
-// dropped at the client, never forwarded as a name to match on.
 export type WireObservation =
   | { readonly type: "turnStats"; readonly stats: TurnStats }
   | { readonly type: "agentStopped"; readonly stop: AgentStopped }
   | { readonly type: "output"; readonly line: OutputLine }
-  | { readonly type: "copilotEvent"; readonly event: CopilotSessionEvent }
 
-// What a dialect makes of `error.data`: the raw kind is kept for provenance
-// only — consumers read the refined class, never the vendor string.
-// `contextOverflowTokens` is the neutral typed fact a dialect decodes from
-// a vendor-specific context-overflow payload; a dialect without a mapping
-// reports it absent, never guessed.
 export interface ErrorRefinement {
   readonly contextOverflowTokens?: number
   readonly rawKind?: string
@@ -204,10 +173,6 @@ export interface ErrorRefinement {
   readonly lockHolderPid?: number
   readonly retryable?: boolean
   readonly failureClass?: FailureClass
-  // A dialect that can positively identify a load failure as a missing
-  // conversation — rather than an account/store mismatch — declares it here.
-  // Only the dialect owning the code sets it; absent everywhere else, so the
-  // generic `-32002` store-mismatch shortcut keeps its other-harness meaning.
   readonly loadFailure?: "not-found"
 }
 
@@ -263,6 +228,13 @@ export interface WireDialect {
   readonly sessionModelContextLimits?: (result: Readonly<Record<string, unknown>>) => readonly ModelContextLimit[] | undefined
   readonly notification?: (method: string, params: unknown) => WireObservation | undefined
   readonly authStatusAliases?: readonly string[]
+  readonly decodeAuthStatus?: (method: string, params: unknown) => AcpAuthStatusObservation | undefined
+  readonly detectAssistantAuthFailure?: (input: {
+    readonly assistantText: string
+    readonly stopReason: string | undefined
+    readonly hasToolCalls: boolean
+    readonly hasReasoning: boolean
+  }) => string | undefined
   readonly errorData?: (data: Readonly<Record<string, unknown>>) => ErrorRefinement
   // Dialect-owned full RPC error classification when quota or vendor errors arrive
   // in `error.message` without `error.data` (or across both `message` and `data`).
@@ -275,45 +247,20 @@ export interface WireDialect {
   readonly permissionOptionMeta?: (meta: Readonly<Record<string, unknown>>) => PermissionOptionWireMeta | undefined
   readonly toolFacts?: (call: ForeignToolCall) => ForeignToolFacts
   readonly parseToolCall?: (call: ForeignToolCall) => ForeignToolCallParseResult
-  // Vendor tool-name → canonical role / subagent card projection hooks so
-  // OpenCode observation and subagent formatters stay free of vendor spellings.
   readonly toolRole?: (name: string) => ForeignToolRole | undefined
   readonly subagentCardOperands?: (name: string) => "full" | "background-only" | "description-only" | undefined
-  // NBR-10 (REQ-NBR-21): the vendor's pinned outside-workspace denial
-  // phrases — the only place they may be named. Returns the matched marker,
-  // or undefined when the text carries no witnessed denial phrase. A
-  // dialect without a probed denial surface omits the hook entirely.
   readonly denialText?: (text: string) => string | undefined
-  // Dialect-owned optional ACP `initialize.clientCapabilities` extensions
-  // (merged only when the host caller opts into subagent/extension capabilities).
   readonly clientCapabilities?: () => {
     readonly subagents?: Readonly<Record<string, unknown>>
     readonly meta?: Readonly<Record<string, unknown>>
   }
-  // Cursor emits bare `kind: "edit"` tool calls without name/diff on initial
-  // stream frames; defer synthetic observation until a diff or terminal frame lands.
   readonly deferNamelessEditObservation?: boolean
-  // Dialects backed by harnesses (such as Antigravity 1.5+) that accept HTTP MCP
-  // servers on session/new / load / resume without advertising mcpCapabilities.http.
   readonly acceptsUnadvertisedHttpMcp?: boolean
   readonly escapeSlashCommands?: boolean
-  // Dialect-owned encoding of a canonical system prompt into session `_meta`.
   readonly sessionSystemPromptMeta?: (systemPrompt: string) => WireJsonObject
-  // Dialect-owned encoding of attached MCP server names into session `_meta`
-  // (for harnesses that lazy-load client MCP tools unless marked eager).
   readonly sessionMcpMeta?: (mcpServers: readonly { readonly name: string }[]) => WireJsonObject | undefined
-  // True when the harness persists a cancelled prompt into foreign session
-  // history even when cancellation lands before the first token or side effect.
   readonly persistsPreTokenCancelledPrompt?: boolean
 }
-
-// ── Foreign tool facts (MH-14, REQ-NDEL-14/15) ──────────────────────────
-// The typed operand read of one reported foreign tool call, decoded from the
-// vendor `rawInput`/`rawOutput` spellings at this boundary. Every field is
-// optional — absent means the wire never reported it, never guessed and
-// never an empty-string stand-in. The caller consumes these to build native
-// tool inputs and generic heading targets; the raw records stay verbatim
-// provenance on the observation snapshot, never relabeled as facts.
 
 export type ForeignToolRole =
   | "read"
@@ -342,6 +289,7 @@ export interface ForeignToolCall {
   readonly rawOutput?: unknown
   readonly locations?: unknown
   readonly diffs?: unknown
+  readonly content?: unknown
 }
 
 // Inclusive reported line bounds decoded to the host read input's
@@ -921,17 +869,49 @@ const STANDARD_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
   task: "subagent",
 }
 
+const decodeAuthStatusAccounts = (raw: unknown): readonly AcpAuthStatusAccount[] | undefined => {
+  if (!Array.isArray(raw)) return undefined
+  const accounts: AcpAuthStatusAccount[] = []
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const trimmed = item.trim()
+      if (trimmed !== "") accounts.push({ id: trimmed })
+      continue
+    }
+    const rec = asRecord(item)
+    if (rec === undefined) continue
+    const id = asString(rec.id)?.trim() || undefined
+    const email = asString(rec.email)?.trim() || undefined
+    const name = asString(rec.name)?.trim() || undefined
+    const authenticated = asBoolean(rec.authenticated)
+    if (id === undefined && email === undefined && name === undefined) continue
+    accounts.push({
+      ...(id === undefined ? {} : { id }),
+      ...(email === undefined ? {} : { email }),
+      ...(name === undefined ? {} : { name }),
+      ...(authenticated === undefined ? {} : { authenticated }),
+    })
+  }
+  return accounts.length > 0 ? accounts : undefined
+}
+
 export const decodeAuthStatusNotification = (
   method: string,
   params: unknown,
-  dialect?: Pick<WireDialect, "authStatusAliases">,
+  dialect?: Pick<WireDialect, "authStatusAliases" | "decodeAuthStatus">,
 ): AcpAuthStatusObservation | undefined => {
-  if (method !== "auth/status_update" && !dialect?.authStatusAliases?.includes(method)) return undefined
-  const state = asString(asRecord(params)?.state)?.trim()
+  if (method !== "auth/status_update") {
+    if (dialect?.decodeAuthStatus !== undefined) return dialect.decodeAuthStatus(method, params)
+    if (!dialect?.authStatusAliases?.includes(method)) return undefined
+  }
+  const rec = asRecord(params)
+  const state = asString(rec?.state)?.trim()
   if (!state) return undefined
+  const accounts = decodeAuthStatusAccounts(rec?.accounts)
   return {
     state: state === "authenticated" || state === "unauthenticated" || state === "not_required" ? state : "unknown",
     source: method,
+    ...(accounts === undefined ? {} : { accounts }),
   }
 }
 
@@ -962,9 +942,8 @@ export const decodeModelContextLimits = (
   return limits.length > 0 ? limits : undefined
 }
 
-// The standard dialect: a harness whose wire carries no vendor keys. Its
-// `toolFacts` decodes the shared standard spellings — the canonical read is
-// dialect-owned even when a vendor adds no spellings of its own.
+export const CAPACITY_FAILURE_REMEDY = "model tier busy; retry shortly or choose another model"
+
 export const standardDialect: WireDialect = {
   id: "standard",
   displayName: "ACP",

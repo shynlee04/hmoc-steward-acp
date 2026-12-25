@@ -326,7 +326,26 @@ export const registerImportGraphTests = (harness: ImportGraphTestHarness): void 
     )
     expect(scan.residualModules.length).toBeLessThanOrEqual(MAX_RESIDUAL_CYCLIC_MODULES)
     expect(scan.componentSizes.every((size) => size <= MAX_RESIDUAL_CYCLIC_MODULES)).toBe(true)
+    expect(scan.cyclicEdgeKeys.length).toBeLessThanOrEqual(30)
+    expect(scan.cyclicEdgeKeys).not.toContain("src/opencode/runtime/admission-abort.ts -> src/opencode/runtime/lifecycle.ts")
     for (const rel of scan.residualModules) expect(existsSync(join(root, rel))).toBe(true)
+
+    // Plan 16 Gate #5: ACP-V2-71's four new runtime helpers must stay completely
+    // outside the 11-module SCC with zero executable imports into any SCC member.
+    const sccSet = new Set(scan.residualModules)
+    const acp71Helpers = [
+      "src/opencode/runtime/cancel-deadline.ts",
+      "src/opencode/runtime/binding-write-queue.ts",
+      "src/opencode/runtime/admission-authority.ts",
+      "src/opencode/runtime/turn-finalizer.ts",
+    ] as const
+    const liveEdges = executableLocalEdges(root, productionFiles(root))
+    for (const helper of acp71Helpers) {
+      expect(existsSync(join(root, helper)), `expected ${helper}`).toBe(true)
+      expect(sccSet.has(helper), `${helper} must stay outside the residual SCC`).toBe(false)
+      const sccDeps = liveEdges.filter((edge) => edge.from === helper && sccSet.has(edge.to))
+      expect(sccDeps, `${helper} must have zero executable imports from SCC modules`).toEqual([])
+    }
 
     const syntheticPin = identityPin(["a -> b", "b -> a"])
     const addedPin = identityPin(["a -> b", "b -> a", "c -> c"])
@@ -361,23 +380,23 @@ export const registerImportGraphTests = (harness: ImportGraphTestHarness): void 
     })
 
     const metaComputedDir = copiedTree()
-    injectCode(metaComputedDir, "src/acp.ts", 'const metaPath = "./delegation/server"; import.meta.require(metaPath)')
-    injectCode(metaComputedDir, "src/acp.ts", 'const bracketPath = "./delegation/server"; import.meta["require"](bracketPath)')
-    injectCode(metaComputedDir, "src/acp.ts", 'import.meta.require("./delegation/server")')
+    injectCode(metaComputedDir, "src/acp-types.ts", 'const metaPath = "./delegation/server"; import.meta.require(metaPath)')
+    injectCode(metaComputedDir, "src/acp-types.ts", 'const bracketPath = "./delegation/server"; import.meta["require"](bracketPath)')
+    injectCode(metaComputedDir, "src/acp-types.ts", 'import.meta.require("./delegation/server")')
     const metaTree = scanTree(metaComputedDir)
     expect(metaTree).toContainEqual({
       kind: "dynamic-specifier",
-      file: "src/acp.ts",
+      file: "src/acp-types.ts",
       spec: "metaPath",
     })
     expect(metaTree).toContainEqual({
       kind: "dynamic-specifier",
-      file: "src/acp.ts",
+      file: "src/acp-types.ts",
       spec: "bracketPath",
     })
     expect(metaTree).toContainEqual({
       kind: "foundation-to-feature",
-      file: "src/acp.ts",
+      file: "src/acp-types.ts",
       spec: "./delegation/server",
       target: "src/delegation/server.ts",
     })
@@ -387,6 +406,13 @@ export const registerImportGraphTests = (harness: ImportGraphTestHarness): void 
     expect(scanRuntimeCycles(insideDir, productionFiles(insideDir)).violations).toContainEqual({
       kind: "new-cyclic-edge",
       edge: "src/opencode/runtime/permission-outcomes.ts -> src/opencode/runtime/lifecycle.ts",
+    })
+
+    const removedEdgeDir = copiedTree()
+    injectCode(removedEdgeDir, "src/opencode/runtime/admission-abort.ts", 'import { steerSettleDeadlineMs as readdedDeadline } from "./lifecycle"\nvoid readdedDeadline')
+    expect(scanRuntimeCycles(removedEdgeDir, productionFiles(removedEdgeDir)).violations).toContainEqual({
+      kind: "new-cyclic-edge",
+      edge: "src/opencode/runtime/admission-abort.ts -> src/opencode/runtime/lifecycle.ts",
     })
 
     const formsDir = copiedTree()

@@ -40,6 +40,8 @@ import type { HarnessProfile } from "../src/harness-profile"
 import { claudeAcpProfile, devinProfile } from "../src/harness-profile"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { claudeFixtureProfile, cursorFixtureProfile } from "./support/profile"
+import { createBundleQualificationVerifier } from "../src/core/qualification-receipt"
+import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { FAKE_BIN } from "./support/engine"
 import { DEVIN_WIRE } from "./support/dialect-fixtures"
 import { simulatedNativeIds } from "./support/native-inputs"
@@ -2422,23 +2424,65 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
   const countWireMethod = (logPath: string, direction: "in" | "out", method: string): number =>
     readWireFrames(logPath).filter((f) => f.direction === direction && f.msg?.method === method).length
 
-  const evidenceForFakeBin = (
-    profile: HarnessProfile = devinProfile,
-    binPath = FAKE_BIN,
-    overrides: Partial<EngineFsTakeoverEvidence> = {},
-  ): EngineFsTakeoverEvidence => {
-    const canonical = realPathOf(binPath)
+  const trustedQualificationForFakeBin = (
+    profile: HarnessProfile,
+    cwd: string,
+    rules: readonly NativePermissionRule[],
+    options: {
+      readonly binPath?: string
+      readonly authEpoch?: number
+      readonly extraAuthEpochs?: readonly number[]
+      readonly independentChannels?: readonly string[]
+      readonly actions?: readonly (readonly ["read" | "edit" | "external_directory", "deny" | "ask"])[]
+    } = {},
+  ) => {
+    const canonical = realPathOf(options.binPath ?? FAKE_BIN)
+    const identity = readArtifactIdentity(canonical, [])
+    const version = profile.id === "antigravity" ? "0.0.0-agy" : "0.0.0-fake"
+    const argv = profile.launch.argv(canonical, canonical, process.platform)
+    const actions = options.actions ?? [
+      ["read", "ask"],
+      ["read", "deny"],
+      ["edit", "ask"],
+      ["edit", "deny"],
+      ["external_directory", "ask"],
+      ["external_directory", "deny"],
+    ]
+    const epochs = [options.authEpoch ?? 0, ...(options.extraAuthEpochs ?? [])]
+    const first = buildSyntheticTrustedQualification({
+      harnessId: profile.id,
+      dialectId: profile.dialect.id,
+      version,
+      executableSha256: identity.sha256,
+      resolvedBin: canonical,
+      argv,
+      cwd,
+      effectiveMode: profile.delegatedMode,
+      rules,
+      ...(options.independentChannels === undefined ? {} : { independentChannels: options.independentChannels }),
+      actions,
+      authEpoch: epochs[0] ?? 0,
+    })
+    if (epochs.length === 1) return first
+    const allReceipts = epochs.flatMap((epoch) =>
+      buildSyntheticTrustedQualification({
+        harnessId: profile.id,
+        dialectId: profile.dialect.id,
+        version,
+        executableSha256: identity.sha256,
+        resolvedBin: canonical,
+        argv,
+        cwd,
+        effectiveMode: profile.delegatedMode,
+        rules,
+        ...(options.independentChannels === undefined ? {} : { independentChannels: options.independentChannels }),
+        actions,
+        authEpoch: epoch,
+      }).receipts,
+    )
     return {
-      harness: profile.id,
-      acpBinary: {
-        path: canonical,
-        version: null,
-        identity: readArtifactIdentity(canonical, []),
-      },
-      readTextFile: true,
-      writeTextFile: true,
-      evidence: `verified client fs/* takeover for ${profile.id} fake binary`,
-      ...overrides,
+      ...first,
+      verifier: createBundleQualificationVerifier(profile.id, allReceipts),
     }
   }
 
@@ -2618,7 +2662,13 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
 
     const asserts: NativeFsAssertInput[] = []
     const store = memoryStore()
-    const evidence = evidenceForFakeBin(antigravityProfile)
+    const scopedFsRules: readonly NativePermissionRule[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "read", resource: "*.env", effect: "ask" },
+      { action: "edit", resource: "*", effect: "ask" },
+      { action: "external_directory", resource: "*", effect: "ask" },
+    ]
+    const trustedFs = trustedQualificationForFakeBin(antigravityProfile, dir, scopedFsRules, { independentChannels: ["asking-mode"] })
 
     const driver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
@@ -2627,19 +2677,15 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       storage: store,
       spawnEngine: spawnProfileEngine(antigravityProfile, FAKE_BIN, env),
       prepareEngine: prepareProfileEngine(antigravityProfile, FAKE_BIN, env),
-      fsTakeoverEvidence: evidence,
+      qualificationVerifier: trustedFs.verifier,
+      qualificationEnv: trustedFs.qualificationEnv,
       assertPermission: async (input: NativeFsAssertInput) => {
         asserts.push(input)
       },
       roleScope: async (): Promise<NativeRoleScope> => ({
         kind: "resolved",
         agent: "scoped-fs-agent",
-        rules: [
-          { action: "*", resource: "*", effect: "allow" },
-          { action: "read", resource: "*.env", effect: "ask" },
-          { action: "edit", resource: "*", effect: "ask" },
-          { action: "external_directory", resource: "*", effect: "ask" },
-        ],
+        rules: scopedFsRules,
       }),
     })
     drivers.push(driver)
@@ -2713,6 +2759,11 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     // Negative control: a role that also restricts `shell` is still refused
     // before any foreign session creation or prompt even when client-fs is evidenced.
     const shellLog = join(dir, "shell-refused.ndjson")
+    const shellRules: readonly NativePermissionRule[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "shell", resource: "*", effect: "ask" },
+    ]
+    const trustedShell = trustedQualificationForFakeBin(antigravityProfile, dir, shellRules)
     const shellDriver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
       profile: antigravityProfile,
@@ -2720,15 +2771,13 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       storage: memoryStore(),
       spawnEngine: spawnProfileEngine(antigravityProfile, FAKE_BIN, { ...env, FAKE_ACP_LOG: shellLog }),
       prepareEngine: prepareProfileEngine(antigravityProfile, FAKE_BIN, { ...env, FAKE_ACP_LOG: shellLog }),
-      fsTakeoverEvidence: evidence,
+      qualificationVerifier: trustedShell.verifier,
+      qualificationEnv: trustedShell.qualificationEnv,
       assertPermission: async () => {},
       roleScope: async (): Promise<NativeRoleScope> => ({
         kind: "resolved",
         agent: "shell-restricted",
-        rules: [
-          { action: "*", resource: "*", effect: "allow" },
-          { action: "shell", resource: "*", effect: "ask" },
-        ],
+        rules: shellRules,
       }),
     })
     drivers.push(shellDriver)
@@ -2763,6 +2812,13 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
 
     const asserts: NativeFsAssertInput[] = []
     let blockCanonicalExternal = true
+    const symlinkRules: readonly NativePermissionRule[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "read", resource: "*", effect: "ask" },
+      { action: "edit", resource: "*", effect: "ask" },
+      { action: "external_directory", resource: "*", effect: "ask" },
+    ]
+    const trustedSymlink = trustedQualificationForFakeBin(antigravityProfile, dir, symlinkRules, { independentChannels: ["asking-mode"] })
     const driver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
       profile: antigravityProfile,
@@ -2770,7 +2826,8 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       storage: memoryStore(),
       spawnEngine: spawnProfileEngine(antigravityProfile, FAKE_BIN, env),
       prepareEngine: prepareProfileEngine(antigravityProfile, FAKE_BIN, env),
-      fsTakeoverEvidence: evidenceForFakeBin(antigravityProfile),
+      qualificationVerifier: trustedSymlink.verifier,
+      qualificationEnv: trustedSymlink.qualificationEnv,
       assertPermission: async (input: NativeFsAssertInput) => {
         asserts.push(input)
         if (blockCanonicalExternal && input.action === "external_directory") {
@@ -2786,12 +2843,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       roleScope: async (): Promise<NativeRoleScope> => ({
         kind: "resolved",
         agent: "symlink-agent",
-        rules: [
-          { action: "*", resource: "*", effect: "allow" },
-          { action: "read", resource: "*", effect: "ask" },
-          { action: "edit", resource: "*", effect: "ask" },
-          { action: "external_directory", resource: "*", effect: "ask" },
-        ],
+        rules: symlinkRules,
       }),
     })
     drivers.push(driver)
@@ -2881,6 +2933,11 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
     const declineFile = join(dir, "decline-me.txt")
     writeFileSync(allowedFile, "allowed-after-feedback")
 
+    const feedbackRules: readonly NativePermissionRule[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "edit", resource: "*", effect: "ask" },
+    ]
+    const trustedFeedback = trustedQualificationForFakeBin(antigravityProfile, dir, feedbackRules, { independentChannels: ["asking-mode"] })
     const driver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
       profile: antigravityProfile,
@@ -2888,7 +2945,8 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       storage: memoryStore(),
       spawnEngine: spawnProfileEngine(antigravityProfile, FAKE_BIN, env),
       prepareEngine: prepareProfileEngine(antigravityProfile, FAKE_BIN, env),
-      fsTakeoverEvidence: evidenceForFakeBin(antigravityProfile),
+      qualificationVerifier: trustedFeedback.verifier,
+      qualificationEnv: trustedFeedback.qualificationEnv,
       assertPermission: async (input: NativeFsAssertInput) => {
         if (input.resources[0] === "forbidden.txt") {
           const err = new Error("User feedback: do not write forbidden.txt, read allowed.txt instead") as Error & {
@@ -2908,10 +2966,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       roleScope: async (): Promise<NativeRoleScope> => ({
         kind: "resolved",
         agent: "feedback-agent",
-        rules: [
-          { action: "*", resource: "*", effect: "allow" },
-          { action: "edit", resource: "*", effect: "ask" },
-        ],
+        rules: feedbackRules,
       }),
     })
     drivers.push(driver)
@@ -2987,6 +3042,8 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
 
     const asserts: NativeFsAssertInput[] = []
     let holdGate: (() => Promise<void>) | undefined
+    const ownerRules: readonly NativePermissionRule[] = [{ action: "*", resource: "*", effect: "allow" }]
+    const trustedOwner = trustedQualificationForFakeBin(devinProfile, dir, ownerRules)
     const driver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
       profile: devinProfile,
@@ -2994,7 +3051,8 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       storage: memoryStore(),
       spawnEngine: spawnProfileEngine(devinProfile, FAKE_BIN, env),
       prepareEngine: prepareProfileEngine(devinProfile, FAKE_BIN, env),
-      fsTakeoverEvidence: evidenceForFakeBin(devinProfile),
+      qualificationVerifier: trustedOwner.verifier,
+      qualificationEnv: trustedOwner.qualificationEnv,
       assertPermission: async (input: NativeFsAssertInput) => {
         asserts.push(input)
         if (holdGate !== undefined) await holdGate()
@@ -3002,7 +3060,7 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       roleScope: async (): Promise<NativeRoleScope> => ({
         kind: "resolved",
         agent: "owner-agent",
-        rules: [{ action: "*", resource: "*", effect: "allow" }],
+        rules: ownerRules,
       }),
     })
     drivers.push(driver)
@@ -3095,6 +3153,15 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       rules: [{ action: "*", resource: "*", effect: "allow" }],
     }
 
+    const scopedReadRules: readonly NativePermissionRule[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "read", resource: "*", effect: "ask" },
+    ]
+    const trustedEvidenced = trustedQualificationForFakeBin(antigravityProfile, dir, scopedReadRules, {
+      binPath: evidencedBin,
+      authEpoch: 0,
+      extraAuthEpochs: [2],
+    })
     const driver = createNativeDelegationDriver({
       sessionParentage: verifiedChildParentage(),
       profile: antigravityProfile,
@@ -3102,8 +3169,9 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
       storage: store,
       spawnEngine: spawnProfileEngine(antigravityProfile, () => ({ optionBin: activeBin }), env),
       prepareEngine: prepareProfileEngine(antigravityProfile, () => ({ optionBin: activeBin }), env),
-      // Evidence matches ONLY `evidencedBin`, NOT `unevidencedBin`.
-      fsTakeoverEvidence: evidenceForFakeBin(antigravityProfile, evidencedBin),
+      // Trusted receipt matches ONLY `evidencedBin`, NOT `unevidencedBin`.
+      qualificationVerifier: trustedEvidenced.verifier,
+      qualificationEnv: trustedEvidenced.qualificationEnv,
       assertPermission: async () => {},
       roleScope: async (): Promise<NativeRoleScope> => currentRole,
     })
@@ -3213,7 +3281,8 @@ describe("NBR-08: Client fs takeover and PermissionDomain.assert host ask mediat
           },
         }
       },
-      fsTakeoverEvidence: evidenceForFakeBin(antigravityProfile, evidencedBin),
+      qualificationVerifier: trustedEvidenced.verifier,
+      qualificationEnv: trustedEvidenced.qualificationEnv,
       assertPermission: async () => {},
       roleScope: async ({ agentID }): Promise<NativeRoleScope> =>
         agentID === "build"

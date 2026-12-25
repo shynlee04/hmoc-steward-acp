@@ -14,11 +14,19 @@ import {
   type HeldSubagentOutcome, type SubagentLaunchMetadata, type SubagentTerminal,
 } from "./native-subagent-format"
 
+import type { NativeLiveTurn } from "./native-fs"
+import type { ChildRouteLifetime } from "./provider-types"
+import { childRouteLifetimeFor, heldChildDetached, withChildDetachedLive, type ChildRouteDetachIdentity } from "./runtime/child-route-lifetime"
+import { ownerScopeForChild } from "./tool-owner"
+
 export interface ForeignSubagentChildSessionRegistration {
   readonly parentForeignSessionId: string
   readonly parentNativeSessionId: string
   readonly childSessionID: string
   readonly agentId: string
+  readonly launchId?: string
+  readonly routeLifetime?: ChildRouteLifetime
+  readonly resolveFsLiveTurn?: () => NativeLiveTurn | undefined
   readonly bootstrapReady: Promise<boolean>
   readonly abortController: AbortController
 }
@@ -28,6 +36,8 @@ export type ForeignSubagentTrackerDeps = Omit<BaseForeignSubagentTrackerDeps, "o
     subagentSessionId: string,
     registration: ForeignSubagentChildSessionRegistration,
   ) => void
+  readonly onChildRouteDetachRequest?: (identity: ChildRouteDetachIdentity) => void | boolean | Promise<boolean | void>
+  readonly isChildDetachedAndLive?: (subagentSessionId: string) => boolean
 }
 
 export {
@@ -51,6 +61,7 @@ export const createForeignSubagentTracker = (
   const seenProgress = new Map<string, Set<string>>()
   const childTools = new Map<string, ChildTool>()
   const journaledOrphans = new Set<string>()
+  const requestedDetach = new WeakSet<TrackedSubagent>()
   const childControls = new WeakMap<
     TrackedSubagent,
     {
@@ -90,6 +101,19 @@ export const createForeignSubagentTracker = (
 
   const ensure = (t: TrackedSubagent): void => run(t, () => ensureForeignSubagentChildSession(bootstrapCtx, t))
 
+  const requestChildRouteDetach = (t: TrackedSubagent): void => {
+    const subagentSessionId = t.subagentSessionId
+    const req = deps.onChildRouteDetachRequest
+    if (req === undefined || subagentSessionId === undefined || !(t.background || t.paused === true) || (t.lifecycle !== "running" && t.lifecycle !== "launch-acknowledged") || requestedDetach.has(t)) return
+    requestedDetach.add(t)
+    const clearIfLive = (ok: unknown): void => {
+      if (ok === false && releasing === undefined && (t.lifecycle === "running" || t.lifecycle === "launch-acknowledged")) requestedDetach.delete(t)
+    }
+    const res = req({ subagentSessionId, parentForeignSessionId: foreignSessionID, parentNativeSessionId: owner, childSessionID: t.childID, agentId: t.agentId ?? subagentSessionId, launchBaseId: t.toolCallId })
+    if (res instanceof Promise) void res.then(clearIfLive, () => clearIfLive(false))
+    else clearIfLive(res)
+  }
+
   const settleChild = (t: TrackedSubagent, state: SubagentTerminal, summary: string): void => {
     t.openTools.clear()
     t.paused = false
@@ -115,11 +139,8 @@ export const createForeignSubagentTracker = (
   const heldOutcome = (sourceToolCallId: string, cancelled: boolean, atTurnEnd = true): HeldSubagentOutcome | undefined => {
     const group = sourceChildren.get(sourceToolCallId)
     if (group === undefined || group.size === 0) return undefined
-    return summarizeHeldDetachedOutcome([...group], {
-      hasPendingLaunch: detachedWatcher?.hasPending(sourceToolCallId) === true,
-      atTurnEnd,
-      cancelled,
-    })
+    const views = [...group].map((t) => withChildDetachedLive(t, deps.isChildDetachedAndLive))
+    return summarizeHeldDetachedOutcome(views, { hasPendingLaunch: detachedWatcher?.hasPending(sourceToolCallId) === true, atTurnEnd, cancelled })
   }
 
   let routing: SubagentRouting
@@ -167,13 +188,19 @@ export const createForeignSubagentTracker = (
 
   routing = createSubagentRouting({
     tracked, pendingCorrelated, agentCalls, seenProgress, childTools, journaledOrphans, log,
+    ownerScopeFor: ({ child, agentId, toolCallId }) => {
+      const resolvedAgent = agentId ?? child?.agentId ?? child?.subagentSessionId ?? child?.toolCallId
+      if (resolvedAgent === undefined) return undefined
+      const launchId = child?.toolCallId ?? toolCallId
+      return deps.resolveChildOwnerScope?.({ agentId: resolvedAgent, launchId, toolCallId })
+        ?? ownerScopeForChild(deps.accountScope ?? "default", foreignSessionID, launchId, resolvedAgent)
+    },
     isReleasing: () => releasing !== undefined,
     spawnTracked,
     settleChild,
     heldOutcome,
     emitHeld: (sourceToolCallId, outcome) => heldSink?.(sourceToolCallId, outcome),
   })
-
   const ensureDetachedWatcher = (): DetachedSubagentWatcherPort | undefined => {
     if (deps.detachedChildWatcher === undefined) return undefined
     const pollMs = deps.detachedChildPollMs
@@ -204,10 +231,8 @@ export const createForeignSubagentTracker = (
     return detachedWatcher
   }
 
-  const journalIdMismatch = (toolCallId: string, reason: string, detail?: Record<string, unknown>): void => {
+  const journalIdMismatch = (toolCallId: string, reason: string, detail?: Record<string, unknown>): void =>
     log("foreign-subagent-id-mismatch", { toolCallId, reason, ...(detail ?? {}) })
-  }
-
   const observeLifecycle = (observation: ForeignToolUpdate, meta: UpdateMeta, scope: "active" | "idle"): void => {
     if (releasing !== undefined) return
     const resolvedId = resolveWireSubagentChildId(deps.profile, observation, meta)
@@ -297,7 +322,10 @@ export const createForeignSubagentTracker = (
       if (t.agentId !== undefined && !agentCalls.has(t.agentId)) agentCalls.set(t.agentId, t.toolCallId)
     }
     const state = subagentTerminalState(observation, meta)
-    if (state === undefined) return
+    if (state === undefined) {
+      requestChildRouteDetach(t)
+      return
+    }
     if (state === "completed" && (t.background || meta.subagentAsync === true) && meta.subagentCompleted === undefined) {
       if (t.lifecycle !== "running") return
       t.lifecycle = "launch-acknowledged"
@@ -305,15 +333,15 @@ export const createForeignSubagentTracker = (
       deps.onChildBackgrounded?.(t.childID)
       const text = subagentResultText(deps.profile, observation, meta)
       if (text !== "") t.replay.pushText(text, "text", "block")
+      requestChildRouteDetach(t)
       return
     }
     routing.finalizeTracked(t, state, subagentResultText(deps.profile, observation, meta))
   }
 
   const observe = (observation: ForeignToolUpdate, meta: UpdateMeta): void => observeLifecycle(observation, meta, "active")
-
   const observeLifecycleEvent = (meta: UpdateMeta, options?: ForeignSubagentLifecycleOptions): void => {
-    if (releasing !== undefined) return
+    if (releasing !== undefined || meta.subagentIdConflict === true) return
     const started = meta.subagentStarted
     const completed = meta.subagentCompleted
     const agentId = started?.agentId ?? completed?.agentId ?? meta.subagentId ?? meta.subagentSessionId
@@ -366,28 +394,37 @@ export const createForeignSubagentTracker = (
       t.replay.markBackground()
       deps.onChildBackgrounded?.(t.childID)
     }
+    if (launch.title !== undefined) t.title = launch.title
+    if (launch.task !== undefined) t.task = launch.task
+    if (launch.extraMetadata !== undefined) t.extraMetadata = { ...(t.extraMetadata ?? {}), ...launch.extraMetadata }
     if (agentId !== undefined) {
       t.agentId ??= agentId
       agentCalls.set(agentId, t.toolCallId)
     }
+    if (meta.subagentPaused === true) t.paused = true
     if (meta.subagentSessionId !== undefined) {
+      const alreadyRegistered = t.subagentSessionId === meta.subagentSessionId
       t.subagentSessionId = meta.subagentSessionId
       agentCalls.set(meta.subagentSessionId, t.toolCallId)
       const control = childControls.get(t)
-      if (control !== undefined) {
+      if (!alreadyRegistered && control !== undefined) {
+        const registeredAgent = agentId ?? meta.subagentSessionId
+        const resolveLive = deps.resolveChildLiveTurn
         deps.onRegisterChildSession?.(meta.subagentSessionId, {
-          parentForeignSessionId: foreignSessionID,
-          parentNativeSessionId: owner,
-          childSessionID: t.childID,
-          agentId: agentId ?? meta.subagentSessionId,
-          bootstrapReady: control.bootstrapReady,
-          abortController: control.abortController,
+          parentForeignSessionId: foreignSessionID, parentNativeSessionId: owner, childSessionID: t.childID,
+          agentId: registeredAgent, launchId: t.toolCallId,
+          routeLifetime: childRouteLifetimeFor({ background: t.background, paused: t.paused === true }),
+          ...(resolveLive === undefined ? {} : {
+            resolveFsLiveTurn: () => resolveLive({
+              childSessionID: t.childID, agentId: registeredAgent, launchId: t.toolCallId, signal: control.abortController.signal,
+            }),
+          }),
+          bootstrapReady: control.bootstrapReady, abortController: control.abortController,
         })
       }
     }
-    if (meta.subagentPaused === true) t.paused = true
+    requestChildRouteDetach(t)
   }
-
   const flush = (opts?: { readonly cancelled?: boolean }): void => {
     if (releasing !== undefined) return
     pendingCorrelated.clear()
@@ -396,11 +433,12 @@ export const createForeignSubagentTracker = (
     const cancelled = opts?.cancelled === true
     for (const t of tracked.values()) {
       if (t.lifecycle === "terminal") { t.turnEnded = true; continue }
-      if (t.lifecycle !== "running" || t.background || t.paused === true) continue
+      if (t.lifecycle !== "running") continue
+      const detached = cancelled ? heldChildDetached(t, deps.isChildDetachedAndLive) : (t.background || t.paused === true)
+      if (detached) continue
       routing.finalizeTracked(t, cancelled ? "cancelled" : "error", "", { lifecycle: "foreground-ended" })
     }
   }
-
   const hasActiveOrPendingDetached = (): boolean =>
     pendingDetachedIds.size > 0 ||
     [...tracked.values()].some((t) => t.lifecycle === "running" || t.lifecycle === "launch-acknowledged")
@@ -411,7 +449,6 @@ export const createForeignSubagentTracker = (
     if (opts?.poll !== false && detachedWatcher !== undefined && releasing === undefined && hasActiveOrPendingDetached()) await detachedWatcher.pollNow()
     await Promise.all([...tracked.values()].map((t) => t.queue))
   }
-
   const release = (): Promise<void> => {
     if (releasing !== undefined) return releasing
     detachedWatcher?.stop()
@@ -445,7 +482,7 @@ export const createForeignSubagentTracker = (
     )
 
   return {
-    observe, observeTool: (observation) => routing.routeChildToolUpdate(observation, "active"), observeLifecycleEvent,
+    observe, observeTool: (observation, ownerScope) => routing.routeChildToolUpdate(observation, "active", ownerScope), observeLifecycleEvent,
     idleUpdate: (update, meta) => {
       routing.handleIdleSubagentUpdate(update, meta, {
         observeLifecycleEvent: (eventMeta) => observeLifecycleEvent(eventMeta),

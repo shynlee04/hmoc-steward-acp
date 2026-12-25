@@ -1,7 +1,14 @@
-import { narrowChildSessionPermissions, type NativePermissionRule, type NativeRoleScope } from "../../core/permission-policy"
+import type { NativePermissionRule } from "../../core/permission-policy"
 import { isNonUserPermissionReplyOrigin } from "../host-permission"
+import type { NativeLiveTurn } from "../native-fs"
 import type { ForeignSubagentChildSessionRegistration } from "../native-subagent-children"
-import type { HostPermissionReply } from "../provider-types"
+import type { ChildRouteLifetime, HostPermissionReply } from "../provider-types"
+import {
+  awaitChildBootstrapReady,
+  childRouteIdentityMatches,
+  resolveVerifiedSubagentScope,
+  type ChildRouteDetachIdentity,
+} from "./child-route-lifetime"
 import { journal } from "./journal"
 import { settleIdle } from "./lifecycle"
 import { driverCloseDetail, turnCancelledDetail } from "./permission-outcomes"
@@ -9,6 +16,8 @@ import { settleRequest } from "./permission-requests"
 import { readFreshRoleScope } from "./permissions-fs"
 import { AccountPartitionedMap, accountKeyOf, foreignAttachmentKey, mapDelete, mapGet, mapSet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
+
+export { resolveVerifiedSubagentScope }
 
 const MAX_SUBAGENT_GRACE_WAITERS = 64
 const DEFAULT_SUBAGENT_GRACE_MS = 1_500
@@ -18,6 +27,14 @@ export interface SubagentPermissionRoute extends ForeignSubagentChildSessionRegi
   readonly subagentSessionId: string
   readonly accountId?: string
   readonly scoped?: boolean
+}
+
+export interface LiveChildFsRoute {
+  readonly foreignSessionId: string
+  readonly parentForeignSessionId: string
+  readonly accountId?: string
+  readonly scoped?: boolean
+  readonly liveTurn: NativeLiveTurn
 }
 
 interface SubagentTargetBase {
@@ -30,13 +47,7 @@ interface SubagentTargetBase {
 }
 
 export type ResolvedPermissionTarget =
-  | {
-    readonly kind: "direct"
-    readonly foreignSessionID: string
-    readonly targetSessionID: string
-    readonly parentForeignSessionId: string
-    readonly parentNativeSessionId: string
-  }
+  | { readonly kind: "direct"; readonly foreignSessionID: string; readonly targetSessionID: string; readonly parentForeignSessionId: string; readonly parentNativeSessionId: string }
   | ({ readonly kind: "subagent" } & SubagentTargetBase)
   | ({ readonly kind: "subagent-fallback" } & SubagentTargetBase)
   | { readonly kind: "orphan" }
@@ -49,168 +60,32 @@ type GraceOutcome =
   | { readonly kind: "timeout" }
   | { readonly kind: "cancelled"; readonly reason: "driver-close" | "turn-cancelled" }
 
-interface GraceWaiter {
-  readonly resolve: (outcome: GraceOutcome) => void
-  readonly timer: ReturnType<typeof setTimeout>
-}
+interface GraceWaiter { readonly resolve: (outcome: GraceOutcome) => void; readonly timer: ReturnType<typeof setTimeout> }
 
 export interface PermissionRouter {
-  readonly registerChildSession: (
-    subagentSessionId: string,
-    registration: ForeignSubagentChildSessionRegistration,
-    accountId?: string,
-    scoped?: boolean,
-  ) => void
-  readonly unregisterChildSession: (
-    subagentSessionId: string,
-    parentForeignSessionId?: string,
-    accountId?: string,
-    scoped?: boolean,
-  ) => void
+  readonly registerChildSession: (subagentSessionId: string, registration: ForeignSubagentChildSessionRegistration, accountId?: string, scoped?: boolean) => void
+  readonly unregisterChildSession: (subagentSessionId: string, parentForeignSessionId?: string, accountId?: string, scoped?: boolean) => void
   readonly abortParentSubagents: (parentForeignSessionId: string, accountId?: string, scoped?: boolean) => void
   readonly abortByNativeSession: (sessionID: string) => void
   readonly resolveTarget: (requestSessionId: string, accountId?: string, scoped?: boolean) => Promise<ResolvedPermissionTarget>
   readonly isRouteActive: (subagentSessionId: string, accountId?: string, scoped?: boolean) => boolean
+  readonly childRouteFor: (subagentSessionId: string, accountId?: string, scoped?: boolean) => SubagentPermissionRoute | undefined
+  readonly promoteChildRouteToDetached: (identity: ChildRouteDetachIdentity, accountId?: string, scoped?: boolean) => boolean
+  readonly resolveChildEffectScope: (
+    subagentSessionId: string,
+    accountId?: string,
+    scoped?: boolean,
+  ) => Promise<{ readonly kind: "ok"; readonly rules: readonly NativePermissionRule[] } | { readonly kind: "unknown"; readonly reason: string }>
+  readonly routeLifetimeOf: (subagentSessionId: string, accountId?: string, scoped?: boolean) => ChildRouteLifetime | undefined
+  readonly resolveChildFsTurnByForeign: (subagentSessionId: string, accountId?: string, scoped?: boolean) => NativeLiveTurn | undefined
+  readonly resolveChildFsRouteByNative: (nativeSessionId: string) => LiveChildFsRoute | undefined
   readonly hasPending: () => boolean
   readonly disposeAll: () => void
 }
 
-const awaitBootstrapReady = async (
-  route: SubagentPermissionRoute,
-  waitMs: number,
-  isClosing: () => boolean,
-): Promise<{ readonly settled: "ready" | "fallback" } | { readonly settled: "cancelled"; readonly reason: "driver-close" | "turn-cancelled" }> => {
-  const signal = route.abortController.signal
-  if (isClosing()) return { settled: "cancelled", reason: "driver-close" }
-  if (signal.aborted) return { settled: "cancelled", reason: "turn-cancelled" }
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let onAbort: (() => void) | undefined
-  try {
-    const outcome = await new Promise<
-      { readonly kind: "done"; readonly ready: boolean } |
-      { readonly kind: "aborted" }
-    >((resolve) => {
-      onAbort = () => resolve({ kind: "aborted" })
-      signal.addEventListener("abort", onAbort, { once: true })
-      timer = setTimeout(() => resolve({ kind: "done", ready: false }), waitMs)
-      void route.bootstrapReady.then(
-        (ready) => resolve({ kind: "done", ready }),
-        () => resolve({ kind: "done", ready: false }),
-      )
-    })
-    if (outcome.kind === "aborted" || isClosing() || signal.aborted) {
-      return { settled: "cancelled", reason: isClosing() ? "driver-close" : "turn-cancelled" }
-    }
-    return { settled: outcome.ready ? "ready" : "fallback" }
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-    if (onAbort !== undefined) signal.removeEventListener("abort", onAbort)
-  }
-}
-
-const readRequiredFallbackScope = async (
-  roleScope: NonNullable<ProviderRuntime["options"]["roleScope"]>,
-  sessionID: string,
-  agentID: string,
-  roleLabel: "parent" | "child",
-): Promise<
-  | { readonly kind: "ok"; readonly rules: readonly NativePermissionRule[] }
-  | { readonly kind: "unknown"; readonly agentID: string; readonly reason: string }
-> => {
-  const scope = await readFreshRoleScope(roleScope, { sessionID, agentID })
-  if (scope.kind === "resolved") return { kind: "ok", rules: scope.rules }
-  return {
-    kind: "unknown",
-    agentID,
-    reason: scope.kind === "unknown"
-      ? scope.reason
-      : `${roleLabel} OpenCode agent "${agentID}" is unestablished for subagent fallback`,
-  }
-}
-
-export const resolveVerifiedSubagentScope = async (
-  runtime: ProviderRuntime,
-  target: SubagentPermissionTarget,
-): Promise<
-  | { readonly kind: "ok"; readonly agentID: string; readonly scope: NativeRoleScope }
-  | { readonly kind: "unknown"; readonly agentID?: string; readonly reason: string }
-> => {
-  const rawParentActing = runtime.actingAgents.get(target.parentNativeSessionId)?.trim()
-  const parentActing = rawParentActing !== undefined && rawParentActing !== "" ? rawParentActing : undefined
-  const rawInternal = runtime.options.profile.internalAgent.trim()
-  const internalAgent = rawInternal !== "" ? rawInternal : undefined
-  if (target.kind === "subagent-fallback") {
-    if (parentActing === undefined) {
-      return { kind: "unknown", reason: "no acting OpenCode agent is staged for subagent session" }
-    }
-    if (internalAgent === undefined || runtime.options.roleScope === undefined) {
-      return {
-        kind: "unknown",
-        ...(internalAgent === undefined ? {} : { agentID: internalAgent }),
-        reason: "no verified child authority is available for subagent fallback",
-      }
-    }
-    const parentScope = await readRequiredFallbackScope(runtime.options.roleScope, target.parentNativeSessionId, parentActing, "parent")
-    if (parentScope.kind === "unknown") return parentScope
-    const childScope = await readRequiredFallbackScope(runtime.options.roleScope, target.route.childSessionID, internalAgent, "child")
-    if (childScope.kind === "unknown") return childScope
-    const narrowedTail = narrowChildSessionPermissions({
-      parentHasAgent: true,
-      parentRules: parentScope.rules,
-      childHasAgent: true,
-      childAgentRules: childScope.rules,
-    })
-    const effectiveRules: readonly NativePermissionRule[] = [
-      ...childScope.rules,
-      ...narrowedTail.map((rule) => ({ ...rule, provenance: "session" as const })),
-    ]
-    return {
-      kind: "ok",
-      agentID: internalAgent,
-      scope: { kind: "resolved", agent: internalAgent, rules: effectiveRules, complete: false },
-    }
-  }
-  if (runtime.options.roleScope === undefined) {
-    const verified = internalAgent ?? parentActing
-    return verified !== undefined
-      ? { kind: "ok", agentID: verified, scope: { kind: "unestablished" } }
-      : { kind: "unknown", reason: "no acting OpenCode agent is staged for subagent session" }
-  }
-  const candidates: string[] = []
-  if (internalAgent !== undefined) candidates.push(internalAgent)
-  if (parentActing !== undefined && !candidates.includes(parentActing)) {
-    candidates.push(parentActing)
-  }
-  if (candidates.length === 0) {
-    return { kind: "unknown", reason: "no acting OpenCode agent is staged for subagent session" }
-  }
-  let parentUnestablished = false
-  for (const agentID of candidates) {
-    const scope = await readFreshRoleScope(runtime.options.roleScope, {
-      sessionID: target.targetSessionID,
-      agentID,
-    })
-    if (scope.kind === "resolved") {
-      return { kind: "ok", agentID, scope }
-    }
-    if (scope.kind === "unknown") {
-      return { kind: "unknown", agentID, reason: scope.reason }
-    }
-    if (agentID === parentActing) parentUnestablished = true
-  }
-  if (parentUnestablished && parentActing !== undefined) {
-    return { kind: "ok", agentID: parentActing, scope: { kind: "unestablished" } }
-  }
-  const lastAgent = candidates.at(-1)
-  return {
-    kind: "unknown",
-    ...(lastAgent === undefined ? {} : { agentID: lastAgent }),
-    reason: "no verified OpenCode agent resolved for subagent ask",
-  }
-}
-
 export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRouter => {
   const routes = new AccountPartitionedMap<SubagentPermissionRoute>()
+  const routeLaunchSeq = new Map<string, number>()
   const graceWaiters = new Map<string, Set<GraceWaiter>>()
   const activeSubagentAsks = new Set<symbol>()
   let totalGraceWaiters = 0
@@ -218,6 +93,18 @@ export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRout
   let disposed = false
   const graceKey = (sessionId: string, accountId?: string, scoped = accountId !== undefined): string =>
     scoped ? foreignAttachmentKey(accountKeyOf(accountId), sessionId) : sessionId
+
+  const liveFsTurnForRoute = (route: SubagentPermissionRoute): NativeLiveTurn | undefined => {
+    if (disposed || runtime.closeStarted || route.abortController.signal.aborted) return undefined
+    if (runtime.deletedSessions.has(route.childSessionID) || runtime.deletedSessions.has(route.parentNativeSessionId)) return undefined
+    if (route.resolveFsLiveTurn !== undefined) {
+      const childTurn = route.resolveFsLiveTurn()
+      return childTurn !== undefined && !childTurn.signal?.aborted && !runtime.deletedSessions.has(childTurn.nativeSessionID) ? childTurn : undefined
+    }
+    if (route.routeLifetime === "independent-detached") return undefined
+    const parentTurn = mapGet(runtime.activeForeignTurns, route.parentForeignSessionId, route.accountId, route.scoped)
+    return parentTurn !== undefined && !parentTurn.signal?.aborted && !runtime.deletedSessions.has(parentTurn.nativeSessionID) ? parentTurn : undefined
+  }
 
   const trackActiveSubagentAsk = (): (() => void) => {
     const token = Symbol("subagent-ask")
@@ -264,116 +151,98 @@ export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRout
   }
 
   const waitForGrace = (sessionId: string, graceMs: number): Promise<GraceOutcome> => {
-    if (disposed || runtime.closeStarted) {
-      return Promise.resolve({ kind: "cancelled", reason: "driver-close" })
-    }
+    if (disposed || runtime.closeStarted) return Promise.resolve({ kind: "cancelled", reason: "driver-close" })
     if (totalGraceWaiters >= MAX_SUBAGENT_GRACE_WAITERS) {
-      journal(runtime, {
-        event: "subagent-grace-cap-exceeded",
-        foreignSession: sessionId,
-        limit: MAX_SUBAGENT_GRACE_WAITERS,
-      })
+      journal(runtime, { event: "subagent-grace-cap-exceeded", foreignSession: sessionId, limit: MAX_SUBAGENT_GRACE_WAITERS })
       return Promise.resolve({ kind: "timeout" })
     }
     return new Promise<GraceOutcome>((resolve) => {
       let waiter!: GraceWaiter
       const timer = setTimeout(() => {
-        if (removeGraceWaiter(sessionId, waiter)) {
-          resolve({ kind: "timeout" })
-          settleIdle(runtime)
-        }
+        if (removeGraceWaiter(sessionId, waiter)) { resolve({ kind: "timeout" }); settleIdle(runtime) }
       }, graceMs)
       waiter = { resolve, timer }
       let set = graceWaiters.get(sessionId)
-      if (set === undefined) {
-        set = new Set()
-        graceWaiters.set(sessionId, set)
-      }
+      if (set === undefined) graceWaiters.set(sessionId, set = new Set())
       set.add(waiter)
       totalGraceWaiters += 1
     })
   }
 
+  const abortMatchingRoutes = (
+    match: (entryKey: string | undefined, route: SubagentPermissionRoute) => boolean,
+    abortMessage: string,
+    reason: "driver-close" | "turn-cancelled",
+  ): void => {
+    for (const [entryKey, subId, route] of routes.scopedEntries()) {
+      if (!match(entryKey, route)) continue
+      mapDelete(routes, subId, entryKey, entryKey !== undefined)
+      mapDelete(runtime.subagentSessionToParent, subId, entryKey, entryKey !== undefined)
+      if (!route.abortController.signal.aborted) route.abortController.abort(new Error(abortMessage))
+      cancelPendingForSubagent(route, reason)
+      settleGraceFor(graceKey(subId, entryKey, entryKey !== undefined), { kind: "cancelled", reason })
+    }
+    settleIdle(runtime)
+  }
+
   const canWaitForSubagentGrace = (): boolean =>
-    runtime.options.foreignChildren !== undefined ||
-    runtime.subagentsByForeign.size > 0 ||
-    runtime.options.subagentAskGraceMs !== undefined
+    runtime.options.foreignChildren !== undefined || runtime.subagentsByForeign.size > 0 || runtime.options.subagentAskGraceMs !== undefined
 
   return {
     registerChildSession: (subagentSessionId, registration, accountId, scoped = accountId !== undefined) => {
       if (disposed || runtime.closeStarted) {
-        if (!registration.abortController.signal.aborted) {
-          registration.abortController.abort(new Error("native delegation owner is closing"))
-        }
+        if (!registration.abortController.signal.aborted) registration.abortController.abort(new Error("native delegation owner is closing"))
         return
       }
+      const seqBase = registration.launchId ?? registration.agentId
+      const seqKey = JSON.stringify([accountKeyOf(accountId), registration.parentForeignSessionId, seqBase])
+      const seen = (routeLaunchSeq.get(seqKey) ?? 0) + 1
+      routeLaunchSeq.set(seqKey, seen)
+      const launchId = seen === 1 ? seqBase : `${seqBase}#${seen}`
       const route: SubagentPermissionRoute = {
-        subagentSessionId,
-        ...registration,
+        subagentSessionId, ...registration, launchId,
         ...(accountId === undefined ? {} : { accountId }),
         ...(scoped ? { scoped: true } : {}),
       }
       mapSet(routes, subagentSessionId, route, accountId, scoped)
-      mapSet(
-        runtime.subagentSessionToParent,
-        subagentSessionId,
-        { parentForeignSessionId: registration.parentForeignSessionId, agentId: registration.agentId },
-        accountId,
-        scoped,
-      )
+      mapSet(runtime.subagentSessionToParent, subagentSessionId, { parentForeignSessionId: registration.parentForeignSessionId, agentId: registration.agentId, launchId }, accountId, scoped)
       settleGraceFor(graceKey(subagentSessionId, accountId, scoped), { kind: "route", route })
     },
 
     unregisterChildSession: (subagentSessionId, parentForeignSessionId, accountId, scoped = accountId !== undefined) => {
       const route = mapGet(routes, subagentSessionId, accountId, scoped)
-      if (route !== undefined && parentForeignSessionId !== undefined && route.parentForeignSessionId !== parentForeignSessionId) {
-        return
-      }
+      if (route !== undefined && parentForeignSessionId !== undefined && route.parentForeignSessionId !== parentForeignSessionId) return
+      const reason = runtime.closeStarted ? "driver-close" : "turn-cancelled"
       if (route !== undefined) {
         mapDelete(routes, subagentSessionId, accountId, scoped)
-        if (!route.abortController.signal.aborted) {
-          route.abortController.abort(new Error("foreign subagent session ended"))
-        }
-        cancelPendingForSubagent(route, runtime.closeStarted ? "driver-close" : "turn-cancelled")
+        if (!route.abortController.signal.aborted) route.abortController.abort(new Error("foreign subagent session ended"))
+        cancelPendingForSubagent(route, reason)
       }
-      if (
-        parentForeignSessionId === undefined ||
-        mapGet(runtime.subagentSessionToParent, subagentSessionId, accountId, scoped)?.parentForeignSessionId === parentForeignSessionId
-      ) {
+      if (parentForeignSessionId === undefined || mapGet(runtime.subagentSessionToParent, subagentSessionId, accountId, scoped)?.parentForeignSessionId === parentForeignSessionId) {
         mapDelete(runtime.subagentSessionToParent, subagentSessionId, accountId, scoped)
       }
-      settleGraceFor(graceKey(subagentSessionId, accountId, scoped), { kind: "cancelled", reason: runtime.closeStarted ? "driver-close" : "turn-cancelled" })
+      settleGraceFor(graceKey(subagentSessionId, accountId, scoped), { kind: "cancelled", reason })
       settleIdle(runtime)
     },
 
     abortParentSubagents: (parentForeignSessionId, accountId, scoped = accountId !== undefined) => {
       const targetKey = scoped ? accountKeyOf(accountId) : undefined
-      for (const [entryKey, subId, route] of routes.scopedEntries()) {
-        if (route.parentForeignSessionId !== parentForeignSessionId) continue
-        if (scoped && entryKey !== undefined && entryKey !== targetKey) continue
-        mapDelete(routes, subId, entryKey, entryKey !== undefined)
-        mapDelete(runtime.subagentSessionToParent, subId, entryKey, entryKey !== undefined)
-        if (!route.abortController.signal.aborted) {
-          route.abortController.abort(new Error("parent foreign turn aborted"))
-        }
-        cancelPendingForSubagent(route, runtime.closeStarted ? "driver-close" : "turn-cancelled")
-        settleGraceFor(graceKey(subId, entryKey, entryKey !== undefined), { kind: "cancelled", reason: runtime.closeStarted ? "driver-close" : "turn-cancelled" })
-      }
-      settleIdle(runtime)
+      abortMatchingRoutes(
+        (entryKey, route) =>
+          route.parentForeignSessionId === parentForeignSessionId &&
+          route.routeLifetime !== "independent-detached" &&
+          (!scoped || entryKey === undefined || entryKey === targetKey),
+        "parent foreign turn aborted",
+        runtime.closeStarted ? "driver-close" : "turn-cancelled",
+      )
     },
 
     abortByNativeSession: (sessionID) => {
-      for (const [entryKey, subId, route] of routes.scopedEntries()) {
-        if (route.parentNativeSessionId !== sessionID && route.childSessionID !== sessionID) continue
-        mapDelete(routes, subId, entryKey, entryKey !== undefined)
-        mapDelete(runtime.subagentSessionToParent, subId, entryKey, entryKey !== undefined)
-        if (!route.abortController.signal.aborted) {
-          route.abortController.abort(new Error("session forgotten"))
-        }
-        cancelPendingForSubagent(route, "turn-cancelled")
-        settleGraceFor(graceKey(subId, entryKey, entryKey !== undefined), { kind: "cancelled", reason: "turn-cancelled" })
-      }
-      settleIdle(runtime)
+      abortMatchingRoutes(
+        (_entryKey, route) => route.parentNativeSessionId === sessionID || route.childSessionID === sessionID,
+        "session forgotten",
+        "turn-cancelled",
+      )
     },
 
     resolveTarget: async (requestSessionId, accountId, scoped = accountId !== undefined) => {
@@ -413,10 +282,10 @@ export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRout
       }
       const waitMs = runtime.options.subagentBootstrapWaitMs ?? DEFAULT_BOOTSTRAP_WAIT_MS
       pendingBootstrapWaits += 1
-      let bootstrap: Awaited<ReturnType<typeof awaitBootstrapReady>>
+      let bootstrap: Awaited<ReturnType<typeof awaitChildBootstrapReady>>
       let releaseAsk: (() => void) | undefined
       try {
-        bootstrap = await awaitBootstrapReady(route, waitMs, () => disposed || runtime.closeStarted)
+        bootstrap = await awaitChildBootstrapReady(route, waitMs, () => disposed || runtime.closeStarted)
         if (bootstrap.settled !== "cancelled") {
           // Acquire the active-ask token BEFORE `finally` decrements `pendingBootstrapWaits`
           // so `hasPending()` never flickers false across the microtask handoff.
@@ -445,6 +314,91 @@ export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRout
       if (disposed || runtime.closeStarted) return false
       const route = mapGet(routes, subagentSessionId, accountId, scoped)
       return route !== undefined && !route.abortController.signal.aborted
+    },
+
+    childRouteFor: (subagentSessionId, accountId, scoped = accountId !== undefined) => {
+      if (disposed || runtime.closeStarted) return undefined
+      const route = mapGet(routes, subagentSessionId, accountId, scoped)
+      return route !== undefined && !route.abortController.signal.aborted ? route : undefined
+    },
+
+    promoteChildRouteToDetached: (identity, accountId, scoped = accountId !== undefined) => {
+      if (disposed || runtime.closeStarted) return false
+      const route = mapGet(routes, identity.subagentSessionId, accountId, scoped)
+      if (route === undefined || route.abortController.signal.aborted) return false
+      if (!childRouteIdentityMatches(route, identity)) return false
+      if (route.routeLifetime === "independent-detached") return true
+      mapSet(routes, identity.subagentSessionId, { ...route, routeLifetime: "independent-detached" }, accountId, scoped)
+      for (const [key, pending] of [...runtime.pendingByRequest.entries()]) {
+        if (pending.isSubagent !== true) continue
+        const sameAccount = route.scoped === true && pending.scoped === true
+          ? accountKeyOf(pending.accountId) === accountKeyOf(route.accountId)
+          : pending.accountId === route.accountId
+        if (!sameAccount) continue
+        if (pending.foreignSessionID !== route.subagentSessionId && pending.childSessionID !== route.childSessionID) continue
+        if (pending.routeLifetime === "independent-detached") continue
+        runtime.pendingByRequest.set(key, { ...pending, routeLifetime: "independent-detached" })
+      }
+      return true
+    },
+
+    resolveChildEffectScope: async (subagentSessionId, accountId, scoped = accountId !== undefined) => {
+      if (disposed || runtime.closeStarted) return { kind: "unknown", reason: "route unavailable" }
+      const route = mapGet(routes, subagentSessionId, accountId, scoped)
+      if (route === undefined || route.abortController.signal.aborted) return { kind: "unknown", reason: "route unavailable" }
+      const verified = await resolveVerifiedSubagentScope(runtime, {
+        kind: "subagent",
+        subagentSessionId,
+        parentForeignSessionId: route.parentForeignSessionId,
+        parentNativeSessionId: route.parentNativeSessionId,
+        targetSessionID: route.childSessionID,
+        route,
+        releaseAsk: () => {},
+      }, readFreshRoleScope)
+      if (disposed || runtime.closeStarted) return { kind: "unknown", reason: "route unavailable" }
+      const current = mapGet(routes, subagentSessionId, accountId, scoped)
+      if (
+        current === undefined ||
+        current.abortController.signal.aborted ||
+        current.abortController !== route.abortController ||
+        current.parentForeignSessionId !== route.parentForeignSessionId ||
+        current.childSessionID !== route.childSessionID ||
+        current.agentId !== route.agentId
+      ) {
+        return { kind: "unknown", reason: "route changed" }
+      }
+      if (verified.kind === "unknown") return { kind: "unknown", reason: verified.reason }
+      return { kind: "ok", rules: verified.scope.kind === "resolved" ? verified.scope.rules : [] }
+    },
+
+    routeLifetimeOf: (subagentSessionId, accountId, scoped = accountId !== undefined) => {
+      if (disposed || runtime.closeStarted) return undefined
+      const route = mapGet(routes, subagentSessionId, accountId, scoped)
+      return route !== undefined && !route.abortController.signal.aborted ? route.routeLifetime : undefined
+    },
+
+    resolveChildFsTurnByForeign: (subagentSessionId, accountId, scoped = accountId !== undefined) => {
+      const route = mapGet(routes, subagentSessionId, accountId, scoped)
+      return route === undefined ? undefined : liveFsTurnForRoute(route)
+    },
+
+    resolveChildFsRouteByNative: (nativeSessionId) => {
+      if (disposed || runtime.closeStarted || runtime.deletedSessions.has(nativeSessionId)) return undefined
+      for (const [, , route] of routes.scopedEntries()) {
+        if (route.abortController.signal.aborted) continue
+        const liveTurn = liveFsTurnForRoute(route)
+        if (liveTurn === undefined) continue
+        if (route.childSessionID === nativeSessionId || liveTurn.nativeSessionID === nativeSessionId) {
+          return {
+            foreignSessionId: route.subagentSessionId,
+            parentForeignSessionId: route.parentForeignSessionId,
+            ...(route.accountId === undefined ? {} : { accountId: route.accountId }),
+            ...(route.scoped ? { scoped: true } : {}),
+            liveTurn,
+          }
+        }
+      }
+      return undefined
     },
 
     hasPending: () => totalGraceWaiters > 0 || pendingBootstrapWaits > 0 || activeSubagentAsks.size > 0,

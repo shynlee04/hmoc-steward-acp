@@ -1,6 +1,6 @@
 /**
- * NBR-11 / REQ-NBR-22: the `S2` typed-directive leg, shared verbatim by Devin
- * and Antigravity. This module is a pure parser. It owns no transport,
+ * NBR-11 / REQ-NBR-22: the `S2` typed-directive leg, shared verbatim across
+ * Harnesses. This module is a pure parser. It owns no transport,
  * no authority and no side effect: it decides only whether a piece of foreign
  * text is a complete, terminal `hivemind-bridge` directive of the owning
  * session's current assistant turn, and says why not when it is not.

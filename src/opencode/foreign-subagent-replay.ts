@@ -1,5 +1,6 @@
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { ForeignToolUpdate } from "../acp"
+import type { OwnerScope } from "../core/harness-bundle"
 import type { HarnessProfile } from "../harness-profile"
 import { sanitizeUrlsInText } from "./native-observation-format"
 import { createNativeObservations } from "./native-observations"
@@ -34,7 +35,7 @@ export interface ForeignSubagentReplayChannel {
   readonly toolCallId: string
   readonly promptId: string
   pushText(rawText: string, channel: ReplayProgressChannel, mode: ReplayProgressMode): void
-  pushTool(observation: ForeignToolUpdate): void
+  pushTool(observation: ForeignToolUpdate, ownerScope?: OwnerScope): void
   settle(outcome: ReplayTerminalOutcome): void
   dispose(): void
   hasAttached(): boolean
@@ -56,6 +57,7 @@ export const createForeignSubagentReplayChannel = (
   const observations = createNativeObservations({
     identity: { childSessionID, foreignSessionID, turn: 0 },
     profile,
+    singleOwnerHistory: true,
   })
   const buffer: LanguageModelV3StreamPart[] = []
   let attached = false
@@ -180,14 +182,14 @@ export const createForeignSubagentReplayChannel = (
     wake()
   }
 
-  const pushTool = (observation: ForeignToolUpdate): void => {
+  const pushTool = (observation: ForeignToolUpdate, ownerScope?: OwnerScope): void => {
     if (settled || disposed) return
     if (detached) { notifyDetachedDrop("tool"); return }
     const normalized: ForeignToolUpdate =
       observation.status !== undefined && observation.data.status === undefined
         ? { ...observation, data: { ...observation.data, status: observation.status } }
         : observation
-    const effect = observations.observe(normalized, false)
+    const effect = observations.observe(normalized, false, ownerScope)
     if (effect.kind !== "accepted" || effect.parts.length === 0) return
     closeOpenBlock()
     for (const part of effect.parts) buffer.push(part)

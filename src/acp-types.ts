@@ -2,7 +2,7 @@ import { asPlainRecord } from "./protocol/plain-record"
 import type { CatalogBinaryStamp } from "./core/catalog-evidence"
 import type { LaunchSpec } from "./launch-resolution"
 import type { ProcessOwnership } from "./process-ownership"
-import { TERMINAL_FAILURE_CLASSES } from "./wire-dialect"
+import { TERMINAL_FAILURE_CLASSES } from "./wire-dialect-core"
 import type {
   AcpAuthStatusObservation,
   ErrorRefinement,
@@ -14,7 +14,7 @@ import type {
   TokenUsage,
   WireDialect,
   WireObservation,
-} from "./wire-dialect"
+} from "./wire-dialect-core"
 
 export interface AvailableCommand {
   readonly name: string
@@ -170,7 +170,21 @@ export interface ElicitationRequestParams {
   readonly requestId?: number | string
 }
 
+export type AcpToolOwnerResolution =
+  | { readonly kind: "owner"; readonly ownerKey: string }
+  | { readonly kind: "ambiguous"; readonly reason?: string }
+  | { readonly kind: "unattributed" }
+
+export interface AcpToolOwnerInput {
+  readonly sessionId: string
+  readonly toolCallId?: string
+  readonly subagentParent?: string
+  readonly subagentSessionId?: string
+  readonly meta?: unknown
+}
+
 export interface AcpEvents {
+  readonly resolveToolOwner?: (input: AcpToolOwnerInput) => AcpToolOwnerResolution
   readonly onConfigResponse?: (sessionId: string, options: readonly ConfigOption[], response: object) => void
   // `meta` is the dialect's typed read of `update._meta` — vendor keys never
   // cross the client seam.
@@ -220,6 +234,11 @@ export interface AcpOptions {
   // Pre-resolved verified Windows command processor (cmd.exe) pinned during
   // preflight when launching a .cmd/.bat wrapper.
   readonly commandProcessor?: string
+  readonly mode?: "runtime"
+}
+
+export type AcpDiagnosticOptions = Omit<AcpOptions, "mode"> & {
+  readonly mode: "diagnostic"
 }
 
 // MH-45 bare-ask context (Devin wire witness): a session/request_permission

@@ -202,9 +202,9 @@ describe("ACP-V2-68 Devin 3000.17.27 live contracts", () => {
     expect(selectDevin({ posture: "resolved", agent: "build" }, "allow", new Map()))
       .toEqual({ kind: "delegated", mode: "accept-edits", modeCandidates: ["accept-edits", "smart", "bypass"], regime: "delegated" })
     expect(selectDevin({ posture: "resolved", agent: "build" }, "ask", new Map([["edit", { hasDeny: false, hasAsk: true }]])))
-      .toEqual({ kind: "refuse", reason: "devin-acp-lacks-edit-asking-mode", offending: ["edit"] })
+      .toEqual({ kind: "refuse", category: "no-asking-mode", reason: "devin-acp-lacks-edit-asking-mode", offending: ["edit"] })
     expect(selectDevin({ posture: "resolved", agent: "build" }, "allow", new Map([["shell", { hasDeny: false, hasAsk: true }]])))
-      .toEqual({ kind: "refuse", reason: "devin-acp-lacks-edit-asking-mode", offending: ["shell"] })
+      .toEqual({ kind: "refuse", category: "no-asking-mode", reason: "devin-acp-lacks-edit-asking-mode", offending: ["shell"] })
     const qaSelection = selectDevin(
       { posture: "resolved", agent: "reader" },
       "deny",

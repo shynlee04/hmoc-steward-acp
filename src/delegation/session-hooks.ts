@@ -31,6 +31,7 @@ import {
   extractStewardCompactionMetadata,
   isBarrierSyncedToBinding,
   newestCompletedBarrier,
+  readGuardedBindingKey,
   readSessionBindingDocument,
   runSyncedCompaction,
   syncInPlaceCompactionBarrier,
@@ -258,7 +259,7 @@ export const buildSessionContextHook = (deps: SessionHookDeps) => {
     if (selection !== undefined) stampNativeSelection(options, selection)
     const lookup = ctx.session.context
     const infos = typeof lookup === "function" ? await lookup({ sessionID: event.sessionID }).then((rows) => rows, () => undefined) : undefined
-    const storageGet = ctx.storage.get.bind(ctx.storage)
+    const storageGet = (key: string) => readGuardedBindingKey(cell.driverFor(event.sessionID) ?? driver, key)
     const [promotedChildIDs, suppressedNoticeIds] = await Promise.all([
       resolvePromotedForeignChildIDs(storageGet, ctx.session, profile.provider, infos, messages),
       resolveSuppressedNoticeIds(storageGet, event.sessionID, infos, undefined, messages),
@@ -466,7 +467,7 @@ export const buildSessionCompactionHook = (deps: Omit<SessionHookDeps, "selectio
         }
         carried = parsed.filter((entry) => !consumed.has(entry.id))
       }
-      const storageGet = ctx.storage.get.bind(ctx.storage)
+      const storageGet = (key: string) => readGuardedBindingKey(cell.driverFor(event.sessionID) ?? driver, key)
       const [promotedChildIDs, suppressedNoticeIds] = await Promise.all([
         resolvePromotedForeignChildIDs(storageGet, ctx.session, profile.provider, postBarrierInfos),
         resolveSuppressedNoticeIds(storageGet, event.sessionID, postBarrierInfos, consumed),

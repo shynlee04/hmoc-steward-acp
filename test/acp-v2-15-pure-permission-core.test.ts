@@ -1337,6 +1337,7 @@ describe("ACP-V2-15 Pass-2: metadata-free selectPermissionMode never selects ask
   test("without permissionMetadata, edit: ask fails closed with edit-ask-without-asking-mode", () => {
     expect(metadataFree({ editRule: "ask" })).toEqual({
       kind: "refuse",
+      category: "no-asking-mode",
       reason: "edit-ask-without-asking-mode",
       offending: ["edit"],
     })
@@ -1396,7 +1397,12 @@ describe("ACP-V2-15 Pass-2: canonical ACP mode-URI matching", () => {
         explicitRestrictions: subagentOnly,
         bridgeSubagentCovered: false,
       }),
-    ).toEqual({ kind: "refuse", reason: "devin-acp-lacks-edit-asking-mode", offending: ["subagent"] })
+    ).toEqual({
+      kind: "refuse",
+      category: "no-asking-mode",
+      reason: "devin-acp-lacks-edit-asking-mode",
+      offending: ["subagent"],
+    })
     expect(
       selectPermissionMode({
         ...base,
@@ -1404,7 +1410,12 @@ describe("ACP-V2-15 Pass-2: canonical ACP mode-URI matching", () => {
         explicitRestrictions: subagentAndShell,
         bridgeSubagentCovered: true,
       }),
-    ).toEqual({ kind: "refuse", reason: "devin-acp-lacks-edit-asking-mode", offending: ["shell"] })
+    ).toEqual({
+      kind: "refuse",
+      category: "no-asking-mode",
+      reason: "devin-acp-lacks-edit-asking-mode",
+      offending: ["shell"],
+    })
 
     // Mediating peer (Copilot): bridged subagent-only stays delegated rather than forcing allow_all="off";
     // unbridged subagent:ask or paired edit:ask still requires asking posture with allow_all="off".

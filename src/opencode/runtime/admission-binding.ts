@@ -4,8 +4,10 @@ import { isDeliverableKind, readConsumedStamp } from "../native-inputs"
 import type { NativeSessionParentage } from "../../core/permission-policy"
 import type { OwnedTrajectoryBinding, SessionBinding } from "../provider-types"
 import { isForeignSessionTainted } from "./admission-abort"
+import type { TurnAuthorityHandle } from "./admission-authority"
 import { bindingKeyFor, readSessionBindingDocument, BINDING_PREFIX } from "./binding-format"
 import { settlementObserved, reconcileAmbiguous, reconcilePauseMessage } from "./binding-recovery"
+import { adoptLegacyRootBinding, readBindingKey, StorageDurabilityUncertainError } from "./binding-storage"
 import { evictForeignBinding } from "./foreign-subagents"
 import { admitForeignExecutedChild, attachForeignReplayStream } from "./foreign-subagent-continuation"
 import { admitPermissionScope } from "./admission-policy"
@@ -22,13 +24,10 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
   readonly release: () => void
   readonly retry: RetryInvocation
   readonly rawStamp: unknown
-  // Resolved before recovery (ADR-018C): a bound row recorded under a
-  // different positively resolved active account rotates fresh instead of
-  // pausing on the old trajectory's interrupted state. Absent (missing or
-  // corrupt auth evidence) never counts as a switch — pauses hold.
   readonly activeAuthAccountId?: string
+  readonly authority?: TurnAuthorityHandle
 }) => {
-  const { childSessionID, signal, release, retry, rawStamp, activeAuthAccountId } = input
+  const { childSessionID, signal, release, retry, rawStamp, activeAuthAccountId, authority } = input
   // NBR-02 (decision 114): one parentage read per admission, before any
   // binding read or foreign effect — a durable bound row proves foreign
   // ownership, never parentage. `child` admits to the child-only
@@ -63,7 +62,17 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
   // — a parentage read alone never writes it, so a corrupt or
   // mismatched row keeps its exact key in every diagnostic (F3).
   // Tool ownership transfers only after this driver claims admission.
-  const read = readSessionBindingDocument(await interruptible(runtime.options.storage.get(key), signal))
+  let read: ReturnType<typeof readSessionBindingDocument>
+  try {
+    read = readSessionBindingDocument(await interruptible(readBindingKey(runtime, key), signal))
+  } catch (error) {
+    if (error instanceof StorageDurabilityUncertainError) {
+      release()
+      journal(runtime, { event: "paused", reason: "storage-durability-uncertain", session: childSessionID, key })
+      return stoppedError(error)
+    }
+    throw error
+  }
   if (read.kind === "corrupt") {
     release()
     return stoppedError(new Error(`native delegation: unreadable session binding at ${key}`))
@@ -72,34 +81,42 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
   if (read.kind === "ok") {
     bound = read.binding
   } else if (parentage.kind === "root") {
-    // NBR-02 legacy adoption: pre-42c2096 builds persisted real root
-    // sessions under the child keyspace. A row that decodes and names
-    // THIS session is copied once, verbatim, to `root-bindings/` —
-    // `record`, not the reconstructed `binding`, so decoder defaults and
-    // unmapped fields never rewrite the stored document; the legacy row
-    // is left untouched. Continuity: a different harness is not a refusal —
-    // it is a switch resolved below from the adopted row. A corrupt row
-    // or one naming another session still refuses visibly: silently
-    // minting a second trajectory beside an existing record is never safe.
     const legacyKey = `${BINDING_PREFIX}${childSessionID}`
-    const legacy = readSessionBindingDocument(await interruptible(runtime.options.storage.get(legacyKey), signal))
-    if (legacy.kind === "corrupt") {
-      release()
-      return stoppedError(new Error(`native delegation: unreadable session binding at ${legacyKey}`))
-    }
-    if (legacy.kind === "ok") {
-      if (legacy.binding.childSessionID !== childSessionID) {
+    let adopted: Awaited<ReturnType<typeof adoptLegacyRootBinding>>
+    try {
+      adopted = await interruptible(
+        adoptLegacyRootBinding(runtime, {
+          legacyKey,
+          rootKey: key,
+          childSessionID,
+          ...(authority === undefined ? {} : { checkAuthority: authority.owns, turnKey: authority.key }),
+        }),
+        signal,
+      )
+    } catch (error) {
+      if (error instanceof StorageDurabilityUncertainError) {
         release()
-        journal(runtime, { event: "refused", reason: "identity-mismatch", session: childSessionID, storedChild: legacy.binding.childSessionID, foreignSession: legacy.binding.foreignSessionID })
-        return stoppedError(new Error(`native delegation: binding at ${legacyKey} belongs to session ${legacy.binding.childSessionID}, not ${childSessionID} — refused`))
+        journal(runtime, { event: "paused", reason: "storage-durability-uncertain", session: childSessionID, key })
+        return stoppedError(error)
       }
-      await interruptible(runtime.options.storage.set(key, legacy.record), signal)
-      runtime.admittedKeys.set(childSessionID, key)
+      throw error
+    }
+    if (adopted.kind === "corrupt") {
+      release()
+      return stoppedError(new Error(`native delegation: unreadable session binding at ${adopted.key}`))
+    }
+    if (adopted.kind === "mismatch") {
+      release()
+      journal(runtime, { event: "refused", reason: "identity-mismatch", session: childSessionID, storedChild: adopted.storedChild, foreignSession: adopted.foreignSession })
+      return stoppedError(new Error(`native delegation: binding at ${legacyKey} belongs to session ${adopted.storedChild}, not ${childSessionID} — refused`))
+    }
+    if (adopted.kind === "adopted") {
       journal(runtime, { event: "adopted-legacy-root-binding", session: childSessionID })
-      bound = legacy.binding
+      bound = adopted.binding
+    } else if (adopted.kind === "existing-root") {
+      bound = adopted.binding
     }
   }
-  let recoveryNote: string | undefined
   let prePermission: Extract<Awaited<ReturnType<typeof admitPermissionScope>>, { readonly kind: "ready" }> | undefined
   if (bound !== undefined) {
     // Harness ownership (MH-10, REQ-HARN-04 + continuity): a row decoded
@@ -240,6 +257,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
         // session (REQ-NDEL-10, ADR-009 Q1).
         const targetBound = owned
         const reconciled = await reconcileAmbiguous(runtime, targetBound, key, retry, {
+          ...(authority === undefined ? {} : { authority }),
           beforeForeignReconcile: async () => {
             const stampRead = readConsumedStamp(rawStamp)
             if (stampRead.kind !== "ok") {
@@ -290,10 +308,6 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
           prePermission = undefined
         } else if (reconciled.kind === "healed") {
           bound = reconciled.binding
-          if (reconciled.recovery !== undefined) {
-            const answered = reconciled.recovery.evidence === "assistant-tail"
-            recoveryNote = `[recovered] turn ${reconciled.recovery.turn} settled from the foreign trajectory (${answered ? "assistant answer replayed" : "no answer recorded"})`
-          }
         } else {
           const reconcileDrift = runtime.refusedForeign.getFor(bound.accountId, bound.foreignSessionID)
           release()
@@ -325,7 +339,7 @@ export const recoverBinding = async (runtime: ProviderRuntime, input: {
   if (bound !== undefined && isOwnedTrajectoryBinding(bound) && bound.harness === runtime.options.profile.id) {
     runtime.sessionAccountIds.setFor(bound.accountId, bound.foreignSessionID, bound.accountId)
   }
-  return { kind: "ready" as const, parentage, key, bound, recoveryNote, prePermission }
+  return { kind: "ready" as const, parentage, key, bound, prePermission }
 }
 
 export { attachForeignReplayStream }

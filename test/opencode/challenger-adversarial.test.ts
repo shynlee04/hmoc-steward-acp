@@ -16,6 +16,7 @@ import { bridgeContinuationIdentity, handleChildSteerPrompt, type ChildSteerProm
 import { setupDelegation } from "../../src/delegation/server"
 import { createOpenCodeSubagentPort, type SubagentProgressEvent } from "../../src/delegation/subagent-port"
 import { devinProfile } from "../../src/harness-profile"
+import { ALL_PROTECTED_ANCHORS } from "../../src/harnesses/registry"
 import { translateDelegate } from "../../src/opencode/bridge/request"
 import { startSessionMcpBridge } from "../../src/opencode/mcp-bridge/server"
 import { OPENCODE_SUBAGENT_TOOL_DEFINITION } from "../../src/opencode/mcp-bridge/subagent-tool"
@@ -541,7 +542,7 @@ describe("Challenger adversarial regressions (Gate 2 Shard 1)", () => {
   })
 
   test("permission-coverage: protects Steward/macOS/sibling CLI anchors (ask-first), rejects file:/etc/passwd single-slash URI, and honors win32 platform case-folding", () => {
-    const darwinFloor = foreignPermissionFloor("/tmp/repo", "darwin")
+    const darwinFloor = foreignPermissionFloor("/tmp/repo", "darwin", ALL_PROTECTED_ANCHORS)
     expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.local/share/hivemind-steward-oc-devin/provider-secrets.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
     expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/.config/opencode/accounts/devin.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
     expect(decideForeignPermission({ rules: [], floor: darwinFloor, action: "read", resources: ["~/Library/Application Support/opencode/opencode.json"] })).toMatchObject({ effect: "ask", reason: "protected-anchor" })
