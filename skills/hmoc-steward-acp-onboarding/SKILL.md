@@ -37,23 +37,26 @@ Add `--json` to `--diagnostics` for machine-readable output (it includes a prefi
 
 ### 1b. Fresh install — 1-command GitHub bootstrap (primary), manual clone-and-build, or live-verified npm (secondary)
 
-**Primary 1-command GitHub bootstrap** ([install.sh](https://github.com/shynlee04/hmoc-steward-acp/blob/main/scripts/install.sh) / [install.ps1](https://github.com/shynlee04/hmoc-steward-acp/blob/main/scripts/install.ps1) — clones or updates shallow `main` into `~/.local/share/hmoc-steward-acp` or `$env:LOCALAPPDATA\hmoc-steward-acp`, installs frozen dependencies, builds `dist/tui.js`, stops without modifying `opencode.json` on failure or a dirty checkout, and wires **one** mutually exclusive scope):
+**Primary GitHub bootstrap** ([install.sh](https://github.com/shynlee04/hmoc-steward-acp/blob/main/scripts/install.sh) / [install.ps1](https://github.com/shynlee04/hmoc-steward-acp/blob/main/scripts/install.ps1) — clones or updates shallow `main` into `~/.local/share/hmoc-steward-acp` or `$env:LOCALAPPDATA\hmoc-steward-acp`, installs frozen dependencies, builds `dist/tui.js`, stops without modifying `opencode.json` on failure or a dirty checkout, and wires **one** mutually exclusive scope). For autonomous agents, clone the repository first or inspect the script directly (`https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.sh` / `https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.ps1`) before executing it locally (human terminal users can also use the one-line bootstrap in [README.md](https://github.com/shynlee04/hmoc-steward-acp/blob/main/README.md#quick-install)):
 
 - macOS / Linux / WSL — global scope:
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.sh | bash
+  git clone --depth 1 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
+  bash ~/.local/share/hmoc-steward-acp/scripts/install.sh --dir ~/.local/share/hmoc-steward-acp
   ```
 - macOS / Linux / WSL — project scope:
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.sh | bash -s -- --project /path/to/repo
+  bash ~/.local/share/hmoc-steward-acp/scripts/install.sh --dir ~/.local/share/hmoc-steward-acp --project /path/to/repo
   ```
 - Windows PowerShell — global scope:
   ```powershell
-  irm https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.ps1 | iex
+  git clone --depth 1 https://github.com/shynlee04/hmoc-steward-acp.git "$env:LOCALAPPDATA\hmoc-steward-acp"
+  & "$env:LOCALAPPDATA\hmoc-steward-acp\scripts\install.ps1" -InstallDir "$env:LOCALAPPDATA\hmoc-steward-acp"
   ```
-- Windows PowerShell — project scope:
+- Windows PowerShell — project scope (using `-Project` or `$env:HMOC_PROJECT_DIR`):
   ```powershell
-  $env:HMOC_PROJECT_DIR="C:\path\to\repo"; irm https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.ps1 | iex
+  $env:HMOC_PROJECT_DIR="C:\path\to\repo"
+  & "$env:LOCALAPPDATA\hmoc-steward-acp\scripts\install.ps1" -InstallDir "$env:LOCALAPPDATA\hmoc-steward-acp"
   ```
 
 **Manual clone-and-build** — clone `main` and build `dist/tui.js` (requires `git`, `Bun >= 1.3.0`, and `Node.js >= 20`; npm-based Claude Agent ACP and GitHub Copilot CLI routes require `Node >= 22`, see [Five-vendor prerequisites and official sign-in](https://github.com/shynlee04/hmoc-steward-acp/blob/main/docs/support.md#five-vendor-prerequisites-and-official-sign-in)):

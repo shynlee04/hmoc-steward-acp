@@ -436,4 +436,4 @@ export const BINDING_COMPATIBILITY = Object.freeze({
   ignoredSessionKey: "freebuffSession",
 })
 
-export const ENFORCEMENT_REVISION_DIGEST = "226df8a6196dd5ccc6c4c9ff9d51119299173ac862df38d7df3a8b948fe2e3bf"
+export const ENFORCEMENT_REVISION_DIGEST = "ac0b7e2a6d3ca1a9daaecf77ab0796762e3161e5139934d0e9ec1bb954592f80"

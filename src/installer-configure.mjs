@@ -215,6 +215,9 @@ export const applyConfiguredPluginEntry = (
   return { ok: true, text: cur, changed: cur !== text, expected }
 }
 
+export const isInteractiveTerminal = (input = process.stdin, output = process.stdout) =>
+  Boolean(input?.isTTY && output?.isTTY)
+
 export const createReadlinePrompt = (input = process.stdin, output = process.stdout) => {
   const rl = createInterface({ input, output })
   let closed = false

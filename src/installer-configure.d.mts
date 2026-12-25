@@ -75,6 +75,11 @@ export declare const applyConfiguredPluginEntry: (
   options?: PlanInstallerPluginOptions,
 ) => ApplyConfiguredPluginResult
 
+export declare const isInteractiveTerminal: (
+  input?: NodeJS.ReadableStream & { readonly isTTY?: boolean },
+  output?: NodeJS.WritableStream & { readonly isTTY?: boolean },
+) => boolean
+
 export declare const createReadlinePrompt: (
   input?: NodeJS.ReadableStream,
   output?: NodeJS.WritableStream,

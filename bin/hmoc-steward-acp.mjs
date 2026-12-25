@@ -34,6 +34,7 @@ import {
 import {
   applyConfiguredPluginEntry,
   createReadlinePrompt,
+  isInteractiveTerminal,
   runInteractiveConfigure,
 } from "../src/installer-configure.mjs"
 
@@ -137,7 +138,7 @@ const isTruthyCi = (value) => {
   const normalized = value.trim().toLowerCase()
   return normalized !== "" && normalized !== "0" && normalized !== "false"
 }
-if (cli.configure && (isTruthyCi(envVar(hostCtx.env, "CI", hostCtx.platform)) || !process.stdin.isTTY || !process.stdout.isTTY)) {
+if (cli.configure && (isTruthyCi(envVar(hostCtx.env, "CI", hostCtx.platform)) || !isInteractiveTerminal())) {
   fail(3, [
     `[${PKG}] --configure requires an interactive terminal (TTY) outside CI.`,
     `Edit opencode.json declaratively or manage Harness options inside OpenCode with /acp-harnesses.`,
