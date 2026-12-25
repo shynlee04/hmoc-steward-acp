@@ -1,9 +1,9 @@
 # Tham chiếu hỗ trợ và an toàn (Support & Safety)
 
 > [!NOTE]
-> English is canonical ([support.md](./support.md)). Bản tiếng Anh là bản chuẩn; tham chiếu tiếng Việt này được đồng bộ cho phiên bản `0.9.1`.
+> English is canonical ([support.md](./support.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này luôn được đồng bộ với nhánh chính trên GitHub.
 
-Dùng tài liệu này để kiểm tra điều kiện tiên quyết và liên kết đăng nhập chính thức của năm Harness được hỗ trợ, chẩn đoán lỗi, xuất báo cáo chẩn đoán tương thích đã ẩn bí mật, so sánh `google-ai-plan` tích hợp của OpenCode với `antigravity/*` của Steward, nắm rõ ranh giới xác thực của nhà cung cấp, kiểm chứng hành vi quyền và hủy lượt, cũng như xem các giới hạn nền tảng hiện hành. Tài liệu cho `0.9.1`.
+Dùng tài liệu này để kiểm tra điều kiện tiên quyết và liên kết đăng nhập chính thức của năm Harness được hỗ trợ, chẩn đoán lỗi, xuất báo cáo chẩn đoán tương thích đã ẩn bí mật, so sánh `google-ai-plan` tích hợp của OpenCode với `antigravity/*` của Steward, nắm rõ ranh giới xác thực của nhà cung cấp, kiểm chứng hành vi quyền và hủy lượt, cũng như xem các giới hạn nền tảng hiện hành.
 
 ## Điều kiện tiên quyết và đăng nhập chính thức của năm nhà cung cấp
 
@@ -106,7 +106,7 @@ Steward và tài liệu này không cam kết thời hạn chương trình thử
 - **Giao diện quản lý và đồng bộ `/connect`.** OpenCode sở hữu giao diện phiên, model picker và luồng đa tài khoản `/connect`. TUI `/acp-harnesses` (`steward.acp.harnesses`, alias `/harnesses`, `/acp`, tương thích OpenCode V2 `>=2.1.4 <3`) và Desktop/Web Psychoscript **Settings** > **ACP Harnesses** (`gui/plugin.toml`, contract `1.22`, yêu cầu OpenCode `>= 2.6.0`) đồng bộ với `/connect` trong khi hiển thị trạng thái sức khỏe, đường dẫn ghi đè, chế độ bridge, `runtimeVariant` và biến môi trường theo Harness.
 - **Nâng cấp từ `<= 0.8.1` (di chuyển ID plugin & chuyển đổi KV).** ID plugin thống nhất `hmoc-steward-acp` tự sao chép một lần các tệp thường còn thiếu từ `<dataDir>/hivemind-steward-oc-devin/` (`provider-secrets.json`, `accounts/`, `antigravity-acp/`, `owned-processes/`) với quyền riêng tư `0700`/`0600`, giữ nguyên thư mục cũ, bảo vệ cả hai gốc dữ liệu và vẫn tôn trọng bộ chọn tắt `"-hivemind-steward-oc-devin"` kèm cảnh báo ngừng khuyến nghị. Tùy chọn khai báo `opencode.json(c)` và tài khoản `/connect` của OpenCode được giữ tự động; vì OpenCode phân tách KV plugin theo ID, trạng thái chỉ nằm trong KV (binding phiên trước `0.9.0`, danh mục lưu đệm, ghi đè chỉ lưu trên giao diện `/acp-harnesses`, deny chi tiết đã lưu và chỉ mục tài khoản cục bộ trong KV) khởi tạo sạch dưới `hmoc-steward-acp`.
 - **Công cụ `subagent` tích hợp.** Ủy quyền phiên con dùng công cụ `subagent` của OpenCode với `devin-delegate`, `antigravity-delegate`, `claude-acp-delegate`, `cursor-delegate`, hoặc `github-copilot-delegate`.
-- **Phân phối và kho mã nguồn.** Cài đặt `hmoc-steward-acp` từ npm (`opencode plugin add hmoc-steward-acp@0.9.1` hoặc `npx hmoc-steward-acp`), hoặc clone thẻ `v0.9.1` từ [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) (xem [Hướng dẫn bắt đầu nhanh](./quickstart.vi.md)). Kho công khai phân phối mã nguồn sản phẩm, bộ kiểm thử gốc, CI và tài liệu người dùng cuối, và không tiếp nhận pull request từ bên ngoài.
+- **Phân phối và kho mã nguồn.** Bản checkout mã nguồn GitHub tại [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) là đường đi chính, luôn cập nhật (xem [Hướng dẫn bắt đầu nhanh](./quickstart.vi.md)). Gói npm (`hmoc-steward-acp`) là tùy chọn phụ, chỉ nên dùng sau khi xác minh phiên bản npm hiện có bằng `npm view hmoc-steward-acp version` để tránh cài bản npm cũ khi nhánh chính GitHub đang đi trước; tránh `opencode plugin add github:...` vì trình cài đặt plugin của OpenCode lỗi ở bước chuẩn bị build cho dependency git (`git-dependency`), và tránh `npx github:...` vì npm 12 chặn mặc định với `allow-git=none`. Kho công khai phân phối mã nguồn sản phẩm, bộ kiểm thử gốc, CI và tài liệu người dùng cuối, và không tiếp nhận pull request từ bên ngoài.
 
 ## Tài liệu liên quan và báo cáo bảo mật
 

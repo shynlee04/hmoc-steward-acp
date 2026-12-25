@@ -2,23 +2,23 @@
 
 ## 0.9.1 — 2026-12-25
 
-Patch release publishing `hmoc-steward-acp@0.9.1` to npm (`dist-tag: latest`,
-without Sigstore provenance attestation) alongside public GitHub tag `v0.9.1`,
-superseding the GitHub-only `v0.9.0` tag prior to npm publication. Hardens
-harness runtime boundaries, warm plugin snapshot reloads, cancellation
-evidence retention, CLI prerequisite and diagnostic reporting, and end-user
-onboarding guidance across all five active Harnesses on OpenCode `v2.6.7`.
-Automated Tiers 1 through 3 environment verification passed; owner interactive
-Tier 4 UAT remains pending.
+Patch release superseding the GitHub-only `v0.9.0` tag. Hardens harness
+runtime boundaries, warm plugin snapshot reloads, cancellation evidence
+retention, CLI prerequisite and diagnostic reporting, GitHub-first end-user
+onboarding guidance, and sharded CI/verification workflows across all five
+active Harnesses on OpenCode `v2.6.7`. Published npm releases are non-attested
+(verify the live npm version via `npm view hmoc-steward-acp version` before
+installing from npm). Automated Tiers 1 through 3 environment verification
+passed; owner interactive Tier 4 UAT remains pending.
 
 ### Added
 
-- **Restored npm primary installation alongside GitHub source fallback:**
-  Install globally with `opencode plugin add hmoc-steward-acp@0.9.1` or wire
-  and diagnose with `npx hmoc-steward-acp` (`--check`, `--diagnostics`,
-  `--project`, `--force`), while retaining full `v0.9.1` GitHub clone-and-build
-  instructions and safety guardrails across English and Vietnamese guides and
-  the bundled onboarding skill.
+- **GitHub-first installation with live-verified npm option:** Prioritizes
+  cloning and building from `https://github.com/shynlee04/hmoc-steward-acp.git`
+  with `node bin/hmoc-steward-acp.mjs`, uses a dynamic live npm badge, and
+  keeps unpinned `npx hmoc-steward-acp` / `opencode plugin add hmoc-steward-acp`
+  secondary with an explicit live-npm check so docs never advertise an
+  unpublished npm version.
 - **Installer target-config reporting and canonical provider projection:**
   `hmoc-steward-acp --check` and `--diagnostics` now report the resolved
   target OpenCode configuration path (`targetConfig`) for both global and

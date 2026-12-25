@@ -1,7 +1,7 @@
 # Hướng dẫn bắt đầu nhanh (Quickstart)
 
 > [!NOTE]
-> English is canonical ([quickstart.md](./quickstart.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này được đồng bộ cho phiên bản `0.9.1`.
+> English is canonical ([quickstart.md](./quickstart.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này luôn được đồng bộ với nhánh chính trên GitHub.
 
 Hướng dẫn này đưa bạn từ bản cài OpenCode V2 đến lượt chạy đầu tiên với `hmoc-steward-acp`: kiểm tra điều kiện tiên quyết, cài plugin, chọn model dưới `devin`, `antigravity`, `claude-acp`, `cursor`, hoặc `github-copilot-acp`, và giao tác vụ đầu tiên.
 
@@ -29,18 +29,51 @@ Ba quy tắc phân giải tệp thực thi:
 
 ## 2. Cài đặt hmoc-steward-acp
 
-Tài liệu cho `0.9.1`. Thẻ GitHub-only `v0.9.0` phát hành trước đó được thay thế bởi `0.9.1` trước khi phát hành npm và chưa in dòng tệp cấu hình đích đã phân giải của `0.9.1` trong `--check`.
-
 Trước khi ghi cấu hình:
 
 - **Môi trường WSL / máy chủ OpenCode:** Luôn chẩn đoán và cấu hình bên trong đúng môi trường runtime của máy chủ OpenCode (ví dụ trong WSL khớp với checkout và `PATH` của máy chủ, không trộn `PATH` Windows với máy chủ OpenCode trong WSL).
 - **Khôi phục khi ngoại tuyến hoặc build dở dang:** Khi cài từ mã nguồn, nếu bước clone, `bun install --frozen-lockfile`, hoặc `bun scripts/build-npm.ts` lỗi — hoặc thiếu `dist/tui.js` — hãy dừng lại mà không sửa bất kỳ đăng ký `opencode.json` đang hoạt động nào.
 - **Giữ nguyên bộ chọn tắt plugin:** Giữ nguyên các bộ chọn tắt sẵn có (`"-hmoc-steward-acp"` hoặc `"-hivemind-steward-oc-devin"`) trừ khi bạn chủ định bật lại plugin.
 
-Cài đặt toàn cục từ npm qua OpenCode:
+**Cách chính — clone nhánh chính từ GitHub và build `dist/tui.js` bằng Bun (luôn cập nhật, không ghim phiên bản chưa phát hành):**
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.9.1
+git clone --depth 1 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
+cd ~/.local/share/hmoc-steward-acp
+bun install --frozen-lockfile
+bun scripts/build-npm.ts
+```
+
+Trên Windows PowerShell, clone vào `$env:LOCALAPPDATA\hmoc-steward-acp`, build `dist/tui.js`, và chọn **một** phạm vi với `--spec (Get-Location).Path` (toàn cục) hoặc `--spec (Get-Location).Path --project "C:\path\to\repo"` (dự án).
+
+Chẩn đoán chỉ đọc trước trên bản checkout:
+
+```bash
+node bin/hmoc-steward-acp.mjs --check --project /path/to/repo        # kiểm tra chỉ đọc + tệp cấu hình dự án đã phân giải
+node bin/hmoc-steward-acp.mjs --diagnostics --project /path/to/repo  # báo cáo chẩn đoán cho phạm vi dự án đó
+```
+
+Sau đó ghi **một** phạm vi từ bản checkout đã clone (không chạy cả hai trừ khi bạn muốn ghi cả hai tệp):
+
+- Phạm vi toàn cục từ mã nguồn:
+  ```bash
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)"
+  ```
+- Phạm vi dự án từ mã nguồn (giữ nguyên `--project`):
+  ```bash
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo
+  ```
+  Ghi trì hoãn đã xác nhận khi thiếu cả năm Harness (giữ nguyên `--project`):
+  ```bash
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo --force
+  ```
+
+**Tùy chọn phụ — cài từ npm (không ghim phiên bản, chỉ sau khi kiểm tra phiên bản npm trực tiếp):**
+
+Trước khi dùng npm, hãy kiểm tra huy hiệu npm trực tiếp ở README hoặc chạy `npm view hmoc-steward-acp version` để chắc chắn bản phát hành npm không cũ hơn nhánh chính GitHub. Nếu nhánh chính GitHub đang đi trước npm, hãy dùng cách clone mã nguồn ở trên thay vì cài bản npm cũ. Khi bản npm đã ngang hoặc mới hơn nhánh chính, bạn có thể cài toàn cục từ npm qua OpenCode:
+
+```bash
+opencode plugin add hmoc-steward-acp
 ```
 
 Hoặc chạy `npx hmoc-steward-acp` và chọn **một** phạm vi loại trừ lẫn nhau để ghi cấu hình (không chạy cả hai trừ khi bạn muốn ghi cả hai tệp):
@@ -66,33 +99,9 @@ Hoặc chạy `npx hmoc-steward-acp` và chọn **một** phạm vi loại trừ
   npx hmoc-steward-acp --project /path/to/repo --force
   ```
 
-**Thay thế — cài đặt từ mã nguồn GitHub (`v0.9.1`):**
+> **Không khuyến nghị cài trực tiếp từ GitHub qua trình cài đặt plugin:** `opencode plugin add github:...` không được khuyến nghị vì trình cài đặt plugin của OpenCode lỗi ở bước chuẩn bị build cho dependency git (`git-dependency`), và npm 12 chặn mặc định `npx github:...` (`allow-git=none`). Hãy dùng cách clone nhánh chính và build cục bộ ở trên.
 
-```bash
-git clone --depth 1 --branch v0.9.1 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
-cd ~/.local/share/hmoc-steward-acp
-bun install --frozen-lockfile
-bun scripts/build-npm.ts
-```
-
-Sau đó ghi **một** phạm vi từ bản checkout đã clone:
-
-- Phạm vi toàn cục từ mã nguồn:
-  ```bash
-  node bin/hmoc-steward-acp.mjs --spec "$(pwd)"
-  ```
-- Phạm vi dự án từ mã nguồn (giữ nguyên `--project`):
-  ```bash
-  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo
-  ```
-  Ghi trì hoãn đã xác nhận khi thiếu cả năm Harness (giữ nguyên `--project`):
-  ```bash
-  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo --force
-  ```
-
-Trên Windows PowerShell, clone vào `$env:LOCALAPPDATA\hmoc-steward-acp`, build `dist/tui.js`, và chọn **một** phạm vi với `--spec (Get-Location).Path` (toàn cục) hoặc `--spec (Get-Location).Path --project "C:\path\to\repo"` (dự án).
-
-Để cài thủ công cho riêng một dự án, thêm `"hmoc-steward-acp@0.9.1"` (hoặc đường dẫn tuyệt đối tới bản checkout đã build) vào mảng `plugins` trong tệp cấu hình dự án đã phân giải (`opencode.json` hoặc `.opencode/opencode.jsonc` / `.opencode/opencode.json` sẵn có). Giữ nguyên các plugin sẵn có, giữ nguyên mọi bộ chọn tắt plugin (`"-hmoc-steward-acp"` / `"-hivemind-steward-oc-devin"`), và thay thế mục `hmoc-steward-acp` cũ khi nâng cấp thay vì thêm bản trùng.
+Để cài thủ công cho riêng một dự án, thêm `"hmoc-steward-acp"` (hoặc đường dẫn tuyệt đối tới bản checkout đã build) vào mảng `plugins` trong tệp cấu hình dự án đã phân giải (`opencode.json` hoặc `.opencode/opencode.jsonc` / `.opencode/opencode.json` sẵn có). Giữ nguyên các plugin sẵn có, giữ nguyên mọi bộ chọn tắt plugin (`"-hmoc-steward-acp"` / `"-hivemind-steward-oc-devin"`), và thay thế mục `hmoc-steward-acp` cũ khi nâng cấp thay vì thêm bản trùng.
 
 ## 3. Chạy thử lần đầu với model miễn phí opencode/big-pickle
 

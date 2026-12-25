@@ -5,20 +5,63 @@
 **Chạy Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build và GitHub Copilot như các provider hạng nhất trong OpenCode V2.**
 
 <p><a href="../README.md">English</a> · <strong>Tiếng Việt</strong></p>
-<p><a href="https://www.npmjs.com/package/hmoc-steward-acp"><img src="https://img.shields.io/badge/npm-0.9.1-CB3837?style=for-the-badge&logo=npm&logoColor=white" alt="Phiên bản npm 0.9.1" /></a> <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=for-the-badge" alt="Giấy phép MIT" /></a> <a href="https://opencode.ai"><img src="https://img.shields.io/badge/OpenCode_V2-%3E%3D2.1.4_%3C3-111827?style=for-the-badge" alt="Tương thích OpenCode V2" /></a> <a href="https://www.youtube.com/@Elecosys"><img src="https://img.shields.io/badge/YouTube-%40Elecosys-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="Kênh YouTube @Elecosys" /></a> <a href="https://ko-fi.com/shynlee04"><img src="https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Ủng hộ qua Ko-fi" /></a> <a href="https://buymeacoffee.com/shynlee04l"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-Donate-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Ủng hộ qua Buy Me a Coffee" /></a></p>
+<p><a href="https://www.npmjs.com/package/hmoc-steward-acp"><img src="https://img.shields.io/npm/v/hmoc-steward-acp?style=for-the-badge&logo=npm&logoColor=white&color=CB3837" alt="Phiên bản npm trực tiếp" /></a> <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=for-the-badge" alt="Giấy phép MIT" /></a> <a href="https://opencode.ai"><img src="https://img.shields.io/badge/OpenCode_V2-%3E%3D2.1.4_%3C3-111827?style=for-the-badge" alt="Tương thích OpenCode V2" /></a> <a href="https://www.youtube.com/@Elecosys"><img src="https://img.shields.io/badge/YouTube-%40Elecosys-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="Kênh YouTube @Elecosys" /></a> <a href="https://ko-fi.com/shynlee04"><img src="https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Ủng hộ qua Ko-fi" /></a> <a href="https://buymeacoffee.com/shynlee04l"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-Donate-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black" alt="Ủng hộ qua Buy Me a Coffee" /></a></p>
 </div>
 
 > [!NOTE]
-> English is canonical ([README.md](../README.md)). Bản tiếng Anh là bản chuẩn; bản tiếng Việt này được đồng bộ đầy đủ với phiên bản `0.9.1`.
+> English is canonical ([README.md](../README.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này luôn được đồng bộ với nhánh chính trên GitHub.
 
-`hmoc-steward-acp` biến năm agent hỗ trợ ACP — **Devin**, **Antigravity**, **Claude Agent ACP**, **Cursor / Grok Build** và **GitHub Copilot** — thành các provider gốc trong OpenCode V2. Bạn chọn model của từng Harness trực tiếp trong OpenCode hoặc giao việc cho các phiên con, trong khi OpenCode quản lý toàn bộ lịch sử hội thoại, diff, kết quả công cụ và thẻ duyệt quyền theo dự án tại một nơi. Tài liệu cho `0.9.1`.
+`hmoc-steward-acp` biến năm agent hỗ trợ ACP — **Devin**, **Antigravity**, **Claude Agent ACP**, **Cursor / Grok Build** và **GitHub Copilot** — thành các provider gốc trong OpenCode V2. Bạn chọn model của từng Harness trực tiếp trong OpenCode hoặc giao việc cho các phiên con, trong khi OpenCode quản lý toàn bộ lịch sử hội thoại, diff, kết quả công cụ và thẻ duyệt quyền theo dự án tại một nơi.
 
 ## Cài đặt nhanh
 
-Cài đặt toàn cục từ npm qua OpenCode (không có wizard cài đặt và không tự chạy lượt đăng nhập hay prompt thử):
+**Cách chính — clone nhánh chính từ GitHub và build `dist/tui.js` bằng Bun (luôn cập nhật, không ghim phiên bản chưa phát hành):**
 
 ```bash
-opencode plugin add hmoc-steward-acp@0.9.1
+git clone --depth 1 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
+cd ~/.local/share/hmoc-steward-acp
+bun install --frozen-lockfile
+bun scripts/build-npm.ts
+```
+
+Trên Windows PowerShell, clone vào `$env:LOCALAPPDATA\hmoc-steward-acp`, build `dist/tui.js`, và ghi **một** phạm vi với `--spec (Get-Location).Path` (toàn cục) hoặc `--spec (Get-Location).Path --project "C:\path\to\repo"` (dự án).
+
+Chẩn đoán chỉ đọc trước mà không clone lại, build hay sửa cấu hình:
+
+```bash
+node bin/hmoc-steward-acp.mjs --check --project /path/to/repo        # bỏ --project /path/to/repo cho phạm vi toàn cục
+node bin/hmoc-steward-acp.mjs --diagnostics --project /path/to/repo  # bỏ --project /path/to/repo cho phạm vi toàn cục
+```
+
+Sau đó ghi **một** phạm vi từ thư mục đã clone (không chạy cả hai trừ khi bạn muốn ghi cả hai tệp):
+
+- **Phạm vi toàn cục từ mã nguồn:**
+  ```bash
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)"
+  ```
+- **Phạm vi dự án từ mã nguồn** (ghi vào tệp cấu hình dự án đã phân giải — `opencode.json`, hoặc `.opencode/opencode.jsonc` / `.opencode/opencode.json` sẵn có; giữ nguyên `--project` trên mọi lệnh):
+  ```bash
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo
+  ```
+  Nếu mã thoát `2` báo thiếu cả năm CLI Harness và bạn xác nhận muốn ghi trì hoãn theo dự án, hãy giữ nguyên `--project`:
+  ```bash
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo --force
+  ```
+
+**Quy tắc môi trường runtime và dừng an toàn khi lỗi:**
+
+- **Môi trường WSL / máy chủ OpenCode:** Luôn chẩn đoán và cấu hình bên trong đúng môi trường runtime của máy chủ OpenCode (ví dụ trong WSL khớp với checkout và `PATH` của máy chủ; tuyệt đối không trộn `PATH` Windows với máy chủ OpenCode chạy trong WSL).
+- **Khôi phục khi ngoại tuyến hoặc build dở dang:** Khi cài từ mã nguồn, nếu `git clone`, `bun install --frozen-lockfile`, hoặc `bun scripts/build-npm.ts` lỗi — hoặc thiếu `dist/tui.js` — hãy dừng lại mà không sửa bất kỳ đăng ký `opencode.json` đang hoạt động nào.
+- **Giữ nguyên bộ chọn tắt plugin:** Không xóa các bộ chọn tắt sẵn có (`"-hmoc-steward-acp"` hoặc `"-hivemind-steward-oc-devin"`) trừ khi bạn chủ định bật lại plugin.
+
+`--check` in ra đường dẫn tệp cấu hình đích đã phân giải và các tệp thực thi tìm thấy; riêng `--check` không chứng minh sự tồn tại của `dist/tui.js` hay trạng thái đăng nhập nhà cung cấp.
+
+**Tùy chọn phụ — cài từ npm (không ghim phiên bản, chỉ sau khi kiểm tra phiên bản npm trực tiếp):**
+
+Trước khi dùng npm, hãy kiểm tra huy hiệu npm trực tiếp ở trên hoặc chạy `npm view hmoc-steward-acp version` để chắc chắn bản phát hành npm không cũ hơn nhánh chính GitHub. Nếu nhánh chính GitHub đang đi trước npm, hãy dùng cách clone mã nguồn ở trên thay vì cài bản npm cũ. Khi bản npm đã ngang hoặc mới hơn nhánh chính, bạn có thể cài toàn cục qua OpenCode (không có wizard cài đặt và không tự chạy lượt đăng nhập hay prompt thử):
+
+```bash
+opencode plugin add hmoc-steward-acp
 ```
 
 Hoặc dùng trình cài đặt CLI đi kèm (`npx hmoc-steward-acp`) để kiểm tra điều kiện tiên quyết ở chế độ chỉ đọc trước, rồi ghi **một** phạm vi loại trừ lẫn nhau:
@@ -44,52 +87,9 @@ Hoặc dùng trình cài đặt CLI đi kèm (`npx hmoc-steward-acp`) để ki�
   npx hmoc-steward-acp --project /path/to/repo --force
   ```
 
-> **Thẻ GitHub-only `v0.9.0` phát hành trước đó:** Bản `v0.9.0` trên GitHub có trước khi phát hành npm `0.9.1` và chưa in dòng tệp cấu hình đích đã phân giải của `0.9.1` trong `--check`. Hãy cài `0.9.1` từ npm (`opencode plugin add hmoc-steward-acp@0.9.1`) hoặc clone thẻ `v0.9.1` từ GitHub bên dưới.
+> **Không khuyến nghị cài trực tiếp từ GitHub qua trình cài đặt plugin:** `opencode plugin add github:...` không được khuyến nghị vì trình cài đặt plugin của OpenCode lỗi ở bước chuẩn bị build cho dependency git (`git-dependency`), và npm 12 chặn mặc định `npx github:...` (`allow-git=none`). Hãy dùng cách clone nhánh chính và build cục bộ ở trên.
 
-**Quy tắc môi trường runtime và dừng an toàn khi lỗi:**
-
-- **Môi trường WSL / máy chủ OpenCode:** Luôn chẩn đoán và cấu hình bên trong đúng môi trường runtime của máy chủ OpenCode (ví dụ trong WSL khớp với checkout và `PATH` của máy chủ; tuyệt đối không trộn `PATH` Windows với máy chủ OpenCode chạy trong WSL).
-- **Khôi phục khi ngoại tuyến hoặc build dở dang:** Khi cài từ mã nguồn, nếu `git clone`, `bun install --frozen-lockfile`, hoặc `bun scripts/build-npm.ts` lỗi — hoặc thiếu `dist/tui.js` — hãy dừng lại mà không sửa bất kỳ đăng ký `opencode.json` đang hoạt động nào.
-- **Giữ nguyên bộ chọn tắt plugin:** Không xóa các bộ chọn tắt sẵn có (`"-hmoc-steward-acp"` hoặc `"-hivemind-steward-oc-devin"`) trừ khi bạn chủ định bật lại plugin.
-
-`--check` in ra đường dẫn tệp cấu hình đích đã phân giải và các tệp thực thi tìm thấy; riêng `--check` không chứng minh sự tồn tại của `dist/tui.js` hay trạng thái đăng nhập nhà cung cấp.
-
-**Thay thế — cài đặt hoặc chẩn đoán từ bản checkout mã nguồn GitHub cục bộ (`v0.9.1`):**
-
-Nếu bạn đã có bản checkout cục bộ, hãy chạy kiểm tra chỉ đọc trước mà không clone, build hay sửa cấu hình:
-
-```bash
-node bin/hmoc-steward-acp.mjs --check --project /path/to/repo        # bỏ --project /path/to/repo cho phạm vi toàn cục
-node bin/hmoc-steward-acp.mjs --diagnostics --project /path/to/repo  # bỏ --project /path/to/repo cho phạm vi toàn cục
-```
-
-Để cài mới từ mã nguồn, clone thẻ `v0.9.1` và build `dist/tui.js` bằng Bun:
-
-```bash
-git clone --depth 1 --branch v0.9.1 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
-cd ~/.local/share/hmoc-steward-acp
-bun install --frozen-lockfile
-bun scripts/build-npm.ts
-```
-
-Sau đó ghi **một** phạm vi từ thư mục đã clone (không chạy cả hai trừ khi bạn muốn ghi cả hai tệp):
-
-- **Phạm vi toàn cục từ mã nguồn:**
-  ```bash
-  node bin/hmoc-steward-acp.mjs --spec "$(pwd)"
-  ```
-- **Phạm vi dự án từ mã nguồn:**
-  ```bash
-  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo
-  ```
-  Ghi trì hoãn đã xác nhận khi thiếu cả năm Harness (giữ nguyên `--project`):
-  ```bash
-  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo --force
-  ```
-
-Trên Windows PowerShell, clone vào `$env:LOCALAPPDATA\hmoc-steward-acp`, build `dist/tui.js`, và ghi **một** phạm vi với `--spec (Get-Location).Path` (toàn cục) hoặc `--spec (Get-Location).Path --project "C:\path\to\repo"` (dự án).
-
-Các cờ cài đặt hữu ích: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--diagnostics [--json]`, `--force` (chỉ áp dụng khi mã thoát `2` do thiếu cả năm CLI Harness — không vượt qua xung đột `runtimeVariant` hay ghi đè tường minh sai; luôn giữ `--project` khi cấu hình dự án), và `--version`. Để cấu hình thủ công cho một dự án, thêm `"hmoc-steward-acp@0.9.1"` (hoặc đường dẫn tuyệt đối tới bản checkout đã build) vào mảng `plugins` trong tệp cấu hình dự án đã phân giải (`opencode.json` hoặc `.opencode/opencode.jsonc` / `.opencode/opencode.json` sẵn có), thay thế mục `hmoc-steward-acp` cũ và giữ nguyên mọi bộ chọn tắt plugin (`"-hmoc-steward-acp"` / `"-hivemind-steward-oc-devin"`).
+Các cờ cài đặt hữu ích: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--diagnostics [--json]`, `--force` (chỉ áp dụng khi mã thoát `2` do thiếu cả năm CLI Harness — không vượt qua xung đột `runtimeVariant` hay ghi đè tường minh sai; luôn giữ `--project` khi cấu hình dự án), và `--version`. Để cấu hình thủ công cho một dự án, thêm `"hmoc-steward-acp"` (hoặc đường dẫn tuyệt đối tới bản checkout đã build) vào mảng `plugins` trong tệp cấu hình dự án đã phân giải (`opencode.json` hoặc `.opencode/opencode.jsonc` / `.opencode/opencode.json` sẵn có), thay thế mục `hmoc-steward-acp` cũ và giữ nguyên mọi bộ chọn tắt plugin (`"-hmoc-steward-acp"` / `"-hivemind-steward-oc-devin"`).
 
 Bạn mới dùng OpenCode hoặc muốn trợ lý AI cài hộ? Xem [Hướng dẫn cài đặt nhờ trợ lý AI](./agent-install.vi.md) hoặc nạp [skills/hmoc-steward-acp-onboarding/SKILL.md](../skills/hmoc-steward-acp-onboarding/SKILL.md) vào trợ lý của bạn.
 
@@ -194,7 +194,7 @@ Mỗi Harness hoạt động được đăng ký làm một provider trong OpenC
 
 ## Phạm vi phân phối và kho mã nguồn
 
-Cài đặt `hmoc-steward-acp` từ npm (`opencode plugin add hmoc-steward-acp@0.9.1` hoặc `npx hmoc-steward-acp`), hoặc clone thẻ `v0.9.1` từ kho GitHub công khai tại [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) (xem mục [Cài đặt nhanh](#cài-đặt-nhanh)). Kho mã nguồn phân phối mã nguồn runtime sạch, bộ kiểm thử gốc, CI và tài liệu dành cho người dùng cuối. Kho này **không** mở tiếp nhận đóng góp mã nguồn hay pull request từ bên ngoài.
+Cài đặt `hmoc-steward-acp` từ bản checkout mã nguồn GitHub tại [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) là đường đi chính, luôn cập nhật (xem mục [Cài đặt nhanh](#cài-đặt-nhanh)). Gói npm (`hmoc-steward-acp`) là tùy chọn phụ, chỉ nên dùng sau khi xác minh phiên bản npm hiện có bằng `npm view hmoc-steward-acp version` hoặc huy hiệu npm trực tiếp ở trên, để tránh cài bản npm cũ khi nhánh chính GitHub đang đi trước. Kho mã nguồn phân phối mã nguồn runtime sạch, bộ kiểm thử gốc, CI và tài liệu dành cho người dùng cuối. Kho này **không** mở tiếp nhận đóng góp mã nguồn hay pull request từ bên ngoài.
 
 ## Tài trợ, giới thiệu và kênh cộng đồng
 
@@ -209,4 +209,4 @@ Cài đặt `hmoc-steward-acp` từ npm (`opencode plugin add hmoc-steward-acp@0
 | **Kênh YouTube** | [youtube.com/@Elecosys](https://www.youtube.com/@Elecosys) | Video hướng dẫn, demo và giới thiệu bản phát hành |
 | **Video demo YouTube** | [youtu.be/tgTFweV7bLo](https://youtu.be/tgTFweV7bLo) | Video giới thiệu sản phẩm |
 | **Cổng thông tin dự án** | [hivemind-portal.vercel.app/vi](https://hivemind-portal.vercel.app/vi) | Cổng thông tin chính thức của dự án |
-| **Kho GitHub** | [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) | Kho mã nguồn và bản phát hành `v0.9.1` |
+| **Kho GitHub** | [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) | Kho mã nguồn và nhánh chính |

@@ -9,7 +9,7 @@
 </p>
 
 <p>
-  <a href="https://www.npmjs.com/package/hmoc-steward-acp"><img src="https://img.shields.io/badge/npm-0.9.1-CB3837?style=for-the-badge&logo=npm&logoColor=white" alt="npm version 0.9.1" /></a>
+  <a href="https://www.npmjs.com/package/hmoc-steward-acp"><img src="https://img.shields.io/npm/v/hmoc-steward-acp?style=for-the-badge&logo=npm&logoColor=white&color=CB3837" alt="Live npm version" /></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=for-the-badge" alt="MIT License" /></a>
   <a href="https://opencode.ai"><img src="https://img.shields.io/badge/OpenCode_V2-%3E%3D2.1.4_%3C3-111827?style=for-the-badge" alt="OpenCode V2 compatible" /></a>
   <a href="https://www.youtube.com/@Elecosys"><img src="https://img.shields.io/badge/YouTube-%40Elecosys-FF0000?style=for-the-badge&logo=youtube&logoColor=white" alt="YouTube @Elecosys" /></a>
@@ -21,85 +21,93 @@
 
 `hmoc-steward-acp` turns five ACP coding agents — **Devin**, **Antigravity**, **Claude Agent ACP**, **Cursor / Grok Build**, and **GitHub Copilot** — into native OpenCode V2 providers across macOS, Linux, WSL, and Windows. Pick any Harness model directly in OpenCode or delegate tasks to child sessions while OpenCode keeps your transcripts, diffs, tool outputs, and permission approvals in one place.
 
-> **Language:** English is canonical ([Vietnamese](./docs/README.vi.md)). Documentation for `0.9.1`.
+> **Language:** English is canonical ([Vietnamese](./docs/README.vi.md)). Documentation tracks the live GitHub `main` branch.
 
 ## Quick install
 
-Install globally from npm with OpenCode (no setup wizard and no hidden login or probe turn):
-
-```bash
-opencode plugin add hmoc-steward-acp@0.9.1
-```
-
-Or use the bundled CLI installer (`npx hmoc-steward-acp`) to inspect prerequisites read-only first, then wire **one** mutually exclusive scope:
-
-- **Global scope** (read-only diagnosis, then global wiring):
-  ```bash
-  npx hmoc-steward-acp --check        # host, Harnesses, and resolved global target config
-  npx hmoc-steward-acp --diagnostics  # redacted diagnostic report (add --json for JSON)
-  npx hmoc-steward-acp                # wire resolved global opencode.json
-  ```
-  Confirmed missing-all deferral (global scope only):
-  ```bash
-  npx hmoc-steward-acp --force
-  ```
-- **Project scope** (wires the resolved project config—`opencode.json`, or existing `.opencode/opencode.jsonc` / `.opencode/opencode.json`; keep `--project` on every command):
-  ```bash
-  npx hmoc-steward-acp --check --project /path/to/repo        # host, Harnesses, and resolved project config
-  npx hmoc-steward-acp --diagnostics --project /path/to/repo  # redacted report for that project scope
-  npx hmoc-steward-acp --project /path/to/repo                # wire resolved project config
-  ```
-  If exit code `2` reports missing all five Harness CLIs and you explicitly want deferred project wiring, keep `--project`:
-  ```bash
-  npx hmoc-steward-acp --project /path/to/repo --force
-  ```
-
-> **Earlier GitHub-only `v0.9.0` tag:** The earlier `v0.9.0` GitHub tag was superseded by `0.9.1` prior to npm publication and predates `0.9.1`'s resolved target-config line in `--check`. Install `0.9.1` from npm (`opencode plugin add hmoc-steward-acp@0.9.1`) or clone tag `v0.9.1` from GitHub below.
+**Primary install — GitHub source checkout (`main`):** Cloning and building from GitHub always installs the current verified source and never lags behind npm publication. There is no setup wizard and no hidden login or probe turn.
 
 **Runtime environment & safe failure rules:**
 
 - **WSL / OpenCode server environment:** Diagnose and wire inside the OpenCode server's own runtime environment (for example inside WSL matching the server's checkout and `PATH`; never mix a Windows `PATH` with a WSL OpenCode server).
-- **Offline or incomplete build recovery:** When installing from source, if `git clone`, `bun install --frozen-lockfile`, or `bun scripts/build-npm.ts` fails—or `dist/tui.js` is missing—stop without modifying any existing working `opencode.json` registration.
+- **Offline or incomplete build recovery:** If `git clone`, `bun install --frozen-lockfile`, or `bun scripts/build-npm.ts` fails—or `dist/tui.js` is missing—stop without modifying any existing working `opencode.json` registration.
 - **Preserve disable selectors:** Never remove existing disable selectors (`"-hmoc-steward-acp"` or `"-hivemind-steward-oc-devin"`) unless you explicitly intend to re-enable the plugin.
+
+**Already have a local checkout? Diagnose read-only first (no build or config writes):**
+
+Global scope:
+
+```bash
+node bin/hmoc-steward-acp.mjs --check        # host, Harnesses, and resolved global target config
+node bin/hmoc-steward-acp.mjs --diagnostics  # redacted diagnostic report (add --json for JSON)
+```
+
+Project scope (keep `--project` on every project-scoped check and diagnostic command):
+
+```bash
+node bin/hmoc-steward-acp.mjs --check --project /path/to/repo        # host, Harnesses, and resolved project config
+node bin/hmoc-steward-acp.mjs --diagnostics --project /path/to/repo  # redacted report for that project scope
+```
 
 `--check` prints the resolved target config path and detected binaries; alone it proves neither `dist/tui.js` presence nor vendor authentication.
 
-**Alternative — install or diagnose from a local GitHub source checkout (`v0.9.1`):**
-
-If you already have a local checkout, run read-only checks first without cloning, building, or editing config:
+**Fresh GitHub source install — clone `main` and build `dist/tui.js` with Bun:**
 
 ```bash
-node bin/hmoc-steward-acp.mjs --check --project /path/to/repo        # omit --project /path/to/repo for global scope
-node bin/hmoc-steward-acp.mjs --diagnostics --project /path/to/repo  # omit --project /path/to/repo for global scope
-```
-
-For a fresh source install, clone tag `v0.9.1` and build `dist/tui.js` with Bun:
-
-```bash
-git clone --depth 1 --branch v0.9.1 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
+git clone --depth 1 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
 cd ~/.local/share/hmoc-steward-acp
 bun install --frozen-lockfile
 bun scripts/build-npm.ts
 ```
 
-Then wire **one** scope from the cloned directory (do not run both unless you want both files wired):
+Then wire **one** mutually exclusive scope from the cloned directory (do not run both unless you want both files wired):
 
-- **Global source scope:**
+- **Global scope** (wires resolved global OpenCode config):
   ```bash
   node bin/hmoc-steward-acp.mjs --spec "$(pwd)"
   ```
-- **Project source scope:**
+  Confirmed missing-all deferral (global scope only):
+  ```bash
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --force
+  ```
+- **Project scope** (wires the resolved project config—`opencode.json`, or existing `.opencode/opencode.jsonc` / `.opencode/opencode.json`; keep `--project` on every command):
   ```bash
   node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo
   ```
-  Confirmed missing-all deferral (keeping `--project`):
+  If exit code `2` reports missing all five Harness CLIs and you explicitly want deferred project wiring, keep `--project`:
   ```bash
   node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo --force
   ```
 
 On Windows PowerShell, clone to `$env:LOCALAPPDATA\hmoc-steward-acp`, build `dist/tui.js`, and wire **one** scope with `--spec (Get-Location).Path` (global) or `--spec (Get-Location).Path --project "C:\path\to\repo"` (project).
 
-Useful installer flags: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--diagnostics [--json]`, `--force` (applies only when exit code `2` is caused by missing all five Harness CLIs—never for conflicting `runtimeVariant` or invalid explicit overrides; always keep `--project` when wiring a project), and `--version`. For manual project wiring, add `"hmoc-steward-acp@0.9.1"` (or the absolute path to a built checkout) to the `plugins` array in the resolved project config (`opencode.json` or existing `.opencode/opencode.jsonc` / `.opencode/opencode.json`), replace any older `hmoc-steward-acp` entry, and preserve any existing disable selector (`"-hmoc-steward-acp"` / `"-hivemind-steward-oc-devin"`).
+**Secondary option — npm registry (verify live version online first):**
+
+Check the live npm badge above or run `npm view hmoc-steward-acp version` before using npm, because GitHub `main` can be ahead of npm `latest`. Never assume an unreleased version is live on npm:
+
+```bash
+npm view hmoc-steward-acp version      # confirm the live published npm version first
+opencode plugin add hmoc-steward-acp   # global install of the live npm latest release
+```
+
+Or wire one mutually exclusive scope with `npx hmoc-steward-acp` once the live npm version is verified:
+
+- Global npm scope:
+  ```bash
+  npx hmoc-steward-acp --check
+  npx hmoc-steward-acp --diagnostics
+  npx hmoc-steward-acp
+  ```
+- Project npm scope (keep `--project` on every command):
+  ```bash
+  npx hmoc-steward-acp --check --project /path/to/repo
+  npx hmoc-steward-acp --diagnostics --project /path/to/repo
+  npx hmoc-steward-acp --project /path/to/repo
+  ```
+
+> **Why not `opencode plugin add github:...` or bare `npx github:...`?** OpenCode's embedded plugin installer currently fails on git-dependency build preparation, and npm 12 blocks git specs by default (`allow-git=none`). Use the GitHub clone-and-build flow above for source installs.
+
+Useful installer flags: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--diagnostics [--json]`, `--force` (applies only when exit code `2` is caused by missing all five Harness CLIs—never for conflicting `runtimeVariant` or invalid explicit overrides; always keep `--project` when wiring a project), and `--version`. For manual project wiring, add the absolute path to your built checkout (for example `"/path/to/hmoc-steward-acp"`, or `"hmoc-steward-acp"` after verifying the live npm version) to the `plugins` array in the resolved project config (`opencode.json` or existing `.opencode/opencode.jsonc` / `.opencode/opencode.json`), replace any older `hmoc-steward-acp` entry, and preserve any existing disable selector (`"-hmoc-steward-acp"` / `"-hivemind-steward-oc-devin"`).
 
 New to OpenCode or setting up with an AI assistant? Follow the [Agent-assisted onboarding guide](./docs/agent-install.md) or load [skills/hmoc-steward-acp-onboarding/SKILL.md](./skills/hmoc-steward-acp-onboarding/SKILL.md) into your assistant.
 
@@ -204,7 +212,7 @@ To disable the plugin without uninstalling it, exclude its plugin ID in `opencod
 
 ## Vietnamese documentation
 
-English is canonical, and all five Vietnamese guides stay aligned with `0.9.1`:
+English is canonical, and all five Vietnamese guides stay aligned with GitHub `main`:
 
 - [Vietnamese README](./docs/README.vi.md)
 - [Vietnamese Quickstart guide](./docs/quickstart.vi.md)
@@ -214,7 +222,7 @@ English is canonical, and all five Vietnamese guides stay aligned with `0.9.1`:
 
 ## Distribution and repository scope
 
-Install `hmoc-steward-acp` from npm (`opencode plugin add hmoc-steward-acp@0.9.1` or `npx hmoc-steward-acp`), or clone tag `v0.9.1` from the public GitHub repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) (see [Quick install](#quick-install)). The repository ships the cleaned runtime source, root test suite, CI checks, and end-user documentation. It is **not** open for external developer contributions or pull requests.
+Install `hmoc-steward-acp` from the public GitHub repository at [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) (primary source install; see [Quick install](#quick-install)), or from npm (`opencode plugin add hmoc-steward-acp` / `npx hmoc-steward-acp`) after verifying the live published version with `npm view hmoc-steward-acp version`. The repository ships the cleaned runtime source, root test suite, CI checks, and end-user documentation. It is **not** open for external developer contributions or pull requests.
 
 ## Sponsorship, referrals, and channels
 
@@ -229,4 +237,4 @@ Install `hmoc-steward-acp` from npm (`opencode plugin add hmoc-steward-acp@0.9.1
 | **YouTube channel** | [youtube.com/@Elecosys](https://www.youtube.com/@Elecosys) | Tutorials, demos, and release walkthroughs |
 | **YouTube demo** | [youtu.be/tgTFweV7bLo](https://youtu.be/tgTFweV7bLo) | Product walkthrough video |
 | **Project portal** | [hivemind-portal.vercel.app/vi](https://hivemind-portal.vercel.app/vi) | Official project portal |
-| **GitHub repository** | [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) | Source repository and `v0.9.1` release |
+| **GitHub repository** | [github.com/shynlee04/hmoc-steward-acp](https://github.com/shynlee04/hmoc-steward-acp) | Primary source repository and releases |

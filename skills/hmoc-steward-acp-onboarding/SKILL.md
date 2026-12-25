@@ -1,35 +1,30 @@
 ---
 name: hmoc-steward-acp-onboarding
-description: Install, verify, configure, and troubleshoot hmoc-steward-acp (0.9.1 from npm or v0.9.1 from GitHub) in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
+description: Install, verify, configure, and troubleshoot hmoc-steward-acp (GitHub source main first, or live-verified npm) in OpenCode V2 for Devin, Antigravity, Claude Agent ACP, Cursor / Grok Build, and GitHub Copilot.
 ---
 
 # hmoc-steward-acp onboarding
 
-Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp` (`0.9.1` from npm, or `v0.9.1` from GitHub source) inside OpenCode V2 across macOS, Linux, WSL, and Windows.
+Follow this workflow when helping a user install, configure, verify, or troubleshoot `hmoc-steward-acp` inside OpenCode V2 across macOS, Linux, WSL, and Windows.
 
 ## 1. Diagnose read-only first, then install or wire only when needed
 
 Separate read-only diagnosis from installing, building, or writing config. There is no setup wizard and no hidden login or probe turn.
 
-- **Earlier GitHub-only `v0.9.0` tag:** The earlier `v0.9.0` tag was superseded by `0.9.1` prior to npm publication and predates `0.9.1`'s resolved target-config line in `--check`. Install `0.9.1` from npm (`opencode plugin add hmoc-steward-acp@0.9.1`) or clone tag `v0.9.1` from GitHub.
+- **GitHub-first, never advertise unpublished npm versions:** Prefer cloning and building from `https://github.com/shynlee04/hmoc-steward-acp.git` (`main`). Before using npm (`opencode plugin add hmoc-steward-acp` or `npx hmoc-steward-acp`), always verify the live published version with `npm view hmoc-steward-acp version` and never assume an unreleased version is on npm.
 - **WSL / OpenCode server environment:** Diagnose and wire inside the OpenCode server's own runtime environment (for example inside WSL matching the server's checkout and `PATH`; never mix a Windows `PATH` with a WSL OpenCode server).
-- **Offline or incomplete build recovery:** When installing from source, if `git clone`, `bun install --frozen-lockfile`, or `bun scripts/build-npm.ts` fails—or `dist/tui.js` is missing—stop without modifying any existing working `opencode.json` registration.
+- **Offline or incomplete build recovery:** If `git clone`, `bun install --frozen-lockfile`, or `bun scripts/build-npm.ts` fails—or `dist/tui.js` is missing—stop without modifying any existing working `opencode.json` registration.
 
-### 1a. Read-only diagnosis (no build or config writes)
+### 1a. Existing local checkout (read-only diagnosis, no build or config writes)
 
-Run the built-in prerequisite check for **one** scope without modifying any OpenCode config files (`npx hmoc-steward-acp`, or `node bin/hmoc-steward-acp.mjs` on an existing local checkout):
+Run the built-in prerequisite check for **one** scope without modifying any OpenCode config files:
 
 - Global scope:
   ```bash
-  npx hmoc-steward-acp --check
-  npx hmoc-steward-acp --diagnostics
+  node bin/hmoc-steward-acp.mjs --check
+  node bin/hmoc-steward-acp.mjs --diagnostics
   ```
 - Project scope (keep `--project` on every project-scoped check and diagnostic command):
-  ```bash
-  npx hmoc-steward-acp --check --project /path/to/repo
-  npx hmoc-steward-acp --diagnostics --project /path/to/repo
-  ```
-- Existing local checkout (read-only):
   ```bash
   node bin/hmoc-steward-acp.mjs --check --project /path/to/repo
   node bin/hmoc-steward-acp.mjs --diagnostics --project /path/to/repo
@@ -39,28 +34,29 @@ Run the built-in prerequisite check for **one** scope without modifying any Open
 
 Add `--json` to `--diagnostics` for machine-readable output (it includes a prefilled [Compatibility Conflict link](https://github.com/shynlee04/hmoc-steward-acp/issues/new?template=harness_compat_conflict.yml) only when a genuine host or ACP conflict is found).
 
-### 1b. Fresh install — npm primary (`0.9.1`) or GitHub source fallback (`v0.9.1`)
+### 1b. Fresh install — GitHub source (`main`, primary) or live-verified npm (secondary)
 
-Primary npm install (global):
-
-```bash
-opencode plugin add hmoc-steward-acp@0.9.1
-```
-
-Alternative GitHub source install — clone tag `v0.9.1` and build `dist/tui.js` (requires `git`, `Bun >= 1.3.0`, and `Node.js >= 20`; npm-based Claude Agent ACP and GitHub Copilot CLI routes require `Node >= 22`, see [Five-vendor prerequisites and official sign-in](https://github.com/shynlee04/hmoc-steward-acp/blob/main/docs/support.md#five-vendor-prerequisites-and-official-sign-in)):
+Primary GitHub source install — clone `main` and build `dist/tui.js` (requires `git`, `Bun >= 1.3.0`, and `Node.js >= 20`; npm-based Claude Agent ACP and GitHub Copilot CLI routes require `Node >= 22`, see [Five-vendor prerequisites and official sign-in](https://github.com/shynlee04/hmoc-steward-acp/blob/main/docs/support.md#five-vendor-prerequisites-and-official-sign-in)):
 
 ```bash
-git clone --depth 1 --branch v0.9.1 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
+git clone --depth 1 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
 cd ~/.local/share/hmoc-steward-acp
 bun install --frozen-lockfile
 bun scripts/build-npm.ts
 ```
 
-Verify `dist/tui.js` exists before wiring from source; if cloning or building fails, stop without modifying any existing working `opencode.json` registration. On Windows PowerShell, clone to `$env:LOCALAPPDATA\hmoc-steward-acp` and pass `--spec (Get-Location).Path` when wiring.
+Verify `dist/tui.js` exists before wiring; if cloning or building fails, stop without modifying any existing working `opencode.json` registration. On Windows PowerShell, clone to `$env:LOCALAPPDATA\hmoc-steward-acp` and pass `--spec (Get-Location).Path` when wiring.
+
+Secondary npm option (only after confirming the live published version with `npm view hmoc-steward-acp version`; avoid `opencode plugin add github:...` because OpenCode's plugin installer fails on git-dep build preparation, and npm 12 blocks bare `npx github:...` by default):
+
+```bash
+npm view hmoc-steward-acp version
+opencode plugin add hmoc-steward-acp
+```
 
 Inside an active OpenCode session where the plugin is loaded, two strictly read-only, zero-mutation diagnostic surfaces are also available (zero file/config writes, zero login spawns, zero external prompts):
 - **`hmoc_steward_doctor` tool:** Preferred when you need the full secret- and home-path-redacted JSON report immediately (pass `{}` for all active harnesses or `{ "harness": "<id>" }` for one).
-- **`/acp-doctor [harness]` command:** Emits a bounded, redacted one-line summary (`description`) and queues the full redacted Markdown report into synthetic session context with `resume: false`. It does **not** automatically wake the model and does not guarantee immediate display of the full report—the host UI may show only the one-line summary, and the full synthetic text is delayed until the next turn. Run `hmoc_steward_doctor` or `npx hmoc-steward-acp --diagnostics` whenever you need the full report right away.
+- **`/acp-doctor [harness]` command:** Emits a bounded, redacted one-line summary (`description`) and queues the full redacted Markdown report into synthetic session context with `resume: false`. It does **not** automatically wake the model and does not guarantee immediate display of the full report—the host UI may show only the one-line summary, and the full synthetic text is delayed until the next turn. Run `hmoc_steward_doctor` or `node bin/hmoc-steward-acp.mjs --diagnostics` (or `npx hmoc-steward-acp --diagnostics` if verified live on npm) whenever you need the full report right away.
 
 Interpret `--check` and installer exit codes accurately:
 - `0`: OpenCode V2 (`>=2.1.4 <3`) and at least one active Harness executable resolved (still check `dist/tui.js` and vendor sign-in separately).
@@ -73,31 +69,31 @@ Interpret `--check` and installer exit codes accurately:
 
 ## 2. Wire OpenCode configuration
 
-Ask the user whether they want a global or project-local installation, then run **one** mutually exclusive scope (`npx hmoc-steward-acp` for npm, or `node bin/hmoc-steward-acp.mjs --spec "$(pwd)"` from a built source checkout; on Windows PowerShell, replace `"$(pwd)"` with `(Get-Location).Path` and `/path/to/repo` with `"C:\path\to\repo"`):
+Ask the user whether they want a global or project-local installation, then run **one** mutually exclusive scope from the built source checkout (`node bin/hmoc-steward-acp.mjs --spec "$(pwd)"`, or `npx hmoc-steward-acp` after confirming the live npm version; on Windows PowerShell, replace `"$(pwd)"` with `(Get-Location).Path` and `/path/to/repo` with `"C:\path\to\repo"`):
 
-- **Global OpenCode install (recommended):**
+- **Global source install (recommended):**
   ```bash
-  npx hmoc-steward-acp
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)"
   ```
   Confirmed missing-all deferral (global scope only):
   ```bash
-  npx hmoc-steward-acp --force
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --force
   ```
-- **Project-local install** (wires the resolved project config—`opencode.json` or existing `.opencode/opencode.jsonc` / `.opencode/opencode.json`; always preserve `--project`):
+- **Project-local source install** (wires the resolved project config—`opencode.json` or existing `.opencode/opencode.jsonc` / `.opencode/opencode.json`; always preserve `--project`):
+  ```bash
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo
+  ```
+  Confirmed missing-all deferral (preserving `--project`):
+  ```bash
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo --force
+  ```
+- **Live-verified npm wiring (project scope example; omit `--project /path/to/repo` for global npm scope):**
   ```bash
   npx hmoc-steward-acp --project /path/to/repo
   ```
   Confirmed missing-all deferral (preserving `--project`):
   ```bash
   npx hmoc-steward-acp --project /path/to/repo --force
-  ```
-- **Source-checkout wiring (project scope example; omit `--project /path/to/repo` for global source scope):**
-  ```bash
-  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo
-  ```
-  Confirmed missing-all deferral from source (preserving `--project`):
-  ```bash
-  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo --force
   ```
 - **Other supported installer flags:**
   - `--scope global|project`

@@ -34,7 +34,13 @@ import {
 } from "../src/installer-config-scope.mjs"
 
 const PKG = "hmoc-steward-acp"
-const VERSION = "0.9.1"
+const VERSION = (() => {
+  try {
+    const raw = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+    if (typeof raw?.version === "string" && raw.version.trim() !== "") return raw.version.trim()
+  } catch { /* fall back only if package.json is absent */ }
+  return "0.0.0"
+})()
 // Canonical plugin registration id (src/delegation/server.ts PLUGIN_ID).
 // Minus-prefixed plugin entries are remove directives matched against this id
 // by the host — they are never install-family specs and are preserved byte-identical.

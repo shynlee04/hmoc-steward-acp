@@ -23,7 +23,7 @@ const PKG = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as
   name: string
   version: string
 }
-const INSTALL_SPEC = `opencode plugin add ${PKG.name}@${PKG.version}`
+const INSTALL_SPEC = "git clone --depth 1 https://github.com/shynlee04/hmoc-steward-acp.git"
 
 const GUIDE_PAIRS = [
   {
@@ -31,7 +31,7 @@ const GUIDE_PAIRS = [
     vi: "docs/quickstart.vi.md",
     requiredTokens: [
       INSTALL_SPEC,
-      PKG.version,
+      "npm view hmoc-steward-acp version",
       "agy_acp_server.par",
       "opencode/big-pickle",
       "`devin`",
@@ -810,22 +810,32 @@ describe("REL-04 essential user documentation language policy", () => {
     }
   })
 
-  test("docs-dynamic-version-parity: package.json, installer CLI, gui/plugin.toml, and shipped user docs share the exact same version pins", () => {
+  test("docs-dynamic-version-parity: build artifacts share package.json version while public docs stay GitHub-first with zero unpublished npm version ads", () => {
     const semverFragment = "\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?"
     const semverRe = new RegExp(`^${semverFragment}$`)
     expect(PKG.version).toMatch(semverRe)
 
     const installerSrc = readFileSync(join(REPO_ROOT, "bin/hmoc-steward-acp.mjs"), "utf8")
-    const installerMatch = /^\s*const\s+VERSION\s*=\s*"([^"]+)"/m.exec(installerSrc)
-    expect(installerMatch, "bin/hmoc-steward-acp.mjs must define const VERSION").not.toBeNull()
-    expect(installerMatch?.[1]).toBe(PKG.version)
+    expect(installerSrc, "bin/hmoc-steward-acp.mjs must derive VERSION from package.json instead of hardcoding a literal").not.toMatch(
+      /^\s*const\s+VERSION\s*=\s*"\d+\.\d+\.\d+/m,
+    )
+    expect(installerSrc).toContain('../package.json')
 
     const guiManifestSrc = readFileSync(join(REPO_ROOT, "gui/plugin.toml"), "utf8")
     const guiVersionMatch = /^\s*version\s*=\s*"([^"]+)"/m.exec(guiManifestSrc)
     expect(guiVersionMatch, "gui/plugin.toml must define version").not.toBeNull()
     expect(guiVersionMatch?.[1]).toBe(PKG.version)
 
-    const docsRequiringInstallPin: ReadonlySet<string> = new Set([
+    const docsRequiringGithubInstall: ReadonlySet<string> = new Set([
+      "README.md",
+      "docs/README.vi.md",
+      "docs/quickstart.md",
+      "docs/quickstart.vi.md",
+      "docs/agent-install.md",
+      "docs/agent-install.vi.md",
+      "skills/hmoc-steward-acp-onboarding/SKILL.md",
+    ])
+    const docsRequiringLiveNpmCheck: ReadonlySet<string> = new Set([
       "README.md",
       "docs/README.vi.md",
       "docs/quickstart.md",
@@ -836,92 +846,43 @@ describe("REL-04 essential user documentation language policy", () => {
       "docs/agent-install.vi.md",
       "skills/hmoc-steward-acp-onboarding/SKILL.md",
     ])
-    const enVersionHeaderDocs: ReadonlySet<string> = new Set([
-      "README.md",
-      "docs/quickstart.md",
-      "docs/operations.md",
-      "docs/support.md",
-      "docs/agent-install.md",
-    ])
-    const viDocsSet: ReadonlySet<string> = new Set(VIETNAMESE_DOCS.map((doc) => doc.file))
 
-    const npmPinRe = new RegExp(`${PKG.name}@(${semverFragment})`, "g")
-    const gitBranchPinRe = new RegExp(`--branch v(${semverFragment})`, "g")
-    const enDocVersionRe = new RegExp(`Documentation for \`(${semverFragment})\``, "g")
-    const viDocVersionRe = new RegExp(`Tài liệu cho \`(${semverFragment})\``, "g")
-    const viSyncBannerRe = new RegExp(`phiên bản \`(${semverFragment})\``)
+    const pinnedNpmRe = new RegExp(`${PKG.name}@(${semverFragment})`, "g")
+    const pinnedBranchRe = new RegExp(`--branch v(${semverFragment})`, "g")
+    const staticNpmBadgeRe = new RegExp(`https://img\\.shields\\.io/badge/npm-(${semverFragment})-`, "g")
+    const staticGhBadgeRe = new RegExp(`https://img\\.shields\\.io/badge/GitHub-v(${semverFragment})-`, "g")
+    const docVersionHeaderRe = new RegExp(`(?:Documentation for|Tài liệu cho|phiên bản|aligned with) \`(${semverFragment})\``, "g")
 
     for (const file of ALL_DOC_FILES) {
       const content = readFileSync(join(REPO_ROOT, file), "utf8")
 
-      const npmPins = [...content.matchAll(npmPinRe)].map((match) => match[1])
-      if (docsRequiringInstallPin.has(file)) {
-        expect(npmPins.length, `${file} must carry at least one ${PKG.name}@<version> npm install pin`).toBeGreaterThanOrEqual(1)
-      }
-      for (const pin of npmPins) {
-        expect(pin, `${file} npm install pin ${PKG.name}@${pin} must match package.json ${PKG.version}`).toBe(PKG.version)
-      }
-      for (const match of content.matchAll(gitBranchPinRe)) {
-        expect(match[1], `${file} GitHub --branch v${match[1]} must match package.json ${PKG.version}`).toBe(PKG.version)
-      }
+      expect([...content.matchAll(pinnedNpmRe)], `${file} must not hardcode pinned npm version ${PKG.name}@<ver>`).toEqual([])
+      expect([...content.matchAll(pinnedBranchRe)], `${file} must not hardcode --branch v<ver> in live docs`).toEqual([])
+      expect([...content.matchAll(staticNpmBadgeRe)], `${file} must not hardcode a static npm version badge`).toEqual([])
+      expect([...content.matchAll(staticGhBadgeRe)], `${file} must not hardcode a static GitHub version badge`).toEqual([])
+      expect([...content.matchAll(docVersionHeaderRe)], `${file} must not hardcode unpublished release version banners`).toEqual([])
 
-      const enVersions = [...content.matchAll(enDocVersionRe)].map((match) => match[1])
-      if (enVersionHeaderDocs.has(file)) {
-        expect(enVersions.length, `${file} must carry Documentation for \`<version>\``).toBeGreaterThanOrEqual(1)
+      if (docsRequiringGithubInstall.has(file)) {
+        expect(content, `${file} must include GitHub-first clone command`).toContain(INSTALL_SPEC)
       }
-      for (const ver of enVersions) {
-        expect(ver, `${file} Documentation for version must match package.json`).toBe(PKG.version)
-      }
-
-      const viVersions = [...content.matchAll(viDocVersionRe)].map((match) => match[1])
-      if (viDocsSet.has(file)) {
-        expect(viVersions.length, `${file} must carry Tài liệu cho \`<version>\``).toBeGreaterThanOrEqual(1)
-        const topLines = content.split("\n").slice(0, 12).join("\n")
-        const syncMatch = viSyncBannerRe.exec(topLines)
-        expect(syncMatch, `${file} top-of-file sync banner must state phiên bản \`<version>\``).not.toBeNull()
-        expect(syncMatch?.[1], `${file} top-of-file sync banner version must match package.json`).toBe(PKG.version)
-      }
-      for (const ver of viVersions) {
-        expect(ver, `${file} Tài liệu cho version must match package.json`).toBe(PKG.version)
+      if (docsRequiringLiveNpmCheck.has(file)) {
+        expect(content, `${file} must instruct checking live npm version online`).toContain("npm view hmoc-steward-acp version")
       }
     }
 
-    const badgeSpecs = [
-      { file: "README.md", altLabel: "npm version " },
-      { file: "docs/README.vi.md", altLabel: "Phiên bản npm " },
-    ] as const
-    const badgeUrlRe = new RegExp(`https://img\\.shields\\.io/badge/npm-(${semverFragment})-`, "g")
-    for (const { file, altLabel } of badgeSpecs) {
+    for (const file of ["README.md", "docs/README.vi.md"] as const) {
       const content = readFileSync(join(REPO_ROOT, file), "utf8")
-      const badgeUrls = [...content.matchAll(badgeUrlRe)].map((match) => match[1])
-      expect(badgeUrls.length, `${file} must include shields.io npm badge`).toBeGreaterThanOrEqual(1)
-      for (const ver of badgeUrls) {
-        expect(ver, `${file} shields.io npm badge URL version must match package.json`).toBe(PKG.version)
-      }
-
-      const altRe = new RegExp(`alt="${altLabel}(${semverFragment})"`, "g")
-      const altVersions = [...content.matchAll(altRe)].map((match) => match[1])
-      expect(altVersions.length, `${file} must include npm badge alt text`).toBeGreaterThanOrEqual(1)
-      for (const ver of altVersions) {
-        expect(ver, `${file} npm badge alt text version must match package.json`).toBe(PKG.version)
-      }
-    }
-
-    const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8")
-    const alignedMatches = [...readme.matchAll(new RegExp(`aligned with \`(${semverFragment})\``, "g"))].map((m) => m[1])
-    expect(alignedMatches.length, "README.md must declare Vietnamese guide alignment version").toBeGreaterThanOrEqual(1)
-    for (const ver of alignedMatches) {
-      expect(ver, "README.md aligned with version must match package.json").toBe(PKG.version)
+      expect(content, `${file} must use live dynamic shields.io/npm/v badge`).toContain(
+        "https://img.shields.io/npm/v/hmoc-steward-acp",
+      )
     }
 
     const security = readFileSync(join(REPO_ROOT, "SECURITY.md"), "utf8")
-    const securityMatches = [
-      ...security.matchAll(new RegExp(`\`(${semverFragment})\` is published to npm without Sigstore provenance attestation`, "g")),
-    ].map((m) => m[1])
-    expect(securityMatches.length, "SECURITY.md must state the current release version").toBeGreaterThanOrEqual(1)
-    for (const ver of securityMatches) {
-      expect(ver, "SECURITY.md release notice version must match package.json").toBe(PKG.version)
-    }
+    expect(security, "SECURITY.md must stay version-agnostic on npm publication").not.toMatch(
+      new RegExp(`\`${semverFragment}\` is published to npm`),
+    )
+    expect(security).toContain("without Sigstore provenance attestation")
+    expect(security).toContain("verify the currently published npm version online")
   })
 
   test("L1/L2 entry truthfulness, canonical five-vendor table, and reconciled precedence wording hold across user docs and onboarding skill (EN + VI)", () => {
@@ -980,7 +941,6 @@ describe("REL-04 essential user documentation language policy", () => {
       expect(content, `${name} must include project-scoped --force`).toContain("--project /path/to/repo --force")
       expect(content, `${name} must include WSL server-environment rule`).toMatch(/WSL/i)
       expect(content, `${name} must include incomplete/offline dist/tui.js stop-without-rewiring rule`).toContain("dist/tui.js")
-      expect(content, `${name} must distinguish earlier v0.9.0 tag from current source checkout`).toContain("v0.9.0")
       expect(content, `${name} must mention resolved .opencode/opencode.jsonc project config`).toContain(".opencode/opencode.jsonc")
       expect(content, `${name} must preserve disable selectors`).toContain('"-hmoc-steward-acp"')
       expect(content, `${name} must preserve legacy disable selector`).toContain('"-hivemind-steward-oc-devin"')
