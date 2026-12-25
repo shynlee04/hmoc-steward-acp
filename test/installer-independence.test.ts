@@ -11,6 +11,7 @@ import { parse } from "jsonc-parser"
 import {
   ANTIGRAVITY_REGISTRY,
   antigravityManagedRoot,
+  antigravityPlatform,
   antigravityProfile,
   resolveAntigravityBinaryName,
 } from "../src/harness-antigravity"
@@ -424,15 +425,16 @@ describe("REL-01 installer", () => {
       expect(managedDescriptor?.managedArtifactDir).toBe(agyBundle?.detect.managedArtifactDir)
       expect(managedDescriptor?.managedBinaryNames).toEqual(agyBundle?.detect.managedBinaryNames)
       expect(DECLARED_ACP_VERSIONS["antigravity"]).toBe(version)
+      const targetVersion = antigravityPlatform()?.version ?? version
       expect(antigravityManagedRoot(envFor(f))).toBe(
-        join(f.xdgData, "opencode", PLUGIN_ID, managedDescriptor?.managedArtifactDir ?? "", version),
+        join(f.xdgData, "opencode", PLUGIN_ID, managedDescriptor?.managedArtifactDir ?? "", targetVersion),
       )
       const installerSrc = readFileSync(INSTALLER, "utf8")
       expect(installerSrc).toContain("HARNESS_MANAGED_ARTIFACTS")
       expect(installerSrc).toContain("DECLARED_ACP_VERSIONS")
       expect(installerSrc).not.toContain("AGY_BINARY_NAME")
 
-      const managed = join(f.xdgData, "opencode", PLUGIN_ID, managedDescriptor?.managedArtifactDir ?? "", version)
+      const managed = join(f.xdgData, "opencode", PLUGIN_ID, managedDescriptor?.managedArtifactDir ?? "", targetVersion)
       mkdirSync(managed, { recursive: true })
       exe(managed, AGY_CMD)
       const r = run(["--project", f.project], envFor(f))

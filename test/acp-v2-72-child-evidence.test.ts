@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdir, symlink, writeFile } from "node:fs/promises"
+import { mkdir, symlink, utimes, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { resolveCrossOsEnv } from "../src/cross-os-platform"
@@ -402,12 +402,15 @@ describe("ACP-V2-72 D1: ChildProgress vs ChildTerminal differential matrix", () 
     const forceHome = await makeTempDir(bag, "agy-72-d1-force-")
     const forceData = join(forceHome, "antigravity-cli")
     await seedChild({ geminiHome: forceHome, state: "SUBAGENT_STATE_ALIVE" })
-    await writeJson(join(forceData, "brain", ROOT, ".system_generated", "messages", "force-cancel.json"), {
+    const forceCancelPath = join(forceData, "brain", ROOT, ".system_generated", "messages", "force-cancel.json")
+    await writeJson(forceCancelPath, {
       id: "fc-72",
       sender: "system",
       recipient: ROOT,
       content: "[Notice] All your subagents and background tasks have been stopped due to user force cancellation.",
     })
+    const future = new Date(Date.now() + 2_000)
+    await utimes(forceCancelPath, future, future)
     const forced = await watch({ geminiHome: forceHome })
     expect(completedEvents(forced.events)).toHaveLength(1)
     expect(completedEvents(forced.events)[0]?.state).toBe("cancelled")
