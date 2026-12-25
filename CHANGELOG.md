@@ -13,6 +13,13 @@ passed; owner interactive Tier 4 UAT remains pending.
 
 ### Added
 
+- **One-command GitHub bootstrap scripts and guided `--configure` setup:**
+  Added `scripts/install.sh` (macOS/Linux) and `scripts/install.ps1` (Windows
+  PowerShell) to clone or update, build `dist/tui.js`, and wire the canonical
+  local checkout path into OpenCode V2 without touching `opencode.json` on
+  dirty checkouts or build failures, plus an opt-in interactive `--configure`
+  wizard in `bin/hmoc-steward-acp.mjs` for scope, bridge isolation, deny
+  policy, runtime variants, and binary overrides.
 - **GitHub-first installation with live-verified npm option:** Prioritizes
   cloning and building from `https://github.com/shynlee04/hmoc-steward-acp.git`
   with `node bin/hmoc-steward-acp.mjs`, uses a dynamic live npm badge, and

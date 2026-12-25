@@ -2,7 +2,7 @@
 
 English is canonical. See also the [Vietnamese quickstart guide](./quickstart.vi.md).
 
-This tutorial takes you from an OpenCode V2 installation to your first turn with `hmoc-steward-acp`: check prerequisites, install the plugin, select a model under `devin`, `antigravity`, `claude-acp`, `cursor`, or `github-copilot-acp`, and run your first delegated task.
+This tutorial takes you from an OpenCode V2 installation to your first turn with `hmoc-steward-acp`: check prerequisites, install the plugin in one command, select a model under `devin`, `antigravity`, `claude-acp`, `cursor`, or `github-copilot-acp`, run your first delegated task, and customize options easily.
 
 ## 1. Check prerequisites per Harness
 
@@ -33,10 +33,33 @@ Documentation tracks the live GitHub `main` branch.
 Before writing config:
 
 - **WSL / OpenCode server environment:** Diagnose and wire inside the OpenCode server's own runtime environment (for example inside WSL matching the server's checkout and `PATH`, never mixing a Windows `PATH` with a WSL OpenCode server).
-- **Offline or incomplete build recovery:** If cloning, `bun install --frozen-lockfile`, or `bun scripts/build-npm.ts` fails—or `dist/tui.js` is missing—stop without modifying any existing working `opencode.json` registration.
+- **Offline or incomplete build recovery:** If cloning, `bun install --frozen-lockfile`, or `bun scripts/build-npm.ts` fails — or `dist/tui.js` is missing — stop without modifying any existing working `opencode.json` registration.
 - **Preserve disable selectors:** Keep any existing disable selector (`"-hmoc-steward-acp"` or `"-hivemind-steward-oc-devin"`) unless you explicitly intend to re-enable the plugin.
 
-**Primary install — GitHub source checkout (`main`):**
+### 1-command GitHub install (recommended)
+
+Choose **one** mutually exclusive scope (do not run both unless you want both files wired):
+
+- **macOS / Linux / WSL — global scope** (wires `OPENCODE_CONFIG_DIR` when set; otherwise XDG `$XDG_CONFIG_HOME/opencode/opencode.json` or `~/.config/opencode/opencode.json`):
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.sh | bash
+  ```
+- **macOS / Linux / WSL — project scope** (wires resolved project config — `opencode.json` or existing `.opencode/opencode.jsonc` / `.opencode/opencode.json`):
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.sh | bash -s -- --project /path/to/repo
+  ```
+- **Windows PowerShell — global scope** (uses XDG primary, falling back to `%APPDATA%\opencode` only when that XDG primary directory is absent and `%APPDATA%\opencode` exists):
+  ```powershell
+  irm https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.ps1 | iex
+  ```
+- **Windows PowerShell — project scope:**
+  ```powershell
+  $env:HMOC_PROJECT_DIR="C:\path\to\repo"; irm https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.ps1 | iex
+  ```
+
+The bootstrap script ([install.sh](https://github.com/shynlee04/hmoc-steward-acp/blob/main/scripts/install.sh) / [install.ps1](https://github.com/shynlee04/hmoc-steward-acp/blob/main/scripts/install.ps1)) clones or updates shallow `main` into `~/.local/share/hmoc-steward-acp` (`$env:LOCALAPPDATA\hmoc-steward-acp` on Windows), installs frozen dependencies, builds `dist/tui.js`, stops without editing `opencode.json` if the build fails or the checkout is dirty, and wires OpenCode cleanly.
+
+### Manual clone-and-build (inspect every step)
 
 ```bash
 git clone --depth 1 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
@@ -45,9 +68,9 @@ bun install --frozen-lockfile
 bun scripts/build-npm.ts
 ```
 
-Then choose **one** mutually exclusive scope to wire (do not run both unless you want both files wired):
+Then wire **one** mutually exclusive scope (on Windows PowerShell, clone to `$env:LOCALAPPDATA\hmoc-steward-acp` and use `--spec (Get-Location).Path`):
 
-- **Global scope** — wires your resolved global OpenCode config (`OPENCODE_CONFIG_DIR` when set; otherwise the XDG primary `$XDG_CONFIG_HOME/opencode/opencode.json` or `~/.config/opencode/opencode.json`, falling back on Windows only when that XDG primary directory is absent and an existing `%APPDATA%\opencode` directory is present):
+- **Global scope:**
   ```bash
   node bin/hmoc-steward-acp.mjs --check          # read-only check + resolved global target config
   node bin/hmoc-steward-acp.mjs --diagnostics    # redacted report (add --json for machine output)
@@ -57,7 +80,7 @@ Then choose **one** mutually exclusive scope to wire (do not run both unless you
   ```bash
   node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --force
   ```
-- **Project scope** — wires the resolved project config (`opencode.json` or existing `.opencode/opencode.jsonc` / `.opencode/opencode.json`); keep `--project` on every project-scoped command:
+- **Project scope** (keep `--project` on every project-scoped command):
   ```bash
   node bin/hmoc-steward-acp.mjs --check --project /path/to/repo          # read-only check + resolved project target config
   node bin/hmoc-steward-acp.mjs --diagnostics --project /path/to/repo    # redacted report for that project scope
@@ -68,11 +91,9 @@ Then choose **one** mutually exclusive scope to wire (do not run both unless you
   node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo --force
   ```
 
-On Windows PowerShell, clone to `$env:LOCALAPPDATA\hmoc-steward-acp`, build `dist/tui.js`, and wire **one** scope with `--spec (Get-Location).Path` (global) or `--spec (Get-Location).Path --project "C:\path\to\repo"` (project).
+### Secondary option — npm registry (verify live version online first)
 
-**Secondary option — npm registry (verify live version online first):**
-
-Check `npm view hmoc-steward-acp version` first to confirm the published npm release is current before using unpinned npm commands (`opencode plugin add github:...` fails on OpenCode's git-dependency build step, and npm 12 disables bare `npx github:...` by default):
+Check `npm view hmoc-steward-acp version` first to confirm the published npm release is current before using unpinned npm commands (`opencode plugin add github:...` fails on OpenCode's git-dependency build step, and npm 12 blocks bare `npx github:...` by default via `allow-git=none`):
 
 ```bash
 npm view hmoc-steward-acp version
@@ -108,7 +129,7 @@ At plugin load, before your first prompt, `hmoc-steward-acp` runs a bounded star
 1. Open the model picker in the OpenCode TUI or Desktop GUI.
 2. Select `devin`, `antigravity`, `claude-acp`, `cursor`, or `github-copilot-acp`, then pick a model (for example `devin/swe-2-high`, `antigravity/<model>`, `claude-acp/<model>`, `cursor/<model>`, or `github-copilot-acp/<model>`).
 3. When a model advertises effort choices, pick a variant such as `devin/swe-2-high#max`.
-4. To leave the concrete model choice to the foreign session when no live catalog is cached, pick `nd-delegate` (the **Foreign-default route**; when concrete models are discovered, `nd-delegate` is deprecated from pickers while remaining resolvable for explicit refs). When an authenticated Free account—such as Free GitHub Copilot `1.0.129`—opens a valid session without listing explicit models, `nd-delegate` stays active as **"Auto / Account default"**.
+4. To leave the concrete model choice to the foreign session when no live catalog is cached, pick `nd-delegate` (the **Foreign-default route**; when concrete models are discovered, `nd-delegate` is deprecated from pickers while remaining resolvable for explicit refs). When an authenticated Free account — such as Free GitHub Copilot `1.0.129` — opens a valid session without listing explicit models, `nd-delegate` stays active as **"Auto / Account default"**.
 
 Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip startup discovery for one process.
 
@@ -130,9 +151,61 @@ foreground and summarize what it found.
 
 Cancelling an active turn sends `session/cancel` to the bound foreign session and waits for settlement. The builtin `subagent` tool continues to work identically for standard OpenCode agents.
 
-## 6. Configure Harness options
+## 6. Easy configuration and all options
 
-When a Harness binary sits outside `PATH`, or when you want to adjust callback bridging or Copilot's runtime variant, configure options in `opencode.json`:
+Choose any of three ways to configure binary paths, callback bridging, Copilot's runtime variant, or deny persistence.
+
+### Way A — Guided CLI configurator (interactive terminal)
+
+Run `--configure` in a live terminal to pick a preset or step through custom options. It previews edits before saving, preserves JSONC comments and disable selectors (`"-hmoc-steward-acp"` / `"-hivemind-steward-oc-devin"`), never writes credentials, and fails closed cleanly in non-TTY or CI shells so automation never hangs.
+
+- **From GitHub install — global scope (macOS / Linux / WSL):**
+  ```bash
+  node ~/.local/share/hmoc-steward-acp/bin/hmoc-steward-acp.mjs --spec ~/.local/share/hmoc-steward-acp --configure
+  ```
+- **From GitHub install — project scope (macOS / Linux / WSL):**
+  ```bash
+  node ~/.local/share/hmoc-steward-acp/bin/hmoc-steward-acp.mjs --spec ~/.local/share/hmoc-steward-acp --project /path/to/repo --configure
+  ```
+- **From GitHub install — global scope (Windows PowerShell):**
+  ```powershell
+  node "$env:LOCALAPPDATA\hmoc-steward-acp\bin\hmoc-steward-acp.mjs" --spec "$env:LOCALAPPDATA\hmoc-steward-acp" --configure
+  ```
+- **From GitHub install — project scope (Windows PowerShell):**
+  ```powershell
+  node "$env:LOCALAPPDATA\hmoc-steward-acp\bin\hmoc-steward-acp.mjs" --spec "$env:LOCALAPPDATA\hmoc-steward-acp" --project "C:\path\to\repo" --configure
+  ```
+- **From verified npm install — global scope:**
+  ```bash
+  npx hmoc-steward-acp --configure
+  ```
+- **From verified npm install — project scope:**
+  ```bash
+  npx hmoc-steward-acp --project /path/to/repo --configure
+  ```
+
+### Way B — Live in-app UI (zero JSON editing)
+
+- **OpenCode TUI:** Run `/acp-harnesses` (aliases `/harnesses` and `/acp`, command `steward.acp.harnesses`).
+- **OpenCode Desktop GUI:** Open **Settings** > **ACP Harnesses** (requires OpenCode `>= 2.6.0`).
+
+A fresh UI edit in `/acp-harnesses` or Desktop Settings survives per field until the corresponding declarative `opencode.json(c)` option changes; when that declarative option changes, the updated declarative value takes precedence automatically.
+
+### Way C — Copy-paste `opencode.json` presets
+
+**1. Zero-config default** (auto-discovers installed Harnesses, cross-provider `subagent` bridge `true`, `granularDenyPolicy: "explicit-only"`):
+
+```jsonc
+{
+  "plugins": [
+    // Replace with your absolute built checkout path for GitHub installs,
+    // or keep "hmoc-steward-acp" after verifying the live npm version.
+    "hmoc-steward-acp"
+  ]
+}
+```
+
+**2. Strict same-provider isolation** (`bridge: "same-provider"` or `"same-provider-auto"`):
 
 ```jsonc
 {
@@ -141,12 +214,34 @@ When a Harness binary sits outside `PATH`, or when you want to adjust callback b
       "package": "hmoc-steward-acp",
       "options": {
         "harnesses": {
+          "devin": { "bridge": "same-provider" },
+          "antigravity": { "bridge": "same-provider" },
+          "claude-acp": { "bridge": "same-provider" },
+          "cursor": { "bridge": "same-provider" },
+          "github-copilot": { "bridge": "same-provider-auto" }
+        }
+      }
+    }
+  ]
+}
+```
+
+**3. Custom binary paths, Copilot language-server variant, and persistent plain denies:**
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "hmoc-steward-acp",
+      "options": {
+        "granularDenyPolicy": "persist-plain-reject",
+        "harnesses": {
           "antigravity": {
             "bin": "/opt/antigravity-acp/agy_acp_server.par",
             "bridge": true
           },
           "github-copilot": {
-            "runtimeVariant": "cli"
+            "runtimeVariant": "language-server"
           }
         }
       }
@@ -155,12 +250,28 @@ When a Harness binary sits outside `PATH`, or when you want to adjust callback b
 }
 ```
 
-- `harnesses.<id>.bin` sets an explicit executable path or command.
-- `harnesses.<id>.bridge` accepts `boolean | "same-provider" | "same-provider-auto"` (default `true`, enabling cross-provider `subagent` callbacks).
-- `harnesses.<id>.runtimeVariant` selects `"cli"` or `"language-server"` for `github-copilot`.
-- Top-level `granularDenyPolicy` accepts `"explicit-only"` (default: plain rejections do not auto-persist) or `"persist-plain-reject"`. A fresh UI edit in `/acp-harnesses` or Desktop Settings survives per field until the corresponding declarative `opencode.json(c)` option changes; when that declarative option changes, the updated declarative value takes precedence automatically.
+**4. Per-project disable / opt-out** (disables Steward for one repository without changing global config):
 
-You can also inspect and edit overrides, accounts, and environment variables interactively through `/acp-harnesses` in the TUI or **Settings** > **ACP Harnesses** in the Desktop GUI (requires OpenCode `>= 2.6.0`). Inside `harnesses.<id>`, `bin`, `bridge`, and `runtimeVariant` are active options; `harnesses.claude` (maps to `harnesses["claude-acp"]`), `harnesses["grok-build"]`, and `harnesses.grok` (map to `harnesses.cursor`) emit a deprecation warning and map to their canonical IDs, `models` and unknown future keys log a warning and are ignored, and known credential-shaped keys alongside retired keys (such as permission-bypass or model/thinking keys) refuse plugin load by name.
+```json
+{ "plugins": ["-hmoc-steward-acp"] }
+```
+
+### Complete options and installer flags reference
+
+| Setting / Flag | Values | Default | Effect |
+|---|---|---|---|
+| `harnesses.<id>.bin` | Executable path or command | Auto-detected | Explicit executable override; fails closed if unresolved. |
+| `harnesses.<id>.bridge` | `true` \| `false` \| `"same-provider"` \| `"same-provider-auto"` | `true` | Controls pooled loopback `opencode_subagent` callbacks (`true`: cross-provider; `"same-provider"` / `"same-provider-auto"`: same provider + OpenCode native + `"self"`; `false`: disabled). |
+| `harnesses["github-copilot"].runtimeVariant` | `"cli"` \| `"language-server"` | `"cli"` | Chooses Copilot CLI ACP vs Copilot Language Server ACP. |
+| `granularDenyPolicy` | `"explicit-only"` \| `"persist-plain-reject"` | `"explicit-only"` | Controls whether plain permission rejections persist per project and account. |
+| `HMOC_STEWARD_STARTUP_DISCOVERY` | `"off"` (env var) | Unset (enabled) | Skips startup model discovery for one OpenCode process. |
+| `--scope` / `--project [dir]` | `global` \| `project` / optional dir | `global` | Selects global vs resolved project config (`opencode.json` or `.opencode/opencode.jsonc` / `.opencode/opencode.json`). |
+| `--spec <spec>` | Path or package spec | `"hmoc-steward-acp"` | Package spec written to `plugins`. |
+| `--configure` | Flag (TTY only) | Off | Guided interactive CLI configurator; fails closed in non-TTY/CI shells. |
+| `--check` / `--diagnostics [--json]` | Flags (read-only) | Off | Inspects host/Harnesses or outputs a redacted compatibility report without editing files. |
+| `--force` / `--version` | Flags | Off | `--force` defers wiring only when all five Harnesses are absent; `--version` prints CLI version. |
+
+Inside `harnesses.<id>`, `bin`, `bridge`, and `runtimeVariant` are active options; `harnesses.claude` (maps to `harnesses["claude-acp"]`), `harnesses["grok-build"]`, and `harnesses.grok` (map to `harnesses.cursor`) emit a deprecation warning and map to their canonical IDs, `models` and unknown future keys log a warning and are ignored, and known credential-shaped keys alongside retired keys (such as permission-bypass or model/thinking keys) refuse plugin load by name.
 
 ## 7. Related guides
 

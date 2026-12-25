@@ -11,11 +11,36 @@
 > [!NOTE]
 > English is canonical ([README.md](../README.md)). Bản tiếng Anh là bản chuẩn; hướng dẫn tiếng Việt này luôn được đồng bộ với nhánh chính trên GitHub.
 
-`hmoc-steward-acp` biến năm agent hỗ trợ ACP — **Devin**, **Antigravity**, **Claude Agent ACP**, **Cursor / Grok Build** và **GitHub Copilot** — thành các provider gốc trong OpenCode V2. Bạn chọn model của từng Harness trực tiếp trong OpenCode hoặc giao việc cho các phiên con, trong khi OpenCode quản lý toàn bộ lịch sử hội thoại, diff, kết quả công cụ và thẻ duyệt quyền theo dự án tại một nơi.
+`hmoc-steward-acp` biến năm agent hỗ trợ ACP — **Devin**, **Antigravity**, **Claude Agent ACP**, **Cursor / Grok Build** và **GitHub Copilot** — thành các provider gốc trong OpenCode V2 trên macOS, Linux, WSL và Windows. Bạn chọn model của từng Harness trực tiếp trong OpenCode hoặc giao việc cho các phiên con, trong khi OpenCode quản lý toàn bộ lịch sử hội thoại, diff, kết quả công cụ và thẻ duyệt quyền theo dự án tại một nơi.
 
 ## Cài đặt nhanh
 
-**Cách chính — clone nhánh chính từ GitHub và build `dist/tui.js` bằng Bun (luôn cập nhật, không ghim phiên bản chưa phát hành):**
+### Cài 1 lệnh từ GitHub (khuyên dùng)
+
+Chọn **một** phạm vi loại trừ lẫn nhau (toàn cục hoặc dự án — không chạy cả hai trừ khi bạn muốn ghi cả hai tệp). Không có wizard cài đặt và không tự chạy lượt đăng nhập hay prompt thử.
+
+- **macOS / Linux / WSL — phạm vi toàn cục:**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.sh | bash
+  ```
+- **macOS / Linux / WSL — phạm vi dự án** (ghi vào tệp cấu hình dự án đã phân giải — `opencode.json`, hoặc `.opencode/opencode.jsonc` / `.opencode/opencode.json` sẵn có):
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.sh | bash -s -- --project /path/to/repo
+  ```
+- **Windows PowerShell — phạm vi toàn cục:**
+  ```powershell
+  irm https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.ps1 | iex
+  ```
+- **Windows PowerShell — phạm vi dự án:**
+  ```powershell
+  $env:HMOC_PROJECT_DIR="C:\path\to\repo"; irm https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.ps1 | iex
+  ```
+
+Quy trình an toàn của script cài nhanh ([install.sh](https://github.com/shynlee04/hmoc-steward-acp/blob/main/scripts/install.sh) / [install.ps1](https://github.com/shynlee04/hmoc-steward-acp/blob/main/scripts/install.ps1)): clone hoặc cập nhật nhánh `main` (shallow) vào `~/.local/share/hmoc-steward-acp` (`$env:LOCALAPPDATA\hmoc-steward-acp` trên Windows), cài dependency cố định (`bun install --frozen-lockfile`), build `dist/tui.js`, dừng lại mà không chạm vào `opencode.json` đang chạy nếu có lỗi hoặc thư mục đang bẩn, rồi ghi cấu hình OpenCode gọn gàng đồng thời giữ nguyên plugin sẵn có, chú thích JSONC và bộ chọn tắt plugin.
+
+### Clone và build thủ công (kiểm soát từng bước)
+
+Muốn tự chạy và kiểm tra từng bước? Clone nhánh chính và build `dist/tui.js` (yêu cầu `git`, `Bun >= 1.3.0` và `Node.js >= 20`):
 
 ```bash
 git clone --depth 1 https://github.com/shynlee04/hmoc-steward-acp.git ~/.local/share/hmoc-steward-acp
@@ -24,74 +49,201 @@ bun install --frozen-lockfile
 bun scripts/build-npm.ts
 ```
 
-Trên Windows PowerShell, clone vào `$env:LOCALAPPDATA\hmoc-steward-acp`, build `dist/tui.js`, và ghi **một** phạm vi với `--spec (Get-Location).Path` (toàn cục) hoặc `--spec (Get-Location).Path --project "C:\path\to\repo"` (dự án).
+Sau đó ghi **một** phạm vi từ thư mục đã clone (trên Windows PowerShell, clone vào `$env:LOCALAPPDATA\hmoc-steward-acp` và thay `"$(pwd)"` bằng `(Get-Location).Path`):
 
-Chẩn đoán chỉ đọc trước mà không clone lại, build hay sửa cấu hình:
-
-```bash
-node bin/hmoc-steward-acp.mjs --check --project /path/to/repo        # bỏ --project /path/to/repo cho phạm vi toàn cục
-node bin/hmoc-steward-acp.mjs --diagnostics --project /path/to/repo  # bỏ --project /path/to/repo cho phạm vi toàn cục
-```
-
-Sau đó ghi **một** phạm vi từ thư mục đã clone (không chạy cả hai trừ khi bạn muốn ghi cả hai tệp):
-
-- **Phạm vi toàn cục từ mã nguồn:**
+- **Phạm vi toàn cục:**
   ```bash
   node bin/hmoc-steward-acp.mjs --spec "$(pwd)"
   ```
-- **Phạm vi dự án từ mã nguồn** (ghi vào tệp cấu hình dự án đã phân giải — `opencode.json`, hoặc `.opencode/opencode.jsonc` / `.opencode/opencode.json` sẵn có; giữ nguyên `--project` trên mọi lệnh):
+  Ghi trì hoãn đã xác nhận khi thiếu cả năm CLI Harness (chỉ phạm vi toàn cục):
+  ```bash
+  node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --force
+  ```
+- **Phạm vi dự án** (giữ nguyên `--project` trên mọi lệnh theo dự án):
   ```bash
   node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo
   ```
-  Nếu mã thoát `2` báo thiếu cả năm CLI Harness và bạn xác nhận muốn ghi trì hoãn theo dự án, hãy giữ nguyên `--project`:
+  Ghi trì hoãn đã xác nhận khi thiếu cả năm CLI Harness (giữ nguyên `--project`):
   ```bash
   node bin/hmoc-steward-acp.mjs --spec "$(pwd)" --project /path/to/repo --force
   ```
 
-**Quy tắc môi trường runtime và dừng an toàn khi lỗi:**
+**Đã có bản checkout cục bộ? Chẩn đoán chỉ đọc trước (không build, không ghi tệp):**
 
-- **Môi trường WSL / máy chủ OpenCode:** Luôn chẩn đoán và cấu hình bên trong đúng môi trường runtime của máy chủ OpenCode (ví dụ trong WSL khớp với checkout và `PATH` của máy chủ; tuyệt đối không trộn `PATH` Windows với máy chủ OpenCode chạy trong WSL).
-- **Khôi phục khi ngoại tuyến hoặc build dở dang:** Khi cài từ mã nguồn, nếu `git clone`, `bun install --frozen-lockfile`, hoặc `bun scripts/build-npm.ts` lỗi — hoặc thiếu `dist/tui.js` — hãy dừng lại mà không sửa bất kỳ đăng ký `opencode.json` đang hoạt động nào.
-- **Giữ nguyên bộ chọn tắt plugin:** Không xóa các bộ chọn tắt sẵn có (`"-hmoc-steward-acp"` hoặc `"-hivemind-steward-oc-devin"`) trừ khi bạn chủ định bật lại plugin.
+- Phạm vi toàn cục:
+  ```bash
+  node bin/hmoc-steward-acp.mjs --check        # OpenCode V2, Harness và tệp cấu hình đích toàn cục
+  node bin/hmoc-steward-acp.mjs --diagnostics  # báo cáo chẩn đoán đã ẩn bí mật (thêm --json cho JSON)
+  ```
+- Phạm vi dự án (giữ nguyên `--project` trên mọi lệnh):
+  ```bash
+  node bin/hmoc-steward-acp.mjs --check --project /path/to/repo        # OpenCode V2, Harness và tệp cấu hình dự án
+  node bin/hmoc-steward-acp.mjs --diagnostics --project /path/to/repo  # báo cáo chẩn đoán cho phạm vi dự án đó
+  ```
 
 `--check` in ra đường dẫn tệp cấu hình đích đã phân giải và các tệp thực thi tìm thấy; riêng `--check` không chứng minh sự tồn tại của `dist/tui.js` hay trạng thái đăng nhập nhà cung cấp.
 
-**Tùy chọn phụ — cài từ npm (không ghim phiên bản, chỉ sau khi kiểm tra phiên bản npm trực tiếp):**
+**Quy tắc môi trường runtime và dừng an toàn khi lỗi:**
 
-Trước khi dùng npm, hãy kiểm tra huy hiệu npm trực tiếp ở trên hoặc chạy `npm view hmoc-steward-acp version` để chắc chắn bản phát hành npm không cũ hơn nhánh chính GitHub. Nếu nhánh chính GitHub đang đi trước npm, hãy dùng cách clone mã nguồn ở trên thay vì cài bản npm cũ. Khi bản npm đã ngang hoặc mới hơn nhánh chính, bạn có thể cài toàn cục qua OpenCode (không có wizard cài đặt và không tự chạy lượt đăng nhập hay prompt thử):
+- **Môi trường WSL / máy chủ OpenCode:** Luôn chẩn đoán và cấu hình bên trong đúng môi trường runtime của máy chủ OpenCode (ví dụ trong WSL khớp với checkout và `PATH` của máy chủ; không trộn `PATH` Windows với máy chủ OpenCode chạy trong WSL).
+- **Khôi phục khi ngoại tuyến hoặc build dở dang:** Nếu `git clone`, `bun install --frozen-lockfile` hoặc `bun scripts/build-npm.ts` lỗi — hoặc thiếu `dist/tui.js` — hãy dừng lại mà không sửa bất kỳ đăng ký `opencode.json` đang hoạt động nào.
+- **Giữ nguyên bộ chọn tắt plugin:** Không xóa các bộ chọn tắt sẵn có (`"-hmoc-steward-acp"` hoặc `"-hivemind-steward-oc-devin"`) trừ khi bạn chủ định bật lại plugin.
+
+### Tùy chọn phụ — cài từ npm (kiểm tra phiên bản npm trực tiếp trước)
+
+Trước khi dùng npm, hãy xem huy hiệu npm trực tiếp ở trên hoặc chạy `npm view hmoc-steward-acp version` để chắc chắn bản phát hành npm không cũ hơn nhánh chính GitHub. Không mặc định phiên bản chưa phát hành đã có trên npm:
 
 ```bash
-opencode plugin add hmoc-steward-acp
+npm view hmoc-steward-acp version      # xác nhận phiên bản npm đang phát hành trước
+opencode plugin add hmoc-steward-acp   # cài toàn cục bản npm mới nhất
 ```
 
-Hoặc dùng trình cài đặt CLI đi kèm (`npx hmoc-steward-acp`) để kiểm tra điều kiện tiên quyết ở chế độ chỉ đọc trước, rồi ghi **một** phạm vi loại trừ lẫn nhau:
+Hoặc ghi **một** phạm vi loại trừ lẫn nhau bằng `npx hmoc-steward-acp` sau khi đã xác minh phiên bản npm trực tiếp:
 
-- **Phạm vi toàn cục** (chẩn đoán chỉ đọc, rồi ghi cấu hình toàn cục):
+- Phạm vi toàn cục từ npm:
   ```bash
-  npx hmoc-steward-acp --check        # OpenCode V2, Harness và tệp cấu hình đích toàn cục
-  npx hmoc-steward-acp --diagnostics  # báo cáo chẩn đoán đã ẩn bí mật (thêm --json cho JSON)
-  npx hmoc-steward-acp                # ghi tệp opencode.json toàn cục đã phân giải
+  npx hmoc-steward-acp --check
+  npx hmoc-steward-acp --diagnostics
+  npx hmoc-steward-acp
   ```
-  Ghi trì hoãn đã xác nhận khi thiếu cả năm Harness (chỉ phạm vi toàn cục):
+- Phạm vi dự án từ npm (giữ nguyên `--project` trên mọi lệnh):
   ```bash
-  npx hmoc-steward-acp --force
-  ```
-- **Phạm vi dự án** (ghi vào tệp cấu hình dự án đã phân giải — `opencode.json`, hoặc `.opencode/opencode.jsonc` / `.opencode/opencode.json` sẵn có; giữ nguyên `--project` trên mọi lệnh):
-  ```bash
-  npx hmoc-steward-acp --check --project /path/to/repo        # OpenCode V2, Harness và tệp cấu hình dự án đã phân giải
-  npx hmoc-steward-acp --diagnostics --project /path/to/repo  # báo cáo chẩn đoán cho phạm vi dự án đó
-  npx hmoc-steward-acp --project /path/to/repo                # ghi tệp cấu hình dự án đã phân giải
-  ```
-  Nếu mã thoát `2` báo thiếu cả năm CLI Harness và bạn xác nhận muốn ghi trì hoãn theo dự án, hãy giữ nguyên `--project`:
-  ```bash
-  npx hmoc-steward-acp --project /path/to/repo --force
+  npx hmoc-steward-acp --check --project /path/to/repo
+  npx hmoc-steward-acp --diagnostics --project /path/to/repo
+  npx hmoc-steward-acp --project /path/to/repo
   ```
 
-> **Không khuyến nghị cài trực tiếp từ GitHub qua trình cài đặt plugin:** `opencode plugin add github:...` không được khuyến nghị vì trình cài đặt plugin của OpenCode lỗi ở bước chuẩn bị build cho dependency git (`git-dependency`), và npm 12 chặn mặc định `npx github:...` (`allow-git=none`). Hãy dùng cách clone nhánh chính và build cục bộ ở trên.
-
-Các cờ cài đặt hữu ích: `--scope global|project`, `--project [dir]`, `--spec <spec>`, `--check`, `--diagnostics [--json]`, `--force` (chỉ áp dụng khi mã thoát `2` do thiếu cả năm CLI Harness — không vượt qua xung đột `runtimeVariant` hay ghi đè tường minh sai; luôn giữ `--project` khi cấu hình dự án), và `--version`. Để cấu hình thủ công cho một dự án, thêm `"hmoc-steward-acp"` (hoặc đường dẫn tuyệt đối tới bản checkout đã build) vào mảng `plugins` trong tệp cấu hình dự án đã phân giải (`opencode.json` hoặc `.opencode/opencode.jsonc` / `.opencode/opencode.json` sẵn có), thay thế mục `hmoc-steward-acp` cũ và giữ nguyên mọi bộ chọn tắt plugin (`"-hmoc-steward-acp"` / `"-hivemind-steward-oc-devin"`).
+> **Vì sao không dùng `opencode plugin add github:...` hay `npx github:...`?** Trình cài đặt plugin tích hợp của OpenCode hiện lỗi ở bước chuẩn bị build cho dependency git (`git-dependency`), còn npm 12 chặn mặc định đường dẫn git (`allow-git=none`). Hãy dùng lệnh cài nhanh từ GitHub hoặc quy trình clone-và-build ở trên.
 
 Bạn mới dùng OpenCode hoặc muốn trợ lý AI cài hộ? Xem [Hướng dẫn cài đặt nhờ trợ lý AI](./agent-install.vi.md) hoặc nạp [skills/hmoc-steward-acp-onboarding/SKILL.md](../skills/hmoc-steward-acp-onboarding/SKILL.md) vào trợ lý của bạn.
+
+## Cấu hình dễ dàng và toàn bộ tùy chọn
+
+Cấu hình mặc định không cần chỉnh sửa đã chạy ngay sau khi cài. Khi cần tùy biến đường dẫn binary, cô lập subagent, biến thể runtime của Copilot hoặc chính sách lưu deny, bạn có thể chọn một trong ba cách sau.
+
+### Cách A — Trình cấu hình CLI có hướng dẫn (terminal tương tác)
+
+Chạy `--configure` trong terminal tương tác để chọn sẵn preset hoặc đi qua từng tùy chọn. Công cụ hiển thị bản xem trước thay đổi trước khi ghi, giữ nguyên chú thích JSONC và bộ chọn tắt plugin (`"-hmoc-steward-acp"` / `"-hivemind-steward-oc-devin"`), không ghi thông tin xác thực và tự đóng an toàn trong môi trường non-TTY/CI để script không bị treo.
+
+- **Từ bản cài GitHub — phạm vi toàn cục (macOS / Linux / WSL):**
+  ```bash
+  node ~/.local/share/hmoc-steward-acp/bin/hmoc-steward-acp.mjs --spec ~/.local/share/hmoc-steward-acp --configure
+  ```
+- **Từ bản cài GitHub — phạm vi dự án (macOS / Linux / WSL):**
+  ```bash
+  node ~/.local/share/hmoc-steward-acp/bin/hmoc-steward-acp.mjs --spec ~/.local/share/hmoc-steward-acp --project /path/to/repo --configure
+  ```
+- **Từ bản cài GitHub — phạm vi toàn cục (Windows PowerShell):**
+  ```powershell
+  node "$env:LOCALAPPDATA\hmoc-steward-acp\bin\hmoc-steward-acp.mjs" --spec "$env:LOCALAPPDATA\hmoc-steward-acp" --configure
+  ```
+- **Từ bản cài GitHub — phạm vi dự án (Windows PowerShell):**
+  ```powershell
+  node "$env:LOCALAPPDATA\hmoc-steward-acp\bin\hmoc-steward-acp.mjs" --spec "$env:LOCALAPPDATA\hmoc-steward-acp" --project "C:\path\to\repo" --configure
+  ```
+- **Từ bản cài npm đã xác minh — phạm vi toàn cục:**
+  ```bash
+  npx hmoc-steward-acp --configure
+  ```
+- **Từ bản cài npm đã xác minh — phạm vi dự án:**
+  ```bash
+  npx hmoc-steward-acp --project /path/to/repo --configure
+  ```
+
+### Cách B — Giao diện trực tiếp trong OpenCode (không cần sửa JSON)
+
+- **OpenCode TUI:** Chạy `/acp-harnesses` (alias `/harnesses` và `/acp`, lệnh `steward.acp.harnesses`).
+- **OpenCode Desktop GUI:** Mở **Settings** > **ACP Harnesses** (yêu cầu OpenCode `>= 2.6.0`; server và TUI hỗ trợ OpenCode V2 `>=2.1.4 <3`).
+
+Kiểm tra sức khỏe, đường dẫn ghi đè, chế độ cầu nối, biến thể Copilot, deny đã lưu, tài khoản và biến môi trường theo Harness ngay trong OpenCode. Chỉnh sửa mới trên giao diện `/acp-harnesses` hoặc Desktop Settings giữ hiệu lực theo từng trường cho đến khi tùy chọn khai báo tương ứng trong `opencode.json(c)` thay đổi; khi tùy chọn khai báo đó thay đổi, giá trị khai báo mới tự động chiếm ưu tiên.
+
+### Cách C — Mẫu `opencode.json` chép-dán nhanh
+
+Khi cấu hình thủ công hoặc lưu cấu hình vào repo dự án, đặt một mẫu vào `opencode.json` (hoặc `.opencode/opencode.jsonc` / `.opencode/opencode.json` sẵn có), thay thế mục `hmoc-steward-acp` cũ thay vì thêm bản trùng.
+
+**1. Mặc định không cần cấu hình** — tự khám phá mọi Harness đã cài, bật cầu nối `subagent` xuyên provider (`true`) và `granularDenyPolicy: "explicit-only"`:
+
+```jsonc
+{
+  "plugins": [
+    // Dùng đường dẫn tuyệt đối tới bản checkout đã build (ví dụ "/path/to/hmoc-steward-acp") khi cài từ GitHub,
+    // hoặc "hmoc-steward-acp" sau khi xác minh phiên bản npm trực tiếp.
+    "hmoc-steward-acp"
+  ]
+}
+```
+
+**2. Cô lập nghiêm ngặt cùng provider** — chỉ cho phép mỗi Harness gọi `"self"`, các provider gốc của OpenCode và agent cùng provider trong khi từ chối các Harness ACP ngoại lai khác (`"same-provider-auto"` chỉ bật cầu nối cùng provider khi có subagent tùy chỉnh cùng provider):
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "hmoc-steward-acp",
+      "options": {
+        "harnesses": {
+          "devin": { "bridge": "same-provider" },
+          "antigravity": { "bridge": "same-provider" },
+          "claude-acp": { "bridge": "same-provider" },
+          "cursor": { "bridge": "same-provider" },
+          "github-copilot": { "bridge": "same-provider-auto" }
+        }
+      }
+    }
+  ]
+}
+```
+
+**3. Đường dẫn binary tùy chỉnh, biến thể Copilot language-server và lưu deny thường:**
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "hmoc-steward-acp",
+      "options": {
+        "granularDenyPolicy": "persist-plain-reject",
+        "harnesses": {
+          "devin": { "bin": "devin" },
+          "antigravity": {
+            "bin": "/opt/antigravity-acp/agy_acp_server.par",
+            "bridge": true
+          },
+          "github-copilot": {
+            "runtimeVariant": "language-server"
+          }
+        }
+      }
+    }
+  ]
+}
+```
+
+**4. Tắt riêng cho từng dự án** — tắt Steward trong một kho mã mà không sửa cấu hình toàn cục (bí danh cũ `"-hivemind-steward-oc-devin"` vẫn được hỗ trợ kèm cảnh báo ngừng khuyến nghị):
+
+```json
+{ "plugins": ["-hmoc-steward-acp"] }
+```
+
+### Bảng tham chiếu đầy đủ tùy chọn và cờ cài đặt
+
+| Tùy chọn / Cờ | Giá trị hợp lệ | Mặc định | Tác dụng |
+|---|---|---|---|
+| `harnesses.<id>.bin` | Đường dẫn hoặc tên lệnh thực thi | Tự phát hiện | Ghi đè tường minh cho `devin`, `antigravity`, `claude-acp`, `cursor`, hoặc `github-copilot`. Báo lỗi ngay nếu không phân giải được, không rơi sang ứng viên khác. |
+| `harnesses.<id>.bridge` | `true` \| `false` \| `"same-provider"` \| `"same-provider-auto"` | `true` | Điều khiển cầu nối loopback dùng chung `opencode_subagent` / `opencode_subagent_cancel`. `true` cho phép gọi xuyên provider; `"same-provider"` / `"same-provider-auto"` chặn Harness ACP ngoại lai khác; `false` tắt cầu nối đóng an toàn. |
+| `harnesses["github-copilot"].runtimeVariant` | `"cli"` \| `"language-server"` | `"cli"` | Chọn `copilot --acp` hoặc `copilot-language-server --acp` (cùng bản dự phòng `npx` theo yêu cầu tương ứng). |
+| `granularDenyPolicy` | `"explicit-only"` \| `"persist-plain-reject"` | `"explicit-only"` | Khóa cấp cao nhất. `"explicit-only"` giữ từ chối thường chỉ có hiệu lực một lần; `"persist-plain-reject"` lưu deny chi tiết theo dự án và tài khoản. |
+| `HMOC_STEWARD_STARTUP_DISCOVERY` | `"off"` (biến môi trường) | Không đặt (bật) | Bỏ qua phép dò model lúc khởi động cho một tiến trình OpenCode. |
+| `--scope` | `global` \| `project` | `global` | Chọn cấu hình đích toàn cục hay dự án (loại trừ lẫn nhau với `--project` khi đặt `global`). |
+| `--project [dir]` | Đường dẫn thư mục (tùy chọn) | Thư mục hiện tại | Ghi/kiểm tra tệp cấu hình dự án đã phân giải (`opencode.json` hoặc `.opencode/opencode.jsonc` / `.opencode/opencode.json` sẵn có). Giữ nguyên `--project` trên mọi lệnh theo dự án. |
+| `--spec <spec>` | Đường dẫn checkout cục bộ hoặc tên gói | `"hmoc-steward-acp"` | Giá trị gói ghi vào `plugins` (dùng `"$(pwd)"` hoặc `(Get-Location).Path` cho bản build cục bộ từ GitHub). |
+| `--configure` | Cờ (chỉ terminal TTY tương tác) | Tắt | Mở trình cấu hình CLI có hướng dẫn (chọn preset hoặc tùy chỉnh từng bước); xem trước thay đổi, giữ chú thích JSONC và bộ chọn tắt, đóng an toàn trong non-TTY/CI. |
+| `--check` | Cờ (chỉ đọc) | Tắt | In phiên bản OpenCode V2, các binary Harness tìm thấy và tệp cấu hình đích mà không ghi tệp (không chứng minh `dist/tui.js` hay trạng thái đăng nhập). |
+| `--diagnostics [--json]` | Cờ (chỉ đọc) | Tắt | Xuất báo cáo tương thích đã ẩn đường dẫn home và bí mật (`--json` cho JSON thô), chỉ kèm liên kết báo lỗi điền sẵn khi có xung đột thật. |
+| `--force` | Cờ | Tắt | Cho phép ghi trì hoãn **chỉ** khi mã thoát `2` do thiếu cả năm CLI Harness (không vượt qua xung đột `runtimeVariant` hay ghi đè sai; luôn giữ `--project` cho phạm vi dự án). |
+| `--version` | Cờ | Tắt | In phiên bản gói CLI đang chạy và thoát. |
+
+Bên trong `harnesses.<id>`, các khóa hoạt động là `bin`, `bridge` và `runtimeVariant`. `harnesses.claude` (ánh xạ sang `harnesses["claude-acp"]`), `harnesses["grok-build"]` và `harnesses.grok` (ánh xạ sang `harnesses.cursor`) phát cảnh báo ngừng khuyến nghị và ánh xạ về ID chuẩn; khóa cũ `models` cùng các khóa mới chưa ngừng hỗ trợ chỉ ghi cảnh báo rồi bỏ qua, còn các khóa có dạng thông tin xác thực đã biết cùng các khóa đã ngừng hỗ trợ (như khóa bỏ qua quyền hoặc khóa chọn model/thinking) đều làm từ chối nạp plugin kèm tên khóa.
 
 ## Tính năng nổi bật
 
@@ -128,41 +280,10 @@ Mỗi Harness hoạt động được đăng ký làm một provider trong OpenC
 - **OpenCode sở hữu bản ghi hội thoại:** OpenCode giữ toàn bộ lịch sử tin nhắn, diff, phần công cụ và checkpoint.
 - **Liên tục qua `/compact` và khởi động lại:** Khi bạn chạy `/compact` hoặc khởi động lại OpenCode, các phiên gắn kết vẫn tiếp tục được, giữ nguyên quyền của agent đang hoạt động và xoay vòng sạch sang phiên ngoại lai mới khi cần mà không mất ngữ cảnh.
 
-### 5. Giao diện quản lý gốc trên TUI và Desktop GUI
+### 5. Quản lý trực quan qua TUI, Desktop GUI và CLI
 
-- **Lệnh TUI:** Chạy `/acp-harnesses` (alias `/harnesses` và `/acp`, lệnh `steward.acp.harnesses`).
-- **Desktop GUI:** Mở **Settings** > **ACP Harnesses** (hoặc chạy `/acp-harnesses`). Plugin Desktop/Web GUI Psychoscript (`gui/plugin.toml`, contract `1.22`) yêu cầu OpenCode `>= 2.6.0`, trong khi server và TUI vẫn tương thích OpenCode V2 `>=2.1.4 <3`.
-- **Tùy chọn theo dự án trong `opencode.json`:** Cấu hình đường dẫn tệp thực thi, cầu nối gọi ngược subagent và biến thể runtime của Copilot:
-
-```jsonc
-{
-  "plugins": [
-    {
-      "package": "hmoc-steward-acp",
-      "options": {
-        "harnesses": {
-          "devin": {
-            "bin": "devin"
-          },
-          "antigravity": {
-            "bin": "/opt/antigravity-acp/agy_acp_server.par",
-            "bridge": true
-          },
-          "github-copilot": {
-            "runtimeVariant": "cli"
-          }
-        }
-      }
-    }
-  ]
-}
-```
-
-- `harnesses.<id>.bin` đặt đường dẫn hoặc tên lệnh thực thi tường minh và báo lỗi ngay nếu không phân giải được.
-- `harnesses.<id>.bridge` nhận `boolean | "same-provider" | "same-provider-auto"` (mặc định `true`, bật gọi ngược `subagent` xuyên provider; `"same-provider"` và `"same-provider-auto"` cho phép `"self"`, các provider gốc của OpenCode và agent cùng provider trong khi từ chối các Harness ACP ngoại lai khác; `false` tắt cầu nối).
-- `harnesses.<id>.runtimeVariant` nhận `"cli"` hoặc `"language-server"` cho `github-copilot`.
-- Khóa cấp cao nhất `granularDenyPolicy` nhận `"explicit-only"` (mặc định: từ chối thường chỉ có hiệu lực một lần, không tự lưu) hoặc `"persist-plain-reject"` (chủ động bật lưu khi từ chối thường). Chỉnh sửa mới trên giao diện `/acp-harnesses` hoặc Desktop Settings giữ hiệu lực theo từng trường cho đến khi tùy chọn khai báo tương ứng trong `opencode.json(c)` thay đổi; khi tùy chọn khai báo đó thay đổi, giá trị khai báo mới tự động chiếm ưu tiên.
-- Bên trong `harnesses.<id>`, các khóa hoạt động là `bin`, `bridge` và `runtimeVariant`. `harnesses.claude` (ánh xạ sang `harnesses["claude-acp"]`), `harnesses["grok-build"]` và `harnesses.grok` (ánh xạ sang `harnesses.cursor`) phát cảnh báo ngừng khuyến nghị và ánh xạ về ID chuẩn; khóa cũ `models` cùng các khóa mới chưa ngừng hỗ trợ chỉ ghi cảnh báo rồi bỏ qua, còn các khóa có dạng thông tin xác thực đã biết cùng các khóa đã ngừng hỗ trợ (như khóa bỏ qua quyền hoặc khóa chọn model/thinking) đều làm từ chối nạp plugin kèm tên khóa.
+- **TUI và Desktop GUI:** Chạy `/acp-harnesses` (alias `/harnesses` và `/acp`, lệnh `steward.acp.harnesses`) trong TUI, hoặc mở **Settings** > **ACP Harnesses** trong Desktop GUI (`gui/plugin.toml`, contract `1.22`, yêu cầu OpenCode `>= 2.6.0`; server và TUI vẫn tương thích OpenCode V2 `>=2.1.4 <3`).
+- **CLI có hướng dẫn và mẫu cấu hình:** Chạy `--configure` để cấu hình từng bước qua terminal hoặc chép mẫu `opencode.json` đã kiểm chứng tại mục [Cấu hình dễ dàng và toàn bộ tùy chọn](#cấu-hình-dễ-dàng-và-toàn-bộ-tùy-chọn).
 
 ### 6. Quyền chuẩn hóa xuyên Harness, lưu `Allow always` theo dự án và chẩn đoán
 
@@ -185,7 +306,7 @@ Mỗi Harness hoạt động được đăng ký làm một provider trong OpenC
 
 ## Tài liệu hướng dẫn
 
-- [Hướng dẫn bắt đầu nhanh](./quickstart.vi.md) ([English](./quickstart.md)) — điều kiện tiên quyết, cài đặt, lưu ý bảo mật `opencode/big-pickle` và lượt chạy đầu tiên
+- [Hướng dẫn bắt đầu nhanh](./quickstart.vi.md) ([English](./quickstart.md)) — điều kiện tiên quyết, cài đặt 1 lệnh, cấu hình dễ dàng, lưu ý bảo mật `opencode/big-pickle` và lượt chạy đầu tiên
 - [Hướng dẫn vận hành](./operations.vi.md) ([English](./operations.md)) — khám phá khởi động, chọn model, phiên con, quyền và tùy chọn
 - [Tham chiếu hỗ trợ và an toàn](./support.vi.md) ([English](./support.md)) — chẩn đoán lỗi, doctor, so sánh `google-ai-plan` và `antigravity/*`, ranh giới xác thực, khôi phục và giới hạn nền tảng
 - [Hướng dẫn cài đặt nhờ trợ lý AI](./agent-install.vi.md) ([English](./agent-install.md)) — mẫu lệnh copy-paste và danh sách kiểm tra cho trợ lý AI

@@ -28,6 +28,10 @@ export type InstallerPluginPlan =
       readonly blocked: boolean
     }
 
+export interface PlanInstallerPluginOptions {
+  readonly isStewardSpec?: (target: string) => boolean
+}
+
 export declare const familyOfPluginSpec: (target: string) => "old" | "new" | undefined
 export declare const canonicalJson: (value: unknown) => string
 export declare const resolveInstallerConfigPath: (
@@ -40,6 +44,7 @@ export declare const planInstallerPluginEntries: (
   entries: readonly unknown[],
   spec: string,
   pluginId: string,
+  options?: PlanInstallerPluginOptions,
 ) => InstallerPluginPlan
 export declare const writeInstallerConfigAtomically: (
   file: string,

@@ -58,7 +58,7 @@ Tham chiếu model có dạng `provider/model` hoặc `provider/model#variant`. 
 
 ## 6. Tùy chọn tệp thực thi và cầu nối MCP
 
-Các khóa tùy chọn hoạt động trong `harnesses.<id>` ở `opencode.json` (cùng khóa cấp cao nhất `granularDenyPolicy`). Xem [Điều kiện tiên quyết và đăng nhập chính thức của năm nhà cung cấp](./support.vi.md#điều-kiện-tiên-quyết-và-đăng-nhập-chính-thức-của-năm-nhà-cung-cấp) để lấy liên kết cài đặt chính thức, yêu cầu `Node >= 22` cho tuyến npm Claude ACP / Copilot CLI và dự phòng runner theo yêu cầu (khám phá khởi động không tự tải runner):
+Bạn có thể chỉnh tùy chọn qua trình cấu hình CLI tương tác (`--configure` từ bản checkout cục bộ hoặc bản npm đã xác minh; tự đóng an toàn trong môi trường non-TTY/CI), trực tiếp trong OpenCode qua `/acp-harnesses` hay Desktop **Settings** > **ACP Harnesses**, hoặc khai báo trong `opencode.json` (xem [Cấu hình dễ dàng và toàn bộ tùy chọn](./quickstart.vi.md#6-cấu-hình-dễ-dàng-và-toàn-bộ-tùy-chọn) và [README](./README.vi.md#cấu-hình-dễ-dàng-và-toàn-bộ-tùy-chọn) để lấy mẫu chép-dán và danh sách cờ CLI). Các khóa tùy chọn hoạt động trong `harnesses.<id>` ở `opencode.json` (cùng khóa cấp cao nhất `granularDenyPolicy`) được liệt kê bên dưới. Xem [Điều kiện tiên quyết và đăng nhập chính thức của năm nhà cung cấp](./support.vi.md#điều-kiện-tiên-quyết-và-đăng-nhập-chính-thức-của-năm-nhà-cung-cấp) để lấy liên kết cài đặt chính thức, yêu cầu `Node >= 22` cho tuyến npm Claude ACP / Copilot CLI và dự phòng runner theo yêu cầu (khám phá khởi động không tự tải runner):
 
 | Tùy chọn | Tác dụng |
 |---|---|

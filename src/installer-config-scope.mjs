@@ -50,8 +50,12 @@ export const canonicalJson = (v) =>
       : val,
   )
 
-export const planInstallerPluginEntries = (entries, spec, pluginId) => {
-  const specIsNew = familyOfPluginSpec(spec) === "new"
+export const planInstallerPluginEntries = (entries, spec, pluginId, options = {}) => {
+  const isStewardSpec = typeof options?.isStewardSpec === "function" ? options.isStewardSpec : () => false
+  const specFamily = familyOfPluginSpec(spec)
+  const specIsLocalSteward = specFamily === undefined && isStewardSpec(spec)
+  const specIsSteward = specFamily === "new" || specIsLocalSteward
+
   const plans = entries.map((entry, i) => {
     if (typeof entry === "string") {
       return entry.startsWith("-") && entry.length > 1
@@ -65,8 +69,14 @@ export const planInstallerPluginEntries = (entries, spec, pluginId) => {
   })
 
   for (const p of plans) {
-    p.final = p.kind !== "remove" && specIsNew && p.target !== undefined && familyOfPluginSpec(p.target) === "old" ? spec : p.target
-    p.finalFamily = p.kind === "remove" ? undefined : familyOfPluginSpec(p.final ?? "")
+    p.final =
+      p.kind !== "remove" && specIsSteward && p.target !== undefined && familyOfPluginSpec(p.target) === "old"
+        ? spec
+        : p.target
+    p.finalFamily =
+      p.kind === "remove"
+        ? undefined
+        : (familyOfPluginSpec(p.final ?? "") ?? (p.final !== undefined && isStewardSpec(p.final) ? "new" : undefined))
   }
 
   const barrierIdxs = plans.filter((p) => p.kind === "remove" && matchesStewardDisableSelector(p.target)).map((p) => p.i)
@@ -77,8 +87,9 @@ export const planInstallerPluginEntries = (entries, spec, pluginId) => {
     firstFamilyAddIdx !== undefined &&
     barrierIdxs.some((b) => firstFamilyAddIdx < b && b < p.i)
 
-  if (specIsNew) {
-    const familyFinals = [
+  let familyFinals = []
+  if (specIsSteward) {
+    familyFinals = [
       ...new Set(
         plans
           .filter((p) => (p.kind === "add-string" || p.kind === "add-object") && p.finalFamily !== undefined && !isPostBarrierBareIdReenable(p))
@@ -155,10 +166,13 @@ export const planInstallerPluginEntries = (entries, spec, pluginId) => {
     packagesMap.set(p.final, id)
     enabled.add(id)
   }
-  const covered = specIsNew
-    ? [...packagesMap.keys()].some((t) => familyOfPluginSpec(t) === "new")
+  const covered = specIsSteward
+    ? [...packagesMap.keys()].some((t) => familyOfPluginSpec(t) === "new" || isStewardSpec(t))
     : packagesMap.has(spec)
-  const blocked = !enabled.has(pluginId) && removedUs && familyOfPluginSpec(spec) !== undefined
+  const blocked = !enabled.has(pluginId) && removedUs && (specFamily !== undefined || specIsLocalSteward)
+  if (specIsLocalSteward && !blocked && familyFinals.length === 1 && familyFinals[0] !== spec) {
+    return { ok: false, kind: "multiple-specs", specs: [familyFinals[0], spec] }
+  }
   return { ok: true, plans, dropped, covered, blocked }
 }
 

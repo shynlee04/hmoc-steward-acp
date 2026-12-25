@@ -57,7 +57,7 @@ Set `HMOC_STEWARD_STARTUP_DISCOVERY=off` to skip startup discovery for a single 
 
 ## 6. Executable options and the MCP bridge
 
-Active configuration keys under `harnesses.<id>` in `opencode.json` (plus top-level `granularDenyPolicy`). See [Five-vendor prerequisites and official sign-in](./support.md#five-vendor-prerequisites-and-official-sign-in) for official vendor install links, `Node >= 22` requirements for npm Claude ACP / Copilot CLI routes, and on-demand runner fallbacks (startup discovery never auto-downloads runners):
+Configure options through the guided interactive CLI (`--configure` from your local checkout or verified npm install; fails closed in non-TTY/CI shells), live in OpenCode via `/acp-harnesses` or Desktop **Settings** > **ACP Harnesses**, or declaratively in `opencode.json` (see [Easy configuration and all options](./quickstart.md#6-easy-configuration-and-all-options) and [README](../README.md#easy-configuration-and-all-options) for copy-paste presets and all CLI flags). Active configuration keys under `harnesses.<id>` in `opencode.json` (plus top-level `granularDenyPolicy`) are listed below. See [Five-vendor prerequisites and official sign-in](./support.md#five-vendor-prerequisites-and-official-sign-in) for official vendor install links, `Node >= 22` requirements for npm Claude ACP / Copilot CLI routes, and on-demand runner fallbacks (startup discovery never auto-downloads runners):
 
 | Option | Effect |
 |---|---|

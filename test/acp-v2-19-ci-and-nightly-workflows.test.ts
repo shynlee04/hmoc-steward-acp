@@ -79,7 +79,7 @@ function listPublicTestFiles(root: string): string[] {
 }
 
 describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue forms, and triage workflow", () => {
-  test("ci.yml defines a 3-OS verify matrix, public-safe release-suites, 4-way sharded test coverage (>80%), SHA-pinned actions, and zero private leaks", () => {
+  test("ci.yml defines a 3-OS single-macOS verify matrix, 6-way sharded test coverage, explicit timeouts/concurrency, SHA-pinned actions, and zero private leaks", () => {
     const raw = readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8")
     expect(raw).not.toContain("release-public.yml")
     expect(raw).not.toContain("check-baseline")
@@ -98,6 +98,12 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     const permissions = wf.permissions
     expect(isRecord(permissions) ? permissions : undefined).toEqual({ contents: "read" })
 
+    const concurrency = wf.concurrency
+    expect(isRecord(concurrency), "ci.yml must declare top-level concurrency").toBe(true)
+    if (!isRecord(concurrency)) return
+    expect(concurrency.group).toBe("ci-${{ github.ref }}")
+    expect(concurrency["cancel-in-progress"]).toBe(true)
+
     const jobs = wf.jobs
     expect(isRecord(jobs)).toBe(true)
     if (!isRecord(jobs)) return
@@ -107,6 +113,11 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     if (!isRecord(verify)) return
 
     expect(verify["runs-on"]).toBe("${{ matrix.os }}")
+    const verifyTimeout = verify["timeout-minutes"]
+    expect(typeof verifyTimeout, "ci.yml verify must set a numeric timeout-minutes").toBe("number")
+    if (typeof verifyTimeout !== "number") return
+    expect(verifyTimeout).toBeGreaterThan(0)
+    expect(verifyTimeout).toBeLessThanOrEqual(15)
     const strategy = verify.strategy
     expect(isRecord(strategy)).toBe(true)
     if (!isRecord(strategy)) return
@@ -115,28 +126,29 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     if (!isRecord(matrix)) return
     expect(matrix.os).toEqual(["macos-15", "ubuntu-latest", "windows-latest"])
 
-    const releaseSuites = jobs["release-suites"]
-    expect(isRecord(releaseSuites)).toBe(true)
-    if (!isRecord(releaseSuites)) return
-    expect(releaseSuites["runs-on"]).toBe("macos-15")
+    expect(jobs["release-suites"], "release-suites must stay retired to avoid a second macos-15 runner").toBeUndefined()
 
     const testShards = jobs["test-shards"]
     expect(isRecord(testShards)).toBe(true)
     if (!isRecord(testShards)) return
     expect(testShards["runs-on"]).toBe("ubuntu-latest")
+    const shardTimeout = testShards["timeout-minutes"]
+    expect(typeof shardTimeout, "ci.yml test-shards must set a numeric timeout-minutes").toBe("number")
+    if (typeof shardTimeout !== "number") return
+    expect(shardTimeout).toBeGreaterThan(0)
+    expect(shardTimeout).toBeLessThanOrEqual(12)
     const shardStrategy = testShards.strategy
     expect(isRecord(shardStrategy)).toBe(true)
     const shardMatrix = isRecord(shardStrategy) && isRecord(shardStrategy.matrix) ? shardStrategy.matrix : undefined
-    expect(Array.isArray(shardMatrix?.shard) ? shardMatrix.shard : []).toEqual([0, 1, 2, 3])
+    expect(Array.isArray(shardMatrix?.shard) ? shardMatrix.shard : []).toEqual([0, 1, 2, 3, 4, 5])
+    const shardSteps = Array.isArray(testShards.steps) ? testShards.steps.filter(isRecord) : []
+    const shardRunStep = shardSteps.find((s) => typeof s.run === "string" && s.run.includes("SHARD_COUNT"))
+    const shardEnv = isRecord(shardRunStep) && isRecord(shardRunStep.env) ? shardRunStep.env : {}
+    expect(shardEnv.SHARD_INDEX).toBe("${{ matrix.shard }}")
+    expect(shardEnv.SHARD_COUNT).toBe("6")
 
     const runSteps = collectRunSteps(wf)
-    const releaseSuiteRuns = runSteps
-      .filter((s) => s.job === "release-suites")
-      .map((s) => s.run)
-      .join("\n")
-    expect(releaseSuiteRuns).toContain("test/launch-resolution.test.ts")
-    expect(releaseSuiteRuns).toContain("test/packed-payload-smoke.test.ts")
-    expect(releaseSuiteRuns).not.toContain("test/sync-public.test.ts")
+    expect(runSteps.filter((s) => s.job === "release-suites")).toEqual([])
 
     const verifySteps = runSteps.filter((s) => s.job === "verify")
     for (const step of runSteps) {
@@ -164,6 +176,7 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     expect(winRun).toContain("test/core/")
     expect(winRun).toContain("test/protocol/")
     expect(winRun).toContain("test/acp-v2-19-ci-and-nightly-workflows.test.ts")
+    expect(winRun).not.toContain("--timings")
     expect(winRun).not.toContain("test/acp.test.ts")
     expect(winRun).not.toContain("test/installer-independence.test.ts")
     expect(winRun).not.toContain("test/journeys/")
@@ -171,9 +184,13 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
 
     const posixRun = posixSteps.map((s) => s.run).join("\n")
     expect(posixRun).toContain("test/cross-os-platform.test.ts")
+    expect(posixRun).toContain("test/process-ownership.test.ts")
+    expect(posixRun).toContain("test/acp-v2-17-cross-os-portability.test.ts")
     expect(posixRun).toContain("test/installer-independence.test.ts")
-    expect(posixRun).toContain("test/acp.test.ts")
-    expect(posixRun).toContain("test/journeys/")
+    expect(posixRun).toContain("test/packed-payload-smoke.test.ts")
+    expect(posixRun).not.toContain("--timings")
+    expect(posixRun).not.toContain("test/acp.test.ts")
+    expect(posixRun).not.toContain("test/journeys/")
 
     // Public test shard runner covers >80% (100%) of all public test files.
     const publicTests = listPublicTestFiles(REPO_ROOT)
@@ -185,6 +202,20 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     expect(shardRuns).toContain("public-manifest-contract")
     expect(shardRuns).toContain("SHARD_INDEX")
     expect(shardRuns).toContain("SHARD_COUNT")
+    expect(shardRuns).not.toContain('"--timings"')
+
+    const nightly = parseYamlFile(".github/workflows/nightly-upstream-alignment.yml")
+    const nightlyJobs = isRecord(nightly.jobs) ? nightly.jobs : undefined
+    const checkUpstream = isRecord(nightlyJobs) ? nightlyJobs["check-upstream"] : undefined
+    expect(isRecord(checkUpstream), "nightly-upstream-alignment.yml must declare check-upstream").toBe(true)
+    if (isRecord(checkUpstream)) {
+      const nightlyTimeout = checkUpstream["timeout-minutes"]
+      expect(typeof nightlyTimeout, "nightly check-upstream must set a numeric timeout-minutes").toBe("number")
+      if (typeof nightlyTimeout === "number") {
+        expect(nightlyTimeout).toBeGreaterThan(0)
+        expect(nightlyTimeout).toBeLessThanOrEqual(10)
+      }
+    }
   })
 
   test("public GitHub Issue Forms disable blank issues and capture redacted --diagnostics, OS/arch, OpenCode version, and Harness version", () => {
@@ -291,6 +322,12 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     expect(isRecord(triageJob)).toBe(true)
     if (isRecord(triageJob)) {
       expect(triageJob.if).toBe("github.repository == 'shynlee04/hmoc-steward-acp'")
+      const triageTimeout = triageJob["timeout-minutes"]
+      expect(typeof triageTimeout, "triage-public-issues.yml must set a numeric timeout-minutes").toBe("number")
+      if (typeof triageTimeout === "number") {
+        expect(triageTimeout).toBeGreaterThan(0)
+        expect(triageTimeout).toBeLessThanOrEqual(10)
+      }
     }
     const steps = Object.values(jobs)
       .filter(isRecord)
@@ -361,6 +398,8 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     expect([...PUBLIC_REPO_REQUIRED_SCRIPTS].sort()).toEqual([
       "build-npm.ts",
       "check-upstream-versions.ts",
+      "install.ps1",
+      "install.sh",
       "scan-secrets.ts",
       "upstream-version-utils.ts",
     ])
@@ -374,6 +413,8 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
       ".github/workflows/ci.yml",
       ".github/workflows/nightly-upstream-alignment.yml",
       "scripts/build-npm.ts",
+      "scripts/install.ps1",
+      "scripts/install.sh",
       "scripts/scan-secrets.ts",
       "scripts/check-upstream-versions.ts",
       "scripts/upstream-version-utils.ts",
@@ -386,6 +427,8 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
       ".github/workflows/release-readback.yml",
       "scripts/sync-and-release-local.ts",
       "scripts/local-cron-triage-template.sh",
+      "scripts/antigravity-acp-1.4.0-receipt.json",
+      "scripts/lib/sharded-runner.ts",
       "scripts/check-baseline.ts",
       "scripts/local-build.mjs",
       "scripts/release-gate.ts",
@@ -398,6 +441,7 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
       "test/sync-public.test.ts",
       "test/release-local.test.ts",
       "test/private-workflows.test.ts",
+      "test/sharded-runner.test.ts",
     ]
 
     for (const p of admittedPublicPaths) {
@@ -406,6 +450,8 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     for (const p of refusedPrivatePaths) {
       expect(FORBIDDEN_PUBLIC_REPO_RE.test(p), `FORBIDDEN_PUBLIC_REPO_RE must refuse ${p}`).toBe(true)
     }
+    expect(FORBIDDEN_PUBLIC_REPO_RE.test("scripts/lib/sharded-runner.ts")).toBe(true)
+    expect(FORBIDDEN_PUBLIC_REPO_RE.test("test/sharded-runner.test.ts")).toBe(true)
   })
 
   test("triage-public-issues.yml script executes safely: labels compat/bug, comments with deterministic triage banner only when diagnostics missing, and never closes", async () => {

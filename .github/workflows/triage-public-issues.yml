@@ -21,6 +21,7 @@ jobs:
   triage:
     if: github.repository == 'shynlee04/hmoc-steward-acp'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: label, classify, and refresh deterministic triage checklist
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0

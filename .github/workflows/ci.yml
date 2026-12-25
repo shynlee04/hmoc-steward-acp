@@ -9,13 +9,21 @@ on:
 permissions:
   contents: read
 
-# Deterministic 3-OS verification gate + sharded public behavioral suite.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Deterministic 3-OS verification gate + 6-way sharded public behavioral suite.
 # Runs typecheck, structural boundary/link suites, secret scanning over `src`,
 # OS-scoped behavioral suites, packed payload checks, sharded public test
-# coverage (>80% of public test files), and `npm pack --dry-run`. This workflow
-# never publishes. Every GitHub expression stays outside `run:` blocks.
+# coverage (100% of public test files across balanced shards), and
+# `npm pack --dry-run` under explicit timeouts and concurrency. Only one
+# `macos-15` runner (the verify matrix) and no separate release-suites job, so
+# macOS runner concurrency is never contended. This workflow never publishes.
+# Every GitHub expression stays outside `run:` blocks.
 jobs:
   verify:
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -32,10 +40,10 @@ jobs:
       - name: fast deterministic gate
         shell: bash
         run: bun run check:fast
-      - name: cross-OS, installer, fake-ACP, and journey suites (POSIX)
+      - name: cross-OS, installer, and packed payload suites (POSIX)
         if: runner.os != 'Windows'
         shell: bash
-        run: bun test test/cross-os-platform.test.ts test/process-ownership.test.ts test/acp-v2-17-cross-os-portability.test.ts test/acp.test.ts test/installer-independence.test.ts test/journeys/
+        run: bun test test/cross-os-platform.test.ts test/process-ownership.test.ts test/acp-v2-17-cross-os-portability.test.ts test/installer-independence.test.ts test/packed-payload-smoke.test.ts
       - name: cross-OS, core, protocol, and workflow suites (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -44,25 +52,12 @@ jobs:
         shell: bash
         run: npm pack --dry-run
 
-  release-suites:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.5.0
-      - name: install dependencies
-        shell: bash
-        run: bun install --frozen-lockfile
-      - name: launch resolution, installer envelope, secret scanner, and packed payload suites
-        shell: bash
-        run: bun test test/launch-resolution.test.ts test/installer-envelope.test.ts test/secret-scanner.test.ts test/packed-payload-smoke.test.ts
-
   test-shards:
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -76,7 +71,7 @@ jobs:
         shell: bash
         env:
           SHARD_INDEX: ${{ matrix.shard }}
-          SHARD_COUNT: "4"
+          SHARD_COUNT: "6"
         run: |
           set -euo pipefail
           bun -e '

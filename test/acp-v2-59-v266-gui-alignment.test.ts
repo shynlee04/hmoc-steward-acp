@@ -278,7 +278,7 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
     expect(isRecord(deps) ? deps["@opentui/solid"] : undefined).toBe("0.9.18")
     expect(isRecord(deps) ? deps["bun-types"] : undefined).toBe("1.5.0")
 
-    for (const workflow of ["release-public.yml", "release-readback.yml", "nightly-upstream-alignment.yml"]) {
+    for (const workflow of ["ci.yml", "nightly-upstream-alignment.yml"]) {
       const text = readFileSync(join(ROOT, ".github", "workflows", workflow), "utf8")
       expect(text).toContain("bun-version: 1.5.0")
       expect(text).not.toContain("bun-version: 1.4.5")

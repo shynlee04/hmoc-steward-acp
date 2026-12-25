@@ -856,6 +856,11 @@ describe("REL-04 essential user documentation language policy", () => {
     for (const file of ALL_DOC_FILES) {
       const content = readFileSync(join(REPO_ROOT, file), "utf8")
 
+      expect(content, `${file} must not advertise current package version ${PKG.version}`).not.toContain(PKG.version)
+      expect(content, `${file} must not contain pinned ${PKG.name}@ spec`).not.toContain(`${PKG.name}@`)
+      expect(content, `${file} must not hardcode static img.shields.io/badge/npm- badge`).not.toContain(
+        "img.shields.io/badge/npm-",
+      )
       expect([...content.matchAll(pinnedNpmRe)], `${file} must not hardcode pinned npm version ${PKG.name}@<ver>`).toEqual([])
       expect([...content.matchAll(pinnedBranchRe)], `${file} must not hardcode --branch v<ver> in live docs`).toEqual([])
       expect([...content.matchAll(staticNpmBadgeRe)], `${file} must not hardcode a static npm version badge`).toEqual([])
@@ -1010,6 +1015,69 @@ describe("REL-04 essential user documentation language policy", () => {
       )
     }
     expect(agentInstallVi).toContain(viSupportAnchor)
+  })
+
+  test("docs-one-command-bootstrap-and-easy-configuration: EN + VI docs and onboarding skill lock 1-command bootstrap, --configure, and easy configuration presets/options", () => {
+    const installShUrl = "https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.sh"
+    const installPs1Url = "https://raw.githubusercontent.com/shynlee04/hmoc-steward-acp/main/scripts/install.ps1"
+
+    const primaryInstallDocs: readonly string[] = [
+      "README.md",
+      "docs/README.vi.md",
+      "docs/quickstart.md",
+      "docs/quickstart.vi.md",
+    ]
+    for (const file of primaryInstallDocs) {
+      const content = readFileSync(join(REPO_ROOT, file), "utf8")
+      expect(content, `${file} must advertise 1-command install.sh global bootstrap`).toContain(
+        `curl -fsSL ${installShUrl} | bash`,
+      )
+      expect(content, `${file} must advertise 1-command install.sh project bootstrap`).toContain(
+        `curl -fsSL ${installShUrl} | bash -s -- --project /path/to/repo`,
+      )
+      expect(content, `${file} must advertise 1-command install.ps1 bootstrap`).toContain(
+        `irm ${installPs1Url} | iex`,
+      )
+      expect(content, `${file} must document PowerShell HMOC_PROJECT_DIR project scope`).toContain("HMOC_PROJECT_DIR")
+      expect(content, `${file} must document --configure guided setup`).toContain("--configure")
+      expect(content, `${file} must document same-provider isolation preset`).toContain("same-provider")
+      expect(content, `${file} must document same-provider-auto isolation option`).toContain("same-provider-auto")
+      expect(content, `${file} must document granularDenyPolicy option`).toContain("granularDenyPolicy")
+      expect(content, `${file} must document persist-plain-reject option`).toContain("persist-plain-reject")
+      expect(content, `${file} must document /acp-harnesses live UI`).toContain("/acp-harnesses")
+    }
+
+    const agentAndSkillDocs: readonly string[] = [
+      "docs/agent-install.md",
+      "docs/agent-install.vi.md",
+      "skills/hmoc-steward-acp-onboarding/SKILL.md",
+    ]
+    for (const file of agentAndSkillDocs) {
+      const content = readFileSync(join(REPO_ROOT, file), "utf8")
+      expect(content, `${file} must advertise 1-command install.sh bootstrap`).toContain(installShUrl)
+      expect(content, `${file} must advertise 1-command install.ps1 bootstrap`).toContain(installPs1Url)
+      expect(content, `${file} must document HMOC_PROJECT_DIR project scope`).toContain("HMOC_PROJECT_DIR")
+      expect(content, `${file} must document --configure flag`).toContain("--configure")
+      expect(content, `${file} must warn agents against invoking --configure in non-TTY shells`).toMatch(/non-TTY/i)
+    }
+
+    const crossRefDocs: readonly string[] = [
+      "docs/operations.md",
+      "docs/operations.vi.md",
+      "docs/support.md",
+      "docs/support.vi.md",
+    ]
+    for (const file of crossRefDocs) {
+      const content = readFileSync(join(REPO_ROOT, file), "utf8")
+      expect(content, `${file} must cross-reference --configure`).toContain("--configure")
+    }
+
+    const supportDocs: readonly string[] = ["docs/support.md", "docs/support.vi.md"]
+    for (const file of supportDocs) {
+      const content = readFileSync(join(REPO_ROOT, file), "utf8")
+      expect(content, `${file} must include install.sh recovery command`).toContain(installShUrl)
+      expect(content, `${file} must include install.ps1 recovery command`).toContain(installPs1Url)
+    }
   })
 })
 

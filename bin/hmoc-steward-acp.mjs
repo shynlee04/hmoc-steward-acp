@@ -9,7 +9,7 @@
 // Exit codes: 0 ok · 1 opencode missing/not a supported v2 · 2 conflict, invalid override, or no usable Harness · 3 config error
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs"
 import path from "node:path"
-import { applyEdits, findNodeAtLocation, modify, parse, parseTree } from "jsonc-parser"
+import { parse } from "jsonc-parser"
 // Cross-platform behavior comes from the shared plain-JS platform seam.
 import {
   envVar, expandFallbackCandidates, expandHomePath, fileUriToPath, findExecutable,
@@ -26,12 +26,16 @@ import {
 import { HARNESS_DIAGNOSTIC_LABELS, HARNESS_MANAGED_ARTIFACTS, HARNESS_PROVIDER_IDS, HARNESS_UI_DESCRIPTORS } from "../src/harness-descriptors.mjs"
 import { formatDiagnosticsCliOutput, formatEditInvariantFailure } from "../src/core/conflict-diagnostics.mjs"
 import {
-  canonicalJson,
   familyOfPluginSpec,
   planInstallerPluginEntries,
   resolveInstallerConfigPath,
   writeInstallerConfigAtomically,
 } from "../src/installer-config-scope.mjs"
+import {
+  applyConfiguredPluginEntry,
+  createReadlinePrompt,
+  runInteractiveConfigure,
+} from "../src/installer-configure.mjs"
 
 const PKG = "hmoc-steward-acp"
 const VERSION = (() => {
@@ -66,10 +70,11 @@ const invokedCmd = (() => {
   return PKG
 })()
 
-const USAGE = `Usage: ${invokedCmd} [--scope global|project] [--project [dir]] [--spec <spec>] [--check] [--diagnostics [--json]] [--force] [--version]`
+const USAGE = `Usage: ${invokedCmd} [--scope global|project] [--project [dir]] [--spec <spec>] [--configure] [--check] [--diagnostics [--json]] [--force] [--version]`
 const HELP_LINES = [
   USAGE,
   `  --scope project is the same as --project alone (cwd); --project <dir> selects the directory.`,
+  `  --configure launches an interactive guided setup for scope, bridge isolation, deny policy, runtime variants, and binary overrides (requires a TTY).`,
   `  --check prints read-only host/Harness detection and the resolved target config path (does not verify dist/tui.js or sign-in).`,
   `  --diagnostics emits a redacted compatibility report (--json for raw JSON) without modifying config.`,
   `  The entry is appended after existing plugins (legacy entries upgrade in place); --force applies only when no Harness CLI is detected.`,
@@ -81,11 +86,12 @@ const fail = (code, lines) => {
 }
 
 const parseArgs = (argv) => {
-  const parsed = { version: false, help: false, check: false, diagnostics: false, json: false, force: false, spec: undefined, scope: undefined, project: false, projectDir: undefined }
+  const parsed = { version: false, help: false, configure: false, check: false, diagnostics: false, json: false, force: false, spec: undefined, scope: undefined, project: false, projectDir: undefined }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === "--version" || arg === "-v") parsed.version = true
     else if (arg === "--help" || arg === "-h") parsed.help = true
+    else if (arg === "--configure") parsed.configure = true
     else if (arg === "--check") parsed.check = true
     else if (arg === "--diagnostics") parsed.diagnostics = true
     else if (arg === "--json") parsed.json = true
@@ -110,6 +116,9 @@ const parseArgs = (argv) => {
     }
   }
   if (parsed.json && !parsed.diagnostics) fail(3, [`[${PKG}] --json requires --diagnostics.`, USAGE])
+  if (parsed.configure && (parsed.check || parsed.diagnostics)) {
+    fail(3, [`[${PKG}] --configure cannot be combined with --check or --diagnostics.`, USAGE])
+  }
   return parsed
 }
 
@@ -123,6 +132,17 @@ if (cli.help) { for (const line of HELP_LINES) console.log(line); process.exit(0
 // (explicit path vs PATH×PATHEXT sweep) probed permission-first, no content
 // read, no shell, ever.
 const hostCtx = resolveCrossOsEnv()
+const isTruthyCi = (value) => {
+  if (typeof value !== "string") return false
+  const normalized = value.trim().toLowerCase()
+  return normalized !== "" && normalized !== "0" && normalized !== "false"
+}
+if (cli.configure && (isTruthyCi(envVar(hostCtx.env, "CI", hostCtx.platform)) || !process.stdin.isTTY || !process.stdout.isTTY)) {
+  fail(3, [
+    `[${PKG}] --configure requires an interactive terminal (TTY) outside CI.`,
+    `Edit opencode.json declaratively or manage Harness options inside OpenCode with /acp-harnesses.`,
+  ])
+}
 const safeTry = (fn, fallback) => {
   try { return fn() } catch { return fallback }
 }
@@ -131,79 +151,10 @@ const safeOnPath = (bin) => safeTry(() => findExecutable(bin, process.cwd(), hos
 const resolveExe = (v) =>
   v === "." || v === ".." ? (safeIsExeFile(path.resolve(v)) ? path.resolve(v) : undefined) : safeOnPath(v)
 
-const canon = canonicalJson
-
 // The guarded JSONC atomic write both write legs share: an exclusively
 // owned, uniquely named same-directory temp, then an atomic rename with
 // the original file mode preserved.
 const atomicConfigWrite = (file, updated) => writeInstallerConfigAtomically(file, updated, { hostCtx, fail, packageName: PKG })
-
-// Plugin entries land as a pure insertion over parseTree spans.
-// Only the new entry text and its separating comma are added.
-const JSONC_INDENT = " ".repeat(FMT.formattingOptions.tabSize)
-
-// The whitespace between an offset's line start and the offset itself —
-// null when the node does not open its own line (a compact container).
-const lineIndent = (text, offset) => {
-  const start = text.lastIndexOf("\n", offset - 1) + 1
-  const lead = text.slice(start, offset)
-  return /^[ \t]*$/.test(lead) ? lead : null
-}
-
-const spliceAt = (text, offset, inserted) => `${text.slice(0, offset)}${inserted}${text.slice(offset)}`
-
-const rowJson = (row, indent) =>
-  indent === null
-    ? JSON.stringify(row)
-    : JSON.stringify(row, null, FMT.formattingOptions.tabSize)
-        .split("\n")
-        .map((line, i) => (i === 0 ? line : indent + line))
-        .join("\n")
-
-// Appends rows at an array node's tail by pure insertion — after the last
-// element, or directly before `]` when the array is empty.
-const appendArrayRows = (text, arrayNode, rows) => {
-  const close = arrayNode.offset + arrayNode.length - 1
-  const children = arrayNode.children ?? []
-  if (children.length === 0) {
-    if (text.slice(arrayNode.offset + 1, close).includes("\n")) {
-      const closeIndent = lineIndent(text, close) ?? ""
-      const indent = closeIndent + JSONC_INDENT
-      const body = rows.map((row) => rowJson(row, indent)).join(`,\n${indent}`)
-      return spliceAt(text, close, `${indent}${body}\n${closeIndent}`)
-    }
-    return spliceAt(text, close, rows.map((row) => JSON.stringify(row)).join(", "))
-  }
-  const last = children[children.length - 1]
-  const indent = lineIndent(text, last.offset)
-  const separator = indent === null ? ", " : `,\n${indent}`
-  return spliceAt(text, last.offset + last.length, separator + rows.map((row) => rowJson(row, indent)).join(separator))
-}
-
-// The absent-key case of the same rule: `"<key>": [...]` is appended at
-// the object node's tail by pure insertion.
-const appendArrayProperty = (text, objectNode, key, rows) => {
-  const close = objectNode.offset + objectNode.length - 1
-  const children = objectNode.children ?? []
-  if (children.length === 0) {
-    if (text.slice(objectNode.offset + 1, close).includes("\n")) {
-      const closeIndent = lineIndent(text, close) ?? ""
-      const propIndent = closeIndent + JSONC_INDENT
-      const elemIndent = propIndent + JSONC_INDENT
-      const body = rows.map((row) => rowJson(row, elemIndent)).join(`,\n${elemIndent}`)
-      return spliceAt(text, close, `${propIndent}"${key}": [\n${elemIndent}${body}\n${propIndent}]\n${closeIndent}`)
-    }
-    return spliceAt(text, close, `"${key}": [${rows.map((row) => JSON.stringify(row)).join(", ")}]`)
-  }
-  const last = children[children.length - 1]
-  const propIndent = lineIndent(text, last.offset)
-  if (propIndent === null) {
-    return spliceAt(text, last.offset + last.length, `, "${key}": [${rows.map((row) => JSON.stringify(row)).join(", ")}]`)
-  }
-  const elemIndent = propIndent + JSONC_INDENT
-  const body = rows.map((row) => rowJson(row, elemIndent)).join(`,\n${elemIndent}`)
-  return spliceAt(text, last.offset + last.length, `,\n${propIndent}"${key}": [\n${elemIndent}${body}\n${propIndent}]`)
-}
 
 // ---- Detection report (--check) ----------------------------------------
 // The posture fields are the detection fold's — detected / declared /
@@ -304,88 +255,53 @@ const spec = cli.spec ?? PKG
 if (cli.scope === "global" && cli.project) {
   fail(3, [`[${PKG}] --scope global and --project are mutually exclusive — pick one scope.`])
 }
-const projectScope = cli.project || cli.scope === "project"
-const scope =
-  projectScope
+const isFileAt = (candidate) => {
+  try { return statSync(candidate, { throwIfNoEntry: false })?.isFile() === true } catch { return false }
+}
+const resolveScopeConfigPath = (isProject) => {
+  const targetDir = isProject
     ? path.resolve(cli.projectDir !== undefined && cli.projectDir !== "" ? cli.projectDir : ".")
     : resolveGlobalOpenCodeConfigDir(hostCtx)
-
-// An unreachable scope directory still resolves to a new root opencode.json.
-// The wiring leg fails at its own write boundary.
-const configPath = resolveInstallerConfigPath(scope, (candidate) => {
-  try {
-    return statSync(candidate, { throwIfNoEntry: false })?.isFile() === true
-  } catch {
-    return false
-  }
-}, projectScope, hostCtx.platform)
-
-let configError
-let text = "{}"
-if (existsSync(configPath)) {
-  try {
-    text = readFileSync(configPath, "utf8")
-  } catch (error) {
-    if (!cli.diagnostics) throw error
-    const reason = error instanceof Error ? error.message : String(error)
-    configError = `unreadable config at ${configPath} (${reason})`
-  }
+  return resolveInstallerConfigPath(targetDir, isFileAt, isProject, hostCtx.platform)
 }
-const errors = []
-const config = parse(text, errors, { allowTrailingComma: true })
-if (configError === undefined && (errors.length || typeof config !== "object" || config === null || Array.isArray(config))) {
-  configError = `invalid JSONC at ${configPath}`
-  if (!cli.diagnostics) {
-    fail(3, [
-      `[${PKG}] cannot safely edit ${configPath} (invalid JSONC).`,
-      `Add this entry manually: { "plugins": ["${spec}", ...] }`,
-    ])
+const readScopeConfig = (isProject, strict) => {
+  const targetPath = resolveScopeConfigPath(isProject)
+  let err
+  let rawText = "{}"
+  if (existsSync(targetPath)) {
+    try {
+      rawText = readFileSync(targetPath, "utf8")
+    } catch (error) {
+      if (strict) throw error
+      err = `unreadable config at ${targetPath} (${error instanceof Error ? error.message : String(error)})`
+    }
   }
-}
-const plugins = configError === undefined && "plugins" in config ? config.plugins : undefined
-if (plugins !== undefined && !Array.isArray(plugins)) {
-  configError = `non-array "plugins" in ${configPath}`
-  if (!cli.diagnostics) {
-    fail(3, [`[${PKG}] ${configPath} has a non-array "plugins" — fix or edit manually.`])
+  const parseErrors = []
+  const parsedDoc = parse(rawText, parseErrors, { allowTrailingComma: true })
+  if (err === undefined && (parseErrors.length || typeof parsedDoc !== "object" || parsedDoc === null || Array.isArray(parsedDoc))) {
+    err = `invalid JSONC at ${targetPath}`
+    if (strict) {
+      fail(3, [
+        `[${PKG}] cannot safely edit ${targetPath} (invalid JSONC).`,
+        `Add this entry manually: { "plugins": ["${spec}", ...] }`,
+      ])
+    }
   }
+  const rawPlugins = err === undefined && "plugins" in parsedDoc ? parsedDoc.plugins : undefined
+  if (rawPlugins !== undefined && !Array.isArray(rawPlugins)) {
+    err = `non-array "plugins" in ${targetPath}`
+    if (strict) fail(3, [`[${PKG}] ${targetPath} has a non-array "plugins" — fix or edit manually.`])
+  }
+  return { configPath: targetPath, text: rawText, entries: Array.isArray(rawPlugins) ? rawPlugins : [], configError: err }
 }
-const entries = Array.isArray(plugins) ? plugins : []
 
 // Plugin-option overrides are explicit executable claims too. They ride on
 // this family's existing add entries — the nested `harnesses.<id>.bin`
 // facets plus the legacy flat `<harness>_bin` aliases.
 const envClaims = []
-const optionClaims = []
 const addClaim = (target, harness, label, raw) => {
   if (raw === undefined) return
   target.push({ harness, label, bin: raw })
-}
-// A path-spelled package spec may still load THIS plugin — a
-// `.local-builds/<sha>` snapshot, a `file:` spec this installer itself
-// wrote, or a fork checkout. Identity is evidence, never spelling: the
-// resolved directory's package.json must name a member of this family's
-// own name set — the same OLD_BASES/NEW_BASES vocabulary the name-spelled
-// path accepts, so a pre-rename install is recognized too (read, never
-// executed). Any other outcome — another package, an unresolvable or
-// non-path spec — stays foreign and its options are never scanned as our
-// claims.
-const thisPluginEntry = (spec) => {
-  if (family(spec) !== undefined) return true
-  try {
-    const decoded = fileUriToPath(spec, hostCtx.platform)
-    const token = decoded.startsWith("file:") ? decoded.slice(5) : decoded
-    const expanded = expandHomePath(token, hostCtx)
-    const pathSpelled =
-      decoded !== spec || decoded.startsWith("file:") || expanded === "." || expanded === ".." ||
-      expanded.startsWith("./") || expanded.startsWith("../") || expanded.startsWith(".\\") || expanded.startsWith("..\\") ||
-      (expanded.startsWith(".") && hasPathSeparator(expanded, hostCtx.platform)) || isAbsolutePathToken(expanded, hostCtx.platform)
-    if (!pathSpelled) return false
-    const dir = isAbsolutePathToken(expanded, hostCtx.platform) ? expanded : path.resolve(path.dirname(configPath), expanded)
-    const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"))
-    return pkg !== null && typeof pkg === "object" && !Array.isArray(pkg) && typeof pkg.name === "string" && family(pkg.name) !== undefined
-  } catch {
-    return false
-  }
 }
 for (const id of RUNTIME_HARNESS_IDS) {
   const resolution = HARNESS_ACP_RESOLUTION[id]
@@ -400,85 +316,181 @@ for (const id of RUNTIME_HARNESS_IDS) {
     }
   }
 }
-const runtimeVariantByHarness = {}
-const runtimeVariantConflicts = []
-const malformedOptionClaims = []
-for (const e of entries) {
-  if (e === null || typeof e !== "object" || Array.isArray(e) || typeof e.package !== "string") continue
-  if (!thisPluginEntry(e.package)) continue
-  const options = e.options
-  if (options === undefined) continue
-  if (options === null || typeof options !== "object" || Array.isArray(options)) {
-    malformedOptionClaims.push({ label: "option options", bin: options })
-    continue
+
+// A path-spelled package spec may still load THIS plugin — a
+// `.local-builds/<sha>` snapshot, a `file:` spec this installer itself
+// wrote, or a fork checkout. Identity is evidence, never spelling: the
+// resolved directory's package.json must name a member of this family's
+// own name set — the same OLD_BASES/NEW_BASES vocabulary the name-spelled
+// path accepts, so a pre-rename install is recognized too (read, never
+// executed). Any other outcome — another package, an unresolvable or
+// non-path spec — stays foreign and its options are never scanned as our
+// claims.
+const thisPluginEntryFor = (cfgPath) => (candidate) => {
+  if (family(candidate) !== undefined) return true
+  try {
+    const decoded = fileUriToPath(candidate, hostCtx.platform)
+    const token = decoded.startsWith("file:") ? decoded.slice(5) : decoded
+    const expanded = expandHomePath(token, hostCtx)
+    const pathSpelled =
+      decoded !== candidate || decoded.startsWith("file:") || expanded === "." || expanded === ".." ||
+      expanded.startsWith("./") || expanded.startsWith("../") || expanded.startsWith(".\\") || expanded.startsWith("..\\") ||
+      (expanded.startsWith(".") && hasPathSeparator(expanded, hostCtx.platform)) || isAbsolutePathToken(expanded, hostCtx.platform)
+    if (!pathSpelled) return false
+    const dir = isAbsolutePathToken(expanded, hostCtx.platform) ? expanded : path.resolve(path.dirname(cfgPath), expanded)
+    const pkg = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"))
+    return pkg !== null && typeof pkg === "object" && !Array.isArray(pkg) && typeof pkg.name === "string" && family(pkg.name) !== undefined
+  } catch {
+    return false
   }
-  const harnesses = options.harnesses
-  if (harnesses !== undefined) {
-    if (harnesses === null || typeof harnesses !== "object" || Array.isArray(harnesses)) {
-      malformedOptionClaims.push({ label: "option harnesses", bin: harnesses })
-    } else {
-      for (const id of RUNTIME_HARNESS_IDS) {
-        const keys = new Set([id, ...(HARNESS_ACP_RESOLUTION[id]?.configAliases ?? [])])
-        for (const key of keys) {
-          if (typeof key !== "string" || key === "") continue
-          const row = harnesses[key]
-          if (row === undefined) continue
-          if (row === null || typeof row !== "object" || Array.isArray(row)) {
-            addClaim(optionClaims, id, `option harnesses.${key}`, row)
-          } else {
-            addClaim(optionClaims, id, `option harnesses.${key}.bin`, row.bin)
-            if (row.runtimeVariant === "cli" || row.runtimeVariant === "language-server") {
-              if (runtimeVariantByHarness[id] !== undefined && runtimeVariantByHarness[id] !== row.runtimeVariant) {
-                if (!runtimeVariantConflicts.includes(id)) runtimeVariantConflicts.push(id)
-              } else {
-                runtimeVariantByHarness[id] = row.runtimeVariant
+}
+
+const findExistingPluginEntry = (list, isStewardSpec) => {
+  const specIsSteward = family(spec) === "new" || isStewardSpec(spec)
+  return list.find((e) => {
+    if (typeof e === "string") {
+      return !e.startsWith("-") && (e === spec || (specIsSteward && (family(e) !== undefined || isStewardSpec(e))))
+    }
+    return (
+      e !== null &&
+      typeof e === "object" &&
+      !Array.isArray(e) &&
+      typeof e.package === "string" &&
+      (e.package === spec || (specIsSteward && family(e.package) !== undefined) || isStewardSpec(e.package))
+    )
+  })
+}
+
+const inspectScopeConfig = (isProject, strict) => {
+  const loaded = readScopeConfig(isProject, strict)
+  const isStewardSpec = thisPluginEntryFor(loaded.configPath)
+  const optionClaims = []
+  const runtimeVariantByHarness = {}
+  const runtimeVariantConflicts = []
+  const malformedOptionClaims = []
+  for (const e of loaded.entries) {
+    if (e === null || typeof e !== "object" || Array.isArray(e) || typeof e.package !== "string") continue
+    if (!isStewardSpec(e.package)) continue
+    const options = e.options
+    if (options === undefined) continue
+    if (options === null || typeof options !== "object" || Array.isArray(options)) {
+      malformedOptionClaims.push({ label: "option options", bin: options })
+      continue
+    }
+    const harnesses = options.harnesses
+    if (harnesses !== undefined) {
+      if (harnesses === null || typeof harnesses !== "object" || Array.isArray(harnesses)) {
+        malformedOptionClaims.push({ label: "option harnesses", bin: harnesses })
+      } else {
+        for (const id of RUNTIME_HARNESS_IDS) {
+          const keys = new Set([id, ...(HARNESS_ACP_RESOLUTION[id]?.configAliases ?? [])])
+          for (const key of keys) {
+            if (typeof key !== "string" || key === "") continue
+            const row = harnesses[key]
+            if (row === undefined) continue
+            if (row === null || typeof row !== "object" || Array.isArray(row)) {
+              addClaim(optionClaims, id, `option harnesses.${key}`, row)
+            } else {
+              addClaim(optionClaims, id, `option harnesses.${key}.bin`, row.bin)
+              if (row.runtimeVariant === "cli" || row.runtimeVariant === "language-server") {
+                if (runtimeVariantByHarness[id] !== undefined && runtimeVariantByHarness[id] !== row.runtimeVariant) {
+                  if (!runtimeVariantConflicts.includes(id)) runtimeVariantConflicts.push(id)
+                } else {
+                  runtimeVariantByHarness[id] = row.runtimeVariant
+                }
               }
             }
           }
         }
       }
     }
+    for (const id of RUNTIME_HARNESS_IDS) {
+      const alias = HARNESS_ACP_RESOLUTION[id]?.optionBin
+      if (alias !== null && alias !== undefined) addClaim(optionClaims, id, `option ${alias}`, options[alias])
+    }
   }
+  const resolvedClaim = {}
+  const invalidClaims = [...malformedOptionClaims]
   for (const id of RUNTIME_HARNESS_IDS) {
-    const alias = HARNESS_ACP_RESOLUTION[id]?.optionBin
-    if (alias !== null && alias !== undefined) addClaim(optionClaims, id, `option ${alias}`, options[alias])
+    const envFor = envClaims.filter((c) => c.harness === id)
+    const optFor = optionClaims.filter((c) => c.harness === id)
+    const precedence = HARNESS_ACP_RESOLUTION[id]?.precedence ?? "env-first"
+    const ordered = precedence === "configured-first" ? [...optFor, ...envFor] : [...envFor, ...optFor]
+    for (const c of ordered) {
+      if (typeof c.bin !== "string" || c.bin === "") {
+        invalidClaims.push(c)
+        continue
+      }
+      const resolved = resolveExe(c.bin)
+      if (resolved === undefined) invalidClaims.push(c)
+      else resolvedClaim[c.harness] ??= resolved
+    }
+  }
+  const planned = loaded.configError === undefined
+    ? planInstallerPluginEntries(loaded.entries, spec, PLUGIN_ID, { isStewardSpec })
+    : undefined
+  return {
+    ...loaded,
+    projectScope: isProject,
+    isStewardSpec,
+    runtimeVariantByHarness,
+    runtimeVariantConflicts,
+    resolvedClaim,
+    invalidClaims,
+    planned,
+    existingEntry: findExistingPluginEntry(loaded.entries, isStewardSpec),
   }
 }
 
-// Every explicit claim must resolve. An invalid override — missing,
-// non-executable, a directory, or a set-but-wrong-typed option value —
-// fails closed; it is an operator error to fix, never something --force
-// papers over. Valid claims resolve in each harness's declared precedence
-// order (`configured-first` vs `env-first`).
-const resolvedClaim = {}
-const invalidClaims = [...malformedOptionClaims]
-for (const id of RUNTIME_HARNESS_IDS) {
-  const envFor = envClaims.filter((c) => c.harness === id)
-  const optFor = optionClaims.filter((c) => c.harness === id)
-  const precedence = HARNESS_ACP_RESOLUTION[id]?.precedence ?? "env-first"
-  const ordered = precedence === "configured-first" ? [...optFor, ...envFor] : [...envFor, ...optFor]
-  for (const c of ordered) {
-    if (typeof c.bin !== "string" || c.bin === "") {
-      invalidClaims.push(c)
-      continue
-    }
-    const resolved = resolveExe(c.bin)
-    if (resolved === undefined) invalidClaims.push(c)
-    else resolvedClaim[c.harness] ??= resolved
+const failScopeClaimErrors = (state) => {
+  if (state.runtimeVariantConflicts.length > 0) {
+    fail(2, [
+      ...state.runtimeVariantConflicts.map((id) => `[${PKG}] conflicting runtimeVariant for ${id} in ${state.configPath}: multiple plugin entries disagree; set exactly one of "cli" / "language-server".`),
+      `Resolve the conflicting runtimeVariant entries in ${state.configPath} — --force cannot bypass a runtimeVariant conflict.`,
+    ])
+  }
+  if (state.invalidClaims.length > 0) {
+    fail(2, [
+      ...state.invalidClaims.map((c) => `[${PKG}] ${c.label}=${JSON.stringify(c.bin)} is not a regular executable file.`),
+      `Fix or remove the invalid explicit override (target config: ${state.configPath}) — --force cannot bypass an invalid explicit claim.`,
+    ])
   }
 }
-if (runtimeVariantConflicts.length > 0 && !cli.diagnostics) {
-  fail(2, [
-    ...runtimeVariantConflicts.map((id) => `[${PKG}] conflicting runtimeVariant for ${id} in ${configPath}: multiple plugin entries disagree; set exactly one of "cli" / "language-server".`),
-    `Resolve the conflicting runtimeVariant entries in ${configPath} — --force cannot bypass a runtimeVariant conflict.`,
-  ])
+
+const failPlanProblem = (state) => {
+  if (state.configError !== undefined) {
+    fail(3, [
+      `[${PKG}] cannot safely edit ${state.configPath} (${state.configError}).`,
+      `Fix or edit ${state.configPath} manually, then re-run this installer.`,
+    ])
+  }
+  failScopeClaimErrors(state)
+  if (!state.planned.ok) {
+    if (state.planned.kind === "multiple-specs") {
+      fail(3, [
+        `[${PKG}] ${state.configPath} declares this plugin under multiple distinct specs: ${state.planned.specs.join(", ")}.`,
+        `Each would load a second package with the same plugin id "${PLUGIN_ID}" (the host's "Duplicate plugin ID" failure).`,
+        `Keep exactly one spec yourself, then re-run this installer. No changes were written.`,
+      ])
+    }
+    fail(3, [
+      `[${PKG}] multiple add entries for ${spec} carry different options — keeping any one would lose the other's settings.`,
+      `Merge them yourself, then re-run this installer. No changes were written.`,
+    ])
+  }
 }
-if (invalidClaims.length && !cli.diagnostics) {
-  fail(2, [
-    ...invalidClaims.map((c) => `[${PKG}] ${c.label}=${JSON.stringify(c.bin)} is not a regular executable file.`),
-    `Fix or remove the invalid explicit override (target config: ${configPath}) — --force cannot bypass an invalid explicit claim.`,
-  ])
+
+const projectScope = cli.project || cli.scope === "project"
+const scopeCache = new Map()
+const getScopeState = (isProject, strict) => {
+  const cached = scopeCache.get(isProject)
+  if (cached !== undefined && (!strict || cached.configError === undefined)) return cached
+  const next = inspectScopeConfig(isProject, strict)
+  scopeCache.set(isProject, next)
+  return next
 }
+let activeState = getScopeState(projectScope, !cli.diagnostics)
+if (!cli.diagnostics) failScopeClaimErrors(activeState)
 
 // Independent per-Harness detection, mirroring the runtime launch
 // contract the fold's HARNESS_ACP_RESOLUTION declares — explicit claims
@@ -523,14 +535,14 @@ const resolveManagedHarnessBinary = (id) => {
 // error warns without blocking healthy harnesses.
 const variantCommandFor = (spec, id) => {
   if (typeof spec?.variantCommand !== "string" || spec.variantCommand === "") return undefined
-  const active = runtimeVariantByHarness[id] ?? spec.defaultRuntimeVariant ?? "cli"
+  const active = activeState.runtimeVariantByHarness[id] ?? spec.defaultRuntimeVariant ?? "cli"
   if (active === "language-server") return spec.variantCommand
   return typeof spec.defaultCommand === "string" && spec.defaultCommand !== "" ? spec.defaultCommand : spec.variantCommand
 }
 const resolvedHarness = {}
 const managedHarness = {}
 for (const id of RUNTIME_HARNESS_IDS) {
-  if (resolvedClaim[id] !== undefined) { resolvedHarness[id] = resolvedClaim[id]; continue }
+  if (activeState.resolvedClaim[id] !== undefined) { resolvedHarness[id] = activeState.resolvedClaim[id]; continue }
   const spec = HARNESS_ACP_RESOLUTION[id]
   if (spec === undefined) continue
   try {
@@ -576,7 +588,7 @@ if (cli.diagnostics) {
       {
         package: { name: PKG, version: VERSION },
         host: { platform: hostCtx.platform, arch: hostCtx.arch, target: resolveSupportedTarget(hostCtx.platform, hostCtx.arch) ?? "unsupported", isWsl: isWslEnvironment(hostCtx), nodeVersion: process.versions.node, bunVersion: process.versions.bun ?? null },
-        configPath,
+        configPath: activeState.configPath,
         opencode: {
           resolved: opencode ?? null,
           detected: hostVersionText ?? (reportedVersion.replace(/\s+/g, " ").slice(0, 120) || null),
@@ -587,8 +599,8 @@ if (cli.diagnostics) {
           desktop: probeOpenCodeDesktop(hostCtx),
         },
         harnesses,
-        ...(configError === undefined ? {} : { configError }),
-        ...(invalidClaims.length === 0 ? {} : { invalidClaims: invalidClaims.map((c) => `${c.label}=${String(c.bin)}`) }),
+        ...(activeState.configError === undefined ? {} : { configError: activeState.configError }),
+        ...(activeState.invalidClaims.length === 0 ? {} : { invalidClaims: activeState.invalidClaims.map((c) => `${c.label}=${String(c.bin)}`) }),
       },
       { homeDir: resolveHome(hostCtx), env: hostCtx.env, platform: hostCtx.platform, json: cli.json, harnessLabels: HARNESS_DIAGNOSTIC_LABELS },
     ),
@@ -597,10 +609,10 @@ if (cli.diagnostics) {
 }
 if (missing.length === RUNTIME_HARNESS_IDS.length && !cli.force) {
   fail(2, [
-    `[${PKG}] no usable Harness executable found (target config: ${configPath}):`,
+    `[${PKG}] no usable Harness executable found (target config: ${activeState.configPath}):`,
     ...missing.map((m) => `  - ${m}`),
     `The plugin needs at least one Harness. Install a CLI or set a bin override, then re-run.`,
-    `Only this missing-all-Harnesses condition allows explicit deferred wiring: pass --force to wire ${configPath} before installing a Harness CLI.`,
+    `Only this missing-all-Harnesses condition allows explicit deferred wiring: pass --force to wire ${activeState.configPath} before installing a Harness CLI.`,
   ])
 }
 for (const m of missing) console.error(`[${PKG}] warn: no usable ${m}.`)
@@ -608,7 +620,7 @@ for (const m of missing) console.error(`[${PKG}] warn: no usable ${m}.`)
 if (cli.check) {
   const summary = RUNTIME_HARNESS_IDS.map((id) => `${id} ${resolvedHarness[id] ?? "(missing)"}`).join(" · ")
   console.log(`[${PKG}] ok: opencode v${hostVersionText} · ${summary}`)
-  console.log(`[${PKG}] target config: ${configPath} (scope=${projectScope ? "project" : "global"})`)
+  console.log(`[${PKG}] target config: ${activeState.configPath} (scope=${projectScope ? "project" : "global"})`)
   // Detection fold (REQ-SETUP-35/36): the same posture fields the journey
   // reports, composed over the shared spawn and plist primitives — no
   // second version-probe path.
@@ -633,209 +645,82 @@ if (cli.check) {
   process.exit(0)
 }
 
-const planned = planInstallerPluginEntries(entries, spec, PLUGIN_ID)
-if (!planned.ok) {
-  if (planned.kind === "multiple-specs") {
-    fail(3, [
-      `[${PKG}] ${configPath} declares this plugin under multiple distinct specs: ${planned.specs.join(", ")}.`,
-      `Each would load a second package with the same plugin id "${PLUGIN_ID}" (the host's "Duplicate plugin ID" failure).`,
-      `Keep exactly one spec yourself, then re-run this installer. No changes were written.`,
-    ])
-  }
-  fail(3, [
-    `[${PKG}] multiple add entries for ${spec} carry different options — keeping any one would lose the other's settings.`,
-    `Merge them yourself, then re-run this installer. No changes were written.`,
-  ])
-}
-const { plans, dropped, covered, blocked } = planned
+const disabledMessage = (targetPath) =>
+  `[${PKG}] disabled by a disable selector in ${targetPath}; remove -hmoc-steward-acp (or legacy -hivemind-steward-oc-devin) to enable.`
 
-// Surgical sequential edits against the evolving text: value transforms in
-// ascending index order (index-stable), then removals in descending order
-// computed from real parseTree spans — element token plus exactly one
-// adjacent separator comma — so comments anywhere in the gaps survive. The
-// naive modify-removal of a last element reaches back over the previous
-// entry's trailing comment and can strand a dangling comma.
-let cur = text
-for (const p of plans) {
-  if (dropped.has(p.i) || p.final === p.target) continue
-  const editPath = p.kind === "add-object" ? ["plugins", p.i, "package"] : ["plugins", p.i]
-  cur = applyEdits(cur, modify(cur, editPath, spec, FMT))
+let configuredOptions
+if (cli.configure) {
+  const scopeFixed = cli.project || cli.scope !== undefined
+  if (scopeFixed) {
+    failPlanProblem(activeState)
+    if (activeState.planned.blocked) {
+      console.log(disabledMessage(activeState.configPath))
+      process.exit(0)
+    }
+  }
+  const prompt = createReadlinePrompt()
+  let result
+  try {
+    result = await runInteractiveConfigure({
+      spec,
+      scopeFixed,
+      initialProjectScope: projectScope,
+      resolveScopeTarget: (isProject) => {
+        const state = getScopeState(isProject, false)
+        const hasErr = state.configError !== undefined || state.invalidClaims.length > 0 || state.runtimeVariantConflicts.length > 0 || !state.planned?.ok
+        return { configPath: state.configPath, existingEntry: state.existingEntry, abortReason: hasErr ? "error" : state.planned.blocked ? "blocked" : undefined }
+      },
+      existingEntry: activeState.existingEntry,
+      detectedHarnesses: resolvedHarness,
+      resolveExe,
+      ask: prompt.ask,
+      write: (chunk) => { process.stdout.write(chunk) },
+    })
+  } finally { prompt.close() }
+  if (result.cancelled) {
+    if (result.abortReason === "error" && result.projectScope !== undefined) failPlanProblem(getScopeState(result.projectScope, false))
+    if (result.abortReason === "blocked" && result.configPath !== undefined) console.log(disabledMessage(result.configPath))
+    process.exit(0)
+  }
+  activeState = getScopeState(result.projectScope, true)
+  failPlanProblem(activeState)
+  configuredOptions = result.configuredOptions
+  const cfgHarnesses = configuredOptions?.harnesses !== null && typeof configuredOptions?.harnesses === "object" && !Array.isArray(configuredOptions?.harnesses)
+    ? configuredOptions.harnesses
+    : undefined
+  for (const id of RUNTIME_HARNESS_IDS) {
+    const rv = cfgHarnesses !== undefined && Object.hasOwn(cfgHarnesses, id) ? cfgHarnesses[id]?.runtimeVariant : undefined
+    if (rv === "cli" || rv === "language-server") activeState.runtimeVariantByHarness[id] = rv
+    else delete activeState.runtimeVariantByHarness[id]
+  }
 }
+
+failPlanProblem(activeState)
+const { plans, dropped, covered, blocked } = activeState.planned
+
 const failEditInvariant = () => {
-  const scopeFlag = projectScope
-    ? cli.projectDir !== undefined && cli.projectDir !== ""
-      ? ` --project ${JSON.stringify(cli.projectDir)}`
-      : " --project"
+  const scopeFlag = activeState.projectScope
+    ? cli.projectDir !== undefined && cli.projectDir !== "" ? ` --project ${JSON.stringify(cli.projectDir)}` : " --project"
     : ""
   return fail(3, formatEditInvariantFailure({
-    packageName: PKG, configPath, platform: hostCtx.platform, arch: hostCtx.arch,
+    packageName: PKG, configPath: activeState.configPath, platform: hostCtx.platform, arch: hostCtx.arch,
     isWsl: isWslEnvironment(hostCtx), opencodeVersion: hostVersionText ?? undefined, homeDir: resolveHome(hostCtx),
     diagnosticsCommand: `${invokedCmd} --diagnostics${scopeFlag}`,
   }))
 }
-if (dropped.size) {
-  const treeErrors = []
-  const tree = parseTree(cur, treeErrors, { allowTrailingComma: true })
-  const pluginsNode = tree === undefined ? undefined : findNodeAtLocation(tree, ["plugins"])
-  const children = pluginsNode?.children ?? []
-  if (treeErrors.length || children.length !== entries.length) failEditInvariant()
-  const commaBetween = (from, to) => {
-    for (let i = from; i < to; i++) {
-      if (cur[i] === "/" && cur[i + 1] === "/") {
-        const nl = cur.indexOf("\n", i)
-        i = nl === -1 || nl > to ? to : nl
-        continue
-      }
-      if (cur[i] === "/" && cur[i + 1] === "*") {
-        const e = cur.indexOf("*/", i + 2)
-        i = e === -1 || e + 1 >= to ? to : e + 1
-        continue
-      }
-      if (cur[i] === ",") return i
-    }
-    return -1
-  }
-  // The same-line tail after an element token — whitespace, separator or
-  // trailing commas, and comments on the element's own line — belongs to
-  // the element: a `//` or `/* */` there dies with a dropped entry, while
-  // comments on other lines never do.
-  const sameLineTail = (from) => {
-    let p = from
-    let sawComma = false
-    for (; ;) {
-      while (p < cur.length && (cur[p] === " " || cur[p] === "\t" || cur[p] === "\r")) p++
-      if (cur[p] === ",") {
-        sawComma = true
-        p++
-        continue
-      }
-      if (cur[p] === "/" && cur[p + 1] === "/") {
-        const nl = cur.indexOf("\n", p)
-        p = nl === -1 ? cur.length : nl
-        continue
-      }
-      if (cur[p] === "/" && cur[p + 1] === "*") {
-        const e = cur.indexOf("*/", p + 2)
-        if (e === -1 || cur.slice(p, e).includes("\n")) break
-        p = e + 2
-        continue
-      }
-      break
-    }
-    return { end: p, sawComma }
-  }
-  const spans = []
-  const closeBracket = pluginsNode.offset + pluginsNode.length - 1
-  for (const i of [...dropped].sort((a, b) => b - a)) {
-    const node = children[i]
-    const start = node.offset
-    const end = node.offset + node.length
-    const tail = sameLineTail(end)
-    if (i === children.length - 1) {
-      spans.push([start, tail.end])
-      // A dropped sole element has no preceding separator to remove. When a
-      // kept element precedes the trailing dropped run, remove the separator
-      // immediately after that kept element so strict JSON keeps no dangling comma.
-      let prevKept = i - 1
-      while (prevKept >= 0 && dropped.has(prevKept)) prevKept--
-      if (prevKept >= 0) {
-        const sep = commaBetween(children[prevKept].offset + children[prevKept].length, children[prevKept + 1].offset)
-        if (sep < 0) failEditInvariant()
-        spans.push([sep, sep + 1])
-      }
-      if (!tail.sawComma) {
-        const trailing = commaBetween(end, closeBracket)
-        if (trailing >= 0) spans.push([trailing, trailing + 1])
-      }
-    } else {
-      spans.push([start, tail.end])
-      if (!tail.sawComma) {
-        const sep = commaBetween(end, children[i + 1].offset)
-        if (sep < 0) failEditInvariant()
-        spans.push([sep, sep + 1])
-      }
-    }
-  }
-  // Adjacent dropped elements can claim the same separator comma: the earlier
-  // element's same-line tail consumes it and the later element's span claims
-  // it again. Merge overlapping or touching half-open spans first, so the
-  // descending splice never edits bytes shifted by an earlier deletion.
-  spans.sort((a, b) => a[0] - b[0])
-  const merged = []
-  for (const [s, e] of spans) {
-    const last = merged[merged.length - 1]
-    if (last !== undefined && s <= last[1]) last[1] = Math.max(last[1], e)
-    else merged.push([s, e])
-  }
-  for (let k = merged.length - 1; k >= 0; k--) cur = cur.slice(0, merged[k][0]) + cur.slice(merged[k][1])
-}
-if (!covered && !blocked) {
-  // modify() re-prints the
-  // element — or the whole enclosing line — it inserts after, so the
-  // append lands as a pure insertion over parseTree spans.
-  const appendTree = parseTree(cur, [], { allowTrailingComma: true })
-  // `config.plugins` reads last-wins on duplicate keys, so the append
-  // targets the last matching property — never findNodeAtLocation, which
-  // returns the first.
-  let pluginsNode
-  if (appendTree !== undefined && appendTree.type === "object") {
-    for (const child of appendTree.children ?? []) {
-      if (child.type === "property" && child.children?.[0]?.value === "plugins") {
-        pluginsNode = child.children[1]
-      }
-    }
-  }
-  if (appendTree === undefined || appendTree.type !== "object" || (pluginsNode !== undefined && pluginsNode.type !== "array")) {
-    failEditInvariant()
-  }
-  cur =
-    pluginsNode === undefined
-      ? appendArrayProperty(cur, appendTree, "plugins", [spec])
-      : appendArrayRows(cur, pluginsNode, [spec])
-}
 
-// Boundary validation before any write: the final text must parse cleanly
-// under the host's own options, hold exactly the projected ops, and keep
-// every unrelated top-level key — otherwise fail closed, file untouched.
-if (cur !== text) {
-  const expected = plans
-    .filter((p) => !dropped.has(p.i))
-    .map((p) => {
-      if (p.kind === "remove") return `-${p.target}`
-      if (p.kind === "add-string") return p.final
-      if (p.kind === "add-object") return { ...entries[p.i], package: p.final }
-      return entries[p.i]
-    })
-  if (!covered && !blocked) expected.push(spec)
-  const checkErrors = []
-  const checkDoc = parse(cur, checkErrors, { allowTrailingComma: true })
-  const { plugins: _expectedPlugins, ...expectedMeta } = config
-  const { plugins: checkPlugins, ...checkMeta } =
-    checkDoc !== null && typeof checkDoc === "object" && !Array.isArray(checkDoc) ? checkDoc : {}
-  if (
-    checkErrors.length ||
-    !Array.isArray(checkPlugins) ||
-    canon(checkPlugins) !== canon(expected) ||
-    canon(checkMeta) !== canon(expectedMeta)
-  ) {
-    failEditInvariant()
-  }
-}
+const applied = applyConfiguredPluginEntry(
+  activeState.text, activeState.entries, plans, dropped, covered, blocked, spec, configuredOptions, FMT, { isStewardSpec: activeState.isStewardSpec },
+)
+if (!applied.ok) failEditInvariant()
+const cur = applied.text
 
-if (cur === text) {
-  console.log(
-    blocked
-      ? `[${PKG}] disabled by a disable selector in ${configPath}; remove -hmoc-steward-acp (or legacy -hivemind-steward-oc-devin) to enable.`
-      : `[${PKG}] already configured in ${configPath}`,
-  )
+if (!applied.changed) {
+  console.log(blocked ? disabledMessage(activeState.configPath) : `[${PKG}] already configured in ${activeState.configPath}`)
 } else {
   const updated = cur.endsWith("\n") ? cur : cur + "\n"
-  atomicConfigWrite(configPath, updated)
-  console.log(
-    blocked
-      ? `[${PKG}] disabled by a disable selector in ${configPath}; remove -hmoc-steward-acp (or legacy -hivemind-steward-oc-devin) to enable.`
-      : `[${PKG}] configured "${spec}" in ${configPath}`,
-  )
+  atomicConfigWrite(activeState.configPath, updated)
+  console.log(blocked ? disabledMessage(activeState.configPath) : `[${PKG}] configured "${spec}" in ${activeState.configPath}`)
 }
 
 console.log(`[${PKG}] next: activate with the "Reload configuration" action (location.reload) or \`opencode reload\` — the same host operation, no service restart for config writes (unwatched local dependencies may still need one).`)
@@ -858,7 +743,7 @@ console.log(`[${PKG}] auth if prompted: ${authSummary}.`)
 const runnerFallbacks = RUNTIME_HARNESS_IDS.flatMap((id) => {
   const spec = HARNESS_ACP_RESOLUTION[id]
   if (!Array.isArray(spec?.fallbackCommands) || !spec.fallbackCommands.includes("npx")) return []
-  const activeVariant = runtimeVariantByHarness[id] ?? spec.defaultRuntimeVariant
+  const activeVariant = activeState.runtimeVariantByHarness[id] ?? spec.defaultRuntimeVariant
   const isVariant =
     activeVariant === "language-server" &&
     typeof spec.variantInstallPackage === "string" &&

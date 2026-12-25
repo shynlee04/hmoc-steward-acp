@@ -43,6 +43,7 @@ const FOUNDATION = new Set([
   "host-detect-fold",
   "host-wildcard-match",
   "installer-config-scope",
+  "installer-configure",
   "launch-command-match",
   "launch-resolution",
   "model-capabilities",
