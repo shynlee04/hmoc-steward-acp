@@ -136,6 +136,7 @@ const core = await import("hmoc-steward-acp/core")
 assert.equal(typeof core.defineHarnessAdapter, "function")
 assert.equal(typeof core.HarnessContractError, "function")
 assert.equal(typeof core.validateQualificationReceipt, "function")
+assert.throws(() => core.validateQualificationReceipt({}), core.HarnessContractError)
 assert.equal(Object.hasOwn(core, "createBundleQualificationVerifier"), false)
 assert.equal(core.createBundleQualificationVerifier, undefined)
 
@@ -222,17 +223,6 @@ console.log(JSON.stringify({ ok: true, rejected }))
     // Bundle-to-projection parity passes on public files alone and catches stale projection.
     const liveDescriptors: Record<string, unknown> = { ...descriptors }
     expect(comparePublicProjection(liveDescriptors)).toEqual([])
-    for (const bundle of HARNESS_BUNDLES) {
-      const id = bundle.adapter.id
-      if (bundle.profile.launch.variantArgv === undefined) continue
-      const projectedRes = descriptors.HARNESS_ACP_RESOLUTION[id]
-      const variantPkg = projectedRes?.variantInstallPackage
-      const variantVer = projectedRes?.variantInstallVersion
-      expect(typeof variantPkg, `${id} variantInstallPackage`).toBe("string")
-      expect(typeof variantVer, `${id} variantInstallVersion`).toBe("string")
-      const expectedArgv = bundle.profile.launch.variantArgv("npx", "language-server")
-      expect(expectedArgv, `${id} language-server variant package parity`).toContain(`${String(variantPkg)}@${String(variantVer)}`)
-    }
     const staleDescriptors: Record<string, unknown> = {
       ...liveDescriptors,
       DECLARED_ACP_VERSIONS: {

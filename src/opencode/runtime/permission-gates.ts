@@ -9,9 +9,18 @@ import {
   type NativePermissionRule,
   normalizeForeignPermissionCall,
 } from "../../core/permission-policy"
+import type { ForeignToolCall } from "../../wire-dialect-core"
 import type { NativePermissionBridge } from "../provider-types"
+import { resolveVerifiedSubagentScope } from "./child-route-lifetime"
 import { journal } from "./journal"
-import { activeSessionMcpBridgeNames } from "./mcp-bridge-session"
+import {
+  classifyBridgeCall,
+  isOpencodeBridgeServerName,
+  readHostMcpServersState,
+  type BridgeCallToolHint,
+} from "./mcp-bridge-session"
+import { activePermissionTurn, settleRequest } from "./permission-asks"
+import { gateIdFor, pinnedAskId, type PermissionGateSlug } from "./permission-identity"
 import { representableActionSave, representableExternalSave } from "./permission-operands"
 import {
   type NativeOutcomeDetail,
@@ -27,9 +36,8 @@ import {
   unavailableDetail,
   userCorrectedDetail,
 } from "./permission-outcomes"
-import { activePermissionTurn, pinnedAskId, settleRequest, gateIdFor } from "./permission-requests"
-import { resolveVerifiedSubagentScope, type SubagentPermissionTarget } from "./permission-router"
-import { readFreshRoleScope } from "./permissions-fs"
+import type { SubagentPermissionTarget } from "./permission-router"
+import { readFreshRoleScope } from "./role-scope"
 import { mapGet, mapHas } from "./runtime-account-maps"
 import { readToolHint, resolveHintOwnerScope } from "./session-events"
 import type { ProviderRuntime } from "./state"
@@ -47,7 +55,7 @@ const externalDirectory = async (absolute: string, declared?: "directory"): Prom
 }
 
 export type PermissionGate = {
-  readonly slug: "external_directory" | "action"
+  readonly slug: PermissionGateSlug
   readonly action: string
   readonly resources: readonly string[]
   readonly save?: readonly string[]
@@ -56,6 +64,11 @@ export type PermissionGate = {
   readonly anchorPaths?: readonly string[]
   readonly mcpServer?: string
   readonly mcpTool?: string
+  readonly mcpCall?: ForeignToolCall
+  readonly mcpMetaToolName?: string
+  readonly mcpToolHint?: BridgeCallToolHint
+  readonly mcpMetaServer?: string
+  readonly mcpMetaTool?: string
   readonly askUnsaveable?: boolean
 }
 
@@ -84,23 +97,43 @@ const planGates = async (
         accountId,
       })
     : undefined
-  const toolCallHint =
+  const toolCallHintRaw =
     typeof request.toolCall?.toolCallId === "string" && hintOwnerScope !== undefined
-      ? readToolHint(runtime, hintOwnerScope, request.toolCall.toolCallId, accountId, scoped)
+      ? readToolHint(runtime, hintOwnerScope, request.toolCall.toolCallId, accountId, scoped, { includeConflicted: true })
       : undefined
+  const toolCallHint = toolCallHintRaw?.conflicted === true ? undefined : toolCallHintRaw
   const directName = typeof request.toolCall?.name === "string" && request.toolCall.name.trim() !== ""
-    ? request.toolCall.name
+    ? request.toolCall.name.trim()
     : undefined
-  const foreignName = meta?.toolName ?? directName ?? toolCallHint?.toolName
-  const nameHints = foreignName !== undefined || request.toolCall?.rawInput !== undefined || request.toolCall?.content !== undefined
-    ? dialect.toolFacts?.({
-        ...(foreignName === undefined ? {} : { name: foreignName }),
-        kind: request.toolCall?.kind,
-        rawInput: request.toolCall?.rawInput,
-        ...(request.toolCall?.content === undefined ? {} : { content: request.toolCall.content }),
-      })
+  const metaToolName = typeof meta?.toolName === "string" && meta.toolName.trim() !== ""
+    ? meta.toolName.trim()
     : undefined
+  // STD-01: preserve direct wire name separately from `_meta` toolName so conflicting
+  // direct vs metadata MCP names fail closed instead of silently overriding one another.
+  const foreignName = directName ?? metaToolName ?? toolCallHint?.toolName
+  const rawDialectToolCall: ForeignToolCall = {
+    ...(directName === undefined ? {} : { name: directName }),
+    kind: request.toolCall?.kind,
+    title: request.toolCall?.title,
+    rawInput: request.toolCall?.rawInput,
+    ...(request.toolCall?.content === undefined ? {} : { content: request.toolCall.content }),
+    ...(request.toolCall?._meta === undefined ? {} : { _meta: request.toolCall._meta }),
+  }
+  const dialectToolCall: ForeignToolCall | undefined =
+    foreignName !== undefined || request.toolCall?.rawInput !== undefined || request.toolCall?.content !== undefined || request.toolCall?._meta !== undefined
+      ? {
+          ...rawDialectToolCall,
+          ...(directName === undefined && foreignName !== undefined ? { name: foreignName } : {}),
+        }
+      : undefined
+  const nameHints = dialectToolCall === undefined ? undefined : dialect.toolFacts?.(dialectToolCall)
   const toolRole = (foreignName === undefined ? undefined : dialect.toolRole?.(foreignName)) ?? nameHints?.toolRole
+  if (
+    (toolCallHint?.mcpServer !== undefined && meta?.mcpServer !== undefined && toolCallHint.mcpServer !== meta.mcpServer) ||
+    (toolCallHint?.mcpTool !== undefined && meta?.mcpTool !== undefined && toolCallHint.mcpTool !== meta.mcpTool)
+  ) {
+    return { kind: "refused", reason: "malformed-operand", detail: "conflicting MCP hint and metadata operands" }
+  }
   const mcpServerHint = toolCallHint?.mcpServer ?? meta?.mcpServer
   const mcpToolHint = toolCallHint?.mcpTool ?? meta?.mcpTool
   const normalized = normalizeForeignPermissionCall({
@@ -112,6 +145,7 @@ const planGates = async (
     rawInput: request.toolCall?.rawInput,
     locations: request.toolCall?.locations,
     content: request.toolCall?.content,
+    ...(request.toolCall?._meta === undefined ? {} : { _meta: request.toolCall._meta }),
     ...(mcpServerHint === undefined ? {} : { mcpServerHint }),
     ...(mcpToolHint === undefined ? {} : { mcpToolHint }),
     permissionPrefix: runtime.options.profile.observation.permissionPrefix,
@@ -120,7 +154,8 @@ const planGates = async (
     floor: runtime.permissionFloor,
     rules: liveRules,
     ...(dialect.permissionSpellings === undefined ? {} : { spellings: dialect.permissionSpellings }),
-    ...(dialect.extractMcpIdentity === undefined ? {} : { extractMcpIdentity: dialect.extractMcpIdentity }),
+    extractMcpCall: dialect.extractMcpCall,
+    ...(dialect.canonicalizeMcpRawInput === undefined ? {} : { canonicalizeMcpRawInput: dialect.canonicalizeMcpRawInput }),
   })
   if (normalized.kind === "refused") return { kind: "refused", reason: "malformed-operand", detail: normalized.detail }
   const external: string[] = []
@@ -169,6 +204,11 @@ const planGates = async (
     ...(normalized.anchorPaths === undefined ? {} : { anchorPaths: normalized.anchorPaths }),
     ...(normalized.mcpServer === undefined ? {} : { mcpServer: normalized.mcpServer }),
     ...(normalized.mcpTool === undefined ? {} : { mcpTool: normalized.mcpTool }),
+    ...(normalized.mcpServer !== undefined ? { mcpCall: rawDialectToolCall } : {}),
+    ...(normalized.mcpServer !== undefined && metaToolName !== undefined ? { mcpMetaToolName: metaToolName } : {}),
+    ...(normalized.mcpServer !== undefined && toolCallHintRaw !== undefined ? { mcpToolHint: toolCallHintRaw } : {}),
+    ...(normalized.mcpServer !== undefined && meta?.mcpServer !== undefined ? { mcpMetaServer: meta.mcpServer } : {}),
+    ...(normalized.mcpServer !== undefined && meta?.mcpTool !== undefined ? { mcpMetaTool: meta.mcpTool } : {}),
   })
   return { kind: "planned", gates: plan }
 }
@@ -325,13 +365,57 @@ export const runGates = (
         let ambientMcp = false
         let ambientForceAsk = false
         if (gate.slug === "action" && gate.mcpServer !== undefined) {
-          const hostMcpServers = await runtime.options.listHostMcpServers?.().catch(() => undefined)
+          const fetchedHostMcpState = await readHostMcpServersState(runtime)
           if (stopIfTurnDisarmed()) return
-          const ownedBridges = activeSessionMcpBridgeNames(runtime, [childSessionID, subagentTarget?.parentNativeSessionId], gate.mcpServer, gate.mcpTool)
-          const effectiveHostMcpServers = ownedBridges.length === 0 ? hostMcpServers : [...(hostMcpServers ?? []), ...ownedBridges]
-          const ambient = classifyAmbientMcp({ action: gate.action, mcpServer: gate.mcpServer, hostMcpServers: effectiveHostMcpServers, rules: liveRules, resources: gate.resources, platform: runtime.crossOsEnv.platform })
-          ambientMcp = ambient.ambient
-          ambientForceAsk = ambient.forceAsk
+          const hostMcpState = runtime.cachedHostMcpState ?? fetchedHostMcpState
+          const hostMcpServers = hostMcpState.kind === "known" ? hostMcpState.servers : undefined
+          const bridgeClassification = classifyBridgeCall({
+            runtime,
+            sessionKeys: [childSessionID, subagentTarget?.parentNativeSessionId],
+            call: gate.mcpCall ?? {},
+            ...(gate.mcpMetaToolName === undefined ? {} : { metaToolName: gate.mcpMetaToolName }),
+            ...(gate.mcpToolHint === undefined ? {} : { toolHint: gate.mcpToolHint }),
+            ...(gate.mcpMetaServer === undefined ? {} : { metaMcpServer: gate.mcpMetaServer }),
+            ...(gate.mcpMetaTool === undefined ? {} : { metaMcpTool: gate.mcpMetaTool }),
+            hostMcpState,
+            trustLowConfidenceSources: false,
+          })
+          const targetsBridgeServer =
+            isOpencodeBridgeServerName(gate.mcpServer) ||
+            (bridgeClassification.kind === "fail-closed" && bridgeClassification.targetsBridgeServer)
+          if (
+            bridgeClassification.kind === "fail-closed" &&
+            targetsBridgeServer &&
+            bridgeClassification.forceAsk
+          ) {
+            ambientMcp = true
+            ambientForceAsk = true
+          } else {
+            const ownedBridges =
+              bridgeClassification.kind === "parked-bridge-tool" ||
+              bridgeClassification.kind === "bridge-list-tools" ||
+              bridgeClassification.kind === "direct-wake-subagent"
+                ? [gate.mcpServer]
+                : []
+            const sanitizedHostMcpServers =
+              targetsBridgeServer && ownedBridges.length === 0 && hostMcpServers !== undefined
+                ? hostMcpServers.filter((server) => !isOpencodeBridgeServerName(server))
+                : hostMcpServers
+            const effectiveHostMcpServers =
+              ownedBridges.length === 0
+                ? sanitizedHostMcpServers
+                : [...(sanitizedHostMcpServers ?? []), ...ownedBridges]
+            const ambient = classifyAmbientMcp({
+              action: gate.action,
+              mcpServer: gate.mcpServer,
+              hostMcpServers: effectiveHostMcpServers,
+              rules: liveRules,
+              resources: gate.resources,
+              platform: runtime.crossOsEnv.platform,
+            })
+            ambientMcp = ambient.ambient
+            ambientForceAsk = ambient.forceAsk
+          }
         }
         const fallbackDecision = isSubagentFallback ? gateFloorDecision(runtime, gate, liveRules) : undefined
         const effectiveSave = isSubagentFallback || anchorSuppressesSave ? undefined : gate.save

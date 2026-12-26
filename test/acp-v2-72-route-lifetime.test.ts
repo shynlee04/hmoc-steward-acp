@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import type { LanguageModelV3CallOptions, LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { NativePermissionRule, NativeSessionParentage } from "../src/core/permission-policy"
@@ -453,11 +452,8 @@ describe("ACP-V2-72 S5: independent detached Mode-B routes survive parent steer/
     expect(await h.events().onForeignEffect?.({ sessionId: background.foreignId, action: "read", resource: "a.txt" }))
       .toEqual({ kind: "allow" })
 
-    const fsTarget = join(h.cwd, "child-file.txt")
-    writeFileSync(fsTarget, "child content", "utf8")
-    const readResult = await h.events().onReadTextFile?.({ sessionId: background.foreignId, path: fsTarget })
-    expect(readResult).toEqual({ content: "child content" })
-    expect(h.bridgeCalls.at(-1)).toMatchObject({ sessionID: background.hostID, fs: true })
+    expect(h.events().onReadTextFile).toBeUndefined()
+    expect(h.events().onWriteTextFile).toBeUndefined()
 
     // Explicitly terminate background child while paused child continues; pending work releases once.
     const pendingBeforeTerminal = h.startChildAsk(background, "tc-bg-pending")
@@ -468,7 +464,6 @@ describe("ACP-V2-72 S5: independent detached Mode-B routes survive parent steer/
     expect(h.runtime.permissionRouter.routeLifetimeOf(paused.foreignId)).toBe("independent-detached")
     h.completeChild(background)
     h.completeChild(background)
-    await expect(h.events().onReadTextFile?.({ sessionId: background.foreignId, path: fsTarget })).rejects.toThrow()
     expect(await h.events().onElicitation?.({ sessionId: background.foreignId, message: "late" })).toEqual({ action: "decline" })
     expect(await h.events().onForeignEffect?.({ sessionId: background.foreignId, action: "read", resource: "a.txt" }))
       .toMatchObject({ kind: "deny" })
@@ -616,10 +611,8 @@ describe("ACP-V2-72 S5: independent detached Mode-B routes survive parent steer/
           expect(h.formCalls.at(-1)).toMatchObject({ sessionID: child.hostID, signalAborted: false })
           expect(await h.events().onForeignEffect?.({ sessionId: child.foreignId, action: "shell", resource: "echo ok" }))
             .toEqual({ kind: "deny", reason: "frozen scope denies shell on echo ok" })
-          const fsTarget = join(h.cwd, "race-1.txt")
-          writeFileSync(fsTarget, "race-one", "utf8")
-          expect(await h.events().onReadTextFile?.({ sessionId: child.foreignId, path: fsTarget }))
-            .toEqual({ content: "race-one" })
+          expect(h.events().onReadTextFile).toBeUndefined()
+          expect(h.events().onWriteTextFile).toBeUndefined()
 
           // Mismatched-launch negative cannot alter the detached route.
           expect(h.runtime.permissionRouter.promoteChildRouteToDetached({
@@ -638,7 +631,9 @@ describe("ACP-V2-72 S5: independent detached Mode-B routes survive parent steer/
           expect(await terminalPending.promise).toEqual({ outcome: "cancelled" })
           h.completeChild(child)
           expect(h.runtime.permissionRouter.routeLifetimeOf(child.foreignId)).toBeUndefined()
-          await expect(h.events().onReadTextFile?.({ sessionId: child.foreignId, path: fsTarget })).rejects.toThrow()
+          expect(await h.events().onElicitation?.({ sessionId: child.foreignId, message: "late" })).toEqual({ action: "decline" })
+          expect(await h.events().onForeignEffect?.({ sessionId: child.foreignId, action: "read", resource: "a.txt" }))
+            .toMatchObject({ kind: "deny" })
           h.runtime.foreignReplayChannels.unregister(child.hostID)
           await replay.pump
         }
@@ -710,9 +705,8 @@ describe("ACP-V2-72 S5: independent detached Mode-B routes survive parent steer/
           expect(await h.events().onElicitation?.({ sessionId: child.foreignId, message: "late form" })).toEqual({ action: "decline" })
           expect(await h.events().onForeignEffect?.({ sessionId: child.foreignId, action: "read", resource: "a.txt" }))
             .toMatchObject({ kind: "deny" })
-          const fsTarget = join(h.cwd, "race-2.txt")
-          writeFileSync(fsTarget, "race-two", "utf8")
-          await expect(h.events().onReadTextFile?.({ sessionId: child.foreignId, path: fsTarget })).rejects.toThrow()
+          expect(h.events().onReadTextFile).toBeUndefined()
+          expect(h.events().onWriteTextFile).toBeUndefined()
           h.replyAsk(originalCall, "once")
           h.completeChild(child)
           h.completeChild(child)

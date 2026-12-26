@@ -557,7 +557,6 @@ describe("REL-01 installer", () => {
       ).toEqual(declared.filter((s) => s.extensions !== undefined).map((s) => (s.extensions ?? []).join(",")))
       expect(spec?.fallbackCommands ?? [], `${profile.id} fallbackCommands`).toEqual([...(profile.launch.fallbackCommands ?? [])])
       expect(spec?.commands ?? [], `${profile.id} commands`).toEqual([...(profile.launch.commands ?? [])])
-      expect(spec?.variantCommand, `${profile.id} variantCommand`).toBe(profile.launch.variantCommand?.("language-server"))
 
       if (profile.id === "antigravity") {
         expect(profile.launch.acpVersionForTarget?.("darwin", "arm64")).toBe("1.4.3")
@@ -615,15 +614,12 @@ describe("REL-01 installer", () => {
       }
       const expectedInstallPkg =
         profile.launch.acpPackage ??
-        stripPkgVersion(profile.launch.variantArgv !== undefined ? packageSpecFromArgv(profile.launch.variantArgv("npx", "cli")) : undefined)
+        (profile.launch.fallbackCommands?.includes("npx")
+          ? stripPkgVersion(packageSpecFromArgv(profile.launch.argv("npx")))
+          : undefined)
       expect(spec?.installPackage, `${profile.id} installPackage`).toBe(expectedInstallPkg)
-      const expectedVariantPkg = stripPkgVersion(
-        profile.launch.variantArgv !== undefined ? packageSpecFromArgv(profile.launch.variantArgv("npx", "language-server")) : undefined,
-      )
-      expect(spec?.variantInstallPackage, `${profile.id} variantInstallPackage`).toBe(expectedVariantPkg)
       expect(spec?.signInLabel, `${profile.id} signInLabel`).toBe(profile.accountIsolation?.signInLabel)
       expect(spec?.commands ?? []).toEqual(profile.launch.commands ?? [])
-      expect(spec?.variantCommand).toBe(profile.launch.variantCommand?.("language-server"))
       expect(spec?.fallbackCommands ?? []).toEqual(profile.launch.fallbackCommands ?? [])
       expect(spec?.configAliases ?? []).toEqual(profile.configAliases ?? [])
       expect((spec?.homeFallback ?? []).map((s) => `${s.base} ${s.relPath}`)).toEqual(
@@ -827,15 +823,15 @@ describe("REL-01 installer", () => {
     }
   }, INSTALLER_TIMEOUT_MS)
 
-  test("installer-launch-resolution-parity-all-five: commands, variantCommand, homeFallback, fallbackCommands, and acpVersionForTarget resolve consistently across all 5 profiles", () => {
+  test("installer-launch-resolution-parity-all-five: commands, homeFallback, fallbackCommands, and acpVersionForTarget resolve consistently across all 5 profiles", () => {
     const f = fixture("launch-all5")
     try {
       opencodeStub(f.bin)
 
-      // 1. Cursor commands (`grok` on PATH), Copilot `variantCommand` (`copilot-language-server` on PATH),
+      // 1. Cursor commands (`grok` on PATH), Copilot CLI (`copilot` on PATH),
       //    and `homeFallback` across all 5 profiles in `--check`.
       const grokPath = exe(f.bin, "grok")
-      const copilotLsPath = exe(f.bin, "copilot-language-server")
+      const copilotPath = exe(f.bin, "copilot")
       const devinHome = join(f.home, ".local", "bin", "devin")
       const agyHome = join(f.home, ".local", "bin", "agy")
       const claudeHome = join(f.home, ".local", "bin", "claude-agent-acp")
@@ -844,28 +840,18 @@ describe("REL-01 installer", () => {
       writeFileSync(agyHome, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
       writeFileSync(claudeHome, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
 
-      writeFileSync(
-        join(f.project, "opencode.json"),
-        JSON.stringify({
-          plugins: [
-            {
-              package: "hmoc-steward-acp",
-              options: { harnesses: { "github-copilot": { runtimeVariant: "language-server" } } },
-            },
-          ],
-        }) + "\n",
-      )
+      writeFileSync(join(f.project, "opencode.json"), "{}\n")
       const checkCmds = run(["--check", "--project", f.project], envFor(f))
       expect(checkCmds.code).toBe(0)
       expect(checkCmds.out).toContain(`devin ${devinHome}`)
       expect(checkCmds.out).toContain(`antigravity ${agyHome}`)
       expect(checkCmds.out).toContain(`claude-acp ${claudeHome}`)
       expect(checkCmds.out).toContain(`cursor ${grokPath}`)
-      expect(checkCmds.out).toContain(`github-copilot ${copilotLsPath}`)
+      expect(checkCmds.out).toContain(`github-copilot ${copilotPath}`)
 
       // 2. Grok `~/.grok/bin/agent-host` and Copilot `~/.local/bin/copilot` homeFallback when PATH has only opencode.
       rmSync(grokPath, { force: true })
-      rmSync(copilotLsPath, { force: true })
+      rmSync(copilotPath, { force: true })
       mkdirSync(join(f.home, ".grok", "bin"), { recursive: true })
       const grokHostHome = exe(join(f.home, ".grok", "bin"), "agent-host")
       const copilotHome = exe(join(f.home, ".local", "bin"), "copilot")

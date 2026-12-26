@@ -130,7 +130,7 @@ const formatAgentModel = (agent: OpenCodeSubagentAgentInfo): string | undefined 
     : base
 }
 
-const hasCustomSameProvider = (
+export const hasCustomSameProvider = (
   agents: readonly OpenCodeSubagentAgentInfo[],
   ctx: Pick<SubagentToolContext, "harnessProviderID" | "internalAgent">,
 ): boolean => agents.some((agent) =>

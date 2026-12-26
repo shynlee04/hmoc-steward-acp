@@ -72,6 +72,7 @@ export const devinProfile: HarnessProfile & {
   },
   dialect: devinDialect,
   ...permissionModesFor(DEVIN_PERMISSION_METADATA),
+  defaultTier: "tier-1",
   harnessOwnedPolicy: true,
   modelFacet: true,
   thinkingFacet: true,
@@ -89,10 +90,7 @@ export const devinProfile: HarnessProfile & {
   },
   signInAction: DEVIN_SIGN_IN,
   signOutAction: DEVIN_SIGN_OUT,
-  supplyChain: {
-    proprietaryClosedCli: true,
-    supportsOpenSourceUpdate: false,
-  },
+  supplyChain: {},
   copy: {
     signIn: "devin auth login",
     signOut: "devin auth logout",
@@ -109,7 +107,6 @@ export const devinProfile: HarnessProfile & {
   | "subagentQuotaFailover"
   | "crossAccountLoadPatterns"
   | "defaultRank"
-  | "clientFsTakeover"
   | "mcpBridge",
-  "autoDownloadAllowed" | "unverifiedDownloadRefusal" | "pinnedArchives" | "defaultRuntimeVariant"
+  "autoDownloadAllowed" | "unverifiedDownloadRefusal" | "pinnedArchives"
 >

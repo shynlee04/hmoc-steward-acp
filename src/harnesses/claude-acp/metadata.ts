@@ -54,5 +54,4 @@ export const CLAUDE_ACP_UI_DESCRIPTOR: HarnessUiDescriptor = Object.freeze({
   signInMethodTitle: "Vendor CLI OAuth",
   signInGuidance:
     "Sign in through OpenCode /connect or the official Claude CLI for Claude subscription login, or add a write-only Anthropic API key (pay-per-token billing).",
-  showFromSourceOption: true,
 })

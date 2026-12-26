@@ -9,7 +9,7 @@
 
 const privateVerificationPaths = /^(?:scripts\/(?:verified-release|verify(?:-[\w-]+)?)\.ts|test\/support\/verify-cache-fixtures\.ts|test\/(?:verified-release|verify-(?:engine|cache)[\w-]*)\.test\.ts)$/
 const privateProjectPaths =
-  /^(?:\.(?:publicignore|planning|audit|agents|opencode|obsidian|claude|codex|cursor|devin|copilot|gemini|augment|bob|crush|iflow|kiro|qoder|roo|trae|windsurf|zcode|hivemind-extracted|local-builds|worktree)|copilot|legacy|prototypes|verify-journeys|vendor|release|node_modules|dist|private)(?:\/|$)|(?:^|\/)\.gemini(?:\/|$)|^skills(?:$|\/(?!hmoc-steward-acp-onboarding\/(?:SKILL\.md|LICENSE|SECURITY\.md)$))|^docs\/(?:owner-notes|agents|acp|antigravity|freebuff|teach-me|vi)(?:\/|$)|^docs\/hosted-cli\.md$|(?:^|\/)(?:AGENTS|GLOSSARY)\.md$|(?:^|\/)\.DS_Store$|^(?:CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|opencode\.jsonc?|skills-lock\.json|delta-install\.sh)$|^scripts\/(?:lib\/.*|sync-public\.sh|sync-and-release-local\.ts|local-cron-triage-template\.sh|fetch-devin-acp-docs\.ts|antigravity-acp-1\.4\.0-receipt\.json|antigravity-acp-1\.4\.3-receipt\.json|release-local\.ts|development-baseline\.json|check-baseline\.ts|baseline-tool-schema\.ts|baseline-tool-registry\.ts|baseline-alignment-policy\.ts|align-baseline\.ts|baseline-corroboration\.ts|baseline-pin-rendering\.ts|baseline-lockfile-guard\.ts|baseline-apply-containment\.ts|baseline-apply-transaction\.ts|baseline-alignment-apply\.ts|local-build\.mjs|render-harness-descriptors\.ts|release-gate\.ts|verify-release-readback\.ts|uat-checkout(?:-[\w-]+)?\.ts)$|^\.github\/(?:dependabot\.yml|workflows\/(?:release-.*\.yml))$|^src\/protocol\/(?:negotiate|v2-transport|v2-request-bridge|v1-permission|v2-permission)\.ts$|^test\/(?:acp-preview-conformance|core-session-bridge-v2|sync-public|release-local|release-pipeline|release-gate-diagnostics|release-gate-timeout|release-packed-payload|public-export-boundary|development-baseline|align-baseline|local-build|active-surface-quarantine|delegated-skill-reachability|private-workflows|sharded-runner|uat-checkout)\.test\.ts$|^test\/protocol\/(?:canonical-contract|negotiate|permission-contract|sdk-212-alignment|v2-transport)\.test\.ts$|^test\/support\/canonical-v2-peer\.ts$|^session-|^(?:Obsidian Plugins\.canvas|Pasted image .*\.png|The Hivemind Ecosystem and Hierarchy\.md|The trajectory\.md|Untitled\.base|about-custom-tools\.md|guidelines-to-custom-tools\.md|hivemind-steward-oc-devin-dev\.code-workspace)$|\.log$/
+  /^(?:\.(?:publicignore|planning|audit|agents|opencode|obsidian|claude|codex|cursor|devin|copilot|gemini|augment|bob|crush|iflow|kiro|qoder|roo|trae|windsurf|zcode|hivemind-extracted|local-builds|worktree)|copilot|legacy|prototypes|verify-journeys|vendor|release|node_modules|dist|private)(?:\/|$)|(?:^|\/)\.gemini(?:\/|$)|^skills(?:$|\/(?!hmoc-steward-acp-onboarding\/(?:SKILL\.md|LICENSE|SECURITY\.md)$))|^docs\/(?:owner-notes|agents|acp|antigravity|freebuff|teach-me|vi)(?:\/|$)|^docs\/hosted-cli\.md$|(?:^|\/)(?:AGENTS|GLOSSARY)\.md$|(?:^|\/)\.DS_Store$|^(?:CLAUDE\.md|CODING_STANDARDS\.md|STATE\.md|STRUCTURE\.md|SPEC\.md|CONTRIBUTING\.md|PROJECT\.md|ROADMAP\.md|GLOSSARY-MAP\.md|opencode\.jsonc?|skills-lock\.json|delta-install\.sh)$|^scripts\/(?:lib\/.*|sync-public\.sh|sync-and-release-local\.ts|local-cron-triage-template\.sh|fetch-devin-acp-docs\.ts|antigravity-acp-1\.4\.0-receipt\.json|antigravity-acp-1\.4\.3-receipt\.json|release-local\.ts|development-baseline\.json|check-baseline\.ts|baseline-tool-schema\.ts|baseline-tool-registry\.ts|baseline-alignment-policy\.ts|align-baseline\.ts|baseline-corroboration\.ts|baseline-pin-rendering\.ts|baseline-lockfile-guard\.ts|baseline-apply-containment\.ts|baseline-apply-transaction\.ts|baseline-alignment-apply\.ts|local-build\.mjs|render-harness-descriptors\.ts|release-gate\.ts|verify-release-readback\.ts|uat-checkout(?:-[\w-]+)?\.ts)$|^\.github\/(?:dependabot\.yml|workflows\/(?:release-.*\.yml))$|^test\/(?:acp-preview-conformance|sync-public|release-local|release-pipeline|release-gate-diagnostics|release-gate-timeout|release-packed-payload|public-export-boundary|development-baseline|align-baseline|local-build|active-surface-quarantine|delegated-skill-reachability|private-workflows|sharded-runner|uat-checkout)\.test\.ts$|^test\/protocol\/canonical-contract\.test\.ts$|^session-|^(?:Obsidian Plugins\.canvas|Pasted image .*\.png|The Hivemind Ecosystem and Hierarchy\.md|The trajectory\.md|Untitled\.base|about-custom-tools\.md|guidelines-to-custom-tools\.md|hivemind-steward-oc-devin-dev\.code-workspace)$|\.log$/
 
 export const FORBIDDEN_PUBLIC_REPO_RE = new RegExp(`${privateProjectPaths.source}|${privateVerificationPaths.source}`)
 
@@ -98,24 +98,14 @@ export const PUBLIC_REPO_REQUIRED_ONBOARDING_SKILL: ReadonlyMap<string, "file" |
 ])
 
 export const PUBLIC_EXCLUDED_SUBTREE_PATHS: readonly string[] = [
-  "src/protocol/negotiate.ts",
-  "src/protocol/v1-permission.ts",
-  "src/protocol/v2-permission.ts",
-  "src/protocol/v2-request-bridge.ts",
-  "src/protocol/v2-transport.ts",
   "test/acp-preview-conformance.test.ts",
   "test/active-surface-quarantine.test.ts",
   "test/align-baseline.test.ts",
-  "test/core-session-bridge-v2.test.ts",
   "test/delegated-skill-reachability.test.ts",
   "test/development-baseline.test.ts",
   "test/local-build.test.ts",
   "test/private-workflows.test.ts",
   "test/protocol/canonical-contract.test.ts",
-  "test/protocol/negotiate.test.ts",
-  "test/protocol/permission-contract.test.ts",
-  "test/protocol/sdk-212-alignment.test.ts",
-  "test/protocol/v2-transport.test.ts",
   "test/public-export-boundary.test.ts",
   "test/release-gate-diagnostics.test.ts",
   "test/release-gate-timeout.test.ts",
@@ -123,7 +113,6 @@ export const PUBLIC_EXCLUDED_SUBTREE_PATHS: readonly string[] = [
   "test/release-packed-payload.test.ts",
   "test/release-pipeline.test.ts",
   "test/sharded-runner.test.ts",
-  "test/support/canonical-v2-peer.ts",
   "test/support/verify-cache-fixtures.ts",
   "test/sync-public.test.ts",
   "test/uat-checkout.test.ts",

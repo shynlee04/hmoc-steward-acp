@@ -28,12 +28,6 @@ export interface HarnessCopy {
   readonly agentDescription: string
 }
 
-export interface ClientFsTakeoverQualification {
-  readonly readTextFile: boolean
-  readonly writeTextFile: boolean
-  readonly evidence: string
-}
-
 export interface ApiKeyBootstrapSettings {
   readonly relativePath: string
   readonly payload: Readonly<Record<string, unknown>>
@@ -61,14 +55,14 @@ export interface PinnedArchiveArtifact {
 
 export interface HarnessSupplyChainPolicy {
   readonly autoDownloadAllowed?: boolean
-  readonly proprietaryClosedCli: boolean
-  readonly supportsOpenSourceUpdate: boolean
   readonly unverifiedDownloadRefusal?: string
   readonly pinnedArchives?: Readonly<Record<string, PinnedArchiveArtifact>>
-  readonly defaultRuntimeVariant?: "cli" | "language-server"
 }
 
+export type HarnessDefaultTier = "tier-1" | "compatibility"
+
 export interface HarnessCapabilityDecisions {
+  readonly defaultTier?: HarnessDefaultTier
   readonly harnessOwnedPolicy?: boolean
   readonly modelFacet?: boolean
   readonly thinkingFacet?: boolean
@@ -80,7 +74,6 @@ export interface HarnessCapabilityDecisions {
   readonly crossAccountLoadPatterns?: readonly RegExp[]
   readonly defaultRank?: boolean
   readonly defaultOutputLimit?: number
-  readonly clientFsTakeover?: ClientFsTakeoverQualification
   readonly mcpBridge?: {
     readonly toolMeta?: Readonly<Record<string, unknown>>
   }

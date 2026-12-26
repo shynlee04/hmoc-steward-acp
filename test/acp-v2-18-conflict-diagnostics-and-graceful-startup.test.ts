@@ -580,14 +580,12 @@ describe("ACP-V2-18 graceful server startup: collision isolation and optional ho
     expect(host.languages.has("cursor")).toBe(false)
     expect(hostDoubleCalls(host.context).agentRows.has("cursor-delegate")).toBe(false)
 
-    // The remaining 4 healthy Harnesses are mounted and operational.
+    // The remaining 2 healthy default Tier-1 Harnesses are mounted and operational.
     expect([...host.languages.keys()].sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "devin",
-      "github-copilot-acp",
     ])
-    for (const providerId of ["antigravity", "claude-acp", "devin", "github-copilot-acp"]) {
+    for (const providerId of ["antigravity", "devin"]) {
       expect(host.providers.has(providerId)).toBe(true)
     }
 
@@ -687,9 +685,9 @@ describe("ACP-V2-18 graceful server startup: collision isolation and optional ho
     const teardown = await plugin.setup(host.context)
     if (typeof teardown === "function") cleanups.push(teardown)
 
-    // Prove recording channel is live on the 4 healthy providers while cursor is untouched.
-    expect(rec.updatedIds.sort()).toEqual(["antigravity", "claude-acp", "devin", "github-copilot-acp"])
-    expect(new Set(rec.methodIds)).toEqual(new Set(["antigravity", "claude-acp", "devin", "github-copilot-acp"]))
+    // Prove recording channel is live on the 2 healthy default Tier-1 providers while cursor is untouched.
+    expect(rec.updatedIds.sort()).toEqual(["antigravity", "devin"])
+    expect(new Set(rec.methodIds)).toEqual(new Set(["antigravity", "devin"]))
     expect(rec.activeNames.has("cursor")).toBe(false)
     expect(rec.activeMethods.has("cursor")).toBe(false)
     expect(rec.getIds).not.toContain("cursor")
@@ -697,13 +695,11 @@ describe("ACP-V2-18 graceful server startup: collision isolation and optional ho
     expect(host.storage.map.has("auth-state/cursor")).toBe(false)
 
     // bridgeCatalog for mounted providers omits skipped colliding cursor.
-    expect(capturedCatalogPorts.length).toBe(4)
+    expect(capturedCatalogPorts.length).toBe(2)
     const preScanCatalog = await capturedCatalogPorts[0]!("ses_pre_scan")
     expect(preScanCatalog.profiles.map((p) => p.id).sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "devin",
-      "github-copilot",
     ])
 
     // providers.list RPC omits skipped colliding cursor.
@@ -757,13 +753,11 @@ describe("ACP-V2-18 graceful server startup: collision isolation and optional ho
     expect(lateRec.getIds.slice(getsBeforeEvent)).toContain("devin")
 
     // bridgeCatalog captured on devin (mounted BEFORE cursor collided!) reflects mountedProfiles without cursor.
-    expect(capturedCatalogPorts.length).toBeGreaterThanOrEqual(4)
+    expect(capturedCatalogPorts.length).toBeGreaterThanOrEqual(2)
     const lateCatalog = await capturedCatalogPorts[0]!("ses_late_collision")
     expect(lateCatalog.profiles.map((p) => p.id).sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "devin",
-      "github-copilot",
     ])
 
     const lateRpc = lateHost.rpcRegistrations.get(STEWARD_PROVIDER_RPC.id)
@@ -977,10 +971,8 @@ describe("ACP-V2-18 graceful server startup: collision isolation and optional ho
 
     expect([...host.languages.keys()].sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "cursor",
       "devin",
-      "github-copilot-acp",
     ])
     const warned = warnSpy.mock.calls.flat().map(String).join("\n")
     expect(warned).toContain("fork")
@@ -1014,7 +1006,7 @@ describe("ACP-V2-18 graceful server startup: collision isolation and optional ho
     })
     const enotsupTeardown = await plugin.setup(hostEnotsup.context)
     if (typeof enotsupTeardown === "function") cleanups.push(enotsupTeardown)
-    expect(hostEnotsup.languages.size).toBe(5)
+    expect(hostEnotsup.languages.size).toBe(3)
 
     // Transport/IPC failures (ECONNREFUSED) on optional 'fork' and 'generate' hooks MUST fail closed and unwind.
     const hostForkConnRefused = pluginHostDouble({ directory: dir })
@@ -1339,28 +1331,6 @@ describe("ACP-V2-18 installer CLI --diagnostics and JSONC invariant conflict URL
     expect(diagMdRun.stdout).not.toContain("alice-secret-home")
     expect(existsSync(join(fCheck.project, "opencode.json"))).toBe(false)
 
-    const fConflict = makeCliFixture("l1-exit2-conflict")
-    fConflict.exe("opencode", "echo 'opencode v2.6.7'")
-    fConflict.exe("devin", "echo 'devin 3000.17.27'")
-    const conflictCfg = join(fConflict.project, "opencode.json")
-    const conflictCfgBefore =
-      JSON.stringify({
-        plugins: [
-          { package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "cli" } } } },
-          { package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "language-server" } } } },
-        ],
-      }) + "\n"
-    writeFileSync(conflictCfg, conflictCfgBefore)
-    const conflictRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--project", fConflict.project, "--force"], {
-      env: { PATH: fConflict.bin, HOME: fConflict.home, XDG_CONFIG_HOME: fConflict.xdgConfig, XDG_DATA_HOME: fConflict.xdgData },
-      encoding: "utf8",
-    })
-    expect(conflictRun.status).toBe(2)
-    expect(conflictRun.stderr).toContain("conflicting runtimeVariant")
-    expect(conflictRun.stderr).toContain(conflictCfg)
-    expect(conflictRun.stderr).toContain("--force cannot bypass a runtimeVariant conflict")
-    expect(readFileSync(conflictCfg, "utf8")).toBe(conflictCfgBefore)
-
     const fInvalid = makeCliFixture("l1-exit2-invalid")
     fInvalid.exe("opencode", "echo 'opencode v2.6.7'")
     const invalidRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--project", fInvalid.project, "--force"], {
@@ -1392,53 +1362,32 @@ describe("ACP-V2-18 installer CLI --diagnostics and JSONC invariant conflict URL
     expect(existsSync(join(fMissing.project, "opencode.json"))).toBe(false)
   }, LOCAL_BUILD_TIMEOUT_MS)
 
-  test("VAR / C6: --diagnostics surfaces runtimeVariantConflicts in both orders, stays silent on equal variants, and reports missingLocalSpecs redacted", () => {
-    const runVariantDiag = (label: string, variants: readonly [string, string]) => {
-      const f = makeCliFixture(`c6-${label}`)
-      f.exe("opencode", "echo 'opencode v2.6.7'")
-      f.exe("devin", "echo 'devin 3000.17.27'")
-      const cfg = join(f.project, "opencode.json")
-      const content =
-        JSON.stringify({
-          plugins: [
-            { package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: variants[0] } } } },
-            { package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: variants[1] } } } },
-          ],
-        }) + "\n"
-      writeFileSync(cfg, content)
-      const env = { PATH: f.bin, HOME: f.home, XDG_CONFIG_HOME: f.xdgConfig, XDG_DATA_HOME: f.xdgData }
-      const jsonRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--diagnostics", "--json", "--project", f.project], { env, encoding: "utf8" })
-      const mdRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--diagnostics", "--project", f.project], { env, encoding: "utf8" })
-      expect(jsonRun.status, jsonRun.stderr).toBe(0)
-      expect(mdRun.status, mdRun.stderr).toBe(0)
-      expect(readFileSync(cfg, "utf8")).toBe(content)
-      const parsed: unknown = JSON.parse(jsonRun.stdout)
-      expect(isPlainRecord(parsed)).toBe(true)
-      return { parsed: isPlainRecord(parsed) ? parsed : {}, md: mdRun.stdout, jsonText: jsonRun.stdout }
-    }
-
-    for (const [label, order] of [
-      ["cli-vs-ls", ["cli", "language-server"]],
-      ["ls-vs-cli", ["language-server", "cli"]],
-    ] as const) {
-      const res = runVariantDiag(label, order)
-      expect(res.parsed["runtimeVariantConflicts"]).toEqual(["github-copilot"])
-      expect(res.parsed["trueConflicts"]).toEqual([])
-      expect(res.parsed["issueUrl"]).toBeUndefined()
-      expect(res.md).toContain("runtimeVariant conflict (github-copilot)")
-      expect(res.md).not.toContain("harness_compat_conflict.yml")
-      expect(res.md).not.toContain("alice-secret-home")
-      expect(res.jsonText).not.toContain("alice-secret-home")
-    }
-
-    for (const [label, same] of [
-      ["equal-cli", ["cli", "cli"]],
-      ["equal-ls", ["language-server", "language-server"]],
-    ] as const) {
-      const res = runVariantDiag(label, same)
-      expect(res.parsed["runtimeVariantConflicts"]).toBeUndefined()
-      expect(res.md).not.toContain("runtimeVariant conflict")
-    }
+  test("VAR / C6: --diagnostics ignores retired runtimeVariant options and reports missingLocalSpecs redacted", () => {
+    const fRetired = makeCliFixture("c6-retired-variant")
+    fRetired.exe("opencode", "echo 'opencode v2.6.7'")
+    fRetired.exe("devin", "echo 'devin 3000.17.27'")
+    const cfg = join(fRetired.project, "opencode.json")
+    const content =
+      JSON.stringify({
+        plugins: [
+          { package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "cli" } } } },
+          { package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "language-server" } } } },
+        ],
+      }) + "\n"
+    writeFileSync(cfg, content)
+    const env = { PATH: fRetired.bin, HOME: fRetired.home, XDG_CONFIG_HOME: fRetired.xdgConfig, XDG_DATA_HOME: fRetired.xdgData }
+    const jsonRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--diagnostics", "--json", "--project", fRetired.project], { env, encoding: "utf8" })
+    const mdRun = spawnSync(NODE_BIN, [INSTALLER_BIN, "--diagnostics", "--project", fRetired.project], { env, encoding: "utf8" })
+    expect(jsonRun.status, jsonRun.stderr).toBe(0)
+    expect(mdRun.status, mdRun.stderr).toBe(0)
+    expect(readFileSync(cfg, "utf8")).toBe(content)
+    const parsed: unknown = JSON.parse(jsonRun.stdout)
+    expect(isPlainRecord(parsed)).toBe(true)
+    const rec = isPlainRecord(parsed) ? parsed : {}
+    expect("runtimeVariantConflicts" in rec).toBe(false)
+    expect(rec["trueConflicts"]).toEqual([])
+    expect(mdRun.stdout).not.toContain("alice-secret-home")
+    expect(jsonRun.stdout).not.toContain("alice-secret-home")
 
     const fMissingSpec = makeCliFixture("c6-missing-local-spec")
     fMissingSpec.exe("opencode", "echo 'opencode v2.6.7'")

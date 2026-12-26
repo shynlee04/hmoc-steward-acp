@@ -1,7 +1,7 @@
 import type { DetachedSubagentWatcherFactory } from "../core/detached-subagent-watcher"
-import type { BundleQualificationVerifier, HarnessAdapter, HarnessBundle, ProtectedAnchors, WatchContext } from "../core/index"
+import type { HarnessAdapter, HarnessBundle, ProtectedAnchors, WatchContext } from "../core/index"
 import type { EngineLaunchInput, PreparedEngineLaunch } from "../engine-launch"
-import type { HarnessProfile } from "../harness-profile-types"
+import type { HarnessDefaultTier, HarnessProfile } from "../harness-profile-types"
 import type { WireDialect } from "../wire-dialect-core"
 import { antigravityBundle, antigravityProfile } from "./antigravity"
 import { createHarnessBundleRegistry } from "./bundles"
@@ -71,13 +71,11 @@ export { devinDialect, devinProfile } from "./devin"
 export { copilotDialect, githubCopilotProfile } from "./github-copilot"
 
 export const bundleFor = (id: string): Bundle | undefined => REGISTRY.bundleFor(id)
-export const qualificationVerifierFor = (id: string): BundleQualificationVerifier | undefined =>
-  REGISTRY.qualificationVerifierFor(id)
 export const canonicalHarnessOptionId = (id: string): string => REGISTRY.canonicalOptionId(id)
-export const isProprietaryClosedCli = (harnessId: string): boolean => REGISTRY.isProprietaryClosedCli(harnessId)
-export const supportsOpenSourceUpdate = (harnessId: string): boolean => REGISTRY.supportsOpenSourceUpdate(harnessId)
-export const defaultRuntimeVariantFor = (harnessId: string): "cli" | "language-server" | undefined =>
-  REGISTRY.defaultRuntimeVariantFor(harnessId)
+export const defaultTierOf = (profile: Pick<HarnessProfile, "defaultTier">): HarnessDefaultTier =>
+  profile.defaultTier ?? "tier-1"
+export const isCompatibilityProfile = (profile: Pick<HarnessProfile, "defaultTier">): boolean =>
+  defaultTierOf(profile) === "compatibility"
 
 const createV1SessionOpener = (bundle: Bundle): CanonicalSessionOpener =>
   (input, prepare, prepared) =>

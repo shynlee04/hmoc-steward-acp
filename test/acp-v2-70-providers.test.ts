@@ -6,10 +6,8 @@ import type { LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/
 import { Acp, AcpError, type SessionUpdate, type UpdateMeta } from "../src/acp"
 import { resolveModelSelection } from "../src/acp-model-selection"
 import { extractSessionCatalog } from "../src/core/discovery"
-import { evaluateTrustedQualification } from "../src/core/qualification-receipt"
 import { realPathOf } from "../src/cross-os-platform"
 import { prepareProfileEngine } from "../src/engine-launch"
-import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { antigravityProfile } from "../src/harnesses/antigravity"
 import { claudeAcpProfile } from "../src/harnesses/claude-acp"
 import { cursorProfile } from "../src/harnesses/cursor"
@@ -523,54 +521,10 @@ describe("ACP-V2-70 Cursor contract regressions", () => {
     expect((await runScenario(devinProfile, ["Please ", "sign in ", "to continue"])).errorText).toBe("")
   })
 
-  test("exact executable and argv per qualified cursor-agent/agent/grok tuple; grok acp and grok agent stdio never inherit each other's evidence; opaque compound model IDs round-trip unchanged", () => {
+  test("exact executable and argv per cursor-agent/agent/grok launch and opaque compound model IDs round-trip unchanged", () => {
     expect(cursorProfile.launch.argv("/usr/local/bin/cursor-agent")).toEqual(["/usr/local/bin/cursor-agent", "acp"])
     expect(cursorProfile.launch.argv("/usr/local/bin/agent")).toEqual(["/usr/local/bin/agent", "acp"])
     expect(cursorProfile.launch.argv("/usr/local/bin/grok")).toEqual(["/usr/local/bin/grok", "acp"])
-
-    const grokAcp = buildSyntheticTrustedQualification({
-      harnessId: cursorProfile.id,
-      dialectId: cursorProfile.dialect.id,
-      version: "2026.12.10",
-      executableSha256: "a".repeat(64),
-      resolvedBin: "/usr/local/bin/grok",
-      argv: ["/usr/local/bin/grok", "acp"],
-      cwd: "/repo",
-      effectiveMode: "agent",
-      rules: [],
-      actions: [["edit", "deny"]],
-    })
-    const grokStdio = buildSyntheticTrustedQualification({
-      harnessId: cursorProfile.id,
-      dialectId: cursorProfile.dialect.id,
-      version: "2026.12.10",
-      executableSha256: "a".repeat(64),
-      resolvedBin: "/usr/local/bin/grok",
-      argv: ["/usr/local/bin/grok", "agent", "stdio"],
-      cwd: "/repo",
-      effectiveMode: "agent",
-      rules: [],
-      actions: [["edit", "deny"]],
-    })
-    expect(grokAcp.receipts[0]!.launchDigest).not.toBe(grokStdio.receipts[0]!.launchDigest)
-    const crossAcpOnStdio = evaluateTrustedQualification(grokAcp.verifier, {
-      ...grokStdio.routeContext,
-      harnessId: cursorProfile.id,
-      version: "2026.12.10",
-      executableSha256: "a".repeat(64),
-      dependencyDigest: grokStdio.receipts[0]!.dependencyDigest,
-      launchDigest: grokStdio.receipts[0]!.launchDigest,
-    })
-    expect(crossAcpOnStdio.denyActions).toEqual([])
-    const crossStdioOnAcp = evaluateTrustedQualification(grokStdio.verifier, {
-      ...grokAcp.routeContext,
-      harnessId: cursorProfile.id,
-      version: "2026.12.10",
-      executableSha256: "a".repeat(64),
-      dependencyDigest: grokAcp.receipts[0]!.dependencyDigest,
-      launchDigest: grokAcp.receipts[0]!.launchDigest,
-    })
-    expect(crossStdioOnAcp.denyActions).toEqual([])
 
     const compoundId = "claude-4.5-sonnet[thinking=high,context=1m]"
     const selected = resolveModelSelection(cursorProfile, compoundId, undefined, [compoundId, "gpt-5.2[reasoning=xhigh]"])
@@ -735,7 +689,7 @@ describe("ACP-V2-70 Cursor contract regressions", () => {
 })
 
 describe("ACP-V2-70 Copilot contract regressions", () => {
-  test("session lock unavailable is transient/retryable (never not-found); Authentication required without -32000 maps to auth; CLI vs language-server variants stay distinct", () => {
+  test("session lock unavailable is transient/retryable (never not-found); Authentication required without -32000 maps to auth; Copilot CLI package-runner argv stays pinned", () => {
     const lockErr = new AcpError(-32603, "session lock unavailable for session abc", undefined, "load", githubCopilotProfile.dialect)
     expect(lockErr.retryable).toBe(true)
     expect(lockErr.failureClass).toBe("retryable")
@@ -749,18 +703,11 @@ describe("ACP-V2-70 Copilot contract regressions", () => {
     expect(authErr.failureClass).toBe("auth")
     expect(authErr.retryable).toBe(false)
 
-    expect(githubCopilotProfile.launch.variantCommand?.("cli")).toBe("copilot")
-    expect(githubCopilotProfile.launch.variantCommand?.("language-server")).toBe("copilot-language-server")
-    expect(githubCopilotProfile.launch.variantArgv?.("/usr/bin/npx", "cli", "/usr/bin/npx")).toEqual([
+    expect(githubCopilotProfile.launch.defaultCommand).toBe("copilot")
+    expect(githubCopilotProfile.launch.argv("/usr/bin/npx", "/usr/bin/npx")).toEqual([
       "/usr/bin/npx",
       "-y",
       `@github/copilot@${githubCopilotProfile.launch.acpVersion}`,
-      "--acp",
-    ])
-    expect(githubCopilotProfile.launch.variantArgv?.("/usr/bin/npx", "language-server", "/usr/bin/npx")).toEqual([
-      "/usr/bin/npx",
-      "-y",
-      "@github/copilot-language-server@1.582.0",
       "--acp",
     ])
   })

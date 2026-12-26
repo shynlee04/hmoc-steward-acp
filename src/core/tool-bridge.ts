@@ -7,7 +7,6 @@ import type {
   CanonicalToolCallContent,
   CanonicalToolCallUpdate,
 } from "../protocol/canonical"
-import type { HarnessHost } from "./harness-contract"
 
 export type ToolBridgePart =
   | { readonly kind: "tool"; readonly tool: CanonicalToolCallUpdate }
@@ -160,73 +159,3 @@ export const createToolBridge = (): ToolBridge => {
 export type EffectGuardVerdict =
   | { readonly kind: "allow" }
   | { readonly kind: "deny"; readonly reason: string; readonly attribution?: "workspace" | "host-policy" | "os-permission" }
-
-export interface CanonicalEffectGuard {
-  authorize(input: {
-    readonly sessionId: string
-    readonly action: string
-    readonly resources: readonly string[]
-  }): Promise<EffectGuardVerdict>
-}
-
-export class HostCallbackRefused extends Error {
-  readonly attribution: "workspace" | "host-policy" | "os-permission" | undefined
-
-  constructor(verdict: Extract<EffectGuardVerdict, { readonly kind: "deny" }>) {
-    super(verdict.reason)
-    this.name = "HostCallbackRefused"
-    this.attribution = verdict.attribution
-  }
-}
-
-export const guardHarnessHost = (host: HarnessHost, guard: CanonicalEffectGuard): HarnessHost => {
-  const authorize = async (sessionId: string, action: string, resources: readonly string[]): Promise<void> => {
-    const verdict = await guard.authorize({ sessionId, action, resources })
-    if (verdict.kind === "deny") throw new HostCallbackRefused(verdict)
-  }
-  return {
-    ...(host.requestPermission === undefined ? {} : { requestPermission: host.requestPermission }),
-    ...(host.readTextFile === undefined ? {} : {
-      readTextFile: async (request) => {
-        await authorize(request.sessionId, "read", [request.path])
-        return host.readTextFile!(request)
-      },
-    }),
-    ...(host.writeTextFile === undefined ? {} : {
-      writeTextFile: async (request) => {
-        await authorize(request.sessionId, "edit", [request.path])
-        await host.writeTextFile!(request)
-      },
-    }),
-    ...(host.createTerminal === undefined ? {} : {
-      createTerminal: async (request) => {
-        await authorize(request.sessionId, "shell", [request.command, ...(request.args ?? [])])
-        return host.createTerminal!(request)
-      },
-    }),
-    ...(host.terminalOutput === undefined ? {} : {
-      terminalOutput: async (request) => {
-        await authorize(request.sessionId, "terminal/output", [request.terminalId])
-        return host.terminalOutput!(request)
-      },
-    }),
-    ...(host.waitForTerminalExit === undefined ? {} : {
-      waitForTerminalExit: async (request) => {
-        await authorize(request.sessionId, "terminal/wait", [request.terminalId])
-        return host.waitForTerminalExit!(request)
-      },
-    }),
-    ...(host.killTerminal === undefined ? {} : {
-      killTerminal: async (request) => {
-        await authorize(request.sessionId, "terminal/kill", [request.terminalId])
-        await host.killTerminal!(request)
-      },
-    }),
-    ...(host.releaseTerminal === undefined ? {} : {
-      releaseTerminal: async (request) => {
-        await authorize(request.sessionId, "terminal/release", [request.terminalId])
-        await host.releaseTerminal!(request)
-      },
-    }),
-  }
-}

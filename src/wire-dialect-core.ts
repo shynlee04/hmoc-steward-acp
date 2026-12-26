@@ -1,23 +1,25 @@
-// Wire dialects (REQ-HARN-01/02): vendor extension surfaces (`_meta`, extension
-// notifications, error `data`, default spawn env, clarification predicates).
-// Failure classes normalize to one class; absent refinement -32000 -> auth and
-// -32600/-32601/-32602 -> invalid. `retryable`/`unknown` are never terminal alone.
-
 import type { SessionVendorCatalog } from "./core/catalog-types"
 import type { ForeignPermissionSpellings } from "./core/permission-action"
-import type { ParsedMcpIdentity } from "./core/permission-mcp"
 import { hasPatchHeaders } from "./core/permission-patch"
 import { asPlainRecord as asRecord } from "./protocol/plain-record"
-import { extractStructuredRawOutput } from "./wire-dialect-output"
+import {
+  extractStandardMcpCall,
+  parseStructuredMcpOperands,
+  STANDARD_MCP_SERVER_KEYS,
+  STANDARD_MCP_TOOL_KEYS,
+  type McpCallEvidence,
+  type McpCallEvidenceSource,
+  type RouteUriEvidence,
+} from "./wire-dialect-mcp"
+import { asInputRecord, extractStructuredRawOutput, firstNonBlank, opt } from "./wire-dialect-output"
+
+export type { McpCallEvidence, McpCallEvidenceSource, RouteUriEvidence }
 
 export type WireJsonValue = null | string | number | boolean | WireJsonValue[] | { [key: string]: WireJsonValue }
 export type WireJsonObject = { [key: string]: WireJsonValue }
-
 export type FailureClass = "auth" | "quota" | "refusal" | "invalid" | "retryable" | "unknown"
-
 export const TERMINAL_FAILURE_CLASSES: ReadonlySet<FailureClass> = new Set(["auth", "quota", "refusal", "invalid"])
 
-// The standard boundary helpers, shared by the client and dialect adapters.
 export { asRecord }
 export const asString = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined)
 export const asNumber = (value: unknown): number | undefined =>
@@ -25,31 +27,19 @@ export const asNumber = (value: unknown): number | undefined =>
 export const asBoolean = (value: unknown): boolean | undefined => (typeof value === "boolean" ? value : undefined)
 
 export type AcpAuthStatusState = "authenticated" | "unauthenticated" | "not_required" | "unknown"
-
 export interface AcpAuthStatusAccount {
   readonly id?: string
   readonly email?: string
   readonly name?: string
   readonly authenticated?: boolean
 }
-
 export interface AcpAuthStatusObservation {
   readonly state: AcpAuthStatusState
   readonly source: string
   readonly accounts?: readonly AcpAuthStatusAccount[]
 }
-
-export interface ModelContextLimit {
-  readonly modelId: string
-  readonly tokens: number
-}
-
-export interface TerminalExit {
-  readonly terminalId?: string
-  readonly exitCode?: number
-  readonly signal?: number | null
-}
-
+export interface ModelContextLimit { readonly modelId: string; readonly tokens: number }
+export interface TerminalExit { readonly terminalId?: string; readonly exitCode?: number; readonly signal?: number | null }
 export interface SubagentStarted {
   readonly agentId?: string
   readonly title?: string
@@ -58,13 +48,7 @@ export interface SubagentStarted {
   readonly model?: string
   readonly isBackground?: boolean
 }
-
-export interface SubagentCompleted {
-  readonly agentId?: string
-  readonly success?: boolean
-  readonly summary?: string
-}
-
+export interface SubagentCompleted { readonly agentId?: string; readonly success?: boolean; readonly summary?: string }
 export interface UsageDimension {
   readonly uid?: string
   readonly group?: string
@@ -74,7 +58,6 @@ export interface UsageDimension {
   readonly tail?: string
   readonly pluralTail?: string
 }
-
 export interface TokenUsage {
   readonly inputTokens?: number
   readonly outputTokens?: number
@@ -88,23 +71,12 @@ const tokenCount = (value: unknown): number | undefined =>
 
 export const decodeTokenUsage = (raw: unknown): TokenUsage => {
   const usage = asRecord(raw)
-  const inputTokens = tokenCount(usage?.inputTokens ?? usage?.input_tokens)
-  const outputTokens = tokenCount(usage?.outputTokens ?? usage?.output_tokens)
-  const cachedReadTokens = tokenCount(
-    usage?.cachedReadTokens ?? usage?.cached_read_tokens ?? usage?.cache_read_input_tokens,
-  )
-  const cachedWriteTokens = tokenCount(
-    usage?.cachedWriteTokens ?? usage?.cached_write_tokens ?? usage?.cache_creation_input_tokens,
-  )
-  const reasoningTokens = tokenCount(
-    usage?.reasoningTokens ?? usage?.thoughtTokens ?? usage?.reasoning_tokens ?? usage?.thought_tokens,
-  )
   return {
-    ...(inputTokens === undefined ? {} : { inputTokens }),
-    ...(outputTokens === undefined ? {} : { outputTokens }),
-    ...(cachedReadTokens === undefined ? {} : { cachedReadTokens }),
-    ...(cachedWriteTokens === undefined ? {} : { cachedWriteTokens }),
-    ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+    ...opt("inputTokens", tokenCount(usage?.inputTokens ?? usage?.input_tokens)),
+    ...opt("outputTokens", tokenCount(usage?.outputTokens ?? usage?.output_tokens)),
+    ...opt("cachedReadTokens", tokenCount(usage?.cachedReadTokens ?? usage?.cached_read_tokens ?? usage?.cache_read_input_tokens)),
+    ...opt("cachedWriteTokens", tokenCount(usage?.cachedWriteTokens ?? usage?.cached_write_tokens ?? usage?.cache_creation_input_tokens)),
+    ...opt("reasoningTokens", tokenCount(usage?.reasoningTokens ?? usage?.thoughtTokens ?? usage?.reasoning_tokens ?? usage?.thought_tokens)),
   }
 }
 
@@ -125,7 +97,6 @@ export interface UpdateMeta extends TokenUsage {
   readonly creditCost?: number
   readonly acuCost?: number
   readonly dimensions?: readonly UsageDimension[]
-  // M8: Claude Agent ACP async Task/Agent launch flag + Copilot compaction marker.
   readonly subagentAsync?: boolean
   readonly subagentPaused?: boolean
   readonly subagentSessionId?: string
@@ -158,18 +129,11 @@ export interface AgentStopped {
   }
 }
 
-export interface OutputLine {
-  readonly channel?: string
-  readonly level?: string
-  readonly message?: string
-  readonly sessionId?: string
-}
-
+export interface OutputLine { readonly channel?: string; readonly level?: string; readonly message?: string; readonly sessionId?: string }
 export type WireObservation =
   | { readonly type: "turnStats"; readonly stats: TurnStats }
   | { readonly type: "agentStopped"; readonly stop: AgentStopped }
   | { readonly type: "output"; readonly line: OutputLine }
-
 export interface ErrorRefinement {
   readonly contextOverflowTokens?: number
   readonly rawKind?: string
@@ -179,20 +143,9 @@ export interface ErrorRefinement {
   readonly failureClass?: FailureClass
   readonly loadFailure?: "not-found"
 }
-
-export interface SecurityWarning {
-  readonly severity?: string
-  readonly risk?: string
-  readonly title?: string
-  readonly message?: string
-}
-
-export interface PermissionOptionWireMeta {
-  readonly securityWarning?: SecurityWarning
-}
-
+export interface SecurityWarning { readonly severity?: string; readonly risk?: string; readonly title?: string; readonly message?: string }
+export interface PermissionOptionWireMeta { readonly securityWarning?: SecurityWarning }
 export type { SessionVendorCatalog }
-
 export type SessionVendorCatalogDecode =
   | { readonly kind: "absent" }
   | { readonly kind: "malformed" }
@@ -237,8 +190,6 @@ export interface WireDialect {
     readonly hasReasoning: boolean
   }) => string | undefined
   readonly errorData?: (data: Readonly<Record<string, unknown>>) => ErrorRefinement
-  // Dialect-owned full RPC error classification when quota or vendor errors arrive
-  // in `error.message` without `error.data` (or across both `message` and `data`).
   readonly refineError?: (input: {
     readonly code: number
     readonly message: string
@@ -247,7 +198,8 @@ export interface WireDialect {
   readonly isQuotaStopReason?: (stopReason: string) => boolean
   readonly permissionOptionMeta?: (meta: Readonly<Record<string, unknown>>) => PermissionOptionWireMeta | undefined
   readonly permissionSpellings?: ForeignPermissionSpellings
-  readonly extractMcpIdentity?: (call: ForeignToolCall) => ParsedMcpIdentity | undefined
+  readonly extractMcpCall: (call: ForeignToolCall) => McpCallEvidence
+  readonly canonicalizeMcpRawInput?: (rawInput: Readonly<Record<string, unknown>>) => Readonly<Record<string, unknown>>
   readonly toolFacts?: (call: ForeignToolCall) => ForeignToolFacts
   readonly parseToolCall?: (call: ForeignToolCall) => ForeignToolCallParseResult
   readonly toolRole?: (name: string) => ForeignToolRole | undefined
@@ -260,32 +212,18 @@ export interface WireDialect {
   readonly deferNamelessEditObservation?: boolean
   readonly acceptsUnadvertisedHttpMcp?: boolean
   readonly escapeSlashCommands?: boolean
+  readonly syntheticMcpInputKeys?: readonly string[]
   readonly sessionSystemPromptMeta?: (systemPrompt: string) => WireJsonObject
   readonly sessionMcpMeta?: (mcpServers: readonly { readonly name: string }[]) => WireJsonObject | undefined
   readonly persistsPreTokenCancelledPrompt?: boolean
 }
 
 export type ForeignToolRole =
-  | "read"
-  | "write"
-  | "edit"
-  | "patch"
-  | "shell"
-  | "glob"
-  | "grep"
-  | "list"
-  | "webfetch"
-  | "websearch"
-  | "skill"
-  | "subagent"
+  | "read" | "write" | "edit" | "patch" | "shell" | "glob" | "grep" | "list"
+  | "webfetch" | "websearch" | "skill" | "subagent"
 
 export interface ForeignToolCall {
-  // The reported foreign tool name (the validated `_meta` fact) — never the
-  // ACP kind and never invented. Vendor spellings gated on a reported name
-  // (e.g. Devin's grep `query`) apply only when this is present and trusted.
   readonly name?: string
-  // The standard ACP `tool_call` kind — context for dialects that spell
-  // operands differently per kind; never a substitute for the name.
   readonly kind?: unknown
   readonly title?: unknown
   readonly rawInput?: unknown
@@ -293,21 +231,14 @@ export interface ForeignToolCall {
   readonly locations?: unknown
   readonly diffs?: unknown
   readonly content?: unknown
+  readonly _meta?: unknown
 }
 
-// Inclusive reported line bounds decoded to the host read input's
-// `offset`/`limit` semantics (1-based offset, count-of-lines limit). A lone
-// `end` decodes as a count from line 1; a contradictory range keeps the
-// offset and decodes no invented count.
 export interface ForeignToolLine {
   readonly offset?: number
   readonly limit?: number
 }
 
-// Secondary validated operands — the fields a native arm may copy once its
-// required operands are present. `limit` is the verbatim key: the read
-// arm reads it as a line cap, the grep arm as a result cap. `content`,
-// `patchText` and `id`/`skill` carry the write, patch and skill arms.
 export interface ForeignToolOptions {
   readonly timeout?: number
   readonly background?: boolean
@@ -335,9 +266,6 @@ export interface ForeignToolFacts {
   readonly workdir?: string
   readonly path?: string
   readonly pattern?: string
-  // A `query` is free text: reported verbatim for completeness, promoted to
-  // `pattern` only inside the dialect's validated grep arm — never a generic
-  // heading target.
   readonly query?: string
   readonly url?: string
   readonly mcpServer?: string
@@ -346,21 +274,10 @@ export interface ForeignToolFacts {
   readonly subagentIdConflict?: boolean
   readonly recipient?: string
   readonly line?: ForeignToolLine
-  // The readable foreign output decoded from the vendor `rawOutput`
-  // spelling (a bare string, or a field inside the vendor's result record).
   readonly output?: string
-  // Structured checklist text rendered for plan/step-update tools (e.g.
-  // Antigravity's `update_steps`) when the wire omits `rawOutput`.
   readonly planText?: string
-  // Dialect-decoded target label for explicitly named vendor-owned tools
-  // (never populated for unknown tools or empty inputs).
   readonly observationTarget?: string
-  // Number of edit hunks when a multi-hunk tool (e.g. Antigravity `edit_file`
-  // `Edits[]`, `multi_replace_file_content`, Claude `MultiEdit`) carries >1 hunk.
   readonly editHunkCount?: number
-  // A failure condition recognized inside the decoded `output` — currently
-  // only upstream model-capacity exhaustion (`capacity`). Absent means the
-  // output carried no recognized failure evidence.
   readonly failureClass?: "capacity"
   readonly options?: ForeignToolOptions
 }
@@ -369,53 +286,29 @@ export type ForeignToolCallParseResult =
   | { readonly ok: true; readonly facts: ForeignToolFacts; readonly paths: readonly string[] }
   | { readonly ok: false; readonly reason: string; readonly facts: ForeignToolFacts }
 
-// First valid value among the given spellings, in table order — a wrongly
-// typed spelling does not shadow a well-typed alias. Operand strings must be
-// non-empty; an empty operand spells nothing the caller could map.
-const firstString = (record: Readonly<Record<string, unknown>>, keys: readonly string[]): string | undefined => {
+const firstMatching = <T>(
+  record: Readonly<Record<string, unknown>>,
+  keys: readonly string[],
+  match: (value: unknown) => T | undefined,
+): T | undefined => {
   for (const key of keys) {
-    const value = record[key]
-    if (typeof value === "string" && value !== "") return value
+    const matched = match(record[key])
+    if (matched !== undefined) return matched
   }
   return undefined
 }
 
-const firstTrimmedString = (record: Readonly<Record<string, unknown>>, keys: readonly string[]): string | undefined => {
-  for (const key of keys) {
-    const value = record[key]
-    if (typeof value === "string") {
-      const trimmed = value.trim()
-      if (trimmed !== "") return trimmed
-    }
-  }
-  return undefined
-}
-
-// Verbatim first-hit for operands where "" is meaningful (an edit's
-// old/new strings can spell a genuine insert or delete).
-const firstText = (record: Readonly<Record<string, unknown>>, keys: readonly string[]): string | undefined => {
-  for (const key of keys) {
-    const value = record[key]
-    if (typeof value === "string") return value
-  }
-  return undefined
-}
-
-const firstInt = (record: Readonly<Record<string, unknown>>, keys: readonly string[], minimum: number): number | undefined => {
-  for (const key of keys) {
-    const value = asNumber(record[key])
-    if (value !== undefined && Number.isSafeInteger(value) && value >= minimum) return value
-  }
-  return undefined
-}
-
-const firstBoolean = (record: Readonly<Record<string, unknown>>, keys: readonly string[]): boolean | undefined => {
-  for (const key of keys) {
-    const value = record[key]
-    if (typeof value === "boolean") return value
-  }
-  return undefined
-}
+const firstString = (record: Readonly<Record<string, unknown>>, keys: readonly string[]): string | undefined =>
+  firstMatching(record, keys, (v) => (typeof v === "string" && v !== "" ? v : undefined))
+const firstText = (record: Readonly<Record<string, unknown>>, keys: readonly string[]): string | undefined =>
+  firstMatching(record, keys, asString)
+const firstInt = (record: Readonly<Record<string, unknown>>, keys: readonly string[], minimum: number): number | undefined =>
+  firstMatching(record, keys, (v) => {
+    const n = asNumber(v)
+    return n !== undefined && Number.isSafeInteger(n) && n >= minimum ? n : undefined
+  })
+const firstBoolean = (record: Readonly<Record<string, unknown>>, keys: readonly string[]): boolean | undefined =>
+  firstMatching(record, keys, asBoolean)
 
 export interface FactSpellings {
   readonly command: readonly string[]
@@ -449,8 +342,6 @@ export interface FactSpellings {
   readonly toolRoles?: Readonly<Record<string, ForeignToolRole>>
 }
 
-// The standard spellings — shared ACP/JSON names every dialect decodes
-// before its vendor aliases.
 export const STANDARD_SPELLINGS: FactSpellings = {
   command: ["command"],
   workdir: ["workdir", "cwd", "working_directory", "workingDirectory"],
@@ -464,8 +355,8 @@ export const STANDARD_SPELLINGS: FactSpellings = {
   replaceAll: ["replaceAll", "replace_all", "ReplaceAll"],
   query: ["query"],
   url: ["url"],
-  mcpServer: ["mcpServer", "mcp_server", "serverName", "server_name", "ServerName", "McpServer"],
-  mcpTool: ["mcpTool", "mcp_tool", "toolName", "tool_name", "ToolName", "McpTool"],
+  mcpServer: STANDARD_MCP_SERVER_KEYS,
+  mcpTool: STANDARD_MCP_TOOL_KEYS,
   subagentChildId: ["subagentId", "agentId"],
   recipient: ["recipient"],
   timeout: ["timeout", "timeoutMs", "timeout_ms", "Timeout"],
@@ -475,71 +366,47 @@ export const STANDARD_SPELLINGS: FactSpellings = {
   model: ["model"],
 }
 
-// Antigravity (S-04): the vendor spells operands casing-inconsistently —
-// snake_case and PascalCase of the same operand were witnessed in one
-// session, camelCase on result records. Every witnessed casing decodes.
 interface ParsedDiffBlock {
   readonly path: string
   readonly oldText?: string
   readonly newText: string
 }
 
-const parseLocationPaths = (raw: unknown): readonly string[] => {
-  if (!Array.isArray(raw)) return []
-  const paths: string[] = []
-  for (const item of raw) {
-    const rec = asRecord(item)
-    const path = asString(rec?.path)
-    if (path !== undefined && path.trim() !== "") paths.push(path)
-  }
-  return paths
-}
+const parseLocationPaths = (raw: unknown): readonly string[] =>
+  !Array.isArray(raw)
+    ? []
+    : raw.flatMap((item) => {
+        const path = asString(asRecord(item)?.path)
+        return path !== undefined && path.trim() !== "" ? [path] : []
+      })
 
-const parseDiffBlocks = (raw: unknown): readonly ParsedDiffBlock[] => {
-  if (!Array.isArray(raw)) return []
-  const blocks: ParsedDiffBlock[] = []
-  for (const item of raw) {
-    const rec = asRecord(item)
-    if (!rec || (rec.type !== undefined && rec.type !== "diff")) continue
-    const path = asString(rec.path)
-    const newText = asString(rec.newText)
-    const oldText = asString(rec.oldText)
-    if (path === undefined || path.trim() === "" || newText === undefined) continue
-    blocks.push({
-      path,
-      newText,
-      ...(oldText === undefined ? {} : { oldText }),
-    })
-  }
-  return blocks
-}
+const parseDiffBlocks = (raw: unknown): readonly ParsedDiffBlock[] =>
+  !Array.isArray(raw)
+    ? []
+    : raw.flatMap((item): ParsedDiffBlock[] => {
+        const rec = asRecord(item)
+        const path = asString(rec?.path)
+        const newText = asString(rec?.newText)
+        if (!rec || (rec.type !== undefined && rec.type !== "diff") || path === undefined || path.trim() === "" || newText === undefined) {
+          return []
+        }
+        return [{ path, newText, ...opt("oldText", asString(rec.oldText)) }]
+      })
 
-const firstIncludeString = (record: Readonly<Record<string, unknown>>, keys: readonly string[]): string | undefined => {
-  for (const key of keys) {
-    const value = record[key]
+const firstIncludeString = (record: Readonly<Record<string, unknown>>, keys: readonly string[]): string | undefined =>
+  firstMatching(record, keys, (value) => {
     if (typeof value === "string" && value !== "") return value
-    if (Array.isArray(value)) {
-      const items = value.filter((item): item is string => typeof item === "string" && item.trim() !== "")
-      if (items.length > 0) return items.join(", ")
-    }
-  }
-  return undefined
-}
+    if (!Array.isArray(value)) return undefined
+    const items = value.filter((item): item is string => typeof item === "string" && item.trim() !== "")
+    return items.length > 0 ? items.join(", ") : undefined
+  })
 
-const extractMultiPaths = (record: Readonly<Record<string, unknown>>, keys: readonly string[] | undefined): readonly string[] => {
-  if (keys === undefined) return []
-  const out: string[] = []
-  for (const key of keys) {
+const extractMultiPaths = (record: Readonly<Record<string, unknown>>, keys: readonly string[] | undefined): readonly string[] =>
+  (keys ?? []).flatMap((key) => {
     const value = record[key]
-    if (typeof value === "string" && value.trim() !== "") out.push(value)
-    else if (Array.isArray(value)) {
-      for (const item of value) {
-        if (typeof item === "string" && item.trim() !== "") out.push(item)
-      }
-    }
-  }
-  return out
-}
+    if (typeof value === "string" && value.trim() !== "") return [value]
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim() !== "") : []
+  })
 
 const isAbsolutePathLike = (p: string): boolean => p.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(p)
 
@@ -586,58 +453,35 @@ const factOptions = (
   toolRole: ForeignToolRole | undefined,
   isPatchTool: boolean,
 ): ForeignToolOptions | undefined => {
-  const timeout = firstInt(input, spellings.timeout, 0)
-  const background = firstBoolean(input, spellings.background ?? ["background"])
-  const limit = firstInt(input, spellings.limit ?? ["limit"], 1)
-  const include = firstIncludeString(input, spellings.include ?? ["include"])
-  const literal = firstBoolean(input, ["literal"])
   const explicitCase = firstBoolean(input, ["caseSensitive", "case_sensitive", "CaseSensitive"])
   const ci = spellings.caseInsensitive === undefined ? undefined : firstBoolean(input, spellings.caseInsensitive)
-  const caseSensitive = explicitCase ?? (ci === undefined ? undefined : !ci)
-  const hidden = firstBoolean(input, ["hidden"])
   const inputOldString = firstText(input, spellings.oldString)
   const inputNewString = firstText(input, spellings.newString)
-  const useDiffReplacement =
-    inputOldString === undefined && inputNewString === undefined && singleDiff?.oldText !== undefined
-  const oldString = useDiffReplacement ? singleDiff.oldText : inputOldString
-  const newString = useDiffReplacement ? singleDiff.newText : inputNewString
-  const replaceAll = firstBoolean(input, spellings.replaceAll)
-  const inputContent = firstText(input, spellings.content)
+  const useDiffReplacement = inputOldString === undefined && inputNewString === undefined && singleDiff?.oldText !== undefined
   const content =
-    inputContent ??
-    (allowDiffWriteContent &&
-    inputOldString === undefined &&
-    inputNewString === undefined &&
-    singleDiff !== undefined &&
-    singleDiff.oldText === undefined
+    firstText(input, spellings.content) ??
+    (allowDiffWriteContent && inputOldString === undefined && inputNewString === undefined && singleDiff !== undefined && singleDiff.oldText === undefined
       ? singleDiff.newText
       : undefined)
-  const patchText = isPatchTool ? (firstText(input, spellings.patchText ?? PATCH_TEXT_KEYS) ?? barePatchText) : undefined
-  const id = firstString(input, ["id"])
-  const skill = firstString(input, ["skill"]) ?? (toolRole === "skill" ? firstString(input, ["name", "id", "search", "query"]) : undefined)
-  const subagentType = firstString(input, spellings.subagentType)
-  const description = firstString(input, spellings.description)
-  const prompt = firstString(input, spellings.prompt)
-  const model = firstString(input, spellings.model)
   const options: ForeignToolOptions = {
-    ...(timeout === undefined ? {} : { timeout }),
-    ...(background === undefined ? {} : { background }),
-    ...(limit === undefined ? {} : { limit }),
-    ...(include === undefined ? {} : { include }),
-    ...(literal === undefined ? {} : { literal }),
-    ...(caseSensitive === undefined ? {} : { caseSensitive }),
-    ...(hidden === undefined ? {} : { hidden }),
-    ...(oldString === undefined ? {} : { oldString }),
-    ...(newString === undefined ? {} : { newString }),
-    ...(replaceAll === undefined ? {} : { replaceAll }),
-    ...(content === undefined ? {} : { content }),
-    ...(patchText === undefined ? {} : { patchText }),
-    ...(id === undefined ? {} : { id }),
-    ...(skill === undefined ? {} : { skill }),
-    ...(subagentType === undefined ? {} : { subagentType }),
-    ...(description === undefined ? {} : { description }),
-    ...(prompt === undefined ? {} : { prompt }),
-    ...(model === undefined ? {} : { model }),
+    ...opt("timeout", firstInt(input, spellings.timeout, 0)),
+    ...opt("background", firstBoolean(input, spellings.background ?? ["background"])),
+    ...opt("limit", firstInt(input, spellings.limit ?? ["limit"], 1)),
+    ...opt("include", firstIncludeString(input, spellings.include ?? ["include"])),
+    ...opt("literal", firstBoolean(input, ["literal"])),
+    ...opt("caseSensitive", explicitCase ?? (ci === undefined ? undefined : !ci)),
+    ...opt("hidden", firstBoolean(input, ["hidden"])),
+    ...opt("oldString", useDiffReplacement ? singleDiff.oldText : inputOldString),
+    ...opt("newString", useDiffReplacement ? singleDiff.newText : inputNewString),
+    ...opt("replaceAll", firstBoolean(input, spellings.replaceAll)),
+    ...opt("content", content),
+    ...opt("patchText", isPatchTool ? (firstText(input, spellings.patchText ?? PATCH_TEXT_KEYS) ?? barePatchText) : undefined),
+    ...opt("id", firstString(input, ["id"])),
+    ...opt("skill", firstString(input, ["skill"]) ?? (toolRole === "skill" ? firstString(input, ["name", "id", "search", "query"]) : undefined)),
+    ...opt("subagentType", firstString(input, spellings.subagentType)),
+    ...opt("description", firstString(input, spellings.description)),
+    ...opt("prompt", firstString(input, spellings.prompt)),
+    ...opt("model", firstString(input, spellings.model)),
   }
   return Object.keys(options).length === 0 ? undefined : options
 }
@@ -647,34 +491,19 @@ const lineWindow = (input: Readonly<Record<string, unknown>>, spellings: FactSpe
   const end = firstInt(input, spellings.lineEnd, 1)
   if (offset === undefined && end === undefined) return undefined
   const base = offset ?? 1
-  const limit = end !== undefined && end >= base ? end - base + 1 : undefined
-  return { ...(offset === undefined ? {} : { offset }), ...(limit === undefined ? {} : { limit }) }
+  return { ...opt("offset", offset), ...opt("limit", end !== undefined && end >= base ? end - base + 1 : undefined) }
 }
 
-const factOutput = (raw: unknown, spellings: FactSpellings): string | undefined =>
-  extractStructuredRawOutput(raw, spellings.output)
+const toolRoleOf = (spellings: FactSpellings, name: string | undefined): ForeignToolRole | undefined =>
+  name !== undefined && spellings.toolRoles !== undefined && Object.hasOwn(spellings.toolRoles, name)
+    ? spellings.toolRoles[name]
+    : undefined
 
-// ACP replay may serialize operands. Decode facts without changing raw provenance.
-const factInput = (raw: unknown): Record<string, unknown> | undefined => {
-  if (typeof raw !== "string") return asRecord(raw)
-  try {
-    return asRecord(JSON.parse(raw))
-  } catch {
-    return undefined
-  }
-}
-
-// The typed decode every dialect shares. `queryAsPattern` gates the one
-// name-dependent spelling: Devin's grep reports `query` where the host grep
-// schema wants `pattern` — promoted only when the reported name is `grep`.
 export const toolFactsFor = (spellings: FactSpellings, queryAsPattern: boolean) =>
   (call: ForeignToolCall): ForeignToolFacts => {
-    const decodedInput = factInput(call.rawInput)
+    const decodedInput = asInputRecord(call.rawInput)
     const input = decodedInput ?? {}
-    const toolRole =
-      call.name !== undefined && spellings.toolRoles !== undefined && Object.hasOwn(spellings.toolRoles, call.name)
-        ? spellings.toolRoles[call.name]
-        : undefined
+    const toolRole = toolRoleOf(spellings, call.name)
     const explicitPatchTool = toolRole === "patch" || call.name === "apply_patch"
     const barePatchText =
       decodedInput === undefined && typeof call.rawInput === "string" && call.rawInput.trim() !== "" &&
@@ -682,27 +511,15 @@ export const toolFactsFor = (spellings: FactSpellings, queryAsPattern: boolean) 
         ? call.rawInput
         : undefined
     const isPatchTool = isPatchToolCall(call, toolRole, input, spellings, barePatchText)
-    const command = firstString(input, spellings.command)
-    const workdir = firstString(input, spellings.workdir)
     const inputPath = firstString(input, spellings.path)
-    const extraPaths = extractMultiPaths(input, spellings.paths)
-    const allInputPaths = [...(inputPath === undefined ? [] : [inputPath]), ...extraPaths]
-    const locationPaths = parseLocationPaths(call.locations)
+    const allInputPaths = [...(inputPath === undefined ? [] : [inputPath]), ...extractMultiPaths(input, spellings.paths)]
     const parsedDiffs = parseDiffBlocks(call.diffs)
-    const path = resolveUnifiedPath(allInputPaths, locationPaths, parsedDiffs.map((diff) => diff.path))
+    const path = resolveUnifiedPath(allInputPaths, parseLocationPaths(call.locations), parsedDiffs.map((diff) => diff.path))
     const singleDiff = path !== undefined && parsedDiffs.length === 1 ? parsedDiffs[0] : undefined
-    const effectiveToolRole: ForeignToolRole | undefined = toolRole
     const allowDiffWriteContent =
-      effectiveToolRole === "write" ||
-      effectiveToolRole === "edit" ||
-      call.name === "write" ||
-      call.name === "edit" ||
-      call.kind === "edit"
+      toolRole === "write" || toolRole === "edit" || call.name === "write" || call.name === "edit" || call.kind === "edit"
     const query = firstString(input, spellings.query)
     const pattern = firstString(input, spellings.pattern ?? ["pattern"]) ?? (queryAsPattern && call.name === "grep" ? query : undefined)
-    const url = firstTrimmedString(input, spellings.url)
-    const mcpServer = firstTrimmedString(input, spellings.mcpServer)
-    const mcpTool = firstTrimmedString(input, spellings.mcpTool)
     const outputRecord = asRecord(call.rawOutput)
     const subagentIds = outputRecord === undefined
       ? []
@@ -710,34 +527,26 @@ export const toolFactsFor = (spellings: FactSpellings, queryAsPattern: boolean) 
           const val = outputRecord[key]
           return typeof val === "string" && val.trim() !== "" ? [val.trim()] : []
         }))]
-    const subagentIdConflict = subagentIds.length > 1
-    const subagentChildId = subagentIds.length === 1 ? subagentIds[0] : undefined
-    const recipient = firstString(input, spellings.recipient)
-    const line = lineWindow(input, spellings)
-    const output = factOutput(call.rawOutput, spellings)
-    const options = factOptions(input, spellings, singleDiff, allowDiffWriteContent, barePatchText, toolRole, isPatchTool)
     return {
-      ...(effectiveToolRole === undefined ? {} : { toolRole: effectiveToolRole }),
-      ...(command === undefined ? {} : { command }),
-      ...(workdir === undefined ? {} : { workdir }),
-      ...(path === undefined ? {} : { path }),
-      ...(pattern === undefined ? {} : { pattern }),
-      ...(query === undefined ? {} : { query }),
-      ...(url === undefined ? {} : { url }),
-      ...(mcpServer === undefined ? {} : { mcpServer }),
-      ...(mcpTool === undefined ? {} : { mcpTool }),
-      ...(subagentChildId === undefined ? {} : { subagentChildId }),
-      ...(subagentIdConflict ? { subagentIdConflict: true } : {}),
-      ...(recipient === undefined ? {} : { recipient }),
-      ...(line === undefined ? {} : { line }),
-      ...(output === undefined ? {} : { output }),
-      ...(options === undefined ? {} : { options }),
+      ...opt("toolRole", toolRole),
+      ...opt("command", firstString(input, spellings.command)),
+      ...opt("workdir", firstString(input, spellings.workdir)),
+      ...opt("path", path),
+      ...opt("pattern", pattern),
+      ...opt("query", query),
+      ...opt("url", firstNonBlank(input, spellings.url)),
+      ...opt("mcpServer", firstNonBlank(input, spellings.mcpServer)),
+      ...opt("mcpTool", firstNonBlank(input, spellings.mcpTool)),
+      ...opt("subagentChildId", subagentIds.length === 1 ? subagentIds[0] : undefined),
+      ...(subagentIds.length > 1 ? { subagentIdConflict: true } : {}),
+      ...opt("recipient", firstString(input, spellings.recipient)),
+      ...opt("line", lineWindow(input, spellings)),
+      ...opt("output", extractStructuredRawOutput(call.rawOutput, spellings.output)),
+      ...opt("options", factOptions(input, spellings, singleDiff, allowDiffWriteContent, barePatchText, toolRole, isPatchTool)),
     }
   }
 
-
 const CTRL_CHAR_RE = /[\p{Cc}]/u
-// Permits \t, \n, \r in multiline shell commands while rejecting NUL/control/C1 escapes.
 const CMD_CTRL_CHAR_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u0080-\u009F]/u
 const PATCH_TEXT_KEYS = ["patchText", "patch_text", "PatchText", "patch"] as const
 const BASELINE_PATH_KEYS = ["target_file", "targetFile", "absolute_path", "notebook_path", "directory", "dir"] as const
@@ -763,58 +572,73 @@ export const permissionSpellingsOf = (
     url: mergeKeys(overrides?.url ?? spellings.url, BASELINE_URL_KEYS),
   })
 
+const validateAliasGroup = <T>(
+  input: Readonly<Record<string, unknown>>,
+  field: string,
+  keys: readonly string[],
+  check: (val: unknown) => { readonly ok: true; readonly value: T } | { readonly ok: false; readonly err: string },
+): string | undefined => {
+  const seen = new Set<T>()
+  for (const key of keys) {
+    const val = input[key]
+    if (val === undefined) continue
+    const res = check(val)
+    if (!res.ok) return res.err
+    seen.add(res.value)
+  }
+  return seen.size > 1 ? `conflicting ${field} aliases` : undefined
+}
+
 const validateStringGroup = (
   input: Readonly<Record<string, unknown>>,
   field: string,
   keys: readonly string[],
   opts: { readonly trim?: boolean; readonly allowBlank?: boolean; readonly ctrl?: RegExp } = {},
-): string | undefined => {
-  const seen = new Set<string>()
-  for (const key of keys) {
-    const val = input[key]
-    if (val === undefined) continue
-    if (typeof val !== "string") return `invalid ${field} operand`
-    if (!opts.allowBlank && val.trim() === "") return `blank ${field} operand`
-    if (opts.ctrl !== undefined && opts.ctrl.test(val)) return `control characters in ${field} operand`
-    seen.add(opts.trim ? val.trim() : val)
-  }
-  return seen.size > 1 ? `conflicting ${field} aliases` : undefined
-}
+): string | undefined =>
+  validateAliasGroup(input, field, keys, (val) => {
+    if (typeof val !== "string") return { ok: false, err: `invalid ${field} operand` }
+    if (!opts.allowBlank && val.trim() === "") return { ok: false, err: `blank ${field} operand` }
+    if (opts.ctrl !== undefined && opts.ctrl.test(val)) return { ok: false, err: `control characters in ${field} operand` }
+    return { ok: true, value: opts.trim ? val.trim() : val }
+  })
 
-const validateBoolGroup = (
-  input: Readonly<Record<string, unknown>>,
-  field: string,
-  keys: readonly string[],
-): string | undefined => {
-  const seen = new Set<boolean>()
-  for (const key of keys) {
-    const val = input[key]
-    if (val === undefined) continue
-    if (typeof val !== "boolean") return `invalid ${field} operand`
-    seen.add(val)
-  }
-  return seen.size > 1 ? `conflicting ${field} aliases` : undefined
-}
+const validateBoolGroup = (input: Readonly<Record<string, unknown>>, field: string, keys: readonly string[]): string | undefined =>
+  validateAliasGroup(input, field, keys, (val) =>
+    typeof val === "boolean" ? { ok: true, value: val } : { ok: false, err: `invalid ${field} operand` },
+  )
 
-const validateMultiPathsGroup = (
-  input: Readonly<Record<string, unknown>>,
-  keys: readonly string[] | undefined,
-): string | undefined => {
-  if (keys === undefined) return undefined
-  for (const key of keys) {
+const isValidPathToken = (val: unknown): val is string =>
+  typeof val === "string" && val.trim() !== "" && !CTRL_CHAR_RE.test(val)
+
+const validateMultiPathsGroup = (input: Readonly<Record<string, unknown>>, keys: readonly string[] | undefined): string | undefined => {
+  for (const key of keys ?? []) {
     const val = input[key]
     if (val === undefined) continue
-    if (typeof val === "string") {
-      if (val.trim() === "" || CTRL_CHAR_RE.test(val)) return "invalid paths operand"
-      continue
-    }
-    if (Array.isArray(val)) {
-      for (const item of val) {
-        if (typeof item !== "string" || item.trim() === "" || CTRL_CHAR_RE.test(item)) return "invalid paths operand"
-      }
-      continue
-    }
+    if (isValidPathToken(val)) continue
+    if (Array.isArray(val) && val.every(isValidPathToken)) continue
     return "invalid paths operand"
+  }
+  return undefined
+}
+
+const validateLocationsAndDiffs = (call: ForeignToolCall): string | undefined => {
+  if (call.locations !== undefined) {
+    if (!Array.isArray(call.locations) || call.locations.some((item) => !isValidPathToken(asRecord(item)?.path))) {
+      return "malformed toolCall.locations row"
+    }
+  }
+  if (call.diffs !== undefined) {
+    const badDiff = (item: unknown): boolean => {
+      const rec = asRecord(item)
+      return (
+        rec === undefined ||
+        (rec.type !== undefined && rec.type !== "diff") ||
+        !isValidPathToken(rec.path) ||
+        typeof rec.newText !== "string" ||
+        (rec.oldText !== undefined && rec.oldText !== null && typeof rec.oldText !== "string")
+      )
+    }
+    if (!Array.isArray(call.diffs) || call.diffs.some(badDiff)) return "malformed toolCall.diffs block"
   }
   return undefined
 }
@@ -822,28 +646,16 @@ const validateMultiPathsGroup = (
 export const parseToolCallFor = (spellings: FactSpellings, queryAsPattern: boolean) =>
   (call: ForeignToolCall): ForeignToolCallParseResult => {
     const fail = (reason: string): ForeignToolCallParseResult => ({ ok: false, reason, facts: {} })
-    const toolRole =
-      call.name !== undefined && spellings.toolRoles !== undefined && Object.hasOwn(spellings.toolRoles, call.name)
-        ? spellings.toolRoles[call.name]
-        : undefined
+    const toolRole = toolRoleOf(spellings, call.name)
     const explicitPatchTool = toolRole === "patch" || call.name === "apply_patch"
     let input: Readonly<Record<string, unknown>> = {}
     let barePatchText: string | undefined
     if (call.rawInput !== undefined) {
       if (typeof call.rawInput === "string") {
-        if (call.rawInput.trim() === "") {
-          input = {}
-        } else {
-          let parsed: Record<string, unknown> | undefined
-          try {
-            parsed = asRecord(JSON.parse(call.rawInput))
-          } catch {
-            parsed = undefined
-          }
-          if (parsed !== undefined) {
-            input = parsed
-          } else if ((explicitPatchTool || (call.kind === "edit" && hasPatchHeaders(call.rawInput))) && !CMD_CTRL_CHAR_RE.test(call.rawInput)) {
-            input = {}
+        if (call.rawInput.trim() !== "") {
+          const parsed = asInputRecord(call.rawInput)
+          if (parsed !== undefined) input = parsed
+          else if ((explicitPatchTool || (call.kind === "edit" && hasPatchHeaders(call.rawInput))) && !CMD_CTRL_CHAR_RE.test(call.rawInput)) {
             barePatchText = call.rawInput
           } else {
             return fail("rawInput is not a valid JSON object")
@@ -855,48 +667,38 @@ export const parseToolCallFor = (spellings: FactSpellings, queryAsPattern: boole
         input = plain
       }
     }
+    const structuralErr = validateLocationsAndDiffs(call)
+    if (structuralErr !== undefined) return fail(structuralErr)
     const isPatchTool = isPatchToolCall(call, toolRole, input, spellings, barePatchText)
-    if (call.locations !== undefined) {
-      if (!Array.isArray(call.locations)) return fail("malformed toolCall.locations row")
-      for (const item of call.locations) {
-        const rec = asRecord(item)
-        if (rec === undefined || typeof rec.path !== "string" || rec.path.trim() === "" || CTRL_CHAR_RE.test(rec.path)) {
-          return fail("malformed toolCall.locations row")
-        }
-      }
-    }
-    if (call.diffs !== undefined) {
-      if (!Array.isArray(call.diffs)) return fail("malformed toolCall.diffs block")
-      for (const item of call.diffs) {
-        const rec = asRecord(item)
-        if (
-          rec === undefined ||
-          (rec.type !== undefined && rec.type !== "diff") ||
-          typeof rec.path !== "string" ||
-          rec.path.trim() === "" ||
-          CTRL_CHAR_RE.test(rec.path) ||
-          typeof rec.newText !== "string" ||
-          (rec.oldText !== undefined && rec.oldText !== null && typeof rec.oldText !== "string")
-        ) {
-          return fail("malformed toolCall.diffs block")
-        }
-      }
-    }
+    const nestedMcpTool = input.variant === "MCPTool" ? asRecord(input.mcpTool) : undefined
+    const hasValidNestedMcpTool =
+      nestedMcpTool !== undefined &&
+      parseStructuredMcpOperands(
+        nestedMcpTool,
+        [...STANDARD_MCP_SERVER_KEYS, "server", "providerIdentifier"],
+        [...STANDARD_MCP_TOOL_KEYS, "tool", "name"],
+      ).kind === "found"
+    const mcpToolKeys = hasValidNestedMcpTool
+      ? spellings.mcpTool.filter((k) => k !== "mcpTool")
+      : spellings.mcpTool
+    const checks: ReadonlyArray<readonly [string, readonly string[], { readonly trim?: boolean; readonly allowBlank?: boolean; readonly ctrl?: RegExp }]> = [
+      ["command", spellings.command, { ctrl: CMD_CTRL_CHAR_RE }],
+      ["workdir", spellings.workdir, { ctrl: CTRL_CHAR_RE }],
+      ["path", spellings.path, { ctrl: CTRL_CHAR_RE }],
+      ["url", spellings.url, { trim: true, ctrl: CTRL_CHAR_RE }],
+      ["mcpServer", spellings.mcpServer, { trim: true, ctrl: CTRL_CHAR_RE }],
+      ["mcpTool", mcpToolKeys, { trim: true, ctrl: CTRL_CHAR_RE }],
+      ["recipient", spellings.recipient, { ctrl: CTRL_CHAR_RE }],
+      ["pattern", spellings.pattern ?? ["pattern"], { ctrl: CTRL_CHAR_RE }],
+      ["query", spellings.query, { ctrl: CTRL_CHAR_RE }],
+      ["subagentType", spellings.subagentType, { ctrl: CTRL_CHAR_RE }],
+      ["description", spellings.description, { ctrl: CMD_CTRL_CHAR_RE }],
+      ["prompt", spellings.prompt, { ctrl: CMD_CTRL_CHAR_RE }],
+      ...(isPatchTool ? [["patchText", spellings.patchText ?? PATCH_TEXT_KEYS, { allowBlank: true }] as const] : []),
+    ]
     const err =
-      validateStringGroup(input, "command", spellings.command, { ctrl: CMD_CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "workdir", spellings.workdir, { ctrl: CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "path", spellings.path, { ctrl: CTRL_CHAR_RE }) ??
       validateMultiPathsGroup(input, spellings.paths) ??
-      validateStringGroup(input, "url", spellings.url, { trim: true, ctrl: CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "mcpServer", spellings.mcpServer, { trim: true, ctrl: CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "mcpTool", spellings.mcpTool, { trim: true, ctrl: CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "recipient", spellings.recipient, { ctrl: CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "pattern", spellings.pattern ?? ["pattern"], { ctrl: CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "query", spellings.query, { ctrl: CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "subagentType", spellings.subagentType, { ctrl: CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "description", spellings.description, { ctrl: CMD_CTRL_CHAR_RE }) ??
-      validateStringGroup(input, "prompt", spellings.prompt, { ctrl: CMD_CTRL_CHAR_RE }) ??
-      (isPatchTool ? validateStringGroup(input, "patchText", spellings.patchText ?? PATCH_TEXT_KEYS, { allowBlank: true }) : undefined) ??
+      checks.reduce<string | undefined>((acc, [field, keys, opts]) => acc ?? validateStringGroup(input, field, keys, opts), undefined) ??
       validateBoolGroup(input, "background", spellings.background ?? ["background"])
     if (err !== undefined) return fail(err)
     const facts = toolFactsFor(spellings, queryAsPattern)(call)
@@ -913,27 +715,17 @@ const STANDARD_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
 
 const decodeAuthStatusAccounts = (raw: unknown): readonly AcpAuthStatusAccount[] | undefined => {
   if (!Array.isArray(raw)) return undefined
-  const accounts: AcpAuthStatusAccount[] = []
-  for (const item of raw) {
-    if (typeof item === "string") {
-      const trimmed = item.trim()
-      if (trimmed !== "") accounts.push({ id: trimmed })
-      continue
-    }
+  const accounts = raw.flatMap((item): AcpAuthStatusAccount[] => {
+    if (typeof item === "string") return item.trim() === "" ? [] : [{ id: item.trim() }]
     const rec = asRecord(item)
-    if (rec === undefined) continue
+    if (rec === undefined) return []
     const id = asString(rec.id)?.trim() || undefined
     const email = asString(rec.email)?.trim() || undefined
     const name = asString(rec.name)?.trim() || undefined
-    const authenticated = asBoolean(rec.authenticated)
-    if (id === undefined && email === undefined && name === undefined) continue
-    accounts.push({
-      ...(id === undefined ? {} : { id }),
-      ...(email === undefined ? {} : { email }),
-      ...(name === undefined ? {} : { name }),
-      ...(authenticated === undefined ? {} : { authenticated }),
-    })
-  }
+    return id === undefined && email === undefined && name === undefined
+      ? []
+      : [{ ...opt("id", id), ...opt("email", email), ...opt("name", name), ...opt("authenticated", asBoolean(rec.authenticated)) }]
+  })
   return accounts.length > 0 ? accounts : undefined
 }
 
@@ -949,20 +741,16 @@ export const decodeAuthStatusNotification = (
   const rec = asRecord(params)
   const state = asString(rec?.state)?.trim()
   if (!state) return undefined
-  const accounts = decodeAuthStatusAccounts(rec?.accounts)
   return {
     state: state === "authenticated" || state === "unauthenticated" || state === "not_required" ? state : "unknown",
     source: method,
-    ...(accounts === undefined ? {} : { accounts }),
+    ...opt("accounts", decodeAuthStatusAccounts(rec?.accounts)),
   }
 }
 
 const asPositiveSafeInt = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
 
-// Vendor metadata spelling for model context limits: per-model
-// `_meta.totalContextTokens`, with catalog-level `models._meta.totalContextTokens`
-// applying only to models listed in `availableModels`.
 export const decodeModelContextLimits = (
   record: Readonly<Record<string, unknown>> | undefined,
 ): readonly ModelContextLimit[] | undefined => {
@@ -990,6 +778,16 @@ export const standardDialect: WireDialect = {
   id: "standard",
   displayName: "ACP",
   permissionSpellings: permissionSpellingsOf(STANDARD_SPELLINGS),
+  extractMcpCall: (call) => {
+    const role = call.name !== undefined && Object.hasOwn(STANDARD_TOOL_ROLES, call.name)
+      ? STANDARD_TOOL_ROLES[call.name]
+      : undefined
+    if (role !== undefined) {
+      const structured = parseStructuredMcpOperands(asInputRecord(call.rawInput))
+      return structured.kind === "none" ? { kind: "none" } : { kind: "conflict", reason: "native-role-shadowing" }
+    }
+    return extractStandardMcpCall(call)
+  },
   toolRole: (name) => (Object.hasOwn(STANDARD_TOOL_ROLES, name) ? STANDARD_TOOL_ROLES[name] : undefined),
   toolFacts: toolFactsFor(STANDARD_SPELLINGS, false),
   parseToolCall: parseToolCallFor(STANDARD_SPELLINGS, false),

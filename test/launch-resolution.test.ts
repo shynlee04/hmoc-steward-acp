@@ -7,9 +7,11 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Acp, devinDialect } from "../src/acp"
-import { declaredFallbackTargets, LaunchResolutionError, resolveAcpBinary, resolveExecutable, resolveLaunch } from "../src/launch-resolution"
+import { declaredFallbackTargets, LaunchResolutionError, resolveAcpBinary, resolveExecutable, resolveLaunch, verifyManagedLaunchTarget } from "../src/launch-resolution"
 import type { AcpBinarySource, ConfiguredLaunch, LaunchSpec } from "../src/launch-resolution"
+import { gzipSync } from "node:zlib"
 import {
+  computeBytesSha256,
   isWindowsPlatform,
   normalizeSpawnArgv,
   pathFor,
@@ -18,6 +20,13 @@ import {
   SUPPORTED_TARGETS,
   type PlatformIo,
 } from "../src/cross-os-platform"
+import { platformKeyForHost, validatePinnedRegistrySnapshot } from "../src/core/acp-registry-manifest"
+import {
+  EXTRACT_SEAL_RECEIPT_FILENAME,
+  extractAndSealRawBinary,
+  extractAndSealTarGz,
+} from "../src/cross-os-extract-seal.mjs"
+import { ANTIGRAVITY_PINNED_REGISTRY_SNAPSHOT } from "../src/harnesses/antigravity/artifacts"
 import { enc, fakeIo, type FakeFile } from "./support/cross-os-fs"
 import { createNativeDelegationDriver } from "../src/opencode/provider-adapter"
 import { stampCallNative } from "./support/native-inputs"
@@ -390,44 +399,44 @@ describe("E2 configured-bin version at admission", () => {
 // MH-28 1A: the migrated lookup reaches win32 targets through the injected
 // target/io seam — deterministic on this host, zero spawns, zero foreign
 // bytes executed.
-describe("ACP-V2-33 Copilot package-runner route identity", () => {
-  test("CLI and language-server variants stamp distinct package identity through the same npx runner and partition catalog scope", () => {
+describe("ACP-V2-33 package-runner route identity", () => {
+  test("distinct package-runner harnesses stamp distinct package identity through the same npx runner and partition catalog scope", () => {
     const f = fixture()
     try {
       const runner = join(f.path, "npx")
       writeFileSync(runner, "#!/bin/sh\nexit 99\n", { mode: 0o700 })
       const env = { ...f.env, PATH: f.path }
-      const stampFor = (runtimeVariant: "cli" | "language-server") => {
-        const resolution = resolveLaunch(githubCopilotProfile.launch, { runtimeVariant }, f.cwd, env)
-        if (resolution.outcome.kind !== "resolved") throw new Error(`expected resolved ${runtimeVariant}`)
-        return resolveAcpBinary(githubCopilotProfile.launch, { runtimeVariant }, f.cwd, env, resolution)
+      const stampFor = (launch: typeof githubCopilotProfile.launch) => {
+        const resolution = resolveLaunch(launch, {}, f.cwd, env)
+        if (resolution.outcome.kind !== "resolved") throw new Error("expected resolved package-runner")
+        return resolveAcpBinary(launch, {}, f.cwd, env, resolution)
       }
-      const cli = stampFor("cli")
-      const ls = stampFor("language-server")
-      expect(cli.package).toBe("@github/copilot@1.0.129")
-      expect(ls.package).toBe("@github/copilot-language-server@1.582.0")
-      expect(cli.version).toBe("1.0.129")
-      expect(ls.version).toBe("1.582.0")
-      const toStamp = (p: typeof cli) => {
+      const copilot = stampFor(githubCopilotProfile.launch)
+      const claude = stampFor(claudeAcpProfile.launch)
+      expect(copilot.package).toBe("@github/copilot@1.0.129")
+      expect(claude.package).toBe("@agentclientprotocol/claude-agent-acp@0.118.1")
+      expect(copilot.version).toBe("1.0.129")
+      expect(claude.version).toBe("0.118.1")
+      const toStamp = (p: typeof copilot) => {
         if (p.path === null) throw new Error("expected resolved binary path")
         return { path: p.path, version: p.version, ...(p.identity === undefined ? {} : { identity: p.identity }), ...(p.package === undefined ? {} : { package: p.package }) }
       }
-      const cliRow = { harness: "github-copilot", acpBinary: toStamp(cli), authEpoch: 1 }
-      const lsExpected = { harness: "github-copilot", acpBinary: toStamp(ls), authEpoch: 1 }
-      expect(classifyRowScope(cliRow, lsExpected).kind).toBe("foreign-scope")
-      expect(classifyRowScope(cliRow, { harness: "github-copilot", acpBinary: toStamp(cli), authEpoch: 1 }).kind).toBe("in-scope")
-      expect(classifyRowScope(cliRow, { harness: "github-copilot", acpBinary: toStamp(cli), authEpoch: 2 }).kind).toBe("foreign-scope")
+      const copilotRow = { harness: "github-copilot", acpBinary: toStamp(copilot), authEpoch: 1 }
+      const altExpected = { harness: "github-copilot", acpBinary: toStamp(claude), authEpoch: 1 }
+      expect(classifyRowScope(copilotRow, altExpected).kind).toBe("foreign-scope")
+      expect(classifyRowScope(copilotRow, { harness: "github-copilot", acpBinary: toStamp(copilot), authEpoch: 1 }).kind).toBe("in-scope")
+      expect(classifyRowScope(copilotRow, { harness: "github-copilot", acpBinary: toStamp(copilot), authEpoch: 2 }).kind).toBe("foreign-scope")
       // Package field isolation: identical runner path+version, different package only.
-      const sameVersionLs = { ...toStamp(ls), version: cli.version }
-      const pkgOnly = classifyRowScope(cliRow, { harness: "github-copilot", acpBinary: sameVersionLs, authEpoch: 1 })
+      const sameVersionAlt = { ...toStamp(claude), version: copilot.version }
+      const pkgOnly = classifyRowScope(copilotRow, { harness: "github-copilot", acpBinary: sameVersionAlt, authEpoch: 1 })
       expect(pkgOnly.kind).toBe("foreign-scope")
       if (pkgOnly.kind === "foreign-scope") expect(pkgOnly.mismatchedFields).toContain("acpBinary.package")
       // One-sided package (stamped row predates package identity): unprovable, never in-scope.
-      const cliStamp = toStamp(cli)
-      const legacyStamp = { path: cliStamp.path, version: cliStamp.version, ...(cliStamp.identity === undefined ? {} : { identity: cliStamp.identity }) }
+      const copilotStamp = toStamp(copilot)
+      const legacyStamp = { path: copilotStamp.path, version: copilotStamp.version, ...(copilotStamp.identity === undefined ? {} : { identity: copilotStamp.identity }) }
       expect(classifyRowScope(
         { harness: "github-copilot", acpBinary: legacyStamp, authEpoch: 1 },
-        { harness: "github-copilot", acpBinary: toStamp(cli), authEpoch: 1 },
+        { harness: "github-copilot", acpBinary: toStamp(copilot), authEpoch: 1 },
       ).kind).toBe("unknown-scope")
     } finally {
       f.close()
@@ -436,30 +445,30 @@ describe("ACP-V2-33 Copilot package-runner route identity", () => {
 })
 
 describe("ACP-V2-33 symlinked package runners keep package identity", () => {
-  test("npx -> npx-cli.js symlink stamps distinct CLI/LS packages and versions", () => {
+  test("npx -> npx-cli.js symlink stamps distinct Copilot and Claude ACP packages and versions", () => {
     const f = fixture()
     try {
       const cliJs = join(f.path, "npx-cli.js")
       writeFileSync(cliJs, "#!/bin/sh\nexit 99\n", { mode: 0o700 })
       symlinkSync(cliJs, join(f.path, "npx"))
       const env = { ...f.env, PATH: f.path }
-      const stampFor = (runtimeVariant: "cli" | "language-server") => {
-        const resolution = resolveLaunch(githubCopilotProfile.launch, { runtimeVariant }, f.cwd, env)
-        if (resolution.outcome.kind !== "resolved") throw new Error(`expected resolved ${runtimeVariant}`)
-        return resolveAcpBinary(githubCopilotProfile.launch, { runtimeVariant }, f.cwd, env, resolution)
+      const stampFor = (launch: typeof githubCopilotProfile.launch) => {
+        const resolution = resolveLaunch(launch, {}, f.cwd, env)
+        if (resolution.outcome.kind !== "resolved") throw new Error("expected resolved package-runner")
+        return resolveAcpBinary(launch, {}, f.cwd, env, resolution)
       }
-      const cli = stampFor("cli")
-      const ls = stampFor("language-server")
-      expect(cli.package).toBe("@github/copilot@1.0.129")
-      expect(ls.package).toBe("@github/copilot-language-server@1.582.0")
-      expect(cli.version).toBe("1.0.129")
-      expect(ls.version).toBe("1.582.0")
+      const copilot = stampFor(githubCopilotProfile.launch)
+      const claude = stampFor(claudeAcpProfile.launch)
+      expect(copilot.package).toBe("@github/copilot@1.0.129")
+      expect(claude.package).toBe("@agentclientprotocol/claude-agent-acp@0.118.1")
+      expect(copilot.version).toBe("1.0.129")
+      expect(claude.version).toBe("0.118.1")
     } finally {
       f.close()
     }
   })
 
-  test("bunx -> bun symlink stamps the language-server package", () => {
+  test("bunx -> bun symlink stamps the Copilot CLI package", () => {
     const f = fixture()
     try {
       const bunReal = join(f.path, "bun")
@@ -467,11 +476,11 @@ describe("ACP-V2-33 symlinked package runners keep package identity", () => {
       const bunxLink = join(f.path, "bunx")
       symlinkSync(bunReal, bunxLink)
       const env = { ...f.env, PATH: f.path }
-      const resolution = resolveLaunch(githubCopilotProfile.launch, { optionBin: bunxLink, runtimeVariant: "language-server" }, f.cwd, env)
-      if (resolution.outcome.kind !== "resolved") throw new Error("expected resolved bunx language-server")
-      const provenance = resolveAcpBinary(githubCopilotProfile.launch, { optionBin: bunxLink, runtimeVariant: "language-server" }, f.cwd, env, resolution)
-      expect(provenance.package).toBe("@github/copilot-language-server@1.582.0")
-      expect(provenance.version).toBe("1.582.0")
+      const resolution = resolveLaunch(githubCopilotProfile.launch, { optionBin: bunxLink }, f.cwd, env)
+      if (resolution.outcome.kind !== "resolved") throw new Error("expected resolved bunx copilot")
+      const provenance = resolveAcpBinary(githubCopilotProfile.launch, { optionBin: bunxLink }, f.cwd, env, resolution)
+      expect(provenance.package).toBe("@github/copilot@1.0.129")
+      expect(provenance.version).toBe("1.0.129")
     } finally {
       f.close()
     }
@@ -1019,21 +1028,21 @@ describe("Phase 3D 1.2: Antigravity agy-primary + managed fallback across 4-OS m
         },
         {
           launch: githubCopilotProfile.launch,
-          options: { optionBin: npxLink, runtimeVariant: "language-server" as const },
+          options: { optionBin: npxLink },
           executable: realpathSync(npxCli),
-          argv: [realpathSync(npxCli), "-y", "@github/copilot-language-server@1.582.0", "--acp"],
+          argv: [realpathSync(npxCli), "-y", "@github/copilot@1.0.129", "--acp"],
         },
         {
           launch: githubCopilotProfile.launch,
-          options: { optionBin: bunxLink, runtimeVariant: "cli" as const },
+          options: { optionBin: bunxLink },
           executable: realpathSync(bunBin),
           argv: [realpathSync(bunBin), "x", "@github/copilot@1.0.129", "--acp"],
         },
         {
           launch: githubCopilotProfile.launch,
-          options: { optionBin: directBunx, runtimeVariant: "language-server" as const },
+          options: { optionBin: directBunx },
           executable: realpathSync(directBunx),
-          argv: [realpathSync(directBunx), "@github/copilot-language-server@1.582.0", "--acp"],
+          argv: [realpathSync(directBunx), "@github/copilot@1.0.129", "--acp"],
         },
       ] as const
       for (const entry of matrix) {
@@ -1202,5 +1211,642 @@ describe("ACP-V2-68 installed package metadata detection", () => {
       expect(resolved.outcome.acpBinaryVersion).toBe("0.118.1")
       expect(resolved.outcome.bundledCli).toEqual(bundled)
     }
+  })
+})
+
+describe("ACP-V2-78 Slice 3: verifyManagedSelection accepts pinned ExtractAndSealReceipt and preserves legacy .par", () => {
+  const buildSingleTarGz = (entries: ReadonlyArray<{ readonly name: string; readonly bytes: Uint8Array; readonly mode?: number }>): Uint8Array => {
+    const blocks: Uint8Array[] = []
+    for (const entry of entries) {
+      const header = new Uint8Array(512)
+      const writeAscii = (offset: number, maxLen: number, text: string): void => {
+        header.set(Buffer.from(text, "utf8").subarray(0, maxLen), offset)
+      }
+      writeAscii(0, 100, entry.name)
+      writeAscii(100, 8, `${(entry.mode ?? 0o755).toString(8).padStart(7, "0")}\0`)
+      writeAscii(108, 8, "0000000\0")
+      writeAscii(116, 8, "0000000\0")
+      writeAscii(124, 12, `${entry.bytes.length.toString(8).padStart(11, "0")}\0`)
+      writeAscii(136, 12, "00000000000\0")
+      header.fill(0x20, 148, 156)
+      header[156] = "0".charCodeAt(0)
+      writeAscii(257, 6, "ustar\0")
+      writeAscii(263, 2, "00")
+      let sum = 0
+      for (let i = 0; i < 512; i += 1) sum += header[i]!
+      writeAscii(148, 8, `${sum.toString(8).padStart(6, "0")}\0 `)
+      blocks.push(header)
+      if (entry.bytes.length > 0) {
+        const padded = new Uint8Array(Math.ceil(entry.bytes.length / 512) * 512)
+        padded.set(entry.bytes, 0)
+        blocks.push(padded)
+      }
+    }
+    blocks.push(new Uint8Array(1024))
+    return new Uint8Array(gzipSync(Buffer.concat(blocks)))
+  }
+
+  test("antigravityProfile wires read-only ANTIGRAVITY_PINNED_REGISTRY_SNAPSHOT while keeping 1.6.2 downloads held and 1.4.3 .par intact", () => {
+    expect(antigravityProfile.launch.managedRegistrySnapshot).toBe(ANTIGRAVITY_PINNED_REGISTRY_SNAPSHOT)
+    expect(antigravityProfile.launch.acpVersion).toBe("1.4.3")
+    expect(
+      antigravityProfile.launch.managedInstallFor?.(
+        { HOME: "/Users/o" },
+        antigravityProfile.launch.managedInstall,
+        { platform: "linux", arch: "x64", homedir: "/Users/o" },
+      ),
+    ).toBeUndefined()
+  })
+
+  test("verifyManagedSelection accepts a pinned-digest-matched ExtractAndSealReceipt and fails closed on tamper, added file, realpath drift, or unsealed .stage-* dir", () => {
+    const f = fixture()
+    try {
+      const hostCtx = resolveCrossOsEnv()
+      const hostTargetKey = platformKeyForHost(hostCtx.platform, hostCtx.arch)
+      if (hostTargetKey === undefined) throw new Error("expected supported test host")
+      const isWin = isWindowsPlatform(hostCtx.platform)
+      const cmdRelPath = isWin ? "./cli_windows_x64.exe" : "./antigravity"
+      const binBytes = isWin
+        ? new Uint8Array([0x4d, 0x5a, 0x90, 0x00])
+        : enc("#!/bin/sh\necho sealed-managed\n")
+      const helperBytes = enc("sealed-helper")
+      const installDir = join(f.dir, "managed-162", "1.6.2")
+
+      const archiveOrBin = isWin
+        ? binBytes
+        : buildSingleTarGz([
+            { name: cmdRelPath, bytes: binBytes, mode: 0o755 },
+            { name: "lib/helper.dat", bytes: helperBytes, mode: 0o644 },
+          ])
+      const pinnedSha = computeBytesSha256(archiveOrBin)
+      const snapshot = validatePinnedRegistrySnapshot({
+        registrySnapshotRef: "acp-registry@v2026.12.25-d934b25",
+        agentId: "antigravity-acp",
+        version: "1.6.2",
+        targets: {
+          [hostTargetKey]: {
+            url: `https://example.test/releases/${hostTargetKey}`,
+            cmdRelPath,
+            args: ["acp", "--process-per-session"],
+            sha256: pinnedSha,
+          },
+        },
+      })
+
+      const sealed = isWin
+        ? extractAndSealRawBinary(archiveOrBin, {
+            targetDir: installDir,
+            registrySnapshotRef: snapshot.registrySnapshotRef,
+            target: hostTargetKey,
+            cmdRelPath,
+            expectedArchiveSha256: pinnedSha,
+          })
+        : extractAndSealTarGz(archiveOrBin, {
+            targetDir: installDir,
+            registrySnapshotRef: snapshot.registrySnapshotRef,
+            target: hostTargetKey,
+            cmdRelPath,
+            expectedArchiveSha256: pinnedSha,
+          })
+
+      const spec: LaunchSpec = {
+        envOverride: "ACP78_SEALED_BIN",
+        managedInstall: sealed.cmdPath,
+        managedRegistrySnapshot: snapshot,
+        acpVersion: "1.6.2",
+        argv: (bin) => [bin, "acp", "--process-per-session"],
+      }
+
+      const resolved = resolveLaunch(spec, {}, f.cwd, f.env)
+      expect(resolved.outcome.kind).toBe("resolved")
+      if (resolved.outcome.kind !== "resolved") throw new Error("expected sealed managed resolution")
+      expect(resolved.outcome.executable).toBe(realpathSync(sealed.cmdPath))
+      expect(resolved.outcome.acpBinarySource).toBe("managed")
+      expect(resolved.outcome.acpBinaryVersion).toBe("1.6.2")
+      expect(resolved.outcome.identity?.sha256).toBe(computeBytesSha256(binBytes))
+
+      // Unsealed sibling .stage-* directory refuses even if addressed explicitly.
+      const stageDir = join(f.dir, "managed-162", ".stage-777-unsealed")
+      mkdirSync(stageDir, { recursive: true })
+      const stageBin = join(stageDir, isWin ? "cli_windows_x64.exe" : "antigravity")
+      writeFileSync(stageBin, binBytes)
+      if (!isWin) chmodSync(stageBin, 0o755)
+      const stageCheck = verifyManagedLaunchTarget(spec, stageBin, f.env)
+      expect(stageCheck.kind).toBe("failed")
+      expect(resolveLaunch({ ...spec, managedInstall: stageBin }, {}, f.cwd, f.env).outcome).toMatchObject({
+        kind: "failed",
+        reason: "integrity",
+      })
+
+      // Realpath drift via symlinked install dir refuses closed.
+      const symlinkInstallDir = join(f.dir, "managed-162", "symlink-1.6.2")
+      symlinkSync(installDir, symlinkInstallDir)
+      const symlinkBin = join(symlinkInstallDir, isWin ? "cli_windows_x64.exe" : "antigravity")
+      expect(resolveLaunch({ ...spec, managedInstall: symlinkBin }, {}, f.cwd, f.env).outcome).toMatchObject({
+        kind: "failed",
+        reason: "integrity",
+      })
+
+      // Added unexpected file inside sealed tree fails closed.
+      const addedFile = join(installDir, "unexpected-extra.bin")
+      writeFileSync(addedFile, "intruder")
+      expect(resolveLaunch(spec, {}, f.cwd, f.env).outcome).toMatchObject({
+        kind: "failed",
+        reason: "integrity",
+      })
+      rmSync(addedFile)
+      expect(resolveLaunch(spec, {}, f.cwd, f.env).outcome.kind).toBe("resolved")
+
+      // Post-install byte tamper fails closed.
+      const targetToTamper = isWin ? sealed.cmdPath : join(installDir, "lib", "helper.dat")
+      writeFileSync(targetToTamper, "tampered-post-seal")
+      expect(resolveLaunch(spec, {}, f.cwd, f.env).outcome).toMatchObject({
+        kind: "failed",
+        reason: "integrity",
+      })
+
+      // Deleted receipt fails closed.
+      rmSync(join(installDir, EXTRACT_SEAL_RECEIPT_FILENAME))
+      expect(resolveLaunch(spec, {}, f.cwd, f.env).outcome).toMatchObject({
+        kind: "failed",
+        reason: "integrity",
+      })
+    } finally {
+      f.close()
+    }
+  })
+
+  test("Pass 1/2 Finding 1: managed integrity covers Windows case-variants, nested .stage-*/.STAGE-*, Linux managedRoot, and sibling versions", () => {
+    const f = fixture()
+    try {
+      const hostCtx = resolveCrossOsEnv()
+      const isWin = isWindowsPlatform(hostCtx.platform)
+
+      // (a) Windows case-variant managed binary path fails closed (never classified as not-managed)
+      const winEnv = {
+        USERPROFILE: "C:\\Users\\o",
+        LOCALAPPDATA: "C:\\Users\\o\\AppData\\Local",
+        PATHEXT: ".EXE;.CMD",
+      }
+      const winTarget = { platform: "win32", arch: "x64" as const, homedir: "C:\\Users\\o" }
+      const winManaged = antigravityProfile.launch.managedInstallFor?.(
+        winEnv,
+        antigravityProfile.launch.managedInstall,
+        winTarget,
+      )
+      if (winManaged === undefined) throw new Error("expected win32 managedInstall")
+      const winUpperManaged = winManaged.toUpperCase()
+      const winMz = new Uint8Array([0x4d, 0x5a, 0x90, 0x00])
+      const winIo = fakeIo({
+        [winUpperManaged]: { kind: "file", bytes: winMz, mode: 0o777 },
+      })
+      expect(
+        verifyManagedLaunchTarget(antigravityProfile.launch, winUpperManaged, winEnv, { ...winTarget, io: winIo }).kind,
+      ).toBe("failed")
+      expect(
+        resolveLaunch(antigravityProfile.launch, { optionBin: winUpperManaged }, "C:\\work", winEnv, {
+          ...winTarget,
+          io: winIo,
+        }).outcome,
+      ).toMatchObject({ kind: "failed", reason: "integrity" })
+
+      // Synthetic LaunchSpec without managedRootFor still catches Windows case-variant equality
+      const syntheticWinManaged = "C:\\managed\\1.4.3\\server.exe"
+      const syntheticWinUpper = "C:\\MANAGED\\1.4.3\\SERVER.EXE"
+      const syntheticWinSpec: LaunchSpec = {
+        envOverride: "SYN_WIN_BIN",
+        managedInstall: syntheticWinManaged,
+        argv: (bin) => [bin],
+      }
+      const synWinIo = fakeIo({
+        [syntheticWinUpper]: { kind: "file", bytes: winMz, mode: 0o777 },
+      })
+      expect(
+        verifyManagedLaunchTarget(syntheticWinSpec, syntheticWinUpper, winEnv, { ...winTarget, io: synWinIo }).kind,
+      ).toBe("failed")
+
+      // (b) Nested <managedRoot>/.stage-*/bin/antigravity fails closed (both with and without managedRootFor)
+      const xdgData = join(f.dir, "xdg-data")
+      const envWithXdg = { ...f.env, XDG_DATA_HOME: xdgData }
+      const managedRoot = join(xdgData, "opencode", "hmoc-steward-acp", "antigravity-acp")
+      const nestedStageBin = join(managedRoot, ".stage-42-abc", "bin", isWin ? "cli_windows_x64.exe" : "antigravity")
+      mkdirSync(dirname(nestedStageBin), { recursive: true })
+      writeFileSync(nestedStageBin, isWin ? winMz : enc("#!/bin/sh\necho stage\n"))
+      if (!isWin) chmodSync(nestedStageBin, 0o755)
+      expect(verifyManagedLaunchTarget(antigravityProfile.launch, nestedStageBin, envWithXdg).kind).toBe("failed")
+      expect(
+        resolveLaunch(antigravityProfile.launch, { optionBin: nestedStageBin }, f.cwd, envWithXdg).outcome,
+      ).toMatchObject({ kind: "failed", reason: "integrity" })
+
+      const syntheticStageSpec: LaunchSpec = {
+        envOverride: "SYN_STAGE_BIN",
+        managedInstall: join(managedRoot, "1.6.2", isWin ? "cli_windows_x64.exe" : "antigravity"),
+        argv: (bin) => [bin],
+      }
+      expect(verifyManagedLaunchTarget(syntheticStageSpec, nestedStageBin, envWithXdg).kind).toBe("failed")
+
+      // (c) Windows uppercase .STAGE-123-abc under managedRoot fails closed
+      const winManagedRoot = pathFor("win32").dirname(pathFor("win32").dirname(winManaged))
+      const winUpperStage = `${winManagedRoot}\\.STAGE-123-abc\\cli_windows_x64.exe`
+      const winUpperStageNested = `${winManagedRoot}\\.STAGE-123-abc\\bin\\cli_windows_x64.exe`
+      const winStageIo = fakeIo({
+        [winUpperStage]: { kind: "file", bytes: winMz, mode: 0o777 },
+        [winUpperStageNested]: { kind: "file", bytes: winMz, mode: 0o777 },
+      })
+      expect(
+        verifyManagedLaunchTarget(antigravityProfile.launch, winUpperStage, winEnv, { ...winTarget, io: winStageIo }).kind,
+      ).toBe("failed")
+      expect(
+        verifyManagedLaunchTarget(antigravityProfile.launch, winUpperStageNested, winEnv, { ...winTarget, io: winStageIo }).kind,
+      ).toBe("failed")
+
+      // (d) Linux managed paths under <managedRoot>/1.6.2/antigravity and <managedRoot>/.stage-*/antigravity fail closed
+      const linuxEnv = { HOME: "/home/tester", XDG_DATA_HOME: "/home/tester/.local/share" }
+      const linuxTarget = { platform: "linux", arch: "x64" as const, homedir: "/home/tester" }
+      const linuxManagedRoot = "/home/tester/.local/share/opencode/hmoc-steward-acp/antigravity-acp"
+      const linux162Bin = `${linuxManagedRoot}/1.6.2/antigravity`
+      const linuxStageBin = `${linuxManagedRoot}/.stage-999-abc/antigravity`
+      const linuxIo = fakeIo({
+        [linux162Bin]: { kind: "file", bytes: enc("#!/bin/sh\necho linux\n"), mode: 0o755 },
+        [linuxStageBin]: { kind: "file", bytes: enc("#!/bin/sh\necho stage\n"), mode: 0o755 },
+      })
+      expect(
+        verifyManagedLaunchTarget(antigravityProfile.launch, linux162Bin, linuxEnv, { ...linuxTarget, io: linuxIo }).kind,
+      ).toBe("failed")
+      expect(
+        verifyManagedLaunchTarget(antigravityProfile.launch, linuxStageBin, linuxEnv, { ...linuxTarget, io: linuxIo }).kind,
+      ).toBe("failed")
+
+      // (e) Sibling <managedRoot>/1.6.2/... path (and external symlink to it) fails closed when unsealed
+      const sibling162Bin = join(managedRoot, "1.6.2", isWin ? "cli_windows_x64.exe" : "antigravity")
+      mkdirSync(dirname(sibling162Bin), { recursive: true })
+      writeFileSync(sibling162Bin, isWin ? winMz : enc("#!/bin/sh\necho sibling162\n"))
+      if (!isWin) chmodSync(sibling162Bin, 0o755)
+      expect(verifyManagedLaunchTarget(antigravityProfile.launch, sibling162Bin, envWithXdg).kind).toBe("failed")
+      expect(
+        resolveLaunch(antigravityProfile.launch, { optionBin: sibling162Bin }, f.cwd, envWithXdg).outcome,
+      ).toMatchObject({ kind: "failed", reason: "integrity" })
+
+      const externalAlias = join(f.dir, "external-162-alias")
+      symlinkSync(sibling162Bin, externalAlias)
+      expect(verifyManagedLaunchTarget(antigravityProfile.launch, externalAlias, envWithXdg).kind).toBe("failed")
+    } finally {
+      f.close()
+    }
+  })
+
+  test("Plan 18 Wave 2B (R-14, N-11): sealed antigravity-acp@1.6.2 resolves with [--process-per-session] argv (zero --uid=) and acpBinaryVersion 1.6.2 across darwin-arm64, linux-x64, and win32-x64", () => {
+    const f = fixture()
+    try {
+      const matrix = [
+        {
+          platform: "darwin" as const,
+          arch: "arm64" as const,
+          targetKey: "darwin-aarch64" as const,
+          cmdRelPath: "./antigravity",
+          rawExe: false,
+          bytes: enc("#!/bin/sh\necho mac-162\n"),
+        },
+        {
+          platform: "linux" as const,
+          arch: "x64" as const,
+          targetKey: "linux-x86_64" as const,
+          cmdRelPath: "./antigravity",
+          rawExe: false,
+          bytes: enc("#!/bin/sh\necho linux-162\n"),
+        },
+        {
+          platform: "win32" as const,
+          arch: "x64" as const,
+          targetKey: "windows-x86_64" as const,
+          cmdRelPath: "./cli_windows_x64.exe",
+          rawExe: true,
+          bytes: new Uint8Array([0x4d, 0x5a, 0x90, 0x00, 0x03]),
+        },
+      ] as const
+
+      for (const row of matrix) {
+        const win = isWindowsPlatform(row.platform)
+        const p = pathFor(row.platform)
+        const payload = row.rawExe
+          ? row.bytes
+          : buildSingleTarGz([{ name: row.cmdRelPath, bytes: row.bytes, mode: 0o755 }])
+        const archiveSha256 = computeBytesSha256(payload)
+        const binarySha256 = computeBytesSha256(row.bytes)
+        const relCmd = row.cmdRelPath.slice(2)
+        const home = win ? "C:\\Users\\o" : "/Users/o"
+        const cwd = win ? "C:\\work" : "/work"
+        const managedDir = p.join(
+          home,
+          ".local",
+          "share",
+          "opencode",
+          "hmoc-steward-acp",
+          "antigravity-acp",
+          "1.6.2",
+        )
+        const cmdPath = p.join(managedDir, relCmd)
+        const receiptPath = p.join(managedDir, EXTRACT_SEAL_RECEIPT_FILENAME)
+        const receiptBytes = enc(
+          `${JSON.stringify(
+            {
+              schemaVersion: 1,
+              registrySnapshotRef: ANTIGRAVITY_PINNED_REGISTRY_SNAPSHOT.registrySnapshotRef,
+              target: row.targetKey,
+              cmdRelPath: relCmd,
+              archiveSha256,
+              sealedAt: "2026-12-26T00:00:00.000Z",
+              files: { [relCmd]: binarySha256 },
+            },
+            null,
+            2,
+          )}\n`,
+        )
+
+        const files: Record<string, FakeFile> = {
+          [cmdPath]: { kind: "file", bytes: row.bytes, mode: 0o755 },
+          [receiptPath]: { kind: "file", bytes: receiptBytes, mode: 0o600 },
+        }
+        const baseIo = fakeIo(files)
+        const dirStat = {
+          isFile: () => false,
+          isDirectory: () => true,
+          isSymbolicLink: () => false,
+          isFIFO: () => false,
+          isSocket: () => false,
+          isBlockDevice: () => false,
+          isCharacterDevice: () => false,
+          mode: 0o755,
+        }
+        const io: PlatformIo = {
+          ...baseIo,
+          lstat: (targetPath) => (targetPath === managedDir ? dirStat : baseIo.lstat!(targetPath)),
+          stat: (targetPath) => (targetPath === managedDir ? dirStat : baseIo.stat!(targetPath)),
+          readdir: (dirPath) => {
+            if (dirPath === managedDir) return [EXTRACT_SEAL_RECEIPT_FILENAME, relCmd]
+            throw Object.assign(new Error(`ENOENT: ${dirPath}`), { code: "ENOENT" })
+          },
+          readFile: (filePath) => {
+            const entry = files[filePath]
+            if (entry === undefined || entry.kind !== "file") {
+              throw Object.assign(new Error(`ENOENT: ${filePath}`), { code: "ENOENT" })
+            }
+            return entry.bytes
+          },
+          realpath: (targetPath) => targetPath,
+        }
+
+        const snapshot = validatePinnedRegistrySnapshot({
+          registrySnapshotRef: ANTIGRAVITY_PINNED_REGISTRY_SNAPSHOT.registrySnapshotRef,
+          agentId: "antigravity-acp",
+          version: "1.6.2",
+          targets: {
+            [row.targetKey]: {
+              url: ANTIGRAVITY_PINNED_REGISTRY_SNAPSHOT.targets[row.targetKey]!.url,
+              cmdRelPath: row.cmdRelPath,
+              args: ["acp", "--process-per-session"],
+              sha256: archiveSha256,
+            },
+          },
+        })
+
+        // Keep antigravityProfile.launch.argv and legacy acpVersionForTarget ("1.4.3"/"1.5.2")
+        // untouched to prove verifiedManagedVersion ("1.6.2") and sealed argv win.
+        const spec: LaunchSpec = {
+          ...antigravityProfile.launch,
+          managedInstall: cmdPath,
+          managedInstallFor: () => cmdPath,
+          managedRegistrySnapshot: snapshot,
+        }
+        const env: NodeJS.ProcessEnv = win
+          ? { USERPROFILE: home, LOCALAPPDATA: `${home}\\AppData\\Local`, PATH: "C:\\empty", PATHEXT: ".EXE;.CMD" }
+          : { HOME: home, PATH: "/empty" }
+
+        const resolved = resolveLaunch(spec, {}, cwd, env, { platform: row.platform, arch: row.arch, homedir: home, io })
+        expect(resolved.outcome.kind, row.targetKey).toBe("resolved")
+        if (resolved.outcome.kind !== "resolved") throw new Error(`expected resolved for ${row.targetKey}`)
+        expect(resolved.outcome.argv, row.targetKey).toEqual([cmdPath, "acp", "--process-per-session"])
+        expect(resolved.outcome.argv, row.targetKey).not.toContain("--uid=")
+        expect(resolved.outcome.acpBinarySource, row.targetKey).toBe("managed")
+        expect(resolved.outcome.acpBinaryVersion, row.targetKey).toBe("1.6.2")
+
+        // Explicit optionBin targeting a sealed 1.6.2 binary inside managedRoot also preserves
+        // [--process-per-session] argv (zero --uid=) and verified 1.6.2 version.
+        const optionSpec: LaunchSpec = {
+          ...antigravityProfile.launch,
+          managedRegistrySnapshot: snapshot,
+        }
+        const optionResolved = resolveLaunch(
+          optionSpec,
+          { optionBin: cmdPath },
+          cwd,
+          env,
+          { platform: row.platform, arch: row.arch, homedir: home, io },
+        )
+        expect(optionResolved.outcome.kind, `option ${row.targetKey}`).toBe("resolved")
+        if (optionResolved.outcome.kind !== "resolved") throw new Error(`expected option resolved for ${row.targetKey}`)
+        expect(optionResolved.outcome.argv, `option ${row.targetKey}`).toEqual([cmdPath, "acp", "--process-per-session"])
+        expect(optionResolved.outcome.argv, `option ${row.targetKey}`).not.toContain("--uid=")
+        expect(optionResolved.outcome.acpBinaryVersion, `option ${row.targetKey}`).toBe("1.6.2")
+      }
+
+      // Direct argv checks: legacy agy_acp_server keeps Linux --uid=, direct agy keeps ["acp"],
+      // sealed 1.6.2 names (antigravity, antigravity.exe, cli_windows_*.exe) get ["acp", "--process-per-session"].
+      expect(antigravityProfile.launch.argv("/opt/agy/agy_acp_server.par", undefined, "linux")).toEqual([
+        "/opt/agy/agy_acp_server.par",
+        "--uid=",
+      ])
+      expect(antigravityProfile.launch.argv("/opt/bin/agy", undefined, "linux")).toEqual(["/opt/bin/agy", "acp"])
+      expect(antigravityProfile.launch.argv("/opt/1.6.2/antigravity", undefined, "linux")).toEqual([
+        "/opt/1.6.2/antigravity",
+        "acp",
+        "--process-per-session",
+      ])
+      expect(antigravityProfile.launch.argv("C:\\1.6.2\\antigravity.exe", undefined, "win32")).toEqual([
+        "C:\\1.6.2\\antigravity.exe",
+        "acp",
+        "--process-per-session",
+      ])
+      expect(antigravityProfile.launch.argv("C:\\1.6.2\\cli_windows_arm64.exe", undefined, "win32")).toEqual([
+        "C:\\1.6.2\\cli_windows_arm64.exe",
+        "acp",
+        "--process-per-session",
+      ])
+    } finally {
+      f.close()
+    }
+  })
+
+  test("Plan 18 Wave 2B (N-08): ANTIGRAVITY_SIGN_IN.resolveCommand uses resolvedBin for sealed ./antigravity, ./cli_windows_*.exe, and custom CLI overrides", () => {
+    const resolveCmd = antigravityProfile.signInAction?.resolveCommand
+    if (resolveCmd === undefined) throw new Error("expected ANTIGRAVITY_SIGN_IN.resolveCommand")
+    const resolveRealpath = async (filePath: string): Promise<string> => filePath
+
+    expect(
+      resolveCmd({
+        resolvedBin: "/Users/o/.local/share/opencode/hmoc-steward-acp/antigravity-acp/1.6.2/antigravity",
+        platform: "darwin",
+        resolveRealpath,
+      }),
+    ).toEqual([
+      "/Users/o/.local/share/opencode/hmoc-steward-acp/antigravity-acp/1.6.2/antigravity",
+      "acp",
+      "--login",
+    ])
+    expect(
+      resolveCmd({
+        resolvedBin: "C:\\Users\\o\\.local\\share\\opencode\\hmoc-steward-acp\\antigravity-acp\\1.6.2\\cli_windows_x64.exe",
+        platform: "win32",
+        resolveRealpath,
+      }),
+    ).toEqual([
+      "C:\\Users\\o\\.local\\share\\opencode\\hmoc-steward-acp\\antigravity-acp\\1.6.2\\cli_windows_x64.exe",
+      "acp",
+      "--login",
+    ])
+    expect(
+      resolveCmd({
+        resolvedBin: "/custom/tools/antigravity-custom",
+        platform: "linux",
+        resolveRealpath,
+      }),
+    ).toEqual(["/custom/tools/antigravity-custom", "acp", "--login"])
+    expect(
+      resolveCmd({
+        resolvedBin: "/opt/managed/agy_acp_server.par",
+        platform: "darwin",
+        resolveRealpath,
+      }),
+    ).toEqual(["/opt/managed/agy_acp_server.par", "--login"])
+    expect(
+      resolveCmd({
+        resolvedBin: null,
+        platform: "darwin",
+        resolveRealpath,
+      }),
+    ).toEqual(["agy", "acp", "--login"])
+  })
+
+  test("Wave 4 Pass 1/2 (M3/SPEC-1): managed Windows .exe launch refuses side-loaded version.dll even when recorded in receipt alongside genuine .exe", () => {
+    const exeBytes = new Uint8Array([0x4d, 0x5a, 0x90, 0x00, 0xaa, 0xbb, 0xcc, 0xdd])
+    const exeSha = computeBytesSha256(exeBytes)
+    const dllBytes = new Uint8Array([0x4d, 0x5a, 0xde, 0xad])
+    const dllSha = computeBytesSha256(dllBytes)
+    const snapshot = validatePinnedRegistrySnapshot({
+      registrySnapshotRef: "acp-registry@v2026.12.25-d934b25",
+      agentId: "antigravity-acp",
+      version: "1.6.2",
+      targets: {
+        "windows-x86_64": {
+          url: "https://example.test/releases/cli_windows_x64.exe",
+          cmdRelPath: "./cli_windows_x64.exe",
+          args: ["acp", "--process-per-session"],
+          sha256: exeSha,
+        },
+      },
+    })
+    const installDir = "C:\\Users\\o\\AppData\\Local\\opencode\\hmoc-steward-acp\\antigravity-acp\\1.6.2"
+    const cmdPath = `${installDir}\\cli_windows_x64.exe`
+    const dllPath = `${installDir}\\version.dll`
+    const receiptPath = `${installDir}\\${EXTRACT_SEAL_RECEIPT_FILENAME}`
+    const dirStat = {
+      isFile: () => false,
+      isDirectory: () => true,
+      isSymbolicLink: () => false,
+      isFIFO: () => false,
+      isSocket: () => false,
+      isBlockDevice: () => false,
+      isCharacterDevice: () => false,
+      mode: 0o755,
+    }
+    const makeWinIo = (includeDll: boolean): PlatformIo => {
+      const receiptBytes = enc(
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            registrySnapshotRef: snapshot.registrySnapshotRef,
+            target: "windows-x86_64",
+            cmdRelPath: "cli_windows_x64.exe",
+            archiveSha256: exeSha,
+            sealedAt: "2026-12-26T00:00:00.000Z",
+            files: includeDll
+              ? { "cli_windows_x64.exe": exeSha, "version.dll": dllSha }
+              : { "cli_windows_x64.exe": exeSha },
+          },
+          null,
+          2,
+        )}\n`,
+      )
+      const files: Record<string, FakeFile> = {
+        [receiptPath]: { kind: "file", bytes: receiptBytes, mode: 0o600 },
+        [cmdPath]: { kind: "file", bytes: exeBytes, mode: 0o755 },
+        ...(includeDll ? { [dllPath]: { kind: "file", bytes: dllBytes, mode: 0o644 } } : {}),
+      }
+      const baseIo = fakeIo(files)
+      return {
+        ...baseIo,
+        lstat: (targetPath) => (targetPath === installDir ? dirStat : baseIo.lstat!(targetPath)),
+        stat: (targetPath) => (targetPath === installDir ? dirStat : baseIo.stat!(targetPath)),
+        readdir: (dirPath) => {
+          if (dirPath === installDir) {
+            return includeDll
+              ? [EXTRACT_SEAL_RECEIPT_FILENAME, "cli_windows_x64.exe", "version.dll"]
+              : [EXTRACT_SEAL_RECEIPT_FILENAME, "cli_windows_x64.exe"]
+          }
+          throw Object.assign(new Error(`ENOENT: ${dirPath}`), { code: "ENOENT" })
+        },
+        readFile: (filePath) => {
+          const entry = files[filePath]
+          if (entry === undefined || entry.kind !== "file") {
+            throw Object.assign(new Error(`ENOENT: ${filePath}`), { code: "ENOENT" })
+          }
+          return entry.bytes
+        },
+        realpath: (targetPath) => targetPath,
+      }
+    }
+    const spec: LaunchSpec = {
+      envOverride: "PASS1_M3_WIN_BIN",
+      managedInstall: cmdPath,
+      managedRegistrySnapshot: snapshot,
+      acpVersion: "1.6.2",
+      argv: (bin) => [bin, "acp", "--process-per-session"],
+    }
+    const env: NodeJS.ProcessEnv = {
+      USERPROFILE: "C:\\Users\\o",
+      LOCALAPPDATA: "C:\\Users\\o\\AppData\\Local",
+      PATH: "C:\\empty",
+      PATHEXT: ".EXE;.CMD",
+    }
+
+    // Positive control: clean single-file Windows .exe resolves cleanly.
+    expect(
+      resolveLaunch(spec, {}, "C:\\work", env, {
+        platform: "win32",
+        arch: "x64",
+        homedir: "C:\\Users\\o",
+        io: makeWinIo(false),
+      }).outcome.kind,
+    ).toBe("resolved")
+
+    // Attack: legitimate .exe + side-loaded version.dll recorded in receipt MUST fail closed with integrity/unexpected_file.
+    const verdict = verifyManagedLaunchTarget(spec, cmdPath, env, {
+      platform: "win32",
+      arch: "x64",
+      homedir: "C:\\Users\\o",
+      io: makeWinIo(true),
+    })
+    expect(verdict.kind).toBe("failed")
+    if (verdict.kind === "failed") {
+      expect(verdict.member).toBe("version.dll")
+      expect(verdict.detail ?? "").toMatch(/unexpected entry version\.dll/i)
+    }
+    const resolved = resolveLaunch(spec, {}, "C:\\work", env, {
+      platform: "win32",
+      arch: "x64",
+      homedir: "C:\\Users\\o",
+      io: makeWinIo(true),
+    })
+    expect(resolved.outcome).toMatchObject({ kind: "failed", reason: "integrity" })
   })
 })

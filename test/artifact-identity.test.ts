@@ -7,11 +7,18 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { deflateRawSync } from "node:zlib"
+import { deflateRawSync, gzipSync } from "node:zlib"
+import { platformKeyForHost, validatePinnedRegistrySnapshot } from "../src/core/acp-registry-manifest"
+import {
+  EXTRACT_SEAL_RECEIPT_FILENAME,
+  extractAndSealRawBinary,
+  extractAndSealTarGz,
+} from "../src/cross-os-extract-seal.mjs"
 import {
   computeBytesSha256,
   computeFileSha256,
   extractFixedZipMembers,
+  isWindowsPlatform,
   readArtifactIdentity,
   resolveManagedArtifactDir,
   resolveCrossOsEnv,
@@ -460,5 +467,99 @@ describe("MH-28 P-3: managed resolution verifies measured member pins", () => {
     if (resolution.outcome.kind !== "resolved") throw new Error("fixture")
     expect(resolution.outcome.executable).toBe(realpathSync(explicit))
     expect(resolution.outcome.identity?.sha256).not.toBe(MANAGED_MEMBERS[0]!.sha256)
+  })
+
+  test("ACP-V2-78: verifyManagedSelection keeps legacy 1.4.3 .par read-only launch alongside sealed ExtractAndSealReceipt trees and checks verifyArtifactIdentity", () => {
+    const dir = scratch("acp78-dual-")
+    const legacyDir = join(dir, "legacy-par")
+    mkdirSync(legacyDir, { recursive: true })
+    managedTree(legacyDir)
+
+    const hostCtx = resolveCrossOsEnv()
+    const hostKey = platformKeyForHost(hostCtx.platform, hostCtx.arch)
+    if (hostKey === undefined) throw new Error("expected supported test host")
+    const isWin = isWindowsPlatform(hostCtx.platform)
+    const cmdRelPath = isWin ? "./cli_windows_x64.exe" : "./antigravity"
+    const binBytes = isWin ? new Uint8Array([0x4d, 0x5a, 0x90, 0x00]) : enc("#!/bin/sh\necho sealed\n")
+    const buildMiniTarGz = (name: string, bytes: Uint8Array): Uint8Array => {
+      const header = new Uint8Array(512)
+      header.set(Buffer.from(name, "utf8"), 0)
+      header.set(Buffer.from("0000755\0", "utf8"), 100)
+      header.set(Buffer.from("0000000\0", "utf8"), 108)
+      header.set(Buffer.from("0000000\0", "utf8"), 116)
+      header.set(Buffer.from(`${bytes.length.toString(8).padStart(11, "0")}\0`, "utf8"), 124)
+      header.set(Buffer.from("00000000000\0", "utf8"), 136)
+      header.fill(0x20, 148, 156)
+      header[156] = "0".charCodeAt(0)
+      header.set(Buffer.from("ustar\x0000", "utf8"), 257)
+      let sum = 0
+      for (let i = 0; i < 512; i += 1) sum += header[i]!
+      header.set(Buffer.from(`${sum.toString(8).padStart(6, "0")}\0 `, "utf8"), 148)
+      const body = new Uint8Array(Math.ceil(bytes.length / 512) * 512)
+      body.set(bytes, 0)
+      return new Uint8Array(gzipSync(Buffer.concat([header, body, new Uint8Array(1024)])))
+    }
+    const payload = isWin ? binBytes : buildMiniTarGz(cmdRelPath, binBytes)
+    const pinnedSha = computeBytesSha256(payload)
+    const snapshot = validatePinnedRegistrySnapshot({
+      registrySnapshotRef: "acp-registry@v2026.12.25-d934b25",
+      agentId: "antigravity-acp",
+      version: "1.6.2",
+      targets: {
+        [hostKey]: {
+          url: `https://example.test/${hostKey}`,
+          cmdRelPath,
+          args: ["acp", "--process-per-session"],
+          sha256: pinnedSha,
+        },
+      },
+    })
+
+    // Legacy 1.4.3 .par tree without a seal receipt still launches read-only even when snapshot is wired.
+    const legacySpec: LaunchSpec = {
+      ...managedSpec(legacyDir),
+      managedRegistrySnapshot: snapshot,
+    }
+    const legacyResolved = resolveLaunch(legacySpec, {}, dir, {})
+    expect(legacyResolved.outcome.kind).toBe("resolved")
+    if (legacyResolved.outcome.kind !== "resolved") throw new Error("expected legacy .par resolution")
+    expect(legacyResolved.outcome.identity?.sha256).toBe(sha("primary-1.4.0"))
+
+    // Sealed tree with matching ExtractAndSealReceipt resolves and passes verifyArtifactIdentity.
+    const sealedDir = join(dir, "sealed-162")
+    const sealed = isWin
+      ? extractAndSealRawBinary(payload, {
+          targetDir: sealedDir,
+          registrySnapshotRef: snapshot.registrySnapshotRef,
+          target: hostKey,
+          cmdRelPath,
+          expectedArchiveSha256: pinnedSha,
+        })
+      : extractAndSealTarGz(payload, {
+          targetDir: sealedDir,
+          registrySnapshotRef: snapshot.registrySnapshotRef,
+          target: hostKey,
+          cmdRelPath,
+          expectedArchiveSha256: pinnedSha,
+        })
+    const sealedSpec: LaunchSpec = {
+      envOverride: "FIXTURE_SEALED_ACP_BIN",
+      managedInstall: sealed.cmdPath,
+      managedRegistrySnapshot: snapshot,
+      managedManifest: () => ({ binary: "agy_acp_server.par", members: MANAGED_MEMBERS }),
+      argv: (bin) => [bin, "acp", "--process-per-session"],
+    }
+    const sealedResolved = resolveLaunch(sealedSpec, {}, dir, {})
+    expect(sealedResolved.outcome.kind).toBe("resolved")
+    if (sealedResolved.outcome.kind !== "resolved") throw new Error("expected sealed resolution")
+    expect(sealedResolved.outcome.identity?.sha256).toBe(computeBytesSha256(binBytes))
+    expect(verifyArtifactIdentity(sealedResolved.outcome.identity!)).toEqual({ ok: true })
+
+    // Corrupting the receipt on a legacy .par directory fails closed rather than silently bypassing the receipt.
+    writeFileSync(join(legacyDir, EXTRACT_SEAL_RECEIPT_FILENAME), "{corrupt")
+    expect(resolveLaunch(legacySpec, {}, dir, {}).outcome).toMatchObject({
+      kind: "failed",
+      reason: "integrity",
+    })
   })
 })

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url"
 import { z } from "zod"
 import {
   SUPPORTED_TARGETS,
+  atomicRenameWithRetryAsync,
   envVar,
   expandFallbackCandidates,
   expandHomePath,
@@ -327,6 +328,15 @@ describe("cross-os-platform F3: executable candidate search and Devin fallbacks"
     const mac = ctxFor("darwin-arm64", { HOME: "/u" })
     expect(explicitExecutableCandidates("./bin/tool", "/work", mac)).toEqual(["/work/bin/tool"])
     expect(explicitExecutableCandidates("/abs/tool", "/work", mac)).toEqual(["/abs/tool"])
+    expect(explicitExecutableCandidates("~/bin/devin", "/work", mac)).toEqual(["/u/bin/devin"])
+    expect(explicitExecutableCandidates("~/bin/repo\\tool", "/work", mac)).toEqual(["/u/bin/repo\\tool"])
+    expect(explicitExecutableCandidates("~\\bin\\devin.exe", "C:\\work", win)).toEqual(["C:\\u\\bin\\devin.exe"])
+    expect(explicitExecutableCandidates("~/bin/devin", "C:\\work", win)).toEqual([
+      "C:\\u\\bin\\devin",
+      "C:\\u\\bin\\devin.EXE",
+      "C:\\u\\bin\\devin.CMD",
+      "C:\\u\\bin\\devin.BAT",
+    ])
   }, 10_000)
 
   test("expandFallbackCandidates expands a declared spec table per target (MH-33)", () => {
@@ -1520,6 +1530,104 @@ console.log(JSON.stringify({ newDestResult, existingDestResult, verifyFailResult
       expect(observed.existingDestResult).toMatchObject({ outcome: "skipped", content: "keep-existing\n", files: ["existing.bin", "new.bin"] })
       expect(observed.existingDestResult.linkCalls).toBeGreaterThan(0)
       expect(observed.verifyFailResult).toMatchObject({ error: "ELOOP", linkCalls: 0, destExists: false, destOpened: false, files: ["existing.bin", "new.bin"] })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }, 10_000)
+
+  test("atomicRenameWithRetryAsync retries EPERM/EACCES/EBUSY asynchronously on win32 and fails immediately on ENOENT or POSIX", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hmoc-rename-async-"))
+    try {
+      const src = join(dir, "tmp.json")
+      const dest = join(dir, "final.json")
+      writeFileSync(src, '{"ok":true}\n', "utf8")
+
+      const sleeps: number[] = []
+      let calls = 0
+      await atomicRenameWithRetryAsync(src, dest, {
+        platform: "win32",
+        maxAttempts: 5,
+        baseDelayMs: 10,
+        sleep: async (ms: number) => {
+          sleeps.push(ms)
+        },
+        rename: async (from: string, to: string) => {
+          calls += 1
+          if (calls === 1) throw Object.assign(new Error("locked"), { code: "EPERM" })
+          if (calls === 2) throw Object.assign(new Error("access denied"), { code: "EACCES" })
+          if (calls === 3) throw Object.assign(new Error("busy"), { code: "EBUSY" })
+          writeFileSync(to, readFileSync(from, "utf8"), "utf8")
+          rmSync(from, { force: true })
+        },
+      })
+      expect(calls).toBe(4)
+      expect(sleeps).toEqual([10, 20, 30])
+      expect(readFileSync(dest, "utf8")).toBe('{"ok":true}\n')
+
+      let defaultTimerCalls = 0
+      let microtaskRan = false
+      const pending = atomicRenameWithRetryAsync(src, dest, {
+        platform: "win32",
+        maxAttempts: 3,
+        baseDelayMs: 1,
+        rename: async () => {
+          defaultTimerCalls += 1
+          if (defaultTimerCalls === 1) throw Object.assign(new Error("transient busy"), { code: "EBUSY" })
+        },
+      })
+      Promise.resolve().then(() => { microtaskRan = true })
+      await pending
+      expect(defaultTimerCalls).toBe(2)
+      expect(microtaskRan).toBe(true)
+
+      let exhaustCalls = 0
+      const exhaustSleeps: number[] = []
+      await expect(
+        atomicRenameWithRetryAsync(src, dest, {
+          platform: "win32",
+          maxAttempts: 3,
+          baseDelayMs: 5,
+          sleep: async (ms: number) => { exhaustSleeps.push(ms) },
+          rename: async () => {
+            exhaustCalls += 1
+            throw Object.assign(new Error("still locked"), { code: "EACCES" })
+          },
+        }),
+      ).rejects.toThrow("still locked")
+      expect(exhaustCalls).toBe(3)
+      expect(exhaustSleeps).toEqual([5, 10])
+
+      let winEnoentCalls = 0
+      const winEnoentSleeps: number[] = []
+      await expect(
+        atomicRenameWithRetryAsync(src, dest, {
+          platform: "win32",
+          maxAttempts: 5,
+          sleep: async (ms: number) => { winEnoentSleeps.push(ms) },
+          rename: async () => {
+            winEnoentCalls += 1
+            throw Object.assign(new Error("missing"), { code: "ENOENT" })
+          },
+        }),
+      ).rejects.toThrow("missing")
+      expect(winEnoentCalls).toBe(1)
+      expect(winEnoentSleeps).toEqual([])
+
+      let posixCalls = 0
+      const posixSleeps: number[] = []
+      await expect(
+        atomicRenameWithRetryAsync(src, dest, {
+          platform: "linux",
+          maxAttempts: 5,
+          sleep: async (ms: number) => { posixSleeps.push(ms) },
+          rename: async () => {
+            posixCalls += 1
+            throw Object.assign(new Error("posix eperm"), { code: "EPERM" })
+          },
+        }),
+      ).rejects.toThrow("posix eperm")
+      expect(posixCalls).toBe(1)
+      expect(posixSleeps).toEqual([])
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }

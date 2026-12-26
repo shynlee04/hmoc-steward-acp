@@ -451,6 +451,10 @@ const buildDispatchCellImpl = (
     }
     const data = asPlainRecord(event.data)
     const childSessionID = asString(data?.sessionID)
+    const isTerminal = TERMINAL_EVENT.test(event.type)
+    const hasParkedFlight =
+      childSessionID !== undefined &&
+      drivers().some((driver) => driver.hasActiveParkedFlight?.(childSessionID) === true)
     const seqKind = executionSequenceKindOf(event.type)
     if (seqKind !== undefined && childSessionID !== undefined) {
       const decision = evaluateDurableExecutionSequence(
@@ -461,15 +465,18 @@ const buildDispatchCellImpl = (
         false,
       )
       if (decision.kind === "drop") return
-      if (decision.authorizeDurableInterrupt) {
+      if (decision.authorizeDurableInterrupt || (isTerminal && hasParkedFlight)) {
         void getImpl().interruptSession(childSessionID, decision.seq).catch(() => {})
       }
-      if (TERMINAL_EVENT.test(event.type)) {
+      if (isTerminal) {
         getImpl().deliverTerminal(asString(data?.parentID), childSessionID)
       }
       return
     }
-    if (TERMINAL_EVENT.test(event.type) && childSessionID !== undefined) {
+    if (isTerminal && childSessionID !== undefined) {
+      if (hasParkedFlight) {
+        void getImpl().interruptSession(childSessionID, undefined).catch(() => {})
+      }
       getImpl().deliverTerminal(asString(data?.parentID), childSessionID)
     }
   }

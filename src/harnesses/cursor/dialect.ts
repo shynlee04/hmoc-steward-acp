@@ -16,6 +16,16 @@ import {
   type WireDialect,
 } from "../../wire-dialect-core"
 import {
+  buildMcpCallEvidence,
+  parseDoubleUnderscoreMcpName,
+  parseMcpRouteUriEvidence,
+  parseServerToolDoubleUnderscore,
+  parseStructuredMcpOperands,
+  type McpCallEvidence,
+  type McpCallEvidenceSource,
+  type RouteUriEvidence,
+} from "../../wire-dialect-mcp"
+import {
   asInputRecord,
   asJsonArray,
   asPlainRecord,
@@ -42,33 +52,143 @@ const parseCursorTitleMcp = (title: string): { readonly server: string; readonly
   return { server, tool }
 }
 
+const CURSOR_CONTENT_SERVER_KEYS = ["mcpServer", "mcp_server", "serverName", "server_name", "providerIdentifier", "server"] as const
+const CURSOR_CONTENT_TOOL_KEYS = ["mcpTool", "mcp_tool", "toolName", "tool_name", "tool"] as const
+
 const parseCursorContentMcp = (
   content: unknown,
-): { readonly kind: "none" } | { readonly kind: "conflict" } | { readonly kind: "found"; readonly server: string; readonly tool: string } => {
-  if (!Array.isArray(content)) return { kind: "none" }
-  let found: { readonly server: string; readonly tool: string } | undefined
+):
+  | { readonly kind: "none"; readonly records: readonly Readonly<Record<string, unknown>>[] }
+  | { readonly kind: "conflict" }
+  | {
+      readonly kind: "partial"
+      readonly server?: string
+      readonly tool?: string
+      readonly records: readonly Readonly<Record<string, unknown>>[]
+    }
+  | {
+      readonly kind: "found"
+      readonly server: string
+      readonly tool: string
+      readonly records: readonly Readonly<Record<string, unknown>>[]
+    } => {
+  if (!Array.isArray(content)) return { kind: "none", records: [] }
+  const records: Readonly<Record<string, unknown>>[] = []
+  const servers = new Set<string>()
+  const tools = new Set<string>()
   for (const item of content) {
     const rec = asPlainRecord(item)
     if (rec === undefined) continue
-    const server = firstNonBlank(rec, ["mcpServer", "mcp_server", "serverName", "server_name", "providerIdentifier", "server"])
-    const tool = firstNonBlank(rec, ["mcpTool", "mcp_tool", "toolName", "tool_name", "tool"])
-    if (server === undefined || tool === undefined) continue
-    if (found !== undefined && (found.server !== server || found.tool !== tool)) return { kind: "conflict" }
-    found = { server, tool }
+    records.push(rec)
+    const parsed = parseStructuredMcpOperands(rec, CURSOR_CONTENT_SERVER_KEYS, CURSOR_CONTENT_TOOL_KEYS)
+    if (parsed.kind === "conflict") return { kind: "conflict" }
+    if (parsed.kind === "found") {
+      servers.add(parsed.server)
+      tools.add(parsed.tool)
+    } else if (parsed.kind === "partial") {
+      if (parsed.server !== undefined) servers.add(parsed.server)
+      if (parsed.tool !== undefined) tools.add(parsed.tool)
+    }
   }
-  return found === undefined ? { kind: "none" } : { kind: "found", ...found }
+  if (servers.size > 1 || tools.size > 1) return { kind: "conflict" }
+  if (servers.size === 1 && tools.size === 1) {
+    const [server] = servers
+    const [tool] = tools
+    if (server !== undefined && tool !== undefined) return { kind: "found", server, tool, records }
+  }
+  if (servers.size === 1 || tools.size === 1) {
+    const [server] = servers
+    const [tool] = tools
+    return {
+      kind: "partial",
+      ...(server === undefined ? {} : { server }),
+      ...(tool === undefined ? {} : { tool }),
+      records,
+    }
+  }
+  return { kind: "none", records }
 }
 
 type CursorUseToolMcp =
-  | { readonly kind: "none" }
-  | { readonly kind: "conflict" }
-  | { readonly kind: "found"; readonly server: string; readonly tool: string }
+  | { readonly kind: "none"; readonly routeUri: RouteUriEvidence }
+  | { readonly kind: "conflict"; readonly reason?: string }
+  | {
+      readonly kind: "found"
+      readonly server: string
+      readonly tool: string
+      readonly routeUri: RouteUriEvidence
+      readonly source: McpCallEvidenceSource
+    }
+
+const CURSOR_MCP_SERVER_KEYS = ["server", "serverName", "server_name", "providerIdentifier", "mcpServer", "mcp_server"] as const
+const CURSOR_MCP_TOOL_KEYS = ["toolName", "tool_name", "mcpTool", "mcp_tool"] as const
+const CURSOR_WRAPPER_MCP_TOOL_KEYS = ["tool", ...CURSOR_MCP_TOOL_KEYS] as const
+const CURSOR_NESTED_MCP_TOOL_KEYS = [...CURSOR_WRAPPER_MCP_TOOL_KEYS, "name"] as const
+
+const cursorEffectiveToolName = (call: ForeignToolCall, record: Readonly<Record<string, unknown>>): string | undefined => {
+  const xaiTool = asPlainRecord(asPlainRecord(call._meta)?.["x.ai/tool"])
+  return nonBlankString(call.name) ?? nonBlankString(xaiTool?.name) ?? nonBlankString(record._toolName)
+}
+
+const collectNonBlankKeys = (
+  record: Readonly<Record<string, unknown>> | undefined,
+  keys: readonly string[],
+): string[] => {
+  if (record === undefined) return []
+  const values: string[] = []
+  for (const key of keys) {
+    const val = nonBlankString(record[key])
+    if (val !== undefined) values.push(val)
+  }
+  return values
+}
 
 const parseCursorUseToolMcp = (
-  name: string | undefined,
+  call: ForeignToolCall,
   record: Readonly<Record<string, unknown>>,
 ): CursorUseToolMcp => {
-  if (name !== "use_tool" && record._toolName !== "use_tool") return { kind: "none" }
+  const metaRec = asPlainRecord(call._meta)
+  const xaiTool = asPlainRecord(metaRec?.["x.ai/tool"])
+  const effectiveName = cursorEffectiveToolName(call, record)
+  const nestedRecord = asPlainRecord(record.mcpTool)
+  const routeUri = parseMcpRouteUriEvidence(record, metaRec, nestedRecord, xaiTool)
+  if (effectiveName === "search_tool" || record._toolName === "search_tool") return { kind: "none", routeUri }
+  const explicitServerValues = [
+    ...collectNonBlankKeys(record, CURSOR_MCP_SERVER_KEYS),
+    ...collectNonBlankKeys(nestedRecord, CURSOR_MCP_SERVER_KEYS),
+  ]
+  if (new Set(explicitServerValues).size > 1) return { kind: "conflict", reason: "conflicting-cursor-mcp-servers" }
+  const isUseTool = effectiveName === "use_tool" || record._toolName === "use_tool"
+  if (!isUseTool) {
+    const prefixed = parseDoubleUnderscoreMcpName(effectiveName)
+    if (prefixed === undefined) return { kind: "none", routeUri }
+    if (explicitServerValues.some((srv) => srv !== prefixed.server)) return { kind: "conflict", reason: "conflicting-prefixed-cursor-server" }
+    const checkStructuredAgainstPrefixed = (
+      structured: ReturnType<typeof parseStructuredMcpOperands>,
+    ): boolean => {
+      if (structured.kind === "conflict") return false
+      if (structured.kind === "found") {
+        return structured.server === prefixed.server && structured.tool === prefixed.tool
+      }
+      if (structured.kind === "partial") {
+        if (structured.server !== undefined && structured.server !== prefixed.server) return false
+        if (structured.tool !== undefined && structured.tool !== prefixed.tool) {
+          const parsedTool = structured.tool.includes("__") ? parseServerToolDoubleUnderscore(structured.tool) : undefined
+          if (parsedTool === undefined || parsedTool.server !== prefixed.server || parsedTool.tool !== prefixed.tool) {
+            return false
+          }
+        }
+      }
+      return true
+    }
+    const flatStructured = parseStructuredMcpOperands(record, CURSOR_MCP_SERVER_KEYS, CURSOR_MCP_TOOL_KEYS)
+    const nestedStructured = parseStructuredMcpOperands(nestedRecord, CURSOR_MCP_SERVER_KEYS, CURSOR_NESTED_MCP_TOOL_KEYS)
+    if (!checkStructuredAgainstPrefixed(flatStructured) || !checkStructuredAgainstPrefixed(nestedStructured)) {
+      return { kind: "conflict", reason: "conflicting-prefixed-cursor-operands" }
+    }
+    return { kind: "found", server: prefixed.server, tool: prefixed.tool, routeUri, source: "name" }
+  }
+
   let found: { readonly server: string; readonly tool: string } | undefined
   const plainToolAliases: string[] = []
   for (const key of ["tool", "toolName", "tool_name", "name"] as const) {
@@ -76,21 +196,104 @@ const parseCursorUseToolMcp = (
     if (typeof val !== "string") continue
     const trimmed = val.trim()
     if (trimmed === "") continue
-    const sep = trimmed.indexOf("__")
-    if (sep !== -1) {
-      if (sep <= 0 || sep + 2 >= trimmed.length) return { kind: "conflict" }
-      const candidate = { server: trimmed.slice(0, sep), tool: trimmed.slice(sep + 2) }
+    if (trimmed.includes("__")) {
+      const candidate = parseServerToolDoubleUnderscore(trimmed)
+      if (candidate === undefined) return { kind: "conflict", reason: "malformed-use-tool-mcp-name" }
       if (found !== undefined && (found.server !== candidate.server || found.tool !== candidate.tool)) {
-        return { kind: "conflict" }
+        return { kind: "conflict", reason: "conflicting-use-tool-mcp-names" }
       }
       found = candidate
     } else if (key !== "name") {
       plainToolAliases.push(trimmed)
     }
   }
-  if (found === undefined) return { kind: "none" }
-  if (plainToolAliases.some((alias) => alias !== found.tool)) return { kind: "conflict" }
-  return { kind: "found", ...found }
+  if (record.variant === "MCPTool") {
+    const flatStructured = parseStructuredMcpOperands(record, CURSOR_MCP_SERVER_KEYS, CURSOR_WRAPPER_MCP_TOOL_KEYS)
+    if (flatStructured.kind === "conflict") return { kind: "conflict", reason: "conflicting-flat-mcp-operands" }
+    const nestedStructured = parseStructuredMcpOperands(nestedRecord, CURSOR_MCP_SERVER_KEYS, CURSOR_NESTED_MCP_TOOL_KEYS)
+    if (nestedStructured.kind === "conflict") return { kind: "conflict", reason: "conflicting-nested-mcp-operands" }
+    const candidates: Array<{ readonly server: string; readonly tool: string }> = []
+    if (found !== undefined) candidates.push(found)
+    if (flatStructured.kind === "found" && !flatStructured.tool.includes("__")) candidates.push(flatStructured)
+    if (nestedStructured.kind === "found") candidates.push(nestedStructured)
+    if (candidates.length === 0) return { kind: "none", routeUri }
+    const first = candidates[0]!
+    if (candidates.some((c) => c.server !== first.server || c.tool !== first.tool)) {
+      return { kind: "conflict", reason: "conflicting-use-tool-candidates" }
+    }
+    if (explicitServerValues.some((srv) => srv !== first.server)) return { kind: "conflict", reason: "conflicting-use-tool-server" }
+    if (plainToolAliases.some((alias) => alias !== first.tool)) return { kind: "conflict", reason: "conflicting-use-tool-alias" }
+    if (flatStructured.kind === "partial" && flatStructured.tool !== undefined && !flatStructured.tool.includes("__") && flatStructured.tool !== first.tool) {
+      return { kind: "conflict", reason: "conflicting-flat-partial-tool" }
+    }
+    if (nestedStructured.kind === "partial" && nestedStructured.tool !== undefined && nestedStructured.tool !== first.tool) {
+      return { kind: "conflict", reason: "conflicting-nested-partial-tool" }
+    }
+    return { kind: "found", server: first.server, tool: first.tool, routeUri, source: "wrapper" }
+  }
+  if (found === undefined) return { kind: "none", routeUri }
+  if (explicitServerValues.some((srv) => srv !== found.server)) return { kind: "conflict", reason: "conflicting-use-tool-server" }
+  if (plainToolAliases.some((alias) => alias !== found.tool)) return { kind: "conflict", reason: "conflicting-use-tool-alias" }
+  return { kind: "found", server: found.server, tool: found.tool, routeUri, source: "wrapper" }
+}
+
+const extractCursorMcpCall = (call: ForeignToolCall): McpCallEvidence => {
+  const input = asInputRecord(call.rawInput) ?? {}
+  const effectiveName = cursorEffectiveToolName(call, input)
+  if (effectiveName === "search_tool" || input._toolName === "search_tool") return { kind: "none" }
+  const roleName = call.name ?? asString(input._toolName) ?? effectiveName
+  const nativeRole = roleName === undefined ? undefined : cursorToolRoleOf(roleName)
+  if (nativeRole !== undefined) {
+    const structured = parseStructuredMcpOperands(input, CURSOR_MCP_SERVER_KEYS, CURSOR_MCP_TOOL_KEYS)
+    return structured.kind === "none"
+      ? { kind: "none" }
+      : { kind: "conflict", reason: "native-role-shadowing" }
+  }
+  const useToolParsed = parseCursorUseToolMcp(call, input)
+  if (useToolParsed.kind === "conflict") {
+    return { kind: "conflict", ...(useToolParsed.reason === undefined ? {} : { reason: useToolParsed.reason }) }
+  }
+  const title = asString(call.title) ?? ""
+  const titleMcp = call.kind === undefined || call.kind === "other" ? parseCursorTitleMcp(title) : undefined
+  const contentMcp = parseCursorContentMcp(call.content)
+  if (contentMcp.kind === "conflict") return { kind: "conflict", reason: "conflicting-cursor-content-mcp" }
+  const metaRec = asPlainRecord(call._meta)
+  const xaiTool = asPlainRecord(metaRec?.["x.ai/tool"])
+  const nestedRecord = asPlainRecord(input.mcpTool)
+  const routeUri = parseMcpRouteUriEvidence(input, metaRec, nestedRecord, xaiTool, ...contentMcp.records)
+
+  const candidates: Array<{
+    readonly server: string
+    readonly tool: string
+    readonly source: McpCallEvidenceSource
+  }> = []
+  if (useToolParsed.kind === "found") {
+    candidates.push({ server: useToolParsed.server, tool: useToolParsed.tool, source: useToolParsed.source })
+  }
+  if (titleMcp !== undefined) {
+    candidates.push({ server: titleMcp.server, tool: titleMcp.tool, source: "title" })
+  }
+  if (contentMcp.kind === "found") {
+    candidates.push({ server: contentMcp.server, tool: contentMcp.tool, source: "content" })
+  }
+  if (candidates.length === 0) return { kind: "none" }
+  const first = candidates[0]!
+  if (candidates.some((c) => c.server !== first.server || c.tool !== first.tool)) {
+    return { kind: "conflict", reason: "conflicting-cursor-mcp-sources" }
+  }
+  if (
+    contentMcp.kind === "partial" &&
+    ((contentMcp.server !== undefined && contentMcp.server !== first.server) ||
+      (contentMcp.tool !== undefined && contentMcp.tool !== first.tool))
+  ) {
+    return { kind: "conflict", reason: "conflicting-cursor-content-mcp" }
+  }
+  return buildMcpCallEvidence({
+    server: first.server,
+    tool: first.tool,
+    routeUri,
+    source: first.source,
+  })
 }
 
 const CURSOR_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
@@ -162,51 +365,31 @@ const firstLocationLine = (locations: unknown): number | undefined => {
 const enrichCursorFacts = (call: ForeignToolCall, base: ForeignToolFacts): ForeignToolFacts => {
   const input = asInputRecord(call.rawInput) ?? {}
   const title = asString(call.title) ?? ""
-  const toolNameTag = asString(input._toolName) ?? call.name
+  const effectiveName = cursorEffectiveToolName(call, input)
+  const toolNameTag = asString(input._toolName) ?? effectiveName
   const roleName = call.name ?? toolNameTag
+  const isSearchTool = effectiveName === "search_tool" || input._toolName === "search_tool"
   let toolRole = base.toolRole ?? (roleName === undefined ? undefined : cursorToolRoleOf(roleName))
   let query = base.query
   let pattern = base.pattern
-  let mcpServer = base.mcpServer
-  let mcpTool = base.mcpTool
+  let mcpServer = isSearchTool ? undefined : base.mcpServer
+  let mcpTool = isSearchTool ? undefined : base.mcpTool
   let line: ForeignToolLine | undefined = base.line
   let options = base.options
   let observationTarget = base.observationTarget
   let planText = base.planText
   const output = base.output
 
-  let useToolConflict = false
-  if (toolNameTag === "use_tool") {
-    const parsed = parseCursorUseToolMcp(call.name, input)
-    if (parsed.kind === "conflict") {
-      useToolConflict = true
+  if (!isSearchTool) {
+    const parsedMcp = extractCursorMcpCall(call)
+    if (parsedMcp.kind === "conflict") {
       mcpServer = undefined
       mcpTool = undefined
-    } else if (parsed.kind === "found") {
-      mcpServer ??= parsed.server
-      mcpTool ??= parsed.tool
-    }
-  }
-
-  // Recover unambiguous MCP identity from title (`<server>-<tool>: <tool>`, strictly on
-  // `other`/undefined kinds so native file/exec calls cannot be hijacked via title) or
-  // structured content when rawInput carries no native tool role; conflicts stay unresolved.
-  if (toolRole === undefined && !useToolConflict) {
-    const titleMcp = call.kind === undefined || call.kind === "other" ? parseCursorTitleMcp(title) : undefined
-    const contentMcp = parseCursorContentMcp(call.content)
-    const candidates: Array<{ readonly server: string; readonly tool: string }> = []
-    if (mcpServer !== undefined && mcpTool !== undefined) candidates.push({ server: mcpServer, tool: mcpTool })
-    if (titleMcp !== undefined) candidates.push(titleMcp)
-    if (contentMcp.kind === "found") candidates.push({ server: contentMcp.server, tool: contentMcp.tool })
-    const hasConflict =
-      contentMcp.kind === "conflict" ||
-      candidates.some((c) => c.server !== candidates[0]?.server || c.tool !== candidates[0]?.tool)
-    if (hasConflict) {
-      mcpServer = undefined
-      mcpTool = undefined
-    } else if (candidates.length > 0) {
-      mcpServer = candidates[0]!.server
-      mcpTool = candidates[0]!.tool
+    } else if (parsedMcp.kind === "tool-call") {
+      if (toolRole === undefined || (parsedMcp.source !== "title" && parsedMcp.source !== "content")) {
+        mcpServer = parsedMcp.server
+        mcpTool = parsedMcp.tool
+      }
     }
   }
 
@@ -283,8 +466,9 @@ const enrichCursorFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
     options = { ...(options ?? {}), background: rawOutRec.isBackground }
   }
 
+  const { mcpServer: _dropMcpServer, mcpTool: _dropMcpTool, ...restBase } = base
   return {
-    ...base,
+    ...restBase,
     ...opt("toolRole", toolRole),
     ...opt("query", query),
     ...opt("pattern", pattern),
@@ -321,13 +505,7 @@ export const cursorDialect: WireDialect = {
   sessionModelContextLimits: decodeModelContextLimits,
   toolRole: cursorToolRoleOf,
   permissionSpellings: CURSOR_PERMISSION_SPELLINGS,
-  extractMcpIdentity: (call) => {
-    const input = asInputRecord(call.rawInput)
-    if (input === undefined) return undefined
-    const parsed = parseCursorUseToolMcp(call.name, input)
-    if (parsed.kind === "conflict") return { server: "", conflict: true }
-    return parsed.kind === "found" ? { server: parsed.server, tool: parsed.tool } : undefined
-  },
+  extractMcpCall: extractCursorMcpCall,
   subagentCardOperands: (name) => (cursorToolRoleOf(name) === "subagent" ? "full" : undefined),
   toolFacts: (call) => enrichCursorFacts(call, cursorBaseToolFacts(call)),
   parseToolCall: (call) => {
@@ -379,11 +557,13 @@ export const cursorDialect: WireDialect = {
           : {}),
       }
     }
+    const xaiTool = asPlainRecord(meta?.["x.ai/tool"])
     const xaiUsage = asPlainRecord(meta?.["x.ai/usage"]) ?? xaiMeta
     return {
       ...opt(
         "toolName",
         nonBlankString(meta?.["x.ai/toolName"]) ??
+          nonBlankString(xaiTool?.name) ??
           nonBlankString(cursorMeta?.toolName) ??
           nonBlankString(xaiMeta?.toolName) ??
           nonBlankString(meta?.toolName),

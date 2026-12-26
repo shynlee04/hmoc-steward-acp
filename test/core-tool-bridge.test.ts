@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { preserveUnknownSessionUpdate } from "../src/protocol/canonical"
-import { createToolBridge, guardHarnessHost, HostCallbackRefused } from "../src/core/tool-bridge"
-import type { CanonicalEffectGuard } from "../src/core/tool-bridge"
+import { createToolBridge } from "../src/core/tool-bridge"
 
 const tool = <T extends { readonly toolCallId: string }>(value: T): T => value
 
@@ -111,33 +110,5 @@ describe("canonical tool bridge", () => {
       parts: [],
       issues: [],
     })
-  })
-
-  test("host callbacks are refused before their effect and preserve denial attribution", async () => {
-    let writes = 0
-    const guard: CanonicalEffectGuard = {
-      authorize: async ({ action }) => action === "edit"
-        ? { kind: "deny", reason: "outside workspace", attribution: "workspace" }
-        : { kind: "deny", reason: "sandbox denied", attribution: "os-permission" },
-    }
-    const host = guardHarnessHost({
-      writeTextFile: async () => { writes += 1 },
-      readTextFile: async () => ({ content: "secret" }),
-    }, guard)
-    await expect(host.writeTextFile!({ sessionId: "s1", path: "/outside/a", content: "x" })).rejects.toMatchObject({
-      name: "HostCallbackRefused",
-      attribution: "workspace",
-    })
-    await expect(host.readTextFile!({ sessionId: "s1", path: "/repo/a" })).rejects.toBeInstanceOf(HostCallbackRefused)
-    expect(writes).toBe(0)
-  })
-
-  test("allowed host callbacks execute exactly the requested effect", async () => {
-    const seen: string[] = []
-    const host = guardHarnessHost({
-      writeTextFile: async ({ path, content }) => { seen.push(`${path}:${content}`) },
-    }, { authorize: async () => ({ kind: "allow" }) })
-    await host.writeTextFile!({ sessionId: "s1", path: "/repo/a", content: "next" })
-    expect(seen).toEqual(["/repo/a:next"])
   })
 })

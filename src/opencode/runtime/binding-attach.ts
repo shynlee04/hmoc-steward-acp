@@ -1,3 +1,4 @@
+import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import { AcpError, type LoadSessionResult, type McpServerEntry, type SessionUpdate } from "../../acp"
 import { advertisesLoadSession, classifySessionLoadError } from "../../acp-session-core"
 import { frozenCreationSettings, type ContinuationDriftVerdict } from "../../continuation-provenance"
@@ -15,7 +16,13 @@ import { initConfigWrite } from "./creation-settings"
 import { markAccountAuthVerified, notifyAuthEpochAdvance, rejectSessionAuth } from "./engine-auth"
 import { unwrapBridge, type RuntimeServingSession } from "./engine-session"
 import { journal } from "./journal"
-import { closeSessionMcpBridge, openRuntimeSessionMcpBridge } from "./mcp-bridge-session"
+import {
+  closeSessionMcpBridge,
+  finalizeSessionParkedHostToolsPreview,
+  openRuntimeSessionMcpBridge,
+  refreshSessionMcpBridgeExposure,
+  resolveSessionParkedHostToolsPreview,
+} from "./mcp-bridge-session"
 import { accountKeyOf } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
@@ -29,6 +36,8 @@ export interface AttachForeignSessionInput {
     readonly resumeSession?: RuntimeServingSession["resumeSession"]
   }
   readonly hostSessionId?: string
+  readonly call?: LanguageModelV3CallOptions
+  readonly callTools?: LanguageModelV3CallOptions["tools"]
   readonly allowNeverPromptedFallback?: boolean
   readonly forceLoadForReplay?: boolean
   readonly probeOnly?: boolean
@@ -96,9 +105,19 @@ export async function attachForeignSession(
     }
     const existing = runtime.sessionCatalogs.getFor(binding.accountId, foreignSessionID)
     const snapshot = liveCatalogSnapshotOf(runtime, foreignSessionID, binding)
-    const mcpActive =
-      runtime.mcpBridges.get(hostSessionId) !== undefined ||
-      runtime.mcpBridges.get(sessionID) !== undefined
+    const existingBridge = runtime.mcpBridges.get(hostSessionId) ?? runtime.mcpBridges.get(sessionID)
+    if (existingBridge !== undefined) {
+      if (input.call !== undefined || input.callTools !== undefined || runtime.options.parkedHostTools !== undefined) {
+        const preview = await resolveSessionParkedHostToolsPreview(runtime, {
+          childSessionID: sessionID,
+          ...(input.call === undefined ? {} : { call: input.call }),
+          ...(input.callTools === undefined ? {} : { tools: input.callTools }),
+        })
+        existingBridge.setParkedTools?.(finalizeSessionParkedHostToolsPreview(runtime, preview))
+      }
+      await refreshSessionMcpBridgeExposure(runtime, existingBridge, sessionID)
+    }
+    const mcpActive = existingBridge !== undefined
     return {
       kind: "attached",
       settings: {
@@ -157,6 +176,8 @@ export async function attachForeignSession(
     parentSessionID: sessionID,
     foreignSessionID,
     ...(binding.accountId === undefined ? {} : { accountId: binding.accountId }),
+    ...(input.call === undefined ? {} : { call: input.call }),
+    ...(input.callTools === undefined ? {} : { callTools: input.callTools }),
   })
   const effectiveMcpServers = input.mcpServers ?? mcp.mcpServers
   const effectiveSystemPrompt = input.systemPrompt ?? [binding.roleSystemText, binding.operator?.text].filter(Boolean).join("\n\n")

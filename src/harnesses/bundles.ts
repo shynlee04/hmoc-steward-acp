@@ -3,16 +3,14 @@ import {
   HarnessContractError,
   validateQualificationReceipt,
   type AuthMountDescriptor,
-  type BundleQualificationVerifier,
   type DetectDescriptor,
   type HarnessAdapter,
   type HarnessBundle,
   type HarnessUiDescriptor,
   type ProtectedAnchors,
 } from "../core/index"
-import { createBundleQualificationVerifier } from "../core/qualification-receipt"
 import { isValidManagedMigrationRoot } from "../core/plugin-id-migration"
-import type { HarnessProfile } from "../harness-profile-types"
+import type { HarnessDefaultTier, HarnessProfile } from "../harness-profile-types"
 import type { WireDialect } from "../wire-dialect-core"
 
 export type RegisteredHarnessBundle = HarnessBundle<HarnessProfile, WireDialect>
@@ -129,9 +127,6 @@ const validateUiDescriptor = (id: string, ui: HarnessUiDescriptor): void => {
   requireNonBlankText(requireOwn(ui, "defaultAuthMethod", `${id}.ui`), `${id}.ui.defaultAuthMethod`)
   requireNonBlankText(requireOwn(ui, "signInMethodTitle", `${id}.ui`), `${id}.ui.signInMethodTitle`)
   requireNonBlankText(requireOwn(ui, "signInGuidance", `${id}.ui`), `${id}.ui.signInGuidance`)
-  if (typeof requireOwn(ui, "showFromSourceOption", `${id}.ui`) !== "boolean") {
-    throw new HarnessContractError(`${id}.ui.showFromSourceOption must be a boolean`)
-  }
   const options = requireOwn(ui, "authMethodOptions", `${id}.ui`)
   if (!Array.isArray(options) || options.length === 0) {
     throw new HarnessContractError(`${id}.ui.authMethodOptions must be a non-empty array`)
@@ -194,18 +189,6 @@ const validateDetectConsistency = (id: string, profile: HarnessProfile, detect: 
     resValue("acpSubcommand"),
     profile.launch.argv(probeBin, undefined, "darwin").slice(1),
   )
-  const expectedVariantCommand = profile.launch.variantCommand?.("language-server")
-  if (resValue("variantCommand") !== expectedVariantCommand) {
-    throw new HarnessContractError(
-      `${id}: detect.resolution.variantCommand does not match profile.launch.variantCommand`,
-    )
-  }
-  const expectedDefaultRuntimeVariant = profile.supplyChain?.defaultRuntimeVariant
-  if (resValue("defaultRuntimeVariant") !== expectedDefaultRuntimeVariant) {
-    throw new HarnessContractError(
-      `${id}: detect.resolution.defaultRuntimeVariant does not match profile.supplyChain.defaultRuntimeVariant`,
-    )
-  }
   const expectedDeclared = profile.launch.acpVersion ?? null
   if (detect.declared !== expectedDeclared) {
     throw new HarnessContractError(`${id}: detect.declared (${String(detect.declared)}) does not match profile.launch.acpVersion (${String(expectedDeclared)})`)
@@ -271,6 +254,13 @@ const validateHarnessBundle = (raw: RegisteredHarnessBundle): RegisteredHarnessB
   const id = requireNonBlankId(adapter.id, "adapter.id")
   const profileId = requireNonBlankId(raw.profile.id, `${id}.profile.id`)
   const providerId = requireNonBlankId(raw.profile.provider, `${id}.profile.provider`)
+  if (
+    raw.profile.defaultTier !== undefined &&
+    raw.profile.defaultTier !== "tier-1" &&
+    raw.profile.defaultTier !== "compatibility"
+  ) {
+    throw new HarnessContractError(`${id}.profile.defaultTier must be "tier-1" or "compatibility"`)
+  }
   const dialectId = requireNonBlankId(raw.dialect.id, `${id}.dialect.id`)
   const permId = requireNonBlankId(raw.permissions.harnessId, `${id}.permissions.harnessId`)
   if (profileId !== id || dialectId !== id || permId !== id) {
@@ -325,14 +315,11 @@ export interface HarnessBundleRegistry {
   readonly ids: readonly string[]
   readonly bundleFor: (id: string) => RegisteredHarnessBundle | undefined
   readonly profileFor: (id: string) => HarnessProfile | undefined
-  readonly qualificationVerifierFor: (id: string) => BundleQualificationVerifier | undefined
+  readonly defaultTierFor: (id: string) => HarnessDefaultTier | undefined
   readonly canonicalOptionId: (id: string) => string
   readonly protectedAnchors: ProtectedAnchors
   readonly managedMigrationRoots: readonly string[]
   readonly diagnosticLabels: Readonly<Record<string, string>>
-  readonly isProprietaryClosedCli: (harnessId: string) => boolean
-  readonly supportsOpenSourceUpdate: (harnessId: string) => boolean
-  readonly defaultRuntimeVariantFor: (harnessId: string) => "cli" | "language-server" | undefined
 }
 
 export const createHarnessBundleRegistry = (
@@ -344,8 +331,6 @@ export const createHarnessBundleRegistry = (
   const validated = rawBundles.map(validateHarnessBundle)
   const bundleById = new Map<string, RegisteredHarnessBundle>()
   const profileById = new Map<string, HarnessProfile>()
-  const verifierById = new Map<string, BundleQualificationVerifier>()
-  const profileByCommand = new Map<string, HarnessProfile>()
   const providerOwners = new Map<string, string>()
   const aliasToCanonical = new Map<string, string>()
 
@@ -364,7 +349,6 @@ export const createHarnessBundleRegistry = (
     }
     bundleById.set(id, bundle)
     profileById.set(id, bundle.profile)
-    verifierById.set(id, createBundleQualificationVerifier(id, bundle.qualification))
     const provider = bundle.profile.provider
     const existingProviderOwner = providerOwners.get(provider)
     if (existingProviderOwner !== undefined) {
@@ -373,9 +357,6 @@ export const createHarnessBundleRegistry = (
       )
     }
     providerOwners.set(provider, id)
-    if (bundle.profile.launch.defaultCommand !== undefined && !profileByCommand.has(bundle.profile.launch.defaultCommand)) {
-      profileByCommand.set(bundle.profile.launch.defaultCommand, bundle.profile)
-    }
     allGlobs.push(...bundle.protectedAnchors.globs)
     allShellDots.push(...bundle.protectedAnchors.shellDotAnchors)
     allHomeTails.push(...bundle.protectedAnchors.homeTails)
@@ -417,8 +398,10 @@ export const createHarnessBundleRegistry = (
     typeof id === "string" ? bundleById.get(id) : undefined
   const profileFor = (id: string): HarnessProfile | undefined =>
     typeof id === "string" ? profileById.get(id) : undefined
-  const qualificationVerifierFor = (id: string): BundleQualificationVerifier | undefined =>
-    typeof id === "string" ? verifierById.get(id) : undefined
+  const defaultTierFor = (id: string): HarnessDefaultTier | undefined => {
+    const profile = profileFor(id)
+    return profile === undefined ? undefined : profile.defaultTier ?? "tier-1"
+  }
 
   const protectedAnchors: ProtectedAnchors = Object.freeze({
     globs: Object.freeze([...new Set(allGlobs)]),
@@ -434,17 +417,10 @@ export const createHarnessBundleRegistry = (
     ids: Object.freeze(validated.map((bundle) => bundle.adapter.id)),
     bundleFor,
     profileFor,
-    qualificationVerifierFor,
+    defaultTierFor,
     canonicalOptionId,
     protectedAnchors,
     managedMigrationRoots: Object.freeze([...new Set(allMigrationRoots)]),
     diagnosticLabels: Object.freeze(labelMap),
-    isProprietaryClosedCli: (harnessId: string): boolean =>
-      (profileById.get(canonicalOptionId(harnessId)) ?? profileByCommand.get(harnessId))
-        ?.supplyChain?.proprietaryClosedCli ?? false,
-    supportsOpenSourceUpdate: (harnessId: string): boolean =>
-      harnessId === "steward" || (profileById.get(harnessId)?.supplyChain?.supportsOpenSourceUpdate ?? false),
-    defaultRuntimeVariantFor: (harnessId: string): "cli" | "language-server" | undefined =>
-      profileById.get(harnessId)?.supplyChain?.defaultRuntimeVariant,
   })
 }

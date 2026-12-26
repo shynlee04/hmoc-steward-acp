@@ -1,8 +1,9 @@
 import { narrowChildSessionPermissions, type NativePermissionRule, type NativeRoleScope } from "../../core/permission-policy"
-import type { NativeLiveTurn } from "../native-fs"
+import type { NativeLiveTurn } from "../native-live-turn"
 import type { ChildRouteLifetime, NativeDelegationDriverOptions } from "../provider-types"
 import { ownerScopeForChild, ownerScopeForRoot, ownerScopeKey, type OwnerScope } from "../tool-owner"
 import type { SubagentPermissionRoute, SubagentPermissionTarget } from "./permission-router"
+import { readFreshRoleScope } from "./role-scope"
 import { accountKeyOf, mapDelete, mapGet, mapSet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 
@@ -271,20 +272,6 @@ export const childRouteLiveTurn = (input: {
     signal: input.signal,
     ...(input.agent === undefined || input.agent.trim() === "" ? {} : { agent: input.agent }),
   }
-}
-
-const readFreshRoleScope = async (
-  roleScope: NativeDelegationDriverOptions["roleScope"],
-  input: { readonly sessionID: string; readonly agentID: string },
-): Promise<NativeRoleScope> => {
-  if (roleScope === undefined) return { kind: "unestablished" }
-  return roleScope(input).catch(
-    (error: unknown): NativeRoleScope => ({
-      kind: "unknown",
-      agent: input.agentID,
-      reason: `acting agent read failed: ${error instanceof Error ? error.message : String(error)}`,
-    }),
-  )
 }
 
 const readRequiredFallbackScope = async (

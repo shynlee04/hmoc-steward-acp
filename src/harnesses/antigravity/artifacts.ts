@@ -1,4 +1,8 @@
 import {
+  validatePinnedRegistrySnapshot,
+  type PinnedRegistryAgentSnapshot,
+} from "../../core/index"
+import {
   isWindowsPlatform,
   resolveCrossOsEnv,
   resolveManagedArtifactDir,
@@ -7,6 +11,51 @@ import {
 } from "../../cross-os-platform"
 import { PLUGIN_ID } from "../../process-ownership"
 import { ANTIGRAVITY_DETECT } from "./detect.mjs"
+
+export const ANTIGRAVITY_PINNED_REGISTRY_SNAPSHOT: PinnedRegistryAgentSnapshot =
+  validatePinnedRegistrySnapshot({
+    registrySnapshotRef: "acp-registry@v2026.12.25-d934b25",
+    agentId: "antigravity-acp",
+    version: "1.6.2",
+    targets: {
+      "darwin-aarch64": {
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/darwin-arm/cli_mac_arm64.tar.gz",
+        cmdRelPath: "./antigravity",
+        args: ["acp", "--process-per-session"],
+        sha256: "4efcdc73c64d8b4021f0eab2b448da902fad8d7398c632fc32de66964e82e59a",
+      },
+      "darwin-x86_64": {
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/darwin-x64/cli_mac_x64.tar.gz",
+        cmdRelPath: "./antigravity",
+        args: ["acp", "--process-per-session"],
+        sha256: "a721cb3281d1e503a5e176f2ad6747f163e4a9c89b2293fcc5b2105f1967c2e3",
+      },
+      "linux-x86_64": {
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/linux-x64/cli_linux_x64.tar.gz",
+        cmdRelPath: "./antigravity",
+        args: ["acp", "--process-per-session"],
+        sha256: "5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a",
+      },
+      "linux-aarch64": {
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/linux-arm/cli_linux_arm64.tar.gz",
+        cmdRelPath: "./antigravity",
+        args: ["acp", "--process-per-session"],
+        sha256: "857296f25ea145a2f435690a67bb9b5ffabcf1d6d9841be3d03a3a0cd0b25a69",
+      },
+      "windows-x86_64": {
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/windows-x64/cli_windows_x64.exe",
+        cmdRelPath: "./cli_windows_x64.exe",
+        args: ["acp", "--process-per-session"],
+        sha256: "3f01a04dff7563f0d88090016de55a3efcbc30fce91b129b0e74565474eb1054",
+      },
+      "windows-aarch64": {
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.2-5702762789470208/windows-arm/cli_windows_arm64.exe",
+        cmdRelPath: "./cli_windows_arm64.exe",
+        args: ["acp", "--process-per-session"],
+        sha256: "ca742caff430143c711c7d8742351ec5a40683a6160f6b9649d47fb36ccc8e3e",
+      },
+    },
+  })
 
 export const ANTIGRAVITY_REGISTRY = {
   version: "1.4.3",

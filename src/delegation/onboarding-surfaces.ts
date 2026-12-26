@@ -7,7 +7,7 @@ import {
 } from "../core/conflict-diagnostics.mjs"
 import type { PluginIdMigrationStatus, PluginIdMigrationSummary } from "../core/plugin-id-migration"
 import { isWslEnvironment, resolveHome, type CrossOsEnv } from "../cross-os-platform"
-import { defaultRuntimeVariantFor, type HarnessProfile } from "../harness-profile"
+import type { HarnessProfile } from "../harness-profile"
 import { HARNESS_DIAGNOSTIC_LABELS } from "../harness-descriptors.mjs"
 import { harnessUiDescriptor } from "../harness-ui-descriptors"
 import { HOST_VERSION_RANGE } from "../host-compatibility"
@@ -59,6 +59,7 @@ export interface OnboardingSurfaceDeps {
   readonly acpBinary: Readonly<Record<string, AcpBinaryProvenance>>
   readonly collidedOwners: ReadonlyMap<string, string>
   readonly migrationSummary: PluginIdMigrationSummary
+  readonly resolveDefaultEnabled?: (profile: HarnessProfile, scope: ProviderScope) => boolean
   readonly resolveAuthEpoch?: (harnessId: string) => number
   readonly skillDocumentPath?: string
   readonly bridgeJournal?: (entry: Record<string, unknown>) => void
@@ -289,8 +290,9 @@ export const registerOnboardingSurfaces = async (ctx: PluginContext, deps: Onboa
         : null
       const collidedOwner = deps.collidedOwners.get(profile.id)
       const collided = collidedOwner !== undefined
-      const enabled = !collided && detail.override.enabled !== false
-      const runtimeVariant = detail.override.runtimeVariant ?? defaultRuntimeVariantFor(profile.id)
+      const enabled =
+        !collided &&
+        (detail.override.enabled ?? (deps.resolveDefaultEnabled?.(profile, deps.activeScope) ?? true))
       if (collided) conflicts.push({ kind: "provider-collision", harness: profile.id, provider: profile.provider, owner: collidedOwner })
       if (authStatus === "signed-out") conflicts.push({ kind: "signed-out", harness: profile.id })
       const uiDescriptor = harnessUiDescriptor(profile.id)
@@ -315,7 +317,6 @@ export const registerOnboardingSurfaces = async (ctx: PluginContext, deps: Onboa
           authStatus,
           collided,
           enabled,
-          runtimeVariant,
           platform: deps.osEnv.platform,
           arch: deps.osEnv.arch,
           versionPosture,

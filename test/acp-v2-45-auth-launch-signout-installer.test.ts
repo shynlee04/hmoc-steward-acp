@@ -226,17 +226,15 @@ describe("ACP-V2-45 antigravity OAuth env, isolatedProfile and honest methods", 
 })
 
 describe("ACP-V2-45 launch resolution and detection", () => {
-  test("copilot cli mode never falls back to the language-server home entry", () => {
+  test("copilot CLI fallback targets never include copilot-language-server", () => {
     const home = scratch("acp45-home-")
     exe(join(home, ".local", "bin"), "copilot-language-server")
     const env: NodeJS.ProcessEnv = { HOME: home, PATH: "" }
     const cliTargets = declaredFallbackTargets(githubCopilotProfile.launch, "copilot", env, { platform: "darwin", homedir: home })
     expect(cliTargets.some((t) => t.includes("copilot-language-server"))).toBe(false)
-    const serverTargets = declaredFallbackTargets(githubCopilotProfile.launch, "copilot-language-server", env, { platform: "darwin", homedir: home })
-    expect(serverTargets.length).toBeGreaterThan(0)
   }, 15_000)
 
-  test("resolveDetectedBinaryPath reports grok/agent on PATH and honors copilot runtimeVariant", () => {
+  test("resolveDetectedBinaryPath reports grok/agent on PATH and ignores copilot-language-server", () => {
     const home = scratch("acp45-home-")
     const binDir = join(home, "bin")
     const agentBin = exe(binDir, "agent")
@@ -247,8 +245,10 @@ describe("ACP-V2-45 launch resolution and detection", () => {
     const lsBin = exe(binDir, "copilot-language-server")
     const copilotEnv: NodeJS.ProcessEnv = { HOME: home, PATH: binDir }
     expect(lsBin.endsWith("/copilot-language-server")).toBe(true)
-    expect(resolveDetectedBinaryPath(githubCopilotProfile.launch, home, copilotEnv, { platform: "darwin", homedir: home }, "language-server")?.endsWith("/copilot-language-server")).toBe(true)
-    expect(resolveDetectedBinaryPath(githubCopilotProfile.launch, home, copilotEnv, { platform: "darwin", homedir: home }, "cli")).toBeNull()
+    expect(resolveDetectedBinaryPath(githubCopilotProfile.launch, home, copilotEnv, { platform: "darwin", homedir: home })).toBeNull()
+    const cliBin = exe(binDir, "copilot")
+    expect(cliBin.endsWith("/copilot")).toBe(true)
+    expect(resolveDetectedBinaryPath(githubCopilotProfile.launch, home, copilotEnv, { platform: "darwin", homedir: home })?.endsWith("/copilot")).toBe(true)
   }, 15_000)
 })
 
@@ -502,32 +502,9 @@ describe("ACP-V2-45 installer parity", () => {
     expect(result.out).not.toContain("copilot auth login")
   }, INSTALLER_TIMEOUT_MS)
 
-  test("installer honors harnesses github-copilot runtimeVariant language-server", () => {
-    const f = installerFixture("variant")
-    const lsBin = exe(f.bin, "copilot-language-server", "#!/bin/sh\necho 1.0.122\n")
-    writeFileSync(join(f.project, "opencode.json"), JSON.stringify({
-      plugins: [{ package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "language-server" } } } }],
-    }) + "\n")
-    const result = runInstaller(["--check", "--project", f.project], f)
-    expect(result.code, result.err).toBe(0)
-    expect(result.out).toMatch(new RegExp(`harness github-copilot acpBinary: resolved=${lsBin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`))
-  }, INSTALLER_TIMEOUT_MS)
-
-  test("installer in cli variant ignores a language-server-only install", () => {
+  test("installer ignores retired runtimeVariant options and language-server-only installs", () => {
     const f = installerFixture("variantcli")
     exe(f.bin, "copilot-language-server", "#!/bin/sh\necho 1.0.122\n")
-    writeFileSync(join(f.project, "opencode.json"), JSON.stringify({
-      plugins: [{ package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "cli" } } } }],
-    }) + "\n")
-    const result = runInstaller(["--check", "--project", f.project], f)
-    expect(result.code, result.err).toBe(0)
-    expect(result.out).toMatch(/harness github-copilot acpBinary: resolved=null/)
-    expect(devinProfile.id).toBe("devin")
-    chmodSync(join(f.bin, "opencode"), 0o755)
-  }, INSTALLER_TIMEOUT_MS)
-
-  test("installer rejects conflicting copilot runtime variants across plugin entries", () => {
-    const f = installerFixture("conflict")
     writeFileSync(join(f.project, "opencode.json"), JSON.stringify({
       plugins: [
         { package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "cli" } } } },
@@ -535,19 +512,10 @@ describe("ACP-V2-45 installer parity", () => {
       ],
     }) + "\n")
     const result = runInstaller(["--check", "--project", f.project], f)
-    expect(result.code).toBe(2)
-    expect(result.err).toContain("runtimeVariant")
-    expect(result.err.toLowerCase()).toContain("conflict")
-  }, INSTALLER_TIMEOUT_MS)
-
-  test("installer missing guidance names the configured variant command honestly", () => {
-    const f = installerFixture("variantlabel")
-    writeFileSync(join(f.project, "opencode.json"), JSON.stringify({
-      plugins: [{ package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "language-server" } } } }],
-    }) + "\n")
-    const result = runInstaller(["--project", f.project], f)
     expect(result.code, result.err).toBe(0)
-    expect(result.err).toContain("no `copilot-language-server` on PATH")
+    expect(result.out).toMatch(/harness github-copilot acpBinary: resolved=null/)
+    expect(devinProfile.id).toBe("devin")
+    chmodSync(join(f.bin, "opencode"), 0o755)
   }, INSTALLER_TIMEOUT_MS)
 
   test("L2 post-install output prints provider ID github-copilot-acp, includes Antigravity /connect alongside agy acp --login, and lists pinned runner fallbacks separately without downloading runners", () => {
@@ -564,21 +532,6 @@ describe("ACP-V2-45 installer parity", () => {
     expect(result.out).toContain("claude-acp (`npx -y @agentclientprotocol/claude-agent-acp@0.118.1`)")
     expect(result.out).toContain("github-copilot-acp (`npx -y @github/copilot@1.0.129 --acp`)")
     expect(result.out).not.toContain("github-copilot (`npx -y")
-
-    const fLs = installerFixture("l2-post-install-ls")
-    const npxLsSentinel = join(fLs.root, "npx-ls-invoked")
-    writeFileSync(join(fLs.bin, "npx"), `#!/bin/sh\necho invoked > ${JSON.stringify(npxLsSentinel)}\nexit 99\n`, { mode: 0o755 })
-    writeFileSync(
-      join(fLs.project, "opencode.json"),
-      JSON.stringify({
-        plugins: [{ package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { runtimeVariant: "language-server" } } } }],
-      }) + "\n",
-    )
-    const lsResult = runInstaller(["--project", fLs.project], fLs)
-    expect(lsResult.code, lsResult.err).toBe(0)
-    expect(existsSync(npxLsSentinel)).toBe(false)
-    expect(lsResult.out).toContain("github-copilot-acp (`npx -y @github/copilot-language-server@1.582.0 --acp`)")
-    expect(lsResult.out).not.toContain("@github/copilot@1.0.129")
   }, INSTALLER_TIMEOUT_MS)
 })
 

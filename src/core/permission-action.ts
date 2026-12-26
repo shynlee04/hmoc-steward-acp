@@ -4,6 +4,7 @@ import type { ProtectedAnchors } from "./harness-bundle"
 import { foreignToolKindHostAction, NATIVE_NON_SPLIT_KINDS } from "./harness-permission-config"
 import { decideProtectedAnchor, foreignPermissionFloor, type ForeignPermissionFloor, type NativePermissionRule } from "./permission-coverage"
 import { isMcpResourceUri, isTrustedMcpRequest, resolveMcpCall, validateMcpUriOperand, type ForeignMcpIdentityCall, type ParsedMcpIdentity } from "./permission-mcp"
+import type { McpCallEvidence } from "../wire-dialect-mcp"
 import { extractPatchPaths, hasPatchHeaders, type PatchPathExtractionResult } from "./permission-patch"
 
 export { extractPatchPaths, type PatchPathExtractionResult }
@@ -66,6 +67,7 @@ export interface ForeignPermissionCallInput {
   readonly locations?: unknown
   readonly content?: unknown
   readonly diffs?: unknown
+  readonly _meta?: unknown
   readonly mcpServerHint?: string
   readonly mcpToolHint?: string
   readonly permissionPrefix: string
@@ -75,7 +77,8 @@ export interface ForeignPermissionCallInput {
   readonly protectedAnchors?: ProtectedAnchors
   readonly rules?: readonly NativePermissionRule[]
   readonly spellings?: ForeignPermissionSpellings
-  readonly extractMcpIdentity?: (call: ForeignMcpIdentityCall) => ParsedMcpIdentity | undefined
+  readonly extractMcpCall?: (call: ForeignMcpIdentityCall & { readonly _meta?: unknown }) => McpCallEvidence
+  readonly canonicalizeMcpRawInput?: (rawInput: Readonly<Record<string, unknown>>) => Readonly<Record<string, unknown>>
 }
 
 export interface NormalizedExternalPath {
@@ -330,9 +333,34 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
     if (!("ok" in skillRead)) return skillRead
     return skillRead.value === undefined ? unsaveable("skill", skillRead.nonStandard ? "non-standard-operand" : "missing-skill-operand") : normalized("tool", "skill", "other", [skillRead.value], [skillRead.value])
   }
-  const dialectMcpIdentity = !hasConflictingRole && !isPatchTool && !isListTool && !isGlobTool && !isWebSearchTool && !isSkillTool
-    ? input.extractMcpIdentity?.({ ...(toolNameRaw === undefined ? {} : { name: toolNameRaw }), kind: input.kind, title: input.title, rawInput: record, ...(input.content === undefined ? {} : { content: input.content }) })
+  const dialectMcpEvidence = !hasConflictingRole && !isPatchTool && !isListTool && !isGlobTool && !isWebSearchTool && !isSkillTool
+    ? input.extractMcpCall?.({
+        ...(toolNameRaw === undefined ? {} : { name: toolNameRaw }),
+        kind: input.kind,
+        title: input.title,
+        rawInput: record,
+        ...(input.content === undefined ? {} : { content: input.content }),
+        ...(input._meta === undefined ? {} : { _meta: input._meta }),
+      })
     : undefined
+  // CS-SEC-02: never trust title or unstructured content fallback to classify permissions.
+  const dialectMcpIdentity: ParsedMcpIdentity | undefined =
+    dialectMcpEvidence === undefined || dialectMcpEvidence.kind === "none"
+      ? undefined
+      : dialectMcpEvidence.kind === "conflict"
+        ? { server: "", conflict: true }
+        : (dialectMcpEvidence.kind === "tool-call" || dialectMcpEvidence.kind === "list-tools") &&
+            dialectMcpEvidence.source !== "title" &&
+            dialectMcpEvidence.source !== "content"
+          ? { server: dialectMcpEvidence.server, tool: dialectMcpEvidence.tool }
+          : undefined
+  const dialectRawServer =
+    dialectMcpEvidence !== undefined &&
+    (dialectMcpEvidence.kind === "tool-call" || dialectMcpEvidence.kind === "list-tools") &&
+    dialectMcpEvidence.source !== "title" &&
+    dialectMcpEvidence.source !== "content"
+      ? dialectMcpEvidence.rawServer
+      : undefined
   const isTrustedMcp = isTrustedMcpRequest({
     hasConflictingRole, isPatchTool, isListTool, isGlobTool, isWebSearchTool,
     toolNameRaw, toolNameLower, record, mcpServerKeys: sp.mcpServer, urlKeys: sp.url,
@@ -350,18 +378,41 @@ export const normalizeForeignPermissionCall = (input: ForeignPermissionCallInput
   const mayResolveMcp = isTrustedMcp || (!isProtectedNative && rawKind !== "fetch" && rawHasMcp) ||
     (mayCarryMcp && structPaths.paths.length === 0 && rawHasMcp && !hasAnyKey(record, sp.path) && !hasAnyKey(record, sp.paths))
   if (mayResolveMcp) {
-    const srvRead = readAlias("mcpServer", sp.mcpServer, { trim: true, ctrl: CTRL_CHARS })
+    const mcpRecord = input.canonicalizeMcpRawInput !== undefined ? input.canonicalizeMcpRawInput(record) : record
+    const srvRead = readStringAlias(mcpRecord, "mcpServer", sp.mcpServer, { trim: true, ctrl: CTRL_CHARS })
     if (!("ok" in srvRead)) return srvRead
-    const toolRead = readAlias("mcpTool", sp.mcpTool, { trim: true, ctrl: CTRL_CHARS })
+    if (srvRead.nonStandard) nonStandardOperand = true
+    const hasDecodedNestedMcpTool =
+      dialectMcpIdentity !== undefined &&
+      dialectMcpIdentity.conflict !== true &&
+      mcpRecord["variant"] === "MCPTool" &&
+      asPlainRecord(mcpRecord["mcpTool"]) !== undefined
+    const mcpToolKeys = hasDecodedNestedMcpTool ? sp.mcpTool.filter((key) => key !== "mcpTool") : sp.mcpTool
+    const toolRead = readStringAlias(mcpRecord, "mcpTool", mcpToolKeys, { trim: true, ctrl: CTRL_CHARS })
     if (!("ok" in toolRead)) return toolRead
+    if (toolRead.nonStandard) nonStandardOperand = true
     const urlCheck = rawHasUrl ? readAlias("url", sp.url, { trim: true, ctrl: CTRL_CHARS }) : { ok: true as const, value: undefined }
     if (!("ok" in urlCheck)) return urlCheck
     if (urlCheck.value !== undefined) {
       const uriErr = validateMcpUriOperand(urlCheck.value)
       if (!uriErr.ok) return refuse(uriErr.reason, uriErr.detail)
     }
+    const canonicalSrvValue =
+      dialectRawServer !== undefined && dialectMcpIdentity !== undefined && srvRead.value === dialectRawServer
+        ? dialectMcpIdentity.server
+        : srvRead.value
+    const canonicalRecord =
+      dialectRawServer !== undefined &&
+      dialectMcpIdentity !== undefined &&
+      (mcpRecord["server"] === dialectRawServer || mcpRecord["Server"] === dialectRawServer)
+        ? {
+            ...mcpRecord,
+            ...(mcpRecord["server"] === dialectRawServer ? { server: dialectMcpIdentity.server } : {}),
+            ...(mcpRecord["Server"] === dialectRawServer ? { Server: dialectMcpIdentity.server } : {}),
+          }
+        : mcpRecord
     const resolvedMcp = resolveMcpCall({
-      toolNameRaw, toolNameLower, record, srvValue: srvRead.value, toolValue: toolRead.value,
+      toolNameRaw, toolNameLower, record: canonicalRecord, srvValue: canonicalSrvValue, toolValue: toolRead.value,
       ...(srvRead.nonStandard ? { srvNonStandard: true } : {}),
       ...(toolRead.nonStandard ? { toolNonStandard: true } : {}),
       ...(input.mcpServerHint === undefined ? {} : { mcpServerHint: input.mcpServerHint }),

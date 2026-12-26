@@ -10,11 +10,9 @@ import {
   type NativePermissionRule,
 } from "../src/core/permission-policy"
 import { prepareProfileEngine } from "../src/engine-launch"
-import type { HarnessProfile } from "../src/harness-profile"
-import { qualificationVerifierFor } from "../src/harnesses/registry"
-import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { claudeAcpProfile } from "../src/harness-profile"
+import { HARNESS_BUNDLES } from "../src/harnesses/registry"
 import type { AcpBinaryProvenance } from "../src/launch-resolution"
 import { nativeToolInput } from "../src/opencode/native-observation-format"
 import {
@@ -342,98 +340,21 @@ const makePackageBin = (opts: {
   return realPathOf(binPath)
 }
 
-describe("ACP-V2-44 & ADR-23C V1: production claude-acp withdraws client-fs while synthetic trusted bundle enforces QualificationReceipt proof", () => {
-  test("production claude-acp carries zero receipts regardless of package/manifest/managed provenance; synthetic trusted bundle requires exact matching executableSha256 and version", () => {
-    expect(claudeAcpProfile.clientFsTakeover).toBeUndefined()
-    expect(qualificationVerifierFor(claudeAcpProfile.id)?.receiptCount).toBe(0)
-    const handlers = {
-      onReadTextFile: async () => ({ content: "ok" }),
-      onWriteTextFile: async () => ({}),
+describe("ACP-V2-44 & ADR-026: active harnesses advertise fs:false with zero client-FS coverage", () => {
+  test("every registered bundle carries zero qualification receipts and prepareProfileEngine advertises fs:false regardless of package provenance", () => {
+    for (const bundle of HARNESS_BUNDLES) {
+      expect(bundle.qualification, bundle.adapter.id).toEqual([])
     }
     const claudeGenuine = makePackageBin({
       pkgName: "@agentclientprotocol/claude-agent-acp",
       binName: "claude-agent-acp",
     })
-    expect(
-      prepareProfileEngine(claudeAcpProfile, claudeGenuine)({
-        cwd: dirname(claudeGenuine),
-        events: handlers,
-        hostPermissionAssertAvailable: true,
-        qualificationVerifier: qualificationVerifierFor(claudeAcpProfile.id),
-      }).clientCapabilities.fs,
-    ).toEqual({ readTextFile: false, writeTextFile: false })
-
-    const genuine = makePackageBin()
-    const cwd = dirname(genuine)
-    const synthProfile: HarnessProfile = {
-      ...claudeAcpProfile,
-      id: "synthetic-fs",
-      provider: "synthetic-fs",
-      launch: {
-        ...claudeAcpProfile.launch,
-        acpVersion: "0.118.1",
-        acpPackage: "@synthetic/fs-acp",
-        defaultCommand: "synthetic-fs-acp",
-        argv: (bin) => [bin],
-      },
-    }
-    const trusted = buildSyntheticTrustedQualification({
-      harnessId: synthProfile.id,
-      dialectId: synthProfile.dialect.id,
-      version: "0.118.1",
-      executableSha256: readArtifactIdentity(genuine).sha256,
-      resolvedBin: genuine,
-      argv: [genuine],
-      cwd,
-      effectiveMode: "default",
-      rules: [],
-      actions: [["read", "deny"], ["edit", "deny"]],
+    const prepared = prepareProfileEngine(claudeAcpProfile, claudeGenuine)({
+      cwd: dirname(claudeGenuine),
+      events: {},
     })
-    expect(
-      prepareProfileEngine(synthProfile, genuine)({
-        cwd,
-        events: handlers,
-        hostPermissionAssertAvailable: true,
-        qualificationVerifier: trusted.verifier,
-        qualificationRoute: trusted.routeContext,
-      }).clientCapabilities.fs,
-    ).toEqual({ readTextFile: true, writeTextFile: true })
-
-    // Spoofed/other executable, old version, wrong binary bytes, or missing verifier all fail closed
-    const otherBin = makeBin("synthetic-fs-acp")
-    expect(
-      prepareProfileEngine(synthProfile, otherBin)({
-        cwd,
-        events: handlers,
-        hostPermissionAssertAvailable: true,
-        qualificationVerifier: trusted.verifier,
-        qualificationRoute: trusted.routeContext,
-      }).clientCapabilities.fs,
-    ).toEqual({ readTextFile: false, writeTextFile: false })
-
-    const oldManifest = makePackageBin({ version: "0.1.0" })
-    expect(
-      prepareProfileEngine(synthProfile, oldManifest)({
-        cwd,
-        events: handlers,
-        hostPermissionAssertAvailable: true,
-        qualificationVerifier: trusted.verifier,
-        qualificationRoute: { ...trusted.routeContext, versionOverride: undefined },
-      }).clientCapabilities.fs,
-    ).toEqual({ readTextFile: false, writeTextFile: false })
-
-    // Static profile.clientFsTakeover metadata without a trusted receipt confers zero coverage
-    const staticOnlyProfile: HarnessProfile = {
-      ...synthProfile,
-      clientFsTakeover: { readTextFile: true, writeTextFile: true, evidence: "untrusted static claim" },
-    }
-    expect(
-      prepareProfileEngine(staticOnlyProfile, genuine)({
-        cwd,
-        events: handlers,
-        hostPermissionAssertAvailable: true,
-      }).clientCapabilities.fs,
-    ).toEqual({ readTextFile: false, writeTextFile: false })
+    expect(prepared.clientCapabilities.fs).toEqual({ readTextFile: false, writeTextFile: false })
+    expect(prepared.foreignCoverage.channels).toEqual([])
   })
 })
 

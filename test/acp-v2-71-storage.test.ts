@@ -9,8 +9,8 @@ import {
   StorageDurabilityUncertainError,
 } from "../src/opencode/runtime/binding-storage"
 import { withStorageKeysLock } from "../src/opencode/runtime/binding-write-queue"
-import { bridgePermission, cancelTurnPermissions } from "../src/opencode/runtime/permission-requests"
-import { fsAssertFor, releaseFsWaiters } from "../src/opencode/runtime/permissions-fs"
+import { cancelTurnPermissions } from "../src/opencode/runtime/permission-asks"
+import { bridgePermission } from "../src/opencode/runtime/permission-requests"
 import { runtimeForDriver } from "../src/opencode/runtime/state"
 import { simulatedNativeIds } from "./support/native-inputs"
 import { rootParentage } from "./support/parentage"
@@ -355,76 +355,16 @@ describe("ACP-V2-71 S2 & S3: Storage queue barrier, uncertain durability, scoped
       return r
     })
 
-    // Hold B's FS permission ask open via a custom permissionBridge waiter.
-    const fsAskEntered = deferred<void>()
-    const fsAskRelease = deferred<{ kind: "decided"; id: string; effect: "allow"; reply: "once"; source: "user" }>()
-    const fsDriver = createNativeDelegationDriver({
-      profile: devinRow.profile,
-      cwd,
-      storage: createGatedStorage(),
-      sessionParentage: rootParentage,
-      roleScope: async () => ({
-        kind: "resolved",
-        agent: "build",
-        rules: [{ action: "read", resource: "*", effect: "ask" }],
-        complete: true,
-      }),
-      permissionBridge: {
-        ask: async () => {
-          fsAskEntered.resolve()
-          return await fsAskRelease.promise
-        },
-      },
-      spawnEngine: async () => { throw new Error("unused") },
-      openSession: createScriptedOpenSession(devinRow),
-    })
-    cleanups.push(() => fsDriver.close())
-    const fsRt = runtimeForDriver(fsDriver)!
-    fsRt.activeForeignTurns.setFor(undefined, foreignID, {
-      nativeSessionID: sessionID,
-      agent: "build",
-      cwd,
-      turnId: "turn_B",
-      signal: bAbort.signal,
-      source: { type: "tool", messageID: "msg_b", id: "turn_B" },
-      settled: Promise.resolve(),
-    })
-    fsRt.activeOwnershipTurns.setFor(undefined, foreignID, {
-      childSessionID: sessionID,
-      turnId: "turn_B",
-      generation: 2,
-      signal: bAbort.signal,
-    })
-
-    let fsSettled = false
-    const fsReadPromise = fsAssertFor(fsRt, "read", undefined, true)({
-      sessionID,
-      agent: "build",
-      action: "read",
-      resources: ["README.md"],
-      metadata: { filepath: `${cwd}/README.md` },
-    }).then(
-      () => { fsSettled = true },
-      () => { fsSettled = true },
-    )
-    await fsAskEntered.promise
-
-    // Now fire A's stale cleanup (generation 1, turnId "turn_A") on the SAME foreignID/sessionID.
+    // Fire A's stale cleanup (generation 1, turnId "turn_A") on the SAME foreignID/sessionID.
     cancelTurnPermissions(rt, foreignID, sessionID, "turn_A", { accountId: undefined, scoped: true, turnGeneration: 1 })
-    releaseFsWaiters(fsRt, sessionID, { foreignSessionID: foreignID, accountId: undefined, scoped: true, turnId: "turn_A", turnGeneration: 1 })
     await Promise.resolve()
 
-    // Neither B's permission ask nor B's FS waiter may be cancelled by A's stale generation/turn cleanup!
+    // B's permission ask must NOT be cancelled by A's stale generation/turn cleanup.
     expect(bAskSettled).toBe(false)
-    expect(fsSettled).toBe(false)
 
-    // Cleaning up B's OWN generation cancels both cleanly.
+    // Cleaning up B's OWN generation cancels cleanly.
     cancelTurnPermissions(rt, foreignID, sessionID, "turn_B", { accountId: undefined, scoped: true, turnGeneration: 2 })
-    releaseFsWaiters(fsRt, sessionID, { foreignSessionID: foreignID, accountId: undefined, scoped: true, turnId: "turn_B", turnGeneration: 2 })
     expect(await bAskPromise).toEqual({ outcome: "cancelled" })
-    fsAskRelease.resolve({ kind: "decided", id: "fs_ask", effect: "allow", reply: "once", source: "user" })
-    await fsReadPromise
-    expect(fsSettled).toBe(true)
   })
 
   test("S3: stalled sent write past admission timeout never consumes served input, calls beginTurn/prompt, or overwrites successor B; timely path still commits once", async () => {

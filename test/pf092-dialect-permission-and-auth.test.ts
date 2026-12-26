@@ -81,7 +81,7 @@ afterEach(async () => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-describe("Candidate 1: Unified dialect permission spellings, extractMcpIdentity, and 3 live bug fixes", () => {
+describe("Candidate 1: Unified dialect permission spellings, extractMcpCall, and 3 live bug fixes", () => {
   test("every built-in dialect and standardDialect exposes stable module-level permissionSpellings including Devin raw_patch and Copilot input", () => {
     for (const dialect of [
       devinDialect,
@@ -93,18 +93,25 @@ describe("Candidate 1: Unified dialect permission spellings, extractMcpIdentity,
     ]) {
       expect(dialect.permissionSpellings, dialect.id).toBeDefined()
       expect(dialect.permissionSpellings, dialect.id).toBe(dialect.permissionSpellings)
+      expect(typeof dialect.extractMcpCall, dialect.id).toBe("function")
     }
     expect(devinDialect.permissionSpellings?.patchText).toContain("raw_patch")
     expect(copilotDialect.permissionSpellings?.patchText).toContain("input")
-    expect(claudeAcpDialect.extractMcpIdentity?.({ name: "mcp__docs__query" })).toEqual({
+    expect(claudeAcpDialect.extractMcpCall?.({ name: "mcp__docs__query" })).toEqual({
+      kind: "tool-call",
       server: "docs",
       tool: "query",
+      routeUri: { kind: "absent" },
+      source: "name",
     })
     expect(
-      cursorDialect.extractMcpIdentity?.({ name: "use_tool", rawInput: { tool: "context7__query-docs" } }),
+      cursorDialect.extractMcpCall?.({ name: "use_tool", rawInput: { tool: "context7__query-docs" } }),
     ).toEqual({
+      kind: "tool-call",
       server: "context7",
       tool: "query-docs",
+      routeUri: { kind: "absent" },
+      source: "wrapper",
     })
   })
 
@@ -364,7 +371,7 @@ describe("Candidate 1: Unified dialect permission spellings, extractMcpIdentity,
       cwd: TEST_CWD,
       env: POSIX_ENV,
       spellings: claudeAcpDialect.permissionSpellings,
-      extractMcpIdentity: claudeAcpDialect.extractMcpIdentity,
+      extractMcpCall: claudeAcpDialect.extractMcpCall,
     })
     expect(mcpFile).toMatchObject({
       kind: "normalized",
@@ -612,7 +619,7 @@ describe("Candidate 1: Unified dialect permission spellings, extractMcpIdentity,
         cwd: TEST_CWD,
         env: POSIX_ENV,
         spellings: cursorDialect.permissionSpellings,
-        extractMcpIdentity: cursorDialect.extractMcpIdentity,
+        extractMcpCall: cursorDialect.extractMcpCall,
       }),
     ).toMatchObject({ kind: "refused", reason: "conflicting-aliases" })
 
@@ -637,7 +644,7 @@ describe("Candidate 1: Unified dialect permission spellings, extractMcpIdentity,
         cwd: TEST_CWD,
         env: POSIX_ENV,
         spellings: claudeAcpDialect.permissionSpellings,
-        extractMcpIdentity: claudeAcpDialect.extractMcpIdentity,
+        extractMcpCall: claudeAcpDialect.extractMcpCall,
       }),
     ).toMatchObject({ kind: "refused", reason: "conflicting-aliases" })
 
@@ -651,7 +658,7 @@ describe("Candidate 1: Unified dialect permission spellings, extractMcpIdentity,
         cwd: TEST_CWD,
         env: POSIX_ENV,
         spellings: claudeAcpDialect.permissionSpellings,
-        extractMcpIdentity: claudeAcpDialect.extractMcpIdentity,
+        extractMcpCall: claudeAcpDialect.extractMcpCall,
       }),
     ).toMatchObject({ kind: "refused" })
 
@@ -665,7 +672,7 @@ describe("Candidate 1: Unified dialect permission spellings, extractMcpIdentity,
         cwd: TEST_CWD,
         env: POSIX_ENV,
         spellings: cursorDialect.permissionSpellings,
-        extractMcpIdentity: cursorDialect.extractMcpIdentity,
+        extractMcpCall: cursorDialect.extractMcpCall,
       }),
     ).toMatchObject({ kind: "normalized", classificationKind: "mcp", action: "github_create_repo" })
   })

@@ -8,7 +8,6 @@ import {
 } from "../src/opencode/host-permission"
 import { resolveHostApiEndpoint } from "../src/opencode/native-host"
 import { createHostCapabilities } from "../src/opencode/host-capabilities"
-import { createNativeFsMediator, type NativeFsAssertInput } from "../src/opencode/native-fs"
 import type { WorkspaceGuardInput } from "../src/opencode/workspace-guard"
 
 type PermissionInput = Parameters<Plugin.Context["permission"]["assert"]>[0]
@@ -243,10 +242,8 @@ test("workspace guard refuses shell effects even on a host with permission.asser
   })
 })
 
-test("wired hostCapabilities.workspaceGuard mediates native-fs symlink escapes while preserving host external_directory and read/edit assertions", async () => {
+test("wired hostCapabilities.workspaceGuard resolves and denies symlink escapes outside workspace", async () => {
   const realpathCalls: string[] = []
-  const writes: string[] = []
-  const asserts: NativeFsAssertInput[] = []
   const capabilities = admitted(recordingPermission(), {
     workspace: {
       cwd: "/workspace",
@@ -261,44 +258,22 @@ test("wired hostCapabilities.workspaceGuard mediates native-fs symlink escapes w
       },
     },
   })
-  let guardResolved = 0
-  const instrumentedGuard = {
-    authorize: capabilities.workspaceGuard.authorize,
-    contains: capabilities.workspaceGuard.contains,
-    resolveCanonicalTarget: async (input: Parameters<typeof capabilities.workspaceGuard.resolveCanonicalTarget>[0]) => {
-      guardResolved += 1
-      return capabilities.workspaceGuard.resolveCanonicalTarget(input)
-    },
-  }
-  const mediator = createNativeFsMediator({
-    workspaceGuard: instrumentedGuard,
-    platform: "darwin",
-    resolveLiveTurn: () => ({ nativeSessionID: "ses_1", agent: "executor", cwd: "/workspace", turnId: 1 }),
-    assertPermission: async (input) => { asserts.push(input) },
-    io: {
-      readFile: async (p) => `read:${p}`,
-      writeFile: async (p, content) => { writes.push(`${p}=${content}`) },
-      realpath: async (p) => {
-        realpathCalls.push(p)
-        return p === "/workspace/link.txt" ? "/outside/secret.txt" : p
-      },
-      lstat: async () => ({ isSymbolicLink: () => false }),
-      readlink: async () => "",
-    },
-  })
 
-  expect(await mediator.onReadTextFile({ sessionId: "foreign", path: "/workspace/link.txt" })).toEqual({
-    content: "read:/outside/secret.txt",
+  const resolved = await capabilities.workspaceGuard.resolveCanonicalTarget({
+    action: "read",
+    absolute: "/workspace/link.txt",
   })
-  await mediator.onWriteTextFile({ sessionId: "foreign", path: "/workspace/link.txt", content: "ok" })
-  expect(guardResolved).toBe(3)
-  expect(writes).toEqual(["/outside/secret.txt=ok"])
-  expect(asserts.map((a) => [a.action, a.resources])).toEqual([
-    ["read", ["link.txt"]],
-    ["external_directory", ["/outside/*"]],
-    ["read", ["/outside/secret.txt"]],
-    ["edit", ["link.txt"]],
-    ["external_directory", ["/outside/*"]],
-    ["edit", ["/outside/secret.txt"]],
-  ])
+  expect(resolved).toBe("/outside/secret.txt")
+  expect(capabilities.workspaceGuard.contains("/workspace", resolved)).toBe(false)
+  expect(await capabilities.workspaceGuard.authorize({
+    sessionId: "foreign",
+    action: "read",
+    resources: ["/workspace/link.txt"],
+  })).toMatchObject({ kind: "deny", attribution: "workspace" })
+  expect(await capabilities.workspaceGuard.authorize({
+    sessionId: "foreign",
+    action: "edit",
+    resources: ["/workspace/link.txt"],
+  })).toMatchObject({ kind: "deny", attribution: "workspace" })
+  expect(realpathCalls).toContain("/workspace/link.txt")
 })

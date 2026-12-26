@@ -55,7 +55,6 @@ export const ANTIGRAVITY_UI_DESCRIPTOR: HarnessUiDescriptor = Object.freeze({
   signInMethodTitle: "Google account (Personal or Enterprise)",
   signInGuidance:
     "Sign in through OpenCode /connect or Steward-local isolated agy OAuth with a Google account (Personal or Enterprise subscription). A Gemini API key uses pay-per-token billing to your key or Google Cloud project.",
-  showFromSourceOption: false,
   fallbackAccountLabel: Object.freeze({
     compact: "Google",
     detailed: "Google account",

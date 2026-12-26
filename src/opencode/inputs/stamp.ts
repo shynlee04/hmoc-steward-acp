@@ -25,6 +25,8 @@ export const consumedStamp = (input: {
   readonly role: ConsumedRoleMarker
   readonly folded?: readonly FoldedInput[] | "invalid"
   readonly history?: readonly HistoryRow[] | "invalid"
+  readonly preserveCodeMode?: boolean
+  readonly erroredToolCallIds?: readonly string[]
 }): ConsumedStamp => ({
   v: 1,
   rows: input.rows,
@@ -37,6 +39,10 @@ export const consumedStamp = (input: {
   role: input.role,
   ...(input.folded === undefined ? {} : { folded: input.folded }),
   ...(input.history === undefined ? {} : { history: input.history }),
+  ...(typeof input.preserveCodeMode === "boolean" ? { preserveCodeMode: input.preserveCodeMode } : {}),
+  ...(input.erroredToolCallIds !== undefined && input.erroredToolCallIds.length > 0
+    ? { erroredToolCallIds: [...input.erroredToolCallIds] }
+    : {}),
 })
 
 export type ConsumedStampRead =
@@ -145,6 +151,18 @@ export const readConsumedStamp = (raw: unknown): ConsumedStampRead => {
       history = projected
     }
   }
+  const preserveCodeMode = record.preserveCodeMode
+  if (preserveCodeMode !== undefined && typeof preserveCodeMode !== "boolean") return { kind: "invalid" }
+  let erroredToolCallIds: readonly string[] | undefined
+  if (record.erroredToolCallIds !== undefined) {
+    if (!isUnknownArray(record.erroredToolCallIds)) return { kind: "invalid" }
+    const ids: string[] = []
+    for (const item of record.erroredToolCallIds) {
+      if (typeof item !== "string" || item.length === 0) return { kind: "invalid" }
+      ids.push(item)
+    }
+    if (ids.length > 0) erroredToolCallIds = ids
+  }
   return {
     kind: "ok",
     stamp: {
@@ -159,6 +177,8 @@ export const readConsumedStamp = (raw: unknown): ConsumedStampRead => {
       role: { agent: role.agent, system: role.system, updates },
       ...(folded === undefined ? {} : { folded }),
       ...(history === undefined ? {} : { history }),
+      ...(typeof preserveCodeMode === "boolean" ? { preserveCodeMode } : {}),
+      ...(erroredToolCallIds === undefined ? {} : { erroredToolCallIds }),
     },
   }
 }

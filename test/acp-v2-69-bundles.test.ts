@@ -11,12 +11,10 @@ import {
   type HarnessPermissionMetadata,
 } from "../src/core/index"
 import * as corePublic from "../src/core/index"
-import { QUALIFICATION_DIGESTS } from "../src/core/qualification-receipt"
 import { selectPermissionMode } from "../src/core/mode-policy"
 import type { ClassRestrictionFlags } from "../src/core/permission-coverage"
 import {
   DECLARED_ACP_VERSIONS,
-  ENFORCEMENT_REVISION_DIGEST,
   HARNESS_ACP_RESOLUTION,
   HARNESS_DIAGNOSTIC_LABELS,
   HARNESS_UI_DESCRIPTORS,
@@ -35,7 +33,6 @@ import {
   canonicalSessionOpenerFor,
   detachedChildWatcherFor,
 } from "../src/harnesses/registry"
-import { createNativeFsMediator } from "../src/opencode/native-fs"
 import type { ForeignSubagentTracker } from "../src/opencode/native-subagent-children"
 import type { ForeignSubagentLifecycleOptions } from "../src/opencode/native-subagent-format"
 import {
@@ -743,26 +740,6 @@ describe("ACP-V2-69 harness bundles SPI and vertical invariants", () => {
           },
         },
       },
-      {
-        label: "variantCommand",
-        input: {
-          ...githubCopilotBundle,
-          detect: {
-            ...githubCopilotBundle.detect,
-            resolution: { ...githubCopilotBundle.detect.resolution, variantCommand: "wrong-variant" },
-          },
-        },
-      },
-      {
-        label: "defaultRuntimeVariant",
-        input: {
-          ...githubCopilotBundle,
-          detect: {
-            ...githubCopilotBundle.detect,
-            resolution: { ...githubCopilotBundle.detect.resolution, defaultRuntimeVariant: "language-server" },
-          },
-        },
-      },
     ]
     for (const item of resolutionMismatches) {
       expect(() => runValidation([item.input]), item.label).toThrow(HarnessContractError)
@@ -810,6 +787,23 @@ describe("ACP-V2-69 harness bundles SPI and vertical invariants", () => {
         },
       ]),
     ).toThrow(HarnessContractError)
+
+    expect(() =>
+      runValidation([
+        {
+          ...devinBundle,
+          profile: { ...devinBundle.profile, defaultTier: "legacy" },
+        },
+      ]),
+    ).toThrow(HarnessContractError)
+
+    const validReg = createHarnessBundleRegistry(HARNESS_BUNDLES)
+    expect(validReg.defaultTierFor("devin")).toBe("tier-1")
+    expect(validReg.defaultTierFor("antigravity")).toBe("tier-1")
+    expect(validReg.defaultTierFor("cursor")).toBe("tier-1")
+    expect(validReg.defaultTierFor("claude-acp")).toBe("compatibility")
+    expect(validReg.defaultTierFor("github-copilot")).toBe("compatibility")
+    expect(validReg.defaultTierFor("unknown")).toBeUndefined()
   })
 
   test("synthetic 6th bundle composes through createHarnessBundleRegistry without core/opencode/delegation edits", () => {
@@ -898,7 +892,6 @@ describe("ACP-V2-69 harness bundles SPI and vertical invariants", () => {
         authMethodOptions: Object.freeze([{ value: "external" as const, label: "Acme CLI" }]),
         signInMethodTitle: "Acme CLI",
         signInGuidance: "Use Acme CLI.",
-        showFromSourceOption: false,
       }),
       detect: Object.freeze({
         harnessId: "acme-sixth",
@@ -931,17 +924,16 @@ describe("ACP-V2-69 harness bundles SPI and vertical invariants", () => {
     expect(extended.managedMigrationRoots).toContain("acme-managed")
   })
 
-  test("public ./core barrel omits createBundleQualificationVerifier and exports ENFORCEMENT_REVISION_DIGEST distinct from enforcementRevision([])", () => {
+  test("public ./core barrel exports validateQualificationReceipt and omits createBundleQualificationVerifier", () => {
     expect("createBundleQualificationVerifier" in corePublic).toBe(false)
     expect(Reflect.get(corePublic, "createBundleQualificationVerifier")).toBeUndefined()
     expect(typeof corePublic.validateQualificationReceipt).toBe("function")
-    expect(ENFORCEMENT_REVISION_DIGEST).toMatch(/^[0-9a-f]{64}$/)
-    expect(ENFORCEMENT_REVISION_DIGEST).not.toBe(QUALIFICATION_DIGESTS.enforcementRevision([]))
+    expect(() => corePublic.validateQualificationReceipt({})).toThrow(HarnessContractError)
   })
 
-  test("production Claude has zero clientFsTakeover coverage while a synthetic mediated FS callback denies forbidden writes with unchanged bytes", async () => {
+  test("production Claude refuses uncovered restricted roles before session/prompt", async () => {
     for (const bundle of HARNESS_BUNDLES) {
-      expect(bundle.profile.clientFsTakeover, bundle.adapter.id).toBeUndefined()
+      expect(bundle.qualification, bundle.adapter.id).toEqual([])
     }
 
     const claudeCwd = makeTempDir("t69-claude-uncovered-")
@@ -993,28 +985,5 @@ describe("ACP-V2-69 harness bundles SPI and vertical invariants", () => {
     expect(text).toContain("refused before any session/prompt")
     expect(text).toContain("no coverage channels declared")
     expect(readLoggedMethods(logPath).filter((m) => m === "session/prompt")).toEqual([])
-
-    const fsCwd = makeTempDir("t69-synth-fs-")
-    const targetPath = join(fsCwd, "secret.env")
-    writeFileSync(targetPath, "ORIGINAL=1\n", "utf8")
-    const fsMediator = createNativeFsMediator({
-      resolveLiveTurn: (foreignSessionId) =>
-        foreignSessionId === "sess_synth"
-          ? { nativeSessionID: "ses_native", agent: "build", cwd: fsCwd, turnId: 1 }
-          : undefined,
-      assertPermission: async (req) => {
-        if (req.action === "edit" && req.resources.some((r) => r.endsWith(".env"))) {
-          throw new Error("denied by policy: secret.env")
-        }
-      },
-    })
-    await expect(
-      fsMediator.onWriteTextFile({
-        sessionId: "sess_synth",
-        path: targetPath,
-        content: "TAMPERED=1\n",
-      }),
-    ).rejects.toThrow("denied by policy: secret.env")
-    expect(readFileSync(targetPath, "utf8")).toBe("ORIGINAL=1\n")
   })
 })

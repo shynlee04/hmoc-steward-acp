@@ -1161,14 +1161,21 @@ describe("validated MCP server and tool fact decoding (Unit 1.5a)", () => {
         kind: "other",
         rawInput: { ServerName: "tavily", ToolName: "tavily_search", Url: " https://opencode.ai/docs " },
       }),
-    ).toEqual({ mcpServer: "tavily", mcpTool: "tavily_search", url: "https://opencode.ai/docs" })
+    ).toEqual({
+      mcpServer: "tavily",
+      mcpTool: "tavily_search",
+      url: "https://opencode.ai/docs",
+    })
 
     expect(
       antigravityDialect.toolFacts?.({
         kind: "other",
         rawInput: { McpServer: "exa-code", McpTool: "web_search_exa" },
       }),
-    ).toEqual({ mcpServer: "exa-code", mcpTool: "web_search_exa" })
+    ).toEqual({
+      mcpServer: "exa-code",
+      mcpTool: "web_search_exa",
+    })
 
     expect(
       antigravityDialect.toolFacts?.({

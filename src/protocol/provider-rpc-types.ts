@@ -10,6 +10,7 @@ export type ProviderAuthKind = "oauth-personal" | "oauth-browser" | "api-key" | 
 export type ProviderBridgeMode = boolean | "same-provider" | "same-provider-auto"
 export type ProviderConfigSource = "declarative" | "project-kv" | "global-kv" | "default"
 export type ProviderBillingMode = "subscription-oauth" | "api-key" | "plan-token" | "cli-session" | "unknown"
+export type ProviderDefaultTier = "tier-1" | "compatibility"
 
 export type ProviderAuthMethodOption = {
   readonly value: string
@@ -20,7 +21,6 @@ export type ProviderConfigSources = {
   readonly enabled: ProviderConfigSource
   readonly binaryPath: ProviderConfigSource
   readonly bridgeMode: ProviderConfigSource
-  readonly runtimeVariant: ProviderConfigSource
 }
 
 export type ProviderEnvEntryView = {
@@ -41,13 +41,6 @@ export type ProviderAccountView = {
   readonly authStatus?: "verified" | "pending-login" | "auth-failed"
 }
 
-export type ProviderUpdateState = {
-  readonly status: "idle" | "checking" | "available" | "updating" | "error"
-  readonly availableVersion?: string
-  readonly lastCheckedAt?: string
-  readonly message?: string
-}
-
 export type ProviderDiscoveryOutcome =
   | "observed"
   | "no-catalog"
@@ -63,16 +56,11 @@ export type ProviderDiscoveryView = {
   readonly detail?: string
 }
 
-export type ProviderRuntimeCapabilities = {
-  readonly canAddHarness: boolean
-  readonly canApplyUpdate: boolean
-  readonly canUpdateFromSource: boolean
-}
-
 export type ProviderSummaryView = {
   readonly harnessId: string
   readonly providerId: string
   readonly displayName: string
+  readonly defaultTier?: ProviderDefaultTier
   readonly version: string | null
   readonly enabled: boolean
   readonly binaryPath: string | null
@@ -88,12 +76,8 @@ export type ProviderSummaryView = {
   readonly authMethodOptions?: readonly ProviderAuthMethodOption[]
   readonly accounts: readonly ProviderAccountView[]
   readonly env: readonly ProviderEnvEntryView[]
-  readonly updateState: ProviderUpdateState
   readonly discovery?: ProviderDiscoveryView
   readonly source?: "builtin" | "registry" | "local"
-  readonly runtimeVariant?: "cli" | "language-server"
-  readonly canApplyUpdate?: boolean
-  readonly canUpdateFromSource?: boolean
 }
 
 export type ProviderPermissionDenyView = {
@@ -110,7 +94,7 @@ export type ProviderPermissionDenyView = {
 export type ProvidersChangedEvent = {
   readonly scope: ProviderScope
   readonly harnessId?: string
-  readonly reason: "settings" | "auth" | "env" | "update" | "added" | "permissions"
+  readonly reason: "settings" | "auth" | "env" | "permissions"
 }
 
 export type ProviderRpcErrorData = {

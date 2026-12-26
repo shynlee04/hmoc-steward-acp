@@ -16,7 +16,7 @@ import { pluginHostDouble } from "./support/plugin-host"
 import { testToken } from "./support/test-tokens"
 
 describe("native harness options", () => {
-  test("declares only executable paths, bridge, and runtimeVariant", () => {
+  test("declares only executable paths and bridge", () => {
     expect(DEFAULT_POLICY_SCOPE.registered).toEqual([
       "devin",
       "antigravity",
@@ -28,18 +28,25 @@ describe("native harness options", () => {
     expect(antigravityProfile.options).toEqual({ bin: "antigravity_bin" })
   })
 
-  test("maps legacy harnesses.claude onto claude-acp with deprecation warning and validates runtimeVariant", () => {
+  test("maps legacy harnesses.claude onto claude-acp with deprecation warning and warns-and-ignores retired runtimeVariant", () => {
     const legacy = parseSetupOptions({ harnesses: { claude: { bin: "/opt/claude-acp", bridge: false } } })
     expect(resolveOptionsBin(legacy, "claude-acp", "claude_bin")).toBe("/opt/claude-acp")
     expect(resolveOptionsBridgeMode(legacy, "claude-acp")).toBe(false)
     expect(legacy.warnings).toContainEqual(expect.stringContaining("harnesses.claude is deprecated"))
 
-    const copilot = parseSetupOptions({
+    const copilotLs = parseSetupOptions({
       harnesses: { "github-copilot": { runtimeVariant: "language-server" } },
     })
-    expect(copilot.harnesses?.["github-copilot"]?.runtimeVariant).toBe("language-server")
-    expect(() => parseSetupOptions({ harnesses: { "github-copilot": { runtimeVariant: "invalid" } } }))
-      .toThrow(/must be "cli" or "language-server"/)
+    expect(copilotLs.harnesses?.["github-copilot"]).toEqual({})
+    expect(Object.hasOwn(copilotLs.harnesses?.["github-copilot"] ?? {}, "runtimeVariant")).toBe(false)
+    expect(copilotLs.warnings).toContainEqual(expect.stringContaining("runtimeVariant"))
+    expect(copilotLs.warnings).toContainEqual(expect.stringContaining("@github/copilot --acp"))
+
+    const copilotCli = parseSetupOptions({
+      harnesses: { "github-copilot": { runtimeVariant: "cli" } },
+    })
+    expect(copilotCli.harnesses?.["github-copilot"]).toEqual({})
+    expect(copilotCli.warnings).toContainEqual(expect.stringContaining("@github/copilot --acp"))
   })
 
   test("resolves nested and flat executable aliases to one value", () => {
@@ -55,22 +62,23 @@ describe("native harness options", () => {
     expect(resolveOptionsBridgeMode(sameAuto, "devin")).toBe("same-provider-auto")
   })
 
-  test("diagnoses unknown harness configuration and accepts the Copilot provider ID", () => {
+  test("diagnoses unknown harness configuration, accepts the Copilot provider ID, and warns-and-ignores runtimeVariant on any harness", () => {
     const setup = parseSetupOptions({
       harnesses: {
-        "github-copilot-acp": { runtimeVariant: "language-server" },
-        devin: { bridg: false },
+        "github-copilot-acp": { bin: "/opt/copilot", runtimeVariant: "language-server" },
+        devin: { bridg: false, runtimeVariant: "cli" },
         "misspelled-harness": { bin: "/unused" },
       },
     })
-    expect(setup.harnesses?.["github-copilot"]?.runtimeVariant).toBe("language-server")
+    expect(setup.harnesses?.["github-copilot"]).toEqual({ bin: "/opt/copilot" })
     expect(setup.harnesses?.["misspelled-harness"]).toBeUndefined()
     expect(setup.warnings).toEqual(expect.arrayContaining([
+      expect.stringContaining("harnesses.github-copilot-acp.runtimeVariant"),
+      expect.stringContaining("@github/copilot --acp"),
+      expect.stringContaining("harnesses.devin.runtimeVariant"),
       expect.stringContaining("harnesses.devin.bridg"),
       expect.stringContaining("harnesses.misspelled-harness"),
     ]))
-    expect(() => parseSetupOptions({ harnesses: { devin: { runtimeVariant: "cli" } } }))
-      .toThrow(/harnesses\.devin\.runtimeVariant.*not supported/)
   })
 
   test("rejects conflicting executable aliases and malformed overlays", () => {

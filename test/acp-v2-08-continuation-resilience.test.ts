@@ -8,7 +8,7 @@ import type { JSONObject, LanguageModelV3CallOptions, LanguageModelV3Message, La
 import plugin from "../index"
 import { Acp, antigravityDialect, devinDialect, scrubSpawnEnv, type AcpEvents, type SessionUpdate } from "../src/acp"
 import { readArtifactIdentity, realPathOf } from "../src/cross-os-platform"
-import { prepareProfileEngine, spawnProfileEngine, type EngineFsTakeoverEvidence } from "../src/engine-launch"
+import { prepareProfileEngine, spawnProfileEngine } from "../src/engine-launch"
 import type { HarnessEngine } from "../src/engine-port"
 import { antigravityProfile } from "../src/harness-antigravity"
 import {
@@ -38,8 +38,6 @@ import { runtimeForDriver } from "../src/opencode/runtime/state"
 import { sentMethods, sentParams } from "./journeys/support"
 import { FAKE_BIN } from "./support/engine"
 import { simulatedNativeIds } from "./support/native-inputs"
-import type { BundleQualificationVerifier, RouteQualificationEnv } from "../src/core/qualification-receipt"
-import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { rootParentage, verifiedChildParentage } from "./support/parentage"
 import { hostStorage, pluginHostDouble, setHostAppVersion } from "./support/plugin-host"
 import { readCapturedEnv, restoreSavedEnv, setEnv, SPAWN_ENV_FIXTURE } from "./support/spawn-env"
@@ -114,10 +112,6 @@ const createProfileDriver = (opts: {
   readonly parentage?: ReturnType<typeof verifiedChildParentage>
   readonly scope?: NativeRoleScope
   readonly permissionBridge?: NativePermissionBridge
-  readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence
-  readonly qualificationVerifier?: BundleQualificationVerifier
-  readonly qualificationEnv?: RouteQualificationEnv
-  readonly assertPermission?: () => Promise<void>
 }): NativeDelegationDriver => {
   const prepareEngine = prepareProfileEngine(opts.profile, opts.bin, { ...process.env, ...opts.env })
   const openSession = canonicalSessionOpenerFor(opts.profile.id, prepareEngine)
@@ -133,10 +127,6 @@ const createProfileDriver = (opts: {
     prepareEngine,
     ...(openSession === undefined ? {} : { openSession }),
     spawnEngine: (input) => prepareEngine(input).spawn(),
-    ...(opts.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: opts.fsTakeoverEvidence }),
-    ...(opts.qualificationVerifier === undefined ? {} : { qualificationVerifier: opts.qualificationVerifier }),
-    ...(opts.qualificationEnv === undefined ? {} : { qualificationEnv: opts.qualificationEnv }),
-    ...(opts.assertPermission === undefined ? {} : { assertPermission: opts.assertPermission }),
     ...(opts.permissionBridge === undefined ? {} : { permissionBridge: opts.permissionBridge }),
     roleScope: async () => roleScope,
     sessionParentage: opts.parentage ?? verifiedChildParentage("ses_parent_08"),
@@ -969,7 +959,7 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
     })
   })
 
-  describe("5. Pinned reconnect preserves Copilot language-server variantArgv and Antigravity --gemini-dir extraArgs", () => {
+  describe("5. Pinned reconnect preserves Copilot CLI packageRunnerArgv and Antigravity --gemini-dir extraArgs", () => {
     const writeArgvLoggingWrapper = (directory: string, filename: string, argvLogPath: string): string => {
       const bin = join(directory, filename)
       const body = [
@@ -993,10 +983,9 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
           return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : []
         })
 
-    test("pinned reconnect preserves Copilot language-server variantArgv across cold restart", async () => {
+    test("pinned reconnect preserves Copilot CLI packageRunnerArgv across cold restart", async () => {
       const dir = scratchDir("acp-v2-08-copilot-variant-")
       const argvLog = join(dir, "npx-argv.ndjson")
-      // Naming the executable `npx` activates packageRunnerArgv's language-server vs cli package distinction!
       const npxBin = writeArgvLoggingWrapper(dir, "npx", argvLog)
       const store = memoryStore()
       const sessionID = "ses_copilot_variant_pin"
@@ -1005,8 +994,8 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
       const makePrepared = (wireLog: string) =>
         prepareProfileEngine(
           githubCopilotProfile,
-          () => ({ optionBin: npxBin, runtimeVariant: "language-server" }),
-          { ...process.env, FAKE_ACP_DIALECT: "github-copilot", FAKE_ACP_VARIANT: "language-server", FAKE_ACP_LOG: wireLog },
+          () => ({ optionBin: npxBin }),
+          { ...process.env, FAKE_ACP_DIALECT: "github-copilot", FAKE_ACP_LOG: wireLog },
         )
 
       const prep1 = makePrepared(join(dir, "wire-1.ndjson"))
@@ -1070,11 +1059,11 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
 
       const argvs = readLoggedArgvs(argvLog)
       expect(argvs).toHaveLength(2)
-      expect(argvs[0]?.some((arg) => arg.includes("@github/copilot-language-server@"))).toBe(true)
-      expect(argvs[1]?.some((arg) => arg.includes("@github/copilot-language-server@"))).toBe(true)
+      expect(argvs[0]?.some((arg) => arg.includes("@github/copilot@"))).toBe(true)
+      expect(argvs[1]?.some((arg) => arg.includes("@github/copilot@"))).toBe(true)
     })
 
-    test("legacy package-less LS pin cold-restarts as LS or refuses by name — never silently as CLI", async () => {
+    test("legacy package-less mismatched pin cold-restart refuses by name — never silently relaunches current CLI package", async () => {
       const dir = scratchDir("acp-v2-08-copilot-legacy-pin-")
       const argvLog = join(dir, "npx-argv.ndjson")
       const npxBin = writeArgvLoggingWrapper(dir, "npx", argvLog)
@@ -1086,11 +1075,11 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
         agent: githubCopilotProfile.internalAgent,
         rules: [{ action: "*", resource: "*", effect: "allow" as const }],
       })
-      const makeDriver = (variant: "cli" | "language-server", wireLog: string) => {
+      const makeDriver = (wireLog: string) => {
         const prep = prepareProfileEngine(
           githubCopilotProfile,
-          () => ({ optionBin: npxBin, runtimeVariant: variant }),
-          { ...process.env, FAKE_ACP_DIALECT: "github-copilot", FAKE_ACP_VARIANT: variant, FAKE_ACP_LOG: wireLog },
+          () => ({ optionBin: npxBin }),
+          { ...process.env, FAKE_ACP_DIALECT: "github-copilot", FAKE_ACP_LOG: wireLog },
         )
         return createNativeDelegationDriver({
           profile: githubCopilotProfile,
@@ -1104,7 +1093,7 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
         })
       }
 
-      const driver1 = makeDriver("language-server", join(dir, "wire-1.ndjson"))
+      const driver1 = makeDriver(join(dir, "wire-1.ndjson"))
       cleanups.push(() => driver1.close())
       const p1 = [userMsg("copilot legacy turn 1")]
       const r1 = await collect(
@@ -1113,7 +1102,7 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
       expect(partErrorText(r1)).toBe("")
       await driver1.close()
 
-      // Strip package identity from the pin (pre-ACP-V2-33 legacy pin shape).
+      // Simulate a pre-ACP-V2-33 package-less pin whose recorded version differs from the current CLI pin.
       const bindingKey = [...store.map.keys()].find((k) => k.includes(sessionID))
       expect(bindingKey).toBeDefined()
       if (bindingKey === undefined) throw new Error("expected persisted binding")
@@ -1124,12 +1113,12 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
       expect(pin).toBeDefined()
       if (pin === undefined) throw new Error("expected harness pin")
       Reflect.deleteProperty(pin, "package")
+      Reflect.set(pin, "version", "0.0.1-legacy")
       Reflect.set(decoded.binding, "harnessPolicy", pin)
       await store.set(bindingKey, decoded.binding)
 
-      // Cold restart under CLI config must never relaunch CLI under the LS pin:
-      // either the LS package is inferred from the pin version, or admission refuses by name.
-      const driver2 = makeDriver("cli", join(dir, "wire-2.ndjson"))
+      // Cold restart must refuse by name rather than silently relaunching CLI under an unproven legacy pin.
+      const driver2 = makeDriver(join(dir, "wire-2.ndjson"))
       cleanups.push(() => driver2.close())
       const p2 = [
         userMsg("copilot legacy turn 1"),
@@ -1140,11 +1129,8 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
         (await driver2.doStream(stamp.call({ prompt: p2, headers: primaryHeaders(sessionID) }, { role: { agent: "build", system: "" } }))).stream,
       )
       const argvs = readLoggedArgvs(argvLog)
-      const secondArgv = argvs[1] ?? []
-      expect(secondArgv.some((arg) => arg.includes("@github/copilot@"))).toBe(false)
-      const inferredLs = secondArgv.some((arg) => arg.includes("@github/copilot-language-server@"))
-      const refusedByName = partErrorText(r2).includes("without package identity")
-      expect(inferredLs || refusedByName).toBe(true)
+      expect(argvs).toHaveLength(1)
+      expect(partErrorText(r2)).toContain("without package identity")
     })
 
     test("pinned reconnect via plugin.setup preserves Antigravity --gemini-dir and --app-data-dir extraArgs", async () => {
@@ -1904,116 +1890,6 @@ describe("ACP-V2-08: Continuation resilience, cold-load reassertion, and v2.4.5 
       if (read2.kind === "ok" && read2.binding.kind === "owned-trajectory") {
         expect(read2.binding.harnessPolicy?.acpBinary.sha256).toBe(hashA)
         expect(read2.binding.harnessPolicy?.acpBinary.realpath).toBe(realPathOf(targetA))
-      }
-    })
-
-    test("refuses same-path binary upgrade on capability regression (restricted route loses fs takeover evidence)", async () => {
-      const dir = scratchDir("acp-v2-08-upgrade-cap-regress-")
-      const bin = join(dir, "agy-cap-bin")
-      const hashV1 = writeUpgradeableBin(bin, "1.5.24")
-      const canonicalBin = realPathOf(bin)
-      const store = memoryStore()
-      const sessionID = "ses_upgrade_cap_regress"
-      const stamp = simulatedNativeIds(antigravityProfile.provider)
-
-      const restrictedScope: NativeRoleScope = {
-        kind: "resolved",
-        agent: "restricted-reader",
-        rules: [
-          { action: "*", resource: "*", effect: "allow" },
-          { action: "read", resource: "*", effect: "deny" },
-        ],
-      }
-      const preparedV1 = prepareProfileEngine(antigravityProfile, bin, { PATH: process.env.PATH ?? "" })({
-        cwd: dir,
-        events: {},
-      })
-      const trustedV1 = buildSyntheticTrustedQualification({
-        harnessId: antigravityProfile.id,
-        dialectId: antigravityProfile.dialect.id,
-        version: "1.5.24",
-        executableSha256: preparedV1.acpBinaryProvenance.identity!.sha256,
-        resolvedBin: preparedV1.acpBinaryProvenance.identity!.realpath,
-        argv: preparedV1.preparedArgv ?? [preparedV1.acpBinaryProvenance.identity!.realpath],
-        cwd: dir,
-        effectiveMode: antigravityProfile.delegatedMode,
-        rules: restrictedScope.kind === "resolved" ? restrictedScope.rules : [],
-        actions: [["read", "deny"], ["edit", "deny"]],
-      })
-
-      const driver1 = createProfileDriver({
-        profile: antigravityProfile,
-        cwd: dir,
-        storage: store,
-        bin,
-        env: {
-          FAKE_ACP_DIALECT: "antigravity",
-          FAKE_ACP_INITIAL_MODE: antigravityProfile.delegatedMode,
-          FAKE_ACP_LOG: join(dir, "wire-1.ndjson"),
-        },
-        scope: restrictedScope,
-        qualificationVerifier: trustedV1.verifier,
-        qualificationEnv: trustedV1.qualificationEnv,
-        assertPermission: async () => {},
-        parentage: verifiedChildParentage("ses_parent_cap"),
-      })
-      const p1 = [userMsg("turn 1 restricted")]
-      const r1 = await collect(
-        (await driver1.doStream(stamp.call({ prompt: p1, headers: primaryHeaders(sessionID, undefined, "ses_parent_cap") }))).stream,
-      )
-      expect(partErrorText(r1)).toBe("")
-      await driver1.close()
-
-      // Seed harnessPolicy pin onto binding (as restricted route may not set harnessOwnedPolicy=true) or verify coverage regression.
-      const bindingKey = `${BINDING_PREFIX}${sessionID}`
-      const rawBefore = store.map.get(bindingKey)
-      if (!isRecord(rawBefore)) throw new Error("expected persisted binding")
-      if (Reflect.get(rawBefore, "harnessPolicy") === undefined) {
-        store.map.set(bindingKey, {
-          ...rawBefore,
-          harnessPolicy: { harness: "antigravity", acpBinary: readArtifactIdentity(canonicalBin) },
-        })
-      }
-
-      // Upgrade binary at same path, while fsTakeoverEvidence stays pinned to stale V1 hash -> capability regression!
-      const hashV2 = writeUpgradeableBin(bin, "1.5.25")
-      expect(hashV2).not.toBe(hashV1)
-
-      const wire2 = join(dir, "wire-2.ndjson")
-      const driver2 = createProfileDriver({
-        profile: antigravityProfile,
-        cwd: dir,
-        storage: store,
-        bin,
-        env: {
-          FAKE_ACP_DIALECT: "antigravity",
-          FAKE_ACP_INITIAL_MODE: antigravityProfile.delegatedMode,
-          FAKE_ACP_LOG: wire2,
-        },
-        scope: restrictedScope,
-        qualificationVerifier: trustedV1.verifier,
-        qualificationEnv: trustedV1.qualificationEnv,
-        assertPermission: async () => {},
-        parentage: verifiedChildParentage("ses_parent_cap"),
-      })
-      const p2 = [
-        userMsg("turn 1 restricted"),
-        { role: "assistant" as const, content: [{ type: "text" as const, text: partText(r1) }] },
-        userMsg("turn 2 capability regressed"),
-      ]
-      const r2 = await collect(
-        (await driver2.doStream(stamp.call({ prompt: p2, headers: primaryHeaders(sessionID, undefined, "ses_parent_cap") }))).stream,
-      )
-      expect(partErrorText(r2)).not.toBe("")
-      const capWire2Methods = existsSync(wire2) ? sentMethods(wire2) : []
-      expect(capWire2Methods).not.toContain("session/load")
-      expect(capWire2Methods).not.toContain("session/prompt")
-
-      const rawAfter = store.map.get(bindingKey)
-      const policyAfter = isRecord(rawAfter) ? Reflect.get(rawAfter, "harnessPolicy") : undefined
-      if (isRecord(policyAfter) && isRecord(policyAfter["acpBinary"])) {
-        expect(policyAfter["acpBinary"]["sha256"]).toBe(hashV1)
-        expect(policyAfter["upgradedFrom"]).toBeUndefined()
       }
     })
 

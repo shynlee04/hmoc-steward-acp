@@ -388,6 +388,33 @@ export const readSessionInboxSynthetics = async (server: UatHostServer, sessionI
       return { text: str(payload, "text") ?? "", description: str(payload, "description") ?? "", metadata: rec(payload?.["metadata"]) }
     })
 
+export const waitForProviderInactive = async (
+  server: UatHostServer, workspaceDir: string, providerID: string, timeoutMs = 20_000,
+): Promise<void> => {
+  const query = locationQuery(workspaceDir)
+  let lastActivation: string | undefined
+  for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; ) {
+    const providerRow = dataRows((await apiJson(server, "GET", `/api/provider?${query}`)).data).find((e) => str(e, "id") === providerID)
+    lastActivation = providerRow === undefined ? "absent" : (str(providerRow, "activation") ?? "unknown")
+    if (providerRow === undefined || str(providerRow, "activation") !== "enabled") return
+    await Bun.sleep(100)
+  }
+  throw new Error(`Timed out waiting for ${providerID} to become inactive; activation=${String(lastActivation)}`)
+}
+
+export const waitForPendingForms = async (
+  server: UatHostServer, sessionID: string, timeoutMs = 15_000,
+): Promise<readonly Record<string, unknown>[]> => {
+  for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; ) {
+    const list = dataRows((await apiJson(server, "GET", `/api/session/${encodeURIComponent(sessionID)}/form`)).data)
+    if (list.length > 0) return list
+    await Bun.sleep(40)
+  }
+  throw new Error(`Timed out waiting for pending form on session ${sessionID}`)
+}
+
+export const encodeBase64Json = (value: unknown): string => Buffer.from(JSON.stringify(value), "utf8").toString("base64")
+
 export const waitForPermissionRequests = async (server: UatHostServer, sessionID: string, timeoutMs = 15_000): Promise<readonly Record<string, unknown>[]> => {
   for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; ) {
     const list = dataRows((await apiJson(server, "GET", `/api/session/${encodeURIComponent(sessionID)}/permission`)).data)
@@ -438,6 +465,27 @@ export const replyAllPendingPermissions = async (server: UatHostServer, sessionI
   }
   if (replied === 0) throw new Error(`No permission requests arrived for session ${sessionID}`)
   return replied
+}
+
+const TIER1_HARNESS_IDS: ReadonlySet<UatHarnessId> = new Set(["antigravity", "cursor", "devin"])
+
+export const provisionTier1Peers = (
+  isolatedRoot: string, logPath: string,
+  opts: { readonly bridgeOverrides?: Partial<Record<UatHarnessId, boolean | "same-provider">>; readonly slowReadyPath?: string; readonly resourceFixturePath?: string; readonly persistState?: boolean } = {},
+): Record<string, { readonly bin: string; readonly bridge: boolean | "same-provider" }> => {
+  const harnesses: Record<string, { readonly bin: string; readonly bridge: boolean | "same-provider" }> = {}
+  for (const row of UAT_PROVIDER_ROWS) {
+    if (!TIER1_HARNESS_IDS.has(row.harnessId)) continue
+    const statePath = opts.persistState === true ? join(isolatedRoot, `peer-state-${row.harnessId}.json`) : undefined
+    const bin = writeUatPeerScript(isolatedRoot, {
+      row, logPath,
+      ...(statePath === undefined ? {} : { statePath }),
+      ...(row.harnessId === "antigravity" && opts.slowReadyPath !== undefined ? { slowReadyPath: opts.slowReadyPath } : {}),
+      ...(row.harnessId === "antigravity" && opts.resourceFixturePath !== undefined ? { resourceFixturePath: opts.resourceFixturePath } : {}),
+    })
+    harnesses[row.harnessId] = { bin, bridge: opts.bridgeOverrides?.[row.harnessId] ?? false }
+  }
+  return harnesses
 }
 
 export const provisionAllPeers = (

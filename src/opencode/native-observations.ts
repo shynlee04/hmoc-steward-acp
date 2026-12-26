@@ -42,10 +42,17 @@ const FOREIGN_TERMINAL_STATUSES: ReadonlySet<AcpJson> = new Set<AcpJson>(["compl
 type ObservationPresentation =
   | { readonly kind: "waiting" | "settled" }
   | { readonly kind: "called" | "held"; readonly name: string }
+  | {
+      readonly kind: "detached"
+      readonly name: string
+      readonly stepSeq: number
+      readonly heldSpawnAck: boolean
+    }
 
 interface Observation {
   readonly rawToolCallId: string
   readonly ownerScope: OwnerScope
+  emittedHostCallId: string | undefined
   data: AcpJsonObject
   blocks: readonly AcpJson[]
   outputBlocks: readonly AcpJson[] | undefined
@@ -57,7 +64,7 @@ interface Observation {
 }
 
 const newObservation = (rawToolCallId: string, ownerScope: OwnerScope): Observation => ({
-  rawToolCallId, ownerScope, data: {}, blocks: [], outputBlocks: undefined, lifecycle: [], lastSignature: undefined, diffs: [],
+  rawToolCallId, ownerScope, emittedHostCallId: undefined, data: {}, blocks: [], outputBlocks: undefined, lifecycle: [], lastSignature: undefined, diffs: [],
   hasCall: false, presentation: { kind: "waiting" },
 })
 
@@ -80,22 +87,42 @@ export const createNativeObservations = (options: ObservationOptions) => {
   const fallbackScope = ownerScopeForRoot("default", options.identity.foreignSessionID)
   let settledCount = 0
   let capacityCount = 0
+  let detachSeq = 0
+  const assignedHostCallIds = new Set<string>()
+  let hostCallCollisionSeq = 0
   const planSignatures = new Map<string, string>()
   let planSeq = 0
   const correlation = (toolCallId: string): AcpJsonObject => ({
     ...options.identity, toolCallId,
   })
-  const hostCallId = (state: Observation): string => {
+  const allocateHostCallId = (state: Observation): string => {
     const escaped = wireEmittedCallId(state.rawToolCallId)
+    const scopeSuffix = createHash("sha256").update(toolKey(state.ownerScope, "")).digest("hex").slice(0, 12)
+    let candidate: string
     if (options.singleOwnerHistory === true || (state.ownerScope.childId === null && state.ownerScope.launchId === "root")) {
-      return escaped
-    }
-    if (state.ownerScope.launchId.startsWith("unresolved:")) {
+      candidate = escaped
+    } else if (state.ownerScope.launchId.startsWith("unresolved:")) {
       const conflict = [...observations.values()].some((other) => other !== state && other.rawToolCallId === state.rawToolCallId)
-      if (!conflict) return escaped
+      candidate = conflict ? `${escaped}::${scopeSuffix}` : escaped
+    } else {
+      candidate = `${escaped}::${scopeSuffix}`
     }
-    const suffix = createHash("sha256").update(toolKey(state.ownerScope, "")).digest("hex").slice(0, 12)
-    return `${escaped}::${suffix}`
+    // SPEC-03: guarantee strictly distinct host call IDs regardless of child-first/root-second arrival order.
+    if (assignedHostCallIds.has(candidate)) {
+      const disambiguated = `${escaped}::${scopeSuffix}`
+      candidate = assignedHostCallIds.has(disambiguated)
+        ? `${disambiguated}::${++hostCallCollisionSeq}`
+        : disambiguated
+    }
+    assignedHostCallIds.add(candidate)
+    return candidate
+  }
+
+  const stableHostCallId = (state: Observation): string => {
+    if (state.emittedHostCallId !== undefined) return state.emittedHostCallId
+    const allocated = allocateHostCallId(state)
+    state.emittedHostCallId = allocated
+    return allocated
   }
 
   const snapshot = (state: Observation, hasDerivedOutput = false): AcpJsonObject => {
@@ -199,14 +226,35 @@ export const createNativeObservations = (options: ObservationOptions) => {
     return false
   }
 
-  const recordCall = (state: Observation, toolCallId: string): ObservationPart => {
+  // SPEC-03: synthetic detached call IDs live inside the reserved `steward:` namespace
+  // escaped by `wireEmittedCallId` so no foreign raw toolCallId can collide with them.
+  const detachedHostCallId = (state: Observation, stepSeq: number): string =>
+    `${RESERVED_CALL_PREFIX}detached:${stepSeq}:${stableHostCallId(state)}`
+
+  const recordCall = (
+    state: Observation,
+    _toolCallId: string,
+    callOptions?: { readonly callIdOverride?: string; readonly keepName?: string; readonly stepDetached?: boolean },
+  ): ObservationPart => {
     const foreignName = typeof state.data.foreignToolName === "string" ? state.data.foreignToolName : undefined
     const facts = factsOf(state, foreignName)
     const promoteDiffObservation = state.diffs.length > 1 || (facts.editHunkCount ?? 0) > 1
     const native = nativeToolInput(foreignName, state.data, facts, options.profile.observation.tool, promoteDiffObservation, options.profile.dialect, state.diffs)
-    state.presentation = { kind: "called", name: native.name }
-    return { type: "tool-call", toolCallId: hostCallId(state), toolName: native.name, input: JSON.stringify(native.input), providerExecuted: true,
-      providerMetadata: { [options.profile.provider]: { [options.profile.observation.metaKey]: snapshot(state) } } }
+    const toolName = callOptions?.keepName ?? native.name
+    if (callOptions?.callIdOverride === undefined) {
+      state.presentation = { kind: "called", name: toolName }
+    }
+    const metaSnap: AcpJsonObject = callOptions?.stepDetached === true
+      ? { ...snapshot(state), stepDetached: true }
+      : snapshot(state)
+    return {
+      type: "tool-call",
+      toolCallId: callOptions?.callIdOverride ?? stableHostCallId(state),
+      toolName,
+      input: JSON.stringify(native.input),
+      providerExecuted: true,
+      providerMetadata: { [options.profile.provider]: { [options.profile.observation.metaKey]: metaSnap } },
+    }
   }
 
   const explicitRawOutputError = (rawOutput: unknown): { readonly failed: true; readonly message?: string } | { readonly failed: false } => {
@@ -236,7 +284,12 @@ export const createNativeObservations = (options: ObservationOptions) => {
     return message === undefined ? { failed: true } : { failed: true, message }
   }
 
-  const recordResult = (state: Observation, toolCallId: string, toolName: string): ObservationResultPart => {
+  const recordResult = (
+    state: Observation,
+    toolCallId: string,
+    toolName: string,
+    callIdOverride?: string,
+  ): ObservationResultPart => {
     const foreignName = typeof state.data.foreignToolName === "string" ? state.data.foreignToolName : undefined
     const facts = factsOf(state, foreignName)
     const rawOutError = state.data.status === "completed" ? explicitRawOutputError(state.data.rawOutput) : { failed: false as const }
@@ -278,7 +331,7 @@ export const createNativeObservations = (options: ObservationOptions) => {
           : undefined
     const base = failureClass === "capacity" ? `${CAPACITY_FAILURE_REMEDY}\n\n${upstream}` : upstream
     const value = reachabilityNote === undefined ? base : `${reachabilityNote}\n\n${base}`
-    const result: ObservationResultPart = { type: "tool-result", toolCallId: hostCallId(state), toolName,
+    const result: ObservationResultPart = { type: "tool-result", toolCallId: callIdOverride ?? stableHostCallId(state), toolName,
       result: { type: failed ? "error" : "text", value },
       isError: failed,
       providerMetadata: { [options.profile.provider]: { [options.profile.observation.metaKey]: { ...snapshot(state, derivedPlan !== undefined), ...(failureClass === undefined ? {} : { failureClass }), ...(reachability === undefined || reachability === "unclassified" ? {} : { reachability }) } } } }
@@ -288,7 +341,13 @@ export const createNativeObservations = (options: ObservationOptions) => {
     return result
   }
 
-  const recordUnsettledResult = (state: Observation, toolCallId: string, toolName: string, reason = "turn-end"): ObservationResultPart => {
+  const recordUnsettledResult = (
+    state: Observation,
+    toolCallId: string,
+    toolName: string,
+    reason = "turn-end",
+    callIdOverride?: string,
+  ): ObservationResultPart => {
     const rawStatus = state.data.status ?? null
     const terminalReason =
       reason === "turn-end" ? "turn_end_without_terminal_update" : `turn_${reason}_without_terminal_update`
@@ -304,7 +363,7 @@ export const createNativeObservations = (options: ObservationOptions) => {
         : `foreign turn ${reason} before a terminal tool_call_update`
     const result: ObservationResultPart = {
       type: "tool-result",
-      toolCallId: hostCallId(state),
+      toolCallId: callIdOverride ?? stableHostCallId(state),
       toolName,
       result: { type: "error", value },
       isError: true,
@@ -334,6 +393,7 @@ export const createNativeObservations = (options: ObservationOptions) => {
     toolCallId: string,
     toolName: string,
     outcome: HeldObservationOutcome,
+    callIdOverride?: string,
   ): ObservationResultPart => {
     const failed = outcome.state === "error" || outcome.state === "cancelled"
     const value = compactHeldSubagentOutput(toolName, outcome)
@@ -345,53 +405,137 @@ export const createNativeObservations = (options: ObservationOptions) => {
     state.presentation = { kind: "settled" }
     settledCount += 1
     return {
-      type: "tool-result", toolCallId: hostCallId(state), toolName,
+      type: "tool-result", toolCallId: callIdOverride ?? stableHostCallId(state), toolName,
       result: { type: failed ? "error" : "text", value }, isError: failed,
       providerMetadata: { [options.profile.provider]: { [options.profile.observation.metaKey]: meta } },
     }
   }
 
-  const observe = (observation: ForeignToolUpdate, holdSpawnAck = false, ownerScope?: OwnerScope): ObservationEffect => {
+  const isEmptySubagentSpawnAck = (state: Observation, toolName: string, holdSpawnAck: boolean): boolean =>
+    holdSpawnAck &&
+    toolName === "subagent" &&
+    state.data.status === "completed" &&
+    state.data.canceled !== true &&
+    state.data.rawOutput === undefined &&
+    (state.outputBlocks?.length ?? 0) === 0
+
+  const observe = (
+    observation: ForeignToolUpdate,
+    holdSpawnAck = false,
+    ownerScope?: OwnerScope,
+    observeOptions?: { readonly deferCall?: boolean; readonly materializeIfMissingCall?: boolean },
+  ): ObservationEffect => {
     const scope = ownerScope ?? fallbackScope
     const key = toolKey(scope, observation.toolCallId)
     const state = observations.get(key) ?? newObservation(observation.toolCallId, scope)
     if (!merge(state, observation)) return { kind: "ignored" }
     observations.set(key, state)
     const parts: ObservationPart[] = []
-    if (state.presentation.kind === "waiting" && state.hasCall) {
+    if (observeOptions?.deferCall === true && state.presentation.kind === "waiting") {
+      return { kind: "accepted", parts }
+    }
+    const canMaterializeCall =
+      state.hasCall || (observeOptions?.materializeIfMissingCall === true && isForeignTerminal(state.data.status))
+    if (state.presentation.kind === "waiting" && canMaterializeCall) {
       const foreignName = typeof state.data.foreignToolName === "string" ? state.data.foreignToolName : undefined
       if (isForeignTerminal(state.data.status) || !shouldDeferCarrier(state, foreignName)) {
         parts.push(recordCall(state, observation.toolCallId))
       }
     }
     if (state.presentation.kind === "called" && isForeignTerminal(state.data.status)) {
-      const isEmptySpawnAck =
-        holdSpawnAck &&
-        state.presentation.name === "subagent" &&
-        state.data.status === "completed" &&
-        state.data.canceled !== true &&
-        state.data.rawOutput === undefined &&
-        (state.outputBlocks?.length ?? 0) === 0
-      if (isEmptySpawnAck) {
+      if (isEmptySubagentSpawnAck(state, state.presentation.name, holdSpawnAck)) {
         state.presentation = { kind: "held", name: state.presentation.name }
       } else {
         parts.push(recordResult(state, observation.toolCallId, state.presentation.name))
+      }
+    } else if (
+      state.presentation.kind === "detached" &&
+      !state.presentation.heldSpawnAck &&
+      isForeignTerminal(state.data.status)
+    ) {
+      if (isEmptySubagentSpawnAck(state, state.presentation.name, holdSpawnAck)) {
+        state.presentation = { ...state.presentation, heldSpawnAck: true }
+      } else {
+        const callId = detachedHostCallId(state, state.presentation.stepSeq)
+        const callPart = recordCall(state, observation.toolCallId, {
+          callIdOverride: callId,
+          keepName: state.presentation.name,
+          stepDetached: true,
+        })
+        parts.push(callPart, recordResult(state, observation.toolCallId, state.presentation.name, callId))
       }
     }
     return { kind: "accepted", parts }
   }
 
-  const settleHeld = (toolCallId: string, outcome?: HeldObservationOutcome): ObservationResultPart | undefined => {
+  // F-02 Rule B: close every open `called`/`held` providerExecuted observation at a
+  // park boundary before `finish: tool-calls` so OpenCode's per-step stream contract
+  // never observes an unmatched `tool-call` on Step S or an orphan `tool-result` on Step S+1.
+  const sealForStepPark = (): readonly ObservationResultPart[] => {
+    const handoffs: ObservationResultPart[] = []
+    for (const state of observations.values()) {
+      if (state.presentation.kind !== "called" && state.presentation.kind !== "held") continue
+      const toolName = state.presentation.name
+      const wasHeld = state.presentation.kind === "held"
+      const stepSeq = ++detachSeq
+      handoffs.push({
+        type: "tool-result",
+        toolCallId: stableHostCallId(state),
+        toolName,
+        result: { type: "text", value: "continued in next step" },
+        isError: false,
+        providerMetadata: {
+          [options.profile.provider]: {
+            [options.profile.observation.metaKey]: {
+              ...snapshot(state, true),
+              stepDetached: true,
+            },
+          },
+        },
+      })
+      state.presentation = {
+        kind: "detached",
+        name: toolName,
+        stepSeq,
+        heldSpawnAck: wasHeld,
+      }
+    }
+    return handoffs
+  }
+
+  const settleHeldParts = (toolCallId: string, outcome?: HeldObservationOutcome): readonly ObservationPart[] => {
     let target: Observation | undefined
     for (const state of observations.values()) {
-      if (state.rawToolCallId !== toolCallId || state.presentation.kind !== "held") continue
-      if (target !== undefined) return undefined
+      const isHeldMatch =
+        state.presentation.kind === "held" ||
+        (state.presentation.kind === "detached" && state.presentation.heldSpawnAck)
+      if (state.rawToolCallId !== toolCallId || !isHeldMatch) continue
+      if (target !== undefined) return []
       target = state
     }
-    if (target === undefined || target.presentation.kind !== "held") return undefined
-    return outcome === undefined
-      ? recordResult(target, toolCallId, target.presentation.name)
-      : recordHeldResult(target, toolCallId, target.presentation.name, outcome)
+    if (target === undefined) return []
+    if (target.presentation.kind === "held") {
+      return [
+        outcome === undefined
+          ? recordResult(target, toolCallId, target.presentation.name)
+          : recordHeldResult(target, toolCallId, target.presentation.name, outcome),
+      ]
+    }
+    if (target.presentation.kind === "detached" && target.presentation.heldSpawnAck) {
+      const callId = detachedHostCallId(target, target.presentation.stepSeq)
+      const toolName = target.presentation.name
+      const callPart = recordCall(target, toolCallId, {
+        callIdOverride: callId,
+        keepName: toolName,
+        stepDetached: true,
+      })
+      const resultPart =
+        outcome === undefined
+          ? recordResult(target, toolCallId, toolName, callId)
+          : recordHeldResult(target, toolCallId, toolName, outcome, callId)
+      return [callPart, resultPart]
+    }
+    return []
   }
 
   const observePlan = (plan: { readonly planId: string; readonly content: string }): ObservationEffect => {
@@ -467,12 +611,52 @@ export const createNativeObservations = (options: ObservationOptions) => {
               ? recordResult(state, rawId, state.presentation.name)
               : recordUnsettledResult(state, rawId, state.presentation.name, reason),
         )
+      } else if (state.presentation.kind === "detached") {
+        const callId = detachedHostCallId(state, state.presentation.stepSeq)
+        const toolName = state.presentation.name
+        const wasHeld = state.presentation.heldSpawnAck
+        flushed.push(
+          recordCall(state, rawId, {
+            callIdOverride: callId,
+            keepName: toolName,
+            stepDetached: true,
+          }),
+        )
+        if (wasHeld) {
+          const outcome = resolveHeld?.(rawId)
+          flushed.push(
+            outcome !== undefined
+              ? recordHeldResult(state, rawId, toolName, outcome, callId)
+              : reason === "turn-end"
+                ? recordResult(state, rawId, toolName, callId)
+                : recordUnsettledResult(state, rawId, toolName, reason, callId),
+          )
+        } else {
+          flushed.push(recordUnsettledResult(state, rawId, toolName, reason, callId))
+        }
       }
     }
     return flushed
   }
 
+  const discardWaiting = (ownerScope: OwnerScope, toolCallId: string): boolean => {
+    const key = toolKey(ownerScope, toolCallId)
+    const state = observations.get(key)
+    if (state === undefined || state.presentation.kind !== "waiting") return false
+    observations.delete(key)
+    return true
+  }
+
   const onlyCapacityFailures = (): boolean => capacityCount > 0 && capacityCount === settledCount
 
-  return { observe, observePlan, observePlanRemoved, settleHeld, flushUnsettled, onlyCapacityFailures }
+  return {
+    observe,
+    observePlan,
+    observePlanRemoved,
+    sealForStepPark,
+    settleHeldParts,
+    discardWaiting,
+    flushUnsettled,
+    onlyCapacityFailures,
+  }
 }

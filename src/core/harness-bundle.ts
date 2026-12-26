@@ -19,12 +19,6 @@ export interface HarnessUiDescriptor {
   readonly authMethodOptions: readonly HarnessAuthMethodOption[]
   readonly signInMethodTitle: string
   readonly signInGuidance: string
-  readonly showFromSourceOption: boolean
-  readonly defaultRuntimeVariant?: "cli" | "language-server"
-  readonly runtimeVariantLabels?: {
-    readonly description: string
-    readonly options: ReadonlyArray<{ readonly value: "cli" | "language-server"; readonly label: string }>
-  }
   readonly fallbackAccountLabel?: {
     readonly compact: string
     readonly detailed: string

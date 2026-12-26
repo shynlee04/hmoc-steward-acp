@@ -34,6 +34,8 @@ import {
 import {
   applyConfiguredPluginEntry,
   createReadlinePrompt,
+  findHarnessOptInConflicts,
+  isCompatibilityHarnessId,
   isInteractiveTerminal,
   runInteractiveConfigure,
 } from "../src/installer-configure.mjs"
@@ -71,14 +73,14 @@ const invokedCmd = (() => {
   return PKG
 })()
 
-const USAGE = `Usage: ${invokedCmd} [--scope global|project] [--project [dir]] [--spec <spec>] [--configure] [--check] [--diagnostics [--json]] [--force] [--version]`
+const USAGE = `Usage: ${invokedCmd} [--scope global|project] [--project [dir]] [--spec <spec>] [--configure [--reset]] [--check] [--diagnostics [--json]] [--force] [--version]`
 const HELP_LINES = [
   USAGE,
   `  --scope project is the same as --project alone (cwd); --project <dir> selects the directory.`,
-  `  --configure launches an interactive guided setup for scope, bridge isolation, deny policy, runtime variants, and binary overrides (requires a TTY).`,
+  `  --configure launches an interactive guided setup for scope, bridge isolation, deny policy, and binary overrides (requires a TTY; add --reset to clear saved optIn/bin overrides).`,
   `  --check prints read-only host/Harness detection and the resolved target config path (does not verify dist/tui.js or sign-in).`,
   `  --diagnostics emits a redacted compatibility report (--json for raw JSON) without modifying config.`,
-  `  The entry is appended after existing plugins (legacy entries upgrade in place); --force applies only when no Harness CLI is detected.`,
+  `  The entry is appended after existing plugins (legacy entries upgrade in place); --force applies only when no active Harness CLI is detected.`,
 ]
 
 const fail = (code, lines) => {
@@ -87,12 +89,13 @@ const fail = (code, lines) => {
 }
 
 const parseArgs = (argv) => {
-  const parsed = { version: false, help: false, configure: false, check: false, diagnostics: false, json: false, force: false, spec: undefined, scope: undefined, project: false, projectDir: undefined }
+  const parsed = { version: false, help: false, configure: false, reset: false, check: false, diagnostics: false, json: false, force: false, spec: undefined, scope: undefined, project: false, projectDir: undefined }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === "--version" || arg === "-v") parsed.version = true
     else if (arg === "--help" || arg === "-h") parsed.help = true
     else if (arg === "--configure") parsed.configure = true
+    else if (arg === "--reset") parsed.reset = true
     else if (arg === "--check") parsed.check = true
     else if (arg === "--diagnostics") parsed.diagnostics = true
     else if (arg === "--json") parsed.json = true
@@ -117,6 +120,7 @@ const parseArgs = (argv) => {
     }
   }
   if (parsed.json && !parsed.diagnostics) fail(3, [`[${PKG}] --json requires --diagnostics.`, USAGE])
+  if (parsed.reset && !parsed.configure) fail(3, [`[${PKG}] --reset requires --configure.`, USAGE])
   if (parsed.configure && (parsed.check || parsed.diagnostics)) {
     fail(3, [`[${PKG}] --configure cannot be combined with --check or --diagnostics.`, USAGE])
   }
@@ -261,7 +265,7 @@ const isFileAt = (candidate) => {
 }
 const resolveScopeConfigPath = (isProject) => {
   const targetDir = isProject
-    ? path.resolve(cli.projectDir !== undefined && cli.projectDir !== "" ? cli.projectDir : ".")
+    ? path.resolve(cli.projectDir !== undefined && cli.projectDir !== "" ? expandHomePath(cli.projectDir, hostCtx) : ".")
     : resolveGlobalOpenCodeConfigDir(hostCtx)
   return resolveInstallerConfigPath(targetDir, isFileAt, isProject, hostCtx.platform)
 }
@@ -416,35 +420,19 @@ const findExistingPluginEntry = (list, isStewardSpec) => {
   })
 }
 
-const inspectScopeConfig = (isProject, strict) => {
-  const loaded = readScopeConfig(isProject, strict)
-  const missingLocalSpecs = []
-  const missingLocalSeen = new Set()
-  const recordMissingLocalSpec = (candidate, detail) => {
-    const key = `${candidate}\u0000${detail}`
-    if (missingLocalSeen.has(key)) return
-    missingLocalSeen.add(key)
-    missingLocalSpecs.push(`${candidate} (${detail})`)
-  }
-  const isStewardSpec = thisPluginEntryFor(loaded.configPath)
-  const isStewardConfigEntry = thisPluginEntryFor(loaded.configPath, recordMissingLocalSpec)
+const extractClaimsFromOptionsList = (optionsList) => {
   const optionClaims = []
-  const runtimeVariantByHarness = {}
-  const runtimeVariantConflicts = []
   const malformedOptionClaims = []
-  for (const e of loaded.entries) {
-    if (typeof e === "string") {
-      if (!e.startsWith("-")) isStewardConfigEntry(e)
-      continue
-    }
-    if (e === null || typeof e !== "object" || Array.isArray(e) || typeof e.package !== "string") continue
-    if (!isStewardConfigEntry(e.package)) continue
-    const options = e.options
+  const optionConflicts = []
+  const compatOptIn = {}
+  const compatBridge = {}
+  for (const options of optionsList) {
     if (options === undefined) continue
     if (options === null || typeof options !== "object" || Array.isArray(options)) {
       malformedOptionClaims.push({ label: "option options", bin: options })
       continue
     }
+    optionConflicts.push(...findHarnessOptInConflicts(options))
     const harnesses = options.harnesses
     if (harnesses !== undefined) {
       if (harnesses === null || typeof harnesses !== "object" || Array.isArray(harnesses)) {
@@ -453,19 +441,16 @@ const inspectScopeConfig = (isProject, strict) => {
         for (const id of RUNTIME_HARNESS_IDS) {
           const keys = new Set([id, ...(HARNESS_ACP_RESOLUTION[id]?.configAliases ?? [])])
           for (const key of keys) {
-            if (typeof key !== "string" || key === "") continue
+            if (typeof key !== "string" || key === "" || !Object.hasOwn(harnesses, key)) continue
             const row = harnesses[key]
             if (row === undefined) continue
             if (row === null || typeof row !== "object" || Array.isArray(row)) {
               addClaim(optionClaims, id, `option harnesses.${key}`, row)
             } else {
               addClaim(optionClaims, id, `option harnesses.${key}.bin`, row.bin)
-              if (row.runtimeVariant === "cli" || row.runtimeVariant === "language-server") {
-                if (runtimeVariantByHarness[id] !== undefined && runtimeVariantByHarness[id] !== row.runtimeVariant) {
-                  if (!runtimeVariantConflicts.includes(id)) runtimeVariantConflicts.push(id)
-                } else {
-                  runtimeVariantByHarness[id] = row.runtimeVariant
-                }
+              if (isCompatibilityHarnessId(id) && typeof row.optIn === "boolean") compatOptIn[id] ??= row.optIn
+              if (typeof row.bridge === "boolean" || row.bridge === "same-provider" || row.bridge === "same-provider-auto") {
+                compatBridge[id] = true
               }
             }
           }
@@ -494,6 +479,32 @@ const inspectScopeConfig = (isProject, strict) => {
       else resolvedClaim[c.harness] ??= resolved
     }
   }
+  return { resolvedClaim, compatOptIn, compatBridge, invalidClaims, optionConflicts }
+}
+
+const inspectScopeConfig = (isProject, strict) => {
+  const loaded = readScopeConfig(isProject, strict)
+  const missingLocalSpecs = []
+  const missingLocalSeen = new Set()
+  const recordMissingLocalSpec = (candidate, detail) => {
+    const key = `${candidate}\u0000${detail}`
+    if (missingLocalSeen.has(key)) return
+    missingLocalSeen.add(key)
+    missingLocalSpecs.push(`${candidate} (${detail})`)
+  }
+  const isStewardSpec = thisPluginEntryFor(loaded.configPath)
+  const isStewardConfigEntry = thisPluginEntryFor(loaded.configPath, recordMissingLocalSpec)
+  const optionsList = []
+  for (const e of loaded.entries) {
+    if (typeof e === "string") {
+      if (!e.startsWith("-")) isStewardConfigEntry(e)
+      continue
+    }
+    if (e === null || typeof e !== "object" || Array.isArray(e) || typeof e.package !== "string") continue
+    if (!isStewardConfigEntry(e.package)) continue
+    optionsList.push(e.options)
+  }
+  const claims = extractClaimsFromOptionsList(optionsList)
   const planned = loaded.configError === undefined
     ? planInstallerPluginEntries(loaded.entries, spec, PLUGIN_ID, { isStewardSpec })
     : undefined
@@ -502,20 +513,17 @@ const inspectScopeConfig = (isProject, strict) => {
     projectScope: isProject,
     isStewardSpec,
     missingLocalSpecs,
-    runtimeVariantByHarness,
-    runtimeVariantConflicts,
-    resolvedClaim,
-    invalidClaims,
+    ...claims,
     planned,
     existingEntry: findExistingPluginEntry(loaded.entries, isStewardSpec),
   }
 }
 
 const failScopeClaimErrors = (state) => {
-  if (state.runtimeVariantConflicts.length > 0) {
+  if (state.optionConflicts.length > 0) {
     fail(2, [
-      ...state.runtimeVariantConflicts.map((id) => `[${PKG}] conflicting runtimeVariant for ${id} in ${state.configPath}: multiple plugin entries disagree; set exactly one of "cli" / "language-server".`),
-      `Resolve the conflicting runtimeVariant entries in ${state.configPath} — --force cannot bypass a runtimeVariant conflict.`,
+      ...state.optionConflicts.map((msg) => `[${PKG}] ${msg}.`),
+      `Fix the conflicting or invalid plugin options (target config: ${state.configPath}) — --force cannot bypass invalid or conflicting options.`,
     ])
   }
   if (state.invalidClaims.length > 0) {
@@ -526,14 +534,14 @@ const failScopeClaimErrors = (state) => {
   }
 }
 
-const failPlanProblem = (state) => {
+const failPlanProblem = (state, options = {}) => {
   if (state.configError !== undefined) {
     fail(3, [
       `[${PKG}] cannot safely edit ${state.configPath} (${state.configError}).`,
       `Fix or edit ${state.configPath} manually, then re-run this installer.`,
     ])
   }
-  failScopeClaimErrors(state)
+  if (!options.ignoreClaims) failScopeClaimErrors(state)
   if (!state.planned.ok) {
     if (state.planned.kind === "multiple-specs") {
       fail(3, [
@@ -558,8 +566,8 @@ const getScopeState = (isProject, strict) => {
   scopeCache.set(isProject, next)
   return next
 }
-let activeState = getScopeState(projectScope, !cli.diagnostics)
-if (!cli.diagnostics) failScopeClaimErrors(activeState)
+let activeState = getScopeState(projectScope, !cli.diagnostics && (!cli.configure || cli.project || cli.scope !== undefined))
+if (!cli.diagnostics && !cli.configure) failScopeClaimErrors(activeState)
 
 // Independent per-Harness detection, mirroring the runtime launch
 // contract the fold's HARNESS_ACP_RESOLUTION declares — explicit claims
@@ -598,60 +606,116 @@ const resolveManagedHarnessBinary = (id) => {
     return undefined
   }
 }
+const missingHintFor = (id) => {
+  const spec = HARNESS_ACP_RESOLUTION[id]
+  const cmdLabel = spec?.defaultCommand ?? (Array.isArray(spec?.commands) ? spec.commands[0] : undefined) ?? id
+  return formatMissingHarnessHint(id, hostCtx.platform, cmdLabel)
+}
+
 // Per-harness acp-binary resolution driven by the fold's declared launch
 // contract — explicit claim (per-harness precedence) → declared PATH commands →
 // declared home fallbacks → managed install fallback. A single harness probe
 // error warns without blocking healthy harnesses.
-const variantCommandFor = (spec, id) => {
-  if (typeof spec?.variantCommand !== "string" || spec.variantCommand === "") return undefined
-  const active = activeState.runtimeVariantByHarness[id] ?? spec.defaultRuntimeVariant ?? "cli"
-  if (active === "language-server") return spec.variantCommand
-  return typeof spec.defaultCommand === "string" && spec.defaultCommand !== "" ? spec.defaultCommand : spec.variantCommand
-}
-const resolvedHarness = {}
-const managedHarness = {}
-for (const id of RUNTIME_HARNESS_IDS) {
-  if (activeState.resolvedClaim[id] !== undefined) { resolvedHarness[id] = activeState.resolvedClaim[id]; continue }
-  const spec = HARNESS_ACP_RESOLUTION[id]
-  if (spec === undefined) continue
-  try {
-    const variantCommand = variantCommandFor(spec, id)
-    const commands =
-      variantCommand !== undefined ? [variantCommand]
-        : Array.isArray(spec.commands) && spec.commands.length > 0 ? spec.commands.filter((cmd) => typeof cmd === "string" && cmd !== "")
+const evaluateTargetDetection = (state, projectedOptions = undefined) => {
+  const effective = projectedOptions === undefined
+    ? {
+        resolvedClaim: state.resolvedClaim,
+        compatOptIn: state.compatOptIn,
+        compatBridge: state.compatBridge,
+        invalidClaims: state.invalidClaims,
+        optionConflicts: state.optionConflicts,
+      }
+    : extractClaimsFromOptionsList(projectedOptions === null ? [] : [projectedOptions])
+  const resolvedHarness = {}
+  const managedHarness = {}
+  for (const id of RUNTIME_HARNESS_IDS) {
+    if (effective.resolvedClaim[id] !== undefined) { resolvedHarness[id] = effective.resolvedClaim[id]; continue }
+    const spec = HARNESS_ACP_RESOLUTION[id]
+    if (spec === undefined) continue
+    try {
+      const commands =
+        Array.isArray(spec.commands) && spec.commands.length > 0 ? spec.commands.filter((cmd) => typeof cmd === "string" && cmd !== "")
           : typeof spec.defaultCommand === "string" && spec.defaultCommand !== "" ? [spec.defaultCommand] : []
-    for (const cmd of commands) {
-      const found = safeOnPath(cmd)
-      if (found !== undefined) { resolvedHarness[id] = found; break }
+      for (const cmd of commands) {
+        const found = safeOnPath(cmd)
+        if (found !== undefined) { resolvedHarness[id] = found; break }
+      }
+      if (resolvedHarness[id] === undefined) {
+        resolvedHarness[id] = expandFallbackCandidates(spec.homeFallback ?? [], hostCtx).find((candidate) => safeIsExeFile(candidate))
+      }
+      if (resolvedHarness[id] === undefined && spec.managedInstall === true) {
+        const managedBin = resolveManagedHarnessBinary(id)
+        resolvedHarness[id] = managedBin
+        managedHarness[id] = managedBin !== undefined
+      }
+    } catch (error) {
+      console.error(`[${PKG}] warn: ${id} detection failed (${error instanceof Error ? error.message : String(error)}).`)
     }
-    if (resolvedHarness[id] === undefined) {
-      const fallbackSpecs = (spec.homeFallback ?? []).filter((entry) => {
-        if (variantCommand === undefined) return true
-        const leaf = (entry.relPath.split(/[\\/]/).pop() ?? "").toLowerCase()
-        const cmdLower = variantCommand.toLowerCase()
-        return leaf === cmdLower || leaf.startsWith(`${cmdLower}.`)
-      })
-      resolvedHarness[id] = expandFallbackCandidates(fallbackSpecs, hostCtx).find((candidate) => safeIsExeFile(candidate))
+  }
+  const isActiveProvider = (id) => {
+    if (!isCompatibilityHarnessId(id)) return true
+    if (effective.compatOptIn[id] === false) return false
+    return (
+      effective.compatOptIn[id] === true ||
+      effective.resolvedClaim[id] !== undefined ||
+      effective.compatBridge[id] === true
+    )
+  }
+  const missingActive = []
+  const missingOptionalCompat = []
+  const ambientOptionalCompat = []
+  let resolvedActiveCount = 0
+  for (const id of RUNTIME_HARNESS_IDS) {
+    const active = isActiveProvider(id)
+    if (resolvedHarness[id] !== undefined) {
+      if (active) resolvedActiveCount++
+      else ambientOptionalCompat.push(id)
+      continue
     }
-    if (resolvedHarness[id] === undefined && spec.managedInstall === true) {
-      const managedBin = resolveManagedHarnessBinary(id)
-      resolvedHarness[id] = managedBin
-      managedHarness[id] = managedBin !== undefined
-    }
-  } catch (error) {
-    console.error(`[${PKG}] warn: ${id} detection failed (${error instanceof Error ? error.message : String(error)}).`)
+    if (active) missingActive.push(missingHintFor(id))
+    else missingOptionalCompat.push(missingHintFor(id))
+  }
+  return {
+    ...effective,
+    resolvedHarness,
+    managedHarness,
+    missingActive,
+    missingOptionalCompat,
+    ambientOptionalCompat,
+    resolvedActiveCount,
   }
 }
-const missing = RUNTIME_HARNESS_IDS.flatMap((id) => {
-  if (resolvedHarness[id] !== undefined) return []
-  const spec = HARNESS_ACP_RESOLUTION[id]
-  const cmdLabel = variantCommandFor(spec, id) ?? spec?.defaultCommand ?? (Array.isArray(spec?.commands) ? spec.commands[0] : undefined) ?? id
-  return [formatMissingHarnessHint(id, hostCtx.platform, cmdLabel)]
-})
+
+const enforceActiveHarnessGate = (configPath, detection) => {
+  if (detection.resolvedActiveCount === 0 && !cli.force) {
+    const ambientNotes = detection.ambientOptionalCompat.map(
+      (id) => `  - optional compatibility harness ${id} detected at ${detection.resolvedHarness[id]} (inactive by default; set harnesses.${id}.optIn: true or install a Tier-1 CLI)`,
+    )
+    fail(2, [
+      `[${PKG}] no usable Harness executable found (target config: ${configPath}):`,
+      ...detection.missingActive.map((m) => `  - ${m}`),
+      ...ambientNotes,
+      `The plugin needs at least one active Harness (Tier-1 CLI or an explicitly opted-in/configured compatibility CLI). Install a CLI or set a bin override, then re-run.`,
+      `Only when zero active Harnesses resolve is explicit deferred wiring allowed: pass --force to wire ${configPath} before installing a Harness CLI.`,
+    ])
+  }
+}
+
+const emitDetectionNotes = (state, detection) => {
+  for (const entry of state.missingLocalSpecs) console.error(`[${PKG}] warn: local plugin path spec ${entry}.`)
+  for (const m of detection.missingActive) console.error(`[${PKG}] warn: no usable ${m}.`)
+  for (const m of detection.missingOptionalCompat) console.error(`[${PKG}] info: optional compatibility harness ${m}.`)
+}
+
+let activeDetection = evaluateTargetDetection(activeState)
 if (cli.diagnostics) {
   const harnesses = await Promise.all(
-    RUNTIME_HARNESS_IDS.map(async (id) => ({ id, ...(await harnessPosture(id, resolvedHarness[id], managedHarness[id] === true)) })),
+    RUNTIME_HARNESS_IDS.map(async (id) => ({ id, ...(await harnessPosture(id, activeDetection.resolvedHarness[id], activeDetection.managedHarness[id] === true)) })),
   )
+  const diagInvalidClaims = [
+    ...activeState.invalidClaims.map((c) => `${c.label}=${String(c.bin)}`),
+    ...activeState.optionConflicts,
+  ]
   console.log(
     formatDiagnosticsCliOutput(
       {
@@ -669,8 +733,7 @@ if (cli.diagnostics) {
         },
         harnesses,
         ...(activeState.configError === undefined ? {} : { configError: activeState.configError }),
-        ...(activeState.invalidClaims.length === 0 ? {} : { invalidClaims: activeState.invalidClaims.map((c) => `${c.label}=${String(c.bin)}`) }),
-        ...(activeState.runtimeVariantConflicts.length === 0 ? {} : { runtimeVariantConflicts: activeState.runtimeVariantConflicts }),
+        ...(diagInvalidClaims.length === 0 ? {} : { invalidClaims: diagInvalidClaims }),
         ...(activeState.missingLocalSpecs.length === 0 ? {} : { missingLocalSpecs: activeState.missingLocalSpecs }),
       },
       { homeDir: resolveHome(hostCtx), env: hostCtx.env, platform: hostCtx.platform, json: cli.json, harnessLabels: HARNESS_DIAGNOSTIC_LABELS },
@@ -678,19 +741,13 @@ if (cli.diagnostics) {
   )
   process.exit(0)
 }
-if (missing.length === RUNTIME_HARNESS_IDS.length && !cli.force) {
-  fail(2, [
-    `[${PKG}] no usable Harness executable found (target config: ${activeState.configPath}):`,
-    ...missing.map((m) => `  - ${m}`),
-    `The plugin needs at least one Harness. Install a CLI or set a bin override, then re-run.`,
-    `Only this missing-all-Harnesses condition allows explicit deferred wiring: pass --force to wire ${activeState.configPath} before installing a Harness CLI.`,
-  ])
+if (!cli.configure) {
+  enforceActiveHarnessGate(activeState.configPath, activeDetection)
+  emitDetectionNotes(activeState, activeDetection)
 }
-for (const entry of activeState.missingLocalSpecs) console.error(`[${PKG}] warn: local plugin path spec ${entry}.`)
-for (const m of missing) console.error(`[${PKG}] warn: no usable ${m}.`)
 
 if (cli.check) {
-  const summary = RUNTIME_HARNESS_IDS.map((id) => `${id} ${resolvedHarness[id] ?? "(missing)"}`).join(" · ")
+  const summary = RUNTIME_HARNESS_IDS.map((id) => `${id} ${activeDetection.resolvedHarness[id] ?? "(missing)"}`).join(" · ")
   console.log(`[${PKG}] ok: opencode v${hostVersionText} · ${summary}`)
   console.log(`[${PKG}] target config: ${activeState.configPath} (scope=${projectScope ? "project" : "global"})`)
   // Detection fold (REQ-SETUP-35/36): the same posture fields the journey
@@ -709,7 +766,7 @@ if (cli.check) {
     console.log(`  desktop: unknown (${desktop.reason})`)
   }
   for (const id of RUNTIME_HARNESS_IDS) {
-    const posture = await harnessPosture(id, resolvedHarness[id], managedHarness[id] === true)
+    const posture = await harnessPosture(id, activeDetection.resolvedHarness[id], activeDetection.managedHarness[id] === true)
     console.log(
       `  harness ${id} acpBinary: resolved=${posture.path ?? "null"} detected=${posture.detected ?? "null"} (${posture.detectedDetail}) declared=${posture.declared ?? "null"} tested=${posture.testedBaseline ?? "null"} verdict=${posture.verdict}${posture.disagreement !== undefined ? ` disagreement=${posture.disagreement.join(",")}` : ""}`,
     )
@@ -723,8 +780,9 @@ const disabledMessage = (targetPath) =>
 let configuredOptions
 if (cli.configure) {
   const scopeFixed = cli.project || cli.scope !== undefined
+  const skipPreEditClaims = cli.reset === true
   if (scopeFixed) {
-    failPlanProblem(activeState)
+    failPlanProblem(activeState, { ignoreClaims: skipPreEditClaims })
     if (activeState.planned.blocked) {
       console.log(disabledMessage(activeState.configPath))
       process.exit(0)
@@ -739,35 +797,49 @@ if (cli.configure) {
       initialProjectScope: projectScope,
       resolveScopeTarget: (isProject) => {
         const state = getScopeState(isProject, false)
-        const hasErr = state.configError !== undefined || state.invalidClaims.length > 0 || state.runtimeVariantConflicts.length > 0 || !state.planned?.ok
-        return { configPath: state.configPath, existingEntry: state.existingEntry, abortReason: hasErr ? "error" : state.planned.blocked ? "blocked" : undefined }
+        const hasErr =
+          state.configError !== undefined ||
+          (!skipPreEditClaims && (state.optionConflicts.length > 0 || state.invalidClaims.length > 0)) ||
+          !state.planned?.ok
+        const detection = hasErr
+          ? undefined
+          : evaluateTargetDetection(state, skipPreEditClaims ? null : undefined)
+        return {
+          configPath: state.configPath,
+          existingEntry: state.existingEntry,
+          ...(detection === undefined ? {} : { detectedHarnesses: detection.resolvedHarness }),
+          abortReason: hasErr ? "error" : state.planned.blocked ? "blocked" : undefined,
+        }
       },
       existingEntry: activeState.existingEntry,
-      detectedHarnesses: resolvedHarness,
+      reset: cli.reset,
+      detectedHarnesses: activeDetection.resolvedHarness,
       resolveExe,
       ask: prompt.ask,
       write: (chunk) => { process.stdout.write(chunk) },
     })
   } finally { prompt.close() }
   if (result.cancelled) {
-    if (result.abortReason === "error" && result.projectScope !== undefined) failPlanProblem(getScopeState(result.projectScope, false))
+    if (result.abortReason === "error" && result.projectScope !== undefined) {
+      failPlanProblem(getScopeState(result.projectScope, false), { ignoreClaims: skipPreEditClaims })
+    }
     if (result.abortReason === "blocked" && result.configPath !== undefined) console.log(disabledMessage(result.configPath))
     process.exit(0)
   }
   activeState = getScopeState(result.projectScope, true)
-  failPlanProblem(activeState)
+  failPlanProblem(activeState, { ignoreClaims: true })
   configuredOptions = result.configuredOptions
-  const cfgHarnesses = configuredOptions?.harnesses !== null && typeof configuredOptions?.harnesses === "object" && !Array.isArray(configuredOptions?.harnesses)
-    ? configuredOptions.harnesses
-    : undefined
-  for (const id of RUNTIME_HARNESS_IDS) {
-    const rv = cfgHarnesses !== undefined && Object.hasOwn(cfgHarnesses, id) ? cfgHarnesses[id]?.runtimeVariant : undefined
-    if (rv === "cli" || rv === "language-server") activeState.runtimeVariantByHarness[id] = rv
-    else delete activeState.runtimeVariantByHarness[id]
-  }
+  activeDetection = evaluateTargetDetection(activeState, configuredOptions)
+  failScopeClaimErrors({
+    ...activeState,
+    invalidClaims: activeDetection.invalidClaims,
+    optionConflicts: activeDetection.optionConflicts,
+  })
+  enforceActiveHarnessGate(activeState.configPath, activeDetection)
+  emitDetectionNotes(activeState, activeDetection)
+} else {
+  failPlanProblem(activeState)
 }
-
-failPlanProblem(activeState)
 const { plans, dropped, covered, blocked } = activeState.planned
 
 const failEditInvariant = () => {
@@ -815,18 +887,9 @@ console.log(`[${PKG}] auth if prompted: ${authSummary}.`)
 const runnerFallbacks = RUNTIME_HARNESS_IDS.flatMap((id) => {
   const spec = HARNESS_ACP_RESOLUTION[id]
   if (!Array.isArray(spec?.fallbackCommands) || !spec.fallbackCommands.includes("npx")) return []
-  const activeVariant = activeState.runtimeVariantByHarness[id] ?? spec.defaultRuntimeVariant
-  const isVariant =
-    activeVariant === "language-server" &&
-    typeof spec.variantInstallPackage === "string" &&
-    spec.variantInstallPackage !== ""
-  const pkg = isVariant ? spec.variantInstallPackage : typeof spec.installPackage === "string" ? spec.installPackage : undefined
+  const pkg = typeof spec.installPackage === "string" ? spec.installPackage : undefined
   if (pkg === undefined) return []
-  const ver = isVariant
-    ? typeof spec.variantInstallVersion === "string" && spec.variantInstallVersion !== ""
-      ? spec.variantInstallVersion
-      : undefined
-    : DECLARED_ACP_VERSIONS[id]
+  const ver = DECLARED_ACP_VERSIONS[id]
   const pinned = ver ? `${pkg}@${ver}` : pkg
   const sub = Array.isArray(spec.acpSubcommand) && spec.acpSubcommand.length > 0 ? ` ${spec.acpSubcommand.join(" ")}` : ""
   return [`${providerLabelFor(id)} (\`npx -y ${pinned}${sub}\`)`]

@@ -32,7 +32,7 @@ export const validateMcpUriOperand = (raw: string): McpUriValidation => {
 }
 
 // Exact OpenCode v2.4.6 MCP tool naming (`packages/core/src/tool/mcp.ts:141-147`).
-const normalizedOpenCodeName = (value: string): string =>
+export const normalizedOpenCodeName = (value: string): string =>
   value.replace(OPEN_CODE_NAME_SANITIZE_RE, "_")
 
 const openCodeMcpActionName = (server: string, tool?: string): string =>

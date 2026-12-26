@@ -12,11 +12,16 @@ import { persistBinding } from "./binding-storage"
 import { verifyServingEngineCoverage, type HarnessPolicyUpgradeReceipt } from "./engine-policy"
 import type { RetryInvocation } from "./engine-retry"
 import { recordSelection, journal } from "./journal"
+import {
+  finalizeSessionParkedHostToolsPreview,
+  refreshSessionMcpBridgeExposure,
+  resolveSessionParkedHostToolsPreview,
+} from "./mcp-bridge-session"
 import { assertBypass, nonExecuteBaselineCandidates, resolveBypassAssertionTarget } from "./mode-settings"
 import { normalizeSteerSelection } from "./session-ownership"
 import { type ProviderRuntime, resolveCatalogDefaultEffort } from "./state"
 import { turnStream } from "./turn-stream"
-import type { LanguageModelV3StreamResult } from "@ai-sdk/provider"
+import type { LanguageModelV3CallOptions, LanguageModelV3StreamResult } from "@ai-sdk/provider"
 
 export const extractStampedInputIds = (
   stampRead: ReturnType<typeof readConsumedStamp> | undefined,
@@ -113,6 +118,10 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
   readonly stampRead?: Extract<ReturnType<typeof readConsumedStamp>, { kind: "ok" }>
   readonly plan?: { readonly replayedInputs?: readonly string[] }
   readonly harnessPolicyUpgrade?: HarnessPolicyUpgradeReceipt
+  readonly flightAbort?: AbortController
+  readonly stepSignal?: AbortSignal
+  readonly toolChoiceNone?: boolean
+  readonly call?: LanguageModelV3CallOptions
 }): Promise<LanguageModelV3StreamResult> => {
   const {
     foreignSessionID, parentage, cursor, sent, signal, scope, scopedCoverage, permissionSelection, explicitModel, requestedModel,
@@ -317,11 +326,24 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
     ...(defaultEffort === undefined ? {} : { defaultEffort }),
     ...(servedInputIds.size === 0 ? {} : { consumedInputIds: servedInputIds }),
   })
+  const flightAbort = input.flightAbort ?? new AbortController()
+  const flightSignal = flightAbort.signal
+  const liveBridge = runtime.mcpBridges.get(hostSessionId)
+  if (liveBridge !== undefined) {
+    if (input.call !== undefined || runtime.options.parkedHostTools !== undefined) {
+      const preview = await resolveSessionParkedHostToolsPreview(runtime, {
+        childSessionID,
+        ...(input.call === undefined ? {} : { call: input.call }),
+      })
+      liveBridge.setParkedTools?.(finalizeSessionParkedHostToolsPreview(runtime, preview))
+    }
+    await refreshSessionMcpBridgeExposure(runtime, liveBridge, childSessionID)
+  }
   runtime.activeOwnershipTurns.setFor(accountId, foreignSessionID, {
     childSessionID,
     turnId,
     ...(input.authority === undefined ? {} : { generation: input.authority.key.generation }),
-    signal,
+    signal: flightSignal,
   })
   runtime.turnFrontierIds.setFor(accountId, `${foreignSessionID}:${effectiveSent.turn}`, frontierInputIds)
   return {
@@ -343,6 +365,9 @@ export const deliverAdmissionTurn = async (runtime: ProviderRuntime, input: {
       effectiveModel,
       retry,
       claim,
+      flightAbort,
+      stepSignal: input.stepSignal ?? signal,
+      ...(input.toolChoiceNone === true ? { toolChoiceNone: true } : {}),
       ...(input.authority === undefined ? {} : { authority: input.authority }),
       ownershipTurnId: turnId,
       ...(servedInputIds.size === 0 ? {} : { servedInputIds }),

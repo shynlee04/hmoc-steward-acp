@@ -83,13 +83,18 @@ export const promptDigest = (prompt: LanguageModelV3Prompt): string =>
 
 // The request's own message projection — role plus joined text per row —
 // for the consumed-stamp alignment check (REQ-NDEL-18). Baseline system rows
-// (`role === "system"`) strip Code Mode to match `stamp.role.system`, while
-// lowered user-role `<system-update>` rows stay raw to match `stamp.system`.
-export const promptProjection = (prompt: LanguageModelV3Prompt): { role: string; text: string }[] =>
-  prompt.map((message) => {
+// (`role === "system"`) obey the single-source `preserveCodeMode` flag from
+// `ConsumedStamp`, while lowered user-role `<system-update>` rows stay raw.
+export const promptProjection = (
+  prompt: LanguageModelV3Prompt,
+  options?: { readonly preserveCodeMode?: boolean },
+): { role: string; text: string }[] => {
+  const preserveCodeMode = options?.preserveCodeMode === true
+  return prompt.map((message) => {
     const raw = joinedText(message.content)
     return {
       role: message.role,
-      text: message.role === "system" ? stripCodeModeInstructions(raw) : raw,
+      text: message.role === "system" && !preserveCodeMode ? stripCodeModeInstructions(raw) : raw,
     }
   })
+}

@@ -173,7 +173,7 @@ const resolveCliLogoutCommand = async (input: {
       return bin === undefined ? undefined : [bin, ...spec.args]
     }
     case "variant-cli": {
-      const defaultCmd = profile.launch.variantCommand?.("cli") ?? profile.launch.defaultCommand ?? profile.id
+      const defaultCmd = profile.launch.defaultCommand ?? profile.id
       const stripFlags = new Set(spec.stripArgvFlags ?? [])
       if (resolvedBin !== undefined) {
         if (matchesCommandBasename(p.basename(resolvedBin), defaultCmd)) {

@@ -574,9 +574,44 @@ const raceWithControls = <T>(
   })
 }
 
+type ChildInterruptOutcome =
+  | { readonly kind: "requested" }
+  | { readonly kind: "unavailable" }
+  | { readonly kind: "failed"; readonly detail: string }
+  | { readonly kind: "timed-out" }
+  | { readonly kind: "aborted" }
+  | { readonly kind: "refresh-timed-out" }
+  | { readonly kind: "refresh-aborted" }
+
+const formatRunningCancelOutput = (
+  child: SubagentActivitySnapshot,
+  outcome: ChildInterruptOutcome | undefined,
+): string => {
+  const progress = formatProgressDetails(child)
+  switch (outcome?.kind) {
+    case "unavailable":
+      return `Cancellation failed for subagent ${child.sessionID}: host session.interrupt is unavailable; child is still running (${progress}).`
+    case "failed":
+      return `Cancellation failed for subagent ${child.sessionID} (${outcome.detail}); child is still running (${progress}).`
+    case "timed-out":
+      return `Cancellation request timed out for subagent ${child.sessionID}; child is still running (${progress}).`
+    case "aborted":
+      return `Cancellation aborted before host interrupt acknowledged for subagent ${child.sessionID}; child is still running (${progress}).`
+    case "refresh-timed-out":
+      return `Final status refresh timed out after interrupting subagent ${child.sessionID}; last known state was running (${progress}).`
+    case "refresh-aborted":
+      return `Cancellation aborted before final status refresh completed for subagent ${child.sessionID}; last known state was running (${progress}).`
+    case "requested":
+    case undefined:
+      return `Cancellation requested for subagent ${child.sessionID}; child is still winding down (${progress}).`
+  }
+}
+
 const summarizeCancelResult = (
   snaps: readonly SubagentActivitySnapshot[],
+  hasInterruptFailure = false,
 ): OpenCodeSubagentCancelResult => {
+  if (hasInterruptFailure) return { status: "error", children: snaps }
   let status: OpenCodeSubagentCancelResult["status"] = "completed"
   for (const child of snaps) {
     if (child.status === "running") {
@@ -597,12 +632,27 @@ export const cancelSubagentsOnHost = async (
   input: OpenCodeSubagentCancelInput,
   signal?: AbortSignal,
 ): Promise<OpenCodeSubagentCancelResult> => {
+  if (signal?.aborted) {
+    throw new Error("Delegation cancel aborted before execution.")
+  }
+  const deadlineAt = Date.now() + CANCEL_SETTLE_WAIT_MS
+  const remainingMs = (): number => Math.max(0, deadlineAt - Date.now())
+
   for (const sessionID of input.sessionIDs) {
-    if (signal?.aborted) {
+    const rowRace = await raceWithControls(
+      readSessionRecordSafe(ctx, sessionID, { allowError: true }),
+      {
+        ...(signal === undefined ? {} : { cancelSignal: signal }),
+        sliceMs: remainingMs(),
+      },
+    )
+    if (rowRace.kind === "cancelled") {
       throw new Error("Delegation cancel aborted before execution.")
     }
-    const row = await readSessionRecordSafe(ctx, sessionID, { allowError: true })
-    const parentID = typeof row?.parentID === "string" ? row.parentID : undefined
+    if (rowRace.kind === "slice-elapsed") {
+      throw new Error(`Delegation cancel timed out verifying lineage for child session "${sessionID}".`)
+    }
+    const parentID = typeof rowRace.value?.parentID === "string" ? rowRace.value.parentID : undefined
     if (parentID !== input.parentSessionID) {
       throw new Error(
         `Delegation refused (continuation-lineage-mismatch): child session "${sessionID}" is not a direct child of session "${input.parentSessionID}".`,
@@ -610,10 +660,20 @@ export const cancelSubagentsOnHost = async (
     }
   }
 
-  if (signal?.aborted) {
+  const initialRace = await raceWithControls(
+    Promise.all(input.sessionIDs.map((id) => inspectSubagentActivity(ctx, id))),
+    {
+      ...(signal === undefined ? {} : { cancelSignal: signal }),
+      sliceMs: remainingMs(),
+    },
+  )
+  if (initialRace.kind === "cancelled") {
     throw new Error("Delegation cancel aborted before execution.")
   }
-  const initial = await Promise.all(input.sessionIDs.map((id) => inspectSubagentActivity(ctx, id)))
+  if (initialRace.kind === "slice-elapsed") {
+    throw new Error("Delegation cancel timed out inspecting child session activity.")
+  }
+  const initial = initialRace.value
   const runningIds = initial.filter((child) => child.status === "running").map((child) => child.sessionID)
   if (runningIds.length === 0) {
     if (signal?.aborted) {
@@ -625,37 +685,119 @@ export const cancelSubagentsOnHost = async (
   if (signal?.aborted) {
     throw new Error("Delegation cancel aborted before execution.")
   }
-  if (typeof ctx.session.interrupt === "function") {
-    await Promise.all(runningIds.map((sessionID) => ctx.session.interrupt({ sessionID }).catch(() => {})))
+  const interruptOutcomes = new Map<string, ChildInterruptOutcome>()
+  if (typeof ctx.session.interrupt !== "function") {
+    for (const sessionID of runningIds) {
+      interruptOutcomes.set(sessionID, { kind: "unavailable" })
+    }
+  } else if (remainingMs() <= 0) {
+    for (const sessionID of runningIds) {
+      interruptOutcomes.set(sessionID, { kind: "timed-out" })
+    }
+  } else {
+    let interruptPhaseClosed = false
+    const interruptAll = Promise.all(
+      runningIds.map(async (sessionID) => {
+        try {
+          await ctx.session.interrupt({ sessionID })
+          if (!interruptPhaseClosed) interruptOutcomes.set(sessionID, { kind: "requested" })
+        } catch (error) {
+          if (!interruptPhaseClosed) {
+            interruptOutcomes.set(sessionID, {
+              kind: "failed",
+              detail: extractErrorDetail(error) ?? "interrupt rejected",
+            })
+          }
+        }
+      }),
+    ).then(() => {})
+    const interruptRace = await raceWithControls(interruptAll, {
+      ...(signal === undefined ? {} : { cancelSignal: signal }),
+      sliceMs: remainingMs(),
+    })
+    interruptPhaseClosed = true
+    const unsettledKind = interruptRace.kind === "cancelled" ? "aborted" : "timed-out"
+    for (const sessionID of runningIds) {
+      if (!interruptOutcomes.has(sessionID)) {
+        interruptOutcomes.set(sessionID, { kind: unsettledKind })
+      }
+    }
   }
-  if (typeof ctx.session.wait === "function" && !signal?.aborted) {
+
+  const waitIds = runningIds.filter((id) => interruptOutcomes.get(id)?.kind === "requested")
+  const waitSliceMs = remainingMs()
+  let waitOutcome: "skipped" | "settled" | "cancelled" | "slice-elapsed" = "skipped"
+  if (waitIds.length > 0 && waitSliceMs > 0 && typeof ctx.session.wait === "function" && !signal?.aborted) {
     const waitAbort = new AbortController()
     try {
       const settleAll = Promise.all(
-        runningIds.map((sessionID) =>
+        waitIds.map((sessionID) =>
           ctx.session.wait({ sessionID }, { signal: waitAbort.signal }).catch(() => {}),
         ),
       ).then(() => {})
-      await raceWithControls(settleAll, {
+      const waitRace = await raceWithControls(settleAll, {
         ...(signal === undefined ? {} : { cancelSignal: signal }),
-        sliceMs: CANCEL_SETTLE_WAIT_MS,
+        sliceMs: waitSliceMs,
       })
+      waitOutcome = waitRace.kind
     } finally {
       waitAbort.abort()
     }
   }
 
-  const refreshed = new Map(
-    await Promise.all(runningIds.map(async (id) => [id, await inspectSubagentActivity(ctx, id)] as const)),
-  )
-  const finalSnapshots = initial.map((child) => {
-    const updated = refreshed.get(child.sessionID) ?? child
-    return updated.status === "running"
-      ? {
-          ...updated,
-          output: `Cancellation requested for subagent ${updated.sessionID}; child is still winding down (${formatProgressDetails(updated)}).`,
+  const refreshed = new Map<string, SubagentActivitySnapshot>()
+  let refreshFailure: "refresh-aborted" | "refresh-timed-out" | undefined
+  const refreshSliceMs = remainingMs()
+  if (signal?.aborted) {
+    refreshFailure = "refresh-aborted"
+  } else if (refreshSliceMs <= 0) {
+    if (waitOutcome !== "slice-elapsed") {
+      refreshFailure = "refresh-timed-out"
+    }
+  } else {
+    let refreshPhaseClosed = false
+    const refreshAll = Promise.all(
+      runningIds.map(async (id) => {
+        const snap = await inspectSubagentActivity(ctx, id)
+        if (!refreshPhaseClosed) {
+          refreshed.set(id, snap)
         }
-      : updated
+      }),
+    ).then(() => {})
+    const refreshRace = await raceWithControls(refreshAll, {
+      ...(signal === undefined ? {} : { cancelSignal: signal }),
+      sliceMs: refreshSliceMs,
+    })
+    refreshPhaseClosed = true
+    if (refreshRace.kind !== "settled") {
+      refreshFailure = refreshRace.kind === "cancelled" ? "refresh-aborted" : "refresh-timed-out"
+    }
+  }
+
+  let hasInterruptFailure = false
+  const finalSnapshots = initial.map((child) => {
+    const refreshedSnap = refreshed.get(child.sessionID)
+    const updated = refreshedSnap ?? child
+    if (updated.status !== "running") return updated
+    const outcome = interruptOutcomes.get(updated.sessionID)
+    if (outcome !== undefined && outcome.kind !== "requested") {
+      hasInterruptFailure = true
+      return {
+        ...updated,
+        output: formatRunningCancelOutput(updated, outcome),
+      }
+    }
+    if (refreshedSnap === undefined && refreshFailure !== undefined) {
+      hasInterruptFailure = true
+      return {
+        ...updated,
+        output: formatRunningCancelOutput(updated, { kind: refreshFailure }),
+      }
+    }
+    return {
+      ...updated,
+      output: formatRunningCancelOutput(updated, outcome),
+    }
   })
-  return summarizeCancelResult(finalSnapshots)
+  return summarizeCancelResult(finalSnapshots, hasInterruptFailure)
 }

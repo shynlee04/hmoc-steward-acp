@@ -6,11 +6,7 @@ import {
   type NativeRestrictionKind, type NativeForeignCoverage, type NativeRoleScope,
   assertNever, decideScopeAdmission, foreignPermissionFloor,
 } from "../../core/permission-policy"
-import { trustedReceiptVersionFor, type RouteQualificationInput } from "../../core/qualification-receipt"
-import {
-  advertisedFsExceedsCoverage, buildRouteQualificationContext, markPinnedArtifactLaunch,
-  mergeIndependentForeignCoverage, resolveLiveEngineFsCoverage, type PreparedEngineLaunch,
-} from "../../engine-launch"
+import { markPinnedArtifactLaunch, type PreparedEngineLaunch } from "../../engine-launch"
 import { packageSpecFromArgv, packageVersionFromSpec, replacePackageSpecInArgv } from "../../launch-resolution"
 import type { HarnessProfile } from "../../harness-profile-types"
 import { ALL_PROTECTED_ANCHORS } from "../../harnesses/registry"
@@ -18,7 +14,7 @@ import type { CanonicalHarnessSession, NativeCreationLaunch, OwnedTrajectoryBind
 import type { EnginePoolSlot } from "./engine-pool"
 import { journal } from "./journal"
 import { hasActiveSlotWork } from "./slot-liveness"
-import { resolveQualificationVerifier, type ProviderRuntime } from "./state"
+import type { ProviderRuntime } from "./state"
 
 export type TrajectoryAdmissionRefusalReason =
   | "busy-account-engine"
@@ -138,61 +134,6 @@ const safeReadArtifactIdentity = (
   }
 }
 
-const freshEvidenceVersion = (runtime: ProviderRuntime, artifact: ArtifactIdentity): string | undefined =>
-  trustedReceiptVersionFor(
-    resolveQualificationVerifier(runtime),
-    runtime.options.profile.id,
-    artifact.sha256,
-    runtime.options.qualificationEnv?.now?.() ?? new Date().toISOString(),
-  )
-
-export interface RuntimeQualificationRouteInputs {
-  readonly effectiveMode: string | undefined
-  readonly orderedRules: readonly (readonly [string, string, "allow" | "deny" | "ask"])[]
-  readonly independentChannels: readonly string[]
-  readonly accountId?: string
-}
-
-export const runtimeRouteInputsFor = (
-  runtime: ProviderRuntime,
-  rules: readonly { readonly action: string; readonly resource: string; readonly effect: "allow" | "deny" | "ask"; readonly provenance?: string }[],
-  effectiveMode: string | undefined,
-  coverageOf: (coverage: NativeForeignCoverage | undefined) => NativeForeignCoverage | undefined,
-  accountId?: string,
-): RuntimeQualificationRouteInputs => ({
-  effectiveMode,
-  orderedRules: rules.filter((r) => r.provenance !== "host-availability").map((r) => [r.action, r.resource, r.effect] as const),
-  independentChannels: [...new Set([
-    ...(coverageOf(undefined)?.channels ?? []).filter((c) => c.id !== "client-fs").map((c) => c.id),
-    ...(runtime.options.foreignCoverage?.channels ?? []).filter((c) => c.id !== "client-fs").map((c) => c.id),
-  ])],
-  ...(accountId === undefined ? {} : { accountId }),
-})
-
-export const buildRuntimeQualificationInput = (
-  runtime: ProviderRuntime,
-  route: RuntimeQualificationRouteInputs | undefined,
-): RouteQualificationInput | undefined => {
-  const env = runtime.options.qualificationEnv
-  if (env === undefined || route === undefined) return undefined
-  return (measured) => buildRouteQualificationContext({
-    harnessId: runtime.options.profile.id,
-    dialectId: runtime.options.profile.dialect.id,
-    platform: runtime.crossOsEnv.platform,
-    arch: runtime.crossOsEnv.arch,
-    authEpoch: runtime.knownAuthEpoch,
-    ...(route.accountId === undefined ? {} : { accountId: route.accountId }),
-    effectiveMode: route.effectiveMode,
-    orderedRules: route.orderedRules,
-    protectedPaths: runtime.permissionFloor.protected,
-    independentChannels: route.independentChannels,
-    env,
-    resolvedBin: measured.resolvedBin,
-    argv: measured.argv,
-    fallbackVariant: runtime.options.profile.accountIsolation?.mountLayout?.classifyBinaryVariant(measured.resolvedBin, runtime.crossOsEnv.platform),
-  })
-}
-
 const checkPreSpawnUpgradeVerdict = (
   runtime: ProviderRuntime,
   pinPath: string,
@@ -273,15 +214,13 @@ export const resolvePinnedArtifactLaunch = (
       }
     }
   }
-  const baseArgv = spec.variantArgv !== undefined
-    ? spec.variantArgv(artifact.realpath, undefined, artifact.path, platform)
-    : spec.argv(artifact.realpath, artifact.path, platform)
-  // The pin's package is authoritative on cold restart so variant-agnostic argv
-  // reconstruction cannot swap runtime variants through the same runner.
+  const baseArgv = spec.argv(artifact.realpath, artifact.path, platform)
+  // The pin's package is authoritative on cold restart so argv reconstruction
+  // cannot swap runner packages through the same executable.
   // A pre-package pin on a runner route may still carry its serving
   // version: keep the reconstructed token only when its pinned package
   // version matches, and refuse by name when identity cannot be proven —
-  // never silently relaunch the default variant under an old pin.
+  // never silently relaunch an unproven package under an old pin.
   const tokenPackage = packageSpecFromArgv(baseArgv)
   let pkg = pin.package
   if (pkg === undefined && tokenPackage !== undefined) {
@@ -306,22 +245,7 @@ export const resolvePinnedArtifactLaunch = (
     artifactChanged ||
     artifact.sha256 !== pin.acpBinary.sha256 ||
     artifactPathIdentity(artifact.realpath, platform) !== artifactPathIdentity(pin.acpBinary.realpath, platform)
-  const acpBinaryVersion = bytesOrRealpathChanged
-    ? freshEvidenceVersion(runtime, artifact)
-    : pin.version
-  if (bytesOrRealpathChanged && acpBinaryVersion !== undefined) {
-    checkPreSpawnUpgradeVerdict(
-      runtime,
-      pin.acpBinary.path,
-      evaluateGovernedArtifactUpgrade({
-        pinned: { ...pin.acpBinary, ...(pin.version === undefined ? {} : { version: pin.version }) },
-        ...(resolvedLinkRealpath === undefined ? {} : { resolvedPathRealpath: resolvedLinkRealpath }),
-        serving: { ...artifact, version: acpBinaryVersion },
-        platform,
-        stage: "pre-spawn",
-      }),
-    )
-  }
+  const acpBinaryVersion = bytesOrRealpathChanged ? undefined : pin.version
   return markPinnedArtifactLaunch<NativeCreationLaunch>({
     kind: "resolved",
     executable: artifact.realpath,
@@ -359,28 +283,17 @@ export const isSlotBusy = (
       : { childSessionID: ignoreAdmittingChildSessionID },
   )
 
-const liveFsCoverageFor = (
-  runtime: ProviderRuntime,
-  session: Pick<CanonicalHarnessSession, "provenance" | "capabilities">,
-  qualificationRoute: RouteQualificationInput | undefined,
-) => {
-  const verifier = resolveQualificationVerifier(runtime)
-  return resolveLiveEngineFsCoverage(
-    runtime.options.profile,
-    {
-      acpBinaryProvenance: session.provenance,
-      launchedArgv: session.capabilities.launchedArgv,
-      initialized: session.capabilities.initialized,
-      clientCapabilities: session.capabilities.clientCapabilities,
-    },
-    {
-      events: runtime.events,
-      hostPermissionAssertAvailable: runtime.fsCapable,
-      ...(verifier === undefined ? {} : { qualificationVerifier: verifier }),
-      ...(qualificationRoute === undefined ? {} : { qualificationRoute }),
-    },
-    runtime.crossOsEnv.platform,
-  )
+const mergePreparedCoverage = (
+  base: NativeForeignCoverage | undefined,
+  prepared: NativeForeignCoverage,
+): NativeForeignCoverage => {
+  const independent = (base?.channels ?? []).filter((channel) => channel.id !== "client-fs")
+  return independent.length === 0
+    ? prepared
+    : {
+        channels: [...independent, ...prepared.channels],
+        ...(prepared.notes === undefined ? {} : { notes: prepared.notes }),
+      }
 }
 
 export const resolveAdmissionCoverage = (
@@ -388,7 +301,6 @@ export const resolveAdmissionCoverage = (
   pinnedLaunch?: NativeCreationLaunch,
   requestedAccountId?: string,
   childSessionID?: string,
-  routeInputs?: RuntimeQualificationRouteInputs,
 ): { readonly preparedLaunch?: PreparedEngineLaunch; readonly effectiveCoverage?: NativeForeignCoverage } => {
   const slot = runtime.enginePool.peekSlot(requestedAccountId)
   const canRecycle = slot === undefined ? true : !isSlotBusy(runtime, slot, childSessionID)
@@ -405,17 +317,18 @@ export const resolveAdmissionCoverage = (
       slot.boundEnvironmentEpoch < runtime.environmentEpoch || pinnedArtifactMismatch) &&
     canRecycle
   const reusableEngine = slot?.session !== undefined && slot.session.alive && !willRecycleEngine ? slot.session : undefined
-  const verifier = resolveQualificationVerifier(runtime)
-  const qualificationRoute = buildRuntimeQualificationInput(runtime, routeInputs)
   if (reusableEngine !== undefined) {
-    if (runtime.options.prepareEngine !== undefined || verifier !== undefined) {
-      const liveFs = liveFsCoverageFor(runtime, reusableEngine, qualificationRoute)
-      if (!advertisedFsExceedsCoverage(reusableEngine.capabilities.clientCapabilities, liveFs) || !canRecycle) {
-        return { effectiveCoverage: mergeIndependentForeignCoverage(runtime.options.foreignCoverage, liveFs) }
+    if (runtime.options.prepareEngine !== undefined) {
+      return {
+        effectiveCoverage: mergePreparedCoverage(runtime.options.foreignCoverage, {
+          channels: [],
+          notes: [
+            `${runtime.options.profile.id}: client capabilities advertise fs:false terminal:false — residual session/request_permission asks are agent-discretion and never a pre-action boundary`,
+          ],
+        }),
       }
-    } else {
-      return { effectiveCoverage: runtime.options.foreignCoverage }
     }
+    return { effectiveCoverage: runtime.options.foreignCoverage }
   }
   if (runtime.options.prepareEngine !== undefined) {
     try {
@@ -425,14 +338,11 @@ export const resolveAdmissionCoverage = (
         clientCapabilities: { plan: true, subagents: true },
         ...(requestedAccountId === undefined ? {} : { accountId: requestedAccountId }),
         ...(pinnedLaunch === undefined ? {} : { launch: pinnedLaunch }),
-        hostPermissionAssertAvailable: runtime.fsCapable,
-        ...(verifier === undefined ? {} : { qualificationVerifier: verifier }),
-        ...(qualificationRoute === undefined ? {} : { qualificationRoute }),
       })
-      return { preparedLaunch, effectiveCoverage: mergeIndependentForeignCoverage(runtime.options.foreignCoverage, preparedLaunch.foreignCoverage) }
+      return { preparedLaunch, effectiveCoverage: mergePreparedCoverage(runtime.options.foreignCoverage, preparedLaunch.foreignCoverage) }
     } catch {
       return {
-        effectiveCoverage: mergeIndependentForeignCoverage(runtime.options.foreignCoverage, {
+        effectiveCoverage: mergePreparedCoverage(runtime.options.foreignCoverage, {
           channels: [],
           notes: [`${runtime.options.profile.id}: client capabilities advertise fs:false terminal:false — executable preflight failed before scope admission`],
         }),
@@ -444,26 +354,27 @@ export const resolveAdmissionCoverage = (
 
 export const verifyServingEngineCoverage = (
   runtime: ProviderRuntime,
-  servingEngine: Pick<CanonicalHarnessSession, "provenance" | "capabilities">,
+  _servingEngine: Pick<CanonicalHarnessSession, "provenance" | "capabilities">,
   childSessionID: string,
   scope: NativeRoleScope,
   frozen: OwnedTrajectoryBinding["scopePolicy"],
   delegatedMode: string,
   coverageOf: (coverage: NativeForeignCoverage | undefined) => NativeForeignCoverage | undefined,
   parentage?: "child" | "root" | "unknown",
-  options?: { readonly effectiveModeOverride?: string | undefined; readonly useOverride?: boolean; readonly accountId?: string },
+  _options?: { readonly effectiveModeOverride?: string | undefined; readonly useOverride?: boolean; readonly accountId?: string },
 ): void => {
-  const verifier = resolveQualificationVerifier(runtime)
-  if (runtime.options.prepareEngine === undefined && verifier === undefined) return
-  const rules = frozen?.posture === "resolved" ? frozen.rules : scope.kind === "resolved" ? scope.rules : []
-  const effectiveMode = options?.useOverride === true ? options.effectiveModeOverride : delegatedMode
-  const qualificationRoute = buildRuntimeQualificationInput(runtime, runtimeRouteInputsFor(runtime, rules, effectiveMode, coverageOf, options?.accountId))
-  const liveFs = liveFsCoverageFor(runtime, servingEngine, qualificationRoute)
+  if (runtime.options.prepareEngine === undefined) return
+  const servingCoverage = mergePreparedCoverage(runtime.options.foreignCoverage, {
+    channels: [],
+    notes: [
+      `${runtime.options.profile.id}: client capabilities advertise fs:false terminal:false — residual session/request_permission asks are agent-discretion and never a pre-action boundary`,
+    ],
+  })
   const servingVerdict = decideScopeAdmission({
     floor: foreignPermissionFloor(runtime.options.cwd, runtime.crossOsEnv.platform, ALL_PROTECTED_ANCHORS),
     scope,
     frozen,
-    coverage: coverageOf(mergeIndependentForeignCoverage(runtime.options.foreignCoverage, liveFs)),
+    coverage: coverageOf(servingCoverage),
     delegatedMode,
     harness: runtime.options.profile.id,
     ...(parentage === undefined ? {} : { parentage }),

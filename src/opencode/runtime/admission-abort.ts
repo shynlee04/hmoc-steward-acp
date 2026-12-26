@@ -8,7 +8,7 @@ import { BINDING_PREFIX, PENDING_SWITCH_PREFIX } from "./binding-format"
 import type { RuntimeServingSession } from "./engine-session"
 import { journal } from "./journal"
 import { errorStream, finishedStream } from "./language-stream"
-import { abortSettleWaitMs, raceBoundedInterruptible, steerSettleDeadlineMs } from "./cancel-deadline"
+import { abortSettleWaitMs, raceBoundedInterruptible, sessionCancelSettleMs, steerSettleDeadlineMs } from "./cancel-deadline"
 import { cancelSessionMcpBridgeInFlight } from "./mcp-bridge-session"
 import type { ProviderRuntime } from "./state"
 
@@ -89,6 +89,7 @@ const hasForeignTurn = (runtime: ProviderRuntime, sessionID: string, liveOnly: b
 const hasInterruptibleSessionState = (runtime: ProviderRuntime, state: RuntimeAbortState, sessionID: string): boolean =>
   runtime.inFlight.has(sessionID) ||
   runtime.settlingTurns.has(sessionID) ||
+  runtime.parkedFlights.isActiveFor(sessionID) ||
   runtime.admissionPreempters.has(sessionID) ||
   state.activeStreamCancels.has(sessionID) ||
   state.abortingSessions.has(sessionID) ||
@@ -173,7 +174,8 @@ export const interruptSession = async (
   state.abortingSessions.add(sessionID)
 
   const work = (async () => {
-    cancelSessionMcpBridgeInFlight(runtime, sessionID, sessionID)
+    runtime.parkedFlights.beginCancel(sessionID, "cancelled", sessionCancelSettleMs())
+    cancelSessionMcpBridgeInFlight(runtime, `${PENDING_SWITCH_PREFIX}${sessionID}`, sessionID)
     const tasks: Promise<unknown>[] = []
     const preempter = runtime.admissionPreempters.get(sessionID)
     if (preempter !== undefined) {
@@ -409,6 +411,7 @@ export const admitInFlightOrDedupe = async (
 export const withSignalAwareServingSession = (
   serving: Awaited<ReturnType<typeof connectAdmissionEngine>>,
   signal: AbortSignal,
+  promptSignal?: AbortSignal,
 ): Awaited<ReturnType<typeof connectAdmissionEngine>> => {
   const base = serving.session
   const session: RuntimeServingSession = {
@@ -425,7 +428,8 @@ export const withSignalAwareServingSession = (
       }
       return base.setConfigOption(hostSessionId, request, next)
     },
-    prompt: (hostSessionId, sessionId, content, promptSignal) => base.prompt(hostSessionId, sessionId, content, promptSignal ?? signal),
+    prompt: (hostSessionId, sessionId, content, callPromptSignal) =>
+      base.prompt(hostSessionId, sessionId, content, callPromptSignal ?? promptSignal ?? signal),
     cancelSession: (hostSessionId, sessionId) => base.cancelSession(hostSessionId, sessionId),
     close: () => base.close(),
   }

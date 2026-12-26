@@ -2028,11 +2028,12 @@ describe("ACP-V2-58 Unit 5: observation fidelity, clean prelude & subagent anti-
     const hugeOutput = `${"Finding line with full analysis details.\n".repeat(6_000)}`
     expect(hugeOutput.length).toBeGreaterThan(200_000)
     const childId = "ses_fsub0123456789abcdef0123"
-    const heldPart = observations.settleHeld("sub_call_big", {
+    const heldParts = observations.settleHeldParts("sub_call_big", {
       state: "completed",
       output: hugeOutput,
       childSessionIDs: [childId],
     })
+    const heldPart = heldParts.find((part) => part.type === "tool-result")
     expect(heldPart).toBeDefined()
     const heldValue = typeof asPlainRecord(heldPart?.result)?.["value"] === "string"
       ? String(asPlainRecord(heldPart?.result)?.["value"])

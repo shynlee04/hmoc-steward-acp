@@ -1,6 +1,6 @@
 import type { NativePermissionRule } from "../../core/permission-policy"
 import { isNonUserPermissionReplyOrigin } from "../host-permission"
-import type { NativeLiveTurn } from "../native-fs"
+import type { NativeLiveTurn } from "../native-live-turn"
 import type { ForeignSubagentChildSessionRegistration } from "../native-subagent-children"
 import type { ChildRouteLifetime, HostPermissionReply } from "../provider-types"
 import {
@@ -10,14 +10,11 @@ import {
   type ChildRouteDetachIdentity,
 } from "./child-route-lifetime"
 import { journal } from "./journal"
-import { settleIdle } from "./lifecycle"
+import { settleRequest } from "./permission-asks"
 import { driverCloseDetail, turnCancelledDetail } from "./permission-outcomes"
-import { settleRequest } from "./permission-requests"
-import { readFreshRoleScope } from "./permissions-fs"
+import { readFreshRoleScope } from "./role-scope"
 import { AccountPartitionedMap, accountKeyOf, foreignAttachmentKey, mapDelete, mapGet, mapSet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
-
-export { resolveVerifiedSubagentScope }
 
 const MAX_SUBAGENT_GRACE_WAITERS = 64
 const DEFAULT_SUBAGENT_GRACE_MS = 1_500
@@ -27,14 +24,6 @@ export interface SubagentPermissionRoute extends ForeignSubagentChildSessionRegi
   readonly subagentSessionId: string
   readonly accountId?: string
   readonly scoped?: boolean
-}
-
-export interface LiveChildFsRoute {
-  readonly foreignSessionId: string
-  readonly parentForeignSessionId: string
-  readonly accountId?: string
-  readonly scoped?: boolean
-  readonly liveTurn: NativeLiveTurn
 }
 
 interface SubagentTargetBase {
@@ -78,7 +67,6 @@ export interface PermissionRouter {
   ) => Promise<{ readonly kind: "ok"; readonly rules: readonly NativePermissionRule[] } | { readonly kind: "unknown"; readonly reason: string }>
   readonly routeLifetimeOf: (subagentSessionId: string, accountId?: string, scoped?: boolean) => ChildRouteLifetime | undefined
   readonly resolveChildFsTurnByForeign: (subagentSessionId: string, accountId?: string, scoped?: boolean) => NativeLiveTurn | undefined
-  readonly resolveChildFsRouteByNative: (nativeSessionId: string) => LiveChildFsRoute | undefined
   readonly hasPending: () => boolean
   readonly disposeAll: () => void
 }
@@ -113,7 +101,7 @@ export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRout
     return () => {
       if (released) return
       released = true
-      if (activeSubagentAsks.delete(token)) settleIdle(runtime)
+      if (activeSubagentAsks.delete(token)) runtime.notifyIdle()
     }
   }
 
@@ -159,7 +147,7 @@ export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRout
     return new Promise<GraceOutcome>((resolve) => {
       let waiter!: GraceWaiter
       const timer = setTimeout(() => {
-        if (removeGraceWaiter(sessionId, waiter)) { resolve({ kind: "timeout" }); settleIdle(runtime) }
+        if (removeGraceWaiter(sessionId, waiter)) { resolve({ kind: "timeout" }); runtime.notifyIdle() }
       }, graceMs)
       waiter = { resolve, timer }
       let set = graceWaiters.get(sessionId)
@@ -182,7 +170,7 @@ export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRout
       cancelPendingForSubagent(route, reason)
       settleGraceFor(graceKey(subId, entryKey, entryKey !== undefined), { kind: "cancelled", reason })
     }
-    settleIdle(runtime)
+    runtime.notifyIdle()
   }
 
   const canWaitForSubagentGrace = (): boolean =>
@@ -222,7 +210,7 @@ export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRout
         mapDelete(runtime.subagentSessionToParent, subagentSessionId, accountId, scoped)
       }
       settleGraceFor(graceKey(subagentSessionId, accountId, scoped), { kind: "cancelled", reason })
-      settleIdle(runtime)
+      runtime.notifyIdle()
     },
 
     abortParentSubagents: (parentForeignSessionId, accountId, scoped = accountId !== undefined) => {
@@ -293,7 +281,7 @@ export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRout
         }
       } finally {
         pendingBootstrapWaits = Math.max(0, pendingBootstrapWaits - 1)
-        settleIdle(runtime)
+        runtime.notifyIdle()
       }
       if (bootstrap.settled === "cancelled" || releaseAsk === undefined) {
         return { kind: "cancelled", reason: bootstrap.settled === "cancelled" ? bootstrap.reason : "driver-close" }
@@ -382,25 +370,6 @@ export const createPermissionRouter = (runtime: ProviderRuntime): PermissionRout
       return route === undefined ? undefined : liveFsTurnForRoute(route)
     },
 
-    resolveChildFsRouteByNative: (nativeSessionId) => {
-      if (disposed || runtime.closeStarted || runtime.deletedSessions.has(nativeSessionId)) return undefined
-      for (const [, , route] of routes.scopedEntries()) {
-        if (route.abortController.signal.aborted) continue
-        const liveTurn = liveFsTurnForRoute(route)
-        if (liveTurn === undefined) continue
-        if (route.childSessionID === nativeSessionId || liveTurn.nativeSessionID === nativeSessionId) {
-          return {
-            foreignSessionId: route.subagentSessionId,
-            parentForeignSessionId: route.parentForeignSessionId,
-            ...(route.accountId === undefined ? {} : { accountId: route.accountId }),
-            ...(route.scoped ? { scoped: true } : {}),
-            liveTurn,
-          }
-        }
-      }
-      return undefined
-    },
-
     hasPending: () => totalGraceWaiters > 0 || pendingBootstrapWaits > 0 || activeSubagentAsks.size > 0,
 
     disposeAll: () => {
@@ -428,14 +397,6 @@ export const handleHostPermissionReply = (runtime: ProviderRuntime, reply: HostP
   const nonUserOrigin = isNonUserPermissionReplyOrigin(reply.origin)
   const replyKind = reply.reply === "always" && nonUserOrigin ? "once" : reply.reply
   const source: "user" | "policy" = nonUserOrigin ? "policy" : "user"
-  const fsWaiter = runtime.fsGateWaiters.get(reply.requestID)
-  if (fsWaiter !== undefined) {
-    if (reply.sessionID !== undefined && reply.sessionID !== fsWaiter.sessionID) return
-    journal(runtime, { event: "replied", requestID: reply.requestID, reply: replyKind })
-    runtime.fsGateWaiters.delete(reply.requestID)
-    fsWaiter.resolve({ reply: replyKind, source })
-    return
-  }
   const key = runtime.pendingByGate.get(reply.requestID)
   const pending = key === undefined ? undefined : runtime.pendingByRequest.get(key)
   if (pending === undefined) return

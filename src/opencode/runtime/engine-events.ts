@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto"
 import type { AcpToolOwnerResolution, SessionUpdate } from "../../acp-types"
 import { standardDialect } from "../../wire-dialect-core"
 import { FOREIGN_ASK_TOKEN_META } from "../foreign-permission"
-import { createNativeFsMediator, defaultFsIo, type NativeLiveTurn } from "../native-fs"
+import type { NativeLiveTurn } from "../native-live-turn"
 import { decideProtectedAnchor, foreignEffectVerdict, type NativePermissionRule } from "../../core/permission-policy"
-import { createToolBridge, guardHarnessHost, HostCallbackRefused } from "../../core/tool-bridge"
+import { createToolBridge } from "../../core/tool-bridge"
 import { bundleFor } from "../../harnesses/registry"
 import { translateV1SessionUpdate } from "../../protocol/v1-translator"
 import type { NativeDelegationEvents } from "../provider-types"
@@ -23,20 +23,8 @@ import {
 } from "./session-events"
 import { releaseHostCard } from "./permission-outcomes"
 import { bridgePermission } from "./permission-requests"
-import { resolveFsLiveTurn, fsAssertFor } from "./permissions-fs"
 import { accountKeyOf, mapGet, mapHas, mapSet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
-
-const tagRpcRefusal = (error: unknown): never => {
-  if (error instanceof HostCallbackRefused) throw Object.assign(error, { code: -32000 })
-  throw error
-}
-
-const childFsRefusal = (sessionId: string): Error =>
-  Object.assign(
-    new Error(`native fs mediation refused: foreign session "${sessionId}" has no active bound native turn`),
-    { code: -32602 },
-  )
 
 const subagentRouteOwner = (
   runtime: ProviderRuntime,
@@ -64,58 +52,6 @@ export const buildEngineEvents = (
   const accountId = scope[0]
   const poolAccountKey = scoped ? accountKeyOf(accountId) : undefined
   const sessionEventAdapter = runtime.options.sessionEventAdapter ?? bundleFor(runtime.options.profile.id)?.sessionEventAdapter
-  const workspaceOpt = runtime.options.workspaceGuard === undefined ? {} : { workspaceGuard: runtime.options.workspaceGuard }
-  const guardIo = runtime.options.workspaceGuard?.io
-  const fsIoOpt = guardIo === undefined ? {} : { io: { ...defaultFsIo, ...guardIo } }
-  const readFs = runtime.fsCapable
-    ? createNativeFsMediator({
-        resolveLiveTurn: (id) => resolveFsLiveTurn(runtime, id, accountId, scoped),
-        assertPermission: fsAssertFor(runtime, "read", accountId, scoped),
-        ...workspaceOpt,
-        ...fsIoOpt,
-      })
-    : undefined
-  const writeFs = runtime.fsCapable
-    ? createNativeFsMediator({
-        resolveLiveTurn: (id) => resolveFsLiveTurn(runtime, id, accountId, scoped),
-        assertPermission: fsAssertFor(runtime, "write", accountId, scoped),
-        ...workspaceOpt,
-        ...fsIoOpt,
-      })
-    : undefined
-  const guardedFs = readFs !== undefined && writeFs !== undefined
-    ? guardHarnessHost(
-        {
-          readTextFile: (request) => readFs.onReadTextFile(request),
-          writeTextFile: async (request) => {
-            await writeFs.onWriteTextFile(request)
-          },
-        },
-        {
-          authorize: async ({ sessionId, resources }) => {
-            if (resources.length === 0) {
-              return { kind: "deny", reason: "native fs mediation refused: empty resource list", attribution: "host-policy" }
-            }
-            const live = resolveFsLiveTurn(runtime, sessionId, accountId, scoped)
-            if (live === undefined || live.nativeSessionID.trim() === "" || live.cwd.trim() === "") {
-              return {
-                kind: "deny",
-                reason: `native fs mediation refused: foreign session "${sessionId}" has no active bound native turn`,
-                attribution: "host-policy",
-              }
-            }
-            if (live.signal?.aborted) {
-              return {
-                kind: "deny",
-                reason: `native fs mediation refused: native turn for "${sessionId}" was aborted`,
-                attribution: "host-policy",
-              }
-            }
-            return { kind: "allow" }
-          },
-        },
-      )
-    : undefined
 
   return {
     resolveToolOwner: (input) => {
@@ -450,35 +386,6 @@ export const buildEngineEvents = (
               ...(request.requestedSchema === undefined ? {} : { requestedSchema: request.requestedSchema }),
               ...(signal === undefined ? {} : { signal }),
             })
-          },
-        }),
-    ...(guardedFs === undefined
-      ? {}
-      : {
-          onReadTextFile: (request) => {
-            const subRoute = mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)
-            if (subRoute !== undefined && resolveChildRouteLiveTurn(runtime, request.sessionId, accountId, scoped) === undefined) {
-              return Promise.reject(childFsRefusal(request.sessionId))
-            }
-            const routedSessionId = subRoute?.parentForeignSessionId ?? request.sessionId
-            const live = mapGet(runtime.activeForeignTurns, routedSessionId, accountId, scoped)
-            if (live !== undefined && !live.signal?.aborted) {
-              mapGet(runtime.turnAcceptance, routedSessionId, accountId, scoped)?.("fs-read")
-            }
-            return guardedFs.readTextFile!(request).catch(tagRpcRefusal)
-          },
-          onWriteTextFile: async (request) => {
-            const subRoute = mapGet(runtime.subagentSessionToParent, request.sessionId, accountId, scoped)
-            if (subRoute !== undefined && resolveChildRouteLiveTurn(runtime, request.sessionId, accountId, scoped) === undefined) {
-              throw childFsRefusal(request.sessionId)
-            }
-            const routedSessionId = subRoute?.parentForeignSessionId ?? request.sessionId
-            const live = mapGet(runtime.activeForeignTurns, routedSessionId, accountId, scoped)
-            if (live !== undefined && !live.signal?.aborted) {
-              mapGet(runtime.turnAcceptance, routedSessionId, accountId, scoped)?.("fs-write")
-            }
-            await guardedFs.writeTextFile!(request).catch(tagRpcRefusal)
-            return {}
           },
         }),
     onNotification: (method, params) => {

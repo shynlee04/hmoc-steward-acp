@@ -1,5 +1,12 @@
+export { platformKeyForHost, validatePinnedRegistrySnapshot } from "./acp-registry-manifest"
 export { defineHarnessAdapter, HarnessContractError } from "./harness-contract"
 export { validateQualificationReceipt } from "./qualification-receipt"
+export type {
+  ExtractAndSealReceipt,
+  PinnedRegistryAgentSnapshot,
+  PinnedRegistryBinaryTarget,
+  RegistryBinaryTarget,
+} from "./acp-registry-manifest"
 export type { HarnessAdapter, HarnessHost, HarnessWireProtocol } from "./harness-contract"
 export type {
   BundleQualificationVerifier,

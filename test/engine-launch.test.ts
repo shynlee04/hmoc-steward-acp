@@ -8,7 +8,6 @@ import { createAccountLaunchCache } from "../src/delegation/account-launch-cache
 import {
   prepareProfileEngine,
   spawnProfileEngine,
-  type EngineFsTakeoverEvidence,
   type EngineLaunchView,
 } from "../src/engine-launch"
 import type { HarnessEngine } from "../src/engine-port"
@@ -18,8 +17,6 @@ import { antigravityProfile } from "../src/harness-antigravity"
 import { REGISTERED_PROFILES } from "../src/harness-profile"
 import { resolveLaunch } from "../src/launch-resolution"
 import { readCapturedEnv, restoreSavedEnv, setEnv, SPAWN_ENV_FIXTURE } from "./support/spawn-env"
-import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
-import type { BundleQualificationVerifier, RouteQualificationContext } from "../src/core/qualification-receipt"
 import { testToken } from "./support/test-tokens"
 
 // REQ-HSF-01: the leaf's public surface is the narrowed EngineLaunchView —
@@ -491,243 +488,34 @@ const makeFsLaunchView = (id = "devin", acpVersion: string | undefined = "1.2.3"
   copy: { install: "install the Devin CLI or set DEVIN_BIN" },
 })
 
-const trustedQualificationFor = (
-  binPath: string,
-  cwd: string,
-  overrides: Partial<Parameters<typeof buildSyntheticTrustedQualification>[0]> = {},
-) => {
-  const canonical = realPathOf(binPath)
-  const identity = readArtifactIdentity(canonical, [])
-  return buildSyntheticTrustedQualification({
-    harnessId: "devin",
-    dialectId: devinDialect.id,
-    version: "1.2.3",
-    executableSha256: identity.sha256,
-    resolvedBin: canonical,
-    argv: [canonical, "acp"],
-    cwd,
-    effectiveMode: "default",
-    rules: [],
-    actions: [
-      ["read", "ask"],
-      ["read", "deny"],
-      ["edit", "ask"],
-      ["edit", "deny"],
-      ["external_directory", "ask"],
-      ["external_directory", "deny"],
-    ],
-    ...overrides,
-  })
-}
-
-describe("NBR-08 prepared engine launch and evidenced fs capability takeover (REQ-NBR-03, PROH-13)", () => {
-  test("matched trusted QualificationReceipt + installed handlers + hostPermissionAssertAvailable advertises fs capabilities on initialize and exposes host-owned ask-mediated coverage channel", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "engine-launch-nbr08-match-"))
+describe("NBR-08 prepared engine launch fails closed on client-fs capabilities and artifact TOCTOU", () => {
+  test("prepared launch always advertises fs:false terminal:false with zero client-fs coverage even when caller passes clientCapabilities.fs=true", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "engine-launch-nbr08-fs-false-"))
     dirs.push(dir)
     const log = join(dir, "wire.ndjson")
     setEnv("FAKE_ACP_LOG", log)
 
     const view = makeFsLaunchView("devin", "1.2.3")
-    const trusted = trustedQualificationFor(FAKE_BIN, dir)
     const prepare = prepareProfileEngine(view, FAKE_BIN)
     const prepared = prepare({
       cwd: dir,
-      events: {
-        onReadTextFile: async () => ({ content: "ok" }),
-        onWriteTextFile: async () => ({}),
-      },
-      hostPermissionAssertAvailable: true,
-      qualificationVerifier: trusted.verifier,
-      qualificationRoute: trusted.routeContext,
+      events: {},
+      clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
     })
 
     expect(prepared.clientCapabilities).toEqual({
-      fs: { readTextFile: true, writeTextFile: true },
+      fs: { readTextFile: false, writeTextFile: false },
     })
     expect(prepared.acpBinaryProvenance.path).toBe(realPathOf(FAKE_BIN))
     expect(prepared.acpBinaryProvenance.version).toBeNull()
-    expect(prepared.foreignCoverage.channels).toMatchObject([
-      {
-        id: "client-fs",
-        actions: ["read", "edit", "external_directory"],
-        askMediation: "host-owned",
-        denyInterception: true,
-        denyActions: ["read", "edit", "external_directory"],
-      },
-    ])
+    expect(prepared.foreignCoverage.channels).toEqual([])
+    expect(prepared.foreignCoverage.notes.join(" ")).toContain("fs:false terminal:false")
 
     const engine = await prepared.spawn()
     engines.push(engine)
     expect(engine.clientCapabilities).toEqual({
-      fs: { readTextFile: true, writeTextFile: true },
+      fs: { readTextFile: false, writeTextFile: false },
     })
-    expect(readInitializeCaps(log)).toEqual({
-      fs: { readTextFile: true, writeTextFile: true },
-      terminal: false,
-      session: { configOptions: { boolean: {} } },
-    })
-  })
-
-  test("forged caller fsTakeoverEvidence, mismatched receipt fields, missing handler, or absent hostPermissionAssertAvailable keeps fs false while still allowing ordinary unrestricted spawn", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "engine-launch-nbr08-mismatch-"))
-    dirs.push(dir)
-    const view = makeFsLaunchView("devin", "1.2.3")
-    const prepare = prepareProfileEngine(view, FAKE_BIN)
-    const trusted = trustedQualificationFor(FAKE_BIN, dir)
-    const handlers = {
-      onReadTextFile: async () => ({ content: "ok" }),
-      onWriteTextFile: async () => ({}),
-    }
-
-    const cases: ReadonlyArray<{
-      readonly label: string
-      readonly verifier?: BundleQualificationVerifier
-      readonly route?: RouteQualificationContext
-      readonly forgedEvidence?: EngineFsTakeoverEvidence
-      readonly hostAssert: boolean
-      readonly events: {
-        readonly onReadTextFile?: typeof handlers.onReadTextFile
-        readonly onWriteTextFile?: typeof handlers.onWriteTextFile
-      }
-      readonly clientCapabilities?: { readonly fs?: { readonly readTextFile?: boolean; readonly writeTextFile?: boolean } }
-      readonly expectedRead: boolean
-      readonly expectedWrite: boolean
-    }> = [
-      {
-        label: "absent verifier even when caller passes clientCapabilities.fs=true",
-        hostAssert: true,
-        events: handlers,
-        clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
-        expectedRead: false,
-        expectedWrite: false,
-      },
-      {
-        label: "caller-injected fsTakeoverEvidence alone confers zero coverage (V1)",
-        forgedEvidence: {
-          harness: "devin",
-          acpBinary: { path: realPathOf(FAKE_BIN), version: null, identity: readArtifactIdentity(realPathOf(FAKE_BIN), []) },
-          readTextFile: true,
-          writeTextFile: true,
-          evidence: "untrusted caller assertion",
-        },
-        hostAssert: true,
-        events: handlers,
-        expectedRead: false,
-        expectedWrite: false,
-      },
-      {
-        label: "forged verifier object not created by trusted registry",
-        verifier: { harnessId: "devin", receiptCount: 1 },
-        route: trusted.routeContext,
-        hostAssert: true,
-        events: handlers,
-        expectedRead: false,
-        expectedWrite: false,
-      },
-      {
-        label: "wrong harness id in receipt",
-        verifier: trustedQualificationFor(FAKE_BIN, dir, { harnessId: "antigravity" }).verifier,
-        route: trusted.routeContext,
-        hostAssert: true,
-        events: handlers,
-        expectedRead: false,
-        expectedWrite: false,
-      },
-      {
-        label: "wrong binary path in receipt launchDigest",
-        verifier: trustedQualificationFor(FAKE_BIN, dir, { resolvedBin: join(dir, "other-binary") }).verifier,
-        route: trusted.routeContext,
-        hostAssert: true,
-        events: handlers,
-        expectedRead: false,
-        expectedWrite: false,
-      },
-      {
-        label: "wrong version in receipt",
-        verifier: trustedQualificationFor(FAKE_BIN, dir, { version: "9.9.9" }).verifier,
-        route: trusted.routeContext,
-        hostAssert: true,
-        events: handlers,
-        expectedRead: false,
-        expectedWrite: false,
-      },
-      {
-        label: "wrong sha256 digest in receipt",
-        verifier: trustedQualificationFor(FAKE_BIN, dir, { executableSha256: "0".repeat(64) }).verifier,
-        route: trusted.routeContext,
-        hostAssert: true,
-        events: handlers,
-        expectedRead: false,
-        expectedWrite: false,
-      },
-      {
-        label: "mismatched dependencyDigest in receipt",
-        verifier: trustedQualificationFor(FAKE_BIN, dir, { dependencyEntries: [["dep/other.js", "a".repeat(64)]] }).verifier,
-        route: trusted.routeContext,
-        hostAssert: true,
-        events: handlers,
-        expectedRead: false,
-        expectedWrite: false,
-      },
-      {
-        label: "hostPermissionAssertAvailable is false",
-        verifier: trusted.verifier,
-        route: trusted.routeContext,
-        hostAssert: false,
-        events: handlers,
-        expectedRead: false,
-        expectedWrite: false,
-      },
-      {
-        label: "missing onWriteTextFile handler enables only readTextFile",
-        verifier: trusted.verifier,
-        route: trusted.routeContext,
-        hostAssert: true,
-        events: { onReadTextFile: handlers.onReadTextFile },
-        expectedRead: true,
-        expectedWrite: false,
-      },
-    ]
-
-    for (const c of cases) {
-      const prepared = prepare({
-        cwd: dir,
-        events: c.events,
-        hostPermissionAssertAvailable: c.hostAssert,
-        ...(c.forgedEvidence === undefined ? {} : { fsTakeoverEvidence: c.forgedEvidence }),
-        ...(c.verifier === undefined ? {} : { qualificationVerifier: c.verifier }),
-        ...(c.route === undefined ? {} : { qualificationRoute: c.route }),
-        ...(c.clientCapabilities === undefined ? {} : { clientCapabilities: c.clientCapabilities }),
-      })
-      expect(prepared.clientCapabilities, c.label).toEqual({
-        fs: { readTextFile: c.expectedRead, writeTextFile: c.expectedWrite },
-      })
-      if (!c.expectedRead && !c.expectedWrite) {
-        expect(prepared.foreignCoverage.channels, c.label).toEqual([])
-      } else {
-        expect(prepared.foreignCoverage.channels, c.label).toMatchObject([
-          {
-            id: "client-fs",
-            actions: ["read"],
-            askMediation: "host-owned",
-            denyInterception: true,
-            denyActions: ["read"],
-          },
-        ])
-      }
-    }
-
-    const log = join(dir, "unrestricted-wire.ndjson")
-    setEnv("FAKE_ACP_LOG", log)
-    const unrestrictedPrepared = prepare({
-      cwd: dir,
-      events: handlers,
-      hostPermissionAssertAvailable: true,
-      qualificationVerifier: trustedQualificationFor(FAKE_BIN, dir, { harnessId: "antigravity" }).verifier,
-      qualificationRoute: trusted.routeContext,
-    })
-    const engine = await unrestrictedPrepared.spawn()
-    engines.push(engine)
     expect(readInitializeCaps(log)).toEqual({
       fs: { readTextFile: false, writeTextFile: false },
       terminal: false,
@@ -746,22 +534,15 @@ describe("NBR-08 prepared engine launch and evidenced fs capability takeover (RE
     chmodSync(binCopy, 0o755)
 
     const view = makeFsLaunchView("devin", "1.2.3")
-    const trusted = trustedQualificationFor(binCopy, dir)
     const prepare = prepareProfileEngine(view, () => ({ optionBin: currentBin }))
     let currentBin = binCopy
 
     const prepared = prepare({
       cwd: dir,
-      events: {
-        onReadTextFile: async () => ({ content: "ok" }),
-        onWriteTextFile: async () => ({}),
-      },
-      hostPermissionAssertAvailable: true,
-      qualificationVerifier: trusted.verifier,
-      qualificationRoute: trusted.routeContext,
+      events: {},
     })
     expect(prepared.clientCapabilities).toEqual({
-      fs: { readTextFile: true, writeTextFile: true },
+      fs: { readTextFile: false, writeTextFile: false },
     })
 
     // Retargeting configuredBin after prepare() must NOT steer prepared.spawn() to a different binary.

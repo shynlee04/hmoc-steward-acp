@@ -7,7 +7,6 @@ import * as rootEntry from "../index"
 import { handleInboundAcpRequest } from "../src/acp-requests"
 import { resolveCrossOsEnv } from "../src/cross-os-platform"
 import { PLUGIN_ID } from "../src/delegation"
-import { isProprietaryClosedCli } from "../src/harness-profile"
 import { detachedChildWatcherFor } from "../src/harnesses/registry"
 import { ADVERTISED_INPUT_MODALITIES } from "../src/model-capabilities"
 import { createAccountDirOps } from "../src/opencode/account-dir-ops"
@@ -117,11 +116,7 @@ rl.on("line", (line) => {
     }
   })
 
-  test("declarative decoupling resolves proprietary CLI aliases, detached child watchers, and API-key bootstrap settings without per-id branches", async () => {
-    expect(isProprietaryClosedCli("antigravity")).toBe(true)
-    expect(isProprietaryClosedCli("agy")).toBe(true)
-    expect(isProprietaryClosedCli("claude-acp")).toBe(false)
-
+  test("declarative decoupling resolves detached child watchers and API-key bootstrap settings without per-id branches", async () => {
     expect(
       detachedChildWatcherFor("antigravity", { accountDirFor: () => undefined, extraArgsFor: () => undefined }),
     ).toBeDefined()

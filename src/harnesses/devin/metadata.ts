@@ -53,5 +53,4 @@ export const DEVIN_UI_DESCRIPTOR: HarnessUiDescriptor = Object.freeze({
   signInMethodTitle: "Vendor CLI OAuth",
   signInGuidance:
     "Sign in through OpenCode /connect or the official Devin CLI for subscription login, or add a write-only Devin API key (pay-per-token billing).",
-  showFromSourceOption: false,
 })

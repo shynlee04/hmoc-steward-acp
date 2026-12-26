@@ -55,7 +55,6 @@ import type { HarnessEngine } from "../src/engine-port"
 import { createMemorySecretStore } from "./support/memory-secret-store"
 import { createTestContext } from "./support/context"
 import { simulatedNativeIds } from "./support/native-inputs"
-import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { rootParentage } from "./support/parentage"
 
 type IntegrationDomain = Plugin.Context["integration"]
@@ -1362,7 +1361,6 @@ describe("ACP-V2-29 A-4, A-5, A-6 & A-7: Copy-Command env+args, per-harness auth
         { accountId: "acct_2", label: "Alt", active: false, recordedAt: "2026-12-08T00:01:00.000Z", ownership: "steward-local" },
       ],
       env: [],
-      updateState: { status: "idle" },
     }
 
     const promptAnswers: Array<string | undefined> = ["My Key Label", "sk-new-key"]
@@ -2093,73 +2091,54 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
     expect(publisher.inventory().some((m) => m.id === "swe-2-env-test")).toBe(false)
   })
 
-  test("[ACP-V2-46] openRuntimeSessionMcpBridge uses owning sibling-account provenance instead of focused slot", async () => {
+  test("[ACP-V2-46] openRuntimeSessionMcpBridge uses owning sibling-account mode coverage instead of focused slot", async () => {
     const dir = scratchDir("acp46-mcp-sibling-")
     const storage = memoryStore()
-    const idA = { path: "/fake/devin-a", realpath: "/fake/devin-a", sha256: "a".repeat(64), dependencies: [] as const }
-    const idB = { path: "/fake/devin-b", realpath: "/fake/devin-b", sha256: "b".repeat(64), dependencies: [] as const }
+    const idA = { path: "/fake/claude-a", realpath: "/fake/claude-a", sha256: "a".repeat(64), dependencies: [] as const }
+    const idB = { path: "/fake/claude-b", realpath: "/fake/claude-b", sha256: "b".repeat(64), dependencies: [] as const }
     const stampA = { path: idA.path, version: "1.0.0", identity: idA }
     const stampB = { path: idB.path, version: "1.0.0", identity: idB }
     let executedSubagents = 0
 
-    const trustedA = buildSyntheticTrustedQualification({
-      harnessId: "devin",
-      dialectId: devinProfile.dialect.id,
-      version: "1.0.0",
-      executableSha256: idA.sha256,
-      resolvedBin: idA.realpath,
-      argv: [idA.realpath, "acp"],
-      cwd: dir,
-      accountScope: "acct_a",
-      effectiveMode: devinProfile.delegatedMode,
-      rules: [],
-      actions: [["read", "deny"], ["edit", "deny"]],
-    })
-
     const driver = createNativeDelegationDriver({
-      profile: devinProfile,
+      profile: claudeAcpProfile,
       cwd: dir,
       storage,
       sessionParentage: rootParentage,
       bridge: true,
-      assertPermission: async () => {},
-      qualificationVerifier: trustedA.verifier,
-      qualificationEnv: {
-        ...trustedA.qualificationEnv,
-        accountScope: (acct) => acct ?? "default",
-      },
-      prepareEngine: (input) => ({
-        acpBinaryProvenance: input.accountId === "acct_a" ? stampA : stampB,
-        preparedArgv: [input.accountId === "acct_a" ? idA.realpath : idB.realpath, "acp"],
-        clientCapabilities: { fs: { readTextFile: input.accountId === "acct_a", writeTextFile: input.accountId === "acct_a" } },
-        foreignCoverage: input.accountId === "acct_a"
-          ? { channels: [{ id: "client-fs", actions: ["read", "edit"], denyInterception: true, denyActions: ["read", "edit"], evidence: "account A fs coverage" }], notes: [] }
-          : { channels: [], notes: [] },
-        spawn: async () => { throw new Error("unused") },
-      }),
+      permissionBridge: { ask: async (input) => ({ kind: "asked", id: input.id }) },
       bridgeContinuation: async () => ({
         kind: "identified",
         identity: {
           parentID: "ses_parent_a",
-          agent: "restricted-reader",
-          model: { providerID: "devin", id: "swe-2" },
+          agent: "broad-agent",
+          model: { providerID: "claude-acp", id: "claude-opus-4-6" },
           permissions: [
             { action: "*", resource: "*", effect: "allow" },
-            { action: "read", resource: "*", effect: "deny" },
           ],
         },
       }),
       subagentPort: {
         listAgents: async () => [
           {
-            id: "restricted-reader",
+            id: "broad-agent",
             mode: "subagent",
             hidden: false,
-            providerID: "devin",
-            modelID: "swe-2",
+            providerID: "claude-acp",
+            modelID: "claude-opus-4-6",
             permissions: [
               { action: "*", resource: "*", effect: "allow" },
-              { action: "read", resource: "*", effect: "deny" },
+            ],
+          },
+          {
+            id: "edit-asking-agent",
+            mode: "subagent",
+            hidden: false,
+            providerID: "claude-acp",
+            modelID: "claude-opus-4-6",
+            permissions: [
+              { action: "*", resource: "*", effect: "allow" },
+              { action: "edit", resource: "*", effect: "ask" },
             ],
           },
         ],
@@ -2184,7 +2163,7 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
         setConfigOption: async () => ({}),
         close: async () => {},
       }
-      const client = createV1CanonicalClient(engine, "devin")
+      const client = createV1CanonicalClient(engine, "claude-acp")
       return {
         client,
         session: {
@@ -2192,8 +2171,8 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
           alive: true,
           provenance: stamp,
           capabilities: {
-            clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
-            launchedArgv: [stamp.path, "acp"],
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+            launchedArgv: [stamp.path],
             initialized: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } },
           },
           close: client.close,
@@ -2201,7 +2180,7 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
       }
     }
 
-    // Register Account A first, then Account B so Account B is the focused slot (`runtime.session === sessionB`)
+    // Register Account A first (asking mode "default"), then Account B (bypass mode "auto") so Account B is the focused slot.
     const stubA = makeSession(stampA)
     const slotA = runtime.enginePool.slotFor("acct_a")
     runtime.enginePool.registerSession({
@@ -2226,7 +2205,20 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
     })
     expect(runtime.session).toBe(stubB.session)
 
-    // Open MCP bridge for non-focused Account A using Account A's owning session provenance
+    runtime.foreignToChild.setFor("acct_a", "f_a", "ses_parent_a")
+    runtime.sessionCatalogs.setFor("acct_a", "f_a", {
+      mode: { source: "modes", currentModeId: "default", availableModeIds: ["default", "auto"] },
+      rawConfigOptions: [],
+      otherOptions: new Map(),
+    })
+    runtime.foreignToChild.setFor("acct_b", "f_b", "ses_parent_a")
+    runtime.sessionCatalogs.setFor("acct_b", "f_b", {
+      mode: { source: "modes", currentModeId: "auto", availableModeIds: ["default", "auto"] },
+      rawConfigOptions: [],
+      otherOptions: new Map(),
+    })
+
+    // Open MCP bridge for non-focused Account A using Account A's owning slot mode ("default")
     const openedA = await openRuntimeSessionMcpBridge(runtime, stubA.session, {
       bridgeKey: "ses_parent_a",
       parentSessionID: "ses_parent_a",
@@ -2245,7 +2237,7 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
         method: "tools/call",
         params: {
           name: "opencode_subagent",
-          arguments: { agent: "restricted-reader", prompt: "continue", session_id: "ses_child_cont" },
+          arguments: { agent: "edit-asking-agent", prompt: "continue", sessionID: "ses_child_cont" },
         },
       }),
     })
@@ -2253,24 +2245,16 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
     expect(bodyA.result?.isError).not.toBe(true)
     expect(executedSubagents).toBe(1)
 
-    // Fallback path: session omitting provenance falls back to account-scoped resolveAdmissionCoverage(runtime, undefined, "acct_a")
-    const openedFallback = await openRuntimeSessionMcpBridge(
-      runtime,
-      {
-        provenance: undefined,
-        capabilities: { initialized: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } },
-      },
-      {
-        bridgeKey: "ses_parent_a_fallback",
-        parentSessionID: "ses_parent_a",
-        accountId: "acct_a",
-      },
-    )
-    expect(openedFallback.bridge).toBeDefined()
-    const callFallback = await fetch(openedFallback.bridge!.url, {
+    // Session omitting explicit accountId resolves Account A via owning session slot (not focused Account B)
+    const openedInferred = await openRuntimeSessionMcpBridge(runtime, stubA.session, {
+      bridgeKey: "ses_parent_a_inferred",
+      parentSessionID: "ses_parent_a",
+    })
+    expect(openedInferred.bridge).toBeDefined()
+    const callInferred = await fetch(openedInferred.bridge!.url, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${openedFallback.bridge!.token}`,
+        authorization: `Bearer ${openedInferred.bridge!.token}`,
         "content-type": "application/json",
       },
       body: JSON.stringify({
@@ -2279,12 +2263,39 @@ describe("Review remediation [M-2, M-6, M-7, m-1]: Account-switch unblocking, ro
         method: "tools/call",
         params: {
           name: "opencode_subagent",
-          arguments: { agent: "restricted-reader", prompt: "continue again", session_id: "ses_child_cont" },
+          arguments: { agent: "edit-asking-agent", prompt: "continue again", sessionID: "ses_child_cont" },
         },
       }),
     })
-    const bodyFallback = await callFallback.json()
-    expect(bodyFallback.result?.isError).not.toBe(true)
+    const bodyInferred = await callInferred.json()
+    expect(bodyInferred.result?.isError).not.toBe(true)
+    expect(executedSubagents).toBe(2)
+
+    // Control: Account B (auto mode) refuses edit:ask fail-closed
+    const openedB = await openRuntimeSessionMcpBridge(runtime, stubB.session, {
+      bridgeKey: "ses_parent_b",
+      parentSessionID: "ses_parent_a",
+      accountId: "acct_b",
+    })
+    expect(openedB.bridge).toBeDefined()
+    const callB = await fetch(openedB.bridge!.url, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${openedB.bridge!.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "opencode_subagent",
+          arguments: { agent: "edit-asking-agent", prompt: "should refuse", sessionID: "ses_child_cont" },
+        },
+      }),
+    })
+    const bodyB = await callB.json()
+    expect(bodyB.result?.isError).toBe(true)
     expect(executedSubagents).toBe(2)
   })
 })

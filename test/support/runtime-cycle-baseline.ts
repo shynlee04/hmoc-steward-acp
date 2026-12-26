@@ -7,51 +7,18 @@ import {
   type LocalEdge,
 } from "./import-graph"
 
-// Exact residual cyclic-edge debt after isolating clearTurnSinks and
-// cancel-deadline. Narrowing only: every listed edge must stay live, stale
-// entries must be removed, and any new cyclic edge (self-loop or
-// intra-component) is rejected.
-export const RUNTIME_RESIDUAL_CYCLIC_EDGES = [
-  "src/opencode/runtime/admission-abort.ts -> src/opencode/runtime/mcp-bridge-session.ts",
-  "src/opencode/runtime/engine-events.ts -> src/opencode/runtime/permission-outcomes.ts",
-  "src/opencode/runtime/engine-events.ts -> src/opencode/runtime/permission-requests.ts",
-  "src/opencode/runtime/engine-events.ts -> src/opencode/runtime/permissions-fs.ts",
-  "src/opencode/runtime/engine-policy.ts -> src/opencode/runtime/state.ts",
-  "src/opencode/runtime/lifecycle.ts -> src/opencode/runtime/admission-abort.ts",
-  "src/opencode/runtime/lifecycle.ts -> src/opencode/runtime/mcp-bridge-session.ts",
-  "src/opencode/runtime/lifecycle.ts -> src/opencode/runtime/permission-outcomes.ts",
-  "src/opencode/runtime/lifecycle.ts -> src/opencode/runtime/permission-requests.ts",
-  "src/opencode/runtime/lifecycle.ts -> src/opencode/runtime/permissions-fs.ts",
-  "src/opencode/runtime/mcp-bridge-session.ts -> src/opencode/runtime/engine-policy.ts",
-  "src/opencode/runtime/mcp-bridge-session.ts -> src/opencode/runtime/state.ts",
-  "src/opencode/runtime/permission-gates.ts -> src/opencode/runtime/mcp-bridge-session.ts",
-  "src/opencode/runtime/permission-gates.ts -> src/opencode/runtime/permission-outcomes.ts",
-  "src/opencode/runtime/permission-gates.ts -> src/opencode/runtime/permission-requests.ts",
-  "src/opencode/runtime/permission-gates.ts -> src/opencode/runtime/permission-router.ts",
-  "src/opencode/runtime/permission-gates.ts -> src/opencode/runtime/permissions-fs.ts",
-  "src/opencode/runtime/permission-outcomes.ts -> src/opencode/runtime/permission-requests.ts",
-  "src/opencode/runtime/permission-requests.ts -> src/opencode/runtime/lifecycle.ts",
-  "src/opencode/runtime/permission-requests.ts -> src/opencode/runtime/permission-gates.ts",
-  "src/opencode/runtime/permission-requests.ts -> src/opencode/runtime/permission-outcomes.ts",
-  "src/opencode/runtime/permission-requests.ts -> src/opencode/runtime/permissions-fs.ts",
-  "src/opencode/runtime/permission-router.ts -> src/opencode/runtime/lifecycle.ts",
-  "src/opencode/runtime/permission-router.ts -> src/opencode/runtime/permission-outcomes.ts",
-  "src/opencode/runtime/permission-router.ts -> src/opencode/runtime/permission-requests.ts",
-  "src/opencode/runtime/permission-router.ts -> src/opencode/runtime/permissions-fs.ts",
-  "src/opencode/runtime/permissions-fs.ts -> src/opencode/runtime/permission-outcomes.ts",
-  "src/opencode/runtime/state.ts -> src/opencode/runtime/engine-events.ts",
-  "src/opencode/runtime/state.ts -> src/opencode/runtime/lifecycle.ts",
-  "src/opencode/runtime/state.ts -> src/opencode/runtime/permission-router.ts",
-] as const
+// Zero residual cyclic-edge debt after the ADR-026 7-edge runtime cut:
+// any executable local cyclic edge (self-loop or intra-component) fails closed.
+export const RUNTIME_RESIDUAL_CYCLIC_EDGES: readonly string[] = []
 
-// Frozen identity pin of the reviewed 30 residual edges so edits cannot hide
-// additions, equal-count substitutions, or removals without narrowing this pin.
+// Frozen identity pin of the zero-cycle baseline so edits cannot reintroduce
+// cyclic edges without breaking both the edge list and this digest.
 export const FROZEN_RUNTIME_RESIDUAL_CYCLIC_EDGES_PIN = {
-  count: 30,
-  sha256: "5d685c0b3f75349cac30039ddce1b7ec05c5867882cdbc0aece8db6171db6ab4",
+  count: 0,
+  sha256: "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
 } as const
 
-export const MAX_RESIDUAL_CYCLIC_MODULES = 11
+export const MAX_RESIDUAL_CYCLIC_MODULES = 0
 
 export interface RuntimeCycleScan {
   readonly componentSizes: readonly number[]

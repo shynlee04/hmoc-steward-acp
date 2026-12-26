@@ -1,30 +1,24 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import type { LanguageModelV3CallOptions, LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { AcpError, devinDialect } from "../src/acp"
-import { realPathOf, resolveCrossOsEnv, resolveManagedArtifactDir, resolveOsDirs } from "../src/cross-os-platform"
-import { createProductionUpdatePort } from "../src/delegation/provider-rpc"
+import { realPathOf } from "../src/cross-os-platform"
 import { prepareProfileEngine } from "../src/engine-launch"
-import type { HarnessEngine } from "../src/engine-port"
 import {
   RUNTIME_PROFILES,
   canonicalHarnessOptionId,
   claudeAcpProfile,
   cursorProfile,
-  defaultRuntimeVariantFor,
   githubCopilotProfile,
-  isProprietaryClosedCli,
-  supportsOpenSourceUpdate,
   type HarnessProfile,
 } from "../src/harness-profile"
 import {
   authKindForHarness,
   harnessUiDescriptor,
   signInMethodTitleFor,
-  supportsFromSourceUi,
 } from "../src/harness-ui-descriptors"
 import { selectPermissionMode } from "../src/core/mode-policy"
 import {
@@ -46,17 +40,11 @@ import {
   type NativeDelegationStore,
 } from "../src/opencode/provider-adapter"
 import { runtimeForDriver } from "../src/opencode/runtime/state"
-import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
-import { PLUGIN_ID } from "../src/process-ownership"
-import {
-  parseSetupOptions,
-  resolveOptionsRuntimeVariant,
-} from "../src/project-options"
+import { parseSetupOptions } from "../src/project-options"
 import { claudeAcpDialect, copilotDialect, cursorDialect } from "../src/wire-dialect"
 import { FAKE_BIN, fakeEngineSpawn } from "./support/engine"
 import { simulatedNativeIds } from "./support/native-inputs"
 import { rootParentage } from "./support/parentage"
-import { hostStorage } from "./support/plugin-host"
 
 const tempDirs: string[] = []
 const activeDrivers: NativeDelegationDriver[] = []
@@ -66,17 +54,6 @@ const makeTempDir = (prefix: string): string => {
   tempDirs.push(dir)
   return dir
 }
-
-const makeFakeEngine = (): HarnessEngine => ({
-  alive: true,
-  newSession: async () => ({ sessionId: "s_1" }),
-  loadSession: async () => ({}),
-  prompt: async () => ({ text: "ok", thoughts: "", stopReason: "end_turn" }),
-  cancel: async () => {},
-  setMode: async () => ({}),
-  setConfigOption: async () => ({}),
-  close: async () => {},
-})
 
 afterEach(async () => {
   for (const driver of activeDrivers.splice(0).reverse()) {
@@ -132,9 +109,7 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
       expect(descriptor.glyph).toBe("▸")
       expect(descriptor.defaultAuthKind).toBe("external")
       expect(descriptor.defaultAuthMethod).toBe("external")
-      expect(descriptor.showFromSourceOption).toBe(false)
       expect(descriptor.signInMethodTitle).toBe("Vendor CLI session")
-      expect(supportsFromSourceUi(key)).toBe(false)
       expect(authKindForHarness(key, true)).toBe("oauth-browser")
       expect(authKindForHarness(key, false)).toBe("external")
       expect(signInMethodTitleFor({ harnessId: key, authKind: "oauth-browser" })).toBe("Vendor CLI OAuth")
@@ -279,29 +254,12 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     expect(compactionMeta?.cwd).toBe(dir)
   })
 
-  test("cursor: CS-SEC-03 download refusal, verified local stamp, delegatedMode agent, askingMode agent, dynamic thinkingFacet, and cwd list scope", async () => {
+  test("cursor: verified local stamp, delegatedMode agent, askingMode agent, dynamic thinkingFacet, and cwd list scope", async () => {
     const profile = RUNTIME_PROFILES.find((p) => p.id === "cursor")!
     expect(profile).toBe(cursorProfile)
     expect(cursorAdapter.id).toBe("cursor")
     expect(cursorAdapter.displayName).toBe("Cursor / Grok Build")
     expect(profile.launch.acpVersion).toBe("2026.12.10")
-
-    // Unpinned update artifacts refuse fail-closed with CS-SEC-03.
-    const updateRoot = makeTempDir("cursor-sec-")
-    const updateOsEnv = resolveCrossOsEnv({ env: { XDG_DATA_HOME: updateRoot, HOME: updateRoot } })
-    const installDir = resolveManagedArtifactDir(resolveOsDirs(updateOsEnv).data, PLUGIN_ID, "cursor", "managed-update", updateOsEnv.platform)
-    mkdirSync(installDir, { recursive: true })
-    writeFileSync(join(installDir, "cursor-agent"), "#!/bin/sh\necho 2026.12.04\n")
-    chmodSync(join(installDir, "cursor-agent"), 0o755)
-    writeFileSync(
-      join(installDir, "manifest.json"),
-      JSON.stringify({ version: "2026.12.04", entryRelPath: "cursor-agent", sha256: "0".repeat(64) }),
-    )
-    const settingsStore = createProviderSettingsStore({ storage: hostStorage(), osEnv: updateOsEnv })
-    const updatePort = createProductionUpdatePort({ acpBinary: {}, profiles: [profile], settingsStore, osEnv: updateOsEnv })
-    await expect(
-      updatePort.applyUpdate!({ harnessId: "cursor", fromSource: false, installDir }),
-    ).rejects.toThrow(/CS-SEC-03/)
 
     expect(profile.dialect).toBe(cursorDialect)
     expect(profile.delegatedMode).toBe("agent")
@@ -343,37 +301,24 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
     }
   })
 
-  test("github-copilot: cli vs language-server variants, pinned npm versions, symlinked npx/bunx, sessionEvent decoding, and lost-session classification", () => {
+  test("github-copilot: pinned CLI npm version, retired runtimeVariant warn-and-ignore, sessionEvent decoding, and lost-session classification", () => {
     const profile = RUNTIME_PROFILES.find((p) => p.id === "github-copilot")!
     expect(profile).toBe(githubCopilotProfile)
     expect(githubCopilotAdapter.id).toBe("github-copilot")
     expect(profile.launch.acpVersion).toBe("1.0.129")
     expect(profile.copy.install).toContain("@github/copilot@1.0.129")
     expect(profile.launch.argv("npx")).toEqual(["npx", "-y", "@github/copilot@1.0.129", "--acp"])
-    expect(profile.launch.variantCommand?.("cli")).toBe("copilot")
-    expect(profile.launch.variantCommand?.("language-server")).toBe("copilot-language-server")
-    expect(profile.launch.variantArgv?.("npx", "cli")).toEqual([
-      "npx",
-      "-y",
-      "@github/copilot@1.0.129",
-      "--acp",
-    ])
-    expect(profile.launch.variantArgv?.("npx", "language-server")).toEqual([
-      "npx",
-      "-y",
-      "@github/copilot-language-server@1.582.0",
-      "--acp",
-    ])
     expect(profile.launch.homeFallback?.map((entry) => entry.relPath)).toEqual([
       ".local/bin/copilot",
-      ".local/bin/copilot-language-server",
     ])
     // Symlinked npx/bunx canonicalization matrix is covered in test/launch-resolution.test.ts.
 
     const parsedVariant = parseSetupOptions({
       harnesses: { "github-copilot": { runtimeVariant: "language-server" } },
     })
-    expect(resolveOptionsRuntimeVariant(parsedVariant, "github-copilot")).toBe("language-server")
+    expect(parsedVariant.harnesses?.["github-copilot"]).toEqual({})
+    expect("runtimeVariant" in (parsedVariant.harnesses?.["github-copilot"] ?? {})).toBe(false)
+    expect(parsedVariant.warnings.some((w) => w.includes("@github/copilot --acp"))).toBe(true)
 
     // github.com/copilot/sessionEvent notification decoding via the session-event adapter.
     expect(
@@ -434,19 +379,6 @@ describe("R5 ACP registry adapters, profiles, dialects, and security invariants"
   test("supply-chain domain helpers and pinned v0.118.1 archives live in harness-profile", () => {
     expect(canonicalHarnessOptionId("claude")).toBe("claude-acp")
     expect(canonicalHarnessOptionId("devin")).toBe("devin")
-    expect(isProprietaryClosedCli("devin")).toBe(true)
-    expect(isProprietaryClosedCli("antigravity")).toBe(true)
-    expect(isProprietaryClosedCli("cursor")).toBe(true)
-    expect(isProprietaryClosedCli("agy")).toBe(true)
-    expect(isProprietaryClosedCli("claude-acp")).toBe(false)
-    expect(isProprietaryClosedCli("github-copilot")).toBe(true)
-    expect(supportsOpenSourceUpdate("claude-acp")).toBe(true)
-    expect(supportsOpenSourceUpdate("github-copilot")).toBe(false)
-    expect(supportsOpenSourceUpdate("steward")).toBe(true)
-    expect(supportsOpenSourceUpdate("devin")).toBe(false)
-    expect(supportsOpenSourceUpdate("cursor")).toBe(false)
-    expect(defaultRuntimeVariantFor("github-copilot")).toBe("cli")
-    expect(defaultRuntimeVariantFor("devin")).toBeUndefined()
 
     expect(claudeAcpProfile.configAliases).toEqual(["claude"])
     expect(claudeAcpProfile.supplyChain?.autoDownloadAllowed).toBe(true)

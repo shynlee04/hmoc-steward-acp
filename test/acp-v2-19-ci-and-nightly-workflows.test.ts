@@ -381,7 +381,7 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
     }
   })
 
-  test("public manifest contract admits issue templates, public CI/triage, and build/scan scripts while refusing private workflows, dependabot, maintainer scripts, and preview protocol files", () => {
+  test("public manifest contract admits issue templates, public CI/triage, and build/scan scripts while refusing private workflows, dependabot, and maintainer scripts", () => {
     expect(PUBLIC_REPO_REQUIRED_GITHUB.get("ISSUE_TEMPLATE")).toBe("dir")
     expect(PUBLIC_REPO_REQUIRED_GITHUB.has("dependabot.yml")).toBe(false)
     expect([...PUBLIC_REPO_REQUIRED_ISSUE_TEMPLATES].sort()).toEqual([
@@ -433,11 +433,6 @@ describe("ACP-V2-19 / ACP-V2-49 public CI matrix, sharded test coverage, issue f
       "scripts/local-build.mjs",
       "scripts/release-gate.ts",
       "scripts/verify-release-readback.ts",
-      "src/protocol/negotiate.ts",
-      "src/protocol/v2-transport.ts",
-      "src/protocol/v2-request-bridge.ts",
-      "src/protocol/v1-permission.ts",
-      "src/protocol/v2-permission.ts",
       "test/sync-public.test.ts",
       "test/release-local.test.ts",
       "test/private-workflows.test.ts",

@@ -1,13 +1,13 @@
+import type { LanguageModelV3CallOptions } from "@ai-sdk/provider"
 import type { AvailableCommand, LoadSessionResult, PromptOutcome, SessionUpdate, UpdateMeta } from "../../acp"
 import { type ForeignSessionCatalog, catalogEvidenceKey } from "../../acp-session-core"
 import { currentSettingsView, isOwnedTrajectoryBinding } from "../../core/native-binding"
 import type { ForeignCurrentClaim, ContinuationDriftVerdict } from "../../continuation-provenance"
 import { resolveCrossOsEnv, type ArtifactIdentity, type CrossOsEnv } from "../../cross-os-platform"
 import type { ConfigWriteContext } from "../../core/harness-session"
-import type { BundleQualificationVerifier } from "../../core/qualification-receipt"
 import type { SessionBridge } from "../../core/session-bridge"
 import type { BridgePending } from "../bridge/request"
-import type { NativeLiveTurn } from "../native-fs"
+import type { NativeLiveTurn } from "../native-live-turn"
 import {
   createForeignSubagentReplayRegistry,
   type ForeignSubagentReplayRegistry,
@@ -25,8 +25,10 @@ import type {
   CanonicalTurnSettlement,
 } from "../../protocol/canonical"
 import type {
+  BridgeHttpCallRecord,
   CanonicalHarnessSession,
   ChildRouteLifetime,
+  HostMcpServersRead,
   NativeRetryClock,
   NativeDelegationDriverOptions,
   NativeDelegationEvents,
@@ -42,6 +44,7 @@ import { createWorkspaceEnginePool, type EnginePoolSlot, type WorkspaceEnginePoo
 import { evictForeignBinding } from "./foreign-subagents"
 import { journal } from "./journal"
 import { settleIdle } from "./lifecycle"
+import { createParkedFlightRegistry, type ParkedFlightRegistry } from "./parked-flight"
 import type { NativeAskSettlement, NativeOutcomeDetail } from "./permission-outcomes"
 import { createPermissionRouter, type PermissionRouter } from "./permission-router"
 import { AccountPartitionedMap, accountKeyOf, mapGet, mapSet } from "./runtime-account-maps"
@@ -55,12 +58,7 @@ export type RuntimeSessionBridge = SessionBridge<
   ConfigWriteContext
 >
 
-export type TurnCallbackSource = "permission" | "fs-read" | "fs-write"
-
-export type FsGateReply = {
-  readonly reply: "once" | "always" | "reject"
-  readonly source: "user" | "policy" | "lifecycle"
-}
+export type TurnCallbackSource = "permission"
 
 export class ProviderRuntime {
   readonly options: NativeDelegationDriverOptions
@@ -77,12 +75,16 @@ export class ProviderRuntime {
   readonly settlingTurns = new Map<string, Promise<void>>()
   readonly foreignReplayChannels: ForeignSubagentReplayRegistry
   activeTurnSeq = 0
-  fsAskSeq = 0
-  readonly fsCapable: boolean
   readonly foreignToChild = new AccountPartitionedMap<string>()
   readonly childAccountIds = new Map<string, string | undefined>()
   readonly toolBridges = new AccountPartitionedMap<ToolBridge>()
   readonly mcpBridges = new Map<string, SessionMcpBridge>()
+  readonly bridgeExposesSubagent = new WeakMap<SessionMcpBridge, boolean>()
+  cachedHostMcpState: HostMcpServersRead | undefined = undefined
+  hostMcpStateSeq = 0
+  committedHostMcpStateSeq = 0
+  readonly bridgeListToolsListeners = new WeakMap<SessionMcpBridge, Set<() => void>>()
+  readonly bridgeHttpCallRecords = new WeakMap<SessionMcpBridge, BridgeHttpCallRecord[]>()
   readonly subagentsByForeign = new AccountPartitionedMap<ForeignSubagentTracker>()
   // A recorded `undefined` is an EXPLICIT default-CLI binding, distinct
   // from an absent entry (no recorded binding): readers must use
@@ -128,16 +130,6 @@ export class ProviderRuntime {
     readonly gateWaiters: Map<string, (verdict: { readonly reply: "once" | "always" | "reject"; readonly source: "user" | "policy" }) => void>
   }>()
   readonly pendingByGate = new Map<string, string>()
-  readonly fsGateWaiters = new Map<string, {
-    readonly sessionID: string
-    readonly foreignSessionID?: string
-    readonly turnId?: string
-    readonly turnGeneration?: number
-    readonly accountId?: string
-    readonly scoped?: boolean
-    readonly isSubagent?: boolean
-    readonly resolve: (verdict: FsGateReply) => void
-  }>()
   readonly settledAsks = new AccountPartitionedMap<{ readonly foreignSessionID: string; readonly turnId: string; readonly toolCall: string; readonly reply: "once" | "always" | "reject"; readonly detail?: NativeOutcomeDetail; readonly identity: string }>()
   readonly hostDecidedToolCalls = new Map<string, Set<string>>()
   readonly journaledReachability = new Map<string, Set<string>>()
@@ -187,6 +179,8 @@ export class ProviderRuntime {
   readonly activeOwnershipTurns = new AccountPartitionedMap<{ readonly childSessionID: string; readonly turnId: string; readonly generation?: number; readonly signal?: AbortSignal }>()
   readonly turnFrontierIds = new AccountPartitionedMap<ReadonlySet<string>>()
   readonly syncedInPlaceBarriers = new AccountPartitionedMap<Set<string>>()
+  readonly activeAdmissionCalls = new Map<string, LanguageModelV3CallOptions>()
+  readonly parkedFlights: ParkedFlightRegistry
   readonly unregisterOwnershipEviction: () => void
   unregisterBackgroundClear: () => void = () => {}
 
@@ -211,10 +205,9 @@ export class ProviderRuntime {
         })
       },
       onIdleChange: () => {
-        settleIdle(this)
+        this.notifyIdle()
       },
     })
-    this.fsCapable = this.options.permissionBridge !== undefined || this.options.assertPermission !== undefined
     this.evidenceHarness = this.options.profile.id
     this.evidenceKey = catalogEvidenceKey(this.evidenceHarness)
     this.reconcilePendingSwitch = createPendingSwitchReconcile({
@@ -277,6 +270,32 @@ export class ProviderRuntime {
       evidenceQueue: () => this.evidenceQueue,
     })
     this.permissionRouter = createPermissionRouter(this)
+    this.parkedFlights = createParkedFlightRegistry({
+      ...(options.parkedFlightTiming === undefined ? {} : { timing: options.parkedFlightTiming }),
+      onLongWaitWarning: (info) => {
+        journal(this, {
+          event: "parked-flight-long-wait",
+          childSession: info.identity.childSessionID,
+          hostSessionId: info.identity.hostSessionId,
+          normalizedAccountId: info.identity.normalizedAccountId,
+          authorityGen: info.authorityGen,
+          parkedMs: info.parkedMs,
+          toolNames: info.calls.map((call) => call.toolName),
+          callIds: info.calls.map((call) => call.callId),
+        })
+      },
+      onClientDisconnect: (info) => {
+        journal(this, {
+          event: "parked-flight-client-disconnected",
+          childSession: info.identity.childSessionID,
+          hostSessionId: info.identity.hostSessionId,
+          normalizedAccountId: info.identity.normalizedAccountId,
+          authorityGen: info.authorityGen,
+          callId: info.callId,
+          toolName: info.toolName,
+        })
+      },
+    })
     this.events = buildEngineEvents(this)
     this.unregisterOwnershipEviction = this.ownershipRegistry.registerEvictionListener(
       options.profile.id,
@@ -286,6 +305,7 @@ export class ProviderRuntime {
         if (
           this.inFlight.has(sessionID) ||
           this.settlingTurns.has(sessionID) ||
+          this.parkedFlights.isActiveFor(sessionID) ||
           (replay !== undefined && !replay.isDisposed()) ||
           [...this.activeForeignTurns.values()].some((turn) => turn.nativeSessionID === sessionID)
         ) {
@@ -323,6 +343,10 @@ export class ProviderRuntime {
   set attached(value: Set<string>) {
     this._attached = value
     this.enginePool.replaceSharedAttached(value)
+  }
+
+  notifyIdle(): void {
+    settleIdle(this)
   }
 
   isForeignAttached(accountId: string | undefined, foreignSessionID: string, scoped = accountId !== undefined): boolean {
@@ -377,10 +401,6 @@ export const registerDriverRuntime = (driver: object, runtime: ProviderRuntime):
 }
 
 export const runtimeForDriver = (driver: object): ProviderRuntime | undefined => driverRuntimes.get(driver)
-
-export const resolveQualificationVerifier = (
-  runtime: Pick<ProviderRuntime, "options">,
-): BundleQualificationVerifier | undefined => runtime.options.qualificationVerifier
 
 export const recordModelDefaultEffort = (
   runtime: ProviderRuntime,

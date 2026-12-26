@@ -52,11 +52,32 @@ Environment fallbacks for 'irm ... | iex':
   `$env:HMOC_PROJECT_DIR  Project directory to wire project-scoped opencode.json
   `$env:HMOC_CONFIGURE=1  Run interactive guided configuration after building
   `$env:HMOC_CHECK=1      Run read-only prerequisite/Harness check without editing opencode.json
-  `$env:HMOC_FORCE=1      Forward --force when all Harness CLIs are missing
+  `$env:HMOC_FORCE=1      Forward --force when no active Harness CLI is detected
   `$env:HMOC_REPO         Git repository URL or local path
   `$env:HMOC_BRANCH       Git branch or ref (default: main)
 "@ | Write-Output
   return
+}
+
+$ResolvedHome = if (-not [string]::IsNullOrWhiteSpace($HOME)) {
+  $HOME
+} elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+  $env:USERPROFILE
+} else {
+  ""
+}
+
+function Expand-HomeToken([string]$Value, [string]$Label) {
+  if ($Value -eq "~" -or $Value.StartsWith("~\") -or $Value.StartsWith("~/")) {
+    if ([string]::IsNullOrWhiteSpace($ResolvedHome)) {
+      Stop-Install "HOME or USERPROFILE must be set when $Label starts with '~'. opencode.json was not modified." 1
+    }
+    if ($Value -eq "~") {
+      return $ResolvedHome
+    }
+    return Join-Path $ResolvedHome $Value.Substring(2)
+  }
+  return $Value
 }
 
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
@@ -64,8 +85,12 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = $env:HMOC_INSTALL_DIR
   } elseif (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
     $InstallDir = Join-Path $env:LOCALAPPDATA "hmoc-steward-acp"
+  } elseif (-not [string]::IsNullOrWhiteSpace($env:XDG_DATA_HOME)) {
+    $InstallDir = Join-Path $env:XDG_DATA_HOME "hmoc-steward-acp"
+  } elseif (-not [string]::IsNullOrWhiteSpace($ResolvedHome)) {
+    $InstallDir = Join-Path (Join-Path (Join-Path $ResolvedHome ".local") "share") "hmoc-steward-acp"
   } else {
-    $InstallDir = Join-Path $HOME ".local\share\hmoc-steward-acp"
+    Stop-Install "LOCALAPPDATA, XDG_DATA_HOME, HOME, or USERPROFILE must be set (or pass -InstallDir <path>). opencode.json was not modified." 1
   }
 }
 
@@ -97,8 +122,12 @@ Assert-NotOptionValue "Repo" $Repo
 Assert-NotOptionValue "Branch" $Branch
 Assert-NotOptionValue "Project" $ProjectDir
 
+$InstallDir = Expand-HomeToken $InstallDir "InstallDir"
 $BaseDir = (Get-Location).ProviderPath
 $InstallDir = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($BaseDir, $InstallDir))
+if (-not [string]::IsNullOrWhiteSpace($ProjectDir)) {
+  $ProjectDir = Expand-HomeToken $ProjectDir "Project"
+}
 
 $UseConfigure = $Configure.IsPresent -or (Test-EnvFlag $env:HMOC_CONFIGURE)
 $UseCheck = $Check.IsPresent -or (Test-EnvFlag $env:HMOC_CHECK)
@@ -194,12 +223,12 @@ try {
   Pop-Location
 }
 
-$TuiBundle = Join-Path $InstallDir "dist\tui.js"
+$TuiBundle = Join-Path (Join-Path $InstallDir "dist") "tui.js"
 if (-not (Test-Path -LiteralPath $TuiBundle -PathType Leaf)) {
   Stop-Install "Build completed without producing $TuiBundle. Stopped without rewiring: opencode.json was not modified." 1
 }
 
-$InstallerBin = Join-Path $InstallDir "bin\hmoc-steward-acp.mjs"
+$InstallerBin = Join-Path (Join-Path $InstallDir "bin") "hmoc-steward-acp.mjs"
 if (-not (Test-Path -LiteralPath $InstallerBin -PathType Leaf)) {
   Stop-Install "Installer entry missing at $InstallerBin. Stopped without rewiring: opencode.json was not modified." 1
 }
@@ -208,6 +237,9 @@ if ($UseCheck) {
   $NodeArgs = @($InstallerBin, "--check")
   if (-not [string]::IsNullOrWhiteSpace($ProjectDir)) {
     $NodeArgs += @("--project", $ProjectDir)
+  }
+  if ($UseForce) {
+    $NodeArgs += "--force"
   }
   & node @NodeArgs
   if ($LASTEXITCODE -ne 0) {

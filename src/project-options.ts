@@ -1,11 +1,10 @@
 import {
   canonicalHarnessOptionId,
-  defaultRuntimeVariantFor,
   QUARANTINED_HARNESS_METADATA,
   REGISTERED_PROFILES,
   RUNTIME_PROFILES,
 } from "./harness-profile"
-import type { HarnessOptionKeys, HarnessProfile } from "./harness-profile"
+import type { HarnessDefaultTier, HarnessOptionKeys, HarnessProfile } from "./harness-profile-types"
 import { classifyDiagnosticFault } from "./core/conflict-diagnostics.mjs"
 import { HARNESS_DIAGNOSTIC_LABELS } from "./harness-descriptors.mjs"
 import { DEFAULT_GRANULAR_DENY_POLICY, type GranularDenyPolicy } from "./core/granular-deny-store"
@@ -14,12 +13,10 @@ import { isPlainRecord } from "./protocol/plain-record"
 export type HarnessBridgeOption = boolean | "same-provider"
 export type ResolvedBridgeMode = HarnessBridgeOption | "same-provider-auto"
 
-export type HarnessRuntimeVariant = "cli" | "language-server"
-
 export interface HarnessOptionOverlay {
   readonly bin?: string
   readonly bridge?: ResolvedBridgeMode
-  readonly runtimeVariant?: HarnessRuntimeVariant
+  readonly optIn?: boolean
 }
 
 export interface ParsedSetupOptions {
@@ -34,6 +31,7 @@ export interface PolicyScope {
   readonly registered: readonly string[]
   readonly defaultRank?: readonly string[]
   readonly optionKeys: Readonly<Record<string, HarnessOptionKeys>>
+  readonly defaultTiers?: Readonly<Record<string, HarnessDefaultTier>>
 }
 
 const RETIRED_OPTION_KEYS: ReadonlySet<string> = new Set([
@@ -113,12 +111,23 @@ const retiredOption = (key: string): Error =>
 const retiredIgnoredWarning = (key: string): string =>
   `hmoc-steward-acp plugin option ${key} is retired and ignored — select provider/model#thinking_effort in OpenCode`
 
+const retiredRuntimeVariantWarning = (key: string): string =>
+  `hmoc-steward-acp plugin option ${key} is retired and ignored — GitHub Copilot uses @github/copilot --acp CLI directly; remove runtimeVariant from opencode.json`
+
 const unknownOptionWarning = (key: string): string => {
   const verdict = classifyDiagnosticFault({ kind: "unknown-option-key", detail: key, harnessLabels: HARNESS_DIAGNOSTIC_LABELS })
   return `hmoc-steward-acp plugin option ${key} is unrecognized and ignored — ${verdict.nextStep}`
 }
 
-const parseHarnessOverlay = (id: string, raw: unknown, warnings: string[]): HarnessOptionOverlay => {
+const tier1OptInWarning = (id: string, canonicalId: string): string =>
+  `hmoc-steward-acp plugin option harnesses.${id}.optIn is ignored — "${canonicalId}" is a default Tier-1 adapter (optIn applies only to compatibility adapters)`
+
+const parseHarnessOverlay = (
+  id: string,
+  raw: unknown,
+  warnings: string[],
+  tier: HarnessDefaultTier,
+): HarnessOptionOverlay => {
   if (!isPlainRecord(raw)) {
     throw new Error(`hmoc-steward-acp plugin option harnesses.${id} must be an object`)
   }
@@ -127,12 +136,16 @@ const parseHarnessOverlay = (id: string, raw: unknown, warnings: string[]): Harn
     warnings.push(`hmoc-steward-acp plugin option harnesses.${id} is deprecated — use harnesses[${JSON.stringify(canonicalId)}] instead`)
   }
   for (const key of Object.keys(raw)) {
-    if (key === "bin" || key === "bridge" || key === "runtimeVariant") continue
+    if (key === "bin" || key === "bridge" || key === "optIn") continue
     if (isCredentialShapedOptionKey(key)) {
       throw credentialOption(`harnesses.${id}.${key}`)
     }
     if (key === "models") {
       warnings.push(retiredIgnoredWarning(`harnesses.${id}.models`))
+      continue
+    }
+    if (key === "runtimeVariant") {
+      warnings.push(retiredRuntimeVariantWarning(`harnesses.${id}.runtimeVariant`))
       continue
     }
     if (isRetiredHarnessOptionKey(key)) {
@@ -155,19 +168,22 @@ const parseHarnessOverlay = (id: string, raw: unknown, warnings: string[]): Harn
       `hmoc-steward-acp plugin option harnesses.${id}.bridge must be a boolean, "same-provider", or "same-provider-auto"`,
     )
   }
-  const runtimeVariant = raw.runtimeVariant
-  if (runtimeVariant !== undefined && defaultRuntimeVariantFor(canonicalId) === undefined) {
-    throw new Error(`hmoc-steward-acp plugin option harnesses.${id}.runtimeVariant is not supported for this Harness`)
+  const rawOptIn = raw.optIn
+  if (rawOptIn !== undefined && typeof rawOptIn !== "boolean") {
+    throw new Error(`hmoc-steward-acp plugin option harnesses.${id}.optIn must be a boolean`)
   }
-  if (runtimeVariant !== undefined && runtimeVariant !== "cli" && runtimeVariant !== "language-server") {
-    throw new Error(
-      `hmoc-steward-acp plugin option harnesses.${id}.runtimeVariant must be "cli" or "language-server"`,
-    )
+  let optIn: boolean | undefined
+  if (rawOptIn !== undefined) {
+    if (tier !== "compatibility") {
+      warnings.push(tier1OptInWarning(id, canonicalId))
+    } else {
+      optIn = rawOptIn
+    }
   }
   return {
     ...(bin === undefined ? {} : { bin }),
     ...(bridge === undefined ? {} : { bridge }),
-    ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
+    ...(optIn === undefined ? {} : { optIn }),
   }
 }
 
@@ -215,7 +231,8 @@ export const parseSetupOptions = (
   const parsedEntries = harnessesRaw === undefined
     ? undefined
     : Object.entries(harnessesRaw).flatMap(([id, entry]) => {
-        if (!scope.registered.includes(setupHarnessId(id))) {
+        const canonicalId = setupHarnessId(id)
+        if (!scope.registered.includes(canonicalId)) {
           if (isPlainRecord(entry)) {
             for (const key of Object.keys(entry)) {
               if (isCredentialShapedOptionKey(key)) throw credentialOption(`harnesses.${id}.${key}`)
@@ -224,7 +241,11 @@ export const parseSetupOptions = (
           warnings.push(unknownOptionWarning(`harnesses.${id}`))
           return []
         }
-        return [[id, parseHarnessOverlay(id, entry, warnings)] as const]
+        const tier: HarnessDefaultTier =
+          scope.defaultTiers !== undefined && Object.hasOwn(scope.defaultTiers, canonicalId)
+            ? (scope.defaultTiers[canonicalId] ?? "tier-1")
+            : "tier-1"
+        return [[id, parseHarnessOverlay(id, entry, warnings, tier)] as const]
       })
   const harnesses = parsedEntries === undefined
     ? undefined
@@ -237,6 +258,9 @@ export const parseSetupOptions = (
         const existing = merged[canonicalId]
         if (existing !== undefined && existing.bin !== undefined && overlay.bin !== undefined && existing.bin !== overlay.bin) {
           throw new Error(`hmoc-steward-acp plugin option harnesses.${id}.bin conflicts with harnesses[${JSON.stringify(canonicalId)}].bin — set one or make them equal`)
+        }
+        if (existing !== undefined && existing.optIn !== undefined && overlay.optIn !== undefined && existing.optIn !== overlay.optIn) {
+          throw new Error(`hmoc-steward-acp plugin option harnesses.${id}.optIn conflicts with harnesses[${JSON.stringify(canonicalId)}].optIn — set one or make them equal`)
         }
         legacyAliasByCanonical.set(canonicalId, id)
         merged[canonicalId] = existing === undefined ? overlay : { ...overlay, ...existing }
@@ -252,6 +276,9 @@ export const parseSetupOptions = (
         const aliasId = legacyAliasByCanonical.get(canonicalId)
         if (aliasId !== undefined && existing.bin !== undefined && overlay.bin !== undefined && existing.bin !== overlay.bin) {
           throw new Error(`hmoc-steward-acp plugin option harnesses.${aliasId}.bin conflicts with harnesses[${JSON.stringify(canonicalId)}].bin — set one or make them equal`)
+        }
+        if (aliasId !== undefined && existing.optIn !== undefined && overlay.optIn !== undefined && existing.optIn !== overlay.optIn) {
+          throw new Error(`hmoc-steward-acp plugin option harnesses.${aliasId}.optIn conflicts with harnesses[${JSON.stringify(canonicalId)}].optIn — set one or make them equal`)
         }
         merged[canonicalId] = { ...existing, ...overlay }
       }
@@ -275,15 +302,21 @@ export const parseSetupOptions = (
 }
 
 const policyScopeFor = (
-  profiles: readonly Pick<HarnessProfile, "id" | "options" | "defaultRank">[],
+  profiles: readonly Pick<HarnessProfile, "id" | "options" | "defaultRank" | "defaultTier">[],
 ): PolicyScope => {
   const optionKeys: Record<string, HarnessOptionKeys> = {}
+  const defaultTiers: Record<string, HarnessDefaultTier> = {}
   Object.setPrototypeOf(optionKeys, null)
-  for (const profile of profiles) optionKeys[profile.id] = profile.options
+  Object.setPrototypeOf(defaultTiers, null)
+  for (const profile of profiles) {
+    optionKeys[profile.id] = profile.options
+    defaultTiers[profile.id] = profile.defaultTier ?? "tier-1"
+  }
   return {
     registered: profiles.map((profile) => profile.id),
     defaultRank: profiles.filter((profile) => profile.defaultRank !== false).map((profile) => profile.id),
     optionKeys: Object.freeze(optionKeys),
+    defaultTiers: Object.freeze(defaultTiers),
   }
 }
 
@@ -322,12 +355,9 @@ export const resolveOptionsBridgeMode = (options: ParsedSetupOptions, harnessId:
   return configured ?? true
 }
 
-export const resolveOptionsRuntimeVariant = (
-  options: ParsedSetupOptions,
-  harnessId: string,
-): HarnessRuntimeVariant | undefined =>
+export const resolveOptionsOptIn = (options: ParsedSetupOptions, harnessId: string): boolean | undefined =>
   options.harnesses !== undefined && Object.hasOwn(options.harnesses, harnessId)
-    ? options.harnesses[harnessId]?.runtimeVariant
+    ? options.harnesses[harnessId]?.optIn
     : undefined
 
 export const resolveOptionsGranularDenyPolicy = (options: ParsedSetupOptions): GranularDenyPolicy =>

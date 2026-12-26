@@ -1,16 +1,13 @@
-import { createHash } from "node:crypto"
 import type { PermissionRequestParams } from "../../acp"
-import { bindingText, bindingRecord } from "../../core/native-binding"
-import type { NativeLiveTurn } from "../native-fs"
-import { ownerScopeForRoot, ownerScopeKey, toolKey, type OwnerScope } from "../tool-owner"
+import { bindingRecord, bindingText } from "../../core/native-binding"
+import { ownerScopeForRoot, type OwnerScope } from "../tool-owner"
 import { journal } from "./journal"
 import { interruptible } from "./language-stream"
-import { settleIdle } from "./lifecycle"
-import { type PermissionGate, runGates } from "./permission-gates"
+import { activePermissionTurn } from "./permission-asks"
+import { runGates } from "./permission-gates"
+import { askIdentityFor, pinnedAskId, requestKeyFor } from "./permission-identity"
 import {
-  type NativeOutcomeDetail,
   driverCloseDetail,
-  releaseHostCard,
   surfaceOutcomeNote,
   turnCancelledDetail,
   mapOutcome,
@@ -22,175 +19,9 @@ import {
   channelUnavailableDetail,
   type NativeAskSettlement,
 } from "./permission-outcomes"
-import { releaseFsWaiters } from "./permissions-fs"
-import { accountKeyOf, foreignAttachmentKey, mapDelete, mapGet, mapSet } from "./runtime-account-maps"
+import { accountKeyOf, foreignAttachmentKey, mapGet } from "./runtime-account-maps"
 import { resolveHintOwnerScope } from "./session-events"
 import type { ProviderRuntime } from "./state"
-
-export const requestKeyFor = (request: PermissionRequestParams, ownerScope?: OwnerScope): string => {
-  const rawToolCallId = bindingText(request.toolCall?.toolCallId)
-  if (ownerScope !== undefined) {
-    return rawToolCallId !== undefined
-      ? toolKey(ownerScope, rawToolCallId)
-      : `${ownerScopeKey(ownerScope)}:${JSON.stringify(request.options ?? [])}`
-  }
-  return `${request.sessionId}:${rawToolCallId ?? JSON.stringify(request.options ?? [])}`
-}
-
-export const pinnedAskId = (key: string): string =>
-  `per_nd${createHash("sha256").update(key).digest("hex").slice(0, 24)}`
-
-let nextGateSeq = 0
-
-export const gateIdFor = (
-  key: string,
-  slug: PermissionGate["slug"],
-  turnId?: string,
-  reGateSeq: number = (nextGateSeq += 1),
-): string => pinnedAskId(`${key}:${turnId ?? ""}:${reGateSeq}:${slug}`)
-
-const canonicalJson = (value: unknown): string => {
-  if (typeof value !== "object" || value === null) return JSON.stringify(value) ?? "undefined"
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`
-  const record = bindingRecord(value)
-  if (record === undefined) return "undefined"
-  return `{${Object.keys(record)
-    .filter((name) => record[name] !== undefined)
-    .sort()
-    .map((name) => `${JSON.stringify(name)}:${canonicalJson(record[name])}`)
-    .join(",")}}`
-}
-
-// Covers the delivered gated payload AND offered wire options so a mutated
-// tool call or changed option menu under one toolCallId never replays a prior verdict.
-export const askIdentityFor = (request: PermissionRequestParams): string => {
-  const call = bindingRecord(request.toolCall) ?? {}
-  const options = Array.isArray(request.options)
-    ? request.options.map((opt) => ({
-        optionId: opt.optionId,
-        id: opt.id,
-        kind: opt.kind,
-        name: opt.name,
-        securityWarning: opt.securityWarning,
-      }))
-    : undefined
-  return createHash("sha256")
-    .update(canonicalJson({
-      kind: call.kind,
-      title: call.title,
-      rawInput: call.rawInput,
-      locations: call.locations,
-      content: call.content,
-      options,
-    }))
-    .digest("hex")
-}
-
-export const activePermissionTurn = (
-  runtime: ProviderRuntime,
-  foreignSessionID: string,
-  childSessionID: string,
-  expectedTurnId?: string,
-  accountId?: string,
-  scoped = accountId !== undefined || runtime.childAccountIds.has(childSessionID),
-): NativeLiveTurn | undefined => {
-  if (runtime.closeStarted) return undefined
-  const effectiveAccountId = accountId !== undefined ? accountId : runtime.childAccountIds.get(childSessionID)
-  const live = mapGet(runtime.activeForeignTurns, foreignSessionID, effectiveAccountId, scoped)
-  if (live === undefined || live.nativeSessionID !== childSessionID) return undefined
-  if (live.signal?.aborted) return undefined
-  if (expectedTurnId !== undefined && String(live.turnId) !== expectedTurnId) return undefined
-  return live
-}
-
-export const clearTurnSettledAsks = (
-  runtime: ProviderRuntime,
-  foreignSessionID: string,
-  turnId?: string,
-  accountId?: string,
-  scoped = accountId !== undefined,
-): void => {
-  const targetKey = scoped ? accountKeyOf(accountId) : undefined
-  for (const [entryKey, key, entry] of runtime.settledAsks.scopedEntries()) {
-    if (
-      entry.foreignSessionID === foreignSessionID &&
-      (turnId === undefined || entry.turnId === turnId) &&
-      (!scoped || entryKey === undefined || entryKey === targetKey)
-    ) {
-      mapDelete(runtime.settledAsks, key, entryKey, entryKey !== undefined)
-    }
-  }
-  if (turnId !== undefined) {
-    for (const noteKey of [...runtime.notedAsks]) {
-      if (noteKey.includes(`:${turnId}:`)) runtime.notedAsks.delete(noteKey)
-    }
-  }
-}
-
-export const settleRequest = (runtime: ProviderRuntime, key: string, reply: "once" | "always" | "reject", detail?: NativeOutcomeDetail): void => {
-  const pending = runtime.pendingByRequest.get(key)
-  if (pending === undefined) return
-  runtime.pendingByRequest.delete(key)
-  for (const id of pending.gateWaiters.keys()) {
-    runtime.pendingByGate.delete(id)
-    releaseHostCard(runtime, pending.childSessionID, id)
-  }
-  for (const waiter of pending.gateWaiters.values()) waiter({ reply: "reject", source: "policy" })
-  const toolCall = pending.toolCall
-  surfaceOutcomeNote(runtime, key, `${pending.turnId}:${pending.identity}`, pending.foreignSessionID, detail, pending.accountId, pending.scoped)
-  mapSet(
-    runtime.settledAsks,
-    key,
-    {
-      foreignSessionID: pending.foreignSessionID,
-      turnId: pending.turnId,
-      toolCall,
-      identity: pending.identity,
-      reply,
-      ...(detail === undefined ? {} : { detail }),
-    },
-    pending.accountId,
-    pending.scoped,
-  )
-  journal(runtime, { event: "settled", askId: pinnedAskId(key), toolCall, reply, ...(detail === undefined ? {} : { reason: detail.reason }) })
-  for (const waiter of pending.waiters) waiter({ reply, ...(detail === undefined ? {} : { detail }) })
-  settleIdle(runtime)
-}
-
-export interface TurnPermissionScope {
-  readonly accountId?: string
-  readonly scoped?: boolean
-  readonly turnGeneration?: number
-}
-
-export const cancelTurnPermissions = (
-  runtime: ProviderRuntime,
-  foreignSessionID: string,
-  childSessionID: string,
-  turnId?: string,
-  scope?: TurnPermissionScope,
-): void => {
-  const effectiveAccountId = scope !== undefined ? scope.accountId : runtime.childAccountIds.get(childSessionID)
-  const effectiveScoped = scope !== undefined ? (scope.scoped ?? scope.accountId !== undefined) : runtime.childAccountIds.has(childSessionID)
-  const expectedAccountKey = effectiveScoped ? accountKeyOf(effectiveAccountId) : undefined
-  for (const [key, pending] of [...runtime.pendingByRequest.entries()]) {
-    if (pending.isSubagent === true) continue
-    if (pending.foreignSessionID !== foreignSessionID || pending.childSessionID !== childSessionID) continue
-    if (turnId !== undefined && pending.turnId !== turnId) continue
-    if (scope?.turnGeneration !== undefined && pending.turnGeneration !== scope.turnGeneration) continue
-    if (effectiveScoped && pending.scoped === true && accountKeyOf(pending.accountId) !== expectedAccountKey) continue
-    settleRequest(runtime, key, "reject", turnCancelledDetail(runtime, pending.toolCall))
-  }
-  clearTurnSettledAsks(runtime, foreignSessionID, turnId, effectiveAccountId, effectiveScoped)
-  releaseFsWaiters(runtime, childSessionID, {
-    foreignSessionID,
-    ...(turnId === undefined ? {} : { turnId }),
-    ...(scope?.turnGeneration === undefined ? {} : { turnGeneration: scope.turnGeneration }),
-    ...(effectiveAccountId === undefined ? {} : { accountId: effectiveAccountId }),
-    ...(effectiveScoped ? { scoped: true } : {}),
-    includeSubagents: false,
-  })
-}
 
 export const bridgePermission = async (
   runtime: ProviderRuntime,

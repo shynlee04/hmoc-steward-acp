@@ -1181,6 +1181,7 @@ describe("MH-25 spawn env + auth boundary", () => {
     const fixtureDialect: WireDialect = {
       id: "fixture-harness",
       displayName: "Fixture",
+      extractMcpCall: devinDialect.extractMcpCall,
     }
     const env = scrubSpawnEnv(
       {

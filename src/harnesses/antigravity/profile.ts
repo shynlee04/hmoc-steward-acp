@@ -15,8 +15,8 @@ import {
   type CrossOsEnv,
 } from "../../cross-os-platform"
 import type { BuiltinHarnessProfileDeclarationFor, HarnessProfile } from "../../harness-profile-types"
-import { matchesCommandBasename } from "../../launch-command-match"
 import {
+  ANTIGRAVITY_PINNED_REGISTRY_SNAPSHOT,
   ANTIGRAVITY_REGISTRY,
   antigravityManagedRoot,
   antigravityPlatform,
@@ -33,6 +33,25 @@ const appDataDir = ANTIGRAVITY_DETECT.managedArtifactDir ?? "antigravity-acp"
 
 const isLegacyAgyServerBinary = (binaryPath: string, platform: string): boolean =>
   /^agy_acp_server/i.test(pathFor(platform).basename(binaryPath))
+
+const PINNED_REGISTRY_ARGS_BY_BASENAME: ReadonlyMap<string, readonly string[]> = new Map(
+  Object.values(ANTIGRAVITY_PINNED_REGISTRY_SNAPSHOT.targets).flatMap((target) => {
+    if (target === undefined) return []
+    const base = pathFor("linux").basename(target.cmdRelPath).toLowerCase()
+    const entries: Array<[string, readonly string[]]> = [[base, target.args]]
+    if (!base.endsWith(".exe")) entries.push([`${base}.exe`, target.args])
+    return entries
+  }),
+)
+
+const pinnedRegistryArgsForBasename = (base: string): readonly string[] | undefined => {
+  const exact = PINNED_REGISTRY_ARGS_BY_BASENAME.get(base)
+  if (exact !== undefined) return exact
+  if (/^cli_windows_[^/\\]+\.exe$/i.test(base)) {
+    return ANTIGRAVITY_PINNED_REGISTRY_SNAPSHOT.targets["windows-x86_64"]?.args ?? ["acp", "--process-per-session"]
+  }
+  return undefined
+}
 
 export const ANTIGRAVITY_AUTH_MOUNT: AuthMountDescriptor = Object.freeze({
   requiredSubdirs: Object.freeze([]),
@@ -74,13 +93,13 @@ export const ANTIGRAVITY_SIGN_IN: HarnessCliCommandSpec = Object.freeze<HarnessC
   args: Object.freeze(["acp", "--login"]),
   acpSubcommand: Object.freeze(["acp", "--login"]),
   resolveCommand: ({ resolvedBin, platform }) => {
-    if (resolvedBin !== null && isLegacyAgyServerBinary(resolvedBin, platform)) {
+    if (resolvedBin === null) {
+      return [defaultCommand, "acp", "--login"]
+    }
+    if (isLegacyAgyServerBinary(resolvedBin, platform)) {
       return [resolvedBin, "--login"]
     }
-    if (resolvedBin !== null && matchesCommandBasename(pathFor(platform).basename(resolvedBin), defaultCommand)) {
-      return [resolvedBin, "acp", "--login"]
-    }
-    return [defaultCommand, "acp", "--login"]
+    return [resolvedBin, "acp", "--login"]
   },
 })
 
@@ -152,8 +171,6 @@ export const antigravityProfile: HarnessProfile & {
   badge: "Antigravity · ",
   options: { bin: resolution.optionBin ?? undefined },
   supplyChain: {
-    proprietaryClosedCli: true,
-    supportsOpenSourceUpdate: false,
     unverifiedDownloadRefusal:
       "CS-SEC-03: Linux antigravity-acp 1.5.2 archive lacks measured per-member digests; install the Antigravity CLI (`agy acp`) or set AGY_ACP_BIN / harnesses.antigravity.bin.",
   },
@@ -165,6 +182,8 @@ export const antigravityProfile: HarnessProfile & {
     ...(managedBin === undefined ? {} : { managedInstall: managedBin }),
     managedInstallFor: (env, currentManagedInstall, ctx) =>
       currentManagedInstall !== managedBin ? currentManagedInstall : managedBinFor(env, ctx),
+    managedRootFor: (env, ctx) =>
+      pathFor(ctx.platform).dirname(antigravityManagedRoot(env, ctx.platform, ctx.homedir, ctx.arch)),
     artifactDependencies: (executable) => {
       const targetPlatform = targetPlatformOfPath(executable)
       const pathApi = pathFor(targetPlatform)
@@ -176,6 +195,7 @@ export const antigravityProfile: HarnessProfile & {
       if (row?.members === undefined) return undefined
       return { binary: resolveAntigravityBinaryName(platform), members: row.members }
     },
+    managedRegistrySnapshot: ANTIGRAVITY_PINNED_REGISTRY_SNAPSHOT,
     acpVersion: ANTIGRAVITY_REGISTRY.version,
     acpVersionForTarget: (platform, arch) => antigravityPlatform(platform, arch)?.version ?? ANTIGRAVITY_REGISTRY.version,
     cliCompanion: { command: defaultCommand },
@@ -185,17 +205,31 @@ export const antigravityProfile: HarnessProfile & {
       if (/^agy_acp_server/.test(canonicalBase)) {
         return [bin, ...(antigravityPlatform(resolvedPlatform)?.args ?? [])]
       }
+      if (/^agy(?:$|[.-])/.test(canonicalBase)) {
+        return [bin, "acp"]
+      }
+      const canonicalRegistryArgs = pinnedRegistryArgsForBasename(canonicalBase)
+      if (canonicalRegistryArgs !== undefined) {
+        return [bin, ...canonicalRegistryArgs]
+      }
       const discoveredBase = discovered === undefined
         ? undefined
         : pathFor(targetPlatform ?? targetPlatformOfPath(discovered)).basename(discovered).toLowerCase()
-      if (/^agy(?:$|[.-])/.test(canonicalBase) || (discoveredBase !== undefined && /^agy(?:$|[.-])/.test(discoveredBase))) {
+      if (discoveredBase !== undefined && /^agy(?:$|[.-])/.test(discoveredBase)) {
         return [bin, "acp"]
       }
-      return [bin, ...(antigravityPlatform(resolvedPlatform)?.args ?? [])]
+      const discoveredRegistryArgs = discoveredBase === undefined
+        ? undefined
+        : pinnedRegistryArgsForBasename(discoveredBase)
+      if (discoveredRegistryArgs !== undefined) {
+        return [bin, ...discoveredRegistryArgs]
+      }
+      return [bin]
     },
   },
   dialect: antigravityDialect,
   ...permissionModesFor(ANTIGRAVITY_PERMISSION_METADATA),
+  defaultTier: "tier-1",
   harnessOwnedPolicy: true,
   modelFacet: true,
   thinkingFacet: true,
@@ -235,6 +269,6 @@ export const antigravityProfile: HarnessProfile & {
 } satisfies BuiltinHarnessProfileDeclarationFor<
   "antigravity",
   "antigravity",
-  "parameterizedModelPicker" | "defaultRank" | "defaultOutputLimit" | "clientFsTakeover",
-  "autoDownloadAllowed" | "pinnedArchives" | "defaultRuntimeVariant"
+  "parameterizedModelPicker" | "defaultRank" | "defaultOutputLimit",
+  "autoDownloadAllowed" | "pinnedArchives"
 >

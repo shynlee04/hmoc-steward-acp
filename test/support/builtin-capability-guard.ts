@@ -37,6 +37,7 @@ type ExpectedBuiltinProfileMap = {
 }
 
 export const CAPABILITY_DECISION_KEYS = [
+  "defaultTier",
   "harnessOwnedPolicy",
   "modelFacet",
   "thinkingFacet",
@@ -48,7 +49,6 @@ export const CAPABILITY_DECISION_KEYS = [
   "crossAccountLoadPatterns",
   "defaultRank",
   "defaultOutputLimit",
-  "clientFsTakeover",
   "mcpBridge",
 ] as const satisfies readonly (keyof HarnessCapabilityDecisions)[]
 
@@ -56,9 +56,6 @@ export const SUPPLY_CHAIN_KEYS = [
   "autoDownloadAllowed",
   "unverifiedDownloadRefusal",
   "pinnedArchives",
-  "proprietaryClosedCli",
-  "supportsOpenSourceUpdate",
-  "defaultRuntimeVariant",
 ] as const satisfies readonly (keyof HarnessSupplyChainPolicy)[]
 
 type RemainingProfileOptionalKey =
@@ -96,6 +93,8 @@ type BuiltinCapabilityTypeProofs = readonly [
   AssertTrue<AssertExact<typeof REGISTERED_PROFILES, readonly HarnessProfile[]>>,
   AssertTrue<AssertExact<typeof RUNTIME_PROFILES, readonly HarnessProfile[]>>,
   AssertTrue<IsAssignable<SampleDecl, ExpectedBuiltinProfileMap["devin"]>>,
+  AssertFalse<IsAssignable<Omit<SampleDecl, "defaultTier">, SampleDecl>>,
+  AssertFalse<IsAssignable<Omit<SampleDecl, "defaultTier"> & { readonly defaultTier: undefined }, SampleDecl>>,
   AssertFalse<IsAssignable<Omit<SampleDecl, "modelFacet">, SampleDecl>>,
   AssertFalse<IsAssignable<Omit<SampleDecl, "modelFacet"> & { readonly modelFacet: undefined }, SampleDecl>>,
   AssertFalse<IsAssignable<Omit<SampleDecl, "permissionMetadata">, SampleDecl>>,
@@ -110,7 +109,7 @@ type BuiltinCapabilityTypeProofs = readonly [
   AssertFalse<IsAssignable<Omit<SampleDecl, "supplyChain">, SampleDecl>>,
   AssertFalse<
     IsAssignable<
-      Omit<SampleDecl, "supplyChain"> & { readonly supplyChain: Omit<SampleDecl["supplyChain"], "proprietaryClosedCli"> },
+      Omit<SampleDecl, "supplyChain"> & { readonly supplyChain: Omit<SampleDecl["supplyChain"], "autoDownloadAllowed"> },
       SampleDecl
     >
   >,

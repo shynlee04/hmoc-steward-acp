@@ -3,21 +3,20 @@ import { isPlainRecord } from "../protocol/plain-record"
 import type { ProviderBridgeMode, ProviderConfigSource, ProviderConfigSources, ProviderScope } from "../protocol/provider-rpc"
 
 export type { ProviderConfigSource, ProviderConfigSources }
-export type ProviderConfigField = "enabled" | "binaryPath" | "bridgeMode" | "runtimeVariant"
+export type ProviderConfigField = "enabled" | "binaryPath" | "bridgeMode"
 
-type DeclarativeField = "binaryPath" | "bridgeMode" | "runtimeVariant"
+type DeclarativeField = ProviderConfigField
 
 export interface DeclarativeProviderOverride {
+  readonly optIn?: boolean
   readonly binaryPath?: string
   readonly bridgeMode?: ProviderBridgeMode
-  readonly runtimeVariant?: "cli" | "language-server"
 }
 
 export interface ProviderOverrideFields {
   readonly enabled?: boolean
   readonly binaryPath?: string | null
   readonly bridgeMode?: ProviderBridgeMode
-  readonly runtimeVariant?: "cli" | "language-server"
 }
 
 export type ProviderFieldFingerprints = Readonly<Record<string, string>>
@@ -53,7 +52,8 @@ interface EffectiveProviderOverrideInput {
 
 type MutableOverride = { -readonly [K in keyof ProviderOverrideFields]: ProviderOverrideFields[K] }
 
-const DECLARATIVE_FIELDS: readonly DeclarativeField[] = ["binaryPath", "bridgeMode", "runtimeVariant"]
+const DECLARATIVE_FIELDS: readonly DeclarativeField[] = ["enabled", "binaryPath", "bridgeMode"]
+const FINGERPRINT_DIGEST_RE = /^[0-9a-f]{64}$/
 
 const isUnsafeKey = (key: string): boolean =>
   key === "__proto__" || key === "constructor" || key === "prototype"
@@ -86,11 +86,23 @@ const cloneFingerprintTable = (
 const fieldDigest = (field: DeclarativeField, value: string | boolean): string =>
   computeBytesSha256(new TextEncoder().encode(JSON.stringify([field, value])))
 
+const declarativeValueFor = (
+  declarative: DeclarativeProviderOverride,
+  field: DeclarativeField,
+): string | boolean | undefined => {
+  if (field === "enabled") {
+    return Object.hasOwn(declarative, "optIn") && typeof declarative.optIn === "boolean"
+      ? declarative.optIn
+      : undefined
+  }
+  if (!Object.hasOwn(declarative, field)) return undefined
+  return declarative[field]
+}
+
 const declarativeFingerprints = (declarative: DeclarativeProviderOverride): ProviderFieldFingerprints => {
   const out: Record<string, string> = {}
   for (const field of DECLARATIVE_FIELDS) {
-    if (!Object.hasOwn(declarative, field)) continue
-    const value = declarative[field]
+    const value = declarativeValueFor(declarative, field)
     if (value !== undefined) out[field] = fieldDigest(field, value)
   }
   return out
@@ -102,66 +114,125 @@ const validKvField = (stored: string | undefined, expected: string | undefined):
 const parseBridgeMode = (v: unknown): ProviderBridgeMode | undefined =>
   typeof v === "boolean" || v === "same-provider" || v === "same-provider-auto" ? v : undefined
 
-const parseOverrideFields = (v: unknown): ProviderOverrideFields | undefined => {
-  if (!isPlainRecord(v)) return undefined
+export type OverrideDocumentSliceParseResult =
+  | { readonly kind: "ok"; readonly slice: ProviderOverrideDocumentSlice }
+  | { readonly kind: "invalid"; readonly reason: string }
+
+const parseOverrideFieldsStrict = (
+  v: unknown,
+  harnessId: string,
+): { readonly kind: "ok"; readonly value: ProviderOverrideFields } | { readonly kind: "invalid"; readonly reason: string } => {
+  if (!isPlainRecord(v)) return { kind: "invalid", reason: `overrides.${harnessId} must be a plain object` }
   const rawEnabled = ownEntry(v, "enabled")
+  if (Object.hasOwn(v, "enabled") && rawEnabled !== undefined && typeof rawEnabled !== "boolean") {
+    return { kind: "invalid", reason: `overrides.${harnessId}.enabled must be a boolean` }
+  }
+  const rawOptIn = ownEntry(v, "optIn")
+  if (Object.hasOwn(v, "optIn") && rawOptIn !== undefined && typeof rawOptIn !== "boolean") {
+    return { kind: "invalid", reason: `overrides.${harnessId}.optIn must be a boolean` }
+  }
+  if (typeof rawEnabled === "boolean" && typeof rawOptIn === "boolean" && rawEnabled !== rawOptIn) {
+    return { kind: "invalid", reason: `overrides.${harnessId}.enabled conflicts with optIn` }
+  }
   const rawBinaryPath = ownEntry(v, "binaryPath")
+  if (Object.hasOwn(v, "binaryPath") && rawBinaryPath !== undefined && rawBinaryPath !== null && typeof rawBinaryPath !== "string") {
+    return { kind: "invalid", reason: `overrides.${harnessId}.binaryPath must be a string or null` }
+  }
   const rawBridgeMode = ownEntry(v, "bridgeMode")
+  if (Object.hasOwn(v, "bridgeMode") && rawBridgeMode !== undefined && parseBridgeMode(rawBridgeMode) === undefined) {
+    return { kind: "invalid", reason: `overrides.${harnessId}.bridgeMode has an invalid value` }
+  }
   const rawRuntimeVariant = ownEntry(v, "runtimeVariant")
-  const enabled = typeof rawEnabled === "boolean" ? rawEnabled : undefined
+  if (Object.hasOwn(v, "runtimeVariant") && rawRuntimeVariant !== undefined && typeof rawRuntimeVariant !== "string") {
+    return { kind: "invalid", reason: `overrides.${harnessId}.runtimeVariant must be a string` }
+  }
+  const enabled = typeof rawEnabled === "boolean" ? rawEnabled : typeof rawOptIn === "boolean" ? rawOptIn : undefined
   const binaryPath = rawBinaryPath === null ? null : typeof rawBinaryPath === "string" ? rawBinaryPath : undefined
   const bridgeMode = parseBridgeMode(rawBridgeMode)
-  const runtimeVariant = rawRuntimeVariant === "cli" || rawRuntimeVariant === "language-server" ? rawRuntimeVariant : undefined
   return {
-    ...(enabled === undefined ? {} : { enabled }),
-    ...(binaryPath === undefined ? {} : { binaryPath }),
-    ...(bridgeMode === undefined ? {} : { bridgeMode }),
-    ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
+    kind: "ok",
+    value: {
+      ...(enabled === undefined ? {} : { enabled }),
+      ...(binaryPath === undefined ? {} : { binaryPath }),
+      ...(bridgeMode === undefined ? {} : { bridgeMode }),
+    },
   }
 }
 
-const parseDeclarativeFingerprints = (raw: unknown): ProviderFingerprintTable | undefined => {
-  if (!isPlainRecord(raw)) return undefined
+const parseDeclarativeFingerprintsStrict = (
+  raw: unknown,
+  label: string,
+): { readonly kind: "ok"; readonly table: ProviderFingerprintTable | undefined } | { readonly kind: "invalid"; readonly reason: string } => {
+  if (!isPlainRecord(raw)) return { kind: "invalid", reason: `${label} must be a plain object` }
   const table: Record<string, ProviderFieldFingerprints> = {}
   for (const [harnessId, entry] of Object.entries(raw)) {
-    if (isUnsafeKey(harnessId) || !isPlainRecord(entry)) continue
+    if (isUnsafeKey(harnessId) || !isPlainRecord(entry)) {
+      return { kind: "invalid", reason: `${label}.${harnessId} must be a plain object` }
+    }
     const fields: Record<string, string> = {}
-    for (const field of DECLARATIVE_FIELDS) {
-      const value = ownEntry(entry, field)
-      if (typeof value === "string") fields[field] = value
+    for (const [fieldKey, value] of Object.entries(entry)) {
+      if (isUnsafeKey(fieldKey) || typeof value !== "string") {
+        return { kind: "invalid", reason: `${label}.${harnessId}.${fieldKey} must be a string` }
+      }
+      if (fieldKey === "enabled" || fieldKey === "binaryPath" || fieldKey === "bridgeMode") {
+        if (!FINGERPRINT_DIGEST_RE.test(value)) {
+          return { kind: "invalid", reason: `${label}.${harnessId}.${fieldKey} must be a lowercase 64-hex sha256 digest` }
+        }
+        fields[fieldKey] = value
+      }
     }
     if (Object.keys(fields).length > 0) table[harnessId] = fields
   }
-  return Object.keys(table).length === 0 ? undefined : table
+  return { kind: "ok", table: Object.keys(table).length === 0 ? undefined : table }
 }
 
-const parseProjectDeclarativeFingerprints = (raw: unknown): ProviderProjectFingerprintTable | undefined => {
-  if (!isPlainRecord(raw)) return undefined
-  const projects: Record<string, ProviderFingerprintTable> = {}
-  for (const [projectKey, tableRaw] of Object.entries(raw)) {
-    if (projectKey === "" || isUnsafeKey(projectKey)) continue
-    const parsed = parseDeclarativeFingerprints(tableRaw)
-    if (parsed !== undefined) projects[projectKey] = parsed
+export const parseOverrideDocumentSliceStrict = (
+  raw: Readonly<Record<string, unknown>>,
+): OverrideDocumentSliceParseResult => {
+  if (Object.hasOwn(raw, "providers") && ownEntry(raw, "providers") !== undefined) {
+    return { kind: "invalid", reason: "unexpected providers field in v1 provider settings document" }
   }
-  return Object.keys(projects).length === 0 ? undefined : projects
-}
-
-export const parseOverrideDocumentSlice = (raw: Readonly<Record<string, unknown>>): ProviderOverrideDocumentSlice => {
   const overrides: Record<string, ProviderOverrideFields> = {}
-  const rawOverrides = ownEntry(raw, "overrides")
-  if (isPlainRecord(rawOverrides)) {
-    for (const [k, entry] of Object.entries(rawOverrides)) {
-      if (isUnsafeKey(k)) continue
-      const parsed = parseOverrideFields(entry)
-      if (parsed !== undefined) overrides[k] = parsed
+  if (Object.hasOwn(raw, "overrides") && raw.overrides !== undefined) {
+    if (!isPlainRecord(raw.overrides)) {
+      return { kind: "invalid", reason: "overrides must be a plain object" }
+    }
+    for (const [k, entry] of Object.entries(raw.overrides)) {
+      if (isUnsafeKey(k)) return { kind: "invalid", reason: "overrides contains an unsafe key" }
+      const parsed = parseOverrideFieldsStrict(entry, k)
+      if (parsed.kind === "invalid") return parsed
+      overrides[k] = parsed.value
     }
   }
-  const declarative = parseDeclarativeFingerprints(ownEntry(raw, "declarativeFingerprints"))
-  const projectDeclarative = parseProjectDeclarativeFingerprints(ownEntry(raw, "projectDeclarativeFingerprints"))
+  let declarative: ProviderFingerprintTable | undefined
+  if (Object.hasOwn(raw, "declarativeFingerprints") && raw.declarativeFingerprints !== undefined) {
+    const parsedDecl = parseDeclarativeFingerprintsStrict(raw.declarativeFingerprints, "declarativeFingerprints")
+    if (parsedDecl.kind === "invalid") return parsedDecl
+    declarative = parsedDecl.table
+  }
+  let projectDeclarative: ProviderProjectFingerprintTable | undefined
+  if (Object.hasOwn(raw, "projectDeclarativeFingerprints") && raw.projectDeclarativeFingerprints !== undefined) {
+    if (!isPlainRecord(raw.projectDeclarativeFingerprints)) {
+      return { kind: "invalid", reason: "projectDeclarativeFingerprints must be a plain object" }
+    }
+    const projects: Record<string, ProviderFingerprintTable> = {}
+    for (const [projectKey, tableRaw] of Object.entries(raw.projectDeclarativeFingerprints)) {
+      if (projectKey === "" || isUnsafeKey(projectKey)) {
+        return { kind: "invalid", reason: "projectDeclarativeFingerprints contains an invalid project key" }
+      }
+      const parsedTable = parseDeclarativeFingerprintsStrict(tableRaw, `projectDeclarativeFingerprints.${projectKey}`)
+      if (parsedTable.kind === "invalid") return parsedTable
+      if (parsedTable.table !== undefined) projects[projectKey] = parsedTable.table
+    }
+    if (Object.keys(projects).length > 0) projectDeclarative = projects
+  }
   return {
-    overrides,
-    ...(declarative === undefined ? {} : { declarativeFingerprints: declarative }),
-    ...(projectDeclarative === undefined ? {} : { projectDeclarativeFingerprints: projectDeclarative }),
+    kind: "ok",
+    slice: {
+      overrides,
+      ...(declarative === undefined ? {} : { declarativeFingerprints: declarative }),
+      ...(projectDeclarative === undefined ? {} : { projectDeclarativeFingerprints: projectDeclarative }),
+    },
   }
 }
 
@@ -177,17 +248,16 @@ export const buildOverrideFingerprintTarget = (input: {
       kind: "global-doc",
       projectKey: input.activeProjectKey,
       fingerprint:
-        input.field === "enabled" || input.activeProjectKey === undefined
+        input.activeProjectKey === undefined
           ? undefined
           : declarativeFingerprints(input.activeDeclarative())[input.field],
     }
   }
   return {
     kind: "project-doc",
-    fingerprint:
-      input.field === "enabled" || !input.activeScopeMatch
-        ? undefined
-        : declarativeFingerprints(input.activeDeclarative())[input.field],
+    fingerprint: !input.activeScopeMatch
+      ? undefined
+      : declarativeFingerprints(input.activeDeclarative())[input.field],
   }
 }
 
@@ -308,35 +378,33 @@ const resolveEffectiveProviderOverride = (input: EffectiveProviderOverrideInput)
     enabled: "default",
     binaryPath: "default",
     bridgeMode: "default",
-    runtimeVariant: "default",
   }
-  const take = (layer: ProviderOverrideLayer, field: ProviderConfigField, source: "project-kv" | "global-kv"): boolean => {
+  const take = (layer: ProviderOverrideLayer, field: ProviderConfigField): boolean => {
     if (!Object.hasOwn(layer.override, field)) return false
     if (layer.override[field] === undefined) return false
     if (current === undefined) return true
-    const expected = field === "enabled" ? undefined : ownEntry(current, field)
-    if (source === "global-kv" && expected === undefined) return true
+    const expected = ownEntry(current, field)
     return validKvField(ownEntry(layer.fingerprints, field), expected)
   }
   for (const layer of layers) {
-    if (override.enabled === undefined && take(layer, "enabled", layer.source)) {
+    if (override.enabled === undefined && take(layer, "enabled")) {
       override.enabled = layer.override.enabled
       sources.enabled = layer.source
     }
-    if (override.binaryPath === undefined && take(layer, "binaryPath", layer.source)) {
+    if (override.binaryPath === undefined && take(layer, "binaryPath")) {
       override.binaryPath = layer.override.binaryPath
       sources.binaryPath = layer.source
     }
-    if (override.bridgeMode === undefined && take(layer, "bridgeMode", layer.source)) {
+    if (override.bridgeMode === undefined && take(layer, "bridgeMode")) {
       override.bridgeMode = layer.override.bridgeMode
       sources.bridgeMode = layer.source
     }
-    if (override.runtimeVariant === undefined && take(layer, "runtimeVariant", layer.source)) {
-      override.runtimeVariant = layer.override.runtimeVariant
-      sources.runtimeVariant = layer.source
-    }
   }
   if (input.declarative !== undefined) {
+    if (override.enabled === undefined && Object.hasOwn(input.declarative, "optIn") && typeof input.declarative.optIn === "boolean") {
+      override.enabled = input.declarative.optIn
+      sources.enabled = "declarative"
+    }
     if (override.binaryPath === undefined && Object.hasOwn(input.declarative, "binaryPath") && input.declarative.binaryPath !== undefined) {
       override.binaryPath = input.declarative.binaryPath
       sources.binaryPath = "declarative"
@@ -344,10 +412,6 @@ const resolveEffectiveProviderOverride = (input: EffectiveProviderOverrideInput)
     if (override.bridgeMode === undefined && Object.hasOwn(input.declarative, "bridgeMode") && input.declarative.bridgeMode !== undefined) {
       override.bridgeMode = input.declarative.bridgeMode
       sources.bridgeMode = "declarative"
-    }
-    if (override.runtimeVariant === undefined && Object.hasOwn(input.declarative, "runtimeVariant") && input.declarative.runtimeVariant !== undefined) {
-      override.runtimeVariant = input.declarative.runtimeVariant
-      sources.runtimeVariant = "declarative"
     }
   }
   return { override, sources }

@@ -22,8 +22,6 @@ export interface TurnSideEffects {
   plans: number
   subagentEvents: number
   permissionAsks: number
-  fsReads: number
-  fsWrites: number
 }
 
 export const createTurnSideEffects = (): TurnSideEffects => ({
@@ -33,8 +31,6 @@ export const createTurnSideEffects = (): TurnSideEffects => ({
   plans: 0,
   subagentEvents: 0,
   permissionAsks: 0,
-  fsReads: 0,
-  fsWrites: 0,
 })
 
 export const hasTurnSideEffects = (effects: TurnSideEffects): boolean =>
@@ -43,9 +39,7 @@ export const hasTurnSideEffects = (effects: TurnSideEffects): boolean =>
   effects.toolCalls > 0 ||
   effects.plans > 0 ||
   effects.subagentEvents > 0 ||
-  effects.permissionAsks > 0 ||
-  effects.fsReads > 0 ||
-  effects.fsWrites > 0
+  effects.permissionAsks > 0
 
 export const isQuotaStopReason = (dialect: WireDialect, stopReason: string | undefined): stopReason is string =>
   typeof stopReason === "string" && dialect.isQuotaStopReason?.(stopReason) === true

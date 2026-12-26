@@ -112,10 +112,10 @@ describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins
     expect(claudeAcpProfile.launch.acpVersion).toBe("0.118.1")
     expect(cursorProfile.launch.acpVersion).toBe("2026.12.10")
     expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.129")
-    expect(githubCopilotProfile.launch.variantArgv?.("npx", "language-server", "npx")).toEqual([
+    expect(githubCopilotProfile.launch.argv("npx", "npx")).toEqual([
       "npx",
       "-y",
-      "@github/copilot-language-server@1.582.0",
+      "@github/copilot@1.0.129",
       "--acp",
     ])
     expect(claudeAcpProfile.supplyChain?.pinnedArchives?.["darwin-aarch64"]?.archive).toContain("/v0.118.1/")
@@ -200,14 +200,13 @@ describe("ACP-V2-14 Pillar 1: Cursor -> Grok Build unified host alignment & pins
     })).toMatchObject({ inputTokens: 80, outputTokens: 30, cachedReadTokens: 15, cachedWriteTokens: 8, reasoningTokens: 12 })
   })
 
-  test("harnessUiDescriptor updates cursor labels to Cursor / Grok Build and carries Copilot runtimeVariantLabels", () => {
+  test("harnessUiDescriptor updates cursor labels to Cursor / Grok Build and omits retired Copilot runtimeVariantLabels", () => {
     const cursorUi = harnessUiDescriptor("cursor")
     expect(cursorUi.authMethodOptions.some((opt) => opt.label.includes("Cursor / Grok Build"))).toBe(true)
     expect(cursorUi.authMethodOptions.some((opt) => opt.label.includes("xAI"))).toBe(true)
 
     const copilotUi = harnessUiDescriptor("github-copilot")
-    expect(copilotUi.runtimeVariantLabels?.options.map((opt) => opt.value)).toEqual(["cli", "language-server"])
-    expect(copilotUi.runtimeVariantLabels?.description.length).toBeGreaterThan(0)
+    expect("runtimeVariantLabels" in copilotUi).toBe(false)
     expect(devinProfile.askingMode).toBeUndefined()
     expect(devinProfile.askingModes).toBeUndefined()
   })
@@ -1921,7 +1920,7 @@ rl.on("line", (line) => {
     expect((await readAuthState(storage, "cursor"))?.state).toBe("signed-in")
   }, 30_000)
 
-  test("B-2: probeManualAccountAuth resolves symlinked npx -> npx-cli.js (with fallbackCommands & runtimeVariant) and symlinked agy -> custom-launcher via resolveLaunch", async () => {
+  test("B-2: probeManualAccountAuth resolves symlinked npx -> npx-cli.js (with fallbackCommands) and symlinked agy -> custom-launcher via resolveLaunch", async () => {
     const dir = scratchDir("acp-v2-14-b2-symlink-probe-")
     const binDir = join(dir, "bin")
     const agyAccountDir = join(dir, "accounts", "antigravity", "acct_agy_1")
@@ -1980,7 +1979,7 @@ rl.on("line", (line) => {
       "@agentclientprotocol/claude-agent-acp@0.118.1",
     ])
 
-    // 2. github-copilot with symlinked npxLink and runtimeVariant:"language-server" preserves variantArgv.
+    // 2. github-copilot with symlinked npxLink preserves CLI packageRunnerArgv.
     await probeManualAccountAuth({
       profile: githubCopilotProfile,
       resolvedBin: npxLink,
@@ -1989,11 +1988,10 @@ rl.on("line", (line) => {
       baseEnv: { PATH: binDir },
       settingsEnv: {},
       oauthBinaryKind: "vendor-cli",
-      runtimeVariant: "language-server",
     })
     expect(JSON.parse(readFileSync(npxArgvFile, "utf8"))).toEqual([
       "-y",
-      "@github/copilot-language-server@1.582.0",
+      "@github/copilot@1.0.129",
       "--acp",
     ])
 

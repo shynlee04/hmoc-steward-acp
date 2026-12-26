@@ -19,10 +19,9 @@ import { devinProfile, type HarnessProfile } from "../src/harness-profile"
 import { claudeFixtureProfile } from "./support/profile"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { cursorFixtureProfile } from "./support/profile"
-import { asString, type FailureClass, type WireDialect } from "../src/wire-dialect"
+import { asString, devinDialect, standardDialect, type FailureClass, type WireDialect } from "../src/wire-dialect"
 import { prepareProfileEngine, spawnProfileEngine } from "../src/engine-launch"
 import { AcpError } from "../src/acp"
-import { devinDialect, standardDialect } from "../src/wire-dialect"
 import { DEVIN_WIRE } from "./support/dialect-fixtures"
 import { simulatedNativeIds } from "./support/native-inputs"
 import { verifiedChildParentage } from "./support/parentage"
@@ -380,6 +379,7 @@ describe("E3 matrix — expired-session", () => {
     const customDialect: WireDialect = {
       id: "custom-fixture",
       displayName: "Custom Fixture",
+      extractMcpCall: standardDialect.extractMcpCall,
       errorData: (data) => {
         const raw = asString(data["failureClass"])
         return { failureClass: raw === undefined ? undefined : allowedClasses.get(raw) }

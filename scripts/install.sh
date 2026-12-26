@@ -25,7 +25,7 @@ Options:
   --project [dir]    Wire project-scoped opencode.json instead of global config (default: current directory)
   --configure        Run interactive guided configuration after building (requires a TTY)
   --check            Build and run read-only prerequisite/Harness detection without modifying opencode.json
-  --force            Forward --force to the installer when all Harness CLIs are missing
+  --force            Forward --force to the installer when no active Harness CLI is detected
   --repo <url>       Git repository URL or local path (default: https://github.com/shynlee04/hmoc-steward-acp.git)
   --branch <name>    Git branch or ref to install (default: main)
   -h, --help         Show this help text and exit
@@ -134,9 +134,33 @@ for val in "$INSTALL_DIR" "$REPO" "$BRANCH"; do
 done
 
 case "$INSTALL_DIR" in
+  "~")
+    [ -n "${HOME:-}" ] || die "HOME must be set when --dir starts with '~'." "opencode.json was not modified."
+    INSTALL_DIR="$HOME"
+    ;;
+  "~/"*)
+    [ -n "${HOME:-}" ] || die "HOME must be set when --dir starts with '~'." "opencode.json was not modified."
+    INSTALL_DIR="${HOME%/}${INSTALL_DIR#?}"
+    ;;
+esac
+
+case "$INSTALL_DIR" in
   /*) ;;
   *) INSTALL_DIR="$PWD/$INSTALL_DIR" ;;
 esac
+
+if [ -n "$PROJECT_DIR" ]; then
+  case "$PROJECT_DIR" in
+    "~")
+      [ -n "${HOME:-}" ] || die "HOME must be set when --project starts with '~'." "opencode.json was not modified."
+      PROJECT_DIR="$HOME"
+      ;;
+    "~/"*)
+      [ -n "${HOME:-}" ] || die "HOME must be set when --project starts with '~'." "opencode.json was not modified."
+      PROJECT_DIR="${HOME%/}${PROJECT_DIR#?}"
+      ;;
+  esac
+fi
 
 missing_tools=()
 for tool in git bun node; do
@@ -208,6 +232,9 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
   args=("--check")
   if [ "$PROJECT_MODE" -eq 1 ]; then
     args+=("--project" "$PROJECT_DIR")
+  fi
+  if [ "$FORCE" -eq 1 ]; then
+    args+=("--force")
   fi
   exec node "$INSTALLER_BIN" "${args[@]}"
 fi

@@ -1,6 +1,6 @@
 import { isPlainRecord } from "../../protocol/plain-record"
 import type { BridgeContinuationRead } from "../bridge/request"
-import type { McpToolAnnotations, McpToolCallResult, SubagentToolContext } from "./subagent-tool"
+import { hasCustomSameProvider, type McpToolAnnotations, type McpToolCallResult, type SubagentToolContext } from "./subagent-tool"
 
 export const OPENCODE_SUBAGENT_CANCEL_TOOL_NAME = "opencode_subagent_cancel"
 
@@ -89,6 +89,17 @@ export const createOpenCodeSubagentCancelHandler = (
     }
     if (ctx.subagentPort.cancelSubagents === undefined) {
       return refused("Delegation unavailable: host bridge does not expose subagent cancellation.")
+    }
+    if (bridgeMode === "same-provider-auto") {
+      try {
+        const agents = await ctx.subagentPort.listAgents(ctx.parentSessionID)
+        if (!hasCustomSameProvider(agents, ctx)) {
+          return refused("Delegation refused: no same-provider custom subagents are configured (bridge: same-provider-auto).")
+        }
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        return refused(`Delegation refused: unable to verify same-provider custom subagents (${detail}).`)
+      }
     }
 
     const collected: string[] = []

@@ -5,6 +5,7 @@ import { asPlainRecord, isPlainRecord } from "../../protocol/plain-record"
 import type { CanonicalHarnessSession, NativeDelegationDriver, OwnedTrajectoryBinding } from "../provider-types"
 import { cleanPersistedOwnedBinding, PENDING_SWITCH_PREFIX, readSessionBindingDocument } from "./binding-format"
 import { persistBinding, readBindingKey, readSessionBinding, StorageDurabilityUncertainError } from "./binding-storage"
+import { abortSettleWaitMs, raceBoundedInterruptible, sessionCancelSettleMs } from "./cancel-deadline"
 import {
   awaitRaceTimeout,
   buildCompactionSyncedResult,
@@ -14,6 +15,7 @@ import {
 } from "./compaction-codec"
 import { createCompactionToolTracker, hasPositiveNativeCompactionCapability } from "./compaction-verdict"
 import { journal } from "./journal"
+import { cancelSessionMcpBridgeInFlight } from "./mcp-bridge-session"
 import { accountKeyOf, mapGet, mapHas } from "./runtime-account-maps"
 import { normalizeSteerSelection } from "./session-ownership"
 import { type CompactionWaiter, type ProviderRuntime, runtimeForDriver } from "./state"
@@ -288,6 +290,20 @@ export const runSyncedCompaction = async (
 ): Promise<CompactionSyncResult> => {
   const runtime = driver === undefined ? undefined : runtimeForDriver(driver)
   if (runtime === undefined) return { kind: "fallback", reason: "no-runtime" }
+  if (runtime.parkedFlights.isParkedOrCollecting(input.sessionID)) {
+    runtime.parkedFlights.beginCancel(input.sessionID, "compacted", sessionCancelSettleMs())
+    cancelSessionMcpBridgeInFlight(runtime, `${PENDING_SWITCH_PREFIX}${input.sessionID}`, input.sessionID)
+    for (const turn of runtime.activeForeignTurns.values()) {
+      if (turn.nativeSessionID === input.sessionID) {
+        await Promise.resolve(turn.cancelTurn?.(undefined)).catch(() => {})
+      }
+    }
+    const settle = runtime.settlingTurns.get(input.sessionID)
+    if (settle !== undefined) {
+      await raceBoundedInterruptible(settle, abortSettleWaitMs())
+    }
+    return { kind: "fallback", reason: "busy" }
+  }
   let readResult: Awaited<ReturnType<typeof readSessionBinding>>
   try { readResult = await readSessionBinding(runtime, input.sessionID) } catch (error) {
     if (error instanceof StorageDurabilityUncertainError) return { kind: "fallback", reason: "storage-durability-uncertain" }
@@ -308,7 +324,10 @@ export const runSyncedCompaction = async (
     return { kind: "fallback", reason: "foreign-session-unattached" }
   }
   const isBusy = () =>
-    runtime.inFlight.has(input.sessionID) || runtime.settlingTurns.has(input.sessionID) || runtime.activeForeignTurns.hasFor(accountId, foreignSessionID)
+    runtime.inFlight.has(input.sessionID) ||
+    runtime.settlingTurns.has(input.sessionID) ||
+    runtime.parkedFlights.isActiveFor(input.sessionID) ||
+    runtime.activeForeignTurns.hasFor(accountId, foreignSessionID)
   // Claim turn, settlement, foreign-turn, and compaction slots synchronously before the first await.
   if (isBusy() || runtime.compactionLocks.hasFor(accountId, foreignSessionID)) return { kind: "fallback", reason: "busy" }
   if (bound.phase !== "acknowledged") {

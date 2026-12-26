@@ -140,7 +140,7 @@ describe("VJ-5 compatibility and truthful degradation", () => {
     const newer = await bootJourney({ appVersion: "2.4.2" })
     boots.push(newer)
 
-    const expectedProviders = ["antigravity", "claude-acp", "cursor", "devin", "github-copilot-acp"]
+    const expectedProviders = ["antigravity", "cursor", "devin"]
     expect([...hostDoubleProviderRows(older.context).keys()].sort()).toEqual(expectedProviders)
     expect([...hostDoubleProviderRows(newer.context).keys()].sort()).toEqual(expectedProviders)
     expect([...older.languages.keys()].sort()).toEqual(expectedProviders)
@@ -183,7 +183,7 @@ describe("VJ-5 compatibility and truthful degradation", () => {
     expect(deleteHostContextPath(raw.context, "rpc")).toBe(true)
     expect(deleteHostContextPath(raw.context, "skill.transform")).toBe(true)
     expect(admitServerHost(raw.context).kind).toBe("admitted")
-    const expectedProviders = ["antigravity", "claude-acp", "cursor", "devin", "github-copilot-acp"]
+    const expectedProviders = ["antigravity", "cursor", "devin"]
     expect([...hostDoubleProviderRows(host.context).keys()].sort()).toEqual(expectedProviders)
     expect([...host.languages.keys()].sort()).toEqual(expectedProviders)
     expect(hostDoubleProviderRows(host.context).has("freebuff")).toBe(false)

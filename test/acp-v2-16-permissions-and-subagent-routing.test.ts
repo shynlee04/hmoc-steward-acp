@@ -2781,7 +2781,9 @@ describe("ACP-V2-16 Slice 3B: continuity sync, root/child compaction-model switc
     const params = { name: "opencode_subagent", arguments: { agent: "reviewer", prompt: "review" } }
     expect(await request("tools/call", params)).toMatchObject({ result: { content: [{ text: expect.stringContaining("mcp-done") }] } })
     mode = "same-provider-auto"
-    expect(await request("tools/call", params)).toMatchObject({ result: { isError: true } })
+    expect(await request("tools/call", params)).toMatchObject({
+      error: { code: -32601, message: expect.stringContaining("opencode_subagent") },
+    })
     expect(await request("tools/list")).toMatchObject({ result: { tools: [] } })
     expect(launches).toEqual(["reviewer"])
     customProvider = "devin"

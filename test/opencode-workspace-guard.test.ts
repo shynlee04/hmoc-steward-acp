@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, test } from "bun:test"
@@ -6,15 +6,10 @@ import { isHostPlatformFs } from "../src/cross-os-platform"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { devinProfile } from "../src/harness-profile"
 import { startSessionMcpBridge } from "../src/opencode/mcp-bridge/server"
-import { createNativeFsMediator, defaultFsIo, type NativeFsAssertInput } from "../src/opencode/native-fs"
 import { createOAuthIntegrationController } from "../src/opencode/oauth-integration"
 import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
-import type { HostPermissionAskInput } from "../src/opencode/host-permission"
-import { fsAssertFor } from "../src/opencode/runtime/permissions-fs"
-import { ProviderRuntime } from "../src/opencode/runtime/state"
 import { createWorkspaceGuard } from "../src/opencode/workspace-guard"
 import type { WorkspaceGuardIo } from "../src/opencode/workspace-guard"
-import { verifiedChildParentage } from "./support/parentage"
 
 const missing = (): Error => Object.assign(new Error("missing"), { code: "ENOENT" })
 
@@ -116,118 +111,7 @@ for (const target of targets) {
   })
 }
 
-describe("client-fs pre-slash save representability (Item #2)", () => {
-  test("darwin client-fs omits save on backslash and wildcard paths without rawResources on assert input while win32 keeps valid save", async () => {
-    const darwinAsserts: NativeFsAssertInput[] = []
-    const darwinMediator = createNativeFsMediator({
-      platform: "darwin",
-      resolveLiveTurn: () => ({ nativeSessionID: "ses_child", agent: "coder", cwd: "/workspace", turnId: 1 }),
-      assertPermission: async (input) => {
-        darwinAsserts.push(input)
-      },
-      io: {
-        readFile: async () => "ok",
-        writeFile: async () => {},
-        realpath: async (p) => p,
-        lstat: async () => ({ isSymbolicLink: () => false }),
-        readlink: async () => "",
-      },
-    })
-    await darwinMediator.onReadTextFile({ sessionId: "for_1", path: "/workspace/a\\b.ts" })
-    await darwinMediator.onReadTextFile({ sessionId: "for_1", path: "/outside/dir\\sub/file.txt" })
-    await darwinMediator.onReadTextFile({ sessionId: "for_1", path: "/tmp/*/secret.txt" })
-    expect(darwinAsserts.length).toBeGreaterThanOrEqual(5)
-    for (const entry of darwinAsserts) {
-      expect(entry.save).toBeUndefined()
-      expect("rawResources" in entry).toBe(false)
-    }
-
-    const winAsserts: NativeFsAssertInput[] = []
-    const winMediator = createNativeFsMediator({
-      platform: "win32",
-      resolveLiveTurn: () => ({ nativeSessionID: "ses_child", agent: "coder", cwd: "C:\\workspace", turnId: 1 }),
-      assertPermission: async (input) => {
-        winAsserts.push(input)
-      },
-      io: {
-        readFile: async () => "ok",
-        writeFile: async () => {},
-        realpath: async (p) => p,
-        lstat: async () => ({ isSymbolicLink: () => false }),
-        readlink: async () => "",
-      },
-    })
-    await winMediator.onReadTextFile({ sessionId: "for_1", path: "C:\\outside\\dir\\file.txt" })
-    expect(winAsserts.map((a) => [a.action, a.save])).toEqual([
-      ["external_directory", ["C:/outside/dir/*"]],
-      ["read", ["C:/outside/dir/file.txt"]],
-    ])
-    for (const entry of winAsserts) {
-      expect("rawResources" in entry).toBe(false)
-    }
-  })
-
-  test("fsAssertFor respects omitted save on /tmp/*/secret.txt external_directory and backslash paths", async () => {
-    const asked: HostPermissionAskInput[] = []
-    const storage = new Map<string, unknown>()
-    const runtime = new ProviderRuntime({
-      sessionParentage: verifiedChildParentage(),
-      profile: antigravityProfile,
-      cwd: "/workspace",
-      storage: {
-        get: async (k) => storage.get(k),
-        set: async (k, v) => { storage.set(k, v) },
-        remove: async (k) => { storage.delete(k) },
-      },
-      spawnEngine: async () => { throw new Error("unused") },
-      permissionBridge: {
-        ask: async (input) => {
-          asked.push(input)
-          return { kind: "decided", id: input.id, effect: "allow" }
-        },
-        reject: async () => {},
-        observeAsked: () => {},
-        observeReplied: () => {},
-        observeEvaluate: () => {},
-        hasPending: () => false,
-        reconcile: async () => {},
-      },
-    })
-    runtime.activeForeignTurns.set("for_1", {
-      nativeSessionID: "ses_child",
-      agent: "coder",
-      cwd: "/workspace",
-      turnId: 1,
-    })
-    const mediator = createNativeFsMediator({
-      platform: "darwin",
-      resolveLiveTurn: (id) => runtime.activeForeignTurns.get(id),
-      assertPermission: fsAssertFor(runtime, "read"),
-      io: {
-        readFile: async () => "secret-body",
-        writeFile: async () => {},
-        realpath: async (p) => p,
-        lstat: async () => ({ isSymbolicLink: () => false }),
-        readlink: async () => "",
-      },
-    })
-
-    await mediator.onReadTextFile({ sessionId: "for_1", path: "/tmp/*/secret.txt" })
-    await mediator.onReadTextFile({ sessionId: "for_1", path: "/workspace/a\\b.ts" })
-    await mediator.onReadTextFile({ sessionId: "for_1", path: "/outside/ok/file.txt" })
-
-    const wildcardExt = asked.find((a) => a.action === "external_directory" && a.resources[0] === "/tmp/*/*")
-    const wildcardRead = asked.find((a) => a.action === "read" && a.resources[0] === "/tmp/*/secret.txt")
-    const backslashRead = asked.find((a) => a.action === "read" && a.resources[0] === "a/b.ts")
-    const okExt = asked.find((a) => a.action === "external_directory" && a.resources[0] === "/outside/ok/*")
-    const okRead = asked.find((a) => a.action === "read" && a.resources[0] === "/outside/ok/file.txt")
-    expect(wildcardExt?.save).toBeUndefined()
-    expect(wildcardRead?.save).toBeUndefined()
-    expect(backslashRead?.save).toBeUndefined()
-    expect(okExt?.save).toEqual(["/outside/ok/*"])
-    expect(okRead?.save).toEqual(["/outside/ok/file.txt"])
-  })
-
+describe("workspace guard — plan-mode arming", () => {
   test("ACP-V2-10: workspace guard allows ~/.opencode/plan/* edits only while plan write is armed and blocks symlink escapes", async () => {
     const planFile = "/home/tester/.opencode/plan/my-plan.md"
     const symlinkPlanFile = "/home/tester/.opencode/plan/escape.md"
@@ -323,67 +207,13 @@ describe("workspace guard — fail-closed darwin case folding", () => {
 })
 
 describe("FS containment hardening, MCP bridge validation, and OAuth stream/quoting", () => {
-  test("handles uppercase FILE:// URIs, rejects malformed file:/ and win32 leading slash, and refuses cwd realpath failure", async () => {
+  test("handles uppercase FILE:// URIs and rejects malformed file:/ and win32 leading slash", async () => {
     const guard = createWorkspaceGuard({ cwd: "/repo", platform: "darwin", io: identityIo() })
     expect(await guard.authorize({ sessionId: "s1", action: "read", resources: ["FILE:///repo/src/a.ts"] })).toEqual({ kind: "allow" })
     expect(await guard.authorize({ sessionId: "s1", action: "read", resources: ["file:/etc/passwd"] })).toMatchObject({ kind: "deny" })
 
     const winGuard = createWorkspaceGuard({ cwd: "C:\\Repo", platform: "win32", io: identityIo() })
     expect(await winGuard.authorize({ sessionId: "s1", action: "edit", resources: ["/Repo/a.ts"] })).toMatchObject({ kind: "deny" })
-
-    const failingCwd = createNativeFsMediator({
-      resolveLiveTurn: () => ({ nativeSessionID: "s-bad-cwd", cwd: "/missing-cwd", turnId: 1 }),
-      platform: "darwin",
-      assertPermission: async () => undefined,
-      io: {
-        ...defaultFsIo,
-        realpath: async () => { throw missing() },
-      },
-    })
-    await expect(failingCwd.onReadTextFile({ sessionId: "s-bad-cwd", path: "/missing-cwd/a.ts" })).rejects.toThrow(/refused/)
-  })
-
-  test("rejects >16 MiB bounded reads and symlink-swap TOCTOU inside enqueueWrite", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "fs-toctou-"))
-    try {
-      const large = join(dir, "huge.bin")
-      writeFileSync(large, new Uint8Array(16 * 1024 * 1024 + 8))
-      await expect(defaultFsIo.readFile(large)).rejects.toThrow(/limit/i)
-
-      const target = join(dir, "file.txt")
-      writeFileSync(target, "initial")
-      const outside = mkdtempSync(join(tmpdir(), "fs-outside-"))
-      try {
-        const evilTarget = join(outside, "pwn.txt")
-        writeFileSync(evilTarget, "untouched")
-        let realpathTargetCalls = 0
-        let writes = 0
-        const fsMed = createNativeFsMediator({
-          resolveLiveTurn: () => ({ nativeSessionID: "s-toctou", cwd: dir, turnId: 1 }),
-          assertPermission: async () => undefined,
-          io: {
-            ...defaultFsIo,
-            realpath: async (p) => {
-              if (p === target) {
-                realpathTargetCalls += 1
-                // Write #1: authorize (1) + reverify (2) -> target. Write #2: authorize (3) -> target, reverify (4) -> evilTarget.
-                if (realpathTargetCalls >= 4) return evilTarget
-              }
-              return p
-            },
-            writeFile: async () => { writes += 1 },
-          },
-        })
-        await fsMed.onWriteTextFile({ sessionId: "s-toctou", path: target, content: "ok" })
-        expect(writes).toBe(1)
-        await expect(fsMed.onWriteTextFile({ sessionId: "s-toctou", path: target, content: "evil" })).rejects.toThrow(/changed before write|refused/i)
-        expect(writes).toBe(1)
-      } finally {
-        rmSync(outside, { recursive: true, force: true })
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true })
-    }
   })
 
   test("mcp-bridge server enforces jsonrpc 2.0 and omits/refuses opencode_subagent when bridge is disabled", async () => {

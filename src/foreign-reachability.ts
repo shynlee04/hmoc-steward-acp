@@ -92,10 +92,6 @@ const resolveNamed = (operand: string, cwd: string, env: CrossOsEnv): string => 
 
 // Host FSUtil.contains semantics: a pure relative-path check, never a
 // prefix compare, so a sibling named `proj-other` is never inside `proj`.
-// Deliberately mirrors the private containment check in
-// delegation/native-fs.ts — that helper is not exported and this
-// foundation leaf cannot import delegation without a sibling boundary
-// violation, so no reuse seam exists without widening an owner surface.
 const insideRoot = (absolute: string, root: string): boolean => {
   const rel = relative(root, absolute)
   return rel === "" || (!isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`))

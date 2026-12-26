@@ -79,7 +79,7 @@ const createFixtureSourceRepo = (root: string): string => {
       'const spec = specIdx >= 0 ? args[specIdx + 1] : "hmoc-steward-acp"',
       'const dir = projIdx >= 0 ? args[projIdx + 1] : process.env.OPENCODE_CONFIG_DIR',
       'const cfg = path.join(dir, "opencode.json")',
-      'if (args.includes("--check")) { console.log("check-mode target=" + cfg); process.exit(0) }',
+      'if (args.includes("--check")) { console.log("check-mode target=" + cfg + (args.includes("--force") ? " force=true" : "")); process.exit(0) }',
       "mkdirSync(dir, { recursive: true })",
       'const doc = existsSync(cfg) ? JSON.parse(readFileSync(cfg, "utf8")) : {}',
       "const plugins = Array.isArray(doc.plugins) ? doc.plugins : []",
@@ -139,6 +139,8 @@ describe("P1A GitHub bootstrap scripts (install.sh & install.ps1)", () => {
     for (const flag of ["--dir", "--project", "--configure", "--check", "--force", "--repo", "--branch", "--help"]) {
       expect(help.stdout).toContain(flag)
     }
+    expect(help.stdout).toContain("when no active Harness CLI is detected")
+    expect(help.stdout).not.toContain("when all Harness CLIs are missing")
   }, INSTALLER_TIMEOUT_MS)
 
   test("scripts/install.sh refuses dirty or non-git existing --dir without touching OPENCODE_CONFIG_DIR/opencode.json", () => {
@@ -226,6 +228,13 @@ describe("P1A GitHub bootstrap scripts (install.sh & install.ps1)", () => {
     const checkRes = runBash(["--dir", installDir, "--repo", remote, "--branch", "main", "--check", "--project", checkProject], env)
     expect(checkRes.status, checkRes.stderr + checkRes.stdout).toBe(0)
     expect(checkRes.stdout).toContain("check-mode")
+    expect(checkRes.stdout).not.toContain("force=true")
+    expect(existsSync(join(checkProject, "opencode.json"))).toBe(false)
+
+    const checkForceRes = runBash(["--dir", installDir, "--repo", remote, "--branch", "main", "--check", "--force", "--project", checkProject], env)
+    expect(checkForceRes.status, checkForceRes.stderr + checkForceRes.stdout).toBe(0)
+    expect(checkForceRes.stdout).toContain("check-mode")
+    expect(checkForceRes.stdout).toContain("force=true")
     expect(existsSync(join(checkProject, "opencode.json"))).toBe(false)
 
     const ciCfg = runBash(["--dir", installDir, "--repo", remote, "--branch", "main", "--force", "--configure"], { ...env, CI: "true" }, "")
@@ -236,6 +245,50 @@ describe("P1A GitHub bootstrap scripts (install.sh & install.ps1)", () => {
     const pipedOutCfg = runBash(["--dir", installDir, "--repo", remote, "--branch", "main", "--configure"], { ...env, CI: "" }, "")
     expect(pipedOutCfg.status).toBe(3)
     expect(pipedOutCfg.stderr).toContain("--configure")
+
+    const tildeRoot = scratch("sbh1-tilde-")
+    const tildeEnv = createStubEnv(tildeRoot)
+    const workCwd = join(tildeRoot, "unrelated-cwd")
+    mkdirSync(workCwd, { recursive: true })
+    const homeTildeProject = join(tildeEnv.HOME!, "tilde-project-test")
+    mkdirSync(homeTildeProject, { recursive: true })
+
+    const cliCheckTilde = spawnSync(
+      process.execPath,
+      [INSTALLER_BIN, "--check", "--project", "~/tilde-project-test"],
+      { cwd: workCwd, env: tildeEnv, encoding: "utf8", timeout: INSTALLER_TIMEOUT_MS },
+    )
+    expect(cliCheckTilde.status, cliCheckTilde.stderr + cliCheckTilde.stdout).toBe(0)
+    expect(cliCheckTilde.stdout).toContain(`target config: ${join(homeTildeProject, "opencode.json")} (scope=project)`)
+    expect(cliCheckTilde.stdout).not.toContain(join(workCwd, "~"))
+
+    const cliWireTilde = spawnSync(
+      process.execPath,
+      [INSTALLER_BIN, "--project", "~/tilde-project-test"],
+      { cwd: workCwd, env: tildeEnv, encoding: "utf8", timeout: INSTALLER_TIMEOUT_MS },
+    )
+    expect(cliWireTilde.status, cliWireTilde.stderr + cliWireTilde.stdout).toBe(0)
+    expect(existsSync(join(homeTildeProject, "opencode.json"))).toBe(true)
+    expect(existsSync(join(workCwd, "~"))).toBe(false)
+
+    const shHomeProj = join(tildeEnv.HOME!, "sh-tilde-proj")
+    mkdirSync(shHomeProj, { recursive: true })
+    const shTildeRes = runBash(
+      ["--dir", "~/sh-tilde-steward", "--repo", remote, "--branch", "main", "--project", "~/sh-tilde-proj"],
+      tildeEnv,
+      undefined,
+      workCwd,
+    )
+    expect(shTildeRes.status, shTildeRes.stderr + shTildeRes.stdout).toBe(0)
+    const canonicalShTildeInstall = realpathSync(join(tildeEnv.HOME!, "sh-tilde-steward"))
+    expect(cfgJson(join(shHomeProj, "opencode.json"))).toEqual({ plugins: [canonicalShTildeInstall] })
+    expect(existsSync(join(workCwd, "~"))).toBe(false)
+
+    const noHomeEnv = { ...tildeEnv }
+    delete noHomeEnv.HOME
+    const shNoHomeDir = runBash(["--dir", "~/no-home-dir", "--repo", remote, "--branch", "main"], noHomeEnv, undefined, workCwd)
+    expect(shNoHomeDir.status).toBe(1)
+    expect(shNoHomeDir.stderr).toContain("HOME")
   }, RELEASE_PIPELINE_TIMEOUT_MS)
 
   test("scripts/install.ps1 enforces PowerShell bootstrap contract, env-var fallbacks, safety checks, and zero unpublished versions", () => {
@@ -243,8 +296,24 @@ describe("P1A GitHub bootstrap scripts (install.sh & install.ps1)", () => {
     const ps1 = readFileSync(INSTALL_PS1, "utf8")
     expect(ps1).toMatch(/param\s*\(/i)
     expect(ps1).not.toContain("$MyInvocation.MyCommand.Path")
-    expect(ps1).toMatch(/dist[\\/]tui\.js/)
+    expect(ps1).not.toContain('Join-Path $InstallDir "dist\\tui.js"')
+    expect(ps1).not.toContain('Join-Path $InstallDir "bin\\hmoc-steward-acp.mjs"')
+    expect(ps1).toContain('Join-Path (Join-Path $InstallDir "dist") "tui.js"')
+    expect(ps1).toContain('Join-Path (Join-Path $InstallDir "bin") "hmoc-steward-acp.mjs"')
     expect(ps1).not.toMatch(/hmoc-steward-acp@\d+\.\d+\.\d+/)
+    expect(ps1).not.toContain('".local\\share\\hmoc-steward-acp"')
+    expect(ps1).toContain("$ResolvedHome")
+    expect(ps1).toContain("$env:USERPROFILE")
+    expect(ps1).toContain("$env:XDG_DATA_HOME")
+    expect(ps1).toContain('Join-Path (Join-Path (Join-Path $ResolvedHome ".local") "share") "hmoc-steward-acp"')
+    expect(ps1).toMatch(/StartsWith\("~\\"\).*-or.*StartsWith\("~\/"\)/)
+    expect(ps1).toMatch(/Expand-HomeToken\s+\$InstallDir/)
+    expect(ps1).toMatch(/Expand-HomeToken\s+\$ProjectDir/)
+    expect(ps1).toContain("when no active Harness CLI is detected")
+    expect(ps1).not.toContain("when all Harness CLIs are missing")
+    const checkBlockMatch = /if\s*\(\$UseCheck\)\s*\{[\s\S]*?\n\}/m.exec(ps1)
+    expect(checkBlockMatch?.[0]).toContain("$UseForce")
+    expect(checkBlockMatch?.[0]).toContain('"--force"')
     for (const token of [
       '$ErrorActionPreference = "Stop"', '$ErrorActionPreference = "Continue"', "$PSCommandPath",
       "[Console]::Error.WriteLine", "Push-Location -LiteralPath", "-- $Repo $InstallDir", "-- $FetchTarget $Branch",
@@ -400,10 +469,14 @@ describe("P1A interactive guided configuration and JSONC merge", () => {
     if (!iso.cancelled) {
       expect(iso.configuredOptions).not.toBeNull()
       expect(Object.hasOwn(iso.configuredOptions!, "__proto__")).toBe(false)
+      const tier1Ids = RUNTIME_HARNESS_IDS.filter(
+        (id) => !(typeof HARNESS_ACP_RESOLUTION[id]?.installPackage === "string" && HARNESS_ACP_RESOLUTION[id]?.fallbackCommands?.includes("npx")),
+      )
+      const expectedIsoIds = [...new Set([...tier1Ids, aliasFoldId, aliasConflictId])]
       expect(iso.configuredOptions).toEqual({
         granularDenyPolicy: "explicit-only",
         harnesses: Object.fromEntries(
-          RUNTIME_HARNESS_IDS.map((id) => [
+          RUNTIME_HARNESS_IDS.filter((id) => expectedIsoIds.includes(id)).map((id) => [
             id,
             {
               bridge: "same-provider",
@@ -431,11 +504,6 @@ describe("P1A interactive guided configuration and JSONC merge", () => {
     expect(aborted.cancelled).toBe(true)
     expect(askedAfterAbort).toBe(false)
 
-    const variantIds = RUNTIME_HARNESS_IDS.filter((id) => {
-      const vc = HARNESS_ACP_RESOLUTION[id]?.variantCommand
-      return typeof vc === "string" && vc !== ""
-    })
-    expect(variantIds.length).toBeGreaterThanOrEqual(1)
     const firstHarness = RUNTIME_HARNESS_IDS[0]!
     const customOut: string[] = []
     const custom = await runInteractiveConfigure({
@@ -447,7 +515,7 @@ describe("P1A interactive guided configuration and JSONC merge", () => {
       detectedHarnesses: { [firstHarness]: "/usr/local/bin/default-cli" },
       resolveExe: (candidate) => (candidate === "/valid/custom-bin" ? candidate : undefined),
       ask: queuedAsker([
-        "2", "3", "3", "2", ...variantIds.map(() => "2"), "y",
+        "2", "3", "3", "2", "n", "y",
         "/bad/not-exe", "/valid/custom-bin", ...RUNTIME_HARNESS_IDS.slice(1).map(() => ""), "y",
       ]),
       write: (s) => { customOut.push(s) },
@@ -456,16 +524,21 @@ describe("P1A interactive guided configuration and JSONC merge", () => {
     expect(custom.cancelled).toBe(false)
     if (!custom.cancelled) {
       expect(custom.projectScope).toBe(true)
+      const tier1Ids = RUNTIME_HARNESS_IDS.filter(
+        (id) => !(typeof HARNESS_ACP_RESOLUTION[id]?.installPackage === "string" && HARNESS_ACP_RESOLUTION[id]?.fallbackCommands?.includes("npx")),
+      )
+      const expectedCustomIds = [...new Set([...tier1Ids, firstHarness])]
       expect(custom.configuredOptions).toEqual({
         granularDenyPolicy: "persist-plain-reject",
-        harnesses: Object.fromEntries(RUNTIME_HARNESS_IDS.map((id) => [
-          id,
-          {
-            bridge: "same-provider-auto",
-            ...(variantIds.includes(id) ? { runtimeVariant: "language-server" } : {}),
-            ...(id === firstHarness ? { bin: "/valid/custom-bin" } : {}),
-          },
-        ])),
+        harnesses: Object.fromEntries(
+          RUNTIME_HARNESS_IDS.filter((id) => expectedCustomIds.includes(id)).map((id) => [
+            id,
+            {
+              bridge: "same-provider-auto",
+              ...(id === firstHarness ? { bin: "/valid/custom-bin" } : {}),
+            },
+          ]),
+        ),
       })
       expect(parseSetupOptions(custom.configuredOptions ?? undefined).warnings).toEqual([])
     }
@@ -497,14 +570,390 @@ describe("P1A interactive guided configuration and JSONC merge", () => {
     expect(switchedToEmptyProject.cancelled).toBe(false)
     if (!switchedToEmptyProject.cancelled) {
       expect(switchedToEmptyProject.projectScope).toBe(true)
+      const tier1Ids = RUNTIME_HARNESS_IDS.filter(
+        (id) => !(typeof HARNESS_ACP_RESOLUTION[id]?.installPackage === "string" && HARNESS_ACP_RESOLUTION[id]?.fallbackCommands?.includes("npx")),
+      )
       expect(switchedToEmptyProject.projectedEntry).toEqual({
         package: "hmoc-steward-acp",
         options: {
           granularDenyPolicy: "explicit-only",
-          harnesses: Object.fromEntries(RUNTIME_HARNESS_IDS.map((id) => [id, { bridge: "same-provider" }])),
+          harnesses: Object.fromEntries(tier1Ids.map((id) => [id, { bridge: "same-provider" }])),
         },
       })
       expect(JSON.stringify(switchedToEmptyProject.configuredOptions)).not.toContain(globalOnlyBin)
+    }
+  }, INSTALLER_TIMEOUT_MS)
+
+  test("F-05 / R-07: --configure preserves optIn across presets unless reset, omits compat bridge overlays unless opted-in/configured, and --check classifies compat CLIs cleanly", async () => {
+    const existingOptInEntry = {
+      package: "hmoc-steward-acp",
+      options: {
+        harnesses: {
+          "claude-acp": { optIn: true },
+          "github-copilot": { optIn: false },
+        },
+      },
+    }
+
+    // 1. Recommended preset preserves boolean optIn (true & false) unless reset: true is passed.
+    const recPreserved = await runInteractiveConfigure({
+      spec: "hmoc-steward-acp",
+      scopeFixed: true,
+      initialProjectScope: true,
+      resolveScopeTarget: () => ({ configPath: "/tmp/proj/opencode.json", existingEntry: existingOptInEntry }),
+      resolveExe: () => undefined,
+      ask: queuedAsker(["1", "y"]),
+      write: () => {},
+    })
+    expect(recPreserved.cancelled).toBe(false)
+    if (!recPreserved.cancelled) {
+      expect(recPreserved.configuredOptions).toEqual({
+        harnesses: {
+          "claude-acp": { optIn: true },
+          "github-copilot": { optIn: false },
+        },
+      })
+      expect(parseSetupOptions(recPreserved.configuredOptions ?? undefined).warnings).toEqual([])
+    }
+
+    // 2. same-provider preset writes bridge onto Tier-1 + opted-in compat (claude-acp), while preserving
+    //    github-copilot optIn: false WITHOUT adding a Signal-1 bridge overlay.
+    const isoPreserved = await runInteractiveConfigure({
+      spec: "hmoc-steward-acp",
+      scopeFixed: true,
+      initialProjectScope: true,
+      resolveScopeTarget: () => ({ configPath: "/tmp/proj/opencode.json", existingEntry: existingOptInEntry }),
+      resolveExe: () => undefined,
+      ask: queuedAsker(["2", "y"]),
+      write: () => {},
+    })
+    expect(isoPreserved.cancelled).toBe(false)
+    if (!isoPreserved.cancelled) {
+      expect(isoPreserved.configuredOptions).toEqual({
+        granularDenyPolicy: "explicit-only",
+        harnesses: {
+          devin: { bridge: "same-provider" },
+          antigravity: { bridge: "same-provider" },
+          "claude-acp": { optIn: true, bridge: "same-provider" },
+          cursor: { bridge: "same-provider" },
+          "github-copilot": { optIn: false },
+        },
+      })
+      expect(parseSetupOptions(isoPreserved.configuredOptions ?? undefined).warnings).toEqual([])
+    }
+
+    // 3. Explicit reset: true clears saved optIn rows cleanly.
+    const recReset = await runInteractiveConfigure({
+      spec: "hmoc-steward-acp",
+      scopeFixed: true,
+      initialProjectScope: true,
+      reset: true,
+      resolveScopeTarget: () => ({ configPath: "/tmp/proj/opencode.json", existingEntry: existingOptInEntry }),
+      resolveExe: () => undefined,
+      ask: queuedAsker(["1", "y"]),
+      write: () => {},
+    })
+    expect(recReset.cancelled).toBe(false)
+    if (!recReset.cancelled) {
+      expect(recReset.configuredOptions).toBeNull()
+    }
+
+    // 4. --check classifies absent unconfigured compat CLIs as info (not warn), keeps Tier-1 / opted-in compat as warn,
+    //    and requires >= 1 active provider (rejecting ambient unconfigured compat CLI alone without --force).
+    const root = scratch("f05-check-compat-")
+    const binDir = join(root, "bin")
+    const home = join(root, "home")
+    const xdgConfig = join(root, "xdg-config")
+    const xdgData = join(root, "xdg-data")
+    const projectDir = join(root, "proj")
+    for (const d of [binDir, home, xdgConfig, xdgData, projectDir]) mkdirSync(d, { recursive: true })
+    writeExe(binDir, "opencode", "#!/bin/sh\necho 'opencode v2.6.7'\n")
+    writeExe(binDir, "copilot", "#!/bin/sh\necho 'copilot 1.0.129'\n")
+    const baseEnv: Record<string, string> = {
+      PATH: binDir,
+      HOME: home,
+      XDG_CONFIG_HOME: xdgConfig,
+      XDG_DATA_HOME: xdgData,
+    }
+
+    // Ambient unconfigured copilot alone -> exit 2 (0 active providers!).
+    const ambientCompatOnly = runInstaller(["--check", "--project", projectDir], baseEnv)
+    expect(ambientCompatOnly.status).toBe(2)
+    expect(ambientCompatOnly.stderr).toContain("no usable Harness executable found")
+
+    // Explicitly opting in github-copilot satisfies >= 1 active provider -> exit 0; absent unconfigured claude-acp is info, not warn!
+    const cfgPath = join(projectDir, "opencode.json")
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        plugins: [{ package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { optIn: true } } } }],
+      }) + "\n",
+    )
+    const optedInCheck = runInstaller(["--check", "--project", projectDir], baseEnv)
+    expect(optedInCheck.status, optedInCheck.stderr).toBe(0)
+    expect(optedInCheck.stderr).toContain("info: optional compatibility harness claude-acp")
+    expect(optedInCheck.stderr).not.toContain("warn: no usable claude-acp")
+    expect(optedInCheck.stderr).toContain("warn: no usable devin")
+
+    // Opting in absent claude-acp upgrades its missing diagnostic from info to warn.
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        plugins: [{
+          package: "hmoc-steward-acp",
+          options: { harnesses: { "github-copilot": { optIn: true }, "claude-acp": { optIn: true } } },
+        }],
+      }) + "\n",
+    )
+    const optedInMissingCheck = runInstaller(["--check", "--project", projectDir], baseEnv)
+    expect(optedInMissingCheck.status, optedInMissingCheck.stderr).toBe(0)
+    expect(optedInMissingCheck.stderr).toContain("warn: no usable claude-acp")
+    expect(optedInMissingCheck.stderr).not.toContain("info: optional compatibility harness claude-acp")
+
+    // --reset without --configure rejects with exit 3.
+    expect(runInstaller(["--reset", "--check", "--project", projectDir], baseEnv).status).toBe(3)
+  }, INSTALLER_TIMEOUT_MS)
+
+  test("M2: installer rejects conflicting canonical/alias optIn values and --configure --reset recounts active providers before writing", async () => {
+    const root = scratch("m2-configure-recount-")
+    const binDir = join(root, "bin")
+    const home = join(root, "home")
+    const xdgConfig = join(root, "xdg-config")
+    const xdgData = join(root, "xdg-data")
+    const projectDir = join(root, "proj")
+    for (const d of [binDir, home, xdgConfig, xdgData, projectDir]) mkdirSync(d, { recursive: true })
+    writeExe(binDir, "opencode", "#!/bin/sh\necho 'opencode v2.6.7'\n")
+    writeExe(binDir, "copilot", "#!/bin/sh\necho 'copilot 1.0.129'\n")
+    const baseEnv: Record<string, string> = {
+      PATH: `${binDir}:${dirname(process.execPath)}:/usr/bin:/bin`,
+      HOME: home,
+      XDG_CONFIG_HOME: xdgConfig,
+      XDG_DATA_HOME: xdgData,
+    }
+    const cfgPath = join(projectDir, "opencode.json")
+
+    // 1. Conflicting canonical/alias optIn values (claude vs claude-acp) must be rejected with exit 2 (and --force cannot bypass).
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        plugins: [{
+          package: "hmoc-steward-acp",
+          options: {
+            harnesses: {
+              "github-copilot": { optIn: true },
+              claude: { optIn: false },
+              "claude-acp": { optIn: true },
+            },
+          },
+        }],
+      }) + "\n",
+    )
+    const conflictCheck = runInstaller(["--check", "--project", projectDir], baseEnv)
+    expect(conflictCheck.status).toBe(2)
+    expect(conflictCheck.stderr).toMatch(/optIn.*conflicts/i)
+    const conflictForce = runInstaller(["--project", projectDir, "--force"], baseEnv)
+    expect(conflictForce.status).toBe(2)
+    expect(conflictForce.stderr).toMatch(/optIn.*conflicts/i)
+
+    // Direct runInteractiveConfigure also rejects conflicting canonical/alias optIn when reset is false.
+    await expect(
+      runInteractiveConfigure({
+        spec: "hmoc-steward-acp",
+        scopeFixed: true,
+        initialProjectScope: true,
+        resolveScopeTarget: () => ({
+          configPath: cfgPath,
+          existingEntry: {
+            package: "hmoc-steward-acp",
+            options: {
+              harnesses: {
+                claude: { optIn: false },
+                "claude-acp": { optIn: true },
+              },
+            },
+          },
+        }),
+        resolveExe: () => undefined,
+        ask: queuedAsker(["1", "y"]),
+        write: () => {},
+      }),
+    ).rejects.toThrow(/optIn.*conflicts/i)
+
+    // 2. Host with ONLY an opted-in compat CLI (copilot): --configure --reset strips optIn leaving 0 active providers ->
+    //    MUST fail with exit 2 and leave config untouched unless --force is passed!
+    const optedInOnly = JSON.stringify(
+      {
+        plugins: [{ package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { optIn: true } } } }],
+      },
+      null,
+      2,
+    ) + "\n"
+    writeFileSync(cfgPath, optedInOnly)
+
+    if (process.platform !== "win32") {
+      const runPty = (args: readonly string[], answers: readonly string[], cwd?: string) => {
+        const pyScript = [
+          "import os, pty, select, subprocess, sys, time",
+          "args = sys.argv[1:]",
+          "answers = os.environ.get('PTY_ANSWERS', '').split('|')",
+          "master, slave = pty.openpty()",
+          "proc = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave, close_fds=True)",
+          "os.close(slave)",
+          "out = bytearray()",
+          "idx = 0",
+          "last_read = time.time()",
+          "while True:",
+          "  r, _, _ = select.select([master], [], [], 0.05)",
+          "  if r:",
+          "    try:",
+          "      chunk = os.read(master, 4096)",
+          "    except OSError:",
+          "      break",
+          "    if not chunk: break",
+          "    out.extend(chunk)",
+          "    last_read = time.time()",
+          "    if idx < len(answers) and (b'Choose [' in chunk or b'[Y/n]' in chunk or b'[y/N]' in chunk or b'(Enter to keep):' in chunk):",
+          "      os.write(master, (answers[idx] + '\\n').encode())",
+          "      idx += 1",
+          "  elif proc.poll() is not None:",
+          "    break",
+          "  elif time.time() - last_read > 10:",
+          "    proc.kill()",
+          "    break",
+          "os.close(master)",
+          "code = proc.wait()",
+          "sys.stdout.buffer.write(out)",
+          "sys.exit(code)",
+        ].join("\n")
+        return spawnSync(
+          "python3",
+          ["-c", pyScript, process.execPath, INSTALLER_BIN, ...args],
+          {
+            env: { ...baseEnv, PTY_ANSWERS: answers.join("|") },
+            ...(cwd === undefined ? {} : { cwd }),
+            encoding: "utf8",
+            timeout: INSTALLER_TIMEOUT_MS,
+          },
+        )
+      }
+
+      // Interactive scope switch from empty global (0 active) -> opted-in project (1 active) MUST succeed!
+      const scopeSwitch = runPty(["--configure"], ["2", "1", "y"], projectDir)
+      expect(scopeSwitch.status, scopeSwitch.stdout + scopeSwitch.stderr).toBe(0)
+      expect(cfgJson(cfgPath)).toEqual({
+        plugins: [{ package: "hmoc-steward-acp", options: { harnesses: { "github-copilot": { optIn: true } } } }],
+      })
+
+      const resetBlocked = runPty(["--configure", "--reset", "--project", projectDir], ["1", "y"])
+      expect(resetBlocked.status, resetBlocked.stdout + resetBlocked.stderr).toBe(2)
+      expect(resetBlocked.stdout + resetBlocked.stderr).toContain("no usable Harness executable found")
+      expect(readFileSync(cfgPath, "utf8")).toBe(optedInOnly)
+
+      const resetForced = runPty(["--configure", "--reset", "--project", projectDir, "--force"], ["1", "y"])
+      expect(resetForced.status, resetForced.stdout + resetForced.stderr).toBe(0)
+      expect(cfgJson(cfgPath)).toEqual({ plugins: ["hmoc-steward-acp"] })
+
+      // B4: --configure --reset repairs conflicting optIn aliases + missing bin override without failing with exit 2.
+      writeExe(binDir, "devin", "#!/bin/sh\necho 'devin 3000.18.13'\n")
+      const brokenCfg = JSON.stringify(
+        {
+          plugins: [{
+            package: "hmoc-steward-acp",
+            options: {
+              harnesses: {
+                devin: { bin: "/nonexistent/broken-devin" },
+                claude: { optIn: false },
+                "claude-acp": { optIn: true },
+              },
+            },
+          }],
+        },
+        null,
+        2,
+      ) + "\n"
+      writeFileSync(cfgPath, brokenCfg)
+      const resetRepairFixed = runPty(["--configure", "--reset", "--project", projectDir], ["1", "y"])
+      expect(resetRepairFixed.status, resetRepairFixed.stdout + resetRepairFixed.stderr).toBe(0)
+      expect(cfgJson(cfgPath)).toEqual({ plugins: ["hmoc-steward-acp"] })
+
+      writeFileSync(cfgPath, brokenCfg)
+      const resetRepairPicker = runPty(["--configure", "--reset"], ["2", "1", "y"], projectDir)
+      expect(resetRepairPicker.status, resetRepairPicker.stdout + resetRepairPicker.stderr).toBe(0)
+      expect(cfgJson(cfgPath)).toEqual({ plugins: ["hmoc-steward-acp"] })
+
+      // B9.1: switching from global -> project inside --configure shows project scope's detected binary hints, not stale global claims.
+      const globalDevin = writeExe(join(root, "global-devin-dir"), "devin", "#!/bin/sh\necho 'devin 3000.18.13'\n")
+      const projectDevin = writeExe(join(root, "project-devin-dir"), "devin", "#!/bin/sh\necho 'devin 3000.18.13'\n")
+      const globalCfgPath = join(xdgConfig, "opencode", "opencode.json")
+      mkdirSync(dirname(globalCfgPath), { recursive: true })
+      writeFileSync(
+        globalCfgPath,
+        JSON.stringify({ plugins: [{ package: "hmoc-steward-acp", options: { harnesses: { devin: { bin: globalDevin } } } }] }) + "\n",
+      )
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({ plugins: [{ package: "hmoc-steward-acp", options: { harnesses: { devin: { bin: projectDevin } } } }] }) + "\n",
+      )
+      const scopeHintRun = runPty(
+        ["--configure"],
+        ["2", "3", "1", "1", "n", "y", ...RUNTIME_HARNESS_IDS.map(() => ""), "n"],
+        projectDir,
+      )
+      expect(scopeHintRun.status, scopeHintRun.stdout + scopeHintRun.stderr).toBe(0)
+      expect(scopeHintRun.stdout).toContain(`(detected: ${projectDevin})`)
+      expect(scopeHintRun.stdout).not.toContain(`(detected: ${globalDevin})`)
+    }
+
+    // VB-8: custom --configure can toggle claude-acp and github-copilot optIn cleanly.
+    const compatEnable = await runInteractiveConfigure({
+      spec: "hmoc-steward-acp",
+      scopeFixed: true,
+      initialProjectScope: true,
+      resolveScopeTarget: () => ({ configPath: "/tmp/proj/opencode.json", existingEntry: undefined }),
+      resolveExe: () => undefined,
+      ask: queuedAsker(["3", "2", "1", "y", "y", "", "n", "y"]),
+      write: () => {},
+    })
+    expect(compatEnable.cancelled).toBe(false)
+    if (!compatEnable.cancelled) {
+      expect(compatEnable.configuredOptions).toEqual({
+        harnesses: {
+          devin: { bridge: "same-provider" },
+          antigravity: { bridge: "same-provider" },
+          "claude-acp": { optIn: true, bridge: "same-provider" },
+          cursor: { bridge: "same-provider" },
+        },
+      })
+      expect(parseSetupOptions(compatEnable.configuredOptions ?? undefined).warnings).toEqual([])
+    }
+
+    const compatFlip = await runInteractiveConfigure({
+      spec: "hmoc-steward-acp",
+      scopeFixed: true,
+      initialProjectScope: true,
+      resolveScopeTarget: () => ({
+        configPath: "/tmp/proj/opencode.json",
+        existingEntry: {
+          package: "hmoc-steward-acp",
+          options: { harnesses: { "claude-acp": { optIn: true } } },
+        },
+      }),
+      resolveExe: () => undefined,
+      ask: queuedAsker(["3", "2", "1", "y", "n", "y", "n", "y"]),
+      write: () => {},
+    })
+    expect(compatFlip.cancelled).toBe(false)
+    if (!compatFlip.cancelled) {
+      expect(compatFlip.configuredOptions).toEqual({
+        harnesses: {
+          devin: { bridge: "same-provider" },
+          antigravity: { bridge: "same-provider" },
+          "claude-acp": { optIn: false },
+          cursor: { bridge: "same-provider" },
+          "github-copilot": { optIn: true, bridge: "same-provider" },
+        },
+      })
+      expect(parseSetupOptions(compatFlip.configuredOptions ?? undefined).warnings).toEqual([])
     }
   }, INSTALLER_TIMEOUT_MS)
 

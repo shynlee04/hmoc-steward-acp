@@ -63,11 +63,13 @@ export const readToolHint = (
   rawToolCallId: string,
   accountId?: string,
   scoped = accountId !== undefined,
+  options?: { readonly includeConflicted?: boolean },
 ): ToolCallHintRecord | undefined => {
   const entry = mapGet(runtime.toolCallHints, ownerScope.parentForeignId, accountId, scoped)?.get(
     toolKey(ownerScope, rawToolCallId),
   )
-  return entry === undefined || entry.conflicted === true ? undefined : entry
+  if (entry === undefined) return undefined
+  return entry.conflicted === true && options?.includeConflicted !== true ? undefined : entry
 }
 
 export const deleteToolHint = (

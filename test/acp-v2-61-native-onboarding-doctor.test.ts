@@ -389,7 +389,7 @@ describe("ACP-V2-61: native build-agent onboarding skill, hmoc_steward_doctor to
     expect(host.synthetics).toHaveLength(1)
     const synthetic = host.synthetics[0]!
     expect(synthetic.sessionID).toBe("ses_doctor_1")
-    expect(synthetic.description).toMatch(/^ACP Doctor: 5 harnesses \(1 ready, 4 degraded, 0 unavailable; 0 conflicts\)/)
+    expect(synthetic.description).toMatch(/^ACP Doctor: 5 harnesses \(1 ready, 2 degraded, 2 unavailable; 0 conflicts\)/)
     expect((synthetic.description ?? "").length).toBeLessThanOrEqual(160)
     expect(synthetic.description).not.toContain("npx hmoc-steward-acp")
     expect(synthetic.description).toContain("node bin/hmoc-steward-acp.mjs --diagnostics (from checkout)")
@@ -458,7 +458,7 @@ describe("ACP-V2-61: native build-agent onboarding skill, hmoc_steward_doctor to
     }
   })
 
-  test("Nyquist 3: minimal host missing skill, tool.transform, command.transform, and session.synthetic degrades cleanly while all 5 providers register", async () => {
+  test("Nyquist 3: minimal host missing skill, tool.transform, command.transform, and session.synthetic degrades cleanly while default Tier-1 providers register", async () => {
     const root = makeTempDir("acp-v2-61-minimal-")
     const { projectDir } = isolateEnv(root, join(root, "empty-bin"))
 
@@ -471,12 +471,10 @@ describe("ACP-V2-61: native build-agent onboarding skill, hmoc_steward_doctor to
 
     expect([...minimalHost.providers.keys()].sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "cursor",
       "devin",
-      "github-copilot-acp",
     ])
-    expect(minimalHost.languages.size).toBe(5)
+    expect(minimalHost.languages.size).toBe(3)
     expect(minimalHost.skills.size).toBe(0)
     expect(minimalHost.tools.size).toBe(0)
     expect(minimalHost.commands.size).toBe(0)

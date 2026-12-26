@@ -143,7 +143,8 @@ export interface StatLike {
   readonly mtimeMs?: number
   readonly ctimeMs?: number
   readonly size?: number
-  readonly ino?: number
+  readonly dev?: number | bigint
+  readonly ino?: number | bigint
 }
 // Nanosecond-precision stat for the identity-cache key — the real fs
 // surface is statSync(path, { bigint: true }); fakes may omit it (identity
@@ -291,6 +292,16 @@ export interface AtomicRenameOptions {
   readonly sleep?: (ms: number) => void
 }
 export function atomicRenameWithRetry(src: string, dest: string, options?: AtomicRenameOptions): void
+
+export interface AtomicRenameAsyncOptions {
+  readonly platform?: string
+  readonly ctx?: Partial<CrossOsEnv>
+  readonly maxAttempts?: number
+  readonly baseDelayMs?: number
+  readonly rename?: (src: string, dest: string) => Promise<void>
+  readonly sleep?: (ms: number) => Promise<void>
+}
+export function atomicRenameWithRetryAsync(src: string, dest: string, options?: AtomicRenameAsyncOptions): Promise<void>
 
 export interface ReadRegularFileOptions {
   readonly maxBytes?: number

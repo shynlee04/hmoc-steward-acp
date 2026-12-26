@@ -25,7 +25,6 @@ import {
 import { openRuntimeSessionMcpBridge } from "../../src/opencode/runtime/mcp-bridge-session"
 import { ProviderRuntime } from "../../src/opencode/runtime/state"
 import { authorizeBridgeContinuation } from "../../src/opencode/subagent-policy"
-import { buildSyntheticTrustedQualification } from "../support/acp-v2-70-peers"
 
 const memoryStorage = (): NativeDelegationStore => {
   const map = new Map<string, unknown>()
@@ -859,7 +858,7 @@ describe("M4 R4.3: bridge-grants refresh, suppressInstructions & continuation pa
     expect(missingPermissions).toMatchObject({ allowed: false, reason: "continuation-agent-mismatch" })
   })
 
-  test("B3 dynamic resolveBridgeForeignCoverage reflects post-session/new foreignSessionID enforcedScopes, live mode, and asking-mode/hivemind-bridge channels on every continuation check", async () => {
+  test("B3 dynamic resolveBridgeForeignCoverage reflects post-session/new live mode and asking-mode/hivemind-bridge channels on every continuation check while keeping uncovered read:deny fail-closed", async () => {
     const dir = "/tmp/repo-b3-live-cov"
     const parentSessionID = "ses_b3_parent"
     const foreignSessionID = "fs_b3_post_new"
@@ -870,20 +869,6 @@ describe("M4 R4.3: bridge-grants refresh, suppressInstructions & continuation pa
       { action: "*", resource: "*", effect: "allow" as const },
       { action: "read", resource: "*", effect: "deny" as const },
     ]
-    const trusted = buildSyntheticTrustedQualification({
-      harnessId: "claude-acp",
-      dialectId: claudeAcpProfile.dialect.id,
-      version: "1.0.0",
-      executableSha256: binIdentity.sha256,
-      resolvedBin: binIdentity.realpath,
-      argv: [binIdentity.realpath],
-      cwd: dir,
-      accountScope: accountId,
-      effectiveMode: "default",
-      rules: tightenedRules,
-      independentChannels: ["hivemind-bridge", "asking-mode"],
-      actions: [["read", "deny"]],
-    })
 
     let executed = 0
     const runtime = new ProviderRuntime({
@@ -893,8 +878,6 @@ describe("M4 R4.3: bridge-grants refresh, suppressInstructions & continuation pa
       bridge: true,
       sessionParentage: async () => ({ kind: "root" }),
       permissionBridge: { ask: async (input) => ({ kind: "asked", id: input.id }) },
-      qualificationVerifier: trusted.verifier,
-      qualificationEnv: { ...trusted.qualificationEnv, accountScope: (acct) => acct ?? "default" },
       spawnEngine: async () => { throw new Error("unused") },
       bridgeContinuation: async () => ({
         kind: "identified",
@@ -1019,30 +1002,25 @@ describe("M4 R4.3: bridge-grants refresh, suppressInstructions & continuation pa
       runtime.enforcedScopes.setFor(accountId, foreignSessionID, tightenedRules)
 
       // Without reopening the bridge, live mode "default" activates asking-mode coverage (allowing edit:ask)
-      // AND foreignSessionID-keyed enforcedScopes + live mode + independentChannels match trusted client-fs qualification (allowing read:deny)!
+      // while uncovered read:deny stays refused fail-closed.
       const postEdit = await callBridge("claude-edit-ask", 4)
       expect(postEdit.isError).toBe(false)
       expect(executed).toBe(2)
 
       const postRead = await callBridge("claude-read-deny", 5)
-      expect(postRead.isError).toBe(false)
-      expect(executed).toBe(3)
+      expect(postRead.isError).toBe(true)
+      expect(postRead.text).toContain("role-tightened-uncovered")
 
-      // Subsequent mutation of enforcedScopes back to unqualified rules and mode back to "auto" are immediately reflected (never frozen!).
-      runtime.enforcedScopes.setFor(accountId, foreignSessionID, [{ action: "*", resource: "*", effect: "allow" }])
-      const postUnqualifiedRead = await callBridge("claude-read-deny", 6)
-      expect(postUnqualifiedRead.isError).toBe(true)
-      expect(postUnqualifiedRead.text).toContain("role-tightened-uncovered")
-
+      // Subsequent mutation of mode back to "auto" is immediately reflected (never frozen).
       runtime.sessionCatalogs.setFor(accountId, foreignSessionID, {
         mode: { source: "modes", currentModeId: "auto", availableModeIds: ["default", "auto", "plan"] },
         rawConfigOptions: [],
         otherOptions: new Map(),
       })
-      const postAutoEdit = await callBridge("claude-edit-ask", 7)
+      const postAutoEdit = await callBridge("claude-edit-ask", 6)
       expect(postAutoEdit.isError).toBe(true)
       expect(postAutoEdit.text).toContain("role-tightened-uncovered")
-      expect(executed).toBe(3)
+      expect(executed).toBe(2)
     } finally {
       await opened.bridge!.close()
     }

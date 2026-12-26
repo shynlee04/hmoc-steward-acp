@@ -116,6 +116,8 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
     parentSessionID: childSessionID,
     ...(serving.accountId === undefined ? {} : { accountId: serving.accountId }),
     permissionSelection: input.permissionSelection,
+    ...(input.call === undefined ? {} : { call: input.call }),
+    ...(input.call?.tools === undefined ? {} : { callTools: input.call.tools }),
   })
   const closeOpenedMcp = async (): Promise<void> => {
     if (mcp.bridge === undefined) return
@@ -129,7 +131,7 @@ export const mintFreshTrajectory = async (runtime: ProviderRuntime, input: {
     input.roleSystemText ??
     (() => {
       if (input.call === undefined && input.stampRead === undefined) return undefined
-      const rows = input.call === undefined ? [] : promptProjection(input.call.prompt)
+      const rows = input.call === undefined ? [] : promptProjection(input.call.prompt, { preserveCodeMode: input.stampRead?.stamp.preserveCodeMode })
       const baseline = rows[0]?.role === "system" ? rows[0].text : ""
       const parts = [baseline, ...(input.stampRead?.stamp.role.updates ?? [])].filter((part) => part.trim() !== "")
       return parts.length > 0 ? parts.join("\n\n") : undefined

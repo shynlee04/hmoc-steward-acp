@@ -139,8 +139,8 @@ afterEach(async () => {
   }
 })
 
-describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and cross-OS target parity", () => {
-  test("github-copilot: cli vs language-server variants diverge behaviorally in agentInfo, facets, and sessionEvent payloads", async () => {
+describe("ACP-V2-40: Behavioral variant differentiation, Grok/Copilot discovery, and cross-OS target parity", () => {
+  test("github-copilot: CLI profile advertises agentInfo, facets, and sessionEvent payloads", async () => {
     const dir = scratchDir("acp40-copilot-variants-")
     const cliBin = writeFakeWrapper(dir, "copilot", {
       FAKE_ACP_SCENARIO: "basic",
@@ -150,41 +150,33 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
       FAKE_ACP_DISABLE_BRIDGE_AUTO: "1",
       FAKE_ACP_LOG: join(dir, "cli-wire.ndjson"),
     })
-    const lsBin = writeFakeWrapper(dir, "copilot-language-server", {
-      FAKE_ACP_SCENARIO: "basic",
-      FAKE_ACP_DIALECT: "github-copilot",
-      FAKE_ACP_VARIANT: "language-server",
-      FAKE_ACP_SUBAGENTS: "1",
-      FAKE_ACP_DISABLE_BRIDGE_AUTO: "1",
-      FAKE_ACP_LOG: join(dir, "ls-wire.ndjson"),
-    })
 
-    const runVariant = async (variant: "cli" | "language-server", bin: string) => {
-      const observations: WireObservation[] = []
-      const notifications: CapturedNotification[] = []
-      const prep = prepareProfileEngine(
-        githubCopilotProfile,
-        () => ({ optionBin: bin, runtimeVariant: variant }),
-        { ...process.env },
-      )
-      const openSession = canonicalSessionOpenerFor("github-copilot", prep)
-      expect(openSession).toBeFunction()
-      if (openSession === undefined) throw new Error("missing github-copilot opener")
-      const session = await openSession({
-        cwd: dir,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, subagents: true },
-        events: {
-          onObservation: (obs) => observations.push(obs),
-          onNotification: (method, params) => {
-            notifications.push({ method, params })
-          },
+    const observations: WireObservation[] = []
+    const notifications: CapturedNotification[] = []
+    const prep = prepareProfileEngine(
+      githubCopilotProfile,
+      () => ({ optionBin: cliBin }),
+      { ...process.env },
+    )
+    const openSession = canonicalSessionOpenerFor("github-copilot", prep)
+    expect(openSession).toBeFunction()
+    if (openSession === undefined) throw new Error("missing github-copilot opener")
+    const session = await openSession({
+      cwd: dir,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, subagents: true },
+      events: {
+        onObservation: (obs) => observations.push(obs),
+        onNotification: (method, params) => {
+          notifications.push({ method, params })
         },
-      })
+      },
+    })
+    const cliResult = await (async () => {
       try {
         const created = await session.client.newSession({ cwd: dir })
         const dispatch = await session.client.prompt({
           sessionId: created.sessionId,
-          prompt: [{ type: "text", text: `probe-${variant}` }],
+          prompt: [{ type: "text", text: "probe-cli" }],
         })
         expect(dispatch.kind).toBe("dispatched")
         const settled = await session.client.settleTurn(created.sessionId)
@@ -198,51 +190,27 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
       } finally {
         await session.close()
       }
-    }
-
-    const cliResult = await runVariant("cli", cliBin)
-    const lsResult = await runVariant("language-server", lsBin)
+    })()
 
     expect(cliResult.agentInfo).toEqual({
       name: "github-copilot-acp",
       title: "GitHub Copilot",
       version: "1.0.129",
     })
-    expect(lsResult.agentInfo).toEqual({
-      name: "copilot-language-server",
-      title: "GitHub Copilot Language Server",
-      version: "1.582.0",
-    })
 
     const cliModelFacet = cliResult.configOptions.find((opt) => opt.configId === "model")
-    const lsModelFacet = lsResult.configOptions.find((opt) => opt.configId === "model")
     expect(cliModelFacet?.currentValue).toBe("gpt-5.4")
-    expect(lsModelFacet?.currentValue).toBe("gpt-4.1-copilot-ls")
     expect(cliResult.configOptions.some((opt) => opt.configId === "allow_all")).toBe(true)
-    expect(lsResult.configOptions.some((opt) => opt.configId === "allow_all")).toBe(false)
 
     expect(cliResult.observations).toEqual([])
-    expect(lsResult.observations).toEqual([])
     const cliCopilotEvents = copilotEventParamsOf(cliResult.notifications)
-    const lsCopilotEvents = copilotEventParamsOf(lsResult.notifications)
     const cliToolStart = cliCopilotEvents.find((event) => event.type === "tool.execution_start")
-    const lsToolStart = lsCopilotEvents.find((event) => event.type === "tool.execution_start")
     expect(isRecord(cliToolStart?.data) ? cliToolStart.data : undefined).toMatchObject({
       toolName: "bash",
       executionMode: "cli",
       model: "gpt-5.4",
     })
-    expect(isRecord(lsToolStart?.data) ? lsToolStart.data : undefined).toMatchObject({
-      toolName: "powershell",
-      executionMode: "language-server",
-      model: "gpt-4.1-copilot-ls",
-    })
     expect(cliCopilotEvents.some((event) => event.type === "assistant.message_delta")).toBe(false)
-    const lsDelta = lsCopilotEvents.find((event) => event.type === "assistant.message_delta")
-    expect(isRecord(lsDelta?.data) ? lsDelta.data : undefined).toMatchObject({
-      executionMode: "language-server",
-      deltaContent: "ls subagent note",
-    })
   }, 20_000)
 
   test("antigravity: agy-cli vs agy-par diverge behaviorally on --gemini-dir rejection, GEMINI_HOME isolation, agentInfo, and catalog", async () => {
@@ -502,56 +470,44 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
     })
   }, 20_000)
 
-  test("copilot-language-server discovers via homeFallback and cliCompanion fallbacks match launch Windows entries", () => {
+  test("copilot CLI discovers via homeFallback on POSIX/Windows, ignores copilot-language-server, and cliCompanion fallbacks match launch Windows entries", () => {
     const mz = new Uint8Array([0x4d, 0x5a, 0x90, 0x00])
 
-    // 1. POSIX ~/.local/bin/copilot-language-server via homeFallback (both variant and default).
+    // 1. POSIX ~/.local/bin/copilot resolves via homeFallback; copilot-language-server is ignored.
     const posixEnv: NodeJS.ProcessEnv = { HOME: "/Users/o", PATH: "/opt/empty" }
-    const posixIo = ioWithRead({
+    const posixLsOnlyIo = ioWithRead({
       "/Users/o/.local/bin/copilot-language-server": {
         kind: "file",
         bytes: enc("#!/bin/sh\nexit 0\n"),
         mode: 0o755,
       },
     })
-    const posixVariant = resolveLaunch(
-      githubCopilotProfile.launch,
-      { runtimeVariant: "language-server" },
-      "/work",
-      posixEnv,
-      { platform: "darwin", arch: "arm64", io: posixIo },
-    )
-    expect(posixVariant.outcome).toMatchObject({
-      kind: "resolved",
-      executable: "/Users/o/.local/bin/copilot-language-server",
-      argv: ["/Users/o/.local/bin/copilot-language-server", "--acp"],
-      acpBinarySource: "home",
-    })
-    // ACP-V2-45: default `cli` mode must NOT fall back to the language-server home entry.
-    const posixFallback = resolveLaunch(githubCopilotProfile.launch, {}, "/work", posixEnv, {
+    const posixLsFallback = resolveLaunch(githubCopilotProfile.launch, {}, "/work", posixEnv, {
       platform: "darwin",
       arch: "arm64",
-      io: posixIo,
+      io: posixLsOnlyIo,
     })
-    expect(posixFallback.outcome).toMatchObject({
+    expect(posixLsFallback.outcome).toMatchObject({
       kind: "failed",
       reason: "missing",
     })
 
-    // 2. When only ~/.local/bin/copilot exists, language-server variant must NOT misresolve ~/.local/bin/copilot.
     const copilotCliOnlyIo = ioWithRead({
       "/Users/o/.local/bin/copilot": { kind: "file", bytes: enc("#!/bin/sh\nexit 0\n"), mode: 0o755 },
     })
-    const lsMiss = resolveLaunch(
-      githubCopilotProfile.launch,
-      { runtimeVariant: "language-server" },
-      "/work",
-      posixEnv,
-      { platform: "darwin", arch: "arm64", io: copilotCliOnlyIo },
-    )
-    expect(lsMiss.outcome.kind).toBe("failed")
+    const posixCli = resolveLaunch(githubCopilotProfile.launch, {}, "/work", posixEnv, {
+      platform: "darwin",
+      arch: "arm64",
+      io: copilotCliOnlyIo,
+    })
+    expect(posixCli.outcome).toMatchObject({
+      kind: "resolved",
+      executable: "/Users/o/.local/bin/copilot",
+      argv: ["/Users/o/.local/bin/copilot", "--acp"],
+      acpBinarySource: "home",
+    })
 
-    // 3. Windows .exe / .cmd homeFallback for copilot-language-server.
+    // 2. Windows .exe / .cmd homeFallback for copilot CLI.
     const winEnv: NodeJS.ProcessEnv = {
       USERPROFILE: "C:\\Users\\o",
       LOCALAPPDATA: "C:\\Users\\o\\AppData\\Local",
@@ -559,23 +515,23 @@ describe("ACP-V2-40: Behavioral variant differentiation, Grok/LS discovery, and 
       PATHEXT: ".COM;.EXE;.BAT;.CMD",
     }
     const winIo = ioWithRead({
-      "C:\\Users\\o\\.local\\bin\\copilot-language-server.cmd": {
+      "C:\\Users\\o\\.local\\bin\\copilot.cmd": {
         kind: "file",
         bytes: enc("@echo off\n"),
         mode: 0o755,
       },
     })
-    const winVariant = resolveLaunch(
+    const winCli = resolveLaunch(
       githubCopilotProfile.launch,
-      { runtimeVariant: "language-server" },
+      {},
       "C:\\work",
       winEnv,
       { platform: "win32", arch: "x64", io: winIo },
     )
-    expect(winVariant.outcome).toMatchObject({
+    expect(winCli.outcome).toMatchObject({
       kind: "resolved",
-      executable: "C:\\Users\\o\\.local\\bin\\copilot-language-server.cmd",
-      argv: ["C:\\Users\\o\\.local\\bin\\copilot-language-server.cmd", "--acp"],
+      executable: "C:\\Users\\o\\.local\\bin\\copilot.cmd",
+      argv: ["C:\\Users\\o\\.local\\bin\\copilot.cmd", "--acp"],
       acpBinarySource: "home",
     })
 

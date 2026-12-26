@@ -53,7 +53,11 @@ export interface PostAuthDiscoveryScheduler {
   advanceAuthEpoch(harnessId: string, authEpoch: number): Promise<void>
   syncAccountMetadata(harnessId: string): Promise<void>
   schedule(profile: HarnessProfile, authEpoch: number): void
-  catchUpAfterMount(profile: HarnessProfile, startupEpoch: number | undefined): Promise<void>
+  catchUpAfterMount(
+    profile: HarnessProfile,
+    startupEpoch: number | undefined,
+    opts?: { readonly lazyMount?: boolean },
+  ): Promise<void>
   abort(reason?: unknown): void
   dispose(): Promise<void>
 }
@@ -62,6 +66,7 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
   let disposed = false
   const profileById = new Map<string, HarnessProfile>(deps.profiles.map((profile) => [profile.id, profile]))
   const harnessDiscoveryAborts = new Map<string, AbortController>()
+  const inFlightEpochByHarness = new Map<string, number>()
   const pendingDiscoveries = new Set<Promise<void>>()
   const harnessAuthQueues = new Map<string, Promise<void>>()
 
@@ -73,6 +78,7 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
     const prev = harnessDiscoveryAborts.get(harnessId)
     if (prev === undefined) return
     harnessDiscoveryAborts.delete(harnessId)
+    inFlightEpochByHarness.delete(harnessId)
     prev.abort(reason)
   }
 
@@ -145,6 +151,7 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
     abortHarness(profile.id, new Error(`superseded by authEpoch ${authEpoch}`))
     const controller = new AbortController()
     harnessDiscoveryAborts.set(profile.id, controller)
+    inFlightEpochByHarness.set(profile.id, authEpoch)
     const pendingAccountId = opts?.pendingLoginAccountId
     const discoveryProfile = buildDiscoveryProfile(
       profile,
@@ -237,7 +244,10 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
         const detail = boundedJournalMessage(cause)
         deps.bridgeJournal?.({ event: "catalog-discovery", subject: `catalog-discovery "${profile.id}"`, detail: `post-auth runner failed: ${detail}` })
       } finally {
-        if (harnessDiscoveryAborts.get(profile.id) === controller) harnessDiscoveryAborts.delete(profile.id)
+        if (harnessDiscoveryAborts.get(profile.id) === controller) {
+          harnessDiscoveryAborts.delete(profile.id)
+          inFlightEpochByHarness.delete(profile.id)
+        }
       }
     })()
     pendingDiscoveries.add(task)
@@ -408,13 +418,25 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
     return epochs
   }
 
-  const catchUpAfterMount = async (profile: HarnessProfile, startupEpoch: number | undefined): Promise<void> => {
-    if (disposed || !profile.pluginSignIn || startupEpoch === undefined) return
+  const catchUpAfterMount = async (
+    profile: HarnessProfile,
+    startupEpoch: number | undefined,
+    opts?: { readonly lazyMount?: boolean },
+  ): Promise<void> => {
+    if (disposed) return
+    const lazyMount = opts?.lazyMount === true
     const currentEpoch = deps.liveAuthEpoch[profile.id] ?? 0
-    if (currentEpoch <= startupEpoch || deps.signIn[profile.id] !== "signed-in") return
+    if (lazyMount) {
+      if (deps.signIn[profile.id] === "signed-out") return
+    } else {
+      if (!profile.pluginSignIn || startupEpoch === undefined) return
+      if (currentEpoch <= startupEpoch || deps.signIn[profile.id] !== "signed-in") return
+    }
     const registered = deps.providerRegistrations.byHarness(profile.id)
     if (registered === undefined) return
-    const binary = deps.acpBinary[profile.id]
+    if (inFlightEpochByHarness.get(profile.id) === currentEpoch) return
+    const binary = deps.acpBinary[profile.id] ?? (lazyMount ? deps.refreshAcpBinary(profile) : undefined)
+    if (lazyMount && binary !== undefined) deps.acpBinary[profile.id] = binary
     const fresh = binary === undefined
       ? undefined
       : await readFreshProviderCatalog({
@@ -434,7 +456,7 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
         }
         return
       }
-      if (deps.startupCatalog[profile.id]?.authEpoch !== currentEpoch) {
+      if (lazyMount || deps.startupCatalog[profile.id]?.authEpoch !== currentEpoch) {
         deps.startupCatalog[profile.id] = fresh.evidence
         try {
           await registered.registration.observeCatalog(fresh.evidence)
@@ -445,7 +467,9 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
       }
       return
     }
-    if (canScheduleDiscovery(profile.id)) schedule(profile, currentEpoch)
+    if (canScheduleDiscovery(profile.id) && (!lazyMount || binary?.packageRunnerFallback !== true)) {
+      schedule(profile, currentEpoch)
+    }
   }
 
   const abort = (reason: unknown = new Error("plugin disposed")): void => {
@@ -453,6 +477,7 @@ export const createPostAuthDiscoveryScheduler = (deps: PostAuthDiscoveryDeps): P
     startupAbort.abort(reason)
     for (const controller of [...harnessDiscoveryAborts.values()]) controller.abort(reason)
     harnessDiscoveryAborts.clear()
+    inFlightEpochByHarness.clear()
   }
 
   const dispose = async (): Promise<void> => {

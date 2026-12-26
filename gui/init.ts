@@ -5,7 +5,7 @@ const SETTINGS_PAGE_ID = "steward-acp-harnesses", RUNTIME_ENTRY_ID = "steward-ac
 const ENTRY_IDS: readonly string[] = [SETTINGS_PAGE_ID, RUNTIME_ENTRY_ID, ENV_ENTRY_ID]
 const COMMAND_ID = "acp-harnesses", GLOBAL_SCOPE = "__global__"
 const OVERVIEW_DESC = "Configure Devin, Antigravity, Claude ACP, Cursor, and GitHub Copilot ACP harnesses"
-const RUNTIME_DESC = "OpenCode /connect and Steward-local multi-account login, account switching, auto-detected binary path, bridge policy, and updates"
+const RUNTIME_DESC = "OpenCode /connect and Steward-local multi-account login, account switching, auto-detected binary path, and bridge policy"
 const ENV_DESC = "Per-harness and shared-global environment variables and write-only secrets"
 const CONNECT_GUARD = "Managed via OpenCode /connect. Disconnect this account in OpenCode /connect or Settings AccountMenu."
 const PRE260_GUIDANCE = "ACP Harnesses settings page requires OpenCode Desktop 2.6+. Use /acp-harnesses in TUI or /acp-doctor."
@@ -18,31 +18,29 @@ type EnvScope = { readonly kind: "harness"; readonly harnessId: string } | { rea
 type BridgeMode = boolean | "same-provider" | "same-provider-auto"
 type ConfigSource = "declarative" | "project-kv" | "global-kv" | "default"
 type BillingMode = "subscription-oauth" | "api-key" | "plan-token" | "cli-session" | "unknown"
-type ConfigSources = { readonly enabled: ConfigSource; readonly binaryPath: ConfigSource; readonly bridgeMode: ConfigSource; readonly runtimeVariant: ConfigSource }
+type DefaultTier = "tier-1" | "compatibility"
+type ConfigSources = { readonly enabled: ConfigSource; readonly binaryPath: ConfigSource; readonly bridgeMode: ConfigSource }
 type Account = { readonly accountId: string; readonly label: string; readonly active: boolean; readonly recordedAt: string; readonly ownership: "opencode-connect" | "steward-local" }
 type EnvEntry = { readonly key: string; readonly scope: EnvScope; readonly value: string | null; readonly isSecret: boolean; readonly hasValue: boolean; readonly updatedAt?: string }
-type UpdateState = { readonly status: string; readonly availableVersion?: string; readonly lastCheckedAt?: string; readonly message?: string }
 type Discovery = { readonly outcome: string; readonly attemptedAt: string; readonly observedAt?: string; readonly detail?: string }
 type SelectOption = { readonly value: string; readonly label: string }
 type Provider = {
   readonly harnessId: string; readonly providerId: string; readonly displayName: string; readonly version: string | null
+  readonly defaultTier?: DefaultTier
   readonly enabled: boolean; readonly binaryPath: string | null; readonly declarativeBinaryPath?: string | null; readonly detectedBinaryPath: string | null
   readonly acpBinarySource?: string | null; readonly bridgeMode: BridgeMode; readonly configSources?: ConfigSources
   readonly authKind: string; readonly authStatus: string; readonly billingMode?: BillingMode; readonly signInGuidance?: string
   readonly authMethodOptions?: readonly SelectOption[]; readonly discovery?: Discovery
-  readonly accounts: readonly Account[]; readonly env: readonly EnvEntry[]; readonly updateState: UpdateState
-  readonly runtimeVariant?: "cli" | "language-server"; readonly canApplyUpdate?: boolean; readonly canUpdateFromSource?: boolean
+  readonly accounts: readonly Account[]; readonly env: readonly EnvEntry[]
 }
 type Deny = { readonly id: string; readonly harnessId: string; readonly projectRoot: string; readonly accountId: string; readonly action: string; readonly resource: string; readonly createdAt: string; readonly updatedAt: string }
-type Capabilities = { readonly canAddHarness: boolean; readonly canApplyUpdate: boolean; readonly canUpdateFromSource: boolean }
 type PendingAuth = { readonly attemptId: string; readonly harnessId: string; readonly mode: string; readonly url?: string; readonly instructions?: string; readonly copyCommand?: string }
 interface GuiState {
   loading: boolean; busy: boolean; error: string | undefined; hostLabel: string; lastCheckedAt: string | null; providers: readonly Provider[]
-  capabilities: Capabilities; denies: readonly Deny[]; selectedHarnessId: string | undefined; pendingAuth: PendingAuth | undefined
+  denies: readonly Deny[]; selectedHarnessId: string | undefined; pendingAuth: PendingAuth | undefined
   lastTarget: string | undefined; focusedEntry: string | undefined; confirmSignOutKey: string | null
   scopeValue: string; authMethod: string | undefined; renameTargetId: string | undefined; envScopeValue: string; envSecret: boolean
 }
-const NO_CAPABILITIES: Capabilities = { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false }
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
 const isStr = (v: unknown): v is string => typeof v === "string"
 const optStr = (v: unknown): string | undefined => (isStr(v) ? v : undefined)
@@ -59,18 +57,14 @@ const parseEnvEntry = (v: unknown): EnvEntry | undefined => {
   if (!isRecord(v) || !isStr(v.key) || typeof v.isSecret !== "boolean" || typeof v.hasValue !== "boolean") return undefined
   const scope = parseEnvScope(v.scope), updatedAt = optStr(v.updatedAt); return scope === undefined ? undefined : { key: v.key, scope, value: nullOrStr(v.value), isSecret: v.isSecret, hasValue: v.hasValue, ...(updatedAt === undefined ? {} : { updatedAt }) }
 }
-const parseUpdateState = (v: unknown): UpdateState => {
-  if (!isRecord(v) || !isStr(v.status)) return { status: "idle" }
-  const availableVersion = optStr(v.availableVersion), lastCheckedAt = optStr(v.lastCheckedAt), message = optStr(v.message)
-  return { status: v.status, ...(availableVersion === undefined ? {} : { availableVersion }), ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }), ...(message === undefined ? {} : { message }) }
-}
 const parseConfigSource = (v: unknown): ConfigSource | undefined => (v === "declarative" || v === "project-kv" || v === "global-kv" || v === "default" ? v : undefined)
 const parseConfigSources = (v: unknown): ConfigSources | undefined => {
   if (!isRecord(v)) return undefined
-  const enabled = parseConfigSource(v.enabled), binaryPath = parseConfigSource(v.binaryPath), bridgeMode = parseConfigSource(v.bridgeMode), runtimeVariant = parseConfigSource(v.runtimeVariant)
-  return enabled && binaryPath && bridgeMode && runtimeVariant ? { enabled, binaryPath, bridgeMode, runtimeVariant } : undefined
+  const enabled = parseConfigSource(v.enabled), binaryPath = parseConfigSource(v.binaryPath), bridgeMode = parseConfigSource(v.bridgeMode)
+  return enabled && binaryPath && bridgeMode ? { enabled, binaryPath, bridgeMode } : undefined
 }
 const parseBillingMode = (v: unknown): BillingMode | undefined => (v === "subscription-oauth" || v === "api-key" || v === "plan-token" || v === "cli-session" || v === "unknown" ? v : undefined)
+const parseDefaultTier = (v: unknown): DefaultTier | undefined => (v === "tier-1" || v === "compatibility" ? v : undefined)
 const parseDiscovery = (v: unknown): Discovery | undefined => {
   if (!isRecord(v) || !isStr(v.outcome) || !isStr(v.attemptedAt)) return undefined
   const observedAt = optStr(v.observedAt), detail = optStr(v.detail)
@@ -81,24 +75,21 @@ const parseProvider = (v: unknown): Provider | undefined => {
   if (!isRecord(v) || !isStr(v.harnessId) || !isStr(v.providerId) || !isStr(v.displayName)) return undefined
   const accounts = Array.isArray(v.accounts) ? v.accounts.map(parseAccount).filter((e): e is Account => e !== undefined) : []
   const env = Array.isArray(v.env) ? v.env.map(parseEnvEntry).filter((e): e is EnvEntry => e !== undefined) : []
-  const runtimeVariant = v.runtimeVariant === "cli" || v.runtimeVariant === "language-server" ? v.runtimeVariant : undefined
   const declarativeBinaryPath = v.declarativeBinaryPath === undefined ? undefined : nullOrStr(v.declarativeBinaryPath)
   const acpBinarySource = v.acpBinarySource === undefined ? undefined : nullOrStr(v.acpBinarySource)
-  const billingMode = parseBillingMode(v.billingMode), signInGuidance = optStr(v.signInGuidance), discovery = parseDiscovery(v.discovery)
+  const billingMode = parseBillingMode(v.billingMode), defaultTier = parseDefaultTier(v.defaultTier), signInGuidance = optStr(v.signInGuidance), discovery = parseDiscovery(v.discovery)
   const authMethodOptions = Array.isArray(v.authMethodOptions) ? v.authMethodOptions.map(parseAuthOption).filter((e): e is SelectOption => e !== undefined) : undefined
   const configSources = parseConfigSources(v.configSources)
   return {
     harnessId: v.harnessId, providerId: v.providerId, displayName: v.displayName, version: nullOrStr(v.version),
+    ...(defaultTier === undefined ? {} : { defaultTier }),
     enabled: typeof v.enabled === "boolean" ? v.enabled : true, binaryPath: nullOrStr(v.binaryPath), detectedBinaryPath: nullOrStr(v.detectedBinaryPath),
     bridgeMode: isBridgeMode(v.bridgeMode) ? v.bridgeMode : true, authKind: isStr(v.authKind) ? v.authKind : "external",
-    authStatus: isStr(v.authStatus) ? v.authStatus : "unknown", accounts, env, updateState: parseUpdateState(v.updateState),
+    authStatus: isStr(v.authStatus) ? v.authStatus : "unknown", accounts, env,
     ...(declarativeBinaryPath === undefined ? {} : { declarativeBinaryPath }), ...(acpBinarySource === undefined ? {} : { acpBinarySource }),
     ...(billingMode === undefined ? {} : { billingMode }), ...(signInGuidance === undefined ? {} : { signInGuidance }),
     ...(authMethodOptions === undefined || authMethodOptions.length === 0 ? {} : { authMethodOptions }),
     ...(discovery === undefined ? {} : { discovery }), ...(configSources === undefined ? {} : { configSources }),
-    ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
-    ...(typeof v.canApplyUpdate === "boolean" ? { canApplyUpdate: v.canApplyUpdate } : {}),
-    ...(typeof v.canUpdateFromSource === "boolean" ? { canUpdateFromSource: v.canUpdateFromSource } : {}),
   }
 }
 const parseDeny = (v: unknown): Deny | undefined => {
@@ -106,7 +97,6 @@ const parseDeny = (v: unknown): Deny | undefined => {
   const { id, harnessId, projectRoot, accountId, action, resource, createdAt, updatedAt } = v
   return isStr(id) && isStr(harnessId) && isStr(projectRoot) && isStr(accountId) && isStr(action) && isStr(resource) && isStr(createdAt) && isStr(updatedAt) ? { id, harnessId, projectRoot, accountId, action, resource, createdAt, updatedAt } : undefined
 }
-const parseCapabilities = (v: unknown): Capabilities => (!isRecord(v) ? NO_CAPABILITIES : { canAddHarness: v.canAddHarness === true, canApplyUpdate: v.canApplyUpdate === true, canUpdateFromSource: v.canUpdateFromSource === true })
 const rpcAvailable = (ctx: WindowContext): boolean => { try { const s = ctx.GetService("Server"); return s !== undefined && typeof s.RpcAsync === "function" } catch { return false } }
 const callRpc = async <T>(ctx: WindowContext, method: string, input: unknown): Promise<T> => {
   const s = ctx.GetService("Server"), res = input === undefined ? await s.RpcAsync<T, undefined>(RPC_ID, method) : await s.RpcAsync<T, unknown>(RPC_ID, method, input)
@@ -150,13 +140,13 @@ const setupWindow = (ctx: WindowContext): void => {
   if (!hasSettingsPage) return
   const redraw = ctx.CreateSignal<[]>()
   const state: GuiState = {
-    loading: false, busy: false, error: undefined, hostLabel: "local", lastCheckedAt: null, providers: [], capabilities: NO_CAPABILITIES, denies: [],
+    loading: false, busy: false, error: undefined, hostLabel: "local", lastCheckedAt: null, providers: [], denies: [],
     selectedHarnessId: undefined, pendingAuth: undefined, lastTarget: undefined, focusedEntry: undefined, confirmSignOutKey: null,
     scopeValue: GLOBAL_SCOPE, authMethod: undefined, renameTargetId: undefined, envScopeValue: "harness", envSecret: false,
   }
   const binaryEditor = ctx.CreateEditor(), envKeyEditor = ctx.CreateEditor(), envValueEditor = ctx.CreateEditor()
   const authCodeEditor = ctx.CreateEditor(), apiKeyEditor = ctx.CreateEditor(), accountLabelEditor = ctx.CreateEditor()
-  const renameEditor = ctx.CreateEditor(), addTargetEditor = ctx.CreateEditor(), addDisplayEditor = ctx.CreateEditor()
+  const renameEditor = ctx.CreateEditor()
   let syncedBinaryKey: string | undefined, initialLoadStarted = false, refreshSeq = 0
   const currentScope = (): Scope => (state.scopeValue === GLOBAL_SCOPE ? { kind: "global" } : { kind: "project", directory: state.scopeValue })
   const selectedProvider = (): Provider | undefined => state.providers.find((p) => p.harnessId === state.selectedHarnessId) ?? state.providers[0]
@@ -191,7 +181,6 @@ const setupWindow = (ctx: WindowContext): void => {
       state.providers = providers; state.denies = denies; state.error = undefined
       state.hostLabel = isRecord(listed) && isStr(listed.hostLabel) ? listed.hostLabel : "local"
       state.lastCheckedAt = isRecord(listed) && isStr(listed.lastCheckedAt) ? listed.lastCheckedAt : null
-      state.capabilities = parseCapabilities(isRecord(listed) ? listed.capabilities : undefined)
       if (state.selectedHarnessId === undefined || !providers.some((e) => e.harnessId === state.selectedHarnessId)) {
         state.selectedHarnessId = providers[0]?.harnessId; state.authMethod = undefined; state.renameTargetId = undefined; resetInteraction()
       }
@@ -205,24 +194,7 @@ const setupWindow = (ctx: WindowContext): void => {
     try { await work() } catch (cause) { state.error = errorText(cause); notifyError(ctx, state.error) } finally { state.busy = false; redraw.Fire() }
   }
   const mutate = (method: string, input: unknown): Promise<void> => runAction(async () => { await callRpc<unknown>(ctx, method, input); await refresh() })
-  const canApplyUpdateFor = (p: Provider): boolean => state.capabilities.canApplyUpdate && (p.canApplyUpdate ?? true)
-  const canUpdateFromSourceFor = (p: Provider): boolean => state.capabilities.canUpdateFromSource && p.authKind !== "external" && p.canUpdateFromSource === true
   const setBridgeMode = (p: Provider, v: string): Promise<void> => { const b = selectToBridge(v); return b === undefined ? Promise.resolve(fail("Invalid bridge mode selection.")) : mutate("providers.setBridgeMode", { scope: currentScope(), harnessId: p.harnessId, bridge: b }) }
-  const setRuntimeVariant = (p: Provider, v: string): Promise<void> => (v === "cli" || v === "language-server" ? mutate("providers.setRuntimeVariant", { scope: currentScope(), harnessId: p.harnessId, runtimeVariant: v }) : Promise.resolve(fail("Invalid runtime variant selection.")))
-  const checkUpdates = (harnessId?: string): Promise<void> => runAction(async () => {
-    const result = await callRpc<unknown>(ctx, "providers.checkUpdates", harnessId === undefined ? {} : { harnessId })
-    if (isRecord(result) && isStr(result.checkedAt)) state.lastCheckedAt = result.checkedAt
-    if (isRecord(result) && isRecord(result.updates)) {
-      const updates = result.updates
-      state.providers = state.providers.map((p) => { const next = updates[p.harnessId]; return next === undefined ? p : { ...p, updateState: parseUpdateState(next) } })
-    }
-    redraw.Fire()
-  })
-  const applyUpdate = (p: Provider, fromSource: boolean): Promise<void> => {
-    if (!canApplyUpdateFor(p)) return Promise.resolve(fail(`No verified update artifact is configured for "${p.harnessId}".`))
-    if (fromSource && !canUpdateFromSourceFor(p)) return Promise.resolve(fail(`From-source updates are not available for "${p.harnessId}".`))
-    return mutate("providers.update", { harnessId: p.harnessId, ...(fromSource ? { fromSource: true } : {}) })
-  }
   const startAuth = (p: Provider, method: string): Promise<void> => {
     const label = accountLabelEditor.Text().trim()
     if (method === "api-key") {
@@ -274,12 +246,6 @@ const setupWindow = (ctx: WindowContext): void => {
     const trimmed = clear ? "" : binaryEditor.Text().trim()
     return runAction(async () => { await callRpc<unknown>(ctx, "providers.setBinaryPath", { scope: currentScope(), harnessId: p.harnessId, binaryPath: trimmed === "" ? null : trimmed }); syncedBinaryKey = undefined; await refresh() })
   }
-  const addProvider = (): Promise<void> => {
-    if (!state.capabilities.canAddHarness) return Promise.resolve(fail("Adding harnesses is not available in this host."))
-    const target = addTargetEditor.Text().trim(), displayName = addDisplayEditor.Text().trim()
-    if (target === "") return Promise.resolve(fail("Registry agent id or command is required."))
-    return runAction(async () => { await callRpc<unknown>(ctx, "providers.add", { scope: currentScope(), source: "registry", agentIdOrCommand: target, ...(displayName === "" ? {} : { displayName }) }); addTargetEditor.SetText(""); addDisplayEditor.SetText(""); await refresh() })
-  }
   const clearAllDenies = (p: Provider | undefined): Promise<void> =>
     mutate("providers.permissions.clearAllDenies", { scope: currentScope(), ...(currentScope().kind === "project" ? { projectRoot: state.scopeValue } : {}), ...(p === undefined ? {} : { harnessId: p.harnessId }) })
   const applyTarget = (target: string | undefined): void => {
@@ -301,6 +267,7 @@ const setupWindow = (ctx: WindowContext): void => {
     const children: UiNode[] = [
       ui.row({ gap: 8 }, [
         ui.text(p.displayName), ui.badge({ text: p.version !== null ? `v${p.version}` : p.binaryPath !== null || declarativeBin !== null || p.detectedBinaryPath !== null ? "custom" : "not installed", variant: "neutral" }),
+        ...(!p.enabled && p.defaultTier === "compatibility" ? [ui.badge({ text: "[OFF · compat]", variant: "neutral" })] : p.defaultTier === "compatibility" ? [ui.badge({ text: "compat", variant: "subtle" })] : []),
         ui.badge({ text: p.authStatus === "signed-in" || p.authStatus === "external" ? "authenticated" : p.authStatus === "signed-out" ? "not authenticated" : "status unknown", variant: statusVariant(p.authStatus) }),
         ...(p.billingMode === undefined ? [] : [ui.badge({ text: `billing: ${billingLabel(p.billingMode)}`, variant: "subtle" })]),
         ui.badge({ text: p.providerId, variant: "subtle" }),
@@ -312,7 +279,6 @@ const setupWindow = (ctx: WindowContext): void => {
         { value: "cross-provider", label: "Cross-provider" }, { value: "same-provider", label: "Same-provider" },
         { value: "same-provider-auto", label: "Same-provider (auto)" }, { value: "disabled", label: "Disabled" },
       ], onChange: view.Handler((e) => setBridgeMode(p, e.value ?? "")) })]),
-      ...(p.runtimeVariant === undefined ? [] : [ui.row({ gap: 8 }, [ui.text("Runtime variant"), ui.select({ label: "Runtime variant", value: p.runtimeVariant, disabled, options: [{ value: "cli", label: "CLI" }, { value: "language-server", label: "Language server" }], onChange: view.Handler((e) => setRuntimeVariant(p, e.value ?? "")) })])]),
       ui.col({ gap: 6 }, [
         ui.text("Binary path"), ui.field({ label: "Binary path", editor: binaryEditor, placeholder: "/path/to/harness-binary", disabled }),
         ui.row({ gap: 8 }, [ui.button({ text: "Save binary path", disabled, onPress: view.Handler(() => saveBinaryPath(p, false)) }), ui.button({ text: "Clear binary path", disabled, onPress: view.Handler(() => saveBinaryPath(p, true)) })]),
@@ -358,15 +324,6 @@ const setupWindow = (ctx: WindowContext): void => {
         ui.row({ gap: 8 }, [ui.button({ text: "Complete sign-in", disabled, onPress: view.Handler(() => completeAuth(p, pending)) }), ui.button({ text: "Cancel sign-in", disabled, onPress: view.Handler(() => cancelAuth(p, pending)) })]),
       ]),
     ]))
-    children.push(ui.col({ gap: 6 }, [
-      ui.row({ gap: 8 }, [
-        ui.text(`Updates: ${p.updateState.status}${p.updateState.availableVersion === undefined ? "" : ` (${p.updateState.availableVersion})`}`),
-        ui.button({ text: "Check updates", disabled, onPress: view.Handler(() => checkUpdates(p.harnessId)) }),
-        ...(canApplyUpdateFor(p) ? [ui.button({ text: "Update", disabled, onPress: view.Handler(() => applyUpdate(p, false)) })] : []),
-        ...(canUpdateFromSourceFor(p) ? [ui.button({ text: "From source", disabled, onPress: view.Handler(() => applyUpdate(p, true)) })] : []),
-      ]),
-      ...(p.updateState.message === undefined ? [] : [ui.text(p.updateState.message)]),
-    ]))
     return ui.col({ gap: 10 }, children)
   }
   const envRow = (view: View, p: Provider): UiNode => {
@@ -390,7 +347,7 @@ const setupWindow = (ctx: WindowContext): void => {
     const rpcOk = rpcAvailable(ctx), disabled = state.busy || !rpcOk, selected = selectedProvider()
     const overview: UiNode[] = [ui.row({ gap: 8 }, [
       ui.text("ACP Harnesses"), ui.badge({ text: state.hostLabel, variant: "subtle" }), ui.badge({ text: state.lastCheckedAt === null ? "not checked" : state.lastCheckedAt, variant: "neutral" }),
-      ui.button({ text: "Refresh", disabled: disabled || state.loading, onPress: view.Handler(() => refresh()) }), ui.button({ text: "Check updates", disabled, onPress: view.Handler(() => checkUpdates()) }),
+      ui.button({ text: "Refresh", disabled: disabled || state.loading, onPress: view.Handler(() => refresh()) }),
     ])]
     if (state.loading) overview.push(ui.text("Loading ACP harnesses..."))
     if (!rpcOk) overview.push(ui.text("ACP harness RPC is unavailable in this window. Provider management is disabled."))
@@ -403,19 +360,13 @@ const setupWindow = (ctx: WindowContext): void => {
       }) }))
     }
     if (state.providers.length > 0) {
-      overview.push(ui.row({ gap: 8, wrap: true }, state.providers.map((p) => ui.button({ text: `${p.displayName}${p.enabled ? "" : " (disabled)"}`, pressed: p.harnessId === selected?.harnessId, disabled: state.busy, onPress: view.Handler(() => selectProvider(p.harnessId)) }))))
+      overview.push(ui.row({ gap: 8, wrap: true }, state.providers.map((p) => ui.button({ text: `${p.displayName}${p.enabled ? "" : p.defaultTier === "compatibility" ? " [OFF · compat]" : " (disabled)"}`, pressed: p.harnessId === selected?.harnessId, disabled: state.busy, onPress: view.Handler(() => selectProvider(p.harnessId)) }))))
       const denies = selected === undefined ? state.denies : state.denies.filter((d) => d.harnessId === selected.harnessId)
       overview.push(ui.col({ gap: 6 }, [
         ui.row({ gap: 8 }, [ui.text(`Saved permission denies (${denies.length})`), ui.button({ text: "Clear all denies", disabled: disabled || denies.length === 0, onPress: view.Handler(() => clearAllDenies(selected)) })]),
         ...denies.map((d) => ui.row({ gap: 8 }, [ui.text(`${d.harnessId} · ${d.action} · ${d.resource}`), ui.button({ text: `Clear deny ${d.id}`, disabled, onPress: view.Handler(() => mutate("providers.permissions.clearDeny", { id: d.id })) })])),
       ]))
     } else if (!state.loading && rpcOk) overview.push(ui.text("No ACP harness providers were reported."))
-    if (state.capabilities.canAddHarness) {
-      overview.push(ui.col({ gap: 6 }, [
-        ui.text("Add registry harness"), ui.field({ label: "Registry agent id or command", editor: addTargetEditor, placeholder: "agent id or command", disabled }),
-        ui.field({ label: "Display name", editor: addDisplayEditor, placeholder: "Optional display name", disabled }), ui.button({ text: "Add harness", disabled, onPress: view.Handler(() => addProvider()) }),
-      ]))
-    }
     const children: UiNode[] = [ui.settingsRow({ id: SETTINGS_PAGE_ID, title: "ACP Harnesses", description: OVERVIEW_DESC }, focusedRow(state.focusedEntry === SETTINGS_PAGE_ID, ui.col({ gap: 6 }, overview)))]
     if (selected !== undefined) {
       children.push(ui.settingsRow({ id: RUNTIME_ENTRY_ID, title: "ACP harness runtime & sign-in", description: RUNTIME_DESC }, focusedRow(state.focusedEntry === RUNTIME_ENTRY_ID, runtimeRow(view, selected))))
@@ -427,7 +378,7 @@ const setupWindow = (ctx: WindowContext): void => {
     id: SETTINGS_PAGE_ID, title: "ACP Harnesses", description: OVERVIEW_DESC, icon: "console",
     entries: [
       { id: SETTINGS_PAGE_ID, title: "ACP Harnesses", description: OVERVIEW_DESC, keywords: "steward acp harness agent devin antigravity claude cursor copilot oauth" },
-      { id: RUNTIME_ENTRY_ID, title: "ACP harness runtime & sign-in", description: RUNTIME_DESC, keywords: "oauth sign-in logout switch account binary path bridge isolation from-source update connect" },
+      { id: RUNTIME_ENTRY_ID, title: "ACP harness runtime & sign-in", description: RUNTIME_DESC, keywords: "oauth sign-in logout switch account binary path bridge isolation connect" },
       { id: ENV_ENTRY_ID, title: "ACP harness environment variables", description: ENV_DESC, keywords: "env environment api key secret variables" },
     ],
     render: (view, props) => view.Memo("steward-acp-harnesses-page", `${redraw.Version()}:${props.target ?? ""}`, () => {

@@ -15,13 +15,13 @@ import { observeAuthEpoch, recycleIdleDriverEngine, refreshEngineEnvironment } f
 import { readNativeCheckpoint, inspectChild } from "./runtime/inspection"
 import { journal } from "./runtime/journal"
 import { emptyUsage } from "./runtime/language-stream"
-import { steerSettleDeadlineMs } from "./runtime/cancel-deadline"
+import { sessionCancelSettleMs, steerSettleDeadlineMs } from "./runtime/cancel-deadline"
 import { isDriverIdleForAuthRecycle, closeDriver, forgetSession, settleIdle } from "./runtime/lifecycle"
 import { repliesDroppedDetail } from "./runtime/permission-outcomes"
-import { settleRequest } from "./runtime/permission-requests"
+import { settleRequest } from "./runtime/permission-asks"
 import { handleHostPermissionReply } from "./runtime/permission-router"
-import { releaseFsWaiters } from "./runtime/permissions-fs"
 export { isLiteralWildcardSafe } from "./runtime/permission-operands"
+export { extractTrailingErroredToolCallIds } from "./runtime/parked-step-prompt"
 import { mapGet } from "./runtime/runtime-account-maps"
 import type { SessionOwnershipRegistry } from "./runtime/session-ownership"
 import { ProviderRuntime, registerDriverRuntime, runtimeForDriver } from "./runtime/state"
@@ -121,6 +121,14 @@ export const createNativeDelegationDriver = (
       if (runtime.inFlight.get(childSessionID)?.phase === "admission" || runtime.admissionPreempters.has(childSessionID)) {
         await preemptAdmission(runtime, childSessionID, deadlineMs, options)
       }
+      if (runtime.parkedFlights.isActiveFor(childSessionID)) {
+        runtime.parkedFlights.beginCancel(
+          childSessionID,
+          options?.emitCancelFinish === true ? "steered" : "cancelled",
+          deadlineMs,
+          { abortFlight: false },
+        )
+      }
       for (const turn of runtime.activeForeignTurns.values()) {
         if (turn.nativeSessionID !== childSessionID) continue
         await turn.cancelTurn?.(options?.emitCancelFinish === true ? "steer" : undefined)
@@ -170,6 +178,7 @@ export const createNativeDelegationDriver = (
     ownsChild: (childSessionID) =>
       !runtime.deletedSessions.has(childSessionID) &&
       (runtime.inFlight.has(childSessionID) ||
+        runtime.parkedFlights.isActiveFor(childSessionID) ||
         runtime.foreignReplayChannels.has(childSessionID) ||
         (!runtime.closeStarted && [...runtime.foreignToChild.values()].includes(childSessionID))),
     hasActiveForegroundSubagents: (childSessionID) => {
@@ -196,7 +205,8 @@ export const createNativeDelegationDriver = (
     reconcileStorageDurability: (sessionID) => reconcileUncertainStorage(runtime, sessionID),
     noteChildTerminal: (childSessionID) => runtime.ownershipRegistry.clearBackgroundSubagent(childSessionID),
     isIdle: () => isDriverIdleForAuthRecycle(runtime),
-    hasRetirementHold: () => false,
+    hasRetirementHold: () => runtime.parkedFlights.hasAnyActive(),
+    hasActiveParkedFlight: (childSessionID) => runtime.parkedFlights.isActiveFor(childSessionID),
     retire: async () => {
       // MH-23: idle owners close inside cleanup; busy owners keep serving
       // their frozen work and close on the last real settlement edge.
@@ -205,10 +215,19 @@ export const createNativeDelegationDriver = (
     },
     dropPermissionReplies: () => {
       for (const [key, pending] of [...runtime.pendingByRequest.entries()]) settleRequest(runtime, key, "reject", repliesDroppedDetail(runtime, pending.toolCall))
-      releaseFsWaiters(runtime)
     },
     cancelWork: async () => {
-      await Promise.all([...runtime.activeStreams].map((cancel) => cancel().catch(() => { })))
+      const parkedSessions = new Set(
+        runtime.parkedFlights.activeEntries().map((entry) => entry.identity.childSessionID),
+      )
+      runtime.parkedFlights.beginCancelAll("cancelled", sessionCancelSettleMs())
+      const parkedCancels = [...runtime.activeForeignTurns.values()]
+        .filter((turn) => parkedSessions.has(turn.nativeSessionID))
+        .map((turn) => Promise.resolve(turn.cancelTurn?.()).catch(() => {}))
+      await Promise.all([
+        ...[...runtime.activeStreams].map((cancel) => cancel().catch(() => { })),
+        ...parkedCancels,
+      ])
     },
     close: async () => {
       runtime.unregisterOwnershipEviction()

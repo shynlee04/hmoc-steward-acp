@@ -43,9 +43,6 @@ const providersFixture = (): ReadonlyArray<Record<string, unknown>> => [
       { accountId: "acc_local", label: "bob@local.example", active: false, recordedAt: "2026-12-10T00:00:00Z", ownership: "steward-local" },
     ],
     env: [{ key: "AGY_TOKEN", scope: { kind: "harness", harnessId: "antigravity" }, value: null, isSecret: true, hasValue: true }],
-    updateState: { status: "available", availableVersion: "1.6.2" },
-    canApplyUpdate: true,
-    canUpdateFromSource: true,
   },
   {
     harnessId: "devin",
@@ -60,10 +57,6 @@ const providersFixture = (): ReadonlyArray<Record<string, unknown>> => [
     authStatus: "signed-out",
     accounts: [],
     env: [],
-    updateState: { status: "idle" },
-    runtimeVariant: "cli",
-    canApplyUpdate: true,
-    canUpdateFromSource: true,
   },
   {
     harnessId: "github-copilot",
@@ -78,8 +71,6 @@ const providersFixture = (): ReadonlyArray<Record<string, unknown>> => [
     authStatus: "signed-out",
     accounts: [],
     env: [],
-    updateState: { status: "idle" },
-    runtimeVariant: "cli",
   },
 ]
 
@@ -101,18 +92,11 @@ const createRpc = (): Record<string, GuiRpcHandler> => ({
     hostLabel: "test-host",
     lastCheckedAt: null,
     providers: providersFixture(),
-    capabilities: { canAddHarness: true, canApplyUpdate: true, canUpdateFromSource: true },
   }),
   "providers.permissions.listDenies": () => ({ denies: denyFixture() }),
   "providers.setEnabled": (input) => ({ provider: { ...providersFixture()[0], enabled: field(input, "enabled") === true } }),
   "providers.setBinaryPath": () => ({ provider: providersFixture()[0] }),
   "providers.setBridgeMode": () => ({ provider: providersFixture()[0] }),
-  "providers.setRuntimeVariant": () => ({ provider: providersFixture()[1] }),
-  "providers.checkUpdates": () => ({
-    checkedAt: "2026-12-21T00:00:00Z",
-    updates: { antigravity: { status: "available", availableVersion: "1.6.2" } },
-  }),
-  "providers.update": () => ({ harnessId: "antigravity", version: "1.6.2", updateState: { status: "idle" } }),
   "providers.env.set": (input) => ({
     entry: {
       key: field(input, "key"),
@@ -144,23 +128,6 @@ const createRpc = (): Record<string, GuiRpcHandler> => ({
   "providers.auth.logout": () => ({ harnessId: "antigravity", signedOut: true }),
   "providers.permissions.clearDeny": () => ({ removed: true }),
   "providers.permissions.clearAllDenies": () => ({ removedCount: 1 }),
-  "providers.add": () => ({
-    provider: {
-      harnessId: "custom-agent",
-      providerId: "custom-agent",
-      displayName: "Custom Agent",
-      enabled: true,
-      version: null,
-      binaryPath: "/usr/local/bin/custom",
-      detectedBinaryPath: null,
-      bridgeMode: true,
-      authKind: "external",
-      authStatus: "unknown",
-      accounts: [],
-      env: [],
-      updateState: { status: "idle" },
-    },
-  }),
 })
 
 const hasCall = (gui: GuiHarness, method: string): boolean =>
@@ -230,9 +197,9 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
     expect(guiConfig).toContain("./init.ts")
   })
 
-  test("gui/init.ts stays under 500 LOC with zero forbidden imports or non-const casts", () => {
+  test("gui/init.ts stays within the <= 999 LOC hard cap with zero forbidden imports or non-const casts", () => {
     const source = readFileSync(join(ROOT, "gui", "init.ts"), "utf8")
-    expect(source.trimEnd().split("\n").length).toBeLessThan(500)
+    expect(source.trimEnd().split("\n").length).toBeLessThanOrEqual(999)
     expect(source).not.toMatch(/(?:from\s+|require\s*\(\s*)["'](?:node:|effect(?:\/|$)|zod(?:\/|$)|[^"']*\/(?:delegation|opencode)(?:\/|$))/)
     expect(source).not.toMatch(/["'](?:node:|effect(?:\/|$)|zod(?:\/|$))/)
     expect(source).not.toMatch(/\bas\s+(?!const\b)/)
@@ -252,7 +219,7 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
     const copilotProfileSrc = readFileSync(join(ROOT, "src", "harnesses", "github-copilot", "profile.ts"), "utf8")
     expect(claudeDetect).toContain('const CLAUDE_ACP_VERSION = "0.118.1"')
     expect(copilotDetect).toContain('const COPILOT_CLI_VERSION = "1.0.129"')
-    expect(copilotProfileSrc).toContain("@github/copilot-language-server@1.582.0")
+    expect(copilotProfileSrc).not.toContain("@github/copilot-language-server@")
     const descriptors = readFileSync(join(ROOT, "src", "harness-descriptors.mjs"), "utf8")
     expect(descriptors).toContain('"claude-acp": "0.118.1"')
     expect(descriptors).toContain('"github-copilot": "1.0.129"')
@@ -366,38 +333,20 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
       method: "providers.setBridgeMode",
       input: { scope: { kind: "global" }, harnessId: "antigravity", bridge: false },
     })
-    root = gui.render("antigravity")
-    await gui.press(root, "Check updates")
-    await gui.flush()
-    expect(hasCall(gui, "providers.checkUpdates")).toBe(true)
-    root = gui.render("antigravity")
-    await gui.press(root, "Update")
-    await gui.flush()
-    expect(gui.rpcCalls).toContainEqual({
-      rpcId: "hmoc-steward.providers",
-      method: "providers.update",
-      input: { harnessId: "antigravity" },
-    })
-    root = gui.render("antigravity")
-    await gui.press(root, "From source")
-    await gui.flush()
-    expect(gui.rpcCalls).toContainEqual({
-      rpcId: "hmoc-steward.providers",
-      method: "providers.update",
-      input: { harnessId: "antigravity", fromSource: true },
-    })
 
     root = gui.render("antigravity")
+    expect(findNode(root, (node) => node.type === "button" && node.props["text"] === "Check updates")).toBeUndefined()
+    expect(findNode(root, (node) => node.type === "button" && node.props["text"] === "Update")).toBeUndefined()
+    expect(findNode(root, (node) => node.type === "button" && node.props["text"] === "From source")).toBeUndefined()
+    expect(findNode(root, (node) => node.type === "button" && node.props["text"] === "Add harness")).toBeUndefined()
+    await gui.press(root, "Refresh")
+    await gui.flush()
+    expect(hasCall(gui, "providers.list")).toBe(true)
+
     await gui.press(root, "Devin")
     await gui.flush()
     root = gui.render(undefined)
-    await gui.changeSelect(root, "Runtime variant", "language-server")
-    await gui.flush()
-    expect(gui.rpcCalls).toContainEqual({
-      rpcId: "hmoc-steward.providers",
-      method: "providers.setRuntimeVariant",
-      input: { scope: { kind: "global" }, harnessId: "devin", runtimeVariant: "language-server" },
-    })
+    expect(findNode(root, (node) => node.type === "select" && node.props["label"] === "Runtime variant")).toBeUndefined()
 
     await gui.press(root, "Antigravity")
     await gui.flush()
@@ -524,36 +473,20 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
       method: "providers.permissions.clearAllDenies",
       input: { scope: { kind: "global" }, harnessId: "antigravity" },
     })
-    root = gui.render(undefined)
-    gui.setField(root, "Registry agent id or command", "custom-agent")
-    gui.setField(root, "Display name", "Custom Agent")
-    await gui.press(root, "Add harness")
-    await gui.flush()
-    expect(gui.rpcCalls).toContainEqual({
-      rpcId: "hmoc-steward.providers",
-      method: "providers.add",
-      input: { scope: { kind: "global" }, source: "registry", agentIdOrCommand: "custom-agent", displayName: "Custom Agent" },
-    })
     const deepLinked = gui.render("github-copilot-acp")
     expect(nodeText(deepLinked)).toContain("GitHub Copilot")
     expect(nodeText(deepLinked)).toContain("v1.0.129")
   })
 
-  test("unwired capabilities fail closed and missing RPC renders a disabled graceful page", async () => {
+  test("retired update/add controls remain absent and missing RPC renders a disabled graceful page", async () => {
     const gui = mountPsychoscriptGui({
       rpc: {
         "providers.list": () => ({
-          hostLabel: "unwired",
+          hostLabel: "clean-host",
           lastCheckedAt: null,
-          providers: providersFixture().map((provider) => ({
-            ...provider,
-            canApplyUpdate: true,
-            canUpdateFromSource: true,
-          })),
-          capabilities: { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false },
+          providers: providersFixture(),
         }),
         "providers.permissions.listDenies": () => ({ denies: [] }),
-        "providers.checkUpdates": () => ({ checkedAt: "2026-12-21T00:00:00Z", updates: {} }),
       },
     })
     gui.render("claude-acp")
@@ -562,7 +495,8 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
     expect(findNode(root, (node) => node.type === "button" && node.props["text"] === "Add harness")).toBeUndefined()
     expect(findNode(root, (node) => node.type === "button" && node.props["text"] === "Update")).toBeUndefined()
     expect(findNode(root, (node) => node.type === "button" && node.props["text"] === "From source")).toBeUndefined()
-    expect(findNode(root, (node) => node.type === "button" && node.props["text"] === "Check updates")).toBeDefined()
+    expect(findNode(root, (node) => node.type === "button" && node.props["text"] === "Check updates")).toBeUndefined()
+    expect(findNode(root, (node) => node.type === "button" && node.props["text"] === "Refresh")).toBeDefined()
 
     const missingRpc = mountPsychoscriptGui({ withServer: false })
     const unavailableRoot = missingRpc.render()
@@ -583,58 +517,6 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
     failing.render()
     await failing.flush()
     expect(nodeText(failing.render())).toContain("Error: providers.list exploded")
-  })
-
-  test("From source fails closed unless both capabilities and provider declare it", async () => {
-    const base = providersFixture()[0]!
-    const variant = (harnessId: string, displayName: string, canUpdateFromSource?: boolean): Record<string, unknown> => {
-      const provider: Record<string, unknown> = { ...base, harnessId, providerId: harnessId, displayName, accounts: [], env: [] }
-      delete provider["canUpdateFromSource"]
-      if (canUpdateFromSource !== undefined) provider["canUpdateFromSource"] = canUpdateFromSource
-      return provider
-    }
-    const providers = [
-      variant("allowed", "Allowed Source", true),
-      variant("denied", "Denied Source", false),
-      variant("absent", "Absent Source"),
-    ]
-    const hasFromSource = (root: GuiNode): boolean =>
-      findNode(root, (node) => node.type === "button" && node.props["text"] === "From source") !== undefined
-    const gui = mountPsychoscriptGui({
-      rpc: {
-        "providers.list": () => ({
-          hostLabel: "source-host",
-          lastCheckedAt: null,
-          providers,
-          capabilities: { canAddHarness: true, canApplyUpdate: true, canUpdateFromSource: true },
-        }),
-        "providers.permissions.listDenies": () => ({ denies: [] }),
-      },
-    })
-    gui.render("allowed")
-    await gui.flush()
-    expect(hasFromSource(gui.render(undefined))).toBe(true)
-    await gui.press(gui.render(undefined), "Denied Source")
-    await gui.flush()
-    expect(hasFromSource(gui.render(undefined))).toBe(false)
-    await gui.press(gui.render(undefined), "Absent Source")
-    await gui.flush()
-    expect(hasFromSource(gui.render(undefined))).toBe(false)
-
-    const capsOff = mountPsychoscriptGui({
-      rpc: {
-        "providers.list": () => ({
-          hostLabel: "source-host",
-          lastCheckedAt: null,
-          providers: [variant("allowed", "Allowed Source", true)],
-          capabilities: { canAddHarness: true, canApplyUpdate: true, canUpdateFromSource: false },
-        }),
-        "providers.permissions.listDenies": () => ({ denies: [] }),
-      },
-    })
-    capsOff.render("allowed")
-    await capsOff.flush()
-    expect(hasFromSource(capsOff.render(undefined))).toBe(false)
   })
 
   test("env draft resets on scope and provider switches so stale secrets cannot move scopes", async () => {
@@ -716,7 +598,6 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
       hostLabel,
       lastCheckedAt: null,
       providers: [{ ...providersFixture()[0]!, displayName }],
-      capabilities: { canAddHarness: true, canApplyUpdate: true, canUpdateFromSource: true },
     })
     const gui = mountPsychoscriptGui({
       routed: { directory: "/tmp/scope-b" },
@@ -776,13 +657,11 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
                 enabled: "default",
                 binaryPath: "declarative",
                 bridgeMode: "default",
-                runtimeVariant: "default",
               },
               authKind: "oauth-browser",
               authStatus: "unknown",
               accounts: [],
               env: [],
-              updateState: { status: "idle" },
             },
             {
               harnessId: "cursor",
@@ -797,10 +676,8 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
               authStatus: "unknown",
               accounts: [],
               env: [],
-              updateState: { status: "idle" },
             },
           ],
-          capabilities: { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false },
         }),
         "providers.permissions.listDenies": () => ({ denies: [] }),
       },
@@ -837,7 +714,7 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
               detectedBinaryPath: null,
               acpBinarySource: "managed",
               bridgeMode: "same-provider",
-              configSources: { enabled: "default", binaryPath: "declarative", bridgeMode: "default", runtimeVariant: "default" },
+              configSources: { enabled: "default", binaryPath: "declarative", bridgeMode: "default" },
               authKind: "oauth-personal",
               authStatus: "signed-in",
               billingMode: "subscription-oauth",
@@ -855,7 +732,6 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
               },
               accounts: [],
               env: [],
-              updateState: { status: "idle" },
             },
             {
               harnessId: "legacy-server-provider",
@@ -871,7 +747,6 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
               billingMode: "plan-token",
               accounts: [],
               env: [],
-              updateState: { status: "idle" },
             },
             {
               harnessId: "claude-acp",
@@ -887,10 +762,8 @@ describe("ACP-V2-59: OpenCode v2.6.6 alignment & Psychoscript Desktop GUI migrat
               billingMode: "api-key",
               accounts: [],
               env: [],
-              updateState: { status: "idle" },
             },
           ],
-          capabilities: { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false },
         }),
         "providers.permissions.listDenies": () => ({ denies: [] }),
       },

@@ -1,16 +1,32 @@
 import { describe, expect, test } from "bun:test"
 import { createHash, randomBytes } from "node:crypto"
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { createServer, type ServerResponse } from "node:http"
 import { join, sep } from "node:path"
 import type { SubprocessHandle } from "../src/cross-os-platform"
+import { githubCopilotProfile } from "../src/harnesses/github-copilot/profile"
+import { copilotSessionEventAdapter } from "../src/harnesses/github-copilot/session-events"
+import type { SessionMcpBridge } from "../src/opencode/provider-types"
+import { classifyBridgeCall } from "../src/opencode/runtime/mcp-bridge-session"
+import { handleSessionFacts, readToolHint } from "../src/opencode/runtime/session-events"
+import { ProviderRuntime } from "../src/opencode/runtime/state"
+import { ownerScopeForRoot } from "../src/opencode/tool-owner"
+import {
+  antigravityDialect,
+  claudeAcpDialect,
+  copilotDialect,
+  cursorDialect,
+  devinDialect,
+} from "../src/wire-dialect"
+import { DEVIN_WIRE } from "./support/dialect-fixtures"
 import { testToken } from "./support/test-tokens"
 import {
   ALLOWED_UAT_BASE_ENV_KEYS, UAT_EVIDENCE_ENV, apiJson, apiRequest, buildIsolatedUatEnv, callStewardRpc,
-  createIsolatedUatLayout, createSession, dataRows, locationQuery, peerEvent, promptCount, provisionAllPeers,
-  readSessionInboxSynthetics, readSessionMessages, rec, recordUatEvidence, redactUatErrorText,
-  replyAllPendingPermissions, resolveUatScratchRoot, sendAndWait, startUatOpenCodeServer, str,
-  verifyUatCandidateSnapshot, waitForFile, waitForPermissionRequests, waitForProviderModel,
-  waitForSessionIdle, withIsolatedHost, writeUatConfig, type UatHostServer,
+  createIsolatedUatLayout, createSession, dataRows, encodeBase64Json, locationQuery, peerEvent, promptCount,
+  provisionAllPeers, provisionTier1Peers, readSessionInboxSynthetics, readSessionMessages, rec, recordUatEvidence,
+  redactUatErrorText, replyAllPendingPermissions, resolveUatScratchRoot, sendAndWait, startUatOpenCodeServer, str,
+  verifyUatCandidateSnapshot, waitForFile, waitForPendingForms, waitForPermissionRequests, waitForProviderInactive,
+  waitForProviderModel, waitForSessionIdle, withIsolatedHost, writeUatConfig, type UatHostServer,
 } from "./support/uat-installed-host"
 import {
   LIVE_AGY_GATE_ENV, LIVE_ALLOWED_OUTBOUND_METHODS, assertDirectAgyCliLaunch, assertLiveAllowedMethod,
@@ -18,7 +34,7 @@ import {
   resolveOwnedTarget, runLiveAntigravityZeroPromptHandshake, sendLiveOutbound, sessionClosesAdvertised,
   verifyOwnedProcessGroup, waitForLiveResponse, type LiveOutboundState, type LivePendingMap, type LiveRequestChannel,
 } from "./support/uat-live-antigravity"
-import { UAT_PROVIDER_ROWS, readUatPeerLog } from "./support/uat-scripted-peer"
+import { UAT_PROVIDER_ROWS, readUatPeerLog, writeUatPeerScript } from "./support/uat-scripted-peer"
 
 const UAT_CANDIDATE = process.env["HMOC_UAT_CANDIDATE"]?.trim() ?? ""
 const UAT_OPTED_IN = UAT_CANDIDATE.length > 0
@@ -65,7 +81,7 @@ describe("UAT installed-host harness — unit guards", () => {
       expect(isolated["OPENCODE_CONFIG_PROJECT_DISABLE"]).toBe("1")
       for (const key of strippedKeys) expect(Object.hasOwn(isolated, key)).toBe(false)
     } finally { rmSync(layout.isolatedRoot, { recursive: true, force: true }) }
-  })
+  }, 15_000)
 
   test("verifyUatCandidateSnapshot, resolveUatScratchRoot, dataRows, redactUatErrorText, and recordUatEvidence enforce strict validation", () => {
     const layout = createIsolatedUatLayout("hmoc-uat-unit-val-")
@@ -101,7 +117,7 @@ describe("UAT installed-host harness — unit guards", () => {
       const merged = recordUatEvidence({ journeys: { "VJ-1": { passed: true, assertions: ["b"] } } }, { [UAT_EVIDENCE_ENV]: evPath })
       expect(merged).toEqual({ schemaVersion: 1, candidate: valid, journeys: { "VJ-1": { passed: true, assertions: ["a", "b"] } } })
     } finally { rmSync(layout.isolatedRoot, { recursive: true, force: true }) }
-  })
+  }, 15_000)
 
   test("live Antigravity guards: gate, allowlist, direct-cli classifier, JSON-RPC redaction, write-failure, close semantics, and PGID retention", async () => {
     expect(liveAntigravityGateEnabled({})).toBe(false)
@@ -174,7 +190,417 @@ describe("UAT installed-host harness — unit guards", () => {
 
     const exitedLeader: SubprocessHandle = { pid: 4242, exited: Promise.resolve(0), kill: () => {} }
     expect(await verifyOwnedProcessGroup(exitedLeader, resolveOwnedTarget(true, 4242, 4242, 9999, "darwin"), { listGroupMembers: async () => [], selfPid: 9999 })).toEqual({ kind: "group", processGroupId: 4242 })
-  })
+  }, 15_000)
+
+  test("R-21 & N-04: scripted peer reports independent httpClosedByServer provenance (negative + positive control) and emits authentic 5-dialect MCP wire frames", async () => {
+    const layout = createIsolatedUatLayout("hmoc-uat-unit-peer-")
+    const openResponses: ServerResponse[] = []
+    let serverMode: "hang" | "close" | "socket-reset" | "bad-json" | "http-500-immediate" | "http-500-delayed" | "http-503-delayed" | "ok" = "hang"
+    const mcpServer = createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on("data", (chunk: Buffer) => chunks.push(chunk))
+      req.on("end", () => {
+        const body = rec(JSON.parse(Buffer.concat(chunks).toString("utf8")))
+        const rpcId = body?.["id"] ?? 1
+        const method = str(body, "method")
+        if (method === "tools/list") {
+          res.writeHead(200, { "content-type": "application/json" })
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { tools: [{ name: "skill" }] } }))
+          return
+        }
+        if (serverMode === "ok") {
+          res.writeHead(200, { "content-type": "application/json" })
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { isError: false, content: [{ type: "text", text: "mock-ok" }] } }))
+          return
+        }
+        if (serverMode === "close") {
+          setTimeout(() => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(200, { "content-type": "application/json", connection: "close" })
+              res.end(JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpcId,
+                result: { isError: true, content: [{ type: "text", text: "[TOOL_ERROR] Parked host tool call terminated (cancelled)." }] },
+              }))
+            }
+          }, 30)
+          return
+        }
+        if (serverMode === "socket-reset") {
+          setTimeout(() => {
+            if (!res.destroyed) res.socket?.destroy()
+          }, 30)
+          return
+        }
+        if (serverMode === "bad-json") {
+          setTimeout(() => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(200, { "content-type": "application/json", connection: "close" })
+              res.end("{not-valid-json")
+            }
+          }, 30)
+          return
+        }
+        if (serverMode === "http-500-immediate") {
+          res.writeHead(500, { "content-type": "application/json", connection: "close" })
+          res.end(JSON.stringify({ error: { code: -32000, message: "unrelated internal server error" } }))
+          return
+        }
+        if (serverMode === "http-500-delayed") {
+          setTimeout(() => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(500, { "content-type": "application/json", connection: "close" })
+              res.end(JSON.stringify({ error: { code: -32000, message: "unrelated internal server error" } }))
+            }
+          }, 30)
+          return
+        }
+        if (serverMode === "http-503-delayed") {
+          setTimeout(() => {
+            if (!res.writableEnded && !res.destroyed) {
+              res.writeHead(503, { "content-type": "application/json", connection: "close" })
+              res.end(JSON.stringify({ error: { code: -32000, message: "service unavailable" } }))
+            }
+          }, 30)
+          return
+        }
+        openResponses.push(res)
+      })
+    })
+    await new Promise<void>((resolve) => mcpServer.listen(0, "127.0.0.1", () => resolve()))
+    const addr = mcpServer.address()
+    if (addr === null || typeof addr === "string") throw new Error("Failed to bind mock MCP server")
+    const bridgeUrl = `http://127.0.0.1:${addr.port}/mcp`
+
+    const runPeerExchange = async (
+      harnessId: (typeof UAT_PROVIDER_ROWS)[number]["harnessId"],
+      promptText: string,
+      opts: { readonly cancelOnReady?: boolean; readonly cancelImmediately?: boolean; readonly waitMs?: number; readonly overrideBridgeUrl?: string } = {},
+    ): Promise<{ readonly frames: readonly Record<string, unknown>[]; readonly logs: readonly Record<string, unknown>[] }> => {
+      const row = UAT_PROVIDER_ROWS.find((r) => r.harnessId === harnessId)
+      if (row === undefined) throw new Error(`Missing row ${harnessId}`)
+      const runDir = join(layout.isolatedRoot, `${harnessId}-${randomBytes(4).toString("hex")}`)
+      mkdirSync(runDir, { recursive: true })
+      const logPath = join(runDir, "peer.jsonl")
+      const readyPath = join(runDir, "ready.marker")
+      const scriptPath = writeUatPeerScript(runDir, {
+        row,
+        logPath,
+        slowReadyPath: readyPath,
+        ...(opts.waitMs === undefined ? {} : { cancelServerCloseWaitMs: opts.waitMs }),
+      })
+      const proc = Bun.spawn([scriptPath], { cwd: runDir, stdin: "pipe", stdout: "pipe", stderr: "pipe" })
+      const frames: Record<string, unknown>[] = []
+      const sendFrame = (frame: Record<string, unknown>): void => {
+        proc.stdin.write(`${JSON.stringify(frame)}\n`)
+      }
+      const reader = proc.stdout.getReader()
+      const dec = new TextDecoder()
+      let buf = ""
+      let resolvePromptDone!: () => void
+      const promptDone = new Promise<void>((resolve) => { resolvePromptDone = resolve })
+      let sessionId = ""
+      let resolveSessionNew!: () => void
+      const sessionNewDone = new Promise<void>((resolve) => { resolveSessionNew = resolve })
+      const pump = (async () => {
+        for (;;) {
+          const next = await reader.read()
+          if (next.done || next.value === undefined) break
+          buf += dec.decode(next.value, { stream: true })
+          for (let nl = buf.indexOf("\n"); nl >= 0; nl = buf.indexOf("\n")) {
+            const line = buf.slice(0, nl).trim()
+            buf = buf.slice(nl + 1)
+            if (line === "") continue
+            const parsed = rec(JSON.parse(line))
+            if (parsed === undefined) continue
+            frames.push(parsed)
+            if (parsed["id"] === 2 && rec(parsed["result"]) !== undefined) {
+              sessionId = str(rec(parsed["result"]), "sessionId") ?? ""
+              resolveSessionNew()
+            } else if (parsed["id"] === 3) {
+              resolvePromptDone()
+            }
+          }
+        }
+      })()
+      try {
+        sendFrame({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } })
+        sendFrame({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "session/new",
+          params: { cwd: runDir, mcpServers: [{ type: "http", name: "opencode-bridge", url: opts.overrideBridgeUrl ?? bridgeUrl, headers: [] }] },
+        })
+        await sessionNewDone
+        sendFrame({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: promptText }] } })
+        if (opts.cancelImmediately === true) {
+          sendFrame({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })
+        } else if (opts.cancelOnReady === true) {
+          await waitForFile(readyPath, 5_000)
+          sendFrame({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })
+        }
+        await promptDone
+      } finally {
+        try { proc.stdin.end() } catch {}
+        proc.kill()
+        await proc.exited.catch(() => {})
+        await pump.catch(() => {})
+      }
+      return { frames, logs: readUatPeerLog(logPath) }
+    }
+
+    try {
+      // R-21 & M8 negative control (c): hanging server leaves HTTP response open -> httpClosedByServer MUST be false, httpAbortedByPeer MUST be true!
+      serverMode = "hang"
+      const hangNonce = nonce("r21-hang")
+      const hangRes = await runPeerExchange("antigravity", `UAT_PARK_HOLD:${hangNonce}:question:${encodeBase64Json({ questions: [] })}`, {
+        cancelOnReady: true,
+        waitMs: 180,
+      })
+      const hangLog = hangRes.logs.find((e) => str(e, "event") === "mcp_park_cancelled" && str(e, "nonce") === hangNonce)
+      expect(hangLog).toBeDefined()
+      expect(hangLog?.["cancelReceived"]).toBe(true)
+      expect(hangLog?.["httpClosedByServer"]).toBe(false)
+      expect(hangLog?.["httpAbortedByPeer"]).toBe(true)
+
+      // M8 negative control (a): mock server returns malformed JSON -> httpClosedByServer === false AND httpParseError recorded!
+      serverMode = "bad-json"
+      const badJsonNonce = nonce("m8-bad-json")
+      const badJsonRes = await runPeerExchange("antigravity", `UAT_PARK_HOLD:${badJsonNonce}:question:${encodeBase64Json({ questions: [] })}`, {
+        cancelOnReady: true,
+        waitMs: 500,
+      })
+      const badJsonLog = badJsonRes.logs.find((e) => str(e, "event") === "mcp_park_cancelled" && str(e, "nonce") === badJsonNonce)
+      expect(badJsonLog).toBeDefined()
+      expect(badJsonLog?.["cancelReceived"]).toBe(true)
+      expect(badJsonLog?.["httpResponseStatus"]).toBe(200)
+      expect(typeof badJsonLog?.["httpParseError"]).toBe("string")
+      expect((str(badJsonLog, "httpParseError") ?? "").length).toBeGreaterThan(0)
+      expect(badJsonLog?.["httpClosedByServer"]).toBe(false)
+      expect(badJsonLog?.["httpAbortedByPeer"]).toBe(false)
+
+      // M8 negative control (b): mock server returns unrelated HTTP 500 WITHOUT session/cancel -> no fake cancel, httpClosedByServer === false!
+      serverMode = "http-500-immediate"
+      const http500NoCancelNonce = nonce("m8-500-nocancel")
+      const http500NoCancelRes = await runPeerExchange("antigravity", `UAT_PARK_HOLD:${http500NoCancelNonce}:question:${encodeBase64Json({ questions: [] })}`, {
+        cancelOnReady: false,
+        waitMs: 180,
+      })
+      expect(http500NoCancelRes.logs.find((e) => str(e, "event") === "mcp_park_cancelled" && str(e, "nonce") === http500NoCancelNonce)).toBeUndefined()
+      const http500CallLog = http500NoCancelRes.logs.find((e) => str(e, "event") === "mcp_tool_call" && str(e, "nonce") === http500NoCancelNonce)
+      expect(http500CallLog).toBeDefined()
+      expect(http500CallLog?.["cancelReceived"]).toBe(false)
+      expect(http500CallLog?.["httpResponseStatus"]).toBe(500)
+      expect(http500CallLog?.["httpClosedByServer"]).toBe(false)
+
+      // M8 negative control (b2): unrelated HTTP 500 even WITH session/cancel -> httpClosedByServer === false!
+      serverMode = "http-500-delayed"
+      const http500CancelNonce = nonce("m8-500-cancel")
+      const http500CancelRes = await runPeerExchange("antigravity", `UAT_PARK_HOLD:${http500CancelNonce}:question:${encodeBase64Json({ questions: [] })}`, {
+        cancelOnReady: true,
+        waitMs: 500,
+      })
+      const http500CancelLog = http500CancelRes.logs.find((e) => str(e, "event") === "mcp_park_cancelled" && str(e, "nonce") === http500CancelNonce)
+      expect(http500CancelLog).toBeDefined()
+      expect(http500CancelLog?.["cancelReceived"]).toBe(true)
+      expect(http500CancelLog?.["httpResponseStatus"]).toBe(500)
+      expect(http500CancelLog?.["httpClosedByServer"]).toBe(false)
+      expect(http500CancelLog?.["httpAbortedByPeer"]).toBe(false)
+
+      // Pass-2 Medium #9 (M8) negative control (b3): unrelated HTTP 503 + session/cancel -> httpClosedByServer === false!
+      serverMode = "http-503-delayed"
+      const http503CancelNonce = nonce("m8-503-cancel")
+      const http503CancelRes = await runPeerExchange("antigravity", `UAT_PARK_HOLD:${http503CancelNonce}:question:${encodeBase64Json({ questions: [] })}`, {
+        cancelOnReady: true,
+        waitMs: 500,
+      })
+      const http503CancelLog = http503CancelRes.logs.find((e) => str(e, "event") === "mcp_park_cancelled" && str(e, "nonce") === http503CancelNonce)
+      expect(http503CancelLog).toBeDefined()
+      expect(http503CancelLog?.["cancelReceived"]).toBe(true)
+      expect(http503CancelLog?.["httpResponseStatus"]).toBe(503)
+      expect(http503CancelLog?.["httpClosedByServer"]).toBe(false)
+      expect(http503CancelLog?.["httpAbortedByPeer"]).toBe(false)
+
+      // Pass-2 Medium #9 (M8) negative control (b4): ECONNREFUSED on closed port + session/cancel -> httpClosedByServer === false!
+      const closedSrv = createServer()
+      await new Promise<void>((resolve) => closedSrv.listen(0, "127.0.0.1", () => resolve()))
+      const closedAddr = closedSrv.address()
+      if (closedAddr === null || typeof closedAddr === "string") throw new Error("Failed to bind ephemeral closed port")
+      const closedPort = closedAddr.port
+      await new Promise<void>((resolve) => closedSrv.close(() => resolve()))
+      const refusedUrl = `http://127.0.0.1:${closedPort}/mcp`
+
+      const refusedReadyNonce = nonce("m8-econnrefused-ready")
+      const refusedReadyRes = await runPeerExchange("antigravity", `UAT_PARK_HOLD:${refusedReadyNonce}:question:${encodeBase64Json({ questions: [] })}`, {
+        cancelOnReady: true,
+        waitMs: 300,
+        overrideBridgeUrl: refusedUrl,
+      })
+      const refusedReadyEvents = refusedReadyRes.logs.filter(
+        (e) =>
+          str(e, "nonce") === refusedReadyNonce &&
+          (str(e, "event") === "mcp_tool_call" || str(e, "event") === "mcp_park_cancelled"),
+      )
+      expect(refusedReadyEvents.length).toBeGreaterThan(0)
+      for (const ev of refusedReadyEvents) expect(ev["httpClosedByServer"]).toBe(false)
+
+      const refusedImmNonce = nonce("m8-econnrefused-imm")
+      const refusedImmRes = await runPeerExchange("antigravity", `UAT_PARK_HOLD:${refusedImmNonce}:question:${encodeBase64Json({ questions: [] })}`, {
+        cancelImmediately: true,
+        waitMs: 300,
+        overrideBridgeUrl: refusedUrl,
+      })
+      const refusedImmLog = refusedImmRes.logs.find((e) => str(e, "event") === "mcp_park_cancelled" && str(e, "nonce") === refusedImmNonce)
+      expect(refusedImmLog).toBeDefined()
+      expect(refusedImmLog?.["cancelReceived"]).toBe(true)
+      expect(refusedImmLog?.["httpClosedByServer"]).toBe(false)
+      expect(refusedImmLog?.["httpAbortedByPeer"]).toBe(false)
+
+      // R-21 & M8 positive control (d): genuine session/cancel + server-side JSON-RPC cancel response -> httpClosedByServer === true, httpAbortedByPeer === false!
+      serverMode = "close"
+      const closeNonce = nonce("r21-close")
+      const closeRes = await runPeerExchange("antigravity", `UAT_PARK_HOLD:${closeNonce}:question:${encodeBase64Json({ questions: [] })}`, {
+        cancelOnReady: true,
+        waitMs: 500,
+      })
+      const closeLog = closeRes.logs.find((e) => str(e, "event") === "mcp_park_cancelled" && str(e, "nonce") === closeNonce)
+      expect(closeLog).toBeDefined()
+      expect(closeLog?.["cancelReceived"]).toBe(true)
+      expect(closeLog?.["httpClosedByServer"]).toBe(true)
+      expect(closeLog?.["httpAbortedByPeer"]).toBe(false)
+
+      // M8 positive control (d2): genuine session/cancel + server-side socket reset -> httpClosedByServer === true, httpTransportError recorded!
+      serverMode = "socket-reset"
+      const resetNonce = nonce("m8-reset")
+      const resetRes = await runPeerExchange("antigravity", `UAT_PARK_HOLD:${resetNonce}:question:${encodeBase64Json({ questions: [] })}`, {
+        cancelOnReady: true,
+        waitMs: 500,
+      })
+      const resetLog = resetRes.logs.find((e) => str(e, "event") === "mcp_park_cancelled" && str(e, "nonce") === resetNonce)
+      expect(resetLog).toBeDefined()
+      expect(resetLog?.["cancelReceived"]).toBe(true)
+      expect(typeof resetLog?.["httpTransportError"]).toBe("string")
+      expect(resetLog?.["httpClosedByServer"]).toBe(true)
+      expect(resetLog?.["httpAbortedByPeer"]).toBe(false)
+
+      // N-04: verify all 5 dialects emit authentic wire frames accepted by real wireDialectFor(harness).extractMcpCall.
+      serverMode = "ok"
+      const argsB64 = encodeBase64Json({ id: "hmoc-steward-acp-onboarding" })
+      const toolCallsOf = (frames: readonly Record<string, unknown>[]) =>
+        frames
+          .filter((f) => str(f, "method") === "session/update")
+          .map((f) => rec(rec(f["params"])?.["update"]))
+          .filter((u): u is Record<string, unknown> => u !== undefined && str(u, "sessionUpdate") === "tool_call")
+
+      // 1. Antigravity: suffixed mcp_opencode-bridge_<8hex>_skill AND call_mcp_tool wrapper
+      const agyPrefixed = toolCallsOf((await runPeerExchange("antigravity", `UAT_PARK_TOOL:${nonce("d-agy")}:skill:${argsB64}`)).frames)[0]
+      expect(str(agyPrefixed, "name") ?? "").toMatch(/^mcp_opencode-bridge_[0-9a-f]{8}_skill$/)
+      expect(str(rec(agyPrefixed?.["rawInput"]), "toolSummary")).toBe("UAT summary for skill")
+      expect(antigravityDialect.extractMcpCall({
+        name: str(agyPrefixed, "name"), kind: agyPrefixed?.["kind"], title: agyPrefixed?.["title"], rawInput: agyPrefixed?.["rawInput"], _meta: agyPrefixed?.["_meta"],
+      })).toMatchObject({ kind: "tool-call", server: "opencode-bridge", tool: "skill", source: "name" })
+
+      const agyWrapper = toolCallsOf((await runPeerExchange("antigravity", `UAT_PARK_TOOL:${nonce("d-agy-w")}:skill:${argsB64}:wrapper`)).frames)[0]
+      expect(str(agyWrapper, "name")).toBe("call_mcp_tool")
+      expect(str(rec(agyWrapper?.["rawInput"]), "ServerName") ?? "").toMatch(/^opencode-bridge_[0-9a-f]{8}$/)
+      expect(str(rec(rec(agyWrapper?.["rawInput"])?.["Arguments"]), "toolSummary")).toBe("UAT summary for skill")
+      expect(antigravityDialect.extractMcpCall({
+        name: str(agyWrapper, "name"), kind: agyWrapper?.["kind"], title: agyWrapper?.["title"], rawInput: agyWrapper?.["rawInput"], _meta: agyWrapper?.["_meta"],
+      })).toMatchObject({ kind: "tool-call", server: "opencode-bridge", tool: "skill", source: "wrapper" })
+
+      // 2. Devin: mcp__opencode-bridge__skill + _meta["cognition.ai/eventType"]="mcp_tool_call" + mcp_list_tools
+      const devinCall = toolCallsOf((await runPeerExchange("devin", `UAT_PARK_TOOL:${nonce("d-dev")}:skill:${argsB64}`)).frames)[0]
+      expect(str(devinCall, "name")).toBe("mcp__opencode-bridge__skill")
+      expect(rec(devinCall?.["_meta"])?.[DEVIN_WIRE.meta.eventType]).toBe("mcp_tool_call")
+      expect(devinDialect.extractMcpCall({
+        name: str(devinCall, "name"), kind: devinCall?.["kind"], title: devinCall?.["title"], rawInput: devinCall?.["rawInput"], _meta: devinCall?.["_meta"],
+      })).toMatchObject({ kind: "tool-call", server: "opencode-bridge", tool: "skill" })
+
+      const devinList = toolCallsOf((await runPeerExchange("devin", `UAT_MCP_PROBE:${nonce("d-dev-list")}`)).frames)[0]
+      expect(str(devinList, "name")).toBe("mcp_list_tools")
+      expect(devinDialect.extractMcpCall({
+        name: str(devinList, "name"), kind: devinList?.["kind"], title: devinList?.["title"], rawInput: devinList?.["rawInput"], _meta: devinList?.["_meta"],
+      })).toMatchObject({ kind: "list-tools", server: "opencode-bridge", tool: "mcp_list_tools" })
+
+      // 3. Cursor: use_tool (variant: "MCPTool") AND title-only fallback
+      const curUseTool = toolCallsOf((await runPeerExchange("cursor", `UAT_PARK_TOOL:${nonce("d-cur")}:skill:${argsB64}`)).frames)[0]
+      expect(str(curUseTool, "name")).toBe("use_tool")
+      expect(rec(curUseTool?.["rawInput"])?.["variant"]).toBe("MCPTool")
+      expect(cursorDialect.extractMcpCall({
+        name: str(curUseTool, "name"), kind: curUseTool?.["kind"], title: curUseTool?.["title"], rawInput: curUseTool?.["rawInput"], _meta: curUseTool?.["_meta"],
+      })).toMatchObject({ kind: "tool-call", server: "opencode-bridge", tool: "skill", source: "wrapper" })
+
+      const curTitleOnly = toolCallsOf((await runPeerExchange("cursor", `UAT_PARK_TOOL:${nonce("d-cur-t")}:skill:${argsB64}:title`)).frames)[0]
+      expect(str(curTitleOnly, "name")).toBeUndefined()
+      expect(str(curTitleOnly, "title")).toBe("opencode-bridge-skill: skill")
+      expect(cursorDialect.extractMcpCall({
+        name: str(curTitleOnly, "name"), kind: curTitleOnly?.["kind"], title: curTitleOnly?.["title"], rawInput: curTitleOnly?.["rawInput"], _meta: curTitleOnly?.["_meta"],
+      })).toMatchObject({ kind: "tool-call", server: "opencode-bridge", tool: "skill", source: "title" })
+
+      // 4. Claude ACP: mcp__opencode-bridge__skill
+      const claudeCall = toolCallsOf((await runPeerExchange("claude-acp", `UAT_PARK_TOOL:${nonce("d-cl")}:skill:${argsB64}`)).frames)[0]
+      expect(str(claudeCall, "name")).toBe("mcp__opencode-bridge__skill")
+      expect(claudeAcpDialect.extractMcpCall({
+        name: str(claudeCall, "name"), kind: claudeCall?.["kind"], title: claudeCall?.["title"], rawInput: claudeCall?.["rawInput"], _meta: claudeCall?.["_meta"],
+      })).toMatchObject({ kind: "tool-call", server: "opencode-bridge", tool: "skill" })
+
+      // 5. GitHub Copilot (SPEC-3 / N-05): live `--acp` omits `name` and `_meta` on `tool_call`, supplying MCP identity exclusively via `tool.execution_start`.
+      const copEx = await runPeerExchange("github-copilot", `UAT_PARK_TOOL:${nonce("d-cop")}:skill:${argsB64}`)
+      const copEvent = copEx.frames.find((f) => str(f, "method") === "github.com/copilot/sessionEvent")
+      expect(copEvent).toBeDefined()
+      const copFacts = copilotSessionEventAdapter(str(copEvent, "method") ?? "", copEvent?.["params"])
+      expect(copFacts).toEqual([expect.objectContaining({ kind: "tool-hint", mcpServer: "opencode-bridge", mcpTool: "skill" })])
+      const copCall = toolCallsOf(copEx.frames)[0]
+      expect(copCall).toBeDefined()
+      expect(str(copCall, "name")).toBeUndefined()
+      expect(copCall?.["_meta"]).toBeUndefined()
+      const bareCopCall = {
+        name: str(copCall, "name"),
+        kind: copCall?.["kind"],
+        title: copCall?.["title"],
+        rawInput: copCall?.["rawInput"],
+        _meta: copCall?.["_meta"],
+      }
+      expect(copilotDialect.extractMcpCall(bareCopCall)).toEqual({ kind: "none" })
+
+      const copSessionId = str(rec(copEvent?.["params"]), "sessionId") ?? ""
+      const copToolCallId = str(copCall, "toolCallId") ?? ""
+      expect(copSessionId).not.toBe("")
+      expect(copToolCallId).not.toBe("")
+      const copRuntime = new ProviderRuntime({
+        profile: githubCopilotProfile,
+        cwd: layout.workspaceDir,
+        bridge: true,
+        storage: { get: async () => undefined, set: async () => undefined, remove: async () => undefined },
+        spawnEngine: () => { throw new Error("unused in unit test") },
+      })
+      const copHostSid = "ses_cop_hint_unit"
+      const mockBridge: SessionMcpBridge = {
+        url: bridgeUrl,
+        port: addr.port,
+        token: "unit-token",
+        mcpServerEntry: { type: "http", name: "opencode-bridge", url: bridgeUrl, headers: [] },
+        listParkedToolNames: () => ["skill"],
+        close: async () => undefined,
+      }
+      copRuntime.foreignToChild.setFor(undefined, copSessionId, copHostSid)
+      copRuntime.mcpBridges.set(copHostSid, mockBridge)
+      handleSessionFacts(copRuntime, copFacts)
+      const mergedHint = readToolHint(copRuntime, ownerScopeForRoot("default", copSessionId), copToolCallId, undefined, false, { includeConflicted: true })
+      expect(mergedHint).toEqual({ toolName: "opencode-bridge_skill", mcpServer: "opencode-bridge", mcpTool: "skill" })
+      expect(classifyBridgeCall({ runtime: copRuntime, sessionKeys: [copHostSid], call: bareCopCall })).toEqual({ kind: "not-bridge" })
+      expect(classifyBridgeCall({ runtime: copRuntime, sessionKeys: [copHostSid], call: bareCopCall, toolHint: mergedHint })).toMatchObject({
+        kind: "parked-bridge-tool",
+        server: "opencode-bridge",
+        tool: "skill",
+        source: "hint",
+      })
+    } finally {
+      for (const res of openResponses) { try { res.destroy() } catch {} }
+      await new Promise<void>((resolve) => mcpServer.close(() => resolve()))
+      rmSync(layout.isolatedRoot, { recursive: true, force: true })
+    }
+  }, 30_000)
 })
 
 describe("UAT installed-host HOST-Z (VJ-1..VJ-9)", () => {
@@ -191,7 +617,7 @@ describe("UAT installed-host HOST-Z (VJ-1..VJ-9)", () => {
           uri: `file://${syntheticHome}?token=${testToken("qry", "Secret", "999999")}`,
           text: `${testToken("Bearer", " ", "uatTok", "X".repeat(28))} ${syntheticHome} ${"Z".repeat(19_000)}`,
         }), "utf8")
-        return [{ package: candidateRoot, options: { harnesses: provisionAllPeers(layout.isolatedRoot, logPath, { bridgeOverrides: { antigravity: "same-provider", devin: false }, slowReadyPath, resourceFixturePath }) } }]
+        return [{ package: candidateRoot, options: { harnesses: provisionAllPeers(layout.isolatedRoot, logPath, { bridgeOverrides: { antigravity: "same-provider", cursor: "same-provider", devin: false }, slowReadyPath, resourceFixturePath }) } }]
       },
       async ({ layout, server, logPath }) => {
           const query = locationQuery(layout.workspaceDir)
@@ -217,7 +643,7 @@ describe("UAT installed-host HOST-Z (VJ-1..VJ-9)", () => {
           expect(guiManifestText).toContain('id = "hmoc-steward-acp"')
           expect(guiManifestText).toContain('contract = "1.22"')
           expect(promptCount(logPath)).toBe(0)
-          recordUatEvidence({ candidate: candidateRoot, journeys: { "VJ-1": { passed: true, assertions: ["api/info>=2.6.7", "5-providers-active", "no-freebuff", "no-legacy-suffix", "onboarding-skill", "acp-doctor-command", "gui-contract-1.22", "zero-startup-prompts"] } } })
+          recordUatEvidence({ candidate: candidateRoot, journeys: { "VJ-1": { passed: true, assertions: ["api/info>=2.6.7", "5-providers-active", "5-providers-with-compat-optin", "no-freebuff", "no-legacy-suffix", "onboarding-skill", "acp-doctor-command", "gui-contract-1.22", "zero-startup-prompts"] } } })
 
           // VJ-2: rich root turn, strict-facet refusal on unadvertised effort, effort-less orchestrator.
           const richNonce = nonce("vj2-rich")
@@ -256,7 +682,7 @@ describe("UAT installed-host HOST-Z (VJ-1..VJ-9)", () => {
           expect(readUatPeerLog(logPath).filter((e) => str(e, "event") === "set_config_option" && str(e, "sessionId") === orchForeignId && str(e, "configId") === "thinking_level")).toHaveLength(0)
           recordUatEvidence({ candidate: candidateRoot, journeys: { "VJ-2": { passed: true, assertions: ["native-reasoning-tool-text", "strict-facet-unadvertised-effort-refused", "effortless-orchestrator-zero-effort-writes"] } } })
 
-          // VJ-3 & VJ-6: live opencode-bridge MCP tools/list under same-provider vs empty under bridge: false.
+          // VJ-3 & VJ-6: live opencode-bridge MCP tools/list, Park/Resume roundtrip + Tool.Error + mid-park interrupt, vs empty under bridge: false.
           const bridgeNonce = nonce("vj3-bridge")
           const bridgeSid = await createSession(server, layout.workspaceDir, { providerID: "antigravity", id: "gemini-4-neon", variant: "high" }, "VJ-3 bridge")
           await sendAndWait(server, bridgeSid, `UAT_MCP_PROBE:${bridgeNonce}`)
@@ -266,7 +692,117 @@ describe("UAT installed-host HOST-Z (VJ-1..VJ-9)", () => {
           expect(bridgeTools).toContain("opencode_subagent")
           expect(bridgeTools).toContain("opencode_subagent_cancel")
           expect(bridgeTools).not.toContain("opencode_subagent_wait")
-          recordUatEvidence({ candidate: candidateRoot, journeys: { "VJ-3": { passed: true, assertions: ["live-loopback-opencode-bridge", "opencode_subagent-present", "opencode_subagent_cancel-present", "opencode_subagent_wait-absent"] } } })
+          expect(bridgeTools).toContain("skill")
+          expect(bridgeTools).toContain("question")
+
+          const parkOkNonce = nonce("vj3-park-ok")
+          await sendAndWait(server, bridgeSid, `UAT_PARK_TOOL:${parkOkNonce}:skill:${encodeBase64Json({ id: "hmoc-steward-acp-onboarding" })}`)
+          const parkOkCall = peerEvent(logPath, "mcp_tool_call", parkOkNonce)
+          expect(parkOkCall?.["status"]).toBe(200)
+          expect(parkOkCall?.["isError"]).toBe(false)
+          expect(str(parkOkCall, "text") ?? "").toContain("hmoc-steward-acp")
+          const parkOkTx = await readSessionMessages(server, bridgeSid)
+          expect(parkOkTx.texts.join("\n")).toContain(`PARK_ACK:${parkOkNonce}:isError=false`)
+          expect(parkOkTx.tools.some((t) => t.name === "skill" && t.status === "completed")).toBe(true)
+          expect(parkOkTx.tools.some((t) => t.id === `tc_park_${parkOkNonce}` || t.name.includes("observation"))).toBe(false)
+
+          const parkErrNonce = nonce("vj3-park-err")
+          await sendAndWait(server, bridgeSid, `UAT_PARK_TOOL:${parkErrNonce}:skill:${encodeBase64Json({ id: "nonexistent-uat-skill-999" })}`)
+          const parkErrCall = peerEvent(logPath, "mcp_tool_call", parkErrNonce)
+          expect(parkErrCall?.["status"]).toBe(200)
+          expect(parkErrCall?.["isError"]).toBe(true)
+          expect((str(parkErrCall, "text") ?? "").startsWith("[TOOL_ERROR]")).toBe(true)
+          const parkErrTx = await readSessionMessages(server, bridgeSid)
+          expect(parkErrTx.texts.join("\n")).toContain(`PARK_ACK:${parkErrNonce}:isError=true`)
+          expect(parkErrTx.tools.some((t) => t.id === `tc_park_${parkErrNonce}` || t.name.includes("observation"))).toBe(false)
+
+          // R-01 / N-04: Antigravity call_mcp_tool wrapper + Cursor use_tool/title-only fallback on live host.
+          const parkWrapNonce = nonce("vj3-park-wrap")
+          await sendAndWait(server, bridgeSid, `UAT_PARK_TOOL:${parkWrapNonce}:skill:${encodeBase64Json({ id: "hmoc-steward-acp-onboarding" })}:wrapper`)
+          expect(peerEvent(logPath, "mcp_tool_call", parkWrapNonce)?.["isError"]).toBe(false)
+          const parkWrapTx = await readSessionMessages(server, bridgeSid)
+          expect(parkWrapTx.texts.join("\n")).toContain(`PARK_ACK:${parkWrapNonce}:isError=false`)
+          expect(parkWrapTx.tools.some((t) => t.id === `tc_park_${parkWrapNonce}` || t.name.includes("observation"))).toBe(false)
+
+          const curParkSid = await createSession(server, layout.workspaceDir, { providerID: "cursor", id: "composer-2-fast[thinking=high]" }, "VJ-3 cursor dialects")
+          const curUseNonce = nonce("vj3-cur-use")
+          await sendAndWait(server, curParkSid, `UAT_PARK_TOOL:${curUseNonce}:skill:${encodeBase64Json({ id: "hmoc-steward-acp-onboarding" })}`)
+          expect(peerEvent(logPath, "mcp_tool_call", curUseNonce)?.["isError"]).toBe(false)
+          const curTitleNonce = nonce("vj3-cur-title")
+          await sendAndWait(server, curParkSid, `UAT_PARK_TOOL:${curTitleNonce}:skill:${encodeBase64Json({ id: "hmoc-steward-acp-onboarding" })}:title`)
+          expect(peerEvent(logPath, "mcp_tool_call", curTitleNonce)?.["isError"]).toBe(false)
+          const curParkTx = await readSessionMessages(server, curParkSid)
+          expect(curParkTx.tools.some((t) => t.id === `tc_park_${curUseNonce}` || t.id === `tc_park_${curTitleNonce}` || t.name.includes("observation"))).toBe(false)
+
+          // R-02 / P1_OPENCODE_STEP_CONTRACT: slow foreign providerExecuted run_command in parallel with parked host tool settling on Step 2.
+          const parNonce = nonce("vj3-par-ruleb")
+          await sendAndWait(server, bridgeSid, `UAT_PARK_PARALLEL:${parNonce}:skill:${encodeBase64Json({ id: "hmoc-steward-acp-onboarding" })}`)
+          const parCall = peerEvent(logPath, "mcp_tool_call", parNonce)
+          expect(parCall?.["status"]).toBe(200)
+          expect(parCall?.["isError"]).toBe(false)
+          const parTx = await readSessionMessages(server, bridgeSid)
+          const parErrorsJoined = [
+            ...parTx.errors,
+            ...parTx.tools.map((t) => t.errorText).filter(Boolean),
+          ].join("\n")
+          expect(parErrorsJoined).not.toContain("Provider did not return a tool result")
+          expect(parErrorsJoined).not.toContain("Tool result before call")
+          expect(parTx.errors).toEqual([])
+          expect(parTx.texts.join("\n")).toContain(`PARK_PAR_ACK:${parNonce}:isError=false`)
+          expect(parTx.tools.some((t) => t.id === `tc_park_par_${parNonce}`)).toBe(false)
+          const step1Handoff = parTx.tools.find((t) => t.id === `tc_foreign_par_${parNonce}`)
+          expect(step1Handoff).toBeDefined()
+          expect(step1Handoff?.status).toBe("completed")
+          expect(step1Handoff?.text).toContain("continued in next step")
+          const detachedTerminal = parTx.tools.find((t) => /^steward:detached:\d+:tc_foreign_par_/.test(t.id) && t.id.endsWith(`:tc_foreign_par_${parNonce}`))
+          expect(detachedTerminal).toBeDefined()
+          expect(detachedTerminal?.status).toBe("completed")
+          expect(detachedTerminal?.text).toContain(`parallel-cmd-ok-${parNonce}`)
+
+          const parkHoldNonce = nonce("vj3-park-hold")
+          rmSync(slowReadyPath, { force: true })
+          await apiJson(server, "POST", `/api/session/${encodeURIComponent(bridgeSid)}/prompt`, {
+            text: `UAT_PARK_HOLD:${parkHoldNonce}:question:${encodeBase64Json({
+              questions: [{ question: "Hold for UAT mid-park interrupt?", header: "UAT Hold", options: [{ label: "Yes", description: "Continue" }] }],
+            })}`,
+          })
+          await waitForFile(slowReadyPath)
+          await waitForPendingForms(server, bridgeSid)
+          await apiJson(server, "POST", `/api/session/${encodeURIComponent(bridgeSid)}/interrupt`)
+          await waitForSessionIdle(server, bridgeSid)
+          let parkCancelled: Record<string, unknown> | undefined
+          for (const deadline = Date.now() + 5_000; Date.now() < deadline && parkCancelled === undefined; ) {
+            parkCancelled = peerEvent(logPath, "mcp_park_cancelled", parkHoldNonce)
+            if (parkCancelled === undefined) await Bun.sleep(25)
+          }
+          expect(parkCancelled).toBeDefined()
+          expect(parkCancelled?.["httpClosedByServer"]).toBe(true)
+          expect(parkCancelled?.["httpAbortedByPeer"]).toBe(false)
+          const parkAfterNonce = nonce("vj3-park-after")
+          await sendAndWait(server, bridgeSid, `UAT_ECHO:${parkAfterNonce}`)
+          const parkAfterTx = await readSessionMessages(server, bridgeSid)
+          expect(parkAfterTx.errors.join("\n")).not.toContain("has a foreign turn in flight")
+          expect(parkAfterTx.texts.join("\n").split(`ECHO:${parkAfterNonce}`).length - 1).toBe(1)
+          rmSync(slowReadyPath, { force: true })
+          recordUatEvidence({
+            candidate: candidateRoot,
+            journeys: {
+              "VJ-3": {
+                passed: true,
+                assertions: [
+                  "live-loopback-opencode-bridge",
+                  "opencode_subagent-present",
+                  "opencode_subagent_cancel-present",
+                  "opencode_subagent_wait-absent",
+                  "park-resume-host-tool-roundtrip",
+                  "park-resume-tool-error-fidelity",
+                  "park-resume-parallel-detached-step2-pairing",
+                  "park-resume-server-close-provenance",
+                  "park-resume-mid-park-interrupt-clean",
+                ],
+              },
+            },
+          })
 
           const noBridgeNonce = nonce("vj6-nobridge")
           const devinSid = await createSession(server, layout.workspaceDir, { providerID: "devin", id: "swe-2.0", variant: "high" }, "VJ-6 devin")
@@ -374,6 +910,99 @@ describe("UAT installed-host HOST-Z (VJ-1..VJ-9)", () => {
           expect(doctorSynthetic.text).not.toContain(layout.homeDir)
           expect(promptCount(logPath)).toBe(promptsBeforeDoctor)
           recordUatEvidence({ candidate: candidateRoot, journeys: { "VJ-9": { passed: true, assertions: ["cursor-quota-preserves-provider-and-model", "acp-doctor-redacted-zero-prompts"] } } })
+      },
+    )
+  }, 120_000)
+
+  test.skipIf(!UAT_OPTED_IN)("VJ-1 clean 3-Tier-1 defaults, DEC-STRAT-10 settings.hmocSteward, and VJ-8 live [OFF · compat] lazy-mount toggle", async () => {
+    const candidateRoot = verifyUatCandidateSnapshot(UAT_CANDIDATE)
+    const tier1ProviderIds = ["antigravity", "cursor", "devin"] as const
+    const compatProviderIds = ["claude-acp", "github-copilot-acp"] as const
+    await withIsolatedHost(
+      "hmoc-uat-tier1-",
+      (layout, logPath) => [{ package: candidateRoot, options: { harnesses: provisionTier1Peers(layout.isolatedRoot, logPath) } }],
+      async ({ layout, server, logPath }) => {
+        const query = locationQuery(layout.workspaceDir)
+        for (const row of UAT_PROVIDER_ROWS) {
+          if (row.harnessId === "claude-acp" || row.harnessId === "github-copilot") continue
+          await waitForProviderModel(server, layout.workspaceDir, row.providerID, row.modelId)
+        }
+        const [provResp, agentResp] = await Promise.all([
+          apiJson(server, "GET", `/api/provider?${query}`),
+          apiJson(server, "GET", `/api/agent?${query}`),
+        ])
+        const providers = dataRows(provResp.data)
+        const enabledSteward = providers
+          .filter((p) => STEWARD_PROVIDER_ID_SET.has(str(p, "id") ?? "") && str(p, "activation") === "enabled")
+          .map((p) => str(p, "id") ?? "")
+          .sort()
+        expect(enabledSteward).toEqual([...tier1ProviderIds])
+        for (const compatId of compatProviderIds) {
+          expect(providers.some((p) => str(p, "id") === compatId && str(p, "activation") === "enabled")).toBe(false)
+        }
+        for (const pid of tier1ProviderIds) {
+          const row = providers.find((p) => str(p, "id") === pid)
+          const marker = rec(rec(row?.["settings"])?.["hmocSteward"])
+          expect(marker).toEqual({ schemaVersion: 1, pluginId: "hmoc-steward-acp" })
+        }
+
+        const agentIds = dataRows(agentResp.data).map((a) => str(a, "id") ?? "")
+        for (const id of ["antigravity-delegate", "cursor-delegate", "devin-delegate"] as const) {
+          expect(agentIds).toContain(id)
+        }
+        expect(agentIds).not.toContain("claude-acp-delegate")
+        expect(agentIds).not.toContain("github-copilot-delegate")
+
+        const scope = { kind: "project", directory: layout.workspaceDir }
+        const listBefore = await callStewardRpc(server, layout.workspaceDir, "providers.list", { scope })
+        const rpcRowsBefore = Array.isArray(listBefore["providers"])
+          ? listBefore["providers"].map((e) => rec(e)).filter((e): e is Record<string, unknown> => e !== undefined)
+          : []
+        expect(rpcRowsBefore.map((p) => str(p, "providerId")).sort()).toEqual([...STEWARD_PROVIDER_IDS].sort())
+        for (const harnessId of ["claude-acp", "github-copilot"] as const) {
+          const entry = rpcRowsBefore.find((p) => str(p, "harnessId") === harnessId)
+          expect(entry?.["enabled"]).toBe(false)
+          expect(str(entry, "defaultTier")).toBe("compatibility")
+        }
+        expect(promptCount(logPath)).toBe(0)
+
+        const claudeRow = UAT_PROVIDER_ROWS.find((row) => row.harnessId === "claude-acp")
+        if (claudeRow === undefined) throw new Error("Missing claude-acp UAT provider row")
+        const fakeClaudeBin = writeUatPeerScript(layout.isolatedRoot, { row: claudeRow, logPath })
+        await callStewardRpc(server, layout.workspaceDir, "providers.setBinaryPath", {
+          scope,
+          harnessId: "claude-acp",
+          binaryPath: fakeClaudeBin,
+        })
+        const enabledRes = await callStewardRpc(server, layout.workspaceDir, "providers.setEnabled", {
+          scope,
+          harnessId: "claude-acp",
+          enabled: true,
+        })
+        expect(rec(enabledRes["provider"])?.["enabled"]).toBe(true)
+        await waitForProviderModel(server, layout.workspaceDir, "claude-acp", claudeRow.modelId)
+        const postEnableAgents = dataRows((await apiJson(server, "GET", `/api/agent?${query}`)).data).map((a) => str(a, "id") ?? "")
+        expect(postEnableAgents).toContain("claude-acp-delegate")
+        const postEnableClaude = dataRows((await apiJson(server, "GET", `/api/provider?${query}`)).data).find((p) => str(p, "id") === "claude-acp")
+        expect(rec(rec(postEnableClaude?.["settings"])?.["hmocSteward"])).toEqual({ schemaVersion: 1, pluginId: "hmoc-steward-acp" })
+
+        const disabledRes = await callStewardRpc(server, layout.workspaceDir, "providers.setEnabled", {
+          scope,
+          harnessId: "claude-acp",
+          enabled: false,
+        })
+        expect(rec(disabledRes["provider"])?.["enabled"]).toBe(false)
+        await waitForProviderInactive(server, layout.workspaceDir, "claude-acp")
+        const postDisableAgents = dataRows((await apiJson(server, "GET", `/api/agent?${query}`)).data).map((a) => str(a, "id") ?? "")
+        expect(postDisableAgents).not.toContain("claude-acp-delegate")
+
+        recordUatEvidence({
+          candidate: candidateRoot,
+          journeys: {
+            "VJ-1": { passed: true, assertions: ["3-tier1-defaults-zero-compat-leaks", "dec-strat-10-hmoc-steward-settings", "zero-startup-prompts"] },
+            "VJ-8": { passed: true, assertions: ["compat-lazy-mount-toggle"] },
+          },
+        })
       },
     )
   }, 120_000)

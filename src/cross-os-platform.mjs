@@ -19,7 +19,7 @@
 // runs foreign commands or binaries.
 import { randomUUID } from "node:crypto"
 import { constants, existsSync, renameSync } from "node:fs"
-import { link as linkAsync, lstat as lstatAsync, open as openAsync, realpath as realpathAsync, rm as rmAsync } from "node:fs/promises"
+import { link as linkAsync, lstat as lstatAsync, open as openAsync, realpath as realpathAsync, rename as renameAsync, rm as rmAsync } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -386,7 +386,8 @@ const hasRunnableExtension = (name, exts, platform) => {
 // each PATHEXT suffix when the name carries no runnable extension.
 export const explicitExecutableCandidates = (command, cwd, ctx) => {
   const p = pathFor(ctx.platform)
-  const resolved = p.resolve(cwd, normalizePathSlashes(command, ctx.platform))
+  const expanded = expandHomePath(command, ctx)
+  const resolved = p.resolve(cwd, normalizePathSlashes(expanded, ctx.platform))
   if (!isWindowsPlatform(ctx.platform)) return [resolved]
   const exts = pathExtensions(ctx.env, ctx.platform)
   if (hasRunnableExtension(resolved, exts, ctx.platform)) return [resolved]
@@ -635,7 +636,9 @@ const syncSleep = (ms) => {
   }
 }
 
-const RETRYABLE_WIN_RENAME_CODES = new Set(["EPERM", "EBUSY"])
+const asyncSleep = (ms) => (ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms)))
+
+const RETRYABLE_WIN_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"])
 
 export const atomicRenameWithRetry = (src, dest, options = {}) => {
   const platform = options.ctx?.platform ?? options.platform ?? process.platform
@@ -655,6 +658,28 @@ export const atomicRenameWithRetry = (src, dest, options = {}) => {
       const code = errorCode(error)
       if (!RETRYABLE_WIN_RENAME_CODES.has(code) || attempt >= maxAttempts) throw error
       sleep(baseDelayMs * attempt)
+    }
+  }
+}
+
+export const atomicRenameWithRetryAsync = async (src, dest, options = {}) => {
+  const platform = options.ctx?.platform ?? options.platform ?? process.platform
+  const rename = options.rename ?? renameAsync
+  if (!isWindowsPlatform(platform)) {
+    await rename(src, dest)
+    return
+  }
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 6))
+  const baseDelayMs = Math.max(0, Math.floor(options.baseDelayMs ?? 15))
+  const sleep = options.sleep ?? asyncSleep
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await rename(src, dest)
+      return
+    } catch (error) {
+      const code = errorCode(error)
+      if (!RETRYABLE_WIN_RENAME_CODES.has(code) || attempt >= maxAttempts) throw error
+      await sleep(baseDelayMs * attempt)
     }
   }
 }

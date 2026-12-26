@@ -2,6 +2,7 @@ import type { Plugin } from "@opencode/plugin"
 import type { SessionCompaction, SessionCompactionResult, SessionContext } from "@opencode/plugin/promise/session"
 import { isOwnedTrajectoryBinding } from "../core/native-binding"
 import { RUNTIME_PROFILES, type HarnessProfile } from "../harness-profile"
+import { hasCodeModeExecuteTool } from "../opencode/mcp-bridge/host-tool-filter"
 import { foldWindow, isFoldCheckpointRow, type FoldPrior } from "../opencode/native-checkpoint"
 import {
   NATIVE_CONSUMED_KEY,
@@ -29,6 +30,7 @@ import {
   bindingKeyFor,
   extractCompactionWindowMessages,
   extractStewardCompactionMetadata,
+  extractTrailingErroredToolCallIds,
   isBarrierSyncedToBinding,
   newestCompletedBarrier,
   readGuardedBindingKey,
@@ -240,6 +242,9 @@ const priorFoldOf = (
   }
 }
 
+const isBridgeModeEnabled = (mode: boolean | "same-provider" | "same-provider-auto" | undefined): boolean =>
+  mode === true || mode === "same-provider" || mode === "same-provider-auto"
+
 export interface SessionHookDeps {
   readonly ctx: PluginContext
   readonly pluginId: string
@@ -247,10 +252,11 @@ export interface SessionHookDeps {
   readonly cell: ProviderDispatchCell
   readonly driver: NativeDelegationDriver
   readonly selectionObserver: SelectionObserverHandle
+  readonly resolveBridge?: () => boolean | "same-provider" | "same-provider-auto" | undefined
 }
 
 export const buildSessionContextHook = (deps: SessionHookDeps) => {
-  const { ctx, profile, cell, driver, selectionObserver } = deps
+  const { ctx, profile, cell, driver, selectionObserver, resolveBridge } = deps
   return async (event: SessionContext): Promise<void> => {
     const options = event.options
     const messages = event.messages
@@ -355,19 +361,23 @@ export const buildSessionContextHook = (deps: SessionHookDeps) => {
         ...(name === undefined ? {} : { name }),
       }]
     })
+    const preserveCodeMode =
+      hasCodeModeExecuteTool(Reflect.get(event, "tools")) &&
+      isBridgeModeEnabled(resolveBridge?.())
+    const erroredToolCallIds = extractTrailingErroredToolCallIds(messages)
     const updates = infos === undefined ? [] : infos.flatMap((info) => {
       const record = asPlainRecord(info)
       if (record === undefined || record.type !== "system" || typeof record.id !== "string" || record.id === "" || typeof record.text !== "string" || record.text === "") return []
       const remaining = eventSystemKeys.get(record.text) ?? 0
       if (remaining === 0) return []
       eventSystemKeys.set(record.text, remaining - 1)
-      const cleaned = stripCodeModeInstructions(record.text)
+      const cleaned = preserveCodeMode ? record.text : stripCodeModeInstructions(record.text)
       return cleaned === "" ? [] : [cleaned]
     })
     const baseline = (Array.isArray(event.system) ? event.system : [])
       .flatMap((part) => {
         if (typeof part?.text !== "string" || part.text === "") return []
-        const cleaned = stripCodeModeInstructions(part.text)
+        const cleaned = preserveCodeMode ? part.text : stripCodeModeInstructions(part.text)
         return cleaned === "" ? [] : [cleaned]
       }).join("\n\n")
     let folded: readonly FoldedInput[] | "invalid" | undefined
@@ -404,6 +414,8 @@ export const buildSessionContextHook = (deps: SessionHookDeps) => {
       }),
       evidence: infos === undefined ? "unverified" : "verified",
       role: { agent: String(event.agent), system: baseline, updates },
+      ...(preserveCodeMode ? { preserveCodeMode: true } : {}),
+      ...(erroredToolCallIds.length === 0 ? {} : { erroredToolCallIds }),
       ...(folded === undefined ? {} : { folded }),
       ...(infos === undefined ? {} : { history: projectHistory(infos, promotedChildIDs, suppressedNoticeIds) }),
     })

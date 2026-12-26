@@ -13,6 +13,8 @@ import {
   markNativeDelegationModel,
 } from "../opencode/provider-adapter"
 import type { NativeDelegationDriver, NativeDelegationDriverOptions, NativeForeignCoverage, NativePermissionBridge, NativePrepareEngine, NativeSpawnEngine, OpenCodeSubagentPort, OpenHarnessSession, SessionOwnershipRegistry } from "../opencode/provider-adapter"
+import { readOptionalHostTools } from "../opencode/mcp-bridge/host-tool-filter"
+import type { HostToolMetadata } from "../opencode/provider-types"
 import { nativeBuiltinSelectionGuard, type SelectionObserver } from "./builtin-subagent-guard"
 import { createDispatchCell } from "./dispatch-cell"
 import type { DispatchCellDeps, ProviderDispatchCell } from "./dispatch-cell"
@@ -26,13 +28,11 @@ import { createNativeSelectionObserver } from "../opencode/selection-provenance"
 import type { NativeSelectionReceipt } from "../opencode/selection-provenance"
 import type { NativeForeignChildrenPort } from "../opencode/native-subagent-children"
 import type { DetachedSubagentWatcherFactory } from "../core/detached-subagent-watcher"
-import type { BundleQualificationVerifier, RouteQualificationEnv } from "../core/qualification-receipt"
-import type { EngineFsTakeoverEvidence } from "../engine-launch"
-import type { NativeFsAssertInput } from "../opencode/native-fs"
 import type { WorkspaceGuard } from "../opencode/workspace-guard"
 import type { HostFormBridge } from "../opencode/form-bridge"
 import type { GranularDenyStore } from "../opencode/granular-deny-kv"
 import { historicalOwnerOf, type HarnessProfile } from "../harness-profile"
+import { isCompatibilityProfile } from "../harnesses/registry"
 import type { BridgeContinuationIdentity, BridgeContinuationRead } from "../opencode/bridge/request"
 
 export { safeReadSession } from "./session-hooks"
@@ -133,10 +133,9 @@ const harnessRef = (profile: HarnessProfile): Readonly<ModelRef> => ({
 const isIntegrationID = (value: string): value is NonNullable<ProviderInfo["integrationID"]> =>
   value.length > 0
 
-// Publish enabled Harnesses with `activation: "enabled"` and disabled Harnesses
-// with `activation: "disabled"`, stamping `integrationID` (omitting `sourceConnection`)
-// so zero-setup vendor CLI discovery stays active with 0 stored credentials (`REQ-HM-05`)
-// while OpenCode `/connect` and AccountMenu manage multi-account credentials (`ADR-15D`).
+// Publish enabled Harnesses with `activation: "enabled"` and disabled Tier-1 Harnesses
+// with `activation: "disabled"`, omitting inactive compatibility adapters completely.
+// Stamping `integrationID` keeps zero-setup CLI discovery (`REQ-HM-05`) and `/connect` (`ADR-15D`).
 const registerNativeProvider = (
   profile: HarnessProfile,
   pluginId: string,
@@ -145,8 +144,10 @@ const registerNativeProvider = (
   isEnabled: () => boolean,
 ) =>
   (editor: ProviderEditor) => {
+    if (isCompatibilityProfile(profile) && !isEnabled()) return
     const models = inventory()
     const activation = isEnabled() ? ("enabled" as const) : ("disabled" as const)
+    const stewardMarker = { schemaVersion: 1, pluginId } as const
     const existing = editor.get(profile.provider)
     if (existing !== undefined) {
       if (!stewardOwnsProvider(profile, existing.provider)) {
@@ -159,6 +160,8 @@ const registerNativeProvider = (
         editor.update(profile.provider, (provider) => {
           provider.activation = activation
           if (isIntegrationID(profile.provider)) provider.integrationID = profile.provider
+          const currentSettings = isPlainRecord(provider.settings) ? provider.settings : {}
+          provider.settings = { ...currentSettings, hmocSteward: stewardMarker }
         })
       }
       if (typeof editor.models?.set === "function") editor.models.set(profile.provider, models)
@@ -173,12 +176,19 @@ const registerNativeProvider = (
       ...(isIntegrationID(profile.provider) ? { integrationID: profile.provider } : {}),
       name: profile.copy.providerName,
       package: nativeProviderPackage(),
+      settings: { hmocSteward: stewardMarker },
     }
     editor.add({ info, models })
   }
 
-const registerNativeDelegateAgent = (profile: HarnessProfile, pluginId: string, record: (row: RegistrationDrift) => void) =>
+const registerNativeDelegateAgent = (
+  profile: HarnessProfile,
+  pluginId: string,
+  record: (row: RegistrationDrift) => void,
+  isEnabled: () => boolean,
+) =>
   (editor: AgentEditor) => {
+    if (isCompatibilityProfile(profile) && !isEnabled()) return
     const existing = editor.get(profile.internalAgent)
     if (existing !== undefined) {
       const model = existing.model
@@ -283,14 +293,11 @@ export interface NativeRegistrationDeps {
   readonly spawnEngine: NativeSpawnEngine
   readonly prepareEngine?: NativePrepareEngine
   readonly openSession?: OpenHarnessSession
-  readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence | (() => EngineFsTakeoverEvidence | undefined)
-  readonly qualificationVerifier?: BundleQualificationVerifier
-  readonly qualificationEnv?: RouteQualificationEnv
-  readonly assertPermission?: (input: NativeFsAssertInput) => Promise<void>
   readonly workspaceGuard?: WorkspaceGuard
   readonly permissionBridge?: NativePermissionBridge
   readonly granularDenyStore?: GranularDenyStore
   readonly listHostMcpServers?: () => Promise<readonly string[] | undefined>
+  readonly listHostTools?: () => Promise<readonly HostToolMetadata[] | undefined>
   readonly formBridge?: HostFormBridge
   readonly bridgeJournal?: (entry: Record<string, unknown>) => void
   readonly selectionJournal?: (entry: Record<string, unknown>) => void
@@ -525,7 +532,7 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
   })
   const isEnabled = (): boolean => deps.resolveEnabled?.() ?? true
   const assertSubagentAllowed: NonNullable<HarnessRegistration["assertSubagentAllowed"]> = (event) => {
-    if (event.tool !== "subagent" || isEnabled()) return
+    if (event.tool !== "subagent" || isEnabled() || isCompatibilityProfile(profile)) return
     const input = asPlainRecord(event.input)
     const model = input?.model
     if (input?.agent === profile.internalAgent || model === profile.provider || (typeof model === "string" && model.startsWith(`${profile.provider}/`))) {
@@ -534,6 +541,7 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
   }
   const observeSubagentBefore: HarnessRegistration["observeSubagentBefore"] = (event) => {
     if (event.tool !== "subagent") return
+    if (isCompatibilityProfile(profile) && !isEnabled()) return
     assertSubagentAllowed(event)
     selectionObserver.observeSubagentBefore(event)
   }
@@ -544,8 +552,6 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
     enabled: isEnabled,
     journalDrift: (subject, detail) => journalRegistrationDrift(pluginId, subject, detail, recordDrift),
   })
-  const assertPermission = deps.assertPermission ??
-    (typeof ctx.permission?.assert === "function" ? (input: NativeFsAssertInput) => ctx.permission.assert(input) : undefined)
   const resolveBridge = deps.resolveBridge ?? (deps.bridge === undefined ? undefined : () => deps.bridge)
   const readAgent = async (agentID: string | undefined) => {
     if (agentID === undefined || typeof ctx.agent.get !== "function") return undefined
@@ -624,14 +630,11 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
     ...(deps.prepareEngine === undefined ? {} : { prepareEngine: deps.prepareEngine }),
     ...(deps.openSession === undefined ? {} : { openSession: deps.openSession }),
     ...(deps.detachedChildWatcher === undefined ? {} : { detachedChildWatcher: deps.detachedChildWatcher }),
-    ...(deps.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: deps.fsTakeoverEvidence }),
-    ...(deps.qualificationVerifier === undefined ? {} : { qualificationVerifier: deps.qualificationVerifier }),
-    ...(deps.qualificationEnv === undefined ? {} : { qualificationEnv: deps.qualificationEnv }),
-    ...(assertPermission === undefined ? {} : { assertPermission }),
     ...(deps.workspaceGuard === undefined ? {} : { workspaceGuard: deps.workspaceGuard }),
     ...(deps.permissionBridge === undefined ? {} : { permissionBridge: deps.permissionBridge }),
     ...(deps.granularDenyStore === undefined ? {} : { granularDenyStore: deps.granularDenyStore }),
     ...(deps.listHostMcpServers === undefined ? {} : { listHostMcpServers: deps.listHostMcpServers }),
+    listHostTools: deps.listHostTools ?? (() => readOptionalHostTools(ctx)),
     ...(deps.subagentPort === undefined ? {} : { subagentPort: deps.subagentPort }),
     ...(deps.formBridge === undefined ? {} : { formBridge: deps.formBridge }),
     ...(deps.bridgeJournal === undefined ? {} : { bridgeJournal: deps.bridgeJournal }),
@@ -680,6 +683,7 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
     onCatalogObservation: catalogPublisher.observe,
     ...(deps.onAccountAuthStatus === undefined ? {} : { onAccountAuthStatus: deps.onAccountAuthStatus }),
     ...(deps.consumePendingSteer === undefined ? {} : { consumePendingSteer: deps.consumePendingSteer }),
+    ...(deps.resolveEnabled === undefined ? {} : { isEnabled: deps.resolveEnabled }),
   }
   if (resolveBridge !== undefined) {
     Object.defineProperty(driverOptions, "bridge", {
@@ -712,6 +716,8 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
   const disposeQuietly = async (registration: { dispose(): Promise<void> }): Promise<void> => {
     try { await registration.dispose() } catch {}
   }
+  const sessionContextHook = buildSessionContextHook({ ctx, pluginId, profile, cell, driver, selectionObserver, ...(resolveBridge === undefined ? {} : { resolveBridge }) })
+  const sessionCompactionHook = buildSessionCompactionHook({ ctx, pluginId, profile, cell, driver })
   try {
     const disposables = [
       await track(ctx.provider.transform((editor) => {
@@ -719,19 +725,22 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
         registerNativeProvider(profile, pluginId, catalogPublisher.inventory, recordDrift, isEnabled)(editor)
       })),
       ...(typeof ctx.model?.transform !== "function" ? [] : [await track(ctx.model.transform((editor) => {
+        if (isCompatibilityProfile(profile) && !isEnabled()) return
         const owner = editor.provider.get(profile.provider)?.provider
         if (owner !== undefined && !stewardOwnsProvider(profile, owner)) {
           throw providerCollisionError(pluginId, profile, String(owner.package ?? ""))
         }
       }))]),
-      await track(ctx.agent.transform(registerNativeDelegateAgent(profile, pluginId, recordDrift))),
+      await track(ctx.agent.transform(registerNativeDelegateAgent(profile, pluginId, recordDrift, isEnabled))),
       await track(ctx.aisdk.hook("language", (event) => {
+        if (isCompatibilityProfile(profile) && !isEnabled()) return
         // The host caches one language object per provider, so the cell reads
         // enablement from the live generation on every call instead of
         // freezing a Gen-1 verdict here.
         event.language = cell.language
       }, { providerID: profile.provider })),
       await track(ctx.session.hook("model.request", async (event) => {
+        if (isCompatibilityProfile(profile) && !isEnabled()) return
         markNativeDelegationKind({ kind: event.kind, headers: event.headers })
         markNativeDelegationModel({ model: event.model, headers: event.headers })
         selectionObserver.observeModelRequest(event)
@@ -754,9 +763,18 @@ export const registerHarnessDelegation = async (deps: NativeRegistrationDeps): P
           }
         }
       }, { providerID: profile.provider })),
-      await track(ctx.session.hook("retry", (event) => { event.decision = { retry: false } }, { providerID: profile.provider })),
-      await track(ctx.session.hook("context", buildSessionContextHook({ ctx, pluginId, profile, cell, driver, selectionObserver }), { providerID: profile.provider })),
-      await track(ctx.session.hook("compaction", buildSessionCompactionHook({ ctx, pluginId, profile, cell, driver }), { providerID: profile.provider })),
+      await track(ctx.session.hook("retry", (event) => {
+        if (isCompatibilityProfile(profile) && !isEnabled()) return
+        event.decision = { retry: false }
+      }, { providerID: profile.provider })),
+      await track(ctx.session.hook("context", async (event) => {
+        if (isCompatibilityProfile(profile) && !isEnabled()) return
+        await sessionContextHook(event)
+      }, { providerID: profile.provider })),
+      await track(ctx.session.hook("compaction", async (event) => {
+        if (isCompatibilityProfile(profile) && !isEnabled()) return
+        await sessionCompactionHook(event)
+      }, { providerID: profile.provider })),
       ...(await (async () => {
         const stepDisposable = await registerOptionalExperimentalStepHook(ctx, pluginId, deps.bridgeJournal)
         if (stepDisposable === undefined) return []

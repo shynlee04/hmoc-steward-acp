@@ -74,6 +74,7 @@ export const claudeAcpProfile: HarnessProfile & {
   },
   dialect: claudeAcpDialect,
   ...permissionModesFor(CLAUDE_ACP_PERMISSION_METADATA),
+  defaultTier: "compatibility",
   harnessOwnedPolicy: true,
   modelFacet: true,
   thinkingFacet: true,
@@ -95,8 +96,6 @@ export const claudeAcpProfile: HarnessProfile & {
   configAliases: resolution.configAliases ?? ["claude"],
   supplyChain: {
     autoDownloadAllowed: true,
-    proprietaryClosedCli: false,
-    supportsOpenSourceUpdate: true,
     pinnedArchives: {
       "darwin-aarch64": {
         cmd: "./claude-agent-acp",
@@ -142,6 +141,6 @@ export const claudeAcpProfile: HarnessProfile & {
 } satisfies BuiltinHarnessProfileDeclarationFor<
   "claude-acp",
   "claude-acp",
-  "parameterizedModelPicker" | "subagentQuotaFailover" | "crossAccountLoadPatterns" | "defaultRank" | "clientFsTakeover",
-  "unverifiedDownloadRefusal" | "defaultRuntimeVariant"
+  "parameterizedModelPicker" | "subagentQuotaFailover" | "crossAccountLoadPatterns" | "defaultRank",
+  "unverifiedDownloadRefusal"
 >

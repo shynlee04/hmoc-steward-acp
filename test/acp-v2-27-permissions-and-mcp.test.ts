@@ -33,7 +33,6 @@ import {
 } from "../src/opencode/foreign-permission"
 import { createGranularDenyKvStore } from "../src/opencode/granular-deny-kv"
 import { createHostPermissionBridge } from "../src/opencode/host-permission"
-import { createNativeFsMediator, type NativeFsAssertInput, type NativeLiveTurn } from "../src/opencode/native-fs"
 import {
   createNativeDelegationDriver,
   NATIVE_DELEGATION_KIND_HEADER,
@@ -294,55 +293,6 @@ describe("ACP-V2-27 P-2 & P-3: reject_once wire outcome, CorrectedError, turnOut
       source: "user",
       feedback: "Use rg instead",
     })
-  })
-
-  test("client-FS assigns unique per-ask source.messageID and does NOT cancel the turn on DeclinedError or CorrectedError", async () => {
-    const cwd = tempWorkspace("acp-v2-27-fs-")
-    const seenSources: Array<{ readonly messageID: string; readonly id: string }> = []
-    let cancelCalled = 0
-    const liveTurn: NativeLiveTurn = {
-      nativeSessionID: "ses_fs_iso",
-      agent: "build",
-      cwd,
-      turnId: "turn_1",
-      source: { type: "tool", messageID: "shared_turn_msg", id: "turn_1" },
-      cancelTurn: () => {
-        cancelCalled += 1
-      },
-    }
-    const assertCalls: NativeFsAssertInput[] = []
-    const mediator = createNativeFsMediator({
-      resolveLiveTurn: () => liveTurn,
-      assertPermission: async (input) => {
-        assertCalls.push(input)
-        if (input.source !== undefined) {
-          seenSources.push({ messageID: input.source.messageID, id: input.source.id })
-        }
-        if (input.resources[0]?.endsWith("a.txt")) {
-          throw Object.assign(new Error("Permission declined"), { _tag: "Permission.DeclinedError" })
-        }
-        if (input.resources[0]?.endsWith("b.txt")) {
-          throw Object.assign(new Error("Try c.txt"), { _tag: "Permission.CorrectedError", feedback: "Try c.txt" })
-        }
-      },
-      io: {
-        readFile: async () => "ok",
-        writeFile: async () => {},
-        realpath: async (p) => p,
-        lstat: async () => ({ isSymbolicLink: () => false }),
-        readlink: async (p) => p,
-      },
-      platform: "darwin",
-    })
-
-    await expect(mediator.onReadTextFile({ sessionId: "f1", path: join(cwd, "a.txt") })).rejects.toThrow()
-    await expect(mediator.onReadTextFile({ sessionId: "f1", path: join(cwd, "b.txt") })).rejects.toThrow("Try c.txt")
-
-    expect(cancelCalled).toBe(0)
-    expect(seenSources.length).toBeGreaterThanOrEqual(2)
-    expect(seenSources[0]!.messageID).toStartWith("hmoc_fs:")
-    expect(seenSources[1]!.messageID).toStartWith("hmoc_fs:")
-    expect(seenSources[0]!.messageID).not.toBe(seenSources[1]!.messageID)
   })
 
   test("driver replies ACP v1 reject_once on single-call user decline, flushes turnOutcomeNotes on errored turn, and preserves wire error -32603 on outages", async () => {
@@ -835,8 +785,8 @@ describe("ACP-V2-27 M-1..M-5: Native OpenCode MCP naming, Cursor use_tool, Copil
   })
 })
 
-describe("ACP-V2-27 P-6, P-2 edge outcomes, P-5 onForeignEffect mediation, and client-FS protected anchors", () => {
-  test("P-6: granular deny exact-key persistence, write guards, precedence, client-FS sharing, RPC CRUD, and logout pruning", async () => {
+describe("ACP-V2-27 P-6, P-2 edge outcomes, P-5 onForeignEffect mediation, and protected anchors", () => {
+  test("P-6: granular deny exact-key persistence, write guards, precedence, RPC CRUD, and logout pruning", async () => {
     const cwd = tempWorkspace("acp-v2-27-granular-deny-")
     writeFileSync(join(cwd, "secret.txt"), "top-secret", "utf8")
     writeFileSync(join(cwd, ".env"), "API_KEY=123", "utf8")
@@ -918,10 +868,14 @@ describe("ACP-V2-27 P-6, P-2 edge outcomes, P-5 onForeignEffect mediation, and c
     const partsPromise = collectStream(stream)
     await waitFor(() => promptStarted, "gd prompt started")
 
-    // 1. Client-FS read of `.env` under blanket allow suppresses save pre-assert + stages forceAsk: true
+    // 1. Foreign read of `.env` under blanket allow suppresses save pre-assert + stages forceAsk: true
     bridgeMode = "allow"
-    const envRes = await capturedEvents!.onReadTextFile!({ sessionId: "gd-1", path: join(cwd, ".env") })
-    expect(envRes.content).toBe("API_KEY=123")
+    const envRes = await capturedEvents!.onPermission!({
+      sessionId: "gd-1",
+      toolCall: { toolCallId: "tc-gd-env", kind: "read", rawInput: { path: ".env" } },
+      options: REJECT_MENU,
+    })
+    expect(envRes).toEqual({ outcome: "selected", optionId: "allow-once" })
     expect(asks.at(-1)?.save).toBeUndefined()
     expect(staged.at(-1)?.forceAsk).toBe(true)
 
@@ -961,9 +915,9 @@ describe("ACP-V2-27 P-6, P-2 edge outcomes, P-5 onForeignEffect mediation, and c
     expect(cachedHit).toEqual({ outcome: "selected", optionId: "reject-once" })
     expect(asks.length).toBe(asksBeforeHit)
 
-    // 5. Client-FS read of `secret.txt` shares the EXACT same granular deny store and blocks without posting a card
-    await expect(capturedEvents!.onReadTextFile!({ sessionId: "gd-1", path: join(cwd, "secret.txt") })).rejects.toThrow(/\/acp-harnesses/)
-    expect(asks.length).toBe(asksBeforeHit)
+    // 5. Dormant client-FS callbacks are omitted on live events
+    expect(capturedEvents!.onReadTextFile).toBeUndefined()
+    expect(capturedEvents!.onWriteTextFile).toBeUndefined()
 
     // 6. Explicit narrow non-universal host `allow` overrides stale granular deny
     bridgeMode = "allow"
@@ -1356,8 +1310,8 @@ describe("Review remediation [B-1..B-4]: MCP URL validation, alias preservation,
     expect(data.get("permission-denies/v1")).toEqual({ version: 99, entries: "corrupt" })
   })
 
-  test("[B-4] client-FS rejects from dropPermissionReplies, policy origin, and forgetSession never persist granular denies, while user reject does", async () => {
-    const cwd = tempWorkspace("acp-v2-27-b4-fs-")
+  test("[B-4] permission rejects from dropPermissionReplies, policy origin, and forgetSession never persist granular denies, while user reject does", async () => {
+    const cwd = tempWorkspace("acp-v2-27-b4-perm-")
     writeFileSync(join(cwd, "a.txt"), "A", "utf8")
     writeFileSync(join(cwd, "b.txt"), "B", "utf8")
     writeFileSync(join(cwd, "c.txt"), "C", "utf8")
@@ -1398,38 +1352,54 @@ describe("Review remediation [B-1..B-4]: MCP URL validation, alias preservation,
     })
     drivers.push(driver)
 
-    const { stream } = await driver.doStream(primaryCall(devinProfile, "ses_b4_fs", "hi"))
+    const { stream } = await driver.doStream(primaryCall(devinProfile, "ses_b4_perm", "hi"))
     const partsPromise = collectStream(stream)
     await waitFor(() => promptStarted, "b4 prompt started")
 
     // 1. dropPermissionReplies -> lifecycle reject -> must NOT persist granular deny
-    const p1 = capturedEvents!.onReadTextFile!({ sessionId: "b4-1", path: join(cwd, "a.txt") })
-    await waitFor(() => pendingAskIds.length === 1, "fs ask 1")
+    const p1 = capturedEvents!.onPermission!({
+      sessionId: "b4-1",
+      toolCall: { toolCallId: "tc-b4-1", kind: "read", rawInput: { path: "a.txt" } },
+      options: REJECT_MENU,
+    })
+    await waitFor(() => pendingAskIds.length === 1, "perm ask 1")
     driver.dropPermissionReplies()
-    await expect(p1).rejects.toThrow()
+    expect(await p1).toMatchObject({ outcome: "error", reason: "replies-dropped" })
     expect(await kv.list()).toEqual([])
 
     // 2. policy-origin reject -> must NOT persist granular deny
-    const p2 = capturedEvents!.onReadTextFile!({ sessionId: "b4-1", path: join(cwd, "b.txt") })
-    await waitFor(() => pendingAskIds.length === 2, "fs ask 2")
-    driver.hostPermissionReply({ requestID: pendingAskIds[1]!, sessionID: "ses_b4_fs", reply: "reject", origin: "policy" })
-    await expect(p2).rejects.toThrow()
+    const p2 = capturedEvents!.onPermission!({
+      sessionId: "b4-1",
+      toolCall: { toolCallId: "tc-b4-2", kind: "read", rawInput: { path: "b.txt" } },
+      options: REJECT_MENU,
+    })
+    await waitFor(() => pendingAskIds.length === 2, "perm ask 2")
+    driver.hostPermissionReply({ requestID: pendingAskIds[1]!, sessionID: "ses_b4_perm", reply: "reject", origin: "policy" })
+    expect(await p2).toEqual({ outcome: "selected", optionId: "reject-once" })
     expect(await kv.list()).toEqual([])
 
     // 3. plain user reject -> MUST persist granular deny
-    const p3 = capturedEvents!.onReadTextFile!({ sessionId: "b4-1", path: join(cwd, "c.txt") })
-    await waitFor(() => pendingAskIds.length === 3, "fs ask 3")
-    driver.hostPermissionReply({ requestID: pendingAskIds[2]!, sessionID: "ses_b4_fs", reply: "reject" })
-    await expect(p3).rejects.toThrow()
+    const p3 = capturedEvents!.onPermission!({
+      sessionId: "b4-1",
+      toolCall: { toolCallId: "tc-b4-3", kind: "read", rawInput: { path: "c.txt" } },
+      options: REJECT_MENU,
+    })
+    await waitFor(() => pendingAskIds.length === 3, "perm ask 3")
+    driver.hostPermissionReply({ requestID: pendingAskIds[2]!, sessionID: "ses_b4_perm", reply: "reject" })
+    expect(await p3).toEqual({ outcome: "selected", optionId: "reject-once" })
     const afterUserReject = await kv.list()
     expect(afterUserReject).toHaveLength(1)
     expect(afterUserReject[0]?.resource).toBe("c.txt")
 
     // 4. forgetSession -> lifecycle reject -> must NOT persist granular deny
-    const p4 = capturedEvents!.onReadTextFile!({ sessionId: "b4-1", path: join(cwd, "d.txt") })
-    await waitFor(() => pendingAskIds.length === 4, "fs ask 4")
-    const forgetPromise = driver.forgetSession?.("ses_b4_fs")
-    await expect(p4).rejects.toThrow()
+    const p4 = capturedEvents!.onPermission!({
+      sessionId: "b4-1",
+      toolCall: { toolCallId: "tc-b4-4", kind: "read", rawInput: { path: "d.txt" } },
+      options: REJECT_MENU,
+    })
+    await waitFor(() => pendingAskIds.length === 4, "perm ask 4")
+    const forgetPromise = driver.forgetSession?.("ses_b4_perm")
+    expect(await p4).toEqual({ outcome: "cancelled" })
     finishPrompt?.({ stopReason: "cancelled", text: "", thoughts: "" })
     await forgetPromise
     await partsPromise

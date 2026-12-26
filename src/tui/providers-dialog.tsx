@@ -1,7 +1,7 @@
 import type { Plugin } from "@opencode/plugin/tui"
-import { For, Match, Show, Switch, createMemo, onCleanup, onMount } from "solid-js"
+import { For, Match, Show, Switch, onCleanup, onMount } from "solid-js"
 import type { ProviderSummaryView } from "../protocol/provider-rpc"
-import { authStatusLabel, harnessGlyph, ProvidersDetailPane } from "./providers-detail"
+import { authStatusLabel, harnessGlyph, ProvidersDetailPane, providerStatusBadge } from "./providers-detail"
 import {
   createProvidersTuiState,
   formatRelativeChecked,
@@ -51,10 +51,6 @@ export function ProvidersDialog(props: { readonly ctx: Plugin.Context; readonly 
     mounted = false
   })
 
-  const canAdd = createMemo(() => state.canAddHarness())
-  const canApplyUpdate = createMemo(() => state.canApplyUpdateFor(state.selectedProvider()))
-  const canUpdateFromSource = createMemo(() => state.canUpdateFromSourceFor(state.selectedProvider()))
-
   ctx.keymap.layer(() => ({
     mode: "modal",
     priority: 50,
@@ -69,13 +65,8 @@ export function ProvidersDialog(props: { readonly ctx: Plugin.Context; readonly 
       { id: "steward.acp.auth", bind: "a", title: "Sign-in / Auth", run: () => void state.manageAuth() },
       { id: "steward.acp.bin", bind: "b", title: "Edit binary path", run: () => void state.editBinaryPath() },
       { id: "steward.acp.bridge", bind: "i", title: "Subagent access", run: () => void state.cycleBridgeMode() },
-      { id: "steward.acp.variant", bind: "m", title: "Runtime variant", run: () => void state.toggleRuntimeVariant() },
       { id: "steward.acp.env", bind: "v", title: "Environment variables", run: () => void state.manageEnv() },
       { id: "steward.acp.denies", bind: "d", title: "Permission denies", run: () => void state.managePermissionDenies() },
-      { id: "steward.acp.update", bind: "u", title: "Check updates", run: () => void state.checkUpdates() },
-      ...(canApplyUpdate() ? [{ id: "steward.acp.applyUpdate", bind: "shift+u", title: "Apply selected update", run: () => void state.applyUpdate(false) }] : []),
-      ...(canUpdateFromSource() ? [{ id: "steward.acp.fromSource", bind: "f", title: "Update from source", run: () => void state.applyUpdate(true) }] : []),
-      ...(canAdd() ? [{ id: "steward.acp.add", bind: "n", title: "Add harness", run: () => void state.addProvider() }] : []),
       { id: "steward.acp.refresh", bind: "r", title: "Refresh", run: () => void state.refresh() },
       { id: "steward.acp.close", bind: "escape", title: "Close", run: () => ctx.ui.dialog.clear() },
     ],
@@ -130,7 +121,7 @@ export function ProvidersDialog(props: { readonly ctx: Plugin.Context; readonly 
         </Match>
         <Match when={state.providers().length === 0}>
           <text fg={mutedColor()}>
-            No ACP harnesses registered.{state.canAddHarness() ? " Press [n] to add one." : ""}
+            No ACP harnesses registered.
           </text>
         </Match>
         <Match when={state.providers().length > 0}>
@@ -142,7 +133,7 @@ export function ProvidersDialog(props: { readonly ctx: Plugin.Context; readonly 
               title="ACP Harnesses"
               titleColor={baseColor()}
               flexDirection="column"
-              width={isWide() ? 38 : undefined}
+              width={isWide() ? 44 : undefined}
               paddingX={1}
             >
               <For each={state.providers()}>
@@ -162,11 +153,12 @@ export function ProvidersDialog(props: { readonly ctx: Plugin.Context; readonly 
                           <span style={{ fg: mutedColor() }}>
                             {p.version !== null ? `v${p.version}` : "—"}
                           </span>
-                          {p.updateState.status === "available" ? " ↑" : ""}
                         </text>
-                        <text fg={p.enabled ? okColor() : mutedColor()}>
-                          {p.enabled ? "[ON]" : "[OFF]"}
-                        </text>
+                        <box flexShrink={0}>
+                          <text fg={p.enabled ? okColor() : mutedColor()}>
+                            {providerStatusBadge(p)}
+                          </text>
+                        </box>
                       </box>
                       <text fg={dotColor(p)}>
                         {"    ● "}
@@ -176,9 +168,6 @@ export function ProvidersDialog(props: { readonly ctx: Plugin.Context; readonly 
                   )
                 }}
               </For>
-              <Show when={state.canAddHarness()}>
-                <text fg={mutedColor()}>  + Add harness [n]</text>
-              </Show>
             </box>
 
             <Show when={state.selectedProvider()}>
@@ -188,8 +177,6 @@ export function ProvidersDialog(props: { readonly ctx: Plugin.Context; readonly 
                   provider={selected()}
                   pendingAuth={state.pendingAuth()}
                   denies={state.permissionDenies().filter((d) => d.harnessId === selected().harnessId)}
-                  canApplyUpdate={state.canApplyUpdateFor(selected())}
-                  canUpdateFromSource={state.canUpdateFromSourceFor(selected())}
                 />
               )}
             </Show>
@@ -213,11 +200,7 @@ export function ProvidersDialog(props: { readonly ctx: Plugin.Context; readonly 
       </Show>
 
       <text fg={mutedColor()}>
-        ↑/↓ select · e on/off · s scope · a auth · b bin · i bridge · m variant · v env · d denies · u check
-        {canApplyUpdate() ? " · U update" : ""}
-        {canUpdateFromSource() ? " · f src" : ""}
-        {canAdd() ? " · n add" : ""}
-        {" · r refresh · Esc close"}
+        ↑/↓ select · e on/off · s scope · a auth · b bin · i bridge · v env · d denies · r refresh · Esc close
       </text>
     </box>
   )

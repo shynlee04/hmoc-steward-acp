@@ -7,10 +7,9 @@ import { fileURLToPath } from "node:url"
 import { evaluateGovernedArtifactUpgrade } from "../src/core/artifact-upgrade"
 import { readArtifactIdentity, realPathOf } from "../src/cross-os-platform"
 import { prepareProfileEngine } from "../src/engine-launch"
-import { qualificationVerifierFor } from "../src/harnesses/registry"
-import { buildSyntheticTrustedQualification } from "./support/acp-v2-70-peers"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { claudeAcpProfile } from "../src/harness-profile"
+import { claudeAcpBundle } from "../src/harnesses/claude-acp"
 import { classifyOpenCodeHostVersion, verdictOf } from "../src/host-detect-fold.mjs"
 import type { AcpBinaryProvenance } from "../src/launch-resolution"
 import { BINDING_PREFIX, readSessionBindingDocument } from "../src/opencode/provider-adapter"
@@ -723,8 +722,13 @@ describe("ACP-V2-62 T62-B: Cross-OS, newer-version, cellar-upgrade, and client-f
     linuxBox.writeExe(linuxBox.bin, "opencode", '#!/bin/sh\necho "opencode v2.6.6"\n')
     const linuxMiss = linuxBox.runInstaller(["--project", linuxBox.project], {}, { platformOverride: "linux" })
     expect(linuxMiss.code).toBe(2)
-    for (const token of ["agy acp", "AGY_ACP_BIN", "harnesses.antigravity.bin", "copilot login", "COPILOT_ACP_BIN"]) {
+    for (const token of ["agy acp", "AGY_ACP_BIN", "harnesses.antigravity.bin"]) {
       expect(linuxMiss.err).toContain(token)
+    }
+    const linuxCheck = linuxBox.runInstaller(["--check", "--force", "--project", linuxBox.project], {}, { platformOverride: "linux" })
+    expect(linuxCheck.code).toBe(0)
+    for (const token of ["copilot login", "COPILOT_ACP_BIN"]) {
+      expect(linuxCheck.err).toContain(token)
     }
   }, INSTALLER_TIMEOUT_MS)
 
@@ -902,13 +906,9 @@ describe("ACP-V2-62 T62-B: Cross-OS, newer-version, cellar-upgrade, and client-f
     await dCap.close()
   })
 
-  test("Check 4: production claude-acp withdraws client-fs while 6-OS symlink/junction matrix requires exact trusted QualificationReceipt and fails closed on spoofs", () => {
+  test("Check 4: 6-OS symlink/junction matrix resolves canonical executable paths while advertising fs:false with zero client-FS coverage", () => {
     const dir = realPathOf(mkdtempSync(join(tmpdir(), "t62b-client-fs-")))
     trackedDirs.push(dir)
-    const handlers = {
-      onReadTextFile: async () => ({ content: "ok" }),
-      onWriteTextFile: async () => ({}),
-    }
     const pkgRoot = join(dir, "opt", "homebrew", "Cellar", "claude-agent-acp", "0.118.2-beta.1", "libexec", "lib", "node_modules", "@agentclientprotocol", "claude-agent-acp")
     const realBin = join(pkgRoot, "dist", "index.js")
     mkdirSync(dirname(realBin), { recursive: true })
@@ -919,60 +919,14 @@ describe("ACP-V2-62 T62-B: Cross-OS, newer-version, cellar-upgrade, and client-f
     mkdirSync(dirname(brewLink), { recursive: true })
     symlinkSync(realBin, brewLink)
 
-    expect(qualificationVerifierFor(claudeAcpProfile.id)?.receiptCount).toBe(0)
-    expect(
-      prepareProfileEngine(claudeAcpProfile, brewLink)({
-        cwd: dir,
-        events: handlers,
-        hostPermissionAssertAvailable: true,
-        qualificationVerifier: qualificationVerifierFor(claudeAcpProfile.id),
-      }).clientCapabilities.fs,
-    ).toEqual({ readTextFile: false, writeTextFile: false })
-
-    const synthProfile = {
-      ...claudeAcpProfile,
-      id: "synthetic-fs",
-      provider: "synthetic-fs",
-      launch: { ...claudeAcpProfile.launch, defaultCommand: "claude-agent-acp", acpVersion: "0.118.1", acpPackage: "@agentclientprotocol/claude-agent-acp", argv: (bin: string) => [bin] },
-    }
-    const realResolved = realPathOf(realBin)
-    const linkIdentity = readArtifactIdentity(brewLink)
-    const trusted = buildSyntheticTrustedQualification({
-      harnessId: synthProfile.id,
-      dialectId: synthProfile.dialect.id,
-      version: "0.118.2-beta.1",
-      executableSha256: linkIdentity.sha256,
-      resolvedBin: realResolved,
-      argv: [realResolved],
+    expect(claudeAcpBundle.qualification).toEqual([])
+    const brewPrep = prepareProfileEngine(claudeAcpProfile, brewLink)({
       cwd: dir,
-      effectiveMode: "default",
-      rules: [],
-      actions: [["read", "deny"], ["edit", "deny"]],
+      events: {},
     })
-    expect(
-      prepareProfileEngine(synthProfile, brewLink)({
-        cwd: dir,
-        events: handlers,
-        hostPermissionAssertAvailable: true,
-        qualificationVerifier: trusted.verifier,
-        qualificationRoute: trusted.routeContext,
-      }).clientCapabilities.fs,
-    ).toEqual({ readTextFile: true, writeTextFile: true })
-
-    // Drifting symlink target invalidates executableSha256 + launchDigest
-    const driftedBin = join(dir, "other.js")
-    writeFileSync(driftedBin, "#!/bin/sh\nexit 1\n", { mode: 0o755 })
-    unlinkSync(brewLink)
-    symlinkSync(driftedBin, brewLink)
-    expect(
-      prepareProfileEngine(synthProfile, brewLink)({
-        cwd: dir,
-        events: handlers,
-        hostPermissionAssertAvailable: true,
-        qualificationVerifier: trusted.verifier,
-        qualificationRoute: trusted.routeContext,
-      }).clientCapabilities.fs,
-    ).toEqual({ readTextFile: false, writeTextFile: false })
+    expect(brewPrep.clientCapabilities.fs).toEqual({ readTextFile: false, writeTextFile: false })
+    expect(brewPrep.foreignCoverage.channels).toEqual([])
+    expect(brewPrep.acpBinaryProvenance.path).toBe(realPathOf(realBin))
 
     for (const row of SIX_OS_SYMLINK_CLIENT_FS_MATRIX) {
       const io = makeVirtualFsIo({
@@ -991,42 +945,13 @@ describe("ACP-V2-62 T62-B: Cross-OS, newer-version, cellar-upgrade, and client-f
         PATH: dirname(row.link),
       }
       const target = { platform: row.platform, arch: row.arch, io, env: rowEnv }
-      const rowId = readArtifactIdentity(row.link, [], io)
-      const rowProfile = {
-        ...claudeAcpProfile,
-        id: row.profile.id === "claude-acp" ? "synthetic-fs" : row.profile.id,
-        provider: row.profile.id === "claude-acp" ? "synthetic-fs" : row.profile.id,
-        launch: {
-          ...claudeAcpProfile.launch,
-          defaultCommand: row.profile.launch.defaultCommand ?? "cli",
-          acpVersion: row.profile.launch.acpVersion,
-          acpPackage: row.profile.launch.acpPackage,
-          argv: (bin: string) => [bin],
-        },
-      }
-      const rowTrusted = buildSyntheticTrustedQualification({
-        harnessId: rowProfile.id,
-        dialectId: rowProfile.dialect.id,
-        version: row.version,
-        executableSha256: rowId.sha256,
-        resolvedBin: row.real,
-        argv: [row.real],
+      const prep = prepareProfileEngine(row.profile, row.link, rowEnv)({
         cwd: row.platform === "win32" ? "C:\\repo" : "/repo",
-        platform: row.platform,
-        arch: row.arch,
-        effectiveMode: "default",
-        rules: [],
-        actions: [["read", "deny"], ["edit", "deny"]],
-      })
-      const prep = prepareProfileEngine(rowProfile, row.link, rowEnv)({
-        cwd: row.platform === "win32" ? "C:\\repo" : "/repo",
-        events: handlers,
-        hostPermissionAssertAvailable: true,
-        qualificationVerifier: rowTrusted.verifier,
-        qualificationRoute: rowTrusted.routeContext,
+        events: {},
         osTarget: target,
       })
-      expect(prep.clientCapabilities.fs, row.label).toEqual({ readTextFile: true, writeTextFile: true })
+      expect(prep.clientCapabilities.fs, row.label).toEqual({ readTextFile: false, writeTextFile: false })
+      expect(prep.foreignCoverage.channels, row.label).toEqual([])
       expect(prep.acpBinaryProvenance.path, row.label).toBe(row.real)
     }
 

@@ -186,13 +186,13 @@ afterEach(async () => {
 })
 
 describe("ACP-V2-61 hardening: auth/variant, redaction, Markdown sanitization, unwind, version/host posture, and skill/arg edge cases", () => {
-  test("zero-setup catalog-evidence signed-in, signed-out null account label, disabled nextSafeCommand, and non-default runtimeVariant argv", async () => {
+  test("zero-setup catalog-evidence signed-in, signed-out null account label, disabled nextSafeCommand, and Copilot CLI argv when retired runtimeVariant is configured", async () => {
     const root = makeTempDir("acp-v2-61-catalog-auth-")
     const fakeBin = join(root, "fake-bin")
     mkdirSync(fakeBin, { recursive: true })
     const { projectDir } = isolateEnv(root, fakeBin)
 
-    for (const binName of ["devin", "agy", "claude-agent-acp", "cursor-agent", "copilot", "copilot-language-server"]) {
+    for (const binName of ["devin", "agy", "claude-agent-acp", "cursor-agent", "copilot"]) {
       const binPath = join(fakeBin, binName)
       writeFileSync(binPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 })
       chmodSync(binPath, 0o755)
@@ -308,7 +308,7 @@ describe("ACP-V2-61 hardening: auth/variant, redaction, Markdown sanitization, u
     expect(findHarnessEntry(report, "github-copilot")).toMatchObject({
       enabled: true,
       authStatus: "signed-in",
-      nextSafeCommand: "copilot-language-server --acp",
+      nextSafeCommand: "copilot --acp",
     })
   })
 

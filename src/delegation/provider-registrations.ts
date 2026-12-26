@@ -8,6 +8,7 @@ export interface RegisteredHarness {
 
 export interface ProviderRegistrations {
   add(registration: HarnessRegistration, cell: ProviderDispatchCell): void
+  remove(harnessId: string): void
   byHarness(harnessId: string): RegisteredHarness | undefined
   byProvider(providerID: string | undefined): RegisteredHarness | undefined
   entries(): IterableIterator<[string, RegisteredHarness]>
@@ -18,6 +19,9 @@ export const createProviderRegistrations = (): ProviderRegistrations => {
   return {
     add: (registration, cell) => {
       records.set(registration.harness, { registration, cell })
+    },
+    remove: (harnessId) => {
+      records.delete(harnessId)
     },
     byHarness: (harnessId) => records.get(harnessId),
     byProvider: (providerID) => providerID === undefined

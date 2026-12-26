@@ -22,5 +22,5 @@ export const HARNESS_MANAGED_ARTIFACTS: Readonly<Record<string, HarnessManagedAr
 export const HARNESS_UI_DESCRIPTORS: Readonly<Record<string, HarnessUiDescriptor>>
 export const HARNESS_DIAGNOSTIC_LABELS: Readonly<Record<string, string>>
 export const HARNESS_PROVIDER_IDS: Readonly<Record<string, string>>
+export const HARNESS_DEFAULT_TIERS: Readonly<Record<string, "tier-1" | "compatibility">>
 export const BINDING_COMPATIBILITY: BindingCompatibility
-export const ENFORCEMENT_REVISION_DIGEST: string

@@ -226,7 +226,7 @@ export interface HostProviderRow {
 interface ProviderEditor {
   readonly get: (id: string) => { readonly provider: Record<string, unknown>; readonly models: Map<string, Record<string, unknown>> } | undefined
   readonly add: (input: unknown) => void
-  readonly update: (input: unknown) => void
+  readonly update: (input: unknown, mutate?: (provider: Record<string, unknown>) => void) => void
   readonly models: { readonly set: (providerID: string, rows: unknown) => void }
 }
 
@@ -523,13 +523,15 @@ const commandEditor = (state: HostDoubleState, added?: Set<string>): CommandEdit
   },
 })
 
-const agentEditor = (state: HostDoubleState): AgentEditor => ({
+const agentEditor = (state: HostDoubleState, added?: Set<string>): AgentEditor => ({
   get: (id) => state.agents.get(id),
   update: (id, mutate) => {
     if (!isCallable(mutate)) throw new Error("host-double agent editor update needs a mutator")
+    const existed = state.agents.has(id)
     const agent = state.agents.get(id) ?? { id, name: id, mode: "primary", hidden: false }
     Reflect.apply(mutate, agent, [agent])
     state.agents.set(id, agent)
+    if (!existed) added?.add(id)
   },
 })
 
@@ -572,7 +574,15 @@ const providerEditor = (candidate: Map<string, HostProviderRow>): ProviderEditor
     if (row === undefined) throw new Error("invalid provider row for add")
     candidate.set(row[0], row[1])
   },
-  update: (input) => {
+  update: (input, mutate) => {
+    if (typeof input === "string" && typeof mutate === "function") {
+      const existing = candidate.get(input)
+      if (existing === undefined) throw new Error(`unknown provider for update: ${input}`)
+      const nextProvider: Record<string, unknown> = { ...existing.provider }
+      mutate(nextProvider)
+      candidate.set(input, { provider: nextProvider, models: existing.models })
+      return
+    }
     const row = providerRowFrom(input)
     if (row === undefined) throw new Error("invalid provider row for update")
     candidate.set(row[0], row[1])
@@ -774,8 +784,13 @@ const providerDomain = (state: HostDoubleState) => ({
 const agentDomain = (state: HostDoubleState, spec: PluginHostSpec) => ({
   transform: async (fn: unknown) => {
     if (!isCallable(fn)) throw new Error("host-double agent.transform needs an editor callback")
-    Reflect.apply(fn, undefined, [agentEditor(state)])
-    return registration
+    const added = new Set<string>()
+    Reflect.apply(fn, undefined, [agentEditor(state, added)])
+    return {
+      dispose: async () => {
+        for (const id of added) state.agents.delete(id)
+      },
+    }
   },
   get: async (input: unknown) => (spec.agentGet === undefined ? { data: undefined } : spec.agentGet(decodeAgentGetInput(input))),
   list: async () => ({ data: [] }),
@@ -790,7 +805,13 @@ const aisdkDomain = (state: HostDoubleState) => ({
     const event: { language?: NativeDelegationDriver } = {}
     Reflect.apply(fn, undefined, [event])
     if (event.language !== undefined) state.languages.set(providerID, event.language)
-    return registration
+    return {
+      dispose: async () => {
+        if (event.language !== undefined && state.languages.get(providerID) === event.language) {
+          state.languages.delete(providerID)
+        }
+      },
+    }
   },
 })
 

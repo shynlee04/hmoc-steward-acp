@@ -33,7 +33,7 @@ import {
   resolveCrossOsEnv,
   SUPPORTED_TARGETS,
 } from "../src/cross-os-platform"
-import { prepareProfileEngine, spawnProfileEngine, type EngineFsTakeoverEvidence } from "../src/engine-launch"
+import { prepareProfileEngine, spawnProfileEngine } from "../src/engine-launch"
 import * as harnessAntigravity from "../src/harness-antigravity"
 import {
   antigravityManagedRoot,
@@ -2663,42 +2663,22 @@ describe("MH-02 antigravity harness", () => {
 describe("Antigravity cold attach and pre-action coverage", () => {
   const PINNED_PAR_SHA256 = "1251927db3e21f3d693fd042d6890d82f65eb00587e97f1f3d8f0d798e7f0954"
 
-  test("prepared fake launch advertises no fs/terminal coverage, even with a claim stamped for the managed PAR", () => {
+  test("prepared fake launch advertises no fs/terminal coverage", () => {
     const row = antigravityPlatform("darwin", "arm64")
     if (row?.members === undefined) throw new Error("expected the darwin-arm64 managed PAR row")
     const parMember = row.members.find((member) => member.name === "agy_acp_server.par")
     expect(parMember?.sha256).toBe(PINNED_PAR_SHA256)
-    const parPath = join(antigravityManagedRoot(process.env, "darwin", undefined, "arm64"), "agy_acp_server.par")
     const events = {
       onPermission: async () => ({ outcome: "cancelled" }),
-      onReadTextFile: async () => { throw new Error("unexpected read during launch preparation") },
-      onWriteTextFile: async () => { throw new Error("unexpected write during launch preparation") },
     }
     const prepare = prepareProfileEngine(antigravityProfile, FAKE_BIN, process.env)
 
-    const unevidenced = prepare({ cwd: tempDir(), events, hostPermissionAssertAvailable: true })
+    const unevidenced = prepare({ cwd: tempDir(), events })
     expect(unevidenced.acpBinaryProvenance.path).toBe(realpathSync(FAKE_BIN))
     expect(unevidenced.acpBinaryProvenance.version).toBeNull()
     expect(unevidenced.clientCapabilities).toEqual({ fs: { readTextFile: false, writeTextFile: false } })
     expect(unevidenced.foreignCoverage.channels).toEqual([])
     expect(unevidenced.foreignCoverage.notes.join(" ")).toContain("fs:false terminal:false")
-
-    const claimed: EngineFsTakeoverEvidence = {
-      harness: "antigravity",
-      acpBinary: {
-        path: parPath,
-        version: "1.4.3",
-        identity: { path: parPath, realpath: parPath, sha256: PINNED_PAR_SHA256, dependencies: [] },
-      },
-      readTextFile: true,
-      writeTextFile: true,
-      evidence: "claimed client fs takeover for the exact selected PAR",
-    }
-    const forged = prepare({ cwd: tempDir(), events, hostPermissionAssertAvailable: true, fsTakeoverEvidence: claimed })
-    expect(forged.acpBinaryProvenance.version).toBeNull()
-    expect(forged.clientCapabilities).toEqual({ fs: { readTextFile: false, writeTextFile: false } })
-    expect(forged.foreignCoverage.channels).toEqual([])
-    expect(forged.foreignCoverage.notes.join(" ")).toContain("fs:false terminal:false")
   })
 
   test("a restricted read role refuses before any ACP initialize or session traffic on the unqualified artifact", async () => {
@@ -2722,7 +2702,6 @@ describe("Antigravity cold attach and pre-action coverage", () => {
         return spawn(input)
       },
       prepareEngine: prepareProfileEngine(antigravityProfile, FAKE_BIN, env),
-      assertPermission: async () => { throw new Error("unexpected permission assertion before admission") },
       roleScope: async (): Promise<NativeRoleScope> => ({
         kind: "resolved",
         agent: "explore",
@@ -2763,7 +2742,6 @@ describe("Antigravity cold attach and pre-action coverage", () => {
         storage: store,
         spawnEngine: spawnProfileEngine(antigravityProfile, FAKE_BIN, env),
         prepareEngine: prepareProfileEngine(antigravityProfile, FAKE_BIN, env),
-        assertPermission: async () => { throw new Error("text-only fixture requested permission") },
       })
       drivers.push(driver)
       return driver
@@ -5940,8 +5918,6 @@ describe("M2 remediation: root pending-switch guard, Hydrogen startup edge, post
       "plan",
       "subagent",
       "permission",
-      "fs-read",
-      "fs-write",
     ] as const
 
     for (const blocker of blockers) {
@@ -5955,7 +5931,6 @@ describe("M2 remediation: root pending-switch guard, Hydrogen startup edge, post
         profile: antigravityProfile,
         cwd: dir,
         storage: store,
-        assertPermission: async () => {},
         permissionBridge: {
           ask: async (q) => ({ kind: "decided", id: q.id, effect: "allow", source: "user" }),
         },
@@ -6011,10 +5986,6 @@ describe("M2 remediation: root pending-switch guard, Hydrogen startup edge, post
                   toolCall: { toolCallId: "perm-1", title: "Run cmd", kind: "execute", rawInput: { command: "echo ok" } },
                   options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
                 })
-              } else if (blocker === "fs-read") {
-                await input.events.onReadTextFile?.({ sessionId: req.sessionId, path: join(dir, "sample.txt") })
-              } else if (blocker === "fs-write") {
-                await input.events.onWriteTextFile?.({ sessionId: req.sessionId, path: join(dir, "out.txt"), content: "written" })
               }
               throw new AcpError(-32603, "MODEL_QUOTA_EXHAUSTED", undefined, "session/prompt", antigravityDialect)
             },
@@ -6045,7 +6016,6 @@ describe("M2 remediation: root pending-switch guard, Hydrogen startup edge, post
       let currentModel = "gemini-4-neon"
       let attempt = 0
       let latePermResult: unknown
-      let lateReadErr: unknown
       let capturedEvents: AcpEvents | undefined
       let enterSetConfig = () => {}
       const inFailoverWrite = new Promise<void>((resolve) => { enterSetConfig = resolve })
@@ -6057,7 +6027,6 @@ describe("M2 remediation: root pending-switch guard, Hydrogen startup edge, post
         profile: antigravityProfile,
         cwd: dir,
         storage: store,
-        assertPermission: async () => {},
         permissionBridge: {
           ask: async (q) => ({ kind: "decided", id: q.id, effect: "allow", source: "user" }),
         },
@@ -6111,18 +6080,12 @@ describe("M2 remediation: root pending-switch guard, Hydrogen startup edge, post
         toolCall: { toolCallId: "late-perm", title: "Late", kind: "execute", rawInput: { command: "echo late" } },
         options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
       })
-      try {
-        await capturedEvents?.onReadTextFile?.({ sessionId: "f-late-race", path: join(dir, "a.txt") })
-      } catch (err) {
-        lateReadErr = err
-      }
 
       releaseSetConfig()
       const parts = await done
       expect(parts.at(-1)?.type).toBe("finish")
       expect(attempt).toBe(2)
       expect(latePermResult).toEqual({ outcome: "cancelled" })
-      expect(lateReadErr).toBeDefined()
       const textOut = parts.flatMap((p) => (p.type === "text-delta" ? [p.delta] : [])).join("")
       expect(textOut).toContain("attempt2-ok")
       expect(textOut).not.toContain("stale-attempt1-chunk")
@@ -6501,7 +6464,6 @@ describe("M2 remediation: root pending-switch guard, Hydrogen startup edge, post
       profile: antigravityProfile,
       cwd: dir,
       storage: store,
-      assertPermission: async () => {},
       permissionBridge: {
         ask: async (q) => ({ kind: "decided", id: q.id, effect: "allow", source: "user" }),
       },

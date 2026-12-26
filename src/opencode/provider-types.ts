@@ -4,7 +4,6 @@ import type { CrossOsEnv } from "../cross-os-platform"
 import type { CreationAppliedChannel } from "../continuation-provenance"
 import type { DetachedSubagentWatcherFactory } from "../core/detached-subagent-watcher"
 import type { SessionEventAdapter } from "../core/harness-bundle"
-import type { BundleQualificationVerifier, RouteQualificationEnv, RouteQualificationInput } from "../core/qualification-receipt"
 import type { HarnessSession, ObservedSessionClient } from "../core/harness-session"
 import type {
   ForeignObservedChildBindingDocument,
@@ -20,7 +19,6 @@ import type { GranularDenyStore } from "./granular-deny-kv"
 import type { AuthStateDocument } from "./harness-auth-state"
 import type { NativeAskResult } from "./host-permission"
 import type { NativeCheckpoint } from "./native-checkpoint"
-import type { NativeFsAssertInput } from "./native-fs"
 import type { ForeignSubagentRecord, NativeForeignChildrenPort } from "./native-subagent-children"
 import type {
   NativeScopePolicy,
@@ -34,7 +32,7 @@ import type {
 import type { NativeSelectionReceipt } from "./selection-provenance"
 import type { WorkspaceGuard } from "./workspace-guard"
 import type { HostFormBridge } from "./form-bridge"
-import type { EngineFsTakeoverEvidence, EngineLaunchInput, PreparedEngineLaunch } from "../engine-launch"
+import type { EngineLaunchInput, PreparedEngineLaunch } from "../engine-launch"
 import type { HarnessEngine, SpawnEngine } from "../engine-port"
 import type { HarnessProfile } from "../harness-profile"
 import type { LaunchOutcome } from "../launch-resolution"
@@ -173,10 +171,6 @@ export type NativeSpawnEngine = (input: Parameters<SpawnEngine>[0] & {
 
 export type NativePrepareEngine = (input: Parameters<SpawnEngine>[0] & {
   readonly launch?: NativeCreationLaunch
-  readonly hostPermissionAssertAvailable?: boolean
-  readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence
-  readonly qualificationVerifier?: BundleQualificationVerifier
-  readonly qualificationRoute?: RouteQualificationInput
 }) => PreparedEngineLaunch
 
 export type CanonicalSessionClientCapabilities = Pick<Acp, "clientCapabilities" | "initialized"> & {
@@ -268,6 +262,59 @@ export interface OpenCodeSubagentPort {
   ) => Promise<OpenCodeSubagentCancelResult>
 }
 
+export interface HostToolMetadata {
+  readonly id: string
+  readonly codemode?: boolean
+  readonly namespace?: string
+}
+
+export interface BridgedHostToolDefinition {
+  readonly name: string
+  readonly description?: string
+  readonly inputSchema: Readonly<Record<string, unknown>>
+  readonly _meta?: Readonly<Record<string, unknown>>
+}
+
+export type ParkedCloseReason = "cancelled" | "steered" | "compacted" | "closed" | "tainted"
+
+export interface ParkedHostToolCallRequest {
+  readonly callId: string
+  readonly toolName: string
+  readonly arguments: unknown
+  readonly serializedInput: string
+  readonly resolveHttpResponse: (result: { readonly text: string; readonly isError: boolean }) => void
+  readonly closeHttpResponse: (reason: ParkedCloseReason) => void
+}
+
+export type HostMcpServersRead =
+  | { readonly kind: "known"; readonly servers: readonly string[] }
+  | { readonly kind: "unreadable" }
+  | { readonly kind: "unsupported" }
+
+export type BridgeHttpCallOutcome = "pending" | "ok" | "error"
+
+export interface BridgeHttpCallRecord {
+  readonly callId: string
+  readonly toolName: string
+  readonly argsKey: string
+  outcome: BridgeHttpCallOutcome
+  consumed: boolean
+}
+
+export interface ParkedHostToolBridgeHooks {
+  readonly listTools: () => readonly BridgedHostToolDefinition[]
+  readonly onToolCall: (request: ParkedHostToolCallRequest) => void | Promise<void>
+  readonly onClientDisconnect?: (info: { readonly callId: string; readonly toolName: string }) => void
+  readonly onHttpListToolsObserved?: () => void
+}
+
+export interface ParkedFlightTimingOptions {
+  readonly batchWindowMs?: number
+  readonly warnAfterMs?: number
+  readonly now?: () => number
+  readonly schedule?: (fn: () => void, ms: number) => () => void
+}
+
 export interface SessionMcpBridge {
   readonly url: string
   readonly port: number
@@ -276,6 +323,8 @@ export interface SessionMcpBridge {
   // ADR-021: abort only in-flight HTTP JSON-RPC handlers pre-response without
   // closing the loopback listener or interrupting already-launched async children.
   readonly cancelInFlight?: (reason?: Error) => void
+  readonly setParkedTools?: (tools: readonly BridgedHostToolDefinition[]) => void
+  readonly listParkedToolNames?: () => readonly string[]
   readonly close: () => Promise<void>
 }
 
@@ -334,21 +383,24 @@ export interface NativeDelegationDriverOptions {
   // Resolve artifact identity and enforcement coverage before spawning.
   readonly prepareEngine?: NativePrepareEngine
   readonly openSession?: OpenHarnessSession
-  readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence | (() => EngineFsTakeoverEvidence | undefined)
-  readonly qualificationVerifier?: BundleQualificationVerifier
-  readonly qualificationEnv?: RouteQualificationEnv
   // Only a matching serving artifact and unrestricted intent can skip the mode assertion.
   readonly harnessPolicyEvidence?: HarnessOwnedPolicyEvidence
-  readonly assertPermission?: (input: NativeFsAssertInput) => Promise<void>
   readonly workspaceGuard?: WorkspaceGuard
   readonly permissionBridge?: NativePermissionBridge
   readonly granularDenyStore?: GranularDenyStore
   readonly listHostMcpServers?: () => Promise<readonly string[] | undefined>
+  readonly listHostTools?: () => Promise<readonly HostToolMetadata[] | undefined>
   readonly formBridge?: HostFormBridge
   readonly bridgeJournal?: (entry: Record<string, unknown>) => void
   readonly onSelection?: (receipt: NativeSelectionReceipt) => void
   readonly bridge?: boolean | "same-provider" | "same-provider-auto"
+  readonly isEnabled?: () => boolean
   readonly subagentPort?: OpenCodeSubagentPort
+  readonly parkedHostTools?: (input: {
+    readonly childSessionID: string
+    readonly call?: import("@ai-sdk/provider").LanguageModelV3CallOptions
+  }) => readonly BridgedHostToolDefinition[] | Promise<readonly BridgedHostToolDefinition[]>
+  readonly parkedFlightTiming?: ParkedFlightTimingOptions
   readonly detachedChildWatcher?: DetachedSubagentWatcherFactory
   readonly sessionEventAdapter?: SessionEventAdapter
   readonly detachedChildPollMs?: number
@@ -446,6 +498,7 @@ export interface NativeDelegationDriver extends LanguageModelV3 {
   noteChildTerminal?(childSessionID: string): void
   isIdle(): boolean
   hasRetirementHold?(): boolean
+  hasActiveParkedFlight?(childSessionID: string): boolean
   retire(): Promise<void>
   dropPermissionReplies(): void
   cancelWork?(): Promise<void>

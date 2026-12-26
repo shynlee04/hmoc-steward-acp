@@ -30,11 +30,7 @@ export const harnessUiDescriptor = (harnessId: string): HarnessUiDescriptor =>
     authMethodOptions: FALLBACK_AUTH_OPTIONS,
     signInMethodTitle: "Vendor CLI session",
     signInGuidance: DEFAULT_SIGN_IN_GUIDANCE,
-    showFromSourceOption: false,
   }
-
-export const supportsFromSourceUi = (harnessId: string): boolean =>
-  harnessUiDescriptor(harnessId).showFromSourceOption
 
 export const authKindForHarness = (harnessId: string, pluginSignIn: boolean): ProviderAuthKind =>
   !pluginSignIn ? "external" : (HARNESS_UI_DESCRIPTOR_BY_ID.get(harnessId)?.defaultAuthKind ?? "oauth-browser")

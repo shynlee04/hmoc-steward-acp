@@ -13,16 +13,12 @@ import {
   REGISTERED_PROFILE_BY_ID,
   REGISTERED_PROFILES,
   RUNTIME_PROFILES,
-  defaultRuntimeVariantFor,
-  isProprietaryClosedCli,
-  supportsOpenSourceUpdate,
   type HarnessProfile,
 } from "../src/harness-profile"
 import {
   authKindForHarness,
   harnessUiDescriptor,
   signInMethodTitleFor,
-  supportsFromSourceUi,
 } from "../src/harness-ui-descriptors"
 import * as registry from "../src/harnesses/registry"
 import { HARNESS_ACP_RESOLUTION, RUNTIME_HARNESS_IDS } from "../src/host-detect-fold.mjs"
@@ -315,8 +311,6 @@ interface SharedDecisionSnapshot {
   readonly adapterIds: readonly string[]
   readonly openerAvailable: (id: string) => boolean
   readonly uiDescriptorFor: (id: string) => { readonly harnessId: string; readonly glyph: string }
-  readonly supportsFromSource: (id: string) => boolean
-  readonly supportsOpenSource: (id: string) => boolean
   readonly foldRuntimeIds: readonly string[]
   readonly foldResolutionKeys: readonly string[]
   readonly diagnosticHarnessLabel: (id: string) => string | null
@@ -339,9 +333,6 @@ const sharedDecisionParityViolations = (snapshot: SharedDecisionSnapshot): strin
     if (!snapshot.openerAvailable(id)) issues.push(`missing-opener:${id}`)
     const ui = snapshot.uiDescriptorFor(id)
     if (ui.harnessId !== id || ui.glyph === "▸") issues.push(`missing-ui-descriptor:${id}`)
-    if (snapshot.supportsFromSource(id) !== snapshot.supportsOpenSource(id)) {
-      issues.push(`from-source-parity:${id}`)
-    }
     const label = snapshot.diagnosticHarnessLabel(id)
     if (label === null || label === "Multiple / Host Contract" || !label.includes(`(${id})`)) {
       issues.push(`diagnostic-label:${id}`)
@@ -543,9 +534,7 @@ describe("locality-boundaries Check 2: typed adapter entry, prototype-safe looku
       expect(descriptor.glyph).toBe("▸")
       expect(descriptor.defaultAuthKind).toBe("external")
       expect(descriptor.defaultAuthMethod).toBe("external")
-      expect(descriptor.showFromSourceOption).toBe(false)
       expect(descriptor.signInMethodTitle).toBe("Vendor CLI session")
-      expect(supportsFromSourceUi(key)).toBe(false)
       expect(authKindForHarness(key, true)).toBe("oauth-browser")
       expect(authKindForHarness(key, false)).toBe("external")
       expect(signInMethodTitleFor({ harnessId: key, authKind: "oauth-browser" })).toBe("Vendor CLI OAuth")
@@ -619,10 +608,6 @@ describe("locality-boundaries Check 2: typed adapter entry, prototype-safe looku
       const supplyChain = profile.supplyChain
       expect(supplyChain).toBeDefined()
       assertKeysMatchOmissions(supplyChain!, SUPPLY_CHAIN_KEYS, omittedSupply)
-
-      expect(isProprietaryClosedCli(id)).toBe(supplyChain!.proprietaryClosedCli ?? false)
-      expect(supportsOpenSourceUpdate(id)).toBe(supplyChain!.supportsOpenSourceUpdate ?? false)
-      expect(defaultRuntimeVariantFor(id)).toBe(supplyChain!.defaultRuntimeVariant)
     }
 
     expect(Object.hasOwn(REGISTERED_PROFILE_BY_ID.cursor, "thinkingFacet")).toBe(false)
@@ -742,8 +727,6 @@ describe("locality-boundaries Check 2: typed adapter entry, prototype-safe looku
         registry.canonicalSessionOpenerFor(id, unusedPrepare) !== undefined &&
         plugin.canonicalSessionOpenerFor(id, unusedPrepare) !== undefined,
       uiDescriptorFor: (id) => harnessUiDescriptor(id),
-      supportsFromSource: (id) => supportsFromSourceUi(id),
-      supportsOpenSource: (id) => supportsOpenSourceUpdate(id),
       foldRuntimeIds: RUNTIME_HARNESS_IDS,
       foldResolutionKeys: Object.keys(HARNESS_ACP_RESOLUTION),
       diagnosticHarnessLabel: (id) => {
@@ -765,8 +748,6 @@ describe("locality-boundaries Check 2: typed adapter entry, prototype-safe looku
         openerAvailable: (id) => id !== sampleId && liveSnapshot.openerAvailable(id),
         uiDescriptorFor: (id) =>
           id === sampleId ? { harnessId: id, glyph: "▸" } : liveSnapshot.uiDescriptorFor(id),
-        supportsFromSource: (id) =>
-          id === sampleId ? !liveSnapshot.supportsOpenSource(id) : liveSnapshot.supportsFromSource(id),
         foldRuntimeIds: liveSnapshot.foldRuntimeIds.slice(1),
         foldResolutionKeys: liveSnapshot.foldResolutionKeys.filter((k) => k !== sampleId),
         diagnosticHarnessLabel: (id) =>
@@ -778,7 +759,6 @@ describe("locality-boundaries Check 2: typed adapter entry, prototype-safe looku
       "fold-resolution-keys-mismatch",
       `missing-opener:${sampleId}`,
       `missing-ui-descriptor:${sampleId}`,
-      `from-source-parity:${sampleId}`,
       `diagnostic-label:${sampleId}`,
     ])
   })
@@ -801,6 +781,7 @@ describe("locality-boundaries Check 3: four-neutral-tree zero-vendor-leak & ADR-
 
     const leakTargets = [
       ...neutralFiles,
+      "src/cross-os-extract-seal.mjs",
       "src/harnesses/bundles.ts",
       "src/harness-ui-descriptors.ts",
       "src/host-detect-fold.mjs",

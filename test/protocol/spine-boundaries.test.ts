@@ -11,11 +11,6 @@ const REQUIRED_MODULES = [
   "src/protocol/v1-translator.ts",
   "src/core/harness-contract.ts",
 ] as const
-const PREVIEW_MODULES = [
-  "src/protocol/negotiate.ts",
-  "src/protocol/v2-transport.ts",
-] as const
-const IS_PRIVATE_CHECKOUT = existsSync(join(ROOT, ".publicignore"))
 
 const V1_WIRE_MODULES = [
   "../acp",
@@ -29,17 +24,14 @@ const V1_WIRE_MODULES = [
   "../wire-dialect",
   "../wire-dialect-core",
 ] as const
-const V2_SDK = "@agentclientprotocol/sdk/experimental/v2"
 const PLAIN_RECORD_FILE = "src/protocol/plain-record.ts"
 const PROVIDER_RPC_FILE = "src/protocol/provider-rpc.ts"
 const PROVIDER_UI_FORMAT_FILE = "src/protocol/provider-ui-format.ts"
 const PROVIDER_RPC_EXTERNAL_SPECS: readonly string[] = ["@opencode/plugin/rpc", "@standard-schema/spec"]
 
 const allowedExternalSpecsFor = (rel: string): readonly string[] => {
-  if (rel === PLAIN_RECORD_FILE) return []
   if (rel === PROVIDER_RPC_FILE) return PROVIDER_RPC_EXTERNAL_SPECS
-  if (rel === PROVIDER_UI_FORMAT_FILE) return []
-  return [V2_SDK]
+  return []
 }
 
 const protocolEdgeViolations = (rel: string, specs: readonly string[]): string[] => {
@@ -97,21 +89,11 @@ const protocolFiles = (): string[] =>
 
 describe("Phase 2 spine — module size and transport entrypoint", () => {
   test("every Phase 2 module stays under the 500-LOC cap", () => {
-    const activeModules = IS_PRIVATE_CHECKOUT
-      ? [...REQUIRED_MODULES, ...PREVIEW_MODULES]
-      : [...REQUIRED_MODULES]
-    for (const rel of activeModules) {
+    for (const rel of REQUIRED_MODULES) {
       expect(existsSync(join(ROOT, rel))).toBe(true)
       const lineCount = (readFileSync(join(ROOT, rel), "utf8").match(/\n/g) ?? []).length
       expect(lineCount).toBeLessThan(500)
     }
-  })
-
-  test.skipIf(!IS_PRIVATE_CHECKOUT)("the v2 transport imports only the experimental v2 SDK entrypoint", () => {
-    const specs = specsIn("src/protocol/v2-transport.ts")
-    expect(specs).toContain(V2_SDK)
-    expect([...new Set(specs.filter((spec) => spec.startsWith("@agentclientprotocol/sdk")))]).toEqual([V2_SDK])
-    expect(specs.some((spec) => spec === "@agentclientprotocol/sdk" || spec.startsWith("@agentclientprotocol/sdk/v1"))).toBe(false)
   })
 
   test("no Phase 2 file names the retired client class", () => {
@@ -169,8 +151,8 @@ describe("Phase 2 spine — inward layering and grandfather pins", () => {
     ])
     expect(forbiddenLayering(specifiersOf([
       'import { classify } from "./canonical"',
-      'import { client } from "@agentclientprotocol/sdk/experimental/v2"',
-      'export * from "./negotiate"',
+      'import { isPlainRecord } from "./plain-record"',
+      'export * from "./v1-mode"',
     ].join("\n")))).toEqual([])
 
     expect(protocolEdgeViolations("src/protocol/canonical.ts", specifiersOf([
@@ -181,7 +163,7 @@ describe("Phase 2 spine — inward layering and grandfather pins", () => {
       'import { Effect } from "effect"',
       'import { createSignal } from "solid-js"',
       'import { render } from "@opentui/solid"',
-      'import { negotiate } from "./negotiate"',
+      'import { v1ModeChangeToConfigOption } from "./v1-mode"',
       'import { client } from "@agentclientprotocol/sdk/experimental/v2"',
     ].join("\n")))).toEqual([
       "@opencode/plugin/rpc",
@@ -191,6 +173,7 @@ describe("Phase 2 spine — inward layering and grandfather pins", () => {
       "effect",
       "solid-js",
       "@opentui/solid",
+      "@agentclientprotocol/sdk/experimental/v2",
     ])
 
     expect(protocolEdgeViolations(PROVIDER_RPC_FILE, specifiersOf([

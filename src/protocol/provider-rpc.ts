@@ -8,16 +8,15 @@ import type {
   ProviderBridgeMode,
   ProviderConfigSource,
   ProviderConfigSources,
+  ProviderDefaultTier,
   ProviderDiscoveryOutcome,
   ProviderDiscoveryView,
   ProviderEnvEntryView,
   ProviderEnvScope,
   ProviderPermissionDenyView,
   ProviderRpcErrorData,
-  ProviderRuntimeCapabilities,
   ProviderScope,
   ProviderSummaryView,
-  ProviderUpdateState,
   ProvidersChangedEvent,
 } from "./provider-rpc-types"
 
@@ -29,16 +28,15 @@ export type {
   ProviderBridgeMode,
   ProviderConfigSource,
   ProviderConfigSources,
+  ProviderDefaultTier,
   ProviderDiscoveryOutcome,
   ProviderDiscoveryView,
   ProviderEnvEntryView,
   ProviderEnvScope,
   ProviderPermissionDenyView,
   ProviderRpcErrorData,
-  ProviderRuntimeCapabilities,
   ProviderScope,
   ProviderSummaryView,
-  ProviderUpdateState,
   ProvidersChangedEvent,
 } from "./provider-rpc-types"
 
@@ -115,17 +113,6 @@ const parseAccount = (v: unknown): Res<ProviderAccountView> => {
   })
 }
 
-const parseUpdateState = (v: unknown): Res<ProviderUpdateState> => {
-  if (!isRec(v)) return fail("invalid updateState")
-  const s = v.status
-  if (s !== "idle" && s !== "checking" && s !== "available" && s !== "updating" && s !== "error") return fail("invalid update status")
-  const availableVersion = optStr(v, "availableVersion"), lastCheckedAt = optStr(v, "lastCheckedAt"), message = optStr(v, "message")
-  return ok({
-    status: s, ...(availableVersion === undefined ? {} : { availableVersion }),
-    ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }), ...(message === undefined ? {} : { message }),
-  })
-}
-
 const parseDiscoveryView = (v: unknown): Res<ProviderDiscoveryView> => {
   if (!isRec(v)) return fail("invalid discovery")
   const o = v.outcome
@@ -159,25 +146,23 @@ const denyFilterSchema = recSchema<{ readonly scope?: ProviderScope; readonly pr
   })
 })
 
-const parseCapabilities = (v: unknown): Res<ProviderRuntimeCapabilities> =>
-  isRec(v) && typeof v.canAddHarness === "boolean" && typeof v.canApplyUpdate === "boolean" && typeof v.canUpdateFromSource === "boolean"
-    ? ok({ canAddHarness: v.canAddHarness, canApplyUpdate: v.canApplyUpdate, canUpdateFromSource: v.canUpdateFromSource })
-    : fail("invalid capabilities")
-
 const parseConfigSource = (v: unknown): ProviderConfigSource | undefined =>
   v === "declarative" || v === "project-kv" || v === "global-kv" || v === "default" ? v : undefined
 
 const parseConfigSources = (v: unknown): Res<ProviderConfigSources> => {
   if (!isRec(v)) return fail("invalid configSources")
   const enabled = parseConfigSource(v.enabled), binaryPath = parseConfigSource(v.binaryPath)
-  const bridgeMode = parseConfigSource(v.bridgeMode), runtimeVariant = parseConfigSource(v.runtimeVariant)
-  return enabled && binaryPath && bridgeMode && runtimeVariant
-    ? ok({ enabled, binaryPath, bridgeMode, runtimeVariant })
+  const bridgeMode = parseConfigSource(v.bridgeMode)
+  return enabled && binaryPath && bridgeMode
+    ? ok({ enabled, binaryPath, bridgeMode })
     : fail("invalid configSources")
 }
 
 const parseBillingMode = (v: unknown): ProviderBillingMode | undefined =>
   v === "subscription-oauth" || v === "api-key" || v === "plan-token" || v === "cli-session" || v === "unknown" ? v : undefined
+
+const parseDefaultTier = (v: unknown): ProviderDefaultTier | undefined =>
+  v === "tier-1" || v === "compatibility" ? v : undefined
 
 const parseAuthMethodOption = (v: unknown): Res<ProviderAuthMethodOption> => {
   if (!isRec(v)) return fail("invalid authMethodOption")
@@ -191,12 +176,13 @@ const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
   const version = nullOrStr(v.version), binaryPath = nullOrStr(v.binaryPath), detectedBinaryPath = nullOrStr(v.detectedBinaryPath)
   const declarativeBinaryPath = v.declarativeBinaryPath === undefined ? undefined : nullOrStr(v.declarativeBinaryPath)
   const acpBinarySource = v.acpBinarySource === undefined ? undefined : nullOrStr(v.acpBinarySource)
-  const bridge = parseBridge(v.bridgeMode), updateState = parseUpdateState(v.updateState)
+  const bridge = parseBridge(v.bridgeMode)
   const ak = v.authKind
   const authKind: ProviderAuthKind | undefined = ak === "oauth-personal" || ak === "oauth-browser" || ak === "api-key" || ak === "command" || ak === "external" ? ak : undefined
   const as = v.authStatus
   const authStatus: ProviderSummaryView["authStatus"] | undefined = as === "signed-in" || as === "signed-out" || as === "unknown" || as === "external" ? as : undefined
   const billingMode = v.billingMode === undefined ? undefined : parseBillingMode(v.billingMode)
+  const defaultTier = v.defaultTier === undefined ? undefined : parseDefaultTier(v.defaultTier)
   const signInGuidance = v.signInGuidance === undefined ? undefined : optStr(v, "signInGuidance")
   const authMethodOptions = v.authMethodOptions === undefined ? undefined : parseArray(v.authMethodOptions, parseAuthMethodOption, "authMethodOptions")
   const accounts = parseArray(v.accounts, parseAccount, "accounts"), env = parseArray(v.env, parseEnvEntry, "env")
@@ -208,28 +194,24 @@ const parseSummary = (v: unknown): Res<ProviderSummaryView> => {
   if (v.declarativeBinaryPath !== undefined && declarativeBinaryPath === undefined) return fail("invalid declarativeBinaryPath")
   if (v.acpBinarySource !== undefined && acpBinarySource === undefined) return fail("invalid acpBinarySource")
   if (v.billingMode !== undefined && billingMode === undefined) return fail("invalid billingMode")
+  if (v.defaultTier !== undefined && defaultTier === undefined) return fail("invalid defaultTier")
   if (v.signInGuidance !== undefined && signInGuidance === undefined) return fail("invalid signInGuidance")
-  if (!harnessId || !providerId || !displayName || version === undefined || binaryPath === undefined || detectedBinaryPath === undefined || !bridge.ok || !updateState.ok || !authKind || !authStatus || !accounts.ok || !env.ok) {
+  if (!harnessId || !providerId || !displayName || version === undefined || binaryPath === undefined || detectedBinaryPath === undefined || !bridge.ok || !authKind || !authStatus || !accounts.ok || !env.ok) {
     return fail("invalid provider summary")
   }
   const source = v.source === "builtin" || v.source === "registry" || v.source === "local" ? v.source : undefined
-  const runtimeVariant = v.runtimeVariant === "cli" || v.runtimeVariant === "language-server" ? v.runtimeVariant : undefined
-  if ((v.canApplyUpdate !== undefined && typeof v.canApplyUpdate !== "boolean") || (v.canUpdateFromSource !== undefined && typeof v.canUpdateFromSource !== "boolean")) {
-    return fail("invalid provider summary")
-  }
   return ok({
     harnessId, providerId, displayName, version, enabled: v.enabled, binaryPath, detectedBinaryPath,
-    bridgeMode: bridge.value, authKind, authStatus, accounts: accounts.value, env: env.value, updateState: updateState.value,
+    bridgeMode: bridge.value, authKind, authStatus, accounts: accounts.value, env: env.value,
     ...(declarativeBinaryPath === undefined ? {} : { declarativeBinaryPath }),
     ...(acpBinarySource === undefined ? {} : { acpBinarySource }),
     ...(billingMode === undefined ? {} : { billingMode }),
+    ...(defaultTier === undefined ? {} : { defaultTier }),
     ...(signInGuidance === undefined ? {} : { signInGuidance }),
     ...(authMethodOptions === undefined ? {} : { authMethodOptions: authMethodOptions.value }),
     ...(configSources === undefined ? {} : { configSources: configSources.value }),
     ...(discovery === undefined ? {} : { discovery: discovery.value }),
-    ...(source === undefined ? {} : { source }), ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
-    ...(typeof v.canApplyUpdate === "boolean" ? { canApplyUpdate: v.canApplyUpdate } : {}),
-    ...(typeof v.canUpdateFromSource === "boolean" ? { canUpdateFromSource: v.canUpdateFromSource } : {}),
+    ...(source === undefined ? {} : { source }),
   })
 }
 
@@ -260,12 +242,10 @@ export const STEWARD_PROVIDER_RPC = Rpc.define({
         const s = parseScope(r.scope)
         return s.ok ? ok({ scope: s.value }) : s
       }),
-      output: recSchema<{ readonly hostLabel: string; readonly lastCheckedAt: string | null; readonly providers: readonly ProviderSummaryView[]; readonly capabilities?: ProviderRuntimeCapabilities }>((r) => {
+      output: recSchema<{ readonly hostLabel: string; readonly lastCheckedAt: string | null; readonly providers: readonly ProviderSummaryView[] }>((r) => {
         const lastCheckedAt = nullOrStr(r.lastCheckedAt), providers = parseArray(r.providers, parseSummary, "providers")
-        const capabilities = r.capabilities === undefined ? undefined : parseCapabilities(r.capabilities)
-        if (capabilities !== undefined && !capabilities.ok) return capabilities
         return typeof r.hostLabel === "string" && lastCheckedAt !== undefined && providers.ok
-          ? ok({ hostLabel: r.hostLabel, lastCheckedAt, providers: providers.value, ...(capabilities === undefined ? {} : { capabilities: capabilities.value }) })
+          ? ok({ hostLabel: r.hostLabel, lastCheckedAt, providers: providers.value })
           : fail("invalid list output")
       }),
       errors,
@@ -290,43 +270,6 @@ export const STEWARD_PROVIDER_RPC = Rpc.define({
         return s.ok && harnessId && bridge.ok ? ok({ scope: s.value, harnessId, bridge: bridge.value }) : fail("invalid setBridgeMode input")
       }),
       output: providerOut, errors,
-    },
-    "providers.setRuntimeVariant": {
-      input: recSchema<{ readonly scope: ProviderScope; readonly harnessId: string; readonly runtimeVariant: "cli" | "language-server" }>((r) => {
-        const s = parseScope(r.scope), harnessId = reqStr(r.harnessId), rv = r.runtimeVariant
-        return s.ok && harnessId && (rv === "cli" || rv === "language-server")
-          ? ok({ scope: s.value, harnessId, runtimeVariant: rv }) : fail("invalid setRuntimeVariant input")
-      }),
-      output: providerOut, errors,
-    },
-    "providers.add": {
-      input: recSchema<{ readonly scope: ProviderScope; readonly source: "registry"; readonly agentIdOrCommand: string; readonly displayName?: string; readonly sha256?: string }>((r) => {
-        const s = parseScope(r.scope), agentIdOrCommand = reqStr(r.agentIdOrCommand), displayName = optStr(r, "displayName"), sha256 = optStr(r, "sha256")
-        return r.source === "registry" && s.ok && agentIdOrCommand
-          ? ok({ scope: s.value, source: r.source, agentIdOrCommand, ...(displayName === undefined ? {} : { displayName }), ...(sha256 === undefined ? {} : { sha256 }) }) : fail("invalid add input")
-      }),
-      output: providerOut, errors,
-    },
-    "providers.checkUpdates": {
-      input: recSchema<{ readonly harnessId?: string }>((r) => { const harnessId = optStr(r, "harnessId"); return ok({ ...(harnessId === undefined ? {} : { harnessId }) }) }),
-      output: recSchema<{ readonly checkedAt: string; readonly updates: Readonly<Record<string, ProviderUpdateState>> }>((r) => {
-        if (typeof r.checkedAt !== "string" || !isRec(r.updates)) return fail("invalid checkUpdates output")
-        const updates: Record<string, ProviderUpdateState> = {}
-        for (const [k, raw] of Object.entries(r.updates)) { const p = parseUpdateState(raw); if (!p.ok) return p; updates[k] = p.value }
-        return ok({ checkedAt: r.checkedAt, updates })
-      }),
-      errors,
-    },
-    "providers.update": {
-      input: recSchema<{ readonly harnessId: string; readonly fromSource?: boolean }>((r) => {
-        const harnessId = reqStr(r.harnessId)
-        return harnessId && (r.fromSource === undefined || typeof r.fromSource === "boolean") ? ok({ harnessId, ...(r.fromSource === undefined ? {} : { fromSource: r.fromSource }) }) : fail("invalid update input")
-      }),
-      output: recSchema<{ readonly harnessId: string; readonly version: string | null; readonly updateState: ProviderUpdateState }>((r) => {
-        const harnessId = reqStr(r.harnessId), version = nullOrStr(r.version), updateState = parseUpdateState(r.updateState)
-        return harnessId && version !== undefined && updateState.ok ? ok({ harnessId, version, updateState: updateState.value }) : fail("invalid update output")
-      }),
-      errors,
     },
     "providers.env.set": {
       input: recSchema<{ readonly scope: ProviderScope; readonly envScope: ProviderEnvScope; readonly key: string; readonly value: string; readonly isSecret: boolean }>((r) => {
@@ -469,7 +412,7 @@ export const STEWARD_PROVIDER_RPC = Rpc.define({
     "providers.changed": {
       schema: recSchema<ProvidersChangedEvent>((r) => {
         const scope = parseScope(r.scope), reason = r.reason, harnessId = optStr(r, "harnessId")
-        return scope.ok && (reason === "settings" || reason === "auth" || reason === "env" || reason === "update" || reason === "added" || reason === "permissions")
+        return scope.ok && (reason === "settings" || reason === "auth" || reason === "env" || reason === "permissions")
           ? ok({ scope: scope.value, ...(harnessId === undefined ? {} : { harnessId }), reason }) : fail("invalid event")
       }),
     },

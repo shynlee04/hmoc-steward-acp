@@ -22,7 +22,6 @@ import { admit, translateDelegate } from "../src/opencode/bridge/request"
 import { createForeignSubagentReplayChannel } from "../src/opencode/foreign-subagent-replay"
 import { startSessionMcpBridge } from "../src/opencode/mcp-bridge/server"
 import { createOpenCodeSubagentHandler } from "../src/opencode/mcp-bridge/subagent-tool"
-import { authorizeLexicalAndCanonical } from "../src/opencode/native-fs-paths"
 import {
   consumedStamp,
   NATIVE_CONSUMED_KEY,
@@ -2252,7 +2251,7 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
       })
     })
 
-    test("Act On #7: workspace-guard denies malformed file:// URIs and symlinked ~/.opencode/plan without throwing; native-fs-paths allows read on ~/.opencode/plan/*.md", async () => {
+    test("Act On #7: workspace-guard denies malformed file:// URIs and symlinked ~/.opencode/plan without throwing and allows non-symlinked plan edits when armed", async () => {
       const cwd = "/Users/dev/repo"
       const fakeHome = "/Users/dev"
       let symlinkPlanDir = false
@@ -2292,63 +2291,19 @@ describe("ADR-015: Foreground-subagent prompt lifecycle, OpenCode native-provide
         expect(symVerdict.reason).toContain("symbolic link")
       }
 
-      // 3. native-fs-paths allows "read" on ~/.opencode/plan/*.md when plan mode is active without external_directory gate.
+      // 3. Non-symlinked ~/.opencode/plan/*.md is allowed only while plan write is armed.
       symlinkPlanDir = false
-      const assertedActions: string[] = []
-      const liveTurn = {
-        nativeSessionID: "ses_plan_read",
-        agent: "plan",
-        cwd,
-        turnId: 1,
-      }
-      const fsIo = {
-        readFile: async () => "# Plan",
-        writeFile: async () => {},
-        realpath: io.realpath,
-        lstat: io.lstat,
-        readlink: io.readlink,
-      }
-      const allowedPath = await authorizeLexicalAndCanonical(
-        "ses_plan_sym",
-        "/Users/dev/.opencode/plan/draft.md",
-        "read",
-        liveTurn,
-        {
-          resolveLiveTurn: () => liveTurn,
-          assertPermission: async (input) => {
-            assertedActions.push(input.action)
-          },
-          workspaceGuard: guard,
-          io: fsIo,
-          platform: "linux",
-        },
-        fsIo,
-        "linux",
-      )
-      expect(allowedPath).toBe("/Users/dev/.opencode/plan/draft.md")
-      expect(assertedActions).toEqual(["read"])
-
-      // Control: when plan mode is NOT active, reading ~/.opencode/plan/*.md gates on external_directory first.
-      assertedActions.length = 0
+      expect(await guard.authorize({
+        sessionId: "ses_plan_sym",
+        action: "edit",
+        resources: ["/Users/dev/.opencode/plan/draft.md"],
+      })).toEqual({ kind: "allow" })
       guard.setPlanWriteAllowed?.("ses_plan_sym", false)
-      await authorizeLexicalAndCanonical(
-        "ses_plan_sym",
-        "/Users/dev/.opencode/plan/draft.md",
-        "read",
-        liveTurn,
-        {
-          resolveLiveTurn: () => liveTurn,
-          assertPermission: async (input) => {
-            assertedActions.push(input.action)
-          },
-          workspaceGuard: guard,
-          io: fsIo,
-          platform: "linux",
-        },
-        fsIo,
-        "linux",
-      )
-      expect(assertedActions).toEqual(["external_directory", "read"])
+      expect(await guard.authorize({
+        sessionId: "ses_plan_sym",
+        action: "edit",
+        resources: ["/Users/dev/.opencode/plan/draft.md"],
+      })).toMatchObject({ kind: "deny", attribution: "workspace" })
     })
 
     test("Act On #11: plan_bypass is excluded on 'always' and 'once' approvals", () => {

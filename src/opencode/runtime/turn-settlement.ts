@@ -30,7 +30,7 @@ import { journal } from "./journal"
 import { stopReasonVerdict, emitTurnOutcomeNotes } from "./language-stream"
 import { closeSessionMcpBridge, promoteSessionMcpBridge } from "./mcp-bridge-session"
 import type { NativeOutcomeDetail } from "./permission-outcomes"
-import { cancelTurnPermissions } from "./permission-requests"
+import { cancelTurnPermissions } from "./permission-asks"
 import { hasTurnSideEffects, type TurnSideEffects } from "./quota-failover"
 import { accountKeyOf } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
@@ -228,6 +228,9 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
     outcomeValue === undefined ? undefined : stopReasonVerdict(outcomeValue.stopReason, streamState.clientCancelled)
   const settledStopReason = stopVerdict?.kind === "violation" ? undefined : stopVerdict?.raw
   const settledError = stopVerdict?.kind === "violation" ? stopVerdict.error : error
+  const completeFlightBeforeFinalize = (terminalError?: unknown): void => {
+    runtime.parkedFlights.completeFlight(turn.childSessionID, turn.authority?.key.generation ?? 0, terminalError)
+  }
   let outcomeNotesEmitted = false
   const flushOutcomeNotes = (): void => {
     if (outcomeNotesEmitted || turnOutcomeNotes.length === 0) return
@@ -381,6 +384,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
       }
     }
     const finalizeRevokedTurn = (): void => {
+      completeFlightBeforeFinalize()
       finalizer.finalize({
         reason: "cancelled",
         heldFence: { disposition: "dropped", reason: "revoked" },
@@ -404,13 +408,15 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
         : await bridgeFinishEmit(runtime, turn, reason, exhausted, streamState.turnText, streamState.usage, finishProviderMeta, {
             ...(promotedKey === undefined ? {} : { ledgerKey: promotedKey }),
             ownsAttempt: ownsBridgeAttempt,
-            commitParts: (parts) =>
-              finalizer.finalize({
+            commitParts: (parts) => {
+              completeFlightBeforeFinalize()
+              return finalizer.finalize({
                 reason: "turn-end",
                 heldFence: { disposition: "dropped", reason: "directive" },
                 afterFlush: emitTrailerNotes,
                 terminal: { kind: "parts", parts },
-              }),
+              })
+            },
           })
       streamState.bridgeTurnDone = true
       if (bridgeOutcome.kind === "revoked") {
@@ -421,6 +427,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
         const finalReason = resolveCancelFinishUnified(reason, streamState.emittedVisibleOutput === true)
         const finalizeReason =
           finalReason.raw === "cancelled" || streamState.clientCancelled || aborted ? "cancelled" : "turn-end"
+        completeFlightBeforeFinalize()
         finalizer.finalize({
           reason: finalizeReason,
           heldFence: {
@@ -460,6 +467,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
     } else if (revokedOnFinish && (streamState.preemptedForSteer || reason !== undefined)) {
       finalizeRevokedTurn()
     } else {
+      completeFlightBeforeFinalize()
       finalizer.finalize({
         reason: "cancelled",
         heldFence: { disposition: "released", reason: "interrupted" },
@@ -475,6 +483,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
     await runtime.switchSupport.recordContextOverflow(settledError, { ...turn, sent: currentSettingsView(turn.sent) }, { accountId: turn.sent.accountId, boundAuthEpoch: overflowSlot?.boundAuthEpoch ?? runtime.knownAuthEpoch, provenance: turn.session.provenance })
     const presented = await presentForeignError(runtime, settledError, turn.sent.accountId)
     const errorReason = streamState.clientCancelled || turn.retry.signal.aborted ? "cancelled" : "failed"
+    completeFlightBeforeFinalize(presented)
     finalizer.finalize({
       reason: errorReason,
       heldFence: { disposition: "released", reason: "errored" },
@@ -490,6 +499,7 @@ export const settleTurn = async (runtime: ProviderRuntime, input: {
     })
   }
   recordBridgeDroppedFallback(runtime, turn, streamState, settledStopReason === undefined ? "errored" : "interrupted")
+  completeFlightBeforeFinalize()
   cleanupLocal()
   turn.authority?.revoke("settled")
 }

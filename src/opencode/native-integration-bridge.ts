@@ -73,6 +73,7 @@ const isolatedProfileForm = (defaultIsolated: boolean): FormFields => [{
 
 export interface NativeIntegrationBridge {
   readonly registered: boolean
+  setExcluded(harnessId: string, excluded: boolean): void
   handleEvent(event: unknown): Promise<boolean>
   mirrorSwitchAccount(harnessId: string, accountId: string): Promise<void>
   reconcileHarness(harnessId: string, preferOpenCodeActive?: boolean): Promise<void>
@@ -128,9 +129,17 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
   // credential, so Steward keeps zero disk copies (`provider-secrets.json`
   // is Steward-local account space).
   const connectSecrets = new Map<string, string>()
+  const excludedOverrides = new Map<string, boolean>()
   let disposed = false
 
-  const isExcluded = (harnessId: string): boolean => deps.isExcluded?.(harnessId) === true
+  const isExcluded = (harnessId: string): boolean => {
+    const override = excludedOverrides.get(harnessId)
+    if (override !== undefined) return override
+    return deps.isExcluded?.(harnessId) === true
+  }
+  const setExcluded = (harnessId: string, excluded: boolean): void => {
+    excludedOverrides.set(harnessId, excluded)
+  }
   const connectCacheKey = (harnessId: string, accountId: string): string => `${harnessId}\0${accountId}`
   const harnessPrefix = (harnessId: string): string => `${harnessId}\0`
   const resolveConnectEnv = (harnessId: string, accountId: string): Readonly<Record<string, string>> | undefined => {
@@ -488,6 +497,7 @@ export const createNativeIntegrationBridge = async (deps: NativeIntegrationBridg
 
   return {
     registered: transformRegistration !== undefined,
+    setExcluded,
     handleEvent, mirrorSwitchAccount, reconcileHarness, reconcileAll, reportAccountAuthStatus, resolvedAccountEnv: resolveConnectEnv, dispose,
   }
 }

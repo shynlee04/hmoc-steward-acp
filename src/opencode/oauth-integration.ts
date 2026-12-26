@@ -302,11 +302,10 @@ export const createOAuthIntegrationController = (deps: {
           disposableVerifyDir = await accountDirs.ensureIsolatedAccountDir(profile.id, `${accountId}-verify`)
         }
         const settingsEnv = await deps.settingsStore.resolveHarnessEnv(profile.id, deps.cwd).catch((): Record<string, string> => ({}))
-        const override = await deps.settingsStore.getEffectiveOverride({ kind: "project", directory: deps.cwd }, profile.id).catch(() => undefined)
         const resolvedBin = deps.resolveBinary(profile.id)
         const targetVar = canonicalApiKeyVar(profile, { ...(resolvedBin === null ? {} : { resolvedBin }), platform: osEnv.platform })
         const secretEnv = Object.fromEntries((profile.accountIsolation?.populateEnvVars ?? [targetVar]).map((varName) => [varName, apiKeyValue]))
-        await verifyManualAuth({ profile, resolvedBin, cwd: deps.cwd, osEnv, baseEnv: deps.baseEnv ?? process.env, settingsEnv, oauthBinaryKind: "api-key", timeoutMs: startTimeoutMs, secretEnv, accountDir: accountDir ?? disposableVerifyDir, ...(override?.runtimeVariant === undefined ? {} : { runtimeVariant: override.runtimeVariant }) })
+        await verifyManualAuth({ profile, resolvedBin, cwd: deps.cwd, osEnv, baseEnv: deps.baseEnv ?? process.env, settingsEnv, oauthBinaryKind: "api-key", timeoutMs: startTimeoutMs, secretEnv, accountDir: accountDir ?? disposableVerifyDir })
         if (disposableVerifyDir !== undefined) {
           await accountDirs.removeIsolatedAccountDirSafe(profile.id, disposableVerifyDir, { accountId, step: "remove-verify-dir" })
           disposableVerifyDir = undefined
@@ -388,12 +387,10 @@ export const createOAuthIntegrationController = (deps: {
         await pending.submitCode(input.codeOrRedirect ?? "")
       } else {
         const settingsEnv = await deps.settingsStore.resolveHarnessEnv(profile.id, deps.cwd)
-        const override = await deps.settingsStore.getEffectiveOverride({ kind: "project", directory: deps.cwd }, profile.id).catch(() => undefined)
         await verifyManualAuth({
           profile, resolvedBin: deps.resolveBinary(profile.id), cwd: deps.cwd, osEnv, baseEnv: deps.baseEnv ?? process.env, settingsEnv,
           oauthBinaryKind: pending.oauthBinaryKind, timeoutMs: startTimeoutMs,
           ...(pending.accountDir === undefined ? {} : { accountDir: pending.accountDir }),
-          ...(override?.runtimeVariant === undefined ? {} : { runtimeVariant: override.runtimeVariant }),
         })
       }
       const view = await commitAccount(profile.id, {

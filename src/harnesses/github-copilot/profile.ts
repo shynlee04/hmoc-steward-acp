@@ -15,23 +15,14 @@ import { GITHUB_COPILOT_DETECT } from "./detect.mjs"
 import { copilotDialect } from "./dialect"
 import { GITHUB_COPILOT_PERMISSION_METADATA } from "./metadata"
 
-const COPILOT_LS_PACKAGE = "@github/copilot-language-server@1.582.0"
-
 const resolution = GITHUB_COPILOT_DETECT.resolution
 const copilotCliVersion = GITHUB_COPILOT_DETECT.declared ?? "1.0.129"
 const copilotCliPackage = `${resolution.installPackage ?? "@github/copilot"}@${copilotCliVersion}`
 const defaultCommand = resolution.defaultCommand ?? "copilot"
-const variantCommandName = resolution.variantCommand ?? "copilot-language-server"
 const acpSubcommand = resolution.acpSubcommand ?? ["--acp"]
 
-const copilotArgvFor = (
-  bin: string,
-  runtimeVariant: "cli" | "language-server" | undefined,
-  discovered?: string,
-): readonly string[] => {
-  const pkg = runtimeVariant === "language-server" ? COPILOT_LS_PACKAGE : copilotCliPackage
-  return packageRunnerArgv(bin, pkg, acpSubcommand, discovered)
-}
+const copilotArgvFor = (bin: string, discovered?: string): readonly string[] =>
+  packageRunnerArgv(bin, copilotCliPackage, acpSubcommand, discovered)
 
 export const GITHUB_COPILOT_AUTH_MOUNT: AuthMountDescriptor = Object.freeze({
   requiredSubdirs: Object.freeze(["config", "data"]),
@@ -82,14 +73,13 @@ export const githubCopilotProfile: HarnessProfile & {
     precedence: resolution.precedence,
     acpVersion: copilotCliVersion,
     defaultCommand,
-    variantCommand: (runtimeVariant) => (runtimeVariant === "language-server" ? variantCommandName : defaultCommand),
     fallbackCommands: resolution.fallbackCommands ?? ["npx"],
     homeFallback: resolution.homeFallback ?? [],
-    argv: (bin, discovered) => copilotArgvFor(bin, "cli", discovered),
-    variantArgv: (bin, runtimeVariant, discovered) => copilotArgvFor(bin, runtimeVariant, discovered),
+    argv: (bin, discovered) => copilotArgvFor(bin, discovered),
   },
   dialect: copilotDialect,
   ...permissionModesFor(GITHUB_COPILOT_PERMISSION_METADATA),
+  defaultTier: "compatibility",
   harnessOwnedPolicy: true,
   modelFacet: true,
   thinkingFacet: true,
@@ -108,11 +98,7 @@ export const githubCopilotProfile: HarnessProfile & {
   },
   signInAction: GITHUB_COPILOT_SIGN_IN,
   signOutAction: GITHUB_COPILOT_SIGN_OUT,
-  supplyChain: {
-    proprietaryClosedCli: true,
-    supportsOpenSourceUpdate: false,
-    defaultRuntimeVariant: resolution.defaultRuntimeVariant ?? "cli",
-  },
+  supplyChain: {},
   copy: {
     signIn: "sign in with GitHub Copilot",
     signOut: "copilot logout",
@@ -129,7 +115,6 @@ export const githubCopilotProfile: HarnessProfile & {
   | "subagentQuotaFailover"
   | "crossAccountLoadPatterns"
   | "defaultRank"
-  | "clientFsTakeover"
   | "mcpBridge",
   "autoDownloadAllowed" | "unverifiedDownloadRefusal" | "pinnedArchives"
 >

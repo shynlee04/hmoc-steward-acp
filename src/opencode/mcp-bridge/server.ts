@@ -1,8 +1,14 @@
-import { randomBytes } from "node:crypto"
+import { randomBytes, randomUUID } from "node:crypto"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { asPlainRecord } from "../../protocol/plain-record"
 import { PACKAGE_VERSION } from "../../package-version"
-import type { SessionMcpBridge } from "../provider-types"
+import type {
+  BridgedHostToolDefinition,
+  OpenCodeSubagentPort,
+  ParkedCloseReason,
+  ParkedHostToolBridgeHooks,
+  SessionMcpBridge,
+} from "../provider-types"
 import {
   negotiateEventStream,
   parseJsonRpcRequest,
@@ -21,6 +27,7 @@ import {
 import {
   buildOpenCodeSubagentToolDefinition,
   createOpenCodeSubagentHandler,
+  hasCustomSameProvider,
   OPENCODE_SUBAGENT_TOOL_DEFINITION,
   OPENCODE_SUBAGENT_TOOL_NAME,
   type OpenCodeSubagentToolDefinition,
@@ -33,14 +40,37 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "20
 const MCP_BRIDGE_INSTRUCTIONS =
   'opencode_subagent always launches OpenCode subagents asynchronously and returns immediately with { sessionID, status: "running", output }. OpenCode wakes this session automatically in a follow-up turn via <background-result kind="subagent"> when each child finishes. Do not poll or sleep waiting for completion — continue non-overlapping work or end your turn. Call opencode_subagent_cancel only when explicitly aborting a running child.'
 
+export interface SessionMcpBridgeContext extends Omit<SubagentToolContext, "subagentPort"> {
+  readonly subagentPort?: OpenCodeSubagentPort
+  readonly parkedTools?: ParkedHostToolBridgeHooks
+}
+
+type AdvertisedToolDefinition =
+  | OpenCodeSubagentToolDefinition
+  | OpenCodeSubagentCancelToolDefinition
+  | BridgedHostToolDefinition
+
+const serializeToolArgs = (raw: unknown): string => {
+  if (raw === undefined) return "{}"
+  try {
+    return JSON.stringify(raw) ?? "{}"
+  } catch {
+    return "{}"
+  }
+}
+
 export const startSessionMcpBridge = async (
-  ctx: SubagentToolContext,
+  ctx: SessionMcpBridgeContext,
 ): Promise<SessionMcpBridge> => {
   const token = randomBytes(32).toString("hex")
-  const handleSubagent = createOpenCodeSubagentHandler(ctx)
-  const handleSubagentCancel = createOpenCodeSubagentCancelHandler(ctx)
+  const subagentCtx: SubagentToolContext | undefined =
+    ctx.subagentPort === undefined ? undefined : { ...ctx, subagentPort: ctx.subagentPort }
+  const handleSubagent = subagentCtx === undefined ? undefined : createOpenCodeSubagentHandler(subagentCtx)
+  const handleSubagentCancel = subagentCtx === undefined ? undefined : createOpenCodeSubagentCancelHandler(subagentCtx)
   const inFlightCancels = new Set<AbortController>()
+  const parkedResponses = new Set<(reason: ParkedCloseReason) => void>()
   const activeCloseWaiters = new Set<() => void>()
+  let dynamicParkedTools: readonly BridgedHostToolDefinition[] | undefined
   let closed = false
 
   const raceWithRouteClose = <T, C>(
@@ -82,17 +112,75 @@ export const startSessionMcpBridge = async (
     return ctx.isEnabled?.() !== false && (mode === true || mode === "same-provider" || mode === "same-provider-auto")
   }
 
-  const withToolMeta = <T extends OpenCodeSubagentToolDefinition | OpenCodeSubagentCancelToolDefinition>(tool: T): T =>
-    ctx.toolMeta === undefined ? tool : { ...tool, _meta: ctx.toolMeta }
+  const withToolMeta = <T extends AdvertisedToolDefinition>(tool: T): T =>
+    ctx.toolMeta === undefined
+      ? tool
+      : { ...tool, _meta: tool._meta === undefined ? ctx.toolMeta : { ...ctx.toolMeta, ...tool._meta } }
+
+  const activeParkedToolDefs = (): readonly BridgedHostToolDefinition[] => {
+    if (!isBridgeEnabled()) return []
+    const raw = dynamicParkedTools ?? ctx.parkedTools?.listTools() ?? []
+    return raw.filter(
+      (tool) =>
+        tool.name !== OPENCODE_SUBAGENT_TOOL_NAME &&
+        tool.name !== OPENCODE_SUBAGENT_CANCEL_TOOL_NAME &&
+        tool.name.trim().length > 0,
+    )
+  }
+
+  const writeClosedParkedResponse = (
+    res: ServerResponse,
+    rpcId: JsonRpcRequest["id"],
+    useSse: boolean,
+    reason: ParkedCloseReason,
+  ): void => {
+    if (res.writableEnded || res.destroyed) return
+    const payload = {
+      jsonrpc: "2.0",
+      id: rpcId ?? null,
+      result: {
+        isError: true,
+        content: [{ type: "text", text: `[TOOL_ERROR] Parked host tool call terminated (${reason}).` }],
+      },
+    }
+    if (res.headersSent) {
+      try {
+        res.end()
+      } catch {}
+      if (!res.socket?.destroyed) res.socket?.destroy()
+      return
+    }
+    if (useSse) {
+      try {
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+          connection: "close",
+        })
+        res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`, () => {
+          if (!res.socket?.destroyed) res.socket?.destroy()
+        })
+      } catch {
+        if (!res.socket?.destroyed) res.socket?.destroy()
+      }
+      return
+    }
+    writeJson(res, 200, payload, true)
+  }
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     let parsedRpc: JsonRpcRequest | undefined
     let clientAborted = false
+    let parkedDisconnectHandler: (() => void) | undefined
     const onReqAborted = (): void => {
       clientAborted = true
+      parkedDisconnectHandler?.()
     }
     const onResClose = (): void => {
-      if (!res.writableEnded) clientAborted = true
+      if (!res.writableEnded) {
+        clientAborted = true
+        parkedDisconnectHandler?.()
+      }
     }
     const endClosedRouteResponse = (): void => {
       if (clientAborted || req.aborted || res.writableEnded || res.destroyed || res.headersSent) return
@@ -187,15 +275,20 @@ export const startSessionMcpBridge = async (
       }
 
       if (rpc.method === "tools/list") {
-        let toolDef: OpenCodeSubagentToolDefinition | undefined
         if (isBridgeEnabled()) {
+          try {
+            ctx.parkedTools?.onHttpListToolsObserved?.()
+          } catch {}
+        }
+        let toolDef: OpenCodeSubagentToolDefinition | undefined
+        if (isBridgeEnabled() && subagentCtx !== undefined) {
           let agentsOutcome:
-            | { readonly kind: "ok"; readonly agents: Awaited<ReturnType<typeof ctx.subagentPort.listAgents>> }
+            | { readonly kind: "ok"; readonly agents: Awaited<ReturnType<typeof subagentCtx.subagentPort.listAgents>> }
             | { readonly kind: "error" }
             | { readonly kind: "closed" }
           try {
             agentsOutcome = await raceWithRouteClose(
-              ctx.subagentPort.listAgents(ctx.parentSessionID).then((agents) => ({ kind: "ok" as const, agents })),
+              subagentCtx.subagentPort.listAgents(ctx.parentSessionID).then((agents) => ({ kind: "ok" as const, agents })),
               (): { readonly kind: "closed" } => ({ kind: "closed" }),
             )
           } catch {
@@ -206,7 +299,7 @@ export const startSessionMcpBridge = async (
             return
           }
           if (agentsOutcome.kind === "ok") {
-            toolDef = buildOpenCodeSubagentToolDefinition(agentsOutcome.agents, ctx)
+            toolDef = buildOpenCodeSubagentToolDefinition(agentsOutcome.agents, subagentCtx)
           } else {
             toolDef =
               isBridgeEnabled() && ctx.resolveBridge() !== "same-provider-auto"
@@ -218,12 +311,15 @@ export const startSessionMcpBridge = async (
           endClosedRouteResponse()
           return
         }
-        const tools: Array<OpenCodeSubagentToolDefinition | OpenCodeSubagentCancelToolDefinition> =
+        const tools: AdvertisedToolDefinition[] =
           toolDef === undefined
             ? []
-            : ctx.subagentPort.cancelSubagents !== undefined
+            : subagentCtx?.subagentPort.cancelSubagents !== undefined
               ? [withToolMeta(toolDef), withToolMeta(OPENCODE_SUBAGENT_CANCEL_TOOL_DEFINITION)]
               : [withToolMeta(toolDef)]
+        for (const parkedDef of activeParkedToolDefs()) {
+          tools.push(withToolMeta(parkedDef))
+        }
         writeJson(res, 200, {
           jsonrpc: "2.0",
           id: rpc.id,
@@ -235,9 +331,90 @@ export const startSessionMcpBridge = async (
       if (rpc.method === "tools/call") {
         const params = asPlainRecord(rpc.params)
         const toolName = typeof params?.name === "string" ? params.name : undefined
-        const isLaunchTool = toolName === OPENCODE_SUBAGENT_TOOL_NAME
-        const isCancelTool = toolName === OPENCODE_SUBAGENT_CANCEL_TOOL_NAME
-        if (!isLaunchTool && !isCancelTool) {
+        const directSubagentHandler =
+          toolName === OPENCODE_SUBAGENT_TOOL_NAME
+            ? handleSubagent
+            : toolName === OPENCODE_SUBAGENT_CANCEL_TOOL_NAME
+              ? handleSubagentCancel
+              : undefined
+        if (directSubagentHandler !== undefined) {
+          if (!isBridgeEnabled()) {
+            writeJson(res, 200, {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                isError: true,
+                content: [{ type: "text", text: "Delegation refused: OpenCode bridge is disabled (bridge: false)." }],
+              },
+            })
+            return
+          }
+          if (subagentCtx !== undefined && ctx.resolveBridge() === "same-provider-auto") {
+            let agentsOutcome:
+              | { readonly kind: "ok"; readonly agents: Awaited<ReturnType<typeof subagentCtx.subagentPort.listAgents>> }
+              | { readonly kind: "error" }
+              | { readonly kind: "closed" }
+            try {
+              agentsOutcome = await raceWithRouteClose(
+                subagentCtx.subagentPort.listAgents(ctx.parentSessionID).then((agents) => ({ kind: "ok" as const, agents })),
+                (): { readonly kind: "closed" } => ({ kind: "closed" }),
+              )
+            } catch {
+              agentsOutcome = { kind: "error" }
+            }
+            if (agentsOutcome.kind === "closed" || closed) {
+              endClosedRouteResponse()
+              return
+            }
+            if (agentsOutcome.kind !== "ok" || !hasCustomSameProvider(agentsOutcome.agents, subagentCtx)) {
+              writeJson(res, 200, {
+                jsonrpc: "2.0",
+                id: rpc.id,
+                error: { code: -32601, message: `Unknown tool: ${toolName ?? "(missing)"}` },
+              })
+              return
+            }
+          }
+          const useSse = negotiateEventStream(req.headers.accept)
+          req.setTimeout(0)
+          res.setTimeout(0)
+          req.socket?.setKeepAlive(true, TCP_KEEPALIVE_MS)
+          // Explicit cancellation (`cancelAbort`) aborts only in-flight pre-response
+          // RPC handlers on parent Esc or bridge shutdown, never already-launched
+          // async OpenCode child sessions.
+          const cancelAbort = new AbortController()
+          inFlightCancels.add(cancelAbort)
+          try {
+            const result = await directSubagentHandler(params?.arguments, cancelAbort.signal)
+            const payload = { jsonrpc: "2.0", id: rpc.id, result }
+            if (useSse) writeSseJson(res, payload)
+            else writeJson(res, 200, payload, closed)
+          } catch (toolError) {
+            const message = toolError instanceof Error ? toolError.message : String(toolError)
+            const payload = {
+              jsonrpc: "2.0",
+              id: rpc.id,
+              error: { code: -32603, message: `Internal error: ${message}` },
+            }
+            if (useSse) writeSseJson(res, payload)
+            else writeJson(res, 200, payload, closed)
+          } finally {
+            inFlightCancels.delete(cancelAbort)
+          }
+          return
+        }
+
+        const rawParked = dynamicParkedTools ?? ctx.parkedTools?.listTools() ?? []
+        const matchedParked =
+          toolName === undefined
+            ? undefined
+            : rawParked.find(
+                (entry) =>
+                  entry.name === toolName &&
+                  entry.name !== OPENCODE_SUBAGENT_TOOL_NAME &&
+                  entry.name !== OPENCODE_SUBAGENT_CANCEL_TOOL_NAME,
+              )
+        if (matchedParked === undefined || ctx.parkedTools === undefined) {
           writeJson(res, 200, {
             jsonrpc: "2.0",
             id: rpc.id,
@@ -251,39 +428,81 @@ export const startSessionMcpBridge = async (
             id: rpc.id,
             result: {
               isError: true,
-              content: [{ type: "text", text: "Delegation refused: OpenCode bridge is disabled (bridge: false)." }],
+              content: [{ type: "text", text: "[TOOL_ERROR] OpenCode bridge is disabled (bridge: false)." }],
             },
           })
           return
         }
+        const parkedDef = matchedParked
+
         const useSse = negotiateEventStream(req.headers.accept)
         req.setTimeout(0)
         res.setTimeout(0)
         req.socket?.setKeepAlive(true, TCP_KEEPALIVE_MS)
-        // Explicit cancellation (`cancelAbort`) aborts only in-flight pre-response
-        // RPC handlers on parent Esc or bridge shutdown, never already-launched
-        // async OpenCode child sessions.
-        const cancelAbort = new AbortController()
-        inFlightCancels.add(cancelAbort)
-        try {
-          const result = isLaunchTool
-            ? await handleSubagent(params?.arguments, cancelAbort.signal)
-            : await handleSubagentCancel(params?.arguments, cancelAbort.signal)
-          const payload = { jsonrpc: "2.0", id: rpc.id, result }
-          if (useSse) writeSseJson(res, payload)
-          else writeJson(res, 200, payload, closed)
-        } catch (toolError) {
-          const message = toolError instanceof Error ? toolError.message : String(toolError)
+
+        const callId = `pk_${randomUUID().replaceAll("-", "").slice(0, 16)}`
+        let settled = false
+        let finishWait!: () => void
+        const waitDone = new Promise<void>((resolve) => {
+          finishWait = resolve
+        })
+        const closeHttpResponse = (reason: ParkedCloseReason): void => {
+          if (settled) return
+          settled = true
+          parkedDisconnectHandler = undefined
+          parkedResponses.delete(closeHttpResponse)
+          writeClosedParkedResponse(res, rpc.id, useSse, reason)
+          finishWait()
+        }
+        const resolveHttpResponse = (result: { readonly text: string; readonly isError: boolean }): void => {
+          if (settled) return
+          settled = true
+          parkedDisconnectHandler = undefined
+          parkedResponses.delete(closeHttpResponse)
           const payload = {
             jsonrpc: "2.0",
             id: rpc.id,
-            error: { code: -32603, message: `Internal error: ${message}` },
+            result: {
+              ...(result.isError ? { isError: true } : {}),
+              content: [{ type: "text", text: result.text }],
+            },
           }
-          if (useSse) writeSseJson(res, payload)
-          else writeJson(res, 200, payload, closed)
-        } finally {
-          inFlightCancels.delete(cancelAbort)
+          if (!res.writableEnded && !res.destroyed) {
+            if (useSse) writeSseJson(res, payload)
+            else writeJson(res, 200, payload, closed)
+          }
+          finishWait()
         }
+        const onPeerDisconnect = (): void => {
+          if (settled) return
+          settled = true
+          parkedDisconnectHandler = undefined
+          parkedResponses.delete(closeHttpResponse)
+          try {
+            ctx.parkedTools?.onClientDisconnect?.({ callId, toolName: parkedDef.name })
+          } catch {}
+          finishWait()
+        }
+        parkedDisconnectHandler = onPeerDisconnect
+        if (clientAborted || req.aborted || res.destroyed) {
+          onPeerDisconnect()
+          return
+        }
+        parkedResponses.add(closeHttpResponse)
+        try {
+          await ctx.parkedTools.onToolCall({
+            callId,
+            toolName: parkedDef.name,
+            arguments: params?.arguments,
+            serializedInput: serializeToolArgs(params?.arguments),
+            resolveHttpResponse,
+            closeHttpResponse,
+          })
+        } catch (toolError) {
+          const message = toolError instanceof Error ? toolError.message : String(toolError)
+          resolveHttpResponse({ isError: true, text: `[TOOL_ERROR] ${message}` })
+        }
+        await waitDone
         return
       }
 
@@ -313,6 +532,9 @@ export const startSessionMcpBridge = async (
     for (const ac of [...inFlightCancels]) {
       if (!ac.signal.aborted) ac.abort(reason)
     }
+    for (const closeParked of [...parkedResponses]) {
+      closeParked("cancelled")
+    }
   }
 
   const closeRoute = (): void => {
@@ -329,6 +551,10 @@ export const startSessionMcpBridge = async (
       if (!ac.signal.aborted) ac.abort(new Error("Session MCP bridge closed"))
     }
     inFlightCancels.clear()
+    for (const closeParked of [...parkedResponses]) {
+      closeParked("closed")
+    }
+    parkedResponses.clear()
   }
 
   const lease = await SharedMcpBridgePool.registerRoute({
@@ -351,6 +577,10 @@ export const startSessionMcpBridge = async (
       headers: [{ name: "Authorization", value: `Bearer ${token}` }],
     },
     cancelInFlight,
+    setParkedTools: (tools) => {
+      dynamicParkedTools = [...tools]
+    },
+    listParkedToolNames: () => activeParkedToolDefs().map((tool) => tool.name),
     close: () => {
       closePromise ??= (async () => {
         closeRoute()

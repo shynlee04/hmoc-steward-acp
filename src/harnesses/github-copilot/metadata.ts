@@ -55,13 +55,4 @@ export const GITHUB_COPILOT_UI_DESCRIPTOR: HarnessUiDescriptor = Object.freeze({
   signInMethodTitle: "Vendor CLI OAuth",
   signInGuidance:
     "Sign in through OpenCode /connect or the official GitHub Copilot CLI for your GitHub Copilot subscription, or supply a write-only GitHub token (uses your Copilot plan quota, not pay-per-token API billing).",
-  showFromSourceOption: false,
-  defaultRuntimeVariant: "cli",
-  runtimeVariantLabels: Object.freeze({
-    description: "Choose CLI (@github/copilot --acp) or Language Server (copilot-language-server --acp).",
-    options: Object.freeze([
-      Object.freeze({ value: "cli", label: "Copilot CLI (@github/copilot --acp)" }),
-      Object.freeze({ value: "language-server", label: "Copilot Language Server (copilot-language-server --acp)" }),
-    ]),
-  }),
 })

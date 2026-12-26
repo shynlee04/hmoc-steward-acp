@@ -314,24 +314,23 @@ export const registerImportGraphTests = (harness: ImportGraphTestHarness): void 
     expect(productionFiles(`${root}//`)).toEqual(normalFiles)
   }, 30_000)
 
-  test("feature-boundary-runtime-cycles: executable local edges add no cycles and residual debt matches the exact frozen identity baseline within 11 modules", () => {
+  test("feature-boundary-runtime-cycles: executable local edges have zero cycles and match the frozen zero-cycle baseline", () => {
     expect(identityPin(RUNTIME_RESIDUAL_CYCLIC_EDGES), "residual runtime cyclic-edge baseline identity").toEqual(
       FROZEN_RUNTIME_RESIDUAL_CYCLIC_EDGES_PIN,
     )
     const scan = scanRuntimeCycles(root, productionFiles(root))
     expect(scan.violations).toEqual([])
-    expect(scan.cyclicEdgeKeys).toEqual([...RUNTIME_RESIDUAL_CYCLIC_EDGES].sort())
+    expect(scan.cyclicEdgeKeys).toEqual([])
+    expect(scan.residualModules).toEqual([])
+    expect(scan.componentSizes).toEqual([])
     expect(identityPin(scan.cyclicEdgeKeys), "live runtime cyclic edges match frozen baseline identity").toEqual(
       FROZEN_RUNTIME_RESIDUAL_CYCLIC_EDGES_PIN,
     )
     expect(scan.residualModules.length).toBeLessThanOrEqual(MAX_RESIDUAL_CYCLIC_MODULES)
     expect(scan.componentSizes.every((size) => size <= MAX_RESIDUAL_CYCLIC_MODULES)).toBe(true)
-    expect(scan.cyclicEdgeKeys.length).toBeLessThanOrEqual(30)
+    expect(scan.cyclicEdgeKeys.length).toBe(0)
     expect(scan.cyclicEdgeKeys).not.toContain("src/opencode/runtime/admission-abort.ts -> src/opencode/runtime/lifecycle.ts")
-    for (const rel of scan.residualModules) expect(existsSync(join(root, rel))).toBe(true)
 
-    // Plan 16 Gate #5: ACP-V2-71's four new runtime helpers must stay completely
-    // outside the 11-module SCC with zero executable imports into any SCC member.
     const sccSet = new Set(scan.residualModules)
     const acp71Helpers = [
       "src/opencode/runtime/cancel-deadline.ts",
@@ -342,9 +341,9 @@ export const registerImportGraphTests = (harness: ImportGraphTestHarness): void 
     const liveEdges = executableLocalEdges(root, productionFiles(root))
     for (const helper of acp71Helpers) {
       expect(existsSync(join(root, helper)), `expected ${helper}`).toBe(true)
-      expect(sccSet.has(helper), `${helper} must stay outside the residual SCC`).toBe(false)
+      expect(sccSet.has(helper), `${helper} must stay outside any cycle`).toBe(false)
       const sccDeps = liveEdges.filter((edge) => edge.from === helper && sccSet.has(edge.to))
-      expect(sccDeps, `${helper} must have zero executable imports from SCC modules`).toEqual([])
+      expect(sccDeps, `${helper} must have zero executable imports from cyclic modules`).toEqual([])
     }
 
     const syntheticPin = identityPin(["a -> b", "b -> a"])

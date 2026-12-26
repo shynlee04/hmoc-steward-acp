@@ -146,7 +146,6 @@ export interface RepoVersionPins {
   readonly claudeAcp: string
   readonly cursorAcp: string
   readonly copilotCli: string
-  readonly copilotLanguageServer: string
   readonly baselinePresent: boolean
   readonly declaredMismatches: ReadonlyMap<string, string>
   readonly extraUpstreamTargets: readonly UpstreamTargetDeclaration[]
@@ -250,14 +249,13 @@ const BUILTIN_UPSTREAM_ID_BY_TOOL: Readonly<Record<string, string>> = {
   cursor: "cursor-acp-registry",
   copilot: "github-copilot-cli",
   "claude-acp": "claude-agent-acp",
-  "copilot-ls": "github-copilot-language-server",
 }
 
 const HELP = `usage: bun scripts/check-upstream-versions.ts [options]
 
 Checks upstream release alignment for OpenCode V2, OpenTUI (pin-held to OpenCode),
 @agentclientprotocol/sdk, Devin CLI, Antigravity CLI + ACP registry, Claude Agent ACP,
-Cursor / Grok Build + ACP registry, and GitHub Copilot CLI + Language Server.
+Cursor / Grok Build + ACP registry, and GitHub Copilot CLI.
 
 Options:
   --json         Emit structured JSON report to stdout
@@ -333,7 +331,6 @@ export function readRepoVersionPins(rootDir: string, baselinePath?: string): Rep
   const claudeDetectPath = "src/harnesses/claude-acp/detect.mjs"
   const cursorDetectPath = "src/harnesses/cursor/detect.mjs"
   const copilotDetectPath = "src/harnesses/github-copilot/detect.mjs"
-  const copilotProfilePath = "src/harnesses/github-copilot/profile.ts"
   const claudeAcp = readMatch(
     readContainedTextFileSync(rootDir, claudeDetectPath),
     /const\s+CLAUDE_ACP_VERSION\s*=\s*"([^"]+)"/,
@@ -351,12 +348,6 @@ export function readRepoVersionPins(rootDir: string, baselinePath?: string): Rep
     /const\s+COPILOT_CLI_VERSION\s*=\s*"([^"]+)"/,
     "COPILOT_CLI_VERSION",
     copilotDetectPath,
-  )
-  const copilotLanguageServer = readMatch(
-    readContainedTextFileSync(rootDir, copilotProfilePath),
-    /const\s+COPILOT_LS_PACKAGE\s*=\s*"@github\/copilot-language-server@([^"]+)"/,
-    "COPILOT_LS_PACKAGE",
-    copilotProfilePath,
   )
 
   const requirePin = (value: string | undefined, label: string): string => {
@@ -476,7 +467,7 @@ export function readRepoVersionPins(rootDir: string, baselinePath?: string): Rep
     opentuiCore, opentuiSolid, baselineOpentuiCore, baselineOpentuiSolid, acpSdk,
     devinCli: baseline !== undefined ? baseline.artifacts.devin.version : null,
     antigravityCli: baseline !== undefined ? baseline.artifacts.agy.version : null,
-    antigravityAcp, claudeAcp, cursorAcp, copilotCli, copilotLanguageServer,
+    antigravityAcp, claudeAcp, cursorAcp, copilotCli,
     baselinePresent: baseline !== undefined, declaredMismatches, extraUpstreamTargets, pinHoldsByUpstreamId,
   }
 }
@@ -766,7 +757,6 @@ export async function checkUpstreamVersions(
     { ...npmSpec("cursor-grok-cli", "@xai-official/grok", "src/harnesses/cursor/profile.ts", null), label: "Grok Build CLI (@xai-official/grok)" },
     withManifestHold({ id: "cursor-acp-registry", label: "acp-registry cursor", sourceKind: "acp-registry", sourceUrl: "https://raw.githubusercontent.com/agentclientprotocol/registry/main/cursor/agent.json", pinSource: "src/harnesses/cursor/detect.mjs + src/harness-descriptors.mjs", pinnedVersion: pins.cursorAcp, versionScheme: "calver" }),
     npmSpec("github-copilot-cli", "@github/copilot", "src/harnesses/github-copilot/detect.mjs + src/harness-descriptors.mjs", pins.copilotCli),
-    npmSpec("github-copilot-language-server", "@github/copilot-language-server", "src/harnesses/github-copilot/profile.ts", pins.copilotLanguageServer),
   ]
 
   const seenTargetIds = new Set(specs.map((spec) => spec.id))

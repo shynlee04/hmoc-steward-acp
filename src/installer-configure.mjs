@@ -1,8 +1,18 @@
 import { createInterface } from "node:readline/promises"
 import { applyEdits, findNodeAtLocation, modify, parse, parseTree } from "jsonc-parser"
-import { HARNESS_DIAGNOSTIC_LABELS, HARNESS_PROVIDER_IDS, HARNESS_UI_DESCRIPTORS } from "./harness-descriptors.mjs"
+import {
+  HARNESS_DEFAULT_TIERS,
+  HARNESS_DIAGNOSTIC_LABELS,
+  HARNESS_PROVIDER_IDS,
+} from "./harness-descriptors.mjs"
 import { HARNESS_ACP_RESOLUTION, RUNTIME_HARNESS_IDS } from "./host-detect-fold.mjs"
 import { canonicalJson, familyOfPluginSpec } from "./installer-config-scope.mjs"
+
+const isValidBridgeValue = (v) =>
+  typeof v === "boolean" || v === "same-provider" || v === "same-provider-auto"
+
+export const isCompatibilityHarnessId = (id) =>
+  Object.hasOwn(HARNESS_DEFAULT_TIERS, id) && HARNESS_DEFAULT_TIERS[id] === "compatibility"
 
 const DEFAULT_FMT = { formattingOptions: { tabSize: 2, insertSpaces: true } }
 const MAX_RETRIES = 5
@@ -11,12 +21,12 @@ const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"])
 const PRESET_OPTIONS = [
   { value: "recommended", label: "Recommended defaults (cross-provider bridge, explicit-only denies, auto-detected CLIs)" },
   { value: "same-provider", label: 'Strict same-provider isolation (bridge: "same-provider", explicit-only denies)' },
-  { value: "custom", label: "Custom options (bridge mode, deny policy, runtime variants, binary overrides)" },
+  { value: "custom", label: "Custom options (bridge mode, deny policy, compatibility adapters, binary overrides)" },
 ]
 const BRIDGE_OPTIONS = [
   { value: true, label: "true — Cross-provider bridging enabled" },
   { value: "same-provider", label: '"same-provider" — Strict same-provider isolation' },
-  { value: "same-provider-auto", label: '"same-provider-auto" — Same-provider only when custom agents match' },
+  { value: "same-provider-auto", label: '"same-provider-auto" — Same-provider only when eligible bridged host tools or custom same-provider agents exist' },
   { value: false, label: "false — Disable bridging (fail-closed)" },
 ]
 const DENY_OPTIONS = [
@@ -279,7 +289,42 @@ const promptYesNo = async (ask, write, question, defaultYes) => {
   return null
 }
 
-const mergeHarnessOptions = ({ existingOptions, preset, bridge, granularDenyPolicy, variants, customBins }) => {
+export const findHarnessOptInConflicts = (options) => {
+  const conflicts = []
+  const harnesses = safeOwn(options, "harnesses") && isRecord(options.harnesses) ? options.harnesses : undefined
+  if (harnesses === undefined) return conflicts
+  for (const id of RUNTIME_HARNESS_IDS) {
+    const keys = [id, ...(HARNESS_ACP_RESOLUTION[id]?.configAliases ?? [])]
+      .filter((key) => typeof key === "string" && key !== "" && !UNSAFE_KEYS.has(key))
+    let seenVal
+    let seenKey
+    for (const key of keys) {
+      if (!safeOwn(harnesses, key)) continue
+      const row = harnesses[key]
+      if (!isRecord(row) || !safeOwn(row, "optIn") || row.optIn === undefined) continue
+      if (typeof row.optIn !== "boolean") {
+        conflicts.push(`option harnesses.${key}.optIn must be a boolean`)
+        continue
+      }
+      if (!isCompatibilityHarnessId(id)) continue
+      if (seenVal !== undefined && seenVal !== row.optIn) {
+        conflicts.push(
+          `option harnesses.${key}.optIn conflicts with harnesses.${seenKey}.optIn — set one or make them equal`,
+        )
+      } else {
+        seenVal = row.optIn
+        seenKey = key
+      }
+    }
+  }
+  return conflicts
+}
+
+const mergeHarnessOptions = ({ existingOptions, preset, bridge, granularDenyPolicy, customBins, customOptIns = {}, reset = false }) => {
+  if (!reset) {
+    const optInConflicts = findHarnessOptInConflicts(existingOptions)
+    if (optInConflicts.length > 0) throw new Error(optInConflicts[0])
+  }
   const aliasToCanonical = new Map(
     RUNTIME_HARNESS_IDS.flatMap((id) =>
       (HARNESS_ACP_RESOLUTION[id]?.configAliases ?? [])
@@ -298,49 +343,102 @@ const mergeHarnessOptions = ({ existingOptions, preset, bridge, granularDenyPoli
   const harnesses = {}
   for (const id of RUNTIME_HARNESS_IDS) {
     const resSpec = HARNESS_ACP_RESOLUTION[id]
-    const supportsVariant = typeof resSpec?.defaultRuntimeVariant === "string" && resSpec.defaultRuntimeVariant !== ""
+    const isCompat = isCompatibilityHarnessId(id)
     const row = {}
-    if (preset !== "recommended") {
-      const flatVal = typeof resSpec?.optionBin === "string" && safeOwn(existingOptions, resSpec.optionBin) ? existingOptions[resSpec.optionBin] : undefined
-      if (typeof flatVal === "string" && flatVal.trim() !== "") row.bin = flatVal
-      const sources = safeOwn(existingHarnesses, id) && isRecord(existingHarnesses[id]) ? [...aliasesFor.get(id), existingHarnesses[id]] : aliasesFor.get(id)
-      for (const src of sources) {
-        if (safeOwn(src, "bin") && typeof src.bin === "string" && src.bin.trim() !== "") row.bin = src.bin
-        if (supportsVariant && safeOwn(src, "runtimeVariant") && (src.runtimeVariant === "cli" || src.runtimeVariant === "language-server")) {
-          row.runtimeVariant = src.runtimeVariant
+    const sources = safeOwn(existingHarnesses, id) && isRecord(existingHarnesses[id])
+      ? [...aliasesFor.get(id), existingHarnesses[id]]
+      : aliasesFor.get(id)
+    let hasExistingBridge = false
+    if (!reset) {
+      if (isCompat) {
+        for (const src of sources) {
+          if (safeOwn(src, "optIn") && typeof src.optIn === "boolean") row.optIn = src.optIn
+        }
+      }
+      if (preset !== "recommended") {
+        const flatVal = typeof resSpec?.optionBin === "string" && safeOwn(existingOptions, resSpec.optionBin) ? existingOptions[resSpec.optionBin] : undefined
+        if (typeof flatVal === "string" && flatVal.trim() !== "") row.bin = flatVal
+        for (const src of sources) {
+          if (safeOwn(src, "bin") && typeof src.bin === "string" && src.bin.trim() !== "") row.bin = src.bin
+          if (safeOwn(src, "bridge") && isValidBridgeValue(src.bridge)) hasExistingBridge = true
         }
       }
     }
-    if (bridge !== true) row.bridge = bridge
-    if (Object.hasOwn(variants, id)) {
-      if (supportsVariant && variants[id] !== (resSpec?.defaultRuntimeVariant ?? "cli")) row.runtimeVariant = variants[id]
-      else delete row.runtimeVariant
-    }
+    if (isCompat && Object.hasOwn(customOptIns, id)) row.optIn = customOptIns[id]
     if (Object.hasOwn(customBins, id)) row.bin = customBins[id]
+    if (bridge !== true) {
+      const allowCompatBridge =
+        row.optIn !== false && (row.optIn === true || typeof row.bin === "string" || (!reset && hasExistingBridge))
+      if (!isCompat || allowCompatBridge) row.bridge = bridge
+    }
     if (Object.keys(row).length > 0) harnesses[id] = row
   }
   if (Object.keys(harnesses).length > 0) merged.harnesses = harnesses
   return Object.keys(merged).length > 0 ? merged : null
 }
 
-const promptCustomOverrides = async (ask, write, detectedHarnesses, resolveExe) => {
-  const variants = {}
-  const customBins = {}
-  for (const id of RUNTIME_HARNESS_IDS) {
-    const resSpec = HARNESS_ACP_RESOLUTION[id]
-    if (typeof resSpec?.variantCommand !== "string" || resSpec.variantCommand === "") continue
-    const label = Object.hasOwn(HARNESS_DIAGNOSTIC_LABELS, id) ? HARNESS_DIAGNOSTIC_LABELS[id] : id
-    const uiOpts = HARNESS_UI_DESCRIPTORS[id]?.runtimeVariantLabels?.options
-    const opts = Array.isArray(uiOpts) && uiOpts.length > 0
-      ? uiOpts.map((o) => ({ value: o.value, label: o.label }))
-      : [{ value: "cli", label: "cli" }, { value: "language-server", label: "language-server" }]
-    const picked = await promptChoice(ask, write, `Runtime variant for ${label}:`, opts, Math.max(0, opts.findIndex((o) => o.value === (resSpec.defaultRuntimeVariant ?? "cli"))))
-    if (picked === null) return null
-    variants[id] = picked
+const readExistingOptIn = (existingOptions, id) => {
+  const existingHarnesses = safeOwn(existingOptions, "harnesses") && isRecord(existingOptions.harnesses) ? existingOptions.harnesses : {}
+  const aliases = (HARNESS_ACP_RESOLUTION[id]?.configAliases ?? []).filter((a) => typeof a === "string" && a !== "" && !UNSAFE_KEYS.has(a))
+  let value
+  for (const key of [...aliases, id]) {
+    if (!safeOwn(existingHarnesses, key)) continue
+    const row = existingHarnesses[key]
+    if (isRecord(row) && safeOwn(row, "optIn") && typeof row.optIn === "boolean") value = row.optIn
   }
+  return value
+}
+
+const promptCompatOptIns = async (ask, write, existingOptions, reset) => {
+  const compatIds = RUNTIME_HARNESS_IDS.filter(isCompatibilityHarnessId)
+  if (compatIds.length === 0) return { customOptIns: {} }
+  const wantCompat = await promptYesNo(
+    ask,
+    write,
+    `\nConfigure optional compatibility adapters (${compatIds.join(", ")})?`,
+    false,
+  )
+  if (wantCompat === null) return null
+  if (!wantCompat) return { customOptIns: {} }
+  const customOptIns = {}
+  for (const id of compatIds) {
+    const label = Object.hasOwn(HARNESS_DIAGNOSTIC_LABELS, id) ? HARNESS_DIAGNOSTIC_LABELS[id] : id
+    const provider = Object.hasOwn(HARNESS_PROVIDER_IDS, id) ? HARNESS_PROVIDER_IDS[id] : id
+    const current = reset ? undefined : readExistingOptIn(existingOptions, id)
+    const defaultYes = current === true
+    const hint = current === true ? "current: on" : current === false ? "current: off (explicit)" : "default: off"
+    let decided = false
+    for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      const raw = await safeAsk(ask, `  Enable ${label} [${provider}] (${hint})? ${defaultYes ? "[Y/n]" : "[y/N]"}: `)
+      if (raw === null) return null
+      const lower = raw.trim().toLowerCase()
+      if (lower === "") {
+        if (current !== undefined) customOptIns[id] = current
+        decided = true
+        break
+      }
+      if (lower === "y" || lower === "yes") {
+        customOptIns[id] = true
+        decided = true
+        break
+      }
+      if (lower === "n" || lower === "no") {
+        customOptIns[id] = false
+        decided = true
+        break
+      }
+      write(`  Please answer y or n (Enter to keep ${defaultYes ? "Y" : "N"}).\n`)
+    }
+    if (!decided) return null
+  }
+  return { customOptIns }
+}
+
+const promptCustomOverrides = async (ask, write, detectedHarnesses, resolveExe) => {
+  const customBins = {}
   const wantBins = await promptYesNo(ask, write, "\nSet a custom binary override for any Harness?", false)
   if (wantBins === null) return null
-  if (!wantBins) return { variants, customBins }
+  if (!wantBins) return { customBins }
   for (const id of RUNTIME_HARNESS_IDS) {
     const label = Object.hasOwn(HARNESS_DIAGNOSTIC_LABELS, id) ? HARNESS_DIAGNOSTIC_LABELS[id] : id
     const provider = Object.hasOwn(HARNESS_PROVIDER_IDS, id) ? HARNESS_PROVIDER_IDS[id] : id
@@ -361,7 +459,7 @@ const promptCustomOverrides = async (ask, write, detectedHarnesses, resolveExe) 
       return null
     }
   }
-  return { variants, customBins }
+  return { customBins }
 }
 
 export const runInteractiveConfigure = async (ctx) => {
@@ -369,8 +467,15 @@ export const runInteractiveConfigure = async (ctx) => {
   const unpack = (isProject) => {
     const res = resolveScopeTarget(isProject)
     return typeof res === "string"
-      ? { configPath: res, existingEntry: ctx.existingEntry, abortReason: undefined }
-      : { configPath: res.configPath, existingEntry: Object.hasOwn(res, "existingEntry") ? res.existingEntry : ctx.existingEntry, abortReason: res.abortReason }
+      ? { configPath: res, existingEntry: ctx.existingEntry, detectedHarnesses, abortReason: undefined }
+      : {
+          configPath: res.configPath,
+          existingEntry: Object.hasOwn(res, "existingEntry") ? res.existingEntry : ctx.existingEntry,
+          detectedHarnesses: Object.hasOwn(res, "detectedHarnesses") && isRecord(res.detectedHarnesses)
+            ? res.detectedHarnesses
+            : detectedHarnesses,
+          abortReason: res.abortReason,
+        }
   }
   write("hmoc-steward-acp guided configuration (Enter picks default, Ctrl+C cancels)\n")
   let projectScope = Boolean(initialProjectScope)
@@ -389,20 +494,22 @@ export const runInteractiveConfigure = async (ctx) => {
 
   let bridge = preset === "same-provider" ? "same-provider" : true
   let granularDenyPolicy = "explicit-only"
-  let variants = {}
   let customBins = {}
+  let customOptIns = {}
   if (preset === "custom") {
     bridge = await promptChoice(ask, write, "Default subagent bridge mode across Harnesses:", BRIDGE_OPTIONS, 0)
     if (bridge === null) return { cancelled: true }
     granularDenyPolicy = await promptChoice(ask, write, "Granular deny persistence policy:", DENY_OPTIONS, 0)
     if (granularDenyPolicy === null) return { cancelled: true }
-    const overrides = await promptCustomOverrides(ask, write, detectedHarnesses, resolveExe)
+    const compat = await promptCompatOptIns(ask, write, existingOptions, Boolean(ctx.reset))
+    if (compat === null) return { cancelled: true }
+    customOptIns = compat.customOptIns
+    const overrides = await promptCustomOverrides(ask, write, active.detectedHarnesses, resolveExe)
     if (overrides === null) return { cancelled: true }
-    variants = overrides.variants
     customBins = overrides.customBins
   }
 
-  const configuredOptions = mergeHarnessOptions({ existingOptions, preset, bridge, granularDenyPolicy, variants, customBins })
+  const configuredOptions = mergeHarnessOptions({ existingOptions, preset, bridge, granularDenyPolicy, customBins, customOptIns, reset: Boolean(ctx.reset) })
   const extra = extraEntryProps(active.existingEntry)
   const existingPkg = typeof active.existingEntry === "string" ? active.existingEntry : isRecord(active.existingEntry) && typeof active.existingEntry.package === "string" ? active.existingEntry.package : undefined
   const projectedPkg = existingPkg !== undefined && familyOfPluginSpec(existingPkg) !== "old" ? existingPkg : spec

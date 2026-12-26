@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { testRender, useRenderer } from "@opentui/solid"
-import { createProductionUpdatePort, registerStewardProviderRpc, type StewardProviderRpcDeps } from "../src/delegation/provider-rpc"
+import * as providerRpcModule from "../src/delegation/provider-rpc"
+import { registerStewardProviderRpc, type StewardProviderRpcDeps } from "../src/delegation/provider-rpc"
 import { setupDelegation } from "../src/delegation/server"
-import { antigravityProfile } from "../src/harness-antigravity"
-import { claudeAcpProfile, devinProfile, githubCopilotProfile, type HarnessProfile } from "../src/harness-profile"
+import { devinProfile, type HarnessProfile } from "../src/harness-profile"
 import { createGranularDenyKvStore } from "../src/opencode/granular-deny-kv"
 import { createOAuthIntegrationController } from "../src/opencode/oauth-integration"
 import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
@@ -102,7 +102,6 @@ const makeProvidersFixture = (): ProviderSummaryView[] => [
       { accountId: "acc_local", label: "bob@local.example", active: false, recordedAt: "2026-12-10T00:00:00Z", ownership: "steward-local" },
     ],
     env: [],
-    updateState: { status: "available", availableVersion: "1.5.27" },
   },
   {
     harnessId: "devin",
@@ -117,7 +116,6 @@ const makeProvidersFixture = (): ProviderSummaryView[] => [
     authStatus: "signed-out",
     accounts: [],
     env: [],
-    updateState: { status: "available", availableVersion: "3000.16.17" },
   },
   {
     harnessId: "claude-acp",
@@ -132,7 +130,6 @@ const makeProvidersFixture = (): ProviderSummaryView[] => [
     authStatus: "signed-out",
     accounts: [],
     env: [],
-    updateState: { status: "available", availableVersion: "0.116.0" },
   },
   {
     harnessId: "github-copilot",
@@ -140,7 +137,6 @@ const makeProvidersFixture = (): ProviderSummaryView[] => [
     displayName: "GitHub Copilot",
     enabled: true,
     version: "1.0.122",
-    runtimeVariant: "cli",
     binaryPath: null,
     detectedBinaryPath: "/usr/local/bin/copilot",
     bridgeMode: "same-provider",
@@ -148,11 +144,10 @@ const makeProvidersFixture = (): ProviderSummaryView[] => [
     authStatus: "signed-out",
     accounts: [],
     env: [],
-    updateState: { status: "idle" },
   },
 ]
 
-describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating & scoped denies", () => {
+describe("ACP-V2-47: Production TUI & Desktop GUI parity, retired update/add/variant absence & scoped denies", () => {
   const cleanups: Array<() => void> = []
 
   afterEach(() => {
@@ -160,207 +155,48 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
     for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
   })
 
-  test("1. Unwired capability flags (B-05): default server.ts reports all unwired; wired registry/manifest reports truthful per-harness flags", async () => {
+  test("1. Retired RPC methods (add/update/checkUpdates/setRuntimeVariant) and capabilities/updateState fields are absent in server.ts", async () => {
+    expect("createProductionUpdatePort" in providerRpcModule).toBe(false)
+    for (const method of ["providers.add", "providers.update", "providers.checkUpdates", "providers.setRuntimeVariant"] as const) {
+      expect(method in STEWARD_PROVIDER_RPC.methods).toBe(false)
+    }
+
     const dir = makeTempDir("acp47-cap-default-")
     const storage = hostStorage()
     const host = pluginHostDouble({ storage, directory: dir })
     const dispose = await setupDelegation(host.context)
     try {
+      const handlers = host.rpcRegistrations.get(STEWARD_PROVIDER_RPC.id)?.handlers ?? {}
+      for (const method of ["providers.add", "providers.update", "providers.checkUpdates", "providers.setRuntimeVariant"] as const) {
+        expect(method in handlers).toBe(false)
+      }
       const listed = await invokeRpc(host, "providers.list", { scope: { kind: "global" } })
       expect(isRecord(listed)).toBe(true)
-      const caps = isRecord(listed) && isRecord(listed["capabilities"]) ? listed["capabilities"] : undefined
-      expect(caps).toEqual({
-        canAddHarness: false,
-        canApplyUpdate: false,
-        canUpdateFromSource: false,
-      })
+      expect(isRecord(listed) && "capabilities" in listed).toBe(false)
       const providers = isRecord(listed) && Array.isArray(listed["providers"]) ? listed["providers"].filter(isRecord) : []
       expect(providers.length).toBeGreaterThan(0)
       for (const p of providers) {
-        expect(p["canApplyUpdate"]).toBe(false)
-        expect(p["canUpdateFromSource"]).toBe(false)
+        expect("updateState" in p).toBe(false)
+        expect("canApplyUpdate" in p).toBe(false)
+        expect("canUpdateFromSource" in p).toBe(false)
+        expect("runtimeVariant" in p).toBe(false)
       }
     } finally {
       await dispose()
     }
-
-    // Wired registryPort + resolveExpectedSha256 exposes truthful capabilities (fromSource only for open-source adapters).
-    const wiredDir = makeTempDir("acp47-cap-wired-")
-    const wiredStorage = hostStorage()
-    const wiredHost = pluginHostDouble({ storage: wiredStorage, directory: wiredDir })
-    const osEnv = { platform: process.platform, arch: process.arch, env: process.env, homedir: wiredDir }
-    const settingsStore = createProviderSettingsStore({ storage: wiredStorage, secretStore: createMemorySecretStore(), osEnv })
-    const profiles: readonly HarnessProfile[] = [antigravityProfile, devinProfile, claudeAcpProfile, githubCopilotProfile]
-    const oauth = createOAuthIntegrationController({
-      profiles, storage: wiredStorage, settingsStore, cwd: wiredDir, accountsRoot: join(wiredDir, "accounts"),
-      osEnv, resolveBinary: () => FAKE_BIN, onAuthChanged: async () => {},
-    })
-    const prov = makeBinaryProvenance(FAKE_BIN)
-    const acpBinary: Record<string, AcpBinaryProvenance> = {
-      antigravity: prov, devin: prov, "claude-acp": prov, "github-copilot": prov,
-    }
-    const reg = await registerStewardProviderRpc({
-      rpc: wiredHost.context.rpc,
-      hostLabel: "wired-host",
-      cwd: wiredDir,
-      profiles,
-      settingsStore,
-      oauth,
-      storage: wiredStorage,
-      acpBinary,
-      resolveBinaryFor: () => prov,
-      resolveDetectedFor: () => FAKE_BIN,
-      resolveBridgeFor: () => true,
-      onCatalogInvalidate: async () => {},
-      onProviderReload: async () => {},
-      osEnv,
-      registryPort: { verifyRegistryEntry: async () => ({ binaryPath: FAKE_BIN }) },
-      updatePort: createProductionUpdatePort({
-        acpBinary, profiles, settingsStore, osEnv,
-        resolveExpectedSha256: async () => "a".repeat(64),
-      }),
-    })
-    try {
-      const listed = await invokeRpc(wiredHost, "providers.list", { scope: { kind: "global" } })
-      const caps = isRecord(listed) && isRecord(listed["capabilities"]) ? listed["capabilities"] : undefined
-      expect(caps).toEqual({
-        canAddHarness: true,
-        canApplyUpdate: true,
-        canUpdateFromSource: true,
-      })
-      const list = isRecord(listed) && Array.isArray(listed["providers"]) ? listed["providers"].filter(isRecord) : []
-      expect(list.find((p) => p["harnessId"] === "claude-acp")?.["canUpdateFromSource"]).toBe(true)
-      expect(list.find((p) => p["harnessId"] === "devin")?.["canUpdateFromSource"]).toBe(false)
-      expect(list.find((p) => p["harnessId"] === "antigravity")?.["canUpdateFromSource"]).toBe(false)
-      expect(list.find((p) => p["harnessId"] === "github-copilot")?.["canUpdateFromSource"]).toBe(false)
-      for (const p of list) expect(p["canApplyUpdate"]).toBe(true)
-    } finally {
-      await reg.dispose()
-      await oauth.dispose()
-    }
   })
 
-  test("1c. providers.update enforces UpdatePort capability flags (canApplyUpdate: false -> update-unverified; canUpdateFromSource: false -> from-source-refused)", async () => {
-    const dir = makeTempDir("acp47-update-cap-guard-")
-    const osEnv = { platform: process.platform, arch: process.arch, env: process.env, homedir: dir }
-    const profiles: readonly HarnessProfile[] = [claudeAcpProfile]
-    const prov = makeBinaryProvenance(FAKE_BIN)
-
-    // Case 1: UpdatePort declares canApplyUpdate: false even when applyUpdate function is present.
-    let disabledApplyCalls = 0
-    const storageA = hostStorage()
-    const hostA = pluginHostDouble({ storage: storageA, directory: dir })
-    const settingsA = createProviderSettingsStore({ storage: storageA, secretStore: createMemorySecretStore(), osEnv })
-    const oauthA = createOAuthIntegrationController({
-      profiles, storage: storageA, settingsStore: settingsA, cwd: dir, accountsRoot: join(dir, "accounts-a"),
-      osEnv, resolveBinary: () => FAKE_BIN, onAuthChanged: async () => {},
-    })
-    const regA = await registerStewardProviderRpc({
-      rpc: hostA.context.rpc,
-      hostLabel: "cap-guard-a",
-      cwd: dir,
-      profiles,
-      settingsStore: settingsA,
-      oauth: oauthA,
-      storage: storageA,
-      acpBinary: { "claude-acp": prov },
-      resolveBinaryFor: () => prov,
-      resolveDetectedFor: () => FAKE_BIN,
-      resolveBridgeFor: () => true,
-      onCatalogInvalidate: async () => {},
-      onProviderReload: async () => {},
-      osEnv,
-      updatePort: {
-        canApplyUpdate: false,
-        canUpdateFromSource: false,
-        applyUpdate: async () => {
-          disabledApplyCalls += 1
-          return { version: "9.9.9", state: { status: "idle" } }
-        },
-      },
-    })
-    try {
-      await expect(invokeRpc(hostA, "providers.update", { harnessId: "claude-acp" })).rejects.toThrow(/update-unverified/)
-      await expect(invokeRpc(hostA, "providers.update", { harnessId: "claude-acp", fromSource: true })).rejects.toThrow(/update-unverified/)
-      expect(disabledApplyCalls).toBe(0)
-    } finally {
-      await regA.dispose()
-      await oauthA.dispose()
-    }
-
-    // Case 2: UpdatePort declares canApplyUpdate: true, canUpdateFromSource: false.
-    let binaryOnlyApplyCalls = 0
-    const storageB = hostStorage()
-    const hostB = pluginHostDouble({ storage: storageB, directory: dir })
-    const settingsB = createProviderSettingsStore({ storage: storageB, secretStore: createMemorySecretStore(), osEnv })
-    const oauthB = createOAuthIntegrationController({
-      profiles, storage: storageB, settingsStore: settingsB, cwd: dir, accountsRoot: join(dir, "accounts-b"),
-      osEnv, resolveBinary: () => FAKE_BIN, onAuthChanged: async () => {},
-    })
-    const regB = await registerStewardProviderRpc({
-      rpc: hostB.context.rpc,
-      hostLabel: "cap-guard-b",
-      cwd: dir,
-      profiles,
-      settingsStore: settingsB,
-      oauth: oauthB,
-      storage: storageB,
-      acpBinary: { "claude-acp": prov },
-      resolveBinaryFor: () => prov,
-      resolveDetectedFor: () => FAKE_BIN,
-      resolveBridgeFor: () => true,
-      onCatalogInvalidate: async () => {},
-      onProviderReload: async () => {},
-      osEnv,
-      updatePort: {
-        canApplyUpdate: true,
-        canUpdateFromSource: false,
-        applyUpdate: async () => {
-          binaryOnlyApplyCalls += 1
-          return { version: "1.2.3", state: { status: "idle", message: "Updated binary" } }
-        },
-      },
-    })
-    try {
-      await expect(invokeRpc(hostB, "providers.update", { harnessId: "claude-acp", fromSource: true })).rejects.toThrow(/from-source-refused/)
-      expect(binaryOnlyApplyCalls).toBe(0)
-      const ok = await invokeRpc(hostB, "providers.update", { harnessId: "claude-acp", fromSource: false })
-      expect(isRecord(ok) ? ok["version"] : undefined).toBe("1.2.3")
-      expect(binaryOnlyApplyCalls).toBe(1)
-    } finally {
-      await regB.dispose()
-      await oauthB.dispose()
-    }
-  })
-
-  test("1b. Unwired TUI and GUI hide Add harness / Update / From source and block unwired RPC invocations while keeping Check updates live", async () => {
+  test("1b. TUI and GUI omit retired Add harness / Check updates / Update / From source / Runtime variant controls while keeping Refresh live", async () => {
     const rpcCalls: Array<{ readonly method: string; readonly input: unknown }> = []
-    const providers = makeProvidersFixture().map((p) => ({
-      ...p,
-      canApplyUpdate: false,
-      canUpdateFromSource: false,
-    }))
-    const unwiredRpc = {
+    const providers = makeProvidersFixture()
+    const liveRpc = {
       "providers.list": async (input: unknown) => {
         rpcCalls.push({ method: "providers.list", input })
         return {
           hostLabel: "prod-host",
           lastCheckedAt: null,
           providers,
-          capabilities: { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false },
         }
-      },
-      "providers.checkUpdates": async (input: unknown) => {
-        rpcCalls.push({ method: "providers.checkUpdates", input })
-        return { checkedAt: "2026-12-13T12:00:00Z", updates: {} }
-      },
-      "providers.update": async (input: unknown) => {
-        rpcCalls.push({ method: "providers.update", input })
-        throw new Error("CS-SEC-03: must never be invoked when unwired")
-      },
-      "providers.add": async (input: unknown) => {
-        rpcCalls.push({ method: "providers.add", input })
-        throw new Error("CS-SEC-03: must never be invoked when unwired")
       },
       "providers.permissions.listDenies": async (input: unknown) => {
         rpcCalls.push({ method: "providers.permissions.listDenies", input })
@@ -373,8 +209,8 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
     let ctxHost: ReturnType<typeof createTestContext> | undefined
     const rendered = await testRender(
       () => {
-        ctxHost = createTestContext(useRenderer(), "/tmp/tui-unwired", {
-          client: { rpc: () => unwiredRpc },
+        ctxHost = createTestContext(useRenderer(), "/tmp/tui-retired-controls", {
+          client: { rpc: () => liveRpc },
           promptAnswer: () => "should-not-prompt",
           confirmAnswer: true,
         })
@@ -393,43 +229,44 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
       expect(f0).not.toContain("U update")
       expect(f0).not.toContain("f src")
       expect(f0).not.toContain("n add")
-      expect(f0).toContain("u check")
+      expect(f0).not.toContain("u check")
+      expect(f0).not.toContain("Updates [")
+      expect(f0).toContain("r refresh")
 
-      // Navigate to Claude Agent ACP and press n, shift+u, f -> zero add/update calls!
+      // Navigate to Claude Agent ACP and press n, u, shift+u, f, m -> zero calls!
       rendered.mockInput.pressArrow("down")
       rendered.mockInput.pressArrow("down")
       await tick(rendered, 30)
+      const callsBefore = rpcCalls.length
       rendered.mockInput.pressKey("n")
+      rendered.mockInput.pressKey("u")
       rendered.mockInput.pressKey("u", { shift: true })
       rendered.mockInput.pressKey("f")
+      rendered.mockInput.pressKey("m")
       await tick(rendered, 40)
-      expect(rpcCalls.some((c) => c.method === "providers.add")).toBe(false)
-      expect(rpcCalls.some((c) => c.method === "providers.update")).toBe(false)
+      expect(rpcCalls.length).toBe(callsBefore)
 
-      // Check updates ('u') still works.
-      rendered.mockInput.pressKey("u")
+      // Refresh ('r') stays live.
+      const listBefore = rpcCalls.filter((c) => c.method === "providers.list").length
+      rendered.mockInput.pressKey("r")
       await tick(rendered, 40)
-      expect(rpcCalls.some((c) => c.method === "providers.checkUpdates")).toBe(true)
+      expect(rpcCalls.filter((c) => c.method === "providers.list").length).toBeGreaterThan(listBefore)
     } finally {
       rendered.renderer.destroy()
     }
 
-    // Psychoscript GUI check: unwired capabilities hide Add harness / Update / From source and fail closed.
+    // Psychoscript GUI check: retired buttons absent while Refresh stays live.
     const guiCalls: Array<{ readonly method: string; readonly input: unknown }> = []
     const gui = mountPsychoscriptGui({
       rpc: {
-        ...unwiredRpc,
-        "providers.checkUpdates": async (input: unknown) => {
-          guiCalls.push({ method: "providers.checkUpdates", input })
-          return { checkedAt: "2026-12-13T12:00:00Z", updates: {} }
-        },
-        "providers.update": async (input: unknown) => {
-          guiCalls.push({ method: "providers.update", input })
-          throw new Error("CS-SEC-03: must never be called")
-        },
-        "providers.add": async (input: unknown) => {
-          guiCalls.push({ method: "providers.add", input })
-          throw new Error("CS-SEC-03: must never be called")
+        ...liveRpc,
+        "providers.list": async (input: unknown) => {
+          guiCalls.push({ method: "providers.list", input })
+          return {
+            hostLabel: "prod-host",
+            lastCheckedAt: null,
+            providers,
+          }
         },
       },
     })
@@ -439,12 +276,12 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
     expect(findNode(guiRoot, (node) => node.type === "button" && node.props["text"] === "Add harness")).toBeUndefined()
     expect(findNode(guiRoot, (node) => node.type === "button" && node.props["text"] === "Update")).toBeUndefined()
     expect(findNode(guiRoot, (node) => node.type === "button" && node.props["text"] === "From source")).toBeUndefined()
-    expect(findNode(guiRoot, (node) => node.type === "button" && node.props["text"] === "Check updates")).toBeDefined()
-    await gui.press(guiRoot, "Check updates")
+    expect(findNode(guiRoot, (node) => node.type === "button" && node.props["text"] === "Check updates")).toBeUndefined()
+    expect(findNode(guiRoot, (node) => node.type === "button" && node.props["text"] === "Refresh")).toBeDefined()
+    const guiListBefore = guiCalls.filter((c) => c.method === "providers.list").length
+    await gui.press(guiRoot, "Refresh")
     await gui.flush()
-    expect(guiCalls.some((c) => c.method === "providers.checkUpdates")).toBe(true)
-    expect(guiCalls.some((c) => c.method === "providers.update")).toBe(false)
-    expect(guiCalls.some((c) => c.method === "providers.add")).toBe(false)
+    expect(guiCalls.filter((c) => c.method === "providers.list").length).toBeGreaterThan(guiListBefore)
   })
 
   test("2. TUI Antigravity auth UX prompts for label + isolation, offers external CLI option, and renders PendingTuiAuth.copyCommand explicitly", async () => {
@@ -455,7 +292,6 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
         hostLabel: "local",
         lastCheckedAt: null,
         providers,
-        capabilities: { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false },
       }),
       "providers.auth.start": async (input: Record<string, unknown>) => {
         authStartCalls.push(input)
@@ -569,7 +405,6 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
           hostLabel: "local-gui",
           lastCheckedAt: null,
           providers: providers.map((p) => ({ ...p, accounts: p.accounts.map((a) => ({ ...a })), env: p.env.map((e) => ({ ...e })) })),
-          capabilities: { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false },
         }
       },
       "providers.auth.renameAccount": async (input: unknown) => {
@@ -586,10 +421,11 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
     gui.render("github-copilot-acp")
     await gui.flush()
 
-    // 3a. Deep-link by providerId ("github-copilot-acp" -> selects GitHub Copilot).
+    // 3a. Deep-link by providerId ("github-copilot-acp" -> selects GitHub Copilot) without retired Runtime variant.
     const copilotRoot = gui.render("github-copilot-acp")
     expect(nodeText(copilotRoot)).toContain("GitHub Copilot")
-    expect(findNode(copilotRoot, (node) => node.type === "select" && node.props["label"] === "Runtime variant")).toBeDefined()
+    expect(findNode(copilotRoot, (node) => node.type === "select" && node.props["label"] === "Runtime variant")).toBeUndefined()
+    expect(findNode(copilotRoot, (node) => node.type === "button" && node.props["text"] === "Refresh")).toBeDefined()
 
     // 3b. Deep-link by harnessId ("devin"), manual switch, and re-navigation after target clears.
     const devinRoot = gui.render("devin")
@@ -716,7 +552,6 @@ describe("ACP-V2-47: Production TUI & Desktop GUI parity, unwired-action gating 
         hostLabel: "local",
         lastCheckedAt: null,
         providers: [makeProvidersFixture()[1]!],
-        capabilities: { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false },
       }),
       "providers.permissions.listDenies": async (input: { readonly scope?: ProviderScope; readonly projectRoot?: string }) => {
         listDenyInputs.push(input)

@@ -54,25 +54,27 @@ describe("native Harness registration", () => {
   })
 
   test("setup publishes only first-class providers, native agents and hooks", async () => {
+    const defaultProfiles = RUNTIME_PROFILES.filter((profile) => profile.defaultTier !== "compatibility")
     const { host } = await boot()
     expect([...host.providers.keys()].sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "cursor",
       "devin",
-      "github-copilot-acp",
     ])
-    expect(host.languages.size).toBe(5)
+    expect(host.languages.size).toBe(3)
     expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
     expect([...host.skills.keys()]).toEqual(["hmoc-steward-acp-onboarding"])
     expect([...host.commands.keys()]).toEqual(["acp-doctor"])
     expect([...host.rpcRegistrations.keys()]).toEqual(["hmoc-steward.providers"])
     expect(host.prompts).toEqual([])
 
-    for (const profile of RUNTIME_PROFILES) {
+    for (const profile of defaultProfiles) {
       const provider = host.providers.get(profile.provider)
       expect(provider?.["package"]).toBe(nativeProviderPackage())
       expect(provider?.["activation"]).toBe("enabled")
+      expect(provider?.["settings"]).toMatchObject({
+        hmocSteward: { schemaVersion: 1, pluginId: "hmoc-steward-acp" },
+      })
       expect(provider?.["models"]).toBeTypeOf("object")
       expect(host.languages.has(profile.provider)).toBe(true)
 
@@ -88,15 +90,15 @@ describe("native Harness registration", () => {
       "execute.before",
     ])
     expect(hooks.filter((hook) => hook.surface === "aisdk").map((hook) => hook.name)).toEqual([
-      "language", "language", "language", "language", "language",
+      "language", "language", "language",
     ])
     const sessionHooks = hooks.filter((hook) => hook.surface === "session").map((hook) => hook.name)
     expect(sessionHooks).toEqual(expect.arrayContaining([
       "context", "compaction", "generate", "model.request", "retry", "fork",
     ]))
     expect(sessionHooks).not.toContain("experimental.model.resolve")
-    expect(sessionHooks.filter((name) => name === "model.request")).toHaveLength(5)
-    expect(sessionHooks.filter((name) => name === "retry")).toHaveLength(5)
+    expect(sessionHooks.filter((name) => name === "model.request")).toHaveLength(3)
+    expect(sessionHooks.filter((name) => name === "retry")).toHaveLength(3)
     expect(sessionHooks.filter((name) => name === "prompt")).toHaveLength(1)
     expect(sessionHooks.filter((name) => name === "fork")).toHaveLength(1)
     // Finding #1: only the read-only `permission.evaluate` consent witness hook is registered.
@@ -161,9 +163,10 @@ describe("native Harness registration", () => {
       hostDoubleProviderBase(host.context).set("devin", external)
       const cleanup = await plugin.setup(host.context)
       if (typeof cleanup === "function") cleanups.push(cleanup)
+      const defaultProfiles = RUNTIME_PROFILES.filter((profile) => profile.defaultTier !== "compatibility")
       expect(hostDoubleProviderBase(host.context).get("devin")).toBe(external)
       expect(host.languages.has("devin")).toBe(false)
-      expect(host.languages.size).toBe(RUNTIME_PROFILES.length - 1)
+      expect(host.languages.size).toBe(defaultProfiles.length - 1)
 
       const allBlocked = pluginHostDouble({})
       cleanups.push(() => rmSync(allBlocked.context.location.directory, { recursive: true, force: true }))
@@ -182,7 +185,9 @@ describe("native Harness registration", () => {
   })
 
   test("OpenCode built-in github-copilot provider coexists untouched alongside Steward github-copilot-acp", async () => {
-    const host = pluginHostDouble({})
+    const host = pluginHostDouble({
+      options: { harnesses: { "github-copilot": { optIn: true } } },
+    })
     cleanups.push(() => rmSync(host.context.location.directory, { recursive: true, force: true }))
     const builtinCopilot = {
       provider: { id: "github-copilot", name: "GitHub Copilot", package: "@opencode/ai/providers/openai/responses" },
@@ -228,7 +233,15 @@ describe("native Harness registration", () => {
     process.env.PATH = tmp
     process.env.HOME = tmp
     try {
-      const host = pluginHostDouble({ directory: tmp })
+      const host = pluginHostDouble({
+        directory: tmp,
+        options: {
+          harnesses: {
+            "claude-acp": { optIn: true },
+            "github-copilot": { optIn: true },
+          },
+        },
+      })
       const cleanup = await plugin.setup(host.context)
       try {
         expect(existsSync(marker)).toBe(false)
@@ -273,10 +286,8 @@ describe("native Harness registration", () => {
     const { host, cleanup } = await boot()
     expect([...host.providers.keys()].sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "cursor",
       "devin",
-      "github-copilot-acp",
     ])
     if (typeof cleanup !== "function") throw new Error("native setup returned no cleanup")
     await cleanup()
@@ -371,7 +382,7 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
     expect(preparedAgy({ cwd: tmp, events: {} }).acpBinaryProvenance.path).toBeTruthy()
   })
 
-  test("providers.setBinaryPath validates executables and providers.update enforces CS-SEC-03 fromSource policy", async () => {
+  test("providers.setBinaryPath validates executables and retired providers.update/add/checkUpdates/setRuntimeVariant handlers are absent", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "m6-bin-"))
     cleanups.push(() => rmSync(tmp, { recursive: true, force: true }))
     const storage = hostStorage()
@@ -410,12 +421,6 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
       resolveBridgeFor: (_p, override) => override ?? "same-provider-auto",
       onCatalogInvalidate: async () => { invalidations += 1 },
       onProviderReload: async () => { reloads += 1 },
-      updatePort: {
-        applyUpdate: async ({ installDir }) => ({
-          version: "0.114.0",
-          state: { status: "idle", message: installDir },
-        }),
-      },
     })
 
     const reg = host.rpcRegistrations.get(STEWARD_PROVIDER_RPC.id)!
@@ -434,22 +439,10 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
     expect(invalidations).toBe(1)
     expect(reloads).toBe(1)
     expect(host.prompts).toEqual([])
-
-    // Proprietary closed-source CLIs refuse fromSource: true.
-    for (const closed of ["antigravity", "agy", "devin", "cursor"]) {
-      const refused = await reg.handlers["providers.update"]!(
-        { harnessId: closed, fromSource: true },
-        rpcContext,
-      )
-      expect(refused).toMatchObject({ type: "rejected", data: { code: "from-source-refused", harnessId: closed } })
-    }
-
-    // Open-source adapter fromSource: true targets plugin-managed installDir only.
-    const open = await reg.handlers["providers.update"]!(
-      { harnessId: "claude-acp", fromSource: true },
-      rpcContext,
-    )
-    expect(open).toMatchObject({ harnessId: "claude-acp", version: "0.114.0" })
+    expect("providers.update" in reg.handlers).toBe(false)
+    expect("providers.add" in reg.handlers).toBe(false)
+    expect("providers.checkUpdates" in reg.handlers).toBe(false)
+    expect("providers.setRuntimeVariant" in reg.handlers).toBe(false)
   })
 
   test("OAuth single-flight cleans orphaned accountDir on cancel/failure and advances authEpoch on complete/switch/logout", async () => {
@@ -546,13 +539,7 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
     expect(cursorProfile.delegatedMode).toBe("agent")
 
     expect(githubCopilotProfile.launch.acpVersion).toBe("1.0.129")
-    expect(githubCopilotProfile.launch.variantArgv?.("npx", "cli")).toEqual(["npx", "-y", "@github/copilot@1.0.129", "--acp"])
-    expect(githubCopilotProfile.launch.variantArgv?.("npx", "language-server")).toEqual([
-      "npx",
-      "-y",
-      "@github/copilot-language-server@1.582.0",
-      "--acp",
-    ])
+    expect(githubCopilotProfile.launch.argv("npx")).toEqual(["npx", "-y", "@github/copilot@1.0.129", "--acp"])
 
     expect(claudeAcpDialect.toolRole?.("Agent")).toBe("subagent")
     expect(claudeAcpDialect.toolRole?.("Task")).toBe("subagent")
@@ -599,10 +586,43 @@ describe("M6 R4 provider control plane, env isolation, OAuth & supply-chain poli
     const legacyClaude = resolveLaunch(claudeAcpProfile.launch, {}, tmp, { CLAUDE_CODE_ACP: fakeClaude })
     expect(legacyClaude.outcome).toMatchObject({ kind: "resolved", executable: expect.any(String), argv: [expect.any(String)] })
 
-    const copilotLs = resolveLaunch(githubCopilotProfile.launch, { optionBin: fakeNpx, runtimeVariant: "language-server" }, tmp, {})
-    expect(copilotLs.outcome.kind).toBe("resolved")
-    if (copilotLs.outcome.kind === "resolved") {
-      expect(copilotLs.outcome.argv.slice(1)).toEqual(["-y", "@github/copilot-language-server@1.582.0", "--acp"])
+    const copilotCli = resolveLaunch(githubCopilotProfile.launch, { optionBin: fakeNpx }, tmp, {})
+    expect(copilotCli.outcome.kind).toBe("resolved")
+    if (copilotCli.outcome.kind === "resolved") {
+      expect(copilotCli.outcome.argv.slice(1)).toEqual(["-y", "@github/copilot@1.0.129", "--acp"])
     }
+  })
+
+  test("DEC-STRAT-10 editor.update initializes undefined provider.settings and preserves sibling settings keys", async () => {
+    const host = pluginHostDouble()
+    cleanups.push(() => rmSync(host.context.location.directory, { recursive: true, force: true }))
+    hostDoubleProviderBase(host.context).set("devin", {
+      provider: {
+        id: "devin",
+        name: "Devin",
+        package: nativeProviderPackage(),
+      },
+      models: new Map([["nd-delegate", { id: "nd-delegate" }]]),
+    })
+    hostDoubleProviderBase(host.context).set("antigravity", {
+      provider: {
+        id: "antigravity",
+        name: "Antigravity",
+        package: nativeProviderPackage(),
+        settings: { existingKey: "keep", timeout: 45_000 },
+      },
+      models: new Map([["nd-delegate", { id: "nd-delegate" }]]),
+    })
+    const cleanup = await plugin.setup(host.context)
+    if (typeof cleanup === "function") cleanups.push(cleanup)
+
+    expect(host.providers.get("devin")?.["settings"]).toEqual({
+      hmocSteward: { schemaVersion: 1, pluginId: "hmoc-steward-acp" },
+    })
+    expect(host.providers.get("antigravity")?.["settings"]).toEqual({
+      existingKey: "keep",
+      timeout: 45_000,
+      hmocSteward: { schemaVersion: 1, pluginId: "hmoc-steward-acp" },
+    })
   })
 })

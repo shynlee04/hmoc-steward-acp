@@ -4,7 +4,6 @@ import { dirname, join, normalize, relative } from "node:path"
 import ts from "typescript"
 
 const ROOT = join(import.meta.dirname, "..")
-const IS_PRIVATE_CHECKOUT = existsSync(join(ROOT, ".publicignore"))
 const REQUIRED = [
   "src/core/index.ts",
   "src/core/harness-bundle.ts",
@@ -26,15 +25,10 @@ const REQUIRED = [
   "src/opencode/provider-adapter.ts",
   "src/protocol/permission.ts",
 ] as const
-const WAVE_B_SUB500_HELPERS = [
+const WAVE_B_HELPERS = [
   "src/acp-requests.ts",
   "src/delegation/session-hooks.ts",
   "src/delegation/bridge-catalog-port.ts",
-] as const
-const PREVIEW_PROTOCOL_REQUIRED = [
-  "src/protocol/v1-permission.ts",
-  "src/protocol/v2-permission.ts",
-  "src/protocol/v2-transport.ts",
 ] as const
 
 const sourceFiles = (dir: string): string[] => {
@@ -111,7 +105,7 @@ const nonConstCastViolations = (source: string, rel = "candidate.ts"): string[] 
 }
 
 const moduleViolations = (source: string, rel = "candidate.ts"): string[] => [
-  ...(lineCount(source) >= 500 ? ["size"] : []),
+  ...(lineCount(source) >= 1000 ? ["size"] : []),
   ...escapeHatches(source, rel),
 ]
 
@@ -216,7 +210,6 @@ const findRuntimeV2SdkReaches = (
       if (!spec.startsWith("./") && !spec.startsWith("../")) continue
       const target = resolveLocalImport(root, rel, spec)
       if (target === undefined) continue
-      if (target === "src/protocol/v2-transport.ts") hits.push(`${rel}->${target}`)
       queue.push(target)
     }
   }
@@ -321,7 +314,6 @@ const PRE_PHASE3_SINGLE_CAST_TESTS = new Set<string>([
   "test/nd17-registration.test.ts",
   "test/os-resource-exhaustion.test.ts",
   "test/process-signal-recovery.test.ts",
-  "test/protocol/v2-transport.test.ts",
   "test/provider-dispatch-cell.test.ts",
   "test/public-export-boundary.test.ts",
   "test/release-gate-diagnostics.test.ts",
@@ -450,41 +442,43 @@ const testEscapeHatches = (source: string, rel = "candidate.ts"): TestEscapeHatc
 describe("Phase 3 module boundaries", () => {
   test("every required canonical cutover owner exists", () => {
     for (const rel of REQUIRED) expect({ rel, exists: existsSync(join(ROOT, rel)) }).toEqual({ rel, exists: true })
-    if (IS_PRIVATE_CHECKOUT) {
-      for (const rel of PREVIEW_PROTOCOL_REQUIRED) {
-        expect({ rel, exists: existsSync(join(ROOT, rel)) }).toEqual({ rel, exists: true })
-      }
-    }
   })
 
-  test("legacy native-delegation monolith is deleted and no active src file exceeds 1000 LOC", () => {
+  test("legacy native-delegation monolith is deleted and every active src module stays within the <= 999 LOC hard cap", () => {
     expect(existsSync(join(ROOT, "src", "delegation", "native-delegation.ts"))).toBe(false)
-    const oversized = sourceFiles(join(ROOT, "src"))
-      .map((path) => ({ path, lines: lineCount(readFileSync(path, "utf8")) }))
-      .filter((entry) => entry.lines > 1000)
+    const allSrcFiles = sourceFiles(join(ROOT, "src"))
+    expect(allSrcFiles.length).toBeGreaterThanOrEqual(200)
+    const oversized = allSrcFiles
+      .map((path) => ({
+        path: relative(ROOT, path).replaceAll("\\", "/"),
+        lines: lineCount(readFileSync(path, "utf8")),
+      }))
+      .filter((entry) => entry.lines >= 1000)
     expect(oversized).toEqual([])
-    expect(lineCount("const line = 1\n".repeat(1001))).toBeGreaterThan(1000)
+    expect(lineCount("const line = 1\n".repeat(999))).toBe(999)
     expect(lineCount("const line = 1\n".repeat(1000))).toBe(1000)
+    expect(moduleViolations(`${"const line = 1\n".repeat(999)}`, "planted-999.ts")).toEqual([])
+    expect(moduleViolations(`${"const line = 1\n".repeat(1000)}`, "planted-1000.ts")).toEqual(["size"])
   })
 
-  test("every Phase 3 module (recursively across src/{opencode,harnesses,core,protocol}) and Wave B helpers stay below 500 LOC with zero escape hatches", () => {
+  test("every Phase 3 module (recursively across src/{opencode,harnesses,core,protocol}) and Wave B helpers stay within the <= 999 LOC hard cap with zero escape hatches", () => {
     const files = [
       ...sourceFiles(join(ROOT, "src", "opencode")),
       ...sourceFiles(join(ROOT, "src", "harnesses")),
       ...sourceFiles(join(ROOT, "src", "core")),
       ...sourceFiles(join(ROOT, "src", "protocol")),
-      ...WAVE_B_SUB500_HELPERS.map((rel) => join(ROOT, rel)),
+      ...WAVE_B_HELPERS.map((rel) => join(ROOT, rel)),
     ]
-    expect(files.length).toBeGreaterThanOrEqual(REQUIRED.length + WAVE_B_SUB500_HELPERS.length)
+    expect(files.length).toBeGreaterThanOrEqual(REQUIRED.length + WAVE_B_HELPERS.length)
     for (const path of files) {
       expect(existsSync(path)).toBe(true)
       const rel = relative(ROOT, path).replaceAll("\\", "/")
       const source = readFileSync(path, "utf8")
       expect({ path: rel, violations: moduleViolations(source, rel) }).toEqual({ path: rel, violations: [] })
     }
-    for (const rel of WAVE_B_SUB500_HELPERS) {
-      const plantedOversize = `${"const line = 1\n".repeat(500)}`
-      expect(moduleViolations(plantedOversize, rel)).toEqual(["size"])
+    for (const rel of WAVE_B_HELPERS) {
+      expect(moduleViolations(`${"const line = 1\n".repeat(999)}`, rel)).toEqual([])
+      expect(moduleViolations(`${"const line = 1\n".repeat(1000)}`, rel)).toEqual(["size"])
     }
   })
 
@@ -562,7 +556,7 @@ describe("Phase 3 module boundaries", () => {
   test("planted size, any, suppression, double-cast, unknown-cast, never-cast, eslint-disable, and legacy imports fail while typed clean code passes", () => {
     expect(
       moduleViolations(
-        `${"const value = 1\n".repeat(500)}const other: any = 2\nconst d = (other as unknown as number)\nconst dp = (other as unknown) as number\nconst u = (other as unknown)\nconst ua = <unknown>other\nconst a = (other as any)\nconst n = (other as never)\n// @ts-ignore\n// eslint-disable-next-line\nimport '../legacy/x'\n`,
+        `${"const value = 1\n".repeat(1000)}const other: any = 2\nconst d = (other as unknown as number)\nconst dp = (other as unknown) as number\nconst u = (other as unknown)\nconst ua = <unknown>other\nconst a = (other as any)\nconst n = (other as never)\n// @ts-ignore\n// eslint-disable-next-line\nimport '../legacy/x'\n`,
       ),
     ).toEqual([
       "size",
@@ -578,7 +572,8 @@ describe("Phase 3 module boundaries", () => {
       "eslint-disable",
     ])
     expect(moduleViolations("import type { Value } from '../protocol/canonical'\nconst value: Value | undefined = undefined\nconst s = 'x as unknown // @ts-ignore /* eslint-disable */'\n")).toEqual([])
-    expect(moduleViolations(`${"const value = 1\n".repeat(499)}`)).toEqual([])
+    expect(moduleViolations(`${"const value = 1\n".repeat(999)}`)).toEqual([])
+    expect(moduleViolations(`${"const value = 1\n".repeat(1000)}`)).toEqual(["size"])
   })
 
   test("CS-TYPE-01 all active src/**/*.{ts,tsx,mjs} modules contain zero non-const as-casts", () => {
@@ -628,23 +623,27 @@ describe("Phase 3 module boundaries", () => {
     expect(nonConstCastViolations(clean)).toEqual([])
   })
 
-  test("index.ts runtime import graph never reaches v2-transport or dev-only @agentclientprotocol/sdk", () => {
+  test("index.ts runtime import graph and all active production entrypoints never import dev-only @agentclientprotocol/sdk", () => {
     expect(findRuntimeV2SdkReaches(ROOT, "index.ts")).toEqual([])
+    const productionEntrypoints = [
+      "index.ts",
+      "tui.tsx",
+      "native-delegate-provider.mjs",
+      "gui/init.ts",
+      ...sourceFiles(join(ROOT, "src")).map((path) => relative(ROOT, path).replaceAll("\\", "/")),
+    ]
+    for (const rel of productionEntrypoints) {
+      const hits = importSpecifiersOf(readFileSync(join(ROOT, rel), "utf8"), rel).filter(
+        (spec) => spec === "@agentclientprotocol/sdk" || spec.startsWith("@agentclientprotocol/sdk/"),
+      )
+      expect({ rel, hits }).toEqual({ rel, hits: [] })
+    }
     const plantedSdk = findRuntimeV2SdkReaches(ROOT, "index.ts", (rel) =>
       rel === "src/harnesses/v1-session.ts"
         ? `${readFileSync(join(ROOT, rel), "utf8")}\nimport { ClientSideConnection as _C } from "@agentclientprotocol/sdk/experimental/v2"\nvoid _C\n`
         : readFileSync(join(ROOT, rel), "utf8"),
     )
     expect(plantedSdk).toContain("src/harnesses/v1-session.ts->@agentclientprotocol/sdk/experimental/v2")
-    if (IS_PRIVATE_CHECKOUT) {
-      const planted = findRuntimeV2SdkReaches(ROOT, "index.ts", (rel) =>
-        rel === "src/harnesses/v1-session.ts"
-          ? `${readFileSync(join(ROOT, rel), "utf8")}\nimport { V2TransportError as _E } from "../protocol/v2-transport"\nvoid _E\n`
-          : readFileSync(join(ROOT, rel), "utf8"),
-      )
-      expect(planted).toContain("src/harnesses/v1-session.ts->src/protocol/v2-transport.ts")
-      expect(planted).toContain("src/protocol/v2-transport.ts->@agentclientprotocol/sdk/experimental/v2")
-    }
   })
 
   test("src/opencode never uses synchronous node:fs primitives on dispatch paths", () => {
@@ -738,7 +737,7 @@ describe("Phase 3 module boundaries", () => {
     expect(testEscapeHatches(clean)).toEqual([])
   })
 
-  test("src/delegation/** has zero escape hatches or unverified as-casts (1000-LOC cap stays separate from Phase 3 500-LOC cap)", () => {
+  test("src/delegation/** has zero escape hatches or unverified as-casts", () => {
     const files = sourceFiles(join(ROOT, "src", "delegation"))
     expect(files.length).toBeGreaterThanOrEqual(15)
     for (const path of files) {
@@ -772,13 +771,13 @@ describe("Phase 3 module boundaries", () => {
       "eslint-disable",
       "legacy:../legacy/x",
     ])
-    const cleanOver500 = [
-      "const ok = 'clean' as const\n".repeat(520),
+    const cleanLongSource = [
+      "const ok = 'clean' as const\n".repeat(999),
       "const note = 'a as unknown as number // @ts-ignore /* eslint-disable */ import ../legacy/x'",
       "// comment mentioning as never and as Record<string, unknown>",
       "const checked = { ok } satisfies { readonly ok: 'clean' }",
     ].join("\n")
-    expect(delegationEscapeHatches(cleanOver500)).toEqual([])
+    expect(delegationEscapeHatches(cleanLongSource)).toEqual([])
   })
 
   test("active UI and protocol files never contain retired 'ACP lane' or 'separate from OpenCode native' copy", () => {

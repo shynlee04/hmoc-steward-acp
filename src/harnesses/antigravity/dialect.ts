@@ -18,6 +18,17 @@ import {
   type WireDialect,
 } from "../../wire-dialect-core"
 import {
+  BRIDGE_MCP_SERVER_ALIASES,
+  BRIDGE_MCP_SERVER_NAME,
+  buildMcpCallEvidence,
+  parseMcpRouteUriEvidence,
+  parsePrefixedUnderscoreMcpName,
+  parseStructuredMcpOperands,
+  STANDARD_MCP_SERVER_KEYS,
+  STANDARD_MCP_TOOL_KEYS,
+  type McpCallEvidence,
+} from "../../wire-dialect-mcp"
+import {
   asInputRecord,
   asJsonArray,
   asPlainRecord,
@@ -237,6 +248,128 @@ const antigravityVendorTarget = (name: string | undefined, input: Readonly<Recor
   }
 }
 
+const ANTIGRAVITY_MCP_WRAPPER_SERVER_KEYS: readonly string[] = [...STANDARD_MCP_SERVER_KEYS, "server", "Server"]
+const ANTIGRAVITY_MCP_WRAPPER_TOOL_KEYS: readonly string[] = [...STANDARD_MCP_TOOL_KEYS, "tool", "Tool"]
+const AGY_BRIDGE_SERVER_ALIAS_RE = /^opencode[-_]bridge_[0-9a-f]{8,16}$/i
+const AGY_PREFIXED_BRIDGE_CALL_RE = /^mcp_(opencode[-_]bridge_[0-9a-f]{8,16})_(.+)$/i
+
+const normalizeAgyServerToken = (
+  raw: string,
+): { readonly server: string; readonly rawServer?: string } =>
+  AGY_BRIDGE_SERVER_ALIAS_RE.test(raw)
+    ? { server: BRIDGE_MCP_SERVER_NAME, rawServer: raw }
+    : { server: raw }
+
+const parseAgyPrefixedMcpName = (
+  name: string | undefined,
+): { readonly server: string; readonly rawServer?: string; readonly tool: string } | undefined => {
+  if (name === undefined || !name.startsWith("mcp_")) return undefined
+  const suffixed = AGY_PREFIXED_BRIDGE_CALL_RE.exec(name)
+  if (suffixed !== null) {
+    const rawServer = suffixed[1]!
+    const tool = suffixed[2]!.trim()
+    if (tool === "" || /[\s\p{Cc}]/u.test(tool)) return undefined
+    return { server: BRIDGE_MCP_SERVER_NAME, rawServer, tool }
+  }
+  return parsePrefixedUnderscoreMcpName(name, BRIDGE_MCP_SERVER_ALIASES)
+}
+
+const agyServerTokensCompatible = (
+  a: { readonly server: string; readonly rawServer?: string },
+  b: { readonly server: string; readonly rawServer?: string },
+): boolean => {
+  if (a.rawServer !== undefined && b.rawServer !== undefined) {
+    return a.rawServer.toLowerCase().replaceAll("-", "_") === b.rawServer.toLowerCase().replaceAll("-", "_")
+  }
+  return a.server.replaceAll("-", "_") === b.server.replaceAll("-", "_")
+}
+
+const extractAntigravityMcpCall = (call: ForeignToolCall): McpCallEvidence => {
+  const input = asInputRecord(call.rawInput)
+  const metaRec = asPlainRecord(call._meta)
+  const isWrapper = call.name === "call_mcp_tool"
+  const structured = parseStructuredMcpOperands(
+    input,
+    isWrapper ? ANTIGRAVITY_MCP_WRAPPER_SERVER_KEYS : STANDARD_MCP_SERVER_KEYS,
+    isWrapper ? ANTIGRAVITY_MCP_WRAPPER_TOOL_KEYS : STANDARD_MCP_TOOL_KEYS,
+  )
+  const nativeRole =
+    call.name !== undefined &&
+    ANTIGRAVITY_SPELLINGS.toolRoles !== undefined &&
+    Object.hasOwn(ANTIGRAVITY_SPELLINGS.toolRoles, call.name)
+      ? ANTIGRAVITY_SPELLINGS.toolRoles[call.name]
+      : undefined
+  if (nativeRole !== undefined) {
+    return structured.kind === "none"
+      ? { kind: "none" }
+      : { kind: "conflict", reason: "native-role-shadowing" }
+  }
+  if (structured.kind === "conflict") return { kind: "conflict", reason: "conflicting-structured-mcp-operands" }
+  const routeUri = parseMcpRouteUriEvidence(input, metaRec)
+  const prefixed = parseAgyPrefixedMcpName(call.name)
+
+  if (structured.kind === "found") {
+    const normStruct = normalizeAgyServerToken(structured.server)
+    if (call.name !== undefined && call.name.startsWith("mcp_")) {
+      const rawServerToken = normStruct.rawServer ?? normStruct.server
+      const exactMatch =
+        call.name === `mcp_${rawServerToken}_${structured.tool}` ||
+        call.name === `mcp_${rawServerToken.replaceAll("-", "_")}_${structured.tool}`
+      const compatiblePrefixed =
+        prefixed !== undefined &&
+        agyServerTokensCompatible(prefixed, normStruct) &&
+        prefixed.tool === structured.tool
+      if (!exactMatch && !compatiblePrefixed) {
+        return { kind: "conflict", reason: "conflicting-prefixed-and-structured-mcp" }
+      }
+    }
+    const rawServer = normStruct.rawServer ?? prefixed?.rawServer
+    return buildMcpCallEvidence({
+      server: normStruct.server,
+      ...(rawServer === undefined ? {} : { rawServer }),
+      tool: structured.tool,
+      routeUri,
+      source: isWrapper ? "wrapper" : "structured",
+    })
+  }
+
+  if (structured.kind === "partial" && prefixed !== undefined) {
+    if (structured.server !== undefined) {
+      const normStruct = normalizeAgyServerToken(structured.server)
+      const serverMatches =
+        agyServerTokensCompatible(prefixed, normStruct) ||
+        call.name?.startsWith(`mcp_${structured.server}_`) === true ||
+        call.name?.startsWith(`mcp_${structured.server.replaceAll("-", "_")}_`) === true
+      if (!serverMatches) return { kind: "conflict", reason: "conflicting-partial-mcp-server" }
+      if (structured.tool !== undefined && prefixed.tool !== structured.tool) {
+        return { kind: "conflict", reason: "conflicting-partial-mcp-tool" }
+      }
+      const rawServer = prefixed.rawServer ?? normStruct.rawServer
+      return buildMcpCallEvidence({
+        server: prefixed.server,
+        ...(rawServer === undefined ? {} : { rawServer }),
+        tool: prefixed.tool,
+        routeUri,
+        source: "name",
+      })
+    }
+    if (structured.tool !== undefined && prefixed.tool !== structured.tool) {
+      return { kind: "conflict", reason: "conflicting-partial-mcp-tool" }
+    }
+  }
+
+  if (prefixed !== undefined) {
+    return buildMcpCallEvidence({
+      server: prefixed.server,
+      ...(prefixed.rawServer === undefined ? {} : { rawServer: prefixed.rawServer }),
+      tool: prefixed.tool,
+      routeUri,
+      source: "name",
+    })
+  }
+  return { kind: "none" }
+}
+
 const enrichAntigravityFacts = (call: ForeignToolCall, base: ForeignToolFacts): ForeignToolFacts => {
   const input = asInputRecord(call.rawInput)
   let pattern = base.pattern
@@ -244,6 +377,18 @@ const enrichAntigravityFacts = (call: ForeignToolCall, base: ForeignToolFacts): 
   let observationTarget = base.observationTarget
   let planText = base.planText
   let editHunkCount = base.editHunkCount
+  let mcpServer = base.mcpServer
+  let mcpTool = base.mcpTool
+  if (base.toolRole === undefined) {
+    const parsedMcp = extractAntigravityMcpCall(call)
+    if (parsedMcp.kind === "conflict") {
+      mcpServer = undefined
+      mcpTool = undefined
+    } else if (parsedMcp.kind === "tool-call") {
+      mcpServer = parsedMcp.server
+      mcpTool = parsedMcp.tool
+    }
+  }
   if (input !== undefined) {
     if (call.name === "invoke_subagent") {
       const roleDesc = options?.description === undefined ? firstNonBlank(input, ["Role", "role"]) : undefined
@@ -310,12 +455,17 @@ const enrichAntigravityFacts = (call: ForeignToolCall, base: ForeignToolFacts): 
     observationTarget === base.observationTarget &&
     planText === base.planText &&
     editHunkCount === base.editHunkCount &&
+    mcpServer === base.mcpServer &&
+    mcpTool === base.mcpTool &&
     failureClass === undefined
   ) {
     return base
   }
+  const { mcpServer: _dropMcpServer, mcpTool: _dropMcpTool, ...restBase } = base
   return {
-    ...base,
+    ...restBase,
+    ...(mcpServer === undefined ? {} : { mcpServer }),
+    ...(mcpTool === undefined ? {} : { mcpTool }),
     ...(pattern === undefined ? {} : { pattern }),
     ...(options === undefined ? {} : { options }),
     ...(observationTarget === undefined ? {} : { observationTarget }),
@@ -450,6 +600,7 @@ export const antigravityDialect: WireDialect = {
   sessionVendorCatalog: decodeAntigravityVendorCatalog,
   acceptsUnadvertisedHttpMcp: true,
   escapeSlashCommands: true,
+  syntheticMcpInputKeys: ["toolSummary", "toolAction"],
   toolRole: (name) =>
     ANTIGRAVITY_SPELLINGS.toolRoles !== undefined && Object.hasOwn(ANTIGRAVITY_SPELLINGS.toolRoles, name)
       ? ANTIGRAVITY_SPELLINGS.toolRoles[name]
@@ -473,6 +624,7 @@ export const antigravityDialect: WireDialect = {
     }
   },
   permissionSpellings: ANTIGRAVITY_PERMISSION_SPELLINGS,
+  extractMcpCall: extractAntigravityMcpCall,
   toolFacts: (call) => enrichAntigravityFacts(call, antigravityToolFacts(call)),
   parseToolCall: (call) => {
     const res = antigravityParseToolCall(call)

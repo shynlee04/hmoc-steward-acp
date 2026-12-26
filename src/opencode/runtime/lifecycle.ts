@@ -8,8 +8,7 @@ import { evictForeignBinding } from "./foreign-subagents"
 import { journal } from "./journal"
 import { cancelSessionMcpBridgeInFlight, closeAllMcpBridges, closeSessionMcpBridge } from "./mcp-bridge-session"
 import { driverCloseDetail, turnCancelledDetail } from "./permission-outcomes"
-import { cancelTurnPermissions, clearTurnSettledAsks, settleRequest } from "./permission-requests"
-import { releaseFsWaiters } from "./permissions-fs"
+import { cancelTurnPermissions, clearTurnSettledAsks, settleRequest } from "./permission-asks"
 import { accountKeyOf, mapDelete } from "./runtime-account-maps"
 import { hasActiveSlotWork } from "./slot-liveness"
 import type { ProviderRuntime } from "./state"
@@ -160,6 +159,8 @@ export const evictSessionMaps = (runtime: ProviderRuntime, sessionID: string): v
 export const forgetSession = async (runtime: ProviderRuntime, sessionID: string): Promise<void> => {
   runtime.deletedSessions.add(sessionID)
   runtime.permissionRouter.abortByNativeSession(sessionID)
+  const deadlineMs = sessionCancelSettleMs()
+  runtime.parkedFlights.beginCancel(sessionID, "closed", deadlineMs)
   await closeSessionMcpBridge(runtime, sessionID)
   await closeSessionMcpBridge(runtime, `${PENDING_SWITCH_PREFIX}${sessionID}`)
   for (const [key, pending] of [...runtime.pendingByRequest.entries()]) {
@@ -167,9 +168,7 @@ export const forgetSession = async (runtime: ProviderRuntime, sessionID: string)
       settleRequest(runtime, key, "reject", turnCancelledDetail(runtime, pending.toolCall))
     }
   }
-  releaseFsWaiters(runtime, sessionID)
   runtime.foreignReplayChannels.unregister(sessionID)
-  const deadlineMs = sessionCancelSettleMs()
   if (runtime.inFlight.get(sessionID)?.phase === "admission") {
     const preempter = runtime.admissionPreempters.get(sessionID)
     if (preempter !== undefined) await awaitBounded(preempter(), deadlineMs)
@@ -181,6 +180,7 @@ export const forgetSession = async (runtime: ProviderRuntime, sessionID: string)
   }
   const settle = runtime.settlingTurns.get(sessionID)
   if (settle !== undefined) await awaitBounded(settle, deadlineMs)
+  runtime.parkedFlights.forgetSession(sessionID)
   evictSessionMaps(runtime, sessionID)
   clearSessionAbortState(runtime, sessionID)
   settleIdle(runtime)
@@ -240,6 +240,10 @@ export const forceSettleTimedOutTurn = async (
     deadlineMs: input.deadlineMs,
   })
   input.disarmForeignTurn()
+  runtime.parkedFlights.markTainted(
+    input.childSessionID,
+    input.terminalError?.message ?? `cancel settlement timed out after ${input.deadlineMs}ms`,
+  )
   cancelSessionMcpBridgeInFlight(runtime, input.hostSessionId, input.childSessionID)
   cancelTurnPermissions(runtime, input.foreignSessionID, input.childSessionID, input.turnId, {
     ...(accountId === undefined ? {} : { accountId }),
@@ -271,11 +275,7 @@ export const forceSettleTimedOutTurn = async (
     runtime.admissionAccountIds.delete(input.childSessionID)
   }
   clearClaimedPostAbortWake(runtime, input.childSessionID, input.claimSignal)
-  if (runtime.settlingTurns.get(input.childSessionID) === input.settled) {
-    runtime.settlingTurns.delete(input.childSessionID)
-  }
   runtime.activeTurnTimeouters.delete(input.childSessionID)
-  input.markSettled()
   if (input.finalizer !== undefined) {
     input.finalizer.finalize({
       reason: "cancelled",
@@ -293,8 +293,15 @@ export const forceSettleTimedOutTurn = async (
     try { input.streamState.controller?.close() } catch {}
   }
   input.finalizeBridgeDropped?.()
-  await recycleUnresponsiveTransport(runtime, slot, input)
-  settleIdle(runtime)
+  try {
+    await recycleUnresponsiveTransport(runtime, slot, input)
+  } finally {
+    if (runtime.settlingTurns.get(input.childSessionID) === input.settled) {
+      runtime.settlingTurns.delete(input.childSessionID)
+    }
+    input.markSettled()
+    settleIdle(runtime)
+  }
 }
 
 export const settleBoundedCancel = async (
@@ -320,9 +327,9 @@ export const settleBoundedCancel = async (
 export const isDriverIdleForAuthRecycle = (runtime: ProviderRuntime): boolean =>
   runtime.inFlight.size === 0 &&
   runtime.activeStreams.size === 0 &&
+  !runtime.parkedFlights.hasAnyActive() &&
   !runtime.foreignReplayChannels.hasPendingOrActive() &&
   runtime.pendingByRequest.size === 0 &&
-  runtime.fsGateWaiters.size === 0 &&
   !runtime.permissionRouter.hasPending() &&
   runtime.options.permissionBridge?.hasPending?.() !== true &&
   !runtime.enginePool.liveSlots().some((slot) => hasActiveSlotWork(runtime, slot))
@@ -343,7 +350,6 @@ export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
   // Publish non-admission and settle open asks / cancel streams synchronously before any await.
   runtime.permissionRouter.disposeAll()
   for (const [key, pending] of [...runtime.pendingByRequest.entries()]) settleRequest(runtime, key, "reject", driverCloseDetail(runtime, pending.toolCall))
-  releaseFsWaiters(runtime)
   const replayDrained = runtime.foreignReplayChannels.disposeAll()
   for (const [entryKey, foreignSessionID, tracker] of runtime.subagentsByForeign.scopedEntries()) {
     mapDelete(runtime.subagentsByForeign, foreignSessionID, entryKey, entryKey !== undefined)
@@ -351,11 +357,25 @@ export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
     runtime.releasingSubagents.add(releasing)
     void releasing.then(() => runtime.releasingSubagents.delete(releasing))
   }
+  const closeDeadlineMs = sessionCancelSettleMs()
+  const parkedBeforeClose = new Set(runtime.parkedFlights.activeEntries().map((entry) => entry.identity.childSessionID))
+  runtime.parkedFlights.beginCancelAll("closed", closeDeadlineMs)
   const activeTurnCancels = [...runtime.activeForeignTurns.values()]
-    .filter((turn) => runtime.inFlight.get(turn.nativeSessionID)?.phase === "compaction")
+    .filter(
+      (turn) =>
+        runtime.inFlight.get(turn.nativeSessionID)?.phase === "compaction" ||
+        parkedBeforeClose.has(turn.nativeSessionID),
+    )
     .map((turn) => (turn.cancelTurn ? Promise.resolve(turn.cancelTurn()).catch(() => { }) : undefined))
     .filter((entry): entry is Promise<void> => entry !== undefined)
-  const bridgesClosed = closeAllMcpBridges(runtime)
+  const parkedSettling = [...parkedBeforeClose]
+    .map((childSessionID) => runtime.settlingTurns.get(childSessionID))
+    .filter((entry): entry is Promise<void> => entry !== undefined)
+    .map((settle) => awaitBounded(settle, closeDeadlineMs))
+  const bridgesClosed =
+    parkedSettling.length === 0
+      ? closeAllMcpBridges(runtime)
+      : Promise.all(parkedSettling).then(() => closeAllMcpBridges(runtime))
   const nonReplayCancels = [...runtime.activeStreams]
     .filter((cancel) => !runtime.activeReplayStreams.has(cancel))
     .map((cancel) => cancel().catch(() => { }))
@@ -441,6 +461,8 @@ export const closeDriver = (runtime: ProviderRuntime): Promise<void> => {
       runtime.steerQueues.clear()
       runtime.activeTurnTimeouters.clear()
       runtime.steerTimeoutAmbiguous.clear()
+      runtime.activeAdmissionCalls.clear()
+      runtime.parkedFlights.clearAll()
       clearRuntimeAbortState(runtime)
       await runtime.enginePool.closeAll({
         onCloseError: (cause: unknown) => {

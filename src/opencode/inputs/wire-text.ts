@@ -224,6 +224,8 @@ export interface ConsumedStamp {
   readonly role: ConsumedRoleMarker
   readonly folded?: readonly FoldedInput[] | "invalid"
   readonly history?: readonly HistoryRow[] | "invalid"
+  readonly preserveCodeMode?: boolean
+  readonly erroredToolCallIds?: readonly string[]
 }
 
 export interface RoleDelivery {

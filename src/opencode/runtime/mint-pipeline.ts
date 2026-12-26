@@ -173,7 +173,7 @@ export const mintFreshTrajectoryPipeline = async (
     const ownedBound = input.bound !== undefined && isOwnedTrajectoryBinding(input.bound) ? input.bound : undefined
     const rawSeed = planSeed({
       stamp: input.stampRead.stamp,
-      prompt: promptProjection(input.call.prompt),
+      prompt: promptProjection(input.call.prompt, { preserveCodeMode: input.stampRead.stamp.preserveCodeMode }),
       priorCursor: input.bound?.consumedInputs ?? [],
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
       ...(ownedBound?.replayableCancelledInputs === undefined ? {} : { replayableCancelledInputs: ownedBound.replayableCancelledInputs }),

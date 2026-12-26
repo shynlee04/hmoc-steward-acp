@@ -16,7 +16,7 @@ import { emptyUsage } from "./language-stream"
 import { evictSessionMaps, forceSettleTimedOutTurn, settleBoundedCancel, settleIdle } from "./lifecycle"
 import { cancelSessionMcpBridgeInFlight } from "./mcp-bridge-session"
 import type { NativeOutcomeDetail } from "./permission-outcomes"
-import { cancelTurnPermissions, clearTurnSettledAsks } from "./permission-requests"
+import { cancelTurnPermissions, clearTurnSettledAsks } from "./permission-asks"
 import {
   type TurnSideEffects,
   createTurnSideEffects,
@@ -57,6 +57,9 @@ export interface Turn {
   readonly authority?: TurnAuthorityHandle
   readonly ownershipTurnId?: string
   readonly servedInputIds?: ReadonlySet<string>
+  readonly flightAbort?: AbortController
+  readonly stepSignal?: AbortSignal
+  readonly toolChoiceNone?: boolean
 }
 
 type TurnAbortMode =
@@ -88,12 +91,20 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
   let attemptSettled = false
   let attemptAbort = new AbortController()
   let attemptCancelPromise: Promise<void> | undefined
+  const flightAbort = turn.flightAbort ?? new AbortController()
+  const flightSignal = flightAbort.signal
+  const initialStepSignal = turn.stepSignal ?? turn.retry.signal
+  const flightRetry: RetryInvocation = {
+    ...turn.retry,
+    signal: flightSignal,
+  }
   const turnAbort = new AbortController()
   const turnId = `${turn.childSessionID}:${turn.sent.turn}:${++runtime.activeTurnSeq}`
   let markSettled: () => void = () => {}
   const settled = new Promise<void>((resolve) => { markSettled = resolve })
   runtime.settlingTurns.set(turn.childSessionID, settled)
-  let activeTurn: Turn = turn
+  let activeTurn: Turn = { ...turn, retry: flightRetry }
+  const authorityGen = turn.authority?.key.generation ?? 0
   const permissionScope = () => ({
     ...(activeTurn.sent.accountId === undefined ? {} : { accountId: activeTurn.sent.accountId }),
     scoped: true,
@@ -102,8 +113,8 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
   const disarmForeignTurn = (): void => {
     if (!turnAbort.signal.aborted) {
       turnAbort.abort(
-        turn.retry.signal.aborted
-          ? turn.retry.signal.reason
+        flightSignal.aborted
+          ? flightSignal.reason
           : new Error("native delegation turn settled"),
       )
     }
@@ -136,6 +147,12 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     const ownsLiveRoute =
       runtime.activeForeignTurns.getFor(activeTurn.sent.accountId, activeTurn.sent.foreignSessionID)?.turnId === turnId
     turn.authority?.revoke("cancelled")
+    runtime.parkedFlights.beginCancel(
+      activeTurn.childSessionID,
+      mode.kind === "steer" ? "steered" : "cancelled",
+      sessionCancelSettleMs(),
+      { abortFlight: false },
+    )
     if (mode.kind === "steer") {
       streamState.preemptedForSteer = true
       cancelSessionMcpBridgeInFlight(runtime, activeTurn.hostSessionId, activeTurn.childSessionID)
@@ -164,21 +181,18 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     turnOutcomeNotes.push(detail)
   }
 
-  const enqueue = (part: LanguageModelV3StreamPart): void => {
-    if (!streamState.live || streamState.controller === undefined) return
-    try {
-      streamState.controller.enqueue(part)
-      if (
-        (part.type === "text-delta" && part.delta.trim().length > 0) ||
-        part.type === "tool-input-start" ||
-        part.type === "tool-call" ||
-        part.type === "tool-result"
-      ) {
-        streamState.emittedVisibleOutput = true
-      }
-    } catch {
-      streamState.live = false
+  let runPromise: Promise<void> | undefined
+  let abortCancelTimer: ReturnType<typeof setTimeout> | undefined
+  const clearAbortCancelTimer = (): void => {
+    if (abortCancelTimer !== undefined) {
+      clearTimeout(abortCancelTimer)
+      abortCancelTimer = undefined
     }
+  }
+
+  const enqueue = (part: LanguageModelV3StreamPart): void => {
+    if (!streamState.live) return
+    flightHandle.enqueue(part)
   }
 
   const closeBlock = (kind: "text" | "reasoning"): void => {
@@ -192,7 +206,34 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     closeBlock("text")
     closeBlock("reasoning")
   }
-  const canPresent = (): boolean => streamState.live && streamState.controller !== undefined
+  const canPresent = (): boolean => streamState.live && flightHandle.canAcceptParts()
+
+  const flightHandle = runtime.parkedFlights.beginFlight({
+    identity: {
+      childSessionID: turn.childSessionID,
+      hostSessionId: turn.hostSessionId,
+      normalizedAccountId: accountKeyOf(turn.sent.accountId) ?? "default",
+    },
+    foreignSessionID: turn.sent.foreignSessionID,
+    authorityGen,
+    checkAuthority: () => (turn.authority === undefined ? !flightSignal.aborted : turn.authority.owns()),
+    flightAbort,
+    toolChoiceNone: turn.toolChoiceNone === true,
+    closeBlocks,
+    sealForStepPark: () => observations.sealForStepPark(),
+    onVisibleOutput: () => {
+      streamState.emittedVisibleOutput = true
+    },
+    onStepAttached: () => {
+      streamState.emittedVisibleOutput = false
+    },
+    cancelFromStep: async () => {
+      clearAbortCancelTimer()
+      streamState.live = false
+      await abortTurn({ kind: "stream-cancel" })
+      await settleBoundedCancel(runtime, { ...buildTimeoutBase(), runPromise })
+    },
+  })
 
   const streamText = (delta: string): void => {
     if (!canPresent()) return
@@ -221,9 +262,12 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     if (disposition === "released" && held.text !== "") streamText(held.text)
   }
 
+  let disposeEmitter: () => void = () => {}
+
   const finalizer = createTurnStreamFinalizer({
     stopUpdates: () => {
       attemptSettled = true
+      disposeEmitter()
       disarmForeignTurn()
       foreignSubagents?.bindHeldSink?.(undefined)
     },
@@ -231,36 +275,33 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
     closeBlocks,
     flushUnsettled: (resolveHeld, options) => observations.flushUnsettled(resolveHeld, options),
     resolveHeldOutcome: (id, cancelled) => foreignSubagents?.heldOutcome?.(id, cancelled),
-    isWritable: canPresent,
+    isWritable: () => streamState.live && flightHandle.hasLiveStepController(),
     enqueue,
     closeStream: () => {
-      const wasLive = streamState.live
       streamState.live = false
-      if (wasLive && streamState.controller !== undefined) {
-        try { streamState.controller.close() } catch {}
-      }
+      flightHandle.closeActiveStepStream()
     },
   })
   foreignSubagents?.bindHeldSink?.((sourceToolCallId, outcome) => {
     if (attemptSettled || finalizer.isFinalized()) return
-    const part = observations.settleHeld(sourceToolCallId, outcome)
-    if (part !== undefined) {
+    const parts = observations.settleHeldParts(sourceToolCallId, outcome)
+    if (parts.length > 0) {
       closeBlocks()
-      enqueue(part)
+      for (const part of parts) enqueue(part)
     }
   })
 
-  const emit = createTurnUpdateEmitter({
+  const emitter = createTurnUpdateEmitter({
     runtime, turn, sideEffects, streamState, observations, foreignSubagents, usageTracker,
     activeTurn: () => activeTurn, holdsFence, fenceHold, enqueue, closeBlocks, streamText, streamReasoning,
     attemptSettled: () => attemptSettled,
   })
+  const emit = emitter.emit
+  disposeEmitter = emitter.dispose
   const recordCallbackAcceptance = (source: TurnCallbackSource): void => {
     if (attemptSettled || turnAbort.signal.aborted) return
     turn.retry.observeAcceptance()
     if (source === "permission") sideEffects.permissionAsks += 1
-    else if (source === "fs-read") sideEffects.fsReads += 1
-    else sideEffects.fsWrites += 1
   }
   const settle = (outcome: PromptOutcome | undefined, error: unknown): Promise<void> => {
     usageTracker.flush()
@@ -268,14 +309,6 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
       disarmForeignTurn, foreignSubagents, turn: activeTurn, turnId, finalizer, settleHeldFence, closeBlocks, observations,
       enqueue, turnOutcomeNotes, onAbort, emit, collectOutcomeNote, streamState,
     }, outcome, error)
-  }
-
-  let abortCancelTimer: ReturnType<typeof setTimeout> | undefined
-  const clearAbortCancelTimer = (): void => {
-    if (abortCancelTimer !== undefined) {
-      clearTimeout(abortCancelTimer)
-      abortCancelTimer = undefined
-    }
   }
 
   const buildTimeoutBase = () => ({
@@ -419,10 +452,13 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
       await settle(undefined, finalError)
     } finally {
       clearAbortCancelTimer()
+      disposeEmitter()
       usageTracker.dispose()
       disarmForeignTurn()
       foreignSubagents?.bindHeldSink?.(undefined)
       turn.retry.signal.removeEventListener("abort", onAbort)
+      flightSignal.removeEventListener("abort", onAbort)
+      runtime.parkedFlights.completeFlight(turn.childSessionID, authorityGen)
       if (!streamState.cancelTimedOut) cancelTurnPermissions(runtime, activeTurn.sent.foreignSessionID, turn.childSessionID, turnId, permissionScope())
       clearTurnSettledAsks(runtime, turn.sent.foreignSessionID, turnId, turn.sent.accountId, true)
       clearTurnSinks(
@@ -431,21 +467,22 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
         emit,
         collectOutcomeNote,
         (lease) =>
-          (lease.signal === undefined || lease.signal === turn.retry.signal) &&
+          (lease.signal === undefined || lease.signal === flightSignal) &&
           (turn.authority === undefined || lease.generation === undefined || lease.generation === turn.authority.key.generation),
         turn.sent.accountId,
         true,
       )
       const currentClaim = runtime.inFlight.get(turn.childSessionID)
       if (
-        currentClaim?.signal === turn.retry.signal &&
+        currentClaim?.signal === flightSignal &&
         (turn.authority === undefined || currentClaim.generation === undefined || currentClaim.generation === turn.authority.key.generation)
       ) {
         runtime.inFlight.delete(turn.childSessionID)
         runtime.admissionAccountIds.delete(turn.childSessionID)
       }
       turn.authority?.revoke("settled")
-      clearClaimedPostAbortWake(runtime, turn.childSessionID, turn.retry.signal)
+      clearClaimedPostAbortWake(runtime, turn.childSessionID, initialStepSignal)
+      clearClaimedPostAbortWake(runtime, turn.childSessionID, flightSignal)
       if (runtime.deletedSessions.has(turn.childSessionID)) evictSessionMaps(runtime, turn.childSessionID)
       settleIdle(runtime)
       if (runtime.settlingTurns.get(turn.childSessionID) === settled) runtime.settlingTurns.delete(turn.childSessionID)
@@ -458,7 +495,7 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
   }
 
   const onAbort = (): void => {
-    void abortTurn({ kind: "host-abort", reason: turn.retry.signal.reason })
+    void abortTurn({ kind: "host-abort", reason: flightSignal.reason })
     if (abortCancelTimer === undefined && !attemptSettled && !streamState.cancelTimedOut && !finalizer.isFinalized()) {
       const deadlineMs = sessionCancelSettleMs()
       abortCancelTimer = setTimeout(() => {
@@ -474,20 +511,10 @@ export const turnStream = (runtime: ProviderRuntime, turn: Turn): ReadableStream
       abortCancelTimer.unref?.()
     }
   }
-  if (turn.retry.signal.aborted) onAbort()
-  else turn.retry.signal.addEventListener("abort", onAbort, { once: true })
+  if (flightSignal.aborted) onAbort()
+  else flightSignal.addEventListener("abort", onAbort, { once: true })
 
-  let runPromise: Promise<void> | undefined
-  return new ReadableStream<LanguageModelV3StreamPart>({
-    start: (c) => {
-      streamState.controller = c
-      runPromise = run()
-    },
-    cancel: async () => {
-      clearAbortCancelTimer()
-      streamState.live = false
-      await abortTurn({ kind: "stream-cancel" })
-      await settleBoundedCancel(runtime, { ...buildTimeoutBase(), runPromise })
-    },
+  return flightHandle.createInitialStepStream(initialStepSignal, () => {
+    runPromise = run()
   })
 }

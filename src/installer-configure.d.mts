@@ -31,6 +31,7 @@ export interface ReadlinePromptHandle {
 export interface ScopeTargetResolution {
   readonly configPath: string
   readonly existingEntry?: unknown
+  readonly detectedHarnesses?: Readonly<Record<string, string | undefined>>
   readonly abortReason?: "error" | "blocked"
 }
 
@@ -40,6 +41,7 @@ export interface InteractiveConfigureContext {
   readonly initialProjectScope: boolean
   readonly resolveScopeTarget: (projectScope: boolean) => string | ScopeTargetResolution
   readonly existingEntry?: unknown
+  readonly reset?: boolean
   readonly detectedHarnesses?: Readonly<Record<string, string | undefined>>
   readonly resolveExe: (candidate: string) => string | undefined
   readonly ask: (prompt: string) => Promise<string | null | undefined>
@@ -74,6 +76,10 @@ export declare const applyConfiguredPluginEntry: (
   fmt?: JsoncFormatOptions,
   options?: PlanInstallerPluginOptions,
 ) => ApplyConfiguredPluginResult
+
+export declare const isCompatibilityHarnessId: (id: string) => boolean
+
+export declare const findHarnessOptInConflicts: (options: unknown) => string[]
 
 export declare const isInteractiveTerminal: (
   input?: NodeJS.ReadableStream & { readonly isTTY?: boolean },

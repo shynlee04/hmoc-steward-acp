@@ -102,7 +102,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   if (freshTrajectory) {
     const seed = planSeed({
       stamp: stampRead.stamp,
-      prompt: promptProjection(call.prompt),
+      prompt: promptProjection(call.prompt, { preserveCodeMode: stampRead.stamp.preserveCodeMode }),
       priorCursor: bound?.consumedInputs ?? [],
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
       ...(ownedBound?.replayableCancelledInputs === undefined ? {} : { replayableCancelledInputs: ownedBound.replayableCancelledInputs }),
@@ -114,7 +114,7 @@ export const planAdmissionDelivery = async (runtime: ProviderRuntime, input: {
   } else {
     plan = planDelivery({
       stamp: stampRead.stamp,
-      prompt: promptProjection(call.prompt),
+      prompt: promptProjection(call.prompt, { preserveCodeMode: stampRead.stamp.preserveCodeMode }),
       delivered: bound?.consumedInputs ?? [],
       ...(ownedBound?.inputDispositions === undefined ? {} : { dispositions: ownedBound.inputDispositions }),
       ...(ownedBound?.replayableCancelledInputs === undefined ? {} : { replayableCancelledInputs: ownedBound.replayableCancelledInputs }),
@@ -343,7 +343,7 @@ export const prepareAdmissionSeed = async (runtime: ProviderRuntime, input: {
   // replays the same frozen bytes once (lost marker) or none (marked).
   // When creation delivers the systemPrompt (dialect `_meta` or the
   // advertised top-level field), omit duplicating operator text in Turn 1.
-  const promptRows = promptProjection(call.prompt)
+  const promptRows = promptProjection(call.prompt, { preserveCodeMode: stampRead.stamp.preserveCodeMode })
   const baselineSystem = promptRows[0]?.role === "system" ? promptRows[0].text : ""
   const roleParts = [baselineSystem, ...stampRead.stamp.role.updates].filter((part) => part.trim() !== "")
   const roleSystemText = roleParts.length > 0 ? roleParts.join("\n\n") : undefined

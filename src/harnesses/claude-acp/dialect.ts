@@ -14,6 +14,13 @@ import {
   type WireDialect,
 } from "../../wire-dialect-core"
 import {
+  buildMcpCallEvidence,
+  parseDoubleUnderscoreMcpName,
+  parseMcpRouteUriEvidence,
+  parseStructuredMcpOperands,
+  type McpCallEvidence,
+} from "../../wire-dialect-mcp"
+import {
   asInputRecord,
   asJsonArray,
   asPlainRecord,
@@ -28,12 +35,67 @@ import {
   opt,
 } from "../../wire-dialect-output"
 
-const parseClaudeMcpName = (name: string | undefined): { readonly server: string; readonly tool: string } | undefined => {
-  if (name === undefined || !name.startsWith("mcp__")) return undefined
-  const rest = name.slice("mcp__".length)
-  const sep = rest.indexOf("__")
-  if (sep <= 0 || sep + 2 >= rest.length) return undefined
-  return { server: rest.slice(0, sep), tool: rest.slice(sep + 2) }
+const extractClaudeMcpCall = (call: ForeignToolCall): McpCallEvidence => {
+  const input = asInputRecord(call.rawInput)
+  const metaRec = asPlainRecord(call._meta)
+  const claudeCode = asPlainRecord(metaRec?.claudeCode)
+  const directName = nonBlankString(call.name)
+  const metaName = nonBlankString(claudeCode?.toolName)
+  const directNativeRole = directName !== undefined && Object.hasOwn(CLAUDE_ACP_TOOL_ROLES, directName)
+    ? CLAUDE_ACP_TOOL_ROLES[directName]
+    : undefined
+  const metaNativeRole = metaName !== undefined && Object.hasOwn(CLAUDE_ACP_TOOL_ROLES, metaName)
+    ? CLAUDE_ACP_TOOL_ROLES[metaName]
+    : undefined
+  const structured = parseStructuredMcpOperands(input)
+  const directPrefixed = parseDoubleUnderscoreMcpName(directName)
+  const metaPrefixed = parseDoubleUnderscoreMcpName(metaName)
+  if (directNativeRole !== undefined || metaNativeRole !== undefined) {
+    return structured.kind === "none" && directPrefixed === undefined && metaPrefixed === undefined
+      ? { kind: "none" }
+      : { kind: "conflict", reason: "native-role-shadowing" }
+  }
+  if (
+    directName !== undefined &&
+    metaName !== undefined &&
+    directName !== metaName &&
+    (directPrefixed !== undefined || metaPrefixed !== undefined || structured.kind !== "none")
+  ) {
+    return { kind: "conflict", reason: "conflicting-claude-direct-and-meta-name" }
+  }
+  if (structured.kind === "conflict") return { kind: "conflict", reason: "conflicting-structured-mcp-operands" }
+  const routeUri = parseMcpRouteUriEvidence(input, metaRec, claudeCode)
+  const prefixed = directPrefixed ?? metaPrefixed
+  if (prefixed !== undefined) {
+    if (
+      structured.kind === "found" &&
+      (structured.server !== prefixed.server || structured.tool !== prefixed.tool)
+    ) {
+      return { kind: "conflict", reason: "conflicting-prefixed-and-structured-mcp" }
+    }
+    if (
+      structured.kind === "partial" &&
+      ((structured.server !== undefined && structured.server !== prefixed.server) ||
+        (structured.tool !== undefined && structured.tool !== prefixed.tool))
+    ) {
+      return { kind: "conflict", reason: "conflicting-prefixed-and-partial-mcp" }
+    }
+    return buildMcpCallEvidence({
+      server: prefixed.server,
+      tool: prefixed.tool,
+      routeUri,
+      source: directPrefixed !== undefined ? "name" : "meta",
+    })
+  }
+  if (structured.kind === "found") {
+    return buildMcpCallEvidence({
+      server: structured.server,
+      tool: structured.tool,
+      routeUri,
+      source: "structured",
+    })
+  }
+  return { kind: "none" }
 }
 
 const CLAUDE_ACP_TOOL_ROLES: Readonly<Record<string, ForeignToolRole>> = {
@@ -85,10 +147,13 @@ const enrichClaudeFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
   let recipient = base.recipient
   let mcpServer = base.mcpServer
   let mcpTool = base.mcpTool
-  const parsedMcp = parseClaudeMcpName(call.name)
-  if (parsedMcp !== undefined) {
-    mcpServer ??= parsedMcp.server
-    mcpTool ??= parsedMcp.tool
+  const parsedMcp = extractClaudeMcpCall(call)
+  if (parsedMcp.kind === "conflict") {
+    mcpServer = undefined
+    mcpTool = undefined
+  } else if (parsedMcp.kind === "tool-call") {
+    mcpServer = parsedMcp.server
+    mcpTool = parsedMcp.tool
   }
   if (input !== undefined) {
     switch (call.name) {
@@ -158,8 +223,9 @@ const enrichClaudeFacts = (call: ForeignToolCall, base: ForeignToolFacts): Forei
   ) {
     return base
   }
+  const { mcpServer: _dropS, mcpTool: _dropT, ...restBase } = base
   return {
-    ...base,
+    ...restBase,
     ...opt("options", options),
     ...opt("observationTarget", observationTarget),
     ...opt("planText", planText),
@@ -193,7 +259,7 @@ export const claudeAcpDialect: WireDialect = {
   }),
   toolRole: (name) => (Object.hasOwn(CLAUDE_ACP_TOOL_ROLES, name) ? CLAUDE_ACP_TOOL_ROLES[name] : undefined),
   permissionSpellings: CLAUDE_ACP_PERMISSION_SPELLINGS,
-  extractMcpIdentity: (call) => parseClaudeMcpName(call.name),
+  extractMcpCall: extractClaudeMcpCall,
   subagentCardOperands: (name) => (name === "Agent" || name === "Task" || name === "agent" || name === "task" ? "full" : undefined),
   toolFacts: (call) => enrichClaudeFacts(call, claudeBaseToolFacts(call)),
   parseToolCall: (call) => {

@@ -164,10 +164,8 @@ describe("REL-24 host admission — capability-only, version is diagnostic metad
       expect(errors.filter((line) => line.includes("missingContract"))).toHaveLength(0)
       expect([...host.providers.keys()].sort()).toEqual([
         "antigravity",
-        "claude-acp",
         "cursor",
         "devin",
-        "github-copilot-acp",
       ])
       expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
       expect([...host.skills.keys()]).toEqual(["hmoc-steward-acp-onboarding"])
@@ -227,10 +225,8 @@ describe("REL-24 host admission — required contracts", () => {
     })
     expect([...host.providers.keys()].sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "cursor",
       "devin",
-      "github-copilot-acp",
     ])
     expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
     expect(host.skills.size).toBe(0)
@@ -238,7 +234,7 @@ describe("REL-24 host admission — required contracts", () => {
     expect(host.rpcRegistrations.size).toBe(0)
   }, INSTALLER_TIMEOUT_MS)
 
-  test("a minimal host without tool.transform, skill.transform, or command.transform degrades with zero onboarding surfaces and all 5 providers registered", async () => {
+  test("a minimal host without tool.transform, skill.transform, or command.transform degrades with zero onboarding surfaces and default Tier-1 providers registered", async () => {
     const host = await boot({}, (ctx) => {
       expect(deleteHostContextPath(ctx, "tool.transform")).toBe(true)
       expect(deleteHostContextPath(ctx, "skill.transform")).toBe(true)
@@ -246,12 +242,10 @@ describe("REL-24 host admission — required contracts", () => {
     })
     expect([...host.providers.keys()].sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "cursor",
       "devin",
-      "github-copilot-acp",
     ])
-    expect(host.languages.size).toBe(5)
+    expect(host.languages.size).toBe(3)
     expect(host.tools.size).toBe(0)
     expect(host.skills.size).toBe(0)
     expect(host.commands.size).toBe(0)
@@ -286,10 +280,8 @@ describe("REL-24 host admission — required contracts", () => {
     expect(errors.filter((line) => line.includes("missingContract"))).toHaveLength(0)
     expect([...host.providers.keys()].sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "cursor",
       "devin",
-      "github-copilot-acp",
     ])
     expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
     expect([...host.skills.keys()]).toEqual(["hmoc-steward-acp-onboarding"])
@@ -304,16 +296,14 @@ describe("REL-24 host admission — required contracts", () => {
     expect(errors.filter((line) => line.includes("missingContract"))).toHaveLength(0)
     expect([...host.providers.keys()].sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "cursor",
       "devin",
-      "github-copilot-acp",
     ])
     expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
     expect([...host.skills.keys()]).toEqual(["hmoc-steward-acp-onboarding"])
     expect([...host.commands.keys()]).toEqual(["acp-doctor"])
     expect([...host.rpcRegistrations.keys()]).toEqual(["hmoc-steward.providers"])
-    expect(host.languages.size).toBe(5)
+    expect(host.languages.size).toBe(3)
   }, INSTALLER_TIMEOUT_MS)
 })
 

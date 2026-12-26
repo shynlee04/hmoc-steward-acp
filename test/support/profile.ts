@@ -67,6 +67,7 @@ export const THIRD_WIRE_UPDATE = {
 export const thirdHarnessDialect: WireDialect = {
   id: "fixture",
   displayName: "Fixture",
+  extractMcpCall: standardDialect.extractMcpCall,
   updateMeta: (update) => {
     const meta = asRecord(asRecord(update)?._meta)
     const toolName = asString(meta?.[THIRD_WIRE.meta.toolName])

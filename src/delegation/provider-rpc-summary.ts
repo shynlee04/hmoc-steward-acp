@@ -15,11 +15,8 @@ import {
   terminateSubprocess,
   type CrossOsEnv,
 } from "../cross-os-platform"
-import {
-  defaultRuntimeVariantFor,
-  supportsOpenSourceUpdate,
-  type HarnessProfile,
-} from "../harness-profile"
+import type { HarnessProfile } from "../harness-profile"
+import { defaultTierOf } from "../harnesses/registry"
 import { authKindForHarness, harnessUiDescriptor } from "../harness-ui-descriptors"
 import type { AcpBinaryProvenance } from "../launch-resolution"
 import {
@@ -29,8 +26,7 @@ import {
   type AuthStateDocument,
 } from "../opencode/harness-auth-state"
 import { sanitizeUrlsInText } from "../opencode/native-observation-format"
-import type { CustomProviderRecord, ProviderSettingsStore } from "../opencode/provider-settings-store"
-import type { HarnessRuntimeVariant } from "../project-options"
+import { ProviderSettingsUnreadableError, type CustomProviderRecord, type ProviderSettingsStore } from "../opencode/provider-settings-store"
 import type {
   ProviderAccountView,
   ProviderBillingMode,
@@ -39,13 +35,12 @@ import type {
   ProviderEnvEntryView,
   ProviderScope,
   ProviderSummaryView,
-  ProviderUpdateState,
 } from "../protocol/provider-rpc"
 
 const VERSION_TOKEN_RE = /\b(\d+\.\d+\.\d+)\b/
 const VERSION_PROBE_TIMEOUT_MS = 1_200
 
-export const probeBinaryVersionOnce = async (
+const probeBinaryVersionOnce = async (
   binaryPath: string,
   osEnv: CrossOsEnv,
   launchEnv: NodeJS.ProcessEnv,
@@ -239,20 +234,18 @@ export interface ProviderSummaryBuilderContext {
   readonly settingsStore: ProviderSettingsStore
   readonly storage: { readonly get: (key: string) => Promise<unknown> }
   readonly acpBinary: Readonly<Record<string, AcpBinaryProvenance>>
-  readonly resolveDetectedFor: (profile: HarnessProfile, runtimeVariant?: HarnessRuntimeVariant) => string | null
+  readonly resolveDetectedFor: (profile: HarnessProfile) => string | null
   readonly resolveBridgeFor: (profile: HarnessProfile, override?: ProviderBridgeMode) => ProviderBridgeMode
-  readonly resolveRuntimeVariantFor?: (profile: HarnessProfile, override?: HarnessRuntimeVariant) => HarnessRuntimeVariant | undefined
+  readonly resolveDefaultEnabled?: (profile: HarnessProfile, scope: ProviderScope) => boolean
   readonly resolveAuthEpoch?: (harnessId: string) => number
-  readonly updateStates: ReadonlyMap<string, ProviderUpdateState>
   readonly probedVersionCache: Map<string, string | null>
-  readonly canApplyUpdate: boolean
-  readonly canUpdateFromSourceBase: boolean
 }
 
 export const buildBuiltinProviderSummary = async (
   ctx: ProviderSummaryBuilderContext,
   scope: ProviderScope,
   profile: HarnessProfile,
+  options?: { readonly failOnUnreadable?: boolean },
 ): Promise<ProviderSummaryView> => {
   const sameNormalizedPath = (a: string | null | undefined, b: string | null | undefined): boolean =>
     a !== null && a !== undefined && b !== null && b !== undefined &&
@@ -279,7 +272,17 @@ export const buildBuiltinProviderSummary = async (
     return detected
   }
 
-  const detail = await ctx.settingsStore.getEffectiveOverrideDetail(scope, profile.id)
+  const detailResult = await ctx.settingsStore.getEffectiveOverrideResult(scope, profile.id)
+  if (detailResult.kind === "unreadable" && options?.failOnUnreadable === true) {
+    throw new ProviderSettingsUnreadableError(detailResult.scope === "global" ? { kind: "global" } : scope, detailResult.cause)
+  }
+  const unreadable = detailResult.kind === "unreadable"
+  const detail = unreadable
+    ? {
+        override: {},
+        sources: { enabled: "default" as const, binaryPath: "default" as const, bridgeMode: "default" as const },
+      }
+    : detailResult.value
   const override = detail.override
   const authDoc = await readAuthState(ctx.storage, profile.id).catch(() => undefined)
   const accounts: ProviderAccountView[] = (authDoc?.accounts ?? []).map((entry) => ({
@@ -296,13 +299,10 @@ export const buildBuiltinProviderSummary = async (
   const declarativeBinaryPath = detail.sources.binaryPath === "declarative"
     ? override.binaryPath ?? null
     : null
-  const runtimeVariant = ctx.resolveRuntimeVariantFor?.(profile, override.runtimeVariant)
-    ?? override.runtimeVariant
-    ?? defaultRuntimeVariantFor(profile.id)
   const isActiveScope =
     scope.kind === "project" &&
     normalizeWorkspaceIdentity(scope.directory, ctx.osEnv.platform) === normalizeWorkspaceIdentity(ctx.cwd, ctx.osEnv.platform)
-  const detectedBinaryPath = ctx.resolveDetectedFor(profile, runtimeVariant)
+  const detectedBinaryPath = ctx.resolveDetectedFor(profile)
   const activeAcp = ctx.acpBinary[profile.id]
   const activeAcpPath = activeAcp?.path ?? null
   const configuredBinPath = isActiveScope ? (binaryPath ?? declarativeBinaryPath) : binaryPath
@@ -390,12 +390,17 @@ export const buildBuiltinProviderSummary = async (
       }
   const uiDescriptor = harnessUiDescriptor(profile.id)
   const cleanDisplayName = profile.copy.providerName.trim() || profile.dialect.displayName
+  const defaultTier = defaultTierOf(profile)
+  const defaultEnabled = unreadable
+    ? defaultTier !== "compatibility"
+    : (ctx.resolveDefaultEnabled?.(profile, scope) ?? defaultTier !== "compatibility")
   return {
     harnessId: profile.id,
     providerId: profile.provider,
     displayName: cleanDisplayName,
+    defaultTier,
     version,
-    enabled: override.enabled ?? true,
+    enabled: unreadable ? defaultEnabled : (override.enabled ?? defaultEnabled),
     binaryPath,
     ...(declarativeBinaryPath === null ? {} : { declarativeBinaryPath }),
     detectedBinaryPath,
@@ -409,21 +414,28 @@ export const buildBuiltinProviderSummary = async (
     authMethodOptions: uiDescriptor.authMethodOptions,
     accounts,
     env,
-    updateState: ctx.updateStates.get(profile.id) ?? { status: "idle" },
     ...(discovery === undefined ? {} : { discovery }),
     source: "builtin",
-    ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
-    canApplyUpdate: ctx.canApplyUpdate,
-    canUpdateFromSource: ctx.canUpdateFromSourceBase && supportsOpenSourceUpdate(profile.id),
   }
 }
 
 export const buildCustomProviderSummary = async (
-  ctx: Pick<ProviderSummaryBuilderContext, "settingsStore" | "updateStates" | "canApplyUpdate">,
+  ctx: Pick<ProviderSummaryBuilderContext, "settingsStore">,
   scope: ProviderScope,
   custom: CustomProviderRecord,
+  options?: { readonly failOnUnreadable?: boolean },
 ): Promise<ProviderSummaryView> => {
-  const detail = await ctx.settingsStore.getEffectiveOverrideDetail(scope, custom.harnessId)
+  const detailResult = await ctx.settingsStore.getEffectiveOverrideResult(scope, custom.harnessId)
+  if (detailResult.kind === "unreadable" && options?.failOnUnreadable === true) {
+    throw new ProviderSettingsUnreadableError(detailResult.scope === "global" ? { kind: "global" } : scope, detailResult.cause)
+  }
+  const unreadable = detailResult.kind === "unreadable"
+  const detail = unreadable
+    ? {
+        override: {},
+        sources: { enabled: "default" as const, binaryPath: "default" as const, bridgeMode: "default" as const },
+      }
+    : detailResult.value
   const override = detail.override
   const env = await ctx.settingsStore.listEnvViews(scope, custom.harnessId)
   return {
@@ -431,7 +443,7 @@ export const buildCustomProviderSummary = async (
     providerId: custom.providerId,
     displayName: custom.displayName,
     version: null,
-    enabled: override.enabled ?? true,
+    enabled: unreadable ? false : (override.enabled ?? true),
     binaryPath: override.binaryPath ?? (custom.source === "local" ? custom.agentIdOrCommand : null),
     detectedBinaryPath: null,
     acpBinarySource: null,
@@ -442,9 +454,6 @@ export const buildCustomProviderSummary = async (
     billingMode: "unknown",
     accounts: [],
     env,
-    updateState: ctx.updateStates.get(custom.harnessId) ?? { status: "idle" },
     source: custom.source,
-    canApplyUpdate: ctx.canApplyUpdate,
-    canUpdateFromSource: false,
   }
 }

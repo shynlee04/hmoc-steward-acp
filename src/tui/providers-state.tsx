@@ -1,13 +1,12 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import { batch, createMemo, createRoot, createSignal } from "solid-js"
-import { harnessUiDescriptor, supportsFromSourceUi } from "../harness-ui-descriptors"
+import { harnessUiDescriptor } from "../harness-ui-descriptors"
 import {
   STEWARD_PROVIDER_RPC,
   type ProviderAccountView,
   type ProviderBridgeMode,
   type ProviderEnvScope,
   type ProviderPermissionDenyView,
-  type ProviderRuntimeCapabilities,
   type ProviderScope,
   type ProviderSummaryView,
 } from "../protocol/provider-rpc"
@@ -21,11 +20,6 @@ import {
 export { formatRelativeChecked }
 
 const EMPTY_DENIES: readonly ProviderPermissionDenyView[] = []
-const DEFAULT_CAPABILITIES: ProviderRuntimeCapabilities = {
-  canAddHarness: false,
-  canApplyUpdate: false,
-  canUpdateFromSource: false,
-}
 
 const denyFilterForScope = (
   scope: ProviderScope,
@@ -175,7 +169,6 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
     const [hostLabel, setHostLabel] = createSignal<string>("local")
     const [lastCheckedAt, setLastCheckedAt] = createSignal<string | null>(null)
     const [providers, setProviders] = createSignal<readonly ProviderSummaryView[]>([])
-    const [capabilities, setCapabilities] = createSignal<ProviderRuntimeCapabilities>(DEFAULT_CAPABILITIES)
     const [selectedHarnessId, setSelectedHarnessId] = createSignal<string | undefined>(undefined)
     const [loading, setLoading] = createSignal<boolean>(true)
     const [busy, setBusy] = createSignal<boolean>(false)
@@ -192,12 +185,6 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       const currentId = selectedHarnessId()
       return (currentId !== undefined ? list.find((p) => p.harnessId === currentId) : undefined) ?? list[0]
     })
-
-    const canAddHarness = (): boolean => capabilities().canAddHarness
-    const canApplyUpdateFor = (p: ProviderSummaryView | undefined): boolean =>
-      p !== undefined && (p.canApplyUpdate ?? capabilities().canApplyUpdate)
-    const canUpdateFromSourceFor = (p: ProviderSummaryView | undefined): boolean =>
-      p !== undefined && (p.canUpdateFromSource ?? (capabilities().canUpdateFromSource && supportsFromSourceUi(p.harnessId)))
 
     const inPromptFlow = (): boolean => promptFlowDepth > 0
 
@@ -231,7 +218,6 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
           setHostLabel(res.hostLabel)
           setLastCheckedAt(res.lastCheckedAt)
           setProviders(res.providers)
-          setCapabilities(res.capabilities ?? DEFAULT_CAPABILITIES)
           setPermissionDenies(denyRes.denies)
           if (res.providers.length > 0 && !res.providers.some((p) => p.harnessId === selectedHarnessId())) {
             setSelectedHarnessId(res.providers[0]!.harnessId)
@@ -314,9 +300,13 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
           enabled: !p.enabled,
         })
         if (disposed) return
+        const compatSuffix =
+          res.provider.enabled && res.provider.defaultTier === "compatibility"
+            ? " (compatibility adapter active)"
+            : ""
         setNotice({
           kind: "success",
-          text: `${res.provider.displayName} ${res.provider.enabled ? "enabled" : "disabled"}.`,
+          text: `${res.provider.displayName} ${res.provider.enabled ? "enabled" : "disabled"}${compatSuffix}.`,
         })
         await refresh()
       })
@@ -336,29 +326,6 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
         setNotice({
           kind: "success",
           text: `${res.provider.displayName} subagent access: ${formatBridgeModeLabel(res.provider.bridgeMode)}.`,
-        })
-        await refresh()
-      })
-    }
-
-    const toggleRuntimeVariant = async (): Promise<void> => {
-      const p = selectedProvider()
-      if (disposed || p === undefined) return
-      if (harnessUiDescriptor(p.harnessId).defaultRuntimeVariant === undefined && p.runtimeVariant === undefined) {
-        setNotice({ kind: "info", text: `${p.displayName} uses a single ACP runtime variant.` })
-        return
-      }
-      const next = p.runtimeVariant === "language-server" ? "cli" : "language-server"
-      await runAction(async (client) => {
-        const res = await client["providers.setRuntimeVariant"]({
-          scope: scope(),
-          harnessId: p.harnessId,
-          runtimeVariant: next,
-        })
-        if (disposed) return
-        setNotice({
-          kind: "success",
-          text: `${res.provider.displayName} runtime variant: ${res.provider.runtimeVariant ?? next}.`,
         })
         await refresh()
       })
@@ -392,67 +359,6 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
           })
           await refresh()
         })
-      })
-    }
-
-    const addProvider = async (): Promise<void> => {
-      if (disposed || !canAddHarness()) return
-      await withPromptFlow(async () => {
-        const agentIdOrCommand = await ctx.ui.dialog.prompt({
-          title: "ACP Registry agent ID",
-          placeholder: "e.g. claude-acp",
-        })
-        if (disposed || agentIdOrCommand === undefined || agentIdOrCommand.trim() === "") return
-        const displayName = await ctx.ui.dialog.prompt({
-          title: "Display name (optional)",
-          placeholder: agentIdOrCommand.trim(),
-        })
-        if (disposed) return
-        await runAction(async (client) => {
-          const res = await client["providers.add"]({
-            scope: scope(),
-            source: "registry",
-            agentIdOrCommand: agentIdOrCommand.trim(),
-            ...(displayName !== undefined && displayName.trim() !== "" ? { displayName: displayName.trim() } : {}),
-          })
-          if (disposed) return
-          setSelectedHarnessId(res.provider.harnessId)
-          setNotice({ kind: "success", text: `Added ACP harness ${res.provider.displayName}.` })
-          await refresh()
-        })
-      })
-    }
-
-    const checkUpdates = async (): Promise<void> => {
-      if (disposed) return
-      await runAction(async (client) => {
-        const res = await client["providers.checkUpdates"]({})
-        if (disposed) return
-        setLastCheckedAt(res.checkedAt)
-        const availableCount = Object.values(res.updates).filter((u) => u.status === "available").length
-        setNotice({
-          kind: "info",
-          text: availableCount > 0 ? `${availableCount} harness update(s) available.` : "All checked ACP harnesses are up to date.",
-        })
-        await refresh()
-      })
-    }
-
-    const applyUpdate = async (fromSource = false): Promise<void> => {
-      const p = selectedProvider()
-      if (disposed || p === undefined) return
-      if (fromSource ? !canUpdateFromSourceFor(p) : !canApplyUpdateFor(p)) return
-      await runAction(async (client) => {
-        const res = await client["providers.update"]({
-          harnessId: p.harnessId,
-          ...(fromSource ? { fromSource: true } : {}),
-        })
-        if (disposed) return
-        setNotice({
-          kind: res.updateState.status === "error" ? "error" : "success",
-          text: res.updateState.message ?? `${p.displayName}: ${res.updateState.status}${res.version ? ` (v${res.version})` : ""}`,
-        })
-        await refresh()
       })
     }
 
@@ -844,10 +750,6 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       hostLabel,
       lastCheckedAt,
       providers,
-      capabilities,
-      canAddHarness,
-      canApplyUpdateFor,
-      canUpdateFromSourceFor,
       selectedProvider,
       setSelectedHarnessId,
       loading,
@@ -863,11 +765,7 @@ export function createProvidersTuiState(ctx: Plugin.Context, reopen: () => void)
       toggleScope,
       toggleEnabled,
       cycleBridgeMode,
-      toggleRuntimeVariant,
       editBinaryPath,
-      addProvider,
-      checkUpdates,
-      applyUpdate,
       renameAccount,
       manageAuth,
       manageEnv,

@@ -291,10 +291,6 @@ describe("ACP-V2-63 public-mode check-upstream-versions", () => {
         name: "@github/copilot",
         version: pins.copilotCli,
       }),
-      "https://registry.npmjs.org/%40github%2Fcopilot-language-server/latest": JSON.stringify({
-        name: "@github/copilot-language-server",
-        version: pins.copilotLanguageServer,
-      }),
     }
     const makeFetch =
       (overrides: Record<string, { readonly ok: boolean; readonly status: number; readonly text: string }> = {}) =>
@@ -443,7 +439,6 @@ describe("ACP-V2-63 public-mode check-upstream-versions", () => {
       "https://registry.npmjs.org/%40xai-official%2Fgrok/latest": JSON.stringify({ version: "1.0.106" }),
       "https://raw.githubusercontent.com/agentclientprotocol/registry/main/cursor/agent.json": JSON.stringify({ version: pins.cursorAcp, distribution: { binary: {} } }),
       "https://registry.npmjs.org/%40github%2Fcopilot/latest": JSON.stringify({ version: pins.copilotCli }),
-      "https://registry.npmjs.org/%40github%2Fcopilot-language-server/latest": JSON.stringify({ version: pins.copilotLanguageServer }),
       "https://registry.npmjs.org/%40synthetic%2Ftool-six/latest": JSON.stringify({ version: "1.2.4" }),
       "https://api.github.com/repos/synthetic-org/tool-seven/releases/latest": JSON.stringify({ tag_name: "v2.4.0" }),
       "https://raw.githubusercontent.com/agentclientprotocol/registry/main/tool-eight/agent.json": JSON.stringify({ version: "2026.12.23", distribution: { binary: {} } }),
@@ -568,7 +563,6 @@ describe("ACP-V2-63 public-mode check-upstream-versions", () => {
         if (url.includes("docs.devin.ai")) return { ok: true, status: 200, text: "## 3000.17.27\n" }
         if (url.includes("cursor/agent.json")) return { ok: true, status: 200, text: JSON.stringify({ version: "2026.12.10", distribution: { binary: {} } }) }
         if (url.includes("claude-agent-acp")) return { ok: true, status: 200, text: JSON.stringify({ version: "0.118.1" }) }
-        if (url.includes("copilot-language-server")) return { ok: true, status: 200, text: JSON.stringify({ version: "1.582.0" }) }
         if (url.includes("copilot/latest")) return { ok: true, status: 200, text: JSON.stringify({ version: "1.0.129" }) }
         if (url.includes("grok/latest")) return { ok: true, status: 200, text: JSON.stringify({ version: "1.0.106" }) }
         if (url.includes("sdk/latest")) return { ok: true, status: 200, text: JSON.stringify({ version: "2.15.0" }) }

@@ -66,14 +66,6 @@ export const hasActiveSlotWork = (
     if (matchesAdmissionAccount(runtime, slot, childId, singleSlot)) return true
   }
 
-  for (const waiter of runtime.fsGateWaiters.values()) {
-    if (waiter.sessionID === excludedChild) continue
-    const onSlot = runtime.childAccountIds.has(waiter.sessionID)
-      ? runtime.childAccountIds.get(waiter.sessionID) === slot.accountId
-      : singleSlot
-    if (onSlot) return true
-  }
-
   if (runtime.permissionRouter.hasPending()) {
     for (const [entryKey, subId, route] of runtime.subagentSessionToParent.scopedEntries()) {
       if (route.parentForeignSessionId === excludedForeign) continue
@@ -81,6 +73,13 @@ export const hasActiveSlotWork = (
       if (excludedChild !== undefined && parentChildId === excludedChild) continue
       if (!belongsToSlot(runtime, slot, route.parentForeignSessionId, entryKey, singleSlot)) continue
       if (runtime.permissionRouter.isRouteActive(subId, entryKey, entryKey !== undefined)) return true
+    }
+  }
+
+  for (const flight of runtime.parkedFlights.activeEntries()) {
+    if (flight.identity.childSessionID === excludedChild || flight.foreignSessionID === excludedForeign) continue
+    if (belongsToSlot(runtime, slot, flight.foreignSessionID, flight.identity.normalizedAccountId, singleSlot)) {
+      return true
     }
   }
 

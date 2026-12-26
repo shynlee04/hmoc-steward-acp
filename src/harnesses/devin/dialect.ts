@@ -21,6 +21,13 @@ import {
   type WireDialect,
 } from "../../wire-dialect-core"
 import {
+  buildMcpCallEvidence,
+  parseDoubleUnderscoreMcpName,
+  parseMcpRouteUriEvidence,
+  parseStructuredMcpOperands,
+  type McpCallEvidence,
+} from "../../wire-dialect-mcp"
+import {
   asInputRecord,
   asJsonArray,
   asPlainRecord,
@@ -85,33 +92,127 @@ const validateDevinRunSubagent = (input: Readonly<Record<string, unknown>>): str
   return undefined
 }
 
-const enrichDevinFacts = (call: ForeignToolCall, base: ForeignToolFacts): ForeignToolFacts => {
+const extractDevinMcpCall = (call: ForeignToolCall): McpCallEvidence => {
   const input = asInputRecord(call.rawInput)
-  if (input === undefined) return base
+  const metaRec = asPlainRecord(call._meta)
+  const nativeRole = call.name !== undefined && Object.hasOwn(DEVIN_TOOL_ROLES, call.name)
+    ? DEVIN_TOOL_ROLES[call.name]
+    : undefined
+  const structured = parseStructuredMcpOperands(input)
+  if (nativeRole !== undefined) {
+    return structured.kind === "none"
+      ? { kind: "none" }
+      : { kind: "conflict", reason: "native-role-shadowing" }
+  }
+  const routeUri = parseMcpRouteUriEvidence(input, metaRec)
+  if (call.name === "mcp_list_tools") {
+    if (structured.kind === "conflict") return { kind: "conflict", reason: "conflicting-list-tools-server" }
+    const serverName = input === undefined ? undefined : firstNonBlank(input, ["server_name"])
+    if (serverName === undefined) return { kind: "none" }
+    if (
+      (structured.kind === "found" || structured.kind === "partial") &&
+      structured.server !== undefined &&
+      structured.server !== serverName
+    ) {
+      return { kind: "conflict", reason: "conflicting-list-tools-server" }
+    }
+    return buildMcpCallEvidence({
+      kind: "list-tools",
+      server: serverName,
+      tool: "mcp_list_tools",
+      routeUri,
+      source: "wrapper",
+    })
+  }
+  if (structured.kind === "conflict") return { kind: "conflict", reason: "conflicting-structured-mcp-operands" }
+  const isMcpEvent = metaRec?.["cognition.ai/eventType"] === "mcp_tool_call"
+  const metaStructured = isMcpEvent ? parseStructuredMcpOperands(metaRec) : { kind: "none" as const }
+  if (metaStructured.kind === "conflict") return { kind: "conflict", reason: "conflicting-meta-mcp-operands" }
+  const prefixed = parseDoubleUnderscoreMcpName(call.name)
+
+  const servers = new Set<string>()
+  const tools = new Set<string>()
+  if (prefixed !== undefined) {
+    servers.add(prefixed.server)
+    tools.add(prefixed.tool)
+  }
+  for (const operand of [structured, metaStructured]) {
+    if (operand.kind === "found") {
+      servers.add(operand.server)
+      tools.add(operand.tool)
+    } else if (operand.kind === "partial") {
+      if (operand.server !== undefined) servers.add(operand.server)
+      if (operand.tool !== undefined) tools.add(operand.tool)
+    }
+  }
+  if (servers.size > 1 || tools.size > 1) {
+    return { kind: "conflict", reason: "conflicting-devin-mcp-operands" }
+  }
+  if (prefixed !== undefined) {
+    return buildMcpCallEvidence({
+      server: prefixed.server,
+      tool: prefixed.tool,
+      routeUri,
+      source: "name",
+    })
+  }
+  if (servers.size === 1 && tools.size === 1) {
+    const [server] = servers
+    const [tool] = tools
+    if (server !== undefined && tool !== undefined) {
+      return buildMcpCallEvidence({
+        server,
+        tool,
+        routeUri,
+        source: structured.kind === "found" ? "structured" : "meta",
+      })
+    }
+  }
+  return { kind: "none" }
+}
+
+const enrichDevinFacts = (call: ForeignToolCall, base: ForeignToolFacts): ForeignToolFacts => {
+  const parsedMcp = extractDevinMcpCall(call)
+  const mcpEnriched: ForeignToolFacts = (() => {
+    if (parsedMcp.kind === "conflict") {
+      const { mcpServer: _dropS, mcpTool: _dropT, ...cleanBase } = base
+      return cleanBase
+    }
+    if (parsedMcp.kind === "tool-call") {
+      return {
+        ...base,
+        mcpServer: parsedMcp.server,
+        mcpTool: parsedMcp.tool,
+      }
+    }
+    return base
+  })()
+  const input = asInputRecord(call.rawInput)
+  if (input === undefined) return mcpEnriched
   if (call.name === "get_output" || call.name === "kill_shell" || call.name === "write_to_process") {
     const target = firstNonBlank(input, ["shell_id", "shellId", "terminal_id", "terminalId", "id"])
-    return target === undefined || base.observationTarget !== undefined ? base : { ...base, observationTarget: target }
+    return target === undefined || mcpEnriched.observationTarget !== undefined ? mcpEnriched : { ...mcpEnriched, observationTarget: target }
   }
   if (call.name === "read_subagent") {
     const target = firstNonBlank(input, ["agent_id", "agentId", "id"])
-    return target === undefined || base.observationTarget !== undefined ? base : { ...base, observationTarget: target }
+    return target === undefined || mcpEnriched.observationTarget !== undefined ? mcpEnriched : { ...mcpEnriched, observationTarget: target }
   }
   if (call.name === "todo_write" || call.name === "update_plan") {
     const list = decodeChecklistItems(input.todos ?? input.plan, "todos")
-    if (list === undefined) return base
-    return { ...base, observationTarget: base.observationTarget ?? list.target, planText: base.planText ?? list.planText }
+    if (list === undefined) return mcpEnriched
+    return { ...mcpEnriched, observationTarget: mcpEnriched.observationTarget ?? list.target, planText: mcpEnriched.planText ?? list.planText }
   }
   if (call.name === "ask_user_question") {
     const target = decodeQuestionsTarget(input.questions)
-    return target === undefined || base.observationTarget !== undefined ? base : { ...base, observationTarget: target }
+    return target === undefined || mcpEnriched.observationTarget !== undefined ? mcpEnriched : { ...mcpEnriched, observationTarget: target }
   }
   if (call.name === "write_plan") {
     const target = firstNonBlank(input, ["title", "summary"])
-    return target === undefined || base.observationTarget !== undefined ? base : { ...base, observationTarget: target }
+    return target === undefined || mcpEnriched.observationTarget !== undefined ? mcpEnriched : { ...mcpEnriched, observationTarget: target }
   }
   if (call.name === "mcp_read_resource") {
     const target = firstNonBlank(input, ["resource_uri", "uri"])
-    return target === undefined || base.observationTarget !== undefined ? base : { ...base, observationTarget: target }
+    return target === undefined || mcpEnriched.observationTarget !== undefined ? mcpEnriched : { ...mcpEnriched, observationTarget: target }
   }
   if (call.name === "skill") {
     if (
@@ -121,8 +222,8 @@ const enrichDevinFacts = (call: ForeignToolCall, base: ForeignToolFacts): Foreig
     ) {
       const kw = asJsonArray(input.keywords)?.filter((item): item is string => typeof item === "string" && item.trim() !== "")
       const searchQuery = nonBlankString(input.search)
-      const target = base.path ?? searchQuery ?? (kw !== undefined && kw.length > 0 ? kw.join(", ") : firstNonBlank(input, ["source"]))
-      const { command: _dropSearchCmd, toolRole: _dropSkillRole, options: rawOpts, ...rest } = base
+      const target = mcpEnriched.path ?? searchQuery ?? (kw !== undefined && kw.length > 0 ? kw.join(", ") : firstNonBlank(input, ["source"]))
+      const { command: _dropSearchCmd, toolRole: _dropSkillRole, options: rawOpts, ...rest } = mcpEnriched
       const { skill: _dropSkillOpt, ...keptOpts } = rawOpts ?? {}
       return {
         ...rest,
@@ -131,36 +232,36 @@ const enrichDevinFacts = (call: ForeignToolCall, base: ForeignToolFacts): Foreig
         ...(searchQuery === undefined ? {} : { query: rest.query ?? searchQuery }),
       }
     }
-    if (base.options?.id === undefined) {
+    if (mcpEnriched.options?.id === undefined) {
       const skillName = firstNonBlank(input, ["name"])
       if (skillName !== undefined) {
-        return { ...base, toolRole: "skill", options: { ...(base.options ?? {}), id: skillName } }
+        return { ...mcpEnriched, toolRole: "skill", options: { ...(mcpEnriched.options ?? {}), id: skillName } }
       }
     }
   }
-  if (call.name !== "run_subagent") return base
-  const subagentType = base.options?.subagentType ?? firstNonBlank(input, ["profile"])
-  const description = base.options?.description ?? firstNonBlank(input, ["title"])
-  const prompt = base.options?.prompt ?? firstNonBlank(input, ["task"])
-  const background = base.options?.background ?? asBoolean(input.is_background)
-  const subagentChildId = base.subagentChildId ?? firstNonBlank(input, ["resume"])
+  if (call.name !== "run_subagent") return mcpEnriched
+  const subagentType = mcpEnriched.options?.subagentType ?? firstNonBlank(input, ["profile"])
+  const description = mcpEnriched.options?.description ?? firstNonBlank(input, ["title"])
+  const prompt = mcpEnriched.options?.prompt ?? firstNonBlank(input, ["task"])
+  const background = mcpEnriched.options?.background ?? asBoolean(input.is_background)
+  const subagentChildId = mcpEnriched.subagentChildId ?? firstNonBlank(input, ["resume"])
   if (
-    subagentType === base.options?.subagentType &&
-    description === base.options?.description &&
-    prompt === base.options?.prompt &&
-    background === base.options?.background &&
-    subagentChildId === base.subagentChildId
+    subagentType === mcpEnriched.options?.subagentType &&
+    description === mcpEnriched.options?.description &&
+    prompt === mcpEnriched.options?.prompt &&
+    background === mcpEnriched.options?.background &&
+    subagentChildId === mcpEnriched.subagentChildId
   ) {
-    return base
+    return mcpEnriched
   }
   const options: ForeignToolOptions = {
-    ...(base.options ?? {}),
+    ...(mcpEnriched.options ?? {}),
     ...(subagentType === undefined ? {} : { subagentType }),
     ...(description === undefined ? {} : { description }),
     ...(prompt === undefined ? {} : { prompt }),
     ...(background === undefined ? {} : { background }),
   }
-  return { ...base, ...(subagentChildId === undefined ? {} : { subagentChildId }), options }
+  return { ...mcpEnriched, ...(subagentChildId === undefined ? {} : { subagentChildId }), options }
 }
 
 const toDimension = (raw: unknown): UsageDimension | undefined => {
@@ -321,6 +422,7 @@ export const devinDialect: WireDialect = {
   },
   toolRole: (name) => (Object.hasOwn(DEVIN_TOOL_ROLES, name) ? DEVIN_TOOL_ROLES[name] : undefined),
   permissionSpellings: DEVIN_PERMISSION_SPELLINGS,
+  extractMcpCall: extractDevinMcpCall,
   subagentCardOperands: (name) => (name === "run_subagent" ? "description-only" : undefined),
   toolFacts: (call) => enrichDevinFacts(call, devinToolFacts(call)),
   parseToolCall: (call) => {

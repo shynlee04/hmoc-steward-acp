@@ -1,36 +1,36 @@
-import { readFileSync } from "node:fs"
-import { asPlainRecord } from "./protocol/plain-record"
+import type { PinnedRegistryAgentSnapshot } from "./core/acp-registry-manifest"
 import {
   envVar,
   executableCandidates,
   expandFallbackCandidates,
-  pathFor,
   probeExecutableFile,
   readArtifactIdentity,
   realPathOf,
   resolveCrossOsEnv,
-  verifyInstalledTargetIntegrity,
   type ArtifactIdentity,
   type ArtifactMember,
   type CrossOsEnv,
   type ExecutableFailureReason,
   type FallbackSpec,
-  type IntegrityVerdict,
   type PlatformIo,
 } from "./cross-os-platform"
+import {
+  canonicalPath,
+  causeDetail,
+  detectInstalledPackageVersion,
+  effectiveManagedInstall,
+  selectedManagedPath,
+  verifyManagedLaunchTarget,
+  type BundledCliIdentity,
+  type ManagedLaunchVerification,
+} from "./managed-antigravity-launch"
+
+export { verifyManagedLaunchTarget, type BundledCliIdentity, type ManagedLaunchVerification }
 
 interface UnavailableExecutable {
   readonly target: string
   readonly reason: "missing" | "non-executable" | "integrity"
   readonly cause: unknown
-}
-
-const causeDetail = (cause: unknown): string | undefined => {
-  if (cause === undefined) return undefined
-  const message = cause instanceof Error ? cause.message : String(cause)
-  const normalized = message.replace(/\s+/g, " ").trim()
-  if (normalized === "") return undefined
-  return normalized.length > 500 ? `${normalized.slice(0, 497)}...` : normalized
 }
 
 // Errno from launching a present executable may refer to its interpreter.
@@ -171,21 +171,12 @@ export const declaredFallbackTargets = (
   target?: ExecutableTarget,
 ): readonly string[] => {
   const ctx = ctxFor(env, target)
-  const isVariantCommand =
-    spec.variantCommand !== undefined &&
-    (command === spec.variantCommand("cli") || command === spec.variantCommand("language-server"))
-  if ((command !== spec.defaultCommand && !isVariantCommand) || resolveEnvOverride(spec, env, ctx.platform) !== undefined) {
+  if (command !== spec.defaultCommand || resolveEnvOverride(spec, env, ctx.platform) !== undefined) {
     return []
   }
-  const fallbackSpecs = isVariantCommand
-    ? (spec.homeFallback ?? []).filter((entry) => {
-        const leaf = entry.relPath.split(/[\\/]/).pop()?.toLowerCase() ?? ""
-        const cmdLower = command.toLowerCase()
-        return leaf === cmdLower || leaf.startsWith(`${cmdLower}.`)
-      })
-    : (spec.homeFallback ?? [])
+  const fallbackSpecs = spec.homeFallback ?? []
   const homeTargets = fallbackSpecs.length === 0 ? [] : expandFallbackCandidates(fallbackSpecs, ctx)
-  const managedTarget = command === spec.defaultCommand ? effectiveManagedInstall(spec, env, ctx) : undefined
+  const managedTarget = effectiveManagedInstall(spec, env, ctx)
   return managedTarget === undefined || homeTargets.includes(managedTarget)
     ? homeTargets
     : [...homeTargets, managedTarget]
@@ -208,11 +199,6 @@ export const rethrowLaunchError = (target: string, cause: unknown, env: NodeJS.P
 // engine, no process mutation.
 
 export type AcpBinarySource = "options" | "doc" | "env" | "managed" | "path" | "home" | "default"
-
-export interface BundledCliIdentity {
-  readonly package: string
-  readonly version: string
-}
 
 export interface AcpBinaryProvenance {
   readonly path: string | null
@@ -259,6 +245,7 @@ export interface LaunchSpec {
     currentManagedInstall: string | undefined,
     ctx?: Pick<CrossOsEnv, "platform" | "arch" | "homedir">,
   ) => string | undefined
+  readonly managedRootFor?: (env: NodeJS.ProcessEnv, ctx: CrossOsEnv) => string | undefined
   readonly acpVersion?: string
   readonly acpVersionForTarget?: (platform: string, arch?: string) => string | undefined
   // Exact pinned package name (`@scope/name`) whose manifest bin entry and
@@ -270,7 +257,6 @@ export interface LaunchSpec {
   readonly bundledCliPackages?: readonly string[]
   readonly defaultCommand?: string
   readonly commands?: readonly string[]
-  readonly variantCommand?: (runtimeVariant: "cli" | "language-server" | undefined) => string | undefined
   readonly fallbackCommands?: readonly string[]
   // Spec-declared fallback candidates for the default command — each
   // member names a `home`/`localAppData` base and relative path so a
@@ -292,13 +278,8 @@ export interface LaunchSpec {
     readonly binary: string
     readonly members: readonly ArtifactMember[]
   } | undefined
+  readonly managedRegistrySnapshot?: PinnedRegistryAgentSnapshot
   readonly argv: (bin: string, discovered?: string, targetPlatform?: string) => readonly string[]
-  readonly variantArgv?: (
-    bin: string,
-    runtimeVariant: "cli" | "language-server" | undefined,
-    discovered?: string,
-    targetPlatform?: string,
-  ) => readonly string[]
 }
 
 // env/managed/default-command wins all stamp `default`; only the option and
@@ -346,34 +327,6 @@ export interface ConfiguredLaunch {
   readonly optionBin?: string
   readonly docBin?: string
   readonly extraArgs?: readonly string[]
-  readonly runtimeVariant?: "cli" | "language-server"
-}
-
-const effectiveManagedInstall = (spec: LaunchSpec, env: NodeJS.ProcessEnv, ctx: CrossOsEnv): string | undefined =>
-  spec.managedInstallFor !== undefined ? spec.managedInstallFor(env, spec.managedInstall, ctx) : spec.managedInstall
-
-const canonicalPath = (path: string, ctx: CrossOsEnv, io: PlatformIo | undefined): string | undefined => {
-  try {
-    return realPathOf(path, ctx, io)
-  } catch {
-    return undefined
-  }
-}
-
-const selectedManagedPath = (
-  spec: LaunchSpec,
-  resolvedPath: string,
-  env: NodeJS.ProcessEnv,
-  ctx: CrossOsEnv,
-  io: PlatformIo | undefined,
-): string | undefined => {
-  const managed = effectiveManagedInstall(spec, env, ctx)
-  if (managed === undefined) return undefined
-  const canonical = canonicalPath(resolvedPath, ctx, io)
-  const canonicalManaged = canonicalPath(managed, ctx, io)
-  return resolvedPath === managed || canonical !== undefined && (
-    canonical === managed || canonical === canonicalManaged
-  ) ? managed : undefined
 }
 
 const acpSourceOf = (
@@ -426,32 +379,8 @@ export const selectLaunchCandidate = (
   const override = envBin === undefined || envBin === "" ? undefined : { command: envBin, source: "default" as const }
   const selected = spec.precedence === "env-first" ? override ?? configuredBin : configuredBin ?? override
   if (selected !== undefined) return selected
-  const command = spec.variantCommand?.(configured.runtimeVariant) ?? spec.defaultCommand ?? effectiveManagedInstall(spec, env, ctx)
+  const command = spec.defaultCommand ?? effectiveManagedInstall(spec, env, ctx)
   return command === undefined ? undefined : { command, source: "default" }
-}
-
-export type ManagedLaunchVerification =
-  | { readonly kind: "not-managed" }
-  | { readonly kind: "verified"; readonly managedPath: string }
-  | { readonly kind: "failed"; readonly target: string; readonly member?: string; readonly detail?: string; readonly cause?: unknown }
-
-export const verifyManagedLaunchTarget = (
-  spec: LaunchSpec,
-  resolvedPath: string,
-  env: NodeJS.ProcessEnv,
-  target?: ExecutableTarget,
-): ManagedLaunchVerification => {
-  const ctx = ctxFor(env, target)
-  const managed = selectedManagedPath(spec, resolvedPath, env, ctx, target?.io)
-  if (managed === undefined) return { kind: "not-managed" }
-  const verdict = verifyManagedSelection(managed, spec, ctx, target?.io)
-  if (verdict.ok) return { kind: "verified", managedPath: managed }
-  return {
-    kind: "failed",
-    target: resolvedPath,
-    ...(verdict.member === undefined ? {} : { member: verdict.member }),
-    ...(verdict.cause === undefined ? {} : { detail: causeDetail(verdict.cause), cause: verdict.cause }),
-  }
 }
 
 // Declared fallbacks (`homeFallback` + trailing `managedInstall`) apply only
@@ -579,17 +508,16 @@ export const resolveLaunch = (
       ...spec,
       artifactDependencies: (selected) => spec.artifactDependencies?.(realPathOf(selected, ctx, target?.io) ?? selected) ?? [],
     }, target?.io)
-    const baseArgv = spec.variantArgv !== undefined
-      ? spec.variantArgv(executable, configured.runtimeVariant, probe.resolved, ctx.platform)
-      : spec.argv(executable, probe.resolved, ctx.platform)
+    const baseArgv = spec.argv(executable, probe.resolved, ctx.platform)
     const finalArgv = configured.extraArgs !== undefined && configured.extraArgs.length > 0
       ? [...baseArgv, ...configured.extraArgs]
       : baseArgv
     // A runner-selected package is the serving artifact: stamp its pinned
-    // spec and derive the serving version from it, never from the profile's
-    // default-variant version (CLI vs language-server share one runner).
+    // spec and derive the serving version from it.
     const pkg = packageSpecFromArgv(finalArgv)
     const pkgVersion = pkg === undefined ? undefined : packageVersionFromSpec(pkg)
+    const verifiedManagedVersion =
+      managedCheck.kind === "verified" ? managedCheck.verifiedManagedVersion : undefined
     const installedPackage =
       spec.acpPackage !== undefined && pkg === undefined && acpBinarySource !== "managed"
         ? detectInstalledPackageVersion(executable, spec.acpPackage, spec.bundledCliPackages, ctx, target?.io)
@@ -603,15 +531,17 @@ export const resolveLaunch = (
         ...(identity === undefined ? {} : { identity }),
         ...(pkg === undefined ? {} : { package: pkg }),
         acpBinarySource,
-        // Version is detection, not declaration: package tokens and
-        // manifest-verified managed artifacts carry a version; a direct
-        // local binary reports null (callers probe --version) so a pinned
-        // profile constant never masquerades as the installed build.
+        // Version is detection, not declaration: package tokens, sealed
+        // registry receipts, and manifest-verified managed artifacts carry a
+        // version; a direct local binary reports null (callers probe --version)
+        // so a pinned profile constant never masquerades as the installed build.
         acpBinaryVersion: pkgVersion !== undefined
           ? pkgVersion
-          : acpBinarySource === "managed"
-            ? spec.acpVersionForTarget?.(ctx.platform, ctx.arch) ?? spec.acpVersion ?? null
-            : installedPackage?.version ?? null,
+          : verifiedManagedVersion !== undefined
+            ? verifiedManagedVersion
+            : acpBinarySource === "managed"
+              ? spec.acpVersionForTarget?.(ctx.platform, ctx.arch) ?? spec.acpVersion ?? null
+              : installedPackage?.version ?? null,
         ...(installedPackage?.bundledCli === undefined ? {} : { bundledCli: installedPackage.bundledCli }),
         ...(resolvedViaFallbackCommand ? { resolvedViaFallbackCommand: true } : {}),
         ...(resolvedViaPackageRunner ? { resolvedViaPackageRunner: true } : {}),
@@ -634,75 +564,6 @@ export const resolveLaunch = (
   }
 }
 
-const readPackageBytes = (file: string, io: PlatformIo | undefined): Uint8Array | undefined => {
-  try {
-    if (io !== undefined) return io.readFile === undefined ? undefined : io.readFile(file)
-    return readFileSync(file)
-  } catch {
-    return undefined
-  }
-}
-
-const readPackageJson = (file: string, io: PlatformIo | undefined): Readonly<Record<string, unknown>> | undefined => {
-  const bytes = readPackageBytes(file, io)
-  if (bytes === undefined) return undefined
-  try {
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes))
-    return asPlainRecord(parsed)
-  } catch {
-    return undefined
-  }
-}
-
-const packageVersionField = (record: Readonly<Record<string, unknown>>): string | undefined => {
-  const version = record["version"]
-  return typeof version === "string" && version.trim() !== "" ? version.trim() : undefined
-}
-
-const readBundledPackageIdentities = (
-  packageDir: string,
-  declaredPackages: readonly string[],
-  p: ReturnType<typeof pathFor>,
-  io: PlatformIo | undefined,
-): readonly BundledCliIdentity[] => {
-  const bundled: BundledCliIdentity[] = []
-  for (const expectedName of declaredPackages) {
-    const manifest = readPackageJson(p.join(packageDir, "node_modules", ...expectedName.split("/"), "package.json"), io)
-    if (manifest?.["name"] !== expectedName) continue
-    const version = packageVersionField(manifest)
-    if (version === undefined) continue
-    bundled.push({ package: expectedName, version })
-  }
-  return bundled
-}
-
-// Detection-not-declaration: only profiles that declare `launch.acpPackage`
-// may read installed package metadata. The executable is the canonical path
-// resolved from the probe, so a later realpath race never throws here.
-const detectInstalledPackageVersion = (
-  executable: string,
-  acpPackage: string,
-  bundledCliPackages: readonly string[] | undefined,
-  ctx: CrossOsEnv,
-  io: PlatformIo | undefined,
-): { readonly version: string; readonly bundledCli?: readonly BundledCliIdentity[] } | undefined => {
-  const p = pathFor(ctx.platform)
-  let dir = p.dirname(executable)
-  for (let depth = 0; depth < 16; depth += 1) {
-    const manifest = readPackageJson(p.join(dir, "package.json"), io)
-    if (manifest?.["name"] === acpPackage) {
-      const version = packageVersionField(manifest)
-      if (version === undefined) return undefined
-      const bundledCli = readBundledPackageIdentities(dir, bundledCliPackages ?? [], p, io)
-      return { version, ...(bundledCli.length === 0 ? {} : { bundledCli }) }
-    }
-    const parent = p.dirname(dir)
-    if (parent === dir) break
-    dir = parent
-  }
-  return undefined
-}
-
 // The frozen identity read: an artifact that vanished or went unreadable
 // between probe and hash keeps the probe's evidence, never a forged claim.
 const readIdentityQuietly = (
@@ -715,31 +576,6 @@ const readIdentityQuietly = (
   } catch {
     return undefined
   }
-}
-
-// The managed-selection pin check (MH-28/P-3): the resolved managed path's
-// install tree must hash to the registry's measured member digests —
-// primary plus every companion. A missing, corrupt, non-regular or
-// unmeasured member refuses the resolution, so a managed artifact never
-// launches on bytes nobody measured.
-const verifyManagedSelection = (
-  resolved: string,
-  spec: LaunchSpec,
-  ctx: CrossOsEnv,
-  io: PlatformIo | undefined,
-): IntegrityVerdict => {
-  const manifest = spec.managedManifest?.(ctx.platform, ctx.arch)
-  const p = pathFor(ctx.platform)
-  const primary = manifest?.members.find((member) => member.name === p.basename(resolved))
-  if (manifest === undefined || primary === undefined) {
-    return { ok: false, reason: "unmeasured", cause: new Error("managed artifact has no measured member manifest") }
-  }
-  return verifyInstalledTargetIntegrity(
-    p.dirname(resolved),
-    { binary: primary, companions: manifest.members.filter((member) => member !== primary) },
-    ctx,
-    io,
-  )
 }
 
 export const resolveAcpBinary = (
@@ -765,9 +601,8 @@ export const resolveDetectedBinaryPath = (
   cwd: string,
   env: NodeJS.ProcessEnv,
   target?: ExecutableTarget,
-  runtimeVariant?: "cli" | "language-server",
 ): string | null => {
-  const resolution = resolveLaunch(spec, runtimeVariant === undefined ? {} : { runtimeVariant }, cwd, env, target)
+  const resolution = resolveLaunch(spec, {}, cwd, env, target)
   if (resolution.outcome.kind !== "resolved" || resolution.outcome.resolvedViaPackageRunner === true) {
     return null
   }

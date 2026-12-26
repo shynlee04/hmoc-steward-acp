@@ -57,7 +57,6 @@ describe("Track 1 L4 + WF-NPT-08 UI/TUI format and detail parity", () => {
         enabled: "default",
         binaryPath: "declarative",
         bridgeMode: "default",
-        runtimeVariant: "default",
       },
       authKind: "oauth-personal",
       authStatus: "signed-in",
@@ -78,7 +77,6 @@ describe("Track 1 L4 + WF-NPT-08 UI/TUI format and detail parity", () => {
         },
       ],
       env: [],
-      updateState: { status: "idle" },
       source: "builtin",
     }
 
@@ -87,7 +85,6 @@ describe("Track 1 L4 + WF-NPT-08 UI/TUI format and detail parity", () => {
         hostLabel: "tui-parity-host",
         lastCheckedAt: null,
         providers: [provider],
-        capabilities: { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false },
       }),
       "providers.permissions.listDenies": async () => ({
         denies: [
@@ -120,8 +117,9 @@ describe("Track 1 L4 + WF-NPT-08 UI/TUI format and detail parity", () => {
     ctxHost!.dispatch("steward.acp.harnesses")
 
     const output = await untilFrame(rendered, (f) => f.includes("Antigravity") && f.includes("rm -rf /tmp/danger"))
+    const normalized = output.replace(/[│╰╯╭╮─\n]+/g, " ").replace(/\s+/g, " ")
     expect(output).toContain("Subscription OAuth")
-    expect(output).toContain("Sign in with Google OAuth via /connect or isolated Steward profile.")
+    expect(normalized).toContain("Sign in with Google OAuth via /connect or isolated Steward profile.")
     expect(output).toContain("[managed]")
     expect(output).toContain("rm -rf /tmp/danger")
   })
@@ -147,7 +145,6 @@ describe("Track 1 L4 + WF-NPT-08 UI/TUI format and detail parity", () => {
       ],
       accounts: [],
       env: [],
-      updateState: { status: "idle" },
       source: "builtin",
     }
     const claudeProvider: ProviderSummaryView = {
@@ -170,7 +167,6 @@ describe("Track 1 L4 + WF-NPT-08 UI/TUI format and detail parity", () => {
       ],
       accounts: [],
       env: [],
-      updateState: { status: "idle" },
       source: "builtin",
     }
 
@@ -181,7 +177,6 @@ describe("Track 1 L4 + WF-NPT-08 UI/TUI format and detail parity", () => {
         hostLabel: "tui-auth-label-host",
         lastCheckedAt: null,
         providers: [copilotProvider, claudeProvider],
-        capabilities: { canAddHarness: false, canApplyUpdate: false, canUpdateFromSource: false },
       }),
       "providers.auth.start": async (input: Record<string, unknown>) => {
         authStartCalls.push(input)

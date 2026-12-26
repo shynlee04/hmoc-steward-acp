@@ -11,21 +11,22 @@ import type { CatalogEvidence } from "../acp-session-core"
 import { resolveAcpBinary, resolveDetectedBinaryPath } from "../launch-resolution"
 import type { AcpBinaryProvenance, ConfiguredLaunch } from "../launch-resolution"
 import { prepareProfileEngine } from "../engine-launch"
-import { PACKAGE_NAME } from "../package-version"
-import { parseSetupOptions, resolveOptionsBin, resolveOptionsBridgeMode, resolveOptionsGranularDenyPolicy, resolveOptionsRuntimeVariant, type HarnessRuntimeVariant, type ResolvedBridgeMode } from "../project-options"
-import { defaultRuntimeVariantFor, RUNTIME_PROFILES } from "../harness-profile"
-import { ENFORCEMENT_REVISION_DIGEST, HARNESS_DIAGNOSTIC_LABELS } from "../harness-descriptors.mjs"
+import { parseSetupOptions, resolveOptionsBin, resolveOptionsBridgeMode, resolveOptionsGranularDenyPolicy, resolveOptionsOptIn, type ResolvedBridgeMode } from "../project-options"
+import { RUNTIME_PROFILES } from "../harness-profile"
+import { HARNESS_DIAGNOSTIC_LABELS } from "../harness-descriptors.mjs"
 import type { HarnessProfile } from "../harness-profile-types"
 import { boundedJournalMessage, readAuthState } from "../opencode/harness-auth-state"
 import { createGranularDenyKvStore } from "../opencode/granular-deny-kv"
+import { readOptionalHostTools } from "../opencode/mcp-bridge/host-tool-filter"
 import { createNativeIntegrationBridge, type NativeIntegrationBridge } from "../opencode/native-integration-bridge"
 import type { SessionFormDomain } from "../opencode/form-bridge"
 import { createOAuthIntegrationController } from "../opencode/oauth-integration"
 import { sessionOwnershipRegistryFor } from "../opencode/provider-adapter"
-import { createProviderSettingsStore, type ProviderSettingsStore } from "../opencode/provider-settings-store"
+import { createProviderSettingsStore, ProviderSettingsUnreadableError, type ProviderSettingsStore } from "../opencode/provider-settings-store"
 import { admitOpenCodeHost, CANONICAL_HARNESS_ADAPTERS, canonicalSessionOpenerFor } from "../opencode/plugin"
-import { ALL_MANAGED_MIGRATION_ROOTS, ALL_PROTECTED_ANCHORS, bundleFor, detachedChildWatcherFor, qualificationVerifierFor } from "../harnesses/registry"
+import { ALL_MANAGED_MIGRATION_ROOTS, ALL_PROTECTED_ANCHORS, detachedChildWatcherFor, isCompatibilityProfile } from "../harnesses/registry"
 import { createAccountLaunchCache } from "./account-launch-cache"
+import { createCompatLifecycleCoordinator, evaluateCompatActivations } from "./compat-activation"
 import { createInboxSteerState, inboxSteerStateFor } from "./inbox-steering"
 import { createMountedEventHandler } from "./mounted-events"
 import { createStewardExecutionTracker, providerIDOfRow, stewardExecutionTrackerFor } from "./steward-execution-tracker"
@@ -37,7 +38,7 @@ import type { DispatchCellDeps, ProviderDispatchCell } from "./dispatch-cell"
 import { createPostAuthDiscoveryScheduler } from "./post-auth-discovery"
 import { createMigrationSummaryTracker, registerOnboardingSurfaces } from "./onboarding-surfaces"
 import { createProviderRegistrations } from "./provider-registrations"
-import { createProductionUpdatePort, registerStewardProviderRpc } from "./provider-rpc"
+import { registerStewardProviderRpc } from "./provider-rpc"
 import { createStartupEventPump } from "./startup-events"
 import { checkLegacyDisable, runPluginIdMigration } from "./startup-compat"
 import { bridgeCatalogPort } from "./bridge-catalog-port"
@@ -122,6 +123,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
   const launchEnv = { ...process.env }
   const osEnv = resolveCrossOsEnv({ env: launchEnv })
   const redactOpts = { homeDir: resolveHome(osEnv), env: osEnv.env, platform: osEnv.platform }
+  const safeJournalMessage = (error: unknown): string => redactDiagnosticText(boundedJournalMessage(error), redactOpts)
   const bridgeJournal = process.env.ND_BRIDGE_LOG === undefined
     ? undefined
     : (entry: Record<string, unknown>) => {
@@ -135,10 +137,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
   const legacyDisabled =
     locationDir !== undefined &&
     (await checkLegacyDisable(locationDir, osEnv, bridgeJournal).catch((error: unknown) => {
-      bridgeJournal?.({
-        event: "legacy-disable-check-failed",
-        message: redactDiagnosticText(boundedJournalMessage(error), redactOpts),
-      })
+      bridgeJournal?.({ event: "legacy-disable-check-failed", message: safeJournalMessage(error) })
       return false
     }))
   if (legacyDisabled) {
@@ -155,10 +154,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
   const migrationTracker = createMigrationSummaryTracker(bridgeJournal)
   await runPluginIdMigration(osEnv, migrationTracker.journal, ALL_MANAGED_MIGRATION_ROOTS).catch((error: unknown) => {
     migrationTracker.recordFailure()
-    bridgeJournal?.({
-      event: "plugin-id-migration-failed",
-      message: redactDiagnosticText(boundedJournalMessage(error), redactOpts),
-    })
+    bridgeJournal?.({ event: "plugin-id-migration-failed", message: safeJournalMessage(error) })
   })
   const storage = {
     get: (key: string) => ctx.storage.get(key),
@@ -172,15 +168,15 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       return {}
     }
     const profile = activeProfiles.find((entry) => entry.id === harnessId)
+    const optIn = resolveOptionsOptIn(setupOptions, harnessId)
     const bin = resolveOptionsBin(setupOptions, harnessId, profile?.options.bin)
     const bridge = setupOptions.harnesses !== undefined && Object.hasOwn(setupOptions.harnesses, harnessId)
       ? setupOptions.harnesses[harnessId]?.bridge
       : undefined
-    const runtimeVariant = resolveOptionsRuntimeVariant(setupOptions, harnessId)
     return {
+      ...(optIn === undefined ? {} : { optIn }),
       ...(bin === undefined ? {} : { binaryPath: bin }),
       ...(bridge === undefined ? {} : { bridgeMode: bridge }),
-      ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
     }
   }
   const settingsStore = createProviderSettingsStore({
@@ -191,23 +187,61 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     declarativeFor,
   })
   await settingsStore.refreshCache(ctx.location.directory).catch((error: unknown) => {
-    bridgeJournal?.({ event: "settings-cache-refresh-failed", message: boundedJournalMessage(error) })
+    bridgeJournal?.({ event: "settings-cache-refresh-failed", message: safeJournalMessage(error) })
+  })
+  const compatDecisions = await evaluateCompatActivations({
+    profiles: activeProfiles,
+    setupOptions,
+    settingsStore,
+    activeScope,
+    storage,
+    ...(typeof ctx.integration?.connection?.active === "function"
+      ? { activeConnection: (providerId) => ctx.integration.connection.active(providerId) }
+      : {}),
+    ...(typeof ctx.agent?.list === "function"
+      ? {
+          listAgents: () =>
+            ctx.agent
+              .list({ location: { directory: ctx.location.directory } })
+              .then((res) => (Array.isArray(res?.data) ? res.data : []), () => []),
+        }
+      : {}),
+    osEnv,
+    launchEnv,
+  })
+  const compatCoordinator = createCompatLifecycleCoordinator({
+    decisions: compatDecisions,
+    activeWorkspaceId,
+    platform: osEnv.platform,
   })
   const liveEnabled = new Map<string, boolean>()
   const liveBridgeModes = new Map<string, ResolvedBridgeMode>()
-  const liveRuntimeVariants = new Map<string, HarnessRuntimeVariant>()
-  const syncLiveOverrides = async (harnessId: string): Promise<void> => {
-    const override = await settingsStore.getEffectiveOverride(activeScope, harnessId).catch((error: unknown) => {
-      bridgeJournal?.({ event: "settings-override-read-failed", harness: harnessId, message: boundedJournalMessage(error) })
-      return undefined
-    })
-    liveEnabled.set(harnessId, override?.enabled ?? true)
-    if (override?.bridgeMode !== undefined) liveBridgeModes.set(harnessId, override.bridgeMode)
+  const syncLiveOverrides = async (harnessId: string, startupCompatActive?: boolean, strict = false): Promise<void> => {
+    const profile = activeProfiles.find((entry) => entry.id === harnessId)
+    const detailResult = await settingsStore.getEffectiveOverrideResult(activeScope, harnessId)
+    if (detailResult.kind === "unreadable") {
+      bridgeJournal?.({
+        event: "settings-override-read-failed",
+        harness: harnessId,
+        scope: detailResult.scope,
+        message: safeJournalMessage(detailResult.cause),
+      })
+      if (strict) throw new ProviderSettingsUnreadableError(detailResult.scope === "global" ? { kind: "global" } : activeScope, detailResult.cause)
+      liveEnabled.set(harnessId, profile !== undefined && isCompatibilityProfile(profile) ? false : (liveEnabled.get(harnessId) ?? true))
+      liveBridgeModes.delete(harnessId)
+      return
+    }
+    const override = detailResult.value.override
+    const fallbackEnabled = profile === undefined ? true : compatCoordinator.defaultEnabledFor(profile, activeScope)
+    liveEnabled.set(harnessId, startupCompatActive ?? override.enabled ?? fallbackEnabled)
+    if (override.bridgeMode !== undefined) liveBridgeModes.set(harnessId, override.bridgeMode)
     else liveBridgeModes.delete(harnessId)
-    if (override?.runtimeVariant !== undefined) liveRuntimeVariants.set(harnessId, override.runtimeVariant)
-    else liveRuntimeVariants.delete(harnessId)
   }
-  await Promise.all(activeProfiles.map((profile) => syncLiveOverrides(profile.id)))
+  await Promise.all(
+    activeProfiles.map((profile) =>
+      syncLiveOverrides(profile.id, isCompatibilityProfile(profile) ? !compatCoordinator.isInactive(profile.id) : undefined),
+    ),
+  )
   const collidedProfiles = new Set<string>()
   const collidedOwners = new Map<string, string>()
   const stewardProviders = new Set<string>()
@@ -246,6 +280,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
   }
   let firstCollisionError: Error | undefined
   for (const profile of activeProfiles) {
+    if (compatCoordinator.isInactive(profile.id)) continue
     const existing = typeof ctx.provider?.get === "function"
       ? await ctx.provider.get({ providerID: profile.provider }).then((response) => response?.data, () => undefined)
       : undefined
@@ -257,37 +292,30 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     }
   }
   const candidateProfiles = activeProfiles.filter((profile) => !collidedProfiles.has(profile.id))
-  if (activeProfiles.length > 0 && candidateProfiles.length === 0 && firstCollisionError !== undefined) {
+  const startupActiveProfiles = candidateProfiles.filter((profile) => !compatCoordinator.isInactive(profile.id))
+  if (activeProfiles.length > 0 && startupActiveProfiles.length === 0 && firstCollisionError !== undefined) {
     throw firstCollisionError
   }
-  for (const profile of candidateProfiles) stewardProviders.add(profile.provider)
+  for (const profile of startupActiveProfiles) stewardProviders.add(profile.provider)
   const resolveLiveEnabled = (harnessId: string): boolean => !collidedProfiles.has(harnessId) && (liveEnabled.get(harnessId) ?? true)
   const resolveLiveBridge = (harnessId: string): ResolvedBridgeMode =>
     liveBridgeModes.get(harnessId) ?? resolveOptionsBridgeMode(setupOptions, harnessId)
-  const resolveLiveRuntimeVariant = (harnessId: string): HarnessRuntimeVariant | undefined =>
-    liveRuntimeVariants.get(harnessId) ?? resolveOptionsRuntimeVariant(setupOptions, harnessId)
+  const trackOverride = async <T>(harnessId: string, op: Promise<T>, strict = false): Promise<T> => {
+    const result = await op
+    await syncLiveOverrides(harnessId, undefined, strict)
+    return result
+  }
+  const restoreOverride = settingsStore.restoreEnabledOverride
+  const setEnabledWithToken = settingsStore.setEnabledWithToken
   const trackedSettingsStore: ProviderSettingsStore = {
     ...settingsStore,
-    setEnabled: async (scope, harnessId, enabled) => {
-      const result = await settingsStore.setEnabled(scope, harnessId, enabled)
-      await syncLiveOverrides(harnessId)
-      return result
-    },
-    setBinaryPath: async (scope, harnessId, binaryPath) => {
-      const result = await settingsStore.setBinaryPath(scope, harnessId, binaryPath)
-      await syncLiveOverrides(harnessId)
-      return result
-    },
-    setBridgeMode: async (scope, harnessId, bridgeMode) => {
-      const result = await settingsStore.setBridgeMode(scope, harnessId, bridgeMode)
-      await syncLiveOverrides(harnessId)
-      return result
-    },
-    setRuntimeVariant: async (scope, harnessId, runtimeVariant) => {
-      const result = await settingsStore.setRuntimeVariant(scope, harnessId, runtimeVariant)
-      await syncLiveOverrides(harnessId)
-      return result
-    },
+    setEnabled: (scope, harnessId, enabled) => trackOverride(harnessId, settingsStore.setEnabled(scope, harnessId, enabled), true),
+    ...(setEnabledWithToken === undefined ? {} : { setEnabledWithToken }),
+    ...(restoreOverride === undefined ? {} : {
+      restoreEnabledOverride: (scope, harnessId, snapshot) => trackOverride(harnessId, restoreOverride(scope, harnessId, snapshot), true),
+    }),
+    setBinaryPath: (scope, harnessId, binaryPath) => trackOverride(harnessId, settingsStore.setBinaryPath(scope, harnessId, binaryPath), true),
+    setBridgeMode: (scope, harnessId, bridgeMode) => trackOverride(harnessId, settingsStore.setBridgeMode(scope, harnessId, bridgeMode), true),
   }
   const acpBinary: Record<string, AcpBinaryProvenance> = {}
   const granularDenyStore = createGranularDenyKvStore(storage, {
@@ -302,15 +330,18 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       .then((res: unknown) => {
         const rec = asPlainRecord(res)
         const rows = Array.isArray(rec?.data) ? rec.data : Array.isArray(res) ? res : undefined
-        if (rows === undefined) return undefined
-        return rows.flatMap((row) => {
+        if (rows === undefined) throw new Error("malformed host mcp.list response")
+        const names: string[] = []
+        for (const row of rows) {
           const rowRec = asPlainRecord(row)
           const name = typeof rowRec?.name === "string" && rowRec.name.trim() !== "" ? rowRec.name.trim() : undefined
-          return name === undefined ? [] : [name]
-        })
+          if (name === undefined) throw new Error("malformed host mcp.list row")
+          names.push(name)
+        }
+        return names
       })
-      .catch(() => undefined)
   }
+  const listHostTools = () => readOptionalHostTools(ctx)
   const effectiveBinaryFor = (harnessId: string): string | undefined => {
     const cached = settingsStore.cachedBinaryPath(harnessId)
     if (typeof cached === "string" && cached !== "") return cached
@@ -325,10 +356,8 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     const bin = typeof settingsBin === "string" && settingsBin !== ""
       ? settingsBin
       : settingsBin === null ? undefined : resolveOptionsBin(setupOptions, profile.id, profile.options.bin)
-    const runtimeVariant = resolveLiveRuntimeVariant(profile.id)
     return {
       ...(bin === undefined ? {} : { optionBin: bin }),
-      ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
     }
   }
   const accountLaunchCache = createAccountLaunchCache({
@@ -427,9 +456,10 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
   })
   registrations.push({ dispose: () => oauthController.dispose() })
 
-  for (const profile of candidateProfiles) {
+  const hydrateProfileStartupState = async (profile: HarnessProfile): Promise<void> => {
+    acpBinary[profile.id] = resolveAcpBinary(profile.launch, baseLaunchFor(profile), ctx.location.directory, launchEnv)
     const recorded = await readAuthState(storage, profile.id).catch((error: unknown) => {
-      bridgeJournal?.({ event: "auth-state-read-failed", harness: profile.id, message: boundedJournalMessage(error) })
+      bridgeJournal?.({ event: "auth-state-read-failed", harness: profile.id, message: safeJournalMessage(error) })
       return undefined
     })
     if (recorded !== undefined) {
@@ -437,17 +467,24 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       if (profile.pluginSignIn) signIn[profile.id] = recorded.state
       await accountLaunchCache.syncFromAuthState(profile.id, recorded)
     }
-    acpBinary[profile.id] = resolveAcpBinary(profile.launch, baseLaunchFor(profile), ctx.location.directory, launchEnv)
     const evidence = parseCatalogEvidence(await storage.get(catalogEvidenceKey(profile.id)).catch((error: unknown) => {
-      bridgeJournal?.({ event: "catalog-evidence-read-failed", harness: profile.id, message: boundedJournalMessage(error) })
+      bridgeJournal?.({ event: "catalog-evidence-read-failed", harness: profile.id, message: safeJournalMessage(error) })
       return undefined
     }))
     if (evidence !== undefined) startupCatalog[profile.id] = evidence
   }
 
+  for (const profile of candidateProfiles) {
+    if (compatCoordinator.isInactive(profile.id)) {
+      acpBinary[profile.id] = resolveAcpBinary(profile.launch, baseLaunchFor(profile), ctx.location.directory, launchEnv)
+      continue
+    }
+    await hydrateProfileStartupState(profile)
+  }
+
   const activeIntegrationBridge = await createNativeIntegrationBridge({
     profiles: candidateProfiles,
-    isExcluded: (harnessId) => collidedProfiles.has(harnessId),
+    isExcluded: (harnessId) => collidedProfiles.has(harnessId) || compatCoordinator.isInactive(harnessId),
     integration: ctx.integration,
     credential: ctx.credential,
     storage,
@@ -486,7 +523,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
         for (const profile of candidateProfiles) {
           if (collidedProfiles.has(profile.id)) continue
           await activeIntegrationBridge.reconcileHarness(profile.id, true).catch((error: unknown) => {
-            bridgeJournal?.({ event: "deferred-credential-failed", integrationID: profile.provider, message: boundedJournalMessage(error) })
+            bridgeJournal?.({ event: "deferred-credential-failed", integrationID: profile.provider, message: safeJournalMessage(error) })
           })
         }
         return
@@ -494,16 +531,16 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       await activeIntegrationBridge.handleEvent(event)
     },
     onDeferredError: (integrationID, error) => {
-      bridgeJournal?.({ event: "deferred-credential-failed", integrationID, message: boundedJournalMessage(error) })
+      bridgeJournal?.({ event: "deferred-credential-failed", integrationID, message: safeJournalMessage(error) })
     },
     onPumpError: (error) => {
-      bridgeJournal?.({ event: "event-pump-failed", message: boundedJournalMessage(error) })
+      bridgeJournal?.({ event: "event-pump-failed", message: safeJournalMessage(error) })
     },
   })
   abort.stopEventPump = startupEvents.stop
 
   await activeIntegrationBridge.reconcileAll().catch((error: unknown) => {
-    bridgeJournal?.({ event: "integration-reconcile-failed", message: boundedJournalMessage(error) })
+    bridgeJournal?.({ event: "integration-reconcile-failed", message: safeJournalMessage(error) })
   })
 
   const startupDiscoveryEpochs = await discoveryScheduler.runStartupDiscovery()
@@ -574,14 +611,16 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       const type = typeof rec?.["type"] === "string" ? rec["type"] : ""
       if (!gapEventsOwnedByCell && parsed.kind === "absent" && !type.startsWith("session.execution.")) return
       void mountedEvents.handleEvent(event).catch((error: unknown) => {
-        bridgeJournal?.({ event: "cell-lifecycle-event-failed", message: boundedJournalMessage(error) })
+        bridgeJournal?.({ event: "cell-lifecycle-event-failed", message: safeJournalMessage(error) })
       })
     },
     ...(bridgeJournal === undefined ? {} : { journal: bridgeJournal }),
   }
 
   const mountedProfiles: HarnessProfile[] = []
-  const mountProfile = async (profile: HarnessProfile): Promise<void> => {
+  const mountProfile = async (
+    profile: HarnessProfile,
+  ): Promise<{ readonly cell: ProviderDispatchCell; readonly rollback: () => Promise<void> }> => {
     if (acpBinary[profile.id] === undefined) {
       acpBinary[profile.id] = resolveAcpBinary(profile.launch, baseLaunchFor(profile), ctx.location.directory, launchEnv)
     }
@@ -594,9 +633,6 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       accountDirFor: (accountId) => accountLaunchCache.accountDirFor(profile.id, accountId),
       extraArgsFor: (accountId) => configuredLaunchFor(profile, undefined, accountId).extraArgs,
     })
-    const qualificationVerifier = qualificationVerifierFor(profile.id)
-    const bundleMount = bundleFor(profile.id)?.authMount
-    const enforcementRevision = ENFORCEMENT_REVISION_DIGEST
     const registration = await registerHarnessDelegation({
       ctx,
       pluginId: PLUGIN_ID,
@@ -605,23 +641,11 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       spawnEngine,
       prepareEngine,
       ...(openSession === undefined ? {} : { openSession }),
-      ...(qualificationVerifier === undefined ? {} : { qualificationVerifier }),
-      qualificationEnv: {
-        publisher: PACKAGE_NAME,
-        hostVersion: admission.version ?? "unknown",
-        enforcementRevision,
-        accountScope: (accountId) => accountId ?? "default",
-        authContext: ({ accountId, resolvedBin, platform }) => ({
-          variant: bundleMount?.classifyBinaryVariant(resolvedBin, platform) ?? "default",
-          storedVariant: null,
-          mountIdentity: accountId === undefined ? null : (accountLaunchCache.accountDirFor(profile.id, accountId) ?? null),
-          mountArgs: configuredLaunchFor(profile, undefined, accountId).extraArgs ?? [],
-        }),
-      },
       ...(detachedChildWatcher === undefined ? {} : { detachedChildWatcher }),
       permissionBridge,
       granularDenyStore,
       listHostMcpServers,
+      listHostTools,
       ...(formBridge === undefined ? {} : { formBridge }),
       workspaceGuard,
       ...(bridgeJournal === undefined ? {} : { bridgeJournal, selectionJournal: bridgeJournal }),
@@ -656,18 +680,42 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
         }),
       },
     })
+    const target: ChildSteerPromptTarget = { profile, cell, driver: registration.driver }
+    const observer = registration.observeSelectionEvent
+    const addedDisposables = [...registration.disposables]
     dispatchCells.add(cell)
     providerRegistrations.add(registration, cell)
-    promptTargets.push({ profile, cell, driver: registration.driver })
-    selectionEventObservers.push(registration.observeSelectionEvent)
+    promptTargets.push(target)
+    selectionEventObservers.push(observer)
     registration.driver.onAuthEpochAdvance?.(cell.forwardAuthEpoch)
-    registrations.push(...registration.disposables)
+    registrations.push(...addedDisposables)
+    const addedMounted = !mountedProfiles.some((entry) => entry.id === profile.id)
+    if (addedMounted) mountedProfiles.push(profile)
+    const rollback = async (): Promise<void> => {
+      dispatchCells.delete(cell)
+      providerRegistrations.remove(profile.id)
+      const targetIdx = promptTargets.indexOf(target)
+      if (targetIdx >= 0) promptTargets.splice(targetIdx, 1)
+      const observerIdx = selectionEventObservers.indexOf(observer)
+      if (observerIdx >= 0) selectionEventObservers.splice(observerIdx, 1)
+      if (addedMounted) {
+        const mountedIdx = mountedProfiles.indexOf(profile)
+        if (mountedIdx >= 0) mountedProfiles.splice(mountedIdx, 1)
+      }
+      for (const d of addedDisposables) {
+        const idx = registrations.indexOf(d)
+        if (idx >= 0) registrations.splice(idx, 1)
+      }
+      cell.disarmEvaluateWitness(generation)
+      for (const d of [...addedDisposables].reverse()) await d.dispose().catch(() => {})
+      await cell.retire(generation).catch(() => {})
+    }
+    return { cell, rollback }
   }
 
-  for (const profile of candidateProfiles) {
+  for (const profile of startupActiveProfiles) {
     try {
       await mountProfile(profile)
-      mountedProfiles.push(profile)
       await discoveryScheduler.catchUpAfterMount(profile, startupDiscoveryEpochs[profile.id])
     } catch (error) {
       if (error instanceof ProviderCollisionError) {
@@ -687,7 +735,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       throw error
     }
   }
-  if (activeProfiles.length > 0 && mountedProfiles.length === 0 && firstCollisionError !== undefined) {
+  if (startupActiveProfiles.length > 0 && mountedProfiles.length === 0 && firstCollisionError !== undefined) {
     throw firstCollisionError
   }
   await emitBridgeShadowingDiagnostics({
@@ -748,30 +796,94 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       feature: "delegation",
       version: admission.version,
       missingContract: "permission.hook",
-      remedy: `Update OpenCode to a release that provides a working permission.hook (evaluate registration failed: ${boundedJournalMessage(error)}).`,
+      remedy: `Update OpenCode to a release that provides a working permission.hook (evaluate registration failed: ${safeJournalMessage(error)}).`,
     })
   }
   registrations.push(...await registerContextReplay(ctx))
+  const rethrowWithJournal = async (event: string, op: () => Promise<void>, harness?: string): Promise<void> => {
+    try { await op() } catch (error) {
+      bridgeJournal?.({ event, ...(harness === undefined ? {} : { harness }), message: safeJournalMessage(error).slice(0, 240) })
+      throw error
+    }
+  }
+  const availableRpcProfiles = candidateProfiles.filter((profile) => !collidedProfiles.has(profile.id))
+  compatCoordinator.bindRuntime({
+    profileFor: (harnessId) => collidedProfiles.has(harnessId) ? undefined : candidateProfiles.find((entry) => entry.id === harnessId),
+    isCollided: (harnessId) => collidedProfiles.has(harnessId),
+    isMounted: (harnessId) => providerRegistrations.byHarness(harnessId) !== undefined,
+    resolveLiveEnabled,
+    checkCollision: async (profile) => {
+      const existing = typeof ctx.provider?.get === "function"
+        ? await ctx.provider.get({ providerID: profile.provider }).then((response) => response?.data, () => undefined)
+        : undefined
+      if (existing !== undefined && !stewardOwnsProvider(profile, existing)) {
+        const owner = String(existing.package ?? "")
+        const err = providerCollisionError(PLUGIN_ID, profile, owner)
+        recordProviderCollision(profile, owner, err)
+        throw err
+      }
+    },
+    addStewardProvider: (providerId) => { stewardProviders.add(providerId) },
+    removeStewardProvider: (providerId) => { stewardProviders.delete(providerId) },
+    addMountedProfile: (profile) => {
+      if (!mountedProfiles.some((entry) => entry.id === profile.id)) mountedProfiles.push(profile)
+    },
+    removeMountedProfile: (harnessId) => {
+      const idx = mountedProfiles.findIndex((entry) => entry.id === harnessId)
+      if (idx >= 0) mountedProfiles.splice(idx, 1)
+    },
+    hydrateProfileBeforeMount: hydrateProfileStartupState,
+    mountProfile: async (profile) => {
+      const mounted = await mountProfile(profile)
+      return { armEvaluateWitness: () => mounted.cell.armEvaluateWitness(generation), rollback: mounted.rollback }
+    },
+    cancelActiveWork: async (harnessId) => {
+      const registered = providerRegistrations.byHarness(harnessId)
+      if (registered === undefined) return
+      const drivers = new Set([registered.registration.driver, ...registered.cell.owners()])
+      await Promise.all([...drivers].map((driver) => Promise.resolve(driver.cancelWork?.()).catch(() => {})))
+      await registered.cell.reconcilePermissions().catch(() => {})
+      registered.cell.noteQuiescence()
+    },
+    setIntegrationExcluded: (harnessId, excluded) => activeIntegrationBridge.setExcluded(harnessId, excluded),
+    reloadIntegration: async () => {
+      if (typeof ctx.integration?.reload === "function") await rethrowWithJournal("integration-reload-failed", () => ctx.integration.reload())
+    },
+    reconcileHarness: (harnessId) =>
+      rethrowWithJournal("integration-reconcile-failed", () => activeIntegrationBridge.reconcileHarness(harnessId, true), harnessId),
+    reloadAgents: async () => {
+      if (typeof ctx.agent?.reload === "function") await rethrowWithJournal("agent-reload-failed", () => ctx.agent.reload())
+    },
+    reloadProviders: async () => {
+      if (typeof ctx.provider?.reload === "function") await ctx.provider.reload()
+    },
+    catchUpDiscovery: (profile) => {
+      acpBinary[profile.id] = resolveAcpBinary(profile.launch, baseLaunchFor(profile), ctx.location.directory, launchEnv)
+      return discoveryScheduler.catchUpAfterMount(profile, startupDiscoveryEpochs[profile.id], { lazyMount: true })
+    },
+    onMountError: async (profile, error) => {
+      if (error instanceof ProviderCollisionError) {
+        recordProviderCollision(profile, error.owner, error)
+      }
+    },
+  })
   const providerRpc = await registerStewardProviderRpc({
     rpc: ctx.rpc,
     hostLabel: ctx.app.name,
     cwd: ctx.location.directory,
-    profiles: mountedProfiles,
+    profiles: availableRpcProfiles,
+    isCollided: (harnessId) => collidedProfiles.has(harnessId),
     settingsStore: trackedSettingsStore,
     oauth: oauthController,
     storage,
     acpBinary,
-    resolveBinaryFor: (profile, explicitBin) =>
-      resolveAcpBinary(profile.launch, baseLaunchFor(profile, explicitBin), ctx.location.directory, launchEnv),
-    resolveDetectedFor: (profile, runtimeVariant) => resolveDetectedBinaryPath(
-      profile.launch,
-      ctx.location.directory,
-      launchEnv,
-      undefined,
-      runtimeVariant ?? defaultRuntimeVariantFor(profile.id),
-    ),
+    resolveBinaryFor: (profile, explicitBin) => resolveAcpBinary(profile.launch, baseLaunchFor(profile, explicitBin), ctx.location.directory, launchEnv),
+    resolveDetectedFor: (profile) => resolveDetectedBinaryPath(profile.launch, ctx.location.directory, launchEnv),
     resolveBridgeFor: (_profile, override) => override ?? true,
-    resolveRuntimeVariantFor: (profile, override) => override ?? defaultRuntimeVariantFor(profile.id),
+    resolveDefaultEnabled: compatCoordinator.defaultEnabledFor,
+    refreshLiveOverride: (harnessId) => syncLiveOverrides(harnessId, undefined, true),
+    runHarnessTransaction: compatCoordinator.runHarnessTransaction,
+    onEnabledChanged: compatCoordinator.reconcileCompatState,
     resolveAuthEpoch: (harnessId) => liveAuthEpoch[harnessId] ?? 0,
     onCatalogInvalidate: async (harnessId, reason) => {
       const registered = providerRegistrations.byHarness(harnessId)
@@ -787,15 +899,6 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
     osEnv,
     launchEnv,
     granularDenyStore,
-    updatePort: createProductionUpdatePort({
-      acpBinary,
-      profiles: mountedProfiles,
-      settingsStore: trackedSettingsStore,
-      resolveBinaryFor: (profile, explicitBin) =>
-        resolveAcpBinary(profile.launch, baseLaunchFor(profile, explicitBin), ctx.location.directory, launchEnv),
-      osEnv,
-      launchEnv,
-    }),
   })
   notifyProviderRpcChanged = providerRpc.notifyChanged
   registrations.push(providerRpc)
@@ -811,6 +914,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
       acpBinary,
       collidedOwners,
       migrationSummary: migrationTracker.summary(),
+      resolveDefaultEnabled: compatCoordinator.defaultEnabledFor,
       resolveAuthEpoch: (harnessId) => liveAuthEpoch[harnessId] ?? 0,
       ...(bridgeJournal === undefined ? {} : { bridgeJournal }),
     }),
@@ -827,7 +931,7 @@ async function setupDelegationImpl(ctx: PluginContext, abort: SetupAbort) {
         mountedEvents.evictIfNativeUnowned(event.sessionID, row)
         executionTracker.noteKnownProvider(event.sessionID, providerIDOfRow(row))
       } catch (error) {
-        bridgeJournal?.({ event: "prompt-hook-failed", session: event.sessionID, message: redactDiagnosticText(boundedJournalMessage(error), redactOpts) })
+        bridgeJournal?.({ event: "prompt-hook-failed", session: event.sessionID, message: safeJournalMessage(error) })
       }
     }),
   )

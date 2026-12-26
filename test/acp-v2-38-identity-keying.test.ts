@@ -19,12 +19,7 @@ import {
 import { providerCatalogPublicationInput } from "../src/acp-session-projection"
 import { resolveCrossOsEnv } from "../src/cross-os-platform"
 import type { HarnessEngine } from "../src/engine-port"
-import {
-  QUARANTINED_HARNESS_METADATA,
-  REGISTERED_PROFILES,
-  cursorProfile,
-  reservedHarnessIdsFromProfiles,
-} from "../src/harness-profile"
+import { REGISTERED_PROFILES } from "../src/harness-profile"
 import { wrapV1HarnessEngine } from "../src/harnesses/v1-session"
 import { createAccountDirOps } from "../src/opencode/account-dir-ops"
 import { createMemorySecretStore } from "./support/memory-secret-store"
@@ -438,51 +433,12 @@ describe("ACP-V2-38 composite pool, runtime isolation, catalog accountId partiti
     expect(parseCatalogEvidence(map.get(catalogEvidenceKey("devin")))?.updates[0]?.accountId).toBe("acct_a")
   })
 
-  test("reservedHarnessIdsFromProfiles drives DEFAULT_RESERVED_HARNESS_IDS parity and detects dropped aliases", async () => {
-    const generated = reservedHarnessIdsFromProfiles()
-    const expectedIds = [
-      "antigravity",
-      "antigravity-native",
-      "devin",
-      "devin-native",
-      "claude-acp",
-      "claude-native",
-      "claude",
-      "cursor",
-      "cursor-native",
-      "grok",
-      "grok-build",
-      "github-copilot",
-      "github-copilot-acp",
-      "freebuff",
-      "freebuff-native",
-    ]
-    expect([...generated].sort()).toEqual([...expectedIds].sort())
-
+  test("provider settings store omits retired addCustomProvider write path while account-dir-ops reads mountLayout.requiredSubdirs from profile metadata", async () => {
     const store = createProviderSettingsStore({
       storage: memoryStore(),
       secretStore: createMemorySecretStore(),
     })
-    for (const id of generated) {
-      await expect(
-        store.addCustomProvider({ kind: "global" }, { source: "registry", agentIdOrCommand: id }),
-      ).rejects.toThrow(/collides with built-in or reserved/)
-    }
-
-    // Removing an alias from a synthetic profile breaks parity immediately
-    const withoutGrokAlias = REGISTERED_PROFILES.map((profile) =>
-      profile.id === cursorProfile.id
-        ? {
-            id: profile.id,
-            provider: profile.provider,
-            ...(profile.historicalProviders === undefined ? {} : { historicalProviders: profile.historicalProviders }),
-            configAliases: (profile.configAliases ?? []).filter((alias) => alias !== "grok"),
-          }
-        : profile,
-    )
-    const dropped = reservedHarnessIdsFromProfiles(withoutGrokAlias, QUARANTINED_HARNESS_METADATA)
-    expect(dropped.has("grok")).toBe(false)
-    expect([...dropped].sort()).not.toEqual([...generated].sort())
+    expect("addCustomProvider" in store).toBe(false)
 
     // Confirm account-dir-ops reads mountLayout.requiredSubdirs directly from profile metadata
     const createdDirs: string[] = []

@@ -57,7 +57,7 @@
 // compaction_update completed notifications).
 // FAKE_ACP_VARIANT (optional per-dialect behavioral variant:
 //   devin:          "devin-live" (3000.17.27 live-capture: [mode, model] only)
-//   github-copilot: "cli" | "language-server"
+//   github-copilot: "cli"
 //   antigravity:    "agy-cli" | "agy-par")
 // FAKE_ACP_AUTH_REQUIRED=1 (session/new answers the standard -32000
 // "Authentication required" error with a data.message body).
@@ -146,7 +146,6 @@ const IS_AGY_PAR = IS_ANTIGRAVITY && VARIANT === "agy-par"
 const IS_CLAUDE_ACP = DIALECT === "claude-acp"
 const IS_CURSOR = DIALECT === "cursor"
 const IS_COPILOT = DIALECT === "github-copilot"
-const IS_COPILOT_LS = IS_COPILOT && VARIANT === "language-server"
 const IS_COPILOT_CLI = IS_COPILOT && VARIANT === "cli"
 const IS_CUSTOM_VENDOR_DIALECT = IS_CLAUDE_ACP || IS_CURSOR || IS_COPILOT
 const NATIVE_COMPACT = process.env.FAKE_ACP_NATIVE_COMPACT === "1"
@@ -364,43 +363,6 @@ const variantDefaultConfig = (): Record<string, unknown>[] => {
         options: [
           { value: "swe-2-flash-medium", name: "SWE-2 Flash Medium", _meta: { "cognition.ai/supportsImages": false } },
           { value: "swe-1-6-slow", name: "SWE-1.6 Slow", _meta: { "cognition.ai/supportsImages": true } },
-        ],
-      },
-    ]
-  }
-  if (IS_COPILOT_LS) {
-    return [
-      {
-        id: "mode",
-        name: "Session Mode",
-        category: "mode",
-        type: "select",
-        currentValue: "default",
-        options: [
-          { value: "default", name: "Agent", description: "Interactive agent mode" },
-          { value: "plan", name: "Plan", description: "Plan before implementing" },
-        ],
-      },
-      {
-        id: "model",
-        name: "Model",
-        category: "model",
-        type: "select",
-        currentValue: "gpt-4.1-copilot-ls",
-        options: [
-          { value: "gpt-4.1-copilot-ls", name: "GPT-4.1 (Language Server)" },
-          { value: "claude-sonnet-4-ls", name: "Claude Sonnet 4 (LS)" },
-        ],
-      },
-      {
-        id: "reasoning_effort",
-        name: "Reasoning Effort",
-        category: "thought_level",
-        type: "select",
-        currentValue: "medium",
-        options: [
-          { value: "low", name: "Low" },
-          { value: "medium", name: "Medium" },
         ],
       },
     ]
@@ -931,15 +893,13 @@ const emitDialectSubagents = (tag = sessionId) => {
         sessionId: tag,
         data: {
           agentId: "sub-1",
-          agentDisplayName: IS_COPILOT_LS ? "LS Scout the repo" : "Scout the repo",
+          agentDisplayName: "Scout the repo",
           agentType: "explore",
           toolCallId: "sub-1",
           toolName: "task",
-          ...(IS_COPILOT_LS
-            ? { executionMode: "language-server", model: "gpt-4.1-copilot-ls", agentDescription: "Copilot LS agent" }
-            : IS_COPILOT_CLI
-              ? { executionMode: "cli", model: "gpt-5.4", agentDescription: "Copilot CLI agent" }
-              : {}),
+          ...(IS_COPILOT_CLI
+            ? { executionMode: "cli", model: "gpt-5.4", agentDescription: "Copilot CLI agent" }
+            : {}),
         },
       },
     })
@@ -954,7 +914,7 @@ const emitDialectSubagents = (tag = sessionId) => {
             toolName: "task",
             subagentStarted: {
               agentId: "sub-1",
-              agentDisplayName: IS_COPILOT_LS ? "LS Scout the repo" : "Scout the repo",
+              agentDisplayName: "Scout the repo",
               task: "Read the layout",
               agentType: "explore",
             },
@@ -983,26 +943,10 @@ const emitDialectSubagents = (tag = sessionId) => {
       },
       tag,
     )
-    if (IS_COPILOT_LS) {
-      out({
-        jsonrpc: "2.0",
-        method: "github.com/copilot/sessionEvent",
-        params: {
-          type: "assistant.message_delta",
-          sessionId: tag,
-          data: {
-            agentId: "sub-1",
-            deltaContent: "ls subagent note",
-            executionMode: "language-server",
-            model: "gpt-4.1-copilot-ls",
-          },
-        },
-      })
-    }
     update(
       {
         sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: IS_COPILOT_LS ? "ls subagent note" : "subagent note" },
+        content: { type: "text", text: "subagent note" },
         _meta: { "github.com/copilot": { agentId: "sub-1" } },
       },
       tag,
@@ -1164,7 +1108,6 @@ const scriptBasic = async (text: string) => {
       rawInput: { _toolName: "shell", command: `echo ${text}` },
     })
   } else if (IS_COPILOT) {
-    const copilotToolName = IS_COPILOT_LS ? "powershell" : "bash"
     out({
       jsonrpc: "2.0",
       method: "github.com/copilot/sessionEvent",
@@ -1173,12 +1116,10 @@ const scriptBasic = async (text: string) => {
         sessionId,
         data: {
           toolCallId: "call-fake-1",
-          toolName: copilotToolName,
-          ...(IS_COPILOT_LS
-            ? { executionMode: "language-server", model: "gpt-4.1-copilot-ls" }
-            : IS_COPILOT_CLI
-              ? { executionMode: "cli", model: "gpt-5.4" }
-              : {}),
+          toolName: "bash",
+          ...(IS_COPILOT_CLI
+            ? { executionMode: "cli", model: "gpt-5.4" }
+            : {}),
         },
       },
     })
@@ -1189,7 +1130,7 @@ const scriptBasic = async (text: string) => {
       kind: "execute",
       content: [{ type: "content", content: { type: "text", text: `echo ${text}` } }],
       rawInput: { command: `echo ${text}` },
-      _meta: { "github.com/copilot": { toolName: copilotToolName } },
+      _meta: { "github.com/copilot": { toolName: "bash" } },
     })
   } else {
     update({
@@ -2402,7 +2343,6 @@ const agentInfoForDialect = (): Record<string, unknown> => {
   if (IS_ANTIGRAVITY) return { name: "antigravity-acp", title: "Antigravity", version: "0.0.0-agy" }
   if (IS_CLAUDE_ACP) return { name: "claude-agent-acp", title: "Claude Agent ACP", version: "0.118.1" }
   if (IS_CURSOR) return { name: "cursor-agent-acp", title: "Cursor", version: "2026.12.10" }
-  if (IS_COPILOT_LS) return { name: "copilot-language-server", title: "GitHub Copilot Language Server", version: "1.582.0" }
   if (IS_COPILOT) return { name: "github-copilot-acp", title: "GitHub Copilot", version: "1.0.129" }
   return { name: "fake-devin", title: "Fake Devin", version: "0.0.0-fake" }
 }

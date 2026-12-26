@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.10.0 — 2026-12-26
+
+Re-entrant OpenCode host tool execution, focused default provider catalog with
+opt-in compatibility adapters, GitHub Copilot CLI alignment, sealed
+managed-binary integrity checks, and internal architecture cleanup on OpenCode
+`v2.6.7`.
+
+### Added
+
+- **Re-entrant OpenCode host tool execution:** External ACP sessions on
+  supported providers (`devin`, `antigravity`, `cursor`) can invoke eligible
+  OpenCode host tools (`execute` in Code Mode, `question`, `skill`, and
+  compatible custom plugin tools) alongside wake-first `opencode_subagent` and
+  `opencode_subagent_cancel` over the local session bridge. Host tool calls
+  preserve OpenCode permissions, mid-turn cancellation teardown, faithful
+  tool-error propagation, and clean transcript rendering without duplicate
+  observation cards.
+  - **Tool scope boundary:** Vendor-owned built-in filesystem and shell tools
+    (`read`, `edit`, `write`, `shell`) continue to execute inside each vendor
+    CLI outside OpenCode's host tool and shell hooks.
+- **Opt-in compatibility adapters for Claude Agent ACP and GitHub Copilot:**
+  Devin (`devin`), Antigravity (`antigravity`), and Cursor / Grok Build
+  (`cursor`) register by default, while Claude Agent ACP (`claude-acp`) and
+  GitHub Copilot (`github-copilot-acp`) move to opt-in compatibility adapters
+  to prevent duplicate model pickers and sign-in entries when using OpenCode's
+  built-in Claude and GitHub Copilot providers. Activate or deactivate them via
+  `harnesses.<id>.optIn` (`true` / `false`) in `opencode.json(c)` or live in
+  `/acp-harnesses` (shown with `[OFF · compat]` when inactive). Existing users
+  with saved credentials, binary overrides, environment overrides, or agent
+  references keep their compatibility adapters active automatically unless they
+  explicitly set `"optIn": false`.
+
+### Changed
+
+- **GitHub Copilot CLI alignment:** Standardized GitHub Copilot on the single
+  `@github/copilot --acp` CLI path. Deprecated `runtimeVariant` entries in
+  `opencode.json(c)` emit an actionable warning and fall back to
+  `@github/copilot --acp`. Unreachable runtime self-update and add actions are
+  retired from the provider management UI.
+- **Redesigned Quick Install and onboarding docs:** Streamlined `README.md` and
+  localized onboarding guides around the fastest setup paths — a 1-paste
+  AI-assistant prompt, 1-line npm install, 1-command cross-OS GitHub bootstrap
+  (with optional `--configure`), and a 30-second first-turn guide — while
+  folding manual clone-and-build, read-only diagnostics, and environment rules
+  into collapsible sections.
+- **Internal architecture cleanup:** Eliminated runtime import cycles and
+  removed dormant internal protocol and filesystem scaffolding.
+
+### Fixed
+
+- **Antigravity tool-card deduplication:** Suppressed synthetic `toolSummary`
+  observation duplicates on Antigravity bridged host-tool turns so transcripts
+  render clean single tool cards.
+- **Mid-turn cancellation and compatibility-adapter teardown:** Hardened
+  bridged-tool cancellation settlement and runtime lifecycle teardown when a
+  compatibility adapter (`claude-acp` or `github-copilot-acp`) is disabled live,
+  preventing leaked bridges or orphaned child state.
+- **Guided `--configure` compatibility opt-in, `--reset` repair, and `~` path
+  expansion:** Added interactive compatibility-adapter opt-in toggling and
+  `--configure --reset` state repair (safely clearing saved opt-in and binary
+  overrides), and expanded leading `~` home paths cleanly in custom binary
+  overrides and `--project` arguments.
+
+### Security
+
+- **Managed-binary Extract-and-Seal groundwork (staged for `1.6.2`):** Lands the
+  repo-pinned `acp-registry@v2026.12.25-d934b25` manifest, launch-time
+  Extract-and-Seal receipt verification (with cached file digest checks and raw
+  Windows binary SHA-256 equality), and staged pure-Node extractors while
+  holding runtime `antigravity-acp@1.6.2` auto-download activation (keeping
+  managed `1.4.3` `agy_acp_server.par` / `.exe` as the active managed fallback)
+  until separate live `VJ-1..VJ-9` qualification completes.
+
 ## 0.9.2 — 2026-12-25
 
 Security, permission containment, subscription-first auth/billing clarity, and

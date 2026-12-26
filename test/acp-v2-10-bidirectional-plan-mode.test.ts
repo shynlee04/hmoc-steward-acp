@@ -142,6 +142,7 @@ interface ScriptedHarnessSetup {
   readonly triggerPromptSideEffect: (fn: (events: AcpEvents, foreignSessionId: string) => Promise<void>) => void
   readonly failNextSetMode: (message: string) => void
   readonly writtenFiles: Map<string, string>
+  readonly workspaceGuard: ReturnType<typeof createWorkspaceGuard>
 }
 
 interface HarnessMatrixEntry {
@@ -165,7 +166,6 @@ const createScriptedHarness = (opts: {
   readonly homePath: string
   readonly advertisePlanMode?: boolean
   readonly omitPermissionBridge?: boolean
-  readonly assertPermissionWithoutBridge?: boolean
   readonly store?: ReturnType<typeof memoryStore>
   readonly scopeProvider?: (agentID: string) => NativeRoleScope
   readonly root?: boolean
@@ -320,7 +320,6 @@ const createScriptedHarness = (opts: {
     spawnEngine: async (input) => engineFactory(input),
     openSession: async (input) => wrapV1HarnessEngine(entry.profile.id, engineFactory(input)),
     ...(opts.omitPermissionBridge ? {} : { permissionBridge: bridge }),
-    ...(opts.assertPermissionWithoutBridge ? { assertPermission: async () => {} } : {}),
     workspaceGuard,
     roleScope: async ({ agentID }) => {
       if (opts.scopeProvider !== undefined) return opts.scopeProvider(agentID)
@@ -345,6 +344,7 @@ const createScriptedHarness = (opts: {
       nextSetModeError = message
     },
     writtenFiles,
+    workspaceGuard,
   }
 }
 
@@ -763,7 +763,7 @@ describe("ACP-V2-10: Symmetric bidirectional build <-> plan mode projection acro
       }
     })
 
-    test("active plan turn permits writing ~/.opencode/plan/*.md while denying arbitrary external paths and denying ~/.opencode/plan/* in build mode", async () => {
+    test("active plan turn arms workspaceGuard for ~/.opencode/plan/*.md while denying arbitrary external paths and disarms on build mode", async () => {
       const cwd = scratchDir("acp-v2-10-fs-cwd-")
       const fakeHome = scratchDir("acp-v2-10-fs-home-")
       const planTarget = join(fakeHome, ".opencode", "plan", `acp-v2-10-${Date.now()}.md`)
@@ -772,21 +772,21 @@ describe("ACP-V2-10: Symmetric bidirectional build <-> plan mode projection acro
       const setup = createScriptedHarness({ entry, cwd, homePath: fakeHome, advertisePlanMode: true })
       const sessionID = "ses_plan_fs_allowlist"
 
-      let planWriteOutcome: string | undefined
-      let externalWriteError: string | undefined
+      let planWriteVerdict: Awaited<ReturnType<typeof setup.workspaceGuard.authorize>> | undefined
+      let externalWriteVerdict: Awaited<ReturnType<typeof setup.workspaceGuard.authorize>> | undefined
+      let writeCallbackPresent: boolean | undefined
       setup.triggerPromptSideEffect(async (events, foreignId) => {
-        try {
-          await events.onWriteTextFile?.({ sessionId: foreignId, path: planTarget, content: "# Approved Plan\n" })
-          planWriteOutcome = "allowed"
-        } catch (err) {
-          planWriteOutcome = err instanceof Error ? err.message : String(err)
-        }
-        try {
-          await events.onWriteTextFile?.({ sessionId: foreignId, path: arbitraryExternalTarget, content: "leak" })
-          externalWriteError = "unexpectedly-allowed"
-        } catch (err) {
-          externalWriteError = err instanceof Error ? err.message : String(err)
-        }
+        writeCallbackPresent = events.onWriteTextFile !== undefined
+        planWriteVerdict = await setup.workspaceGuard.authorize({
+          sessionId: foreignId,
+          action: "edit",
+          resources: [planTarget],
+        })
+        externalWriteVerdict = await setup.workspaceGuard.authorize({
+          sessionId: foreignId,
+          action: "edit",
+          resources: [arbitraryExternalTarget],
+        })
       })
 
       const m1 = userMsg("Write the plan file under ~/.opencode/plan")
@@ -798,21 +798,18 @@ describe("ACP-V2-10: Symmetric bidirectional build <-> plan mode projection acro
         messages: [m1],
       })
       expect(t1.error).toBe("")
-      expect(planWriteOutcome).toBe("allowed")
-      expect(setup.writtenFiles.get(planTarget)).toBe("# Approved Plan\n")
-      expect(externalWriteError).toBeDefined()
-      expect(externalWriteError).not.toBe("unexpectedly-allowed")
-      expect(setup.writtenFiles.has(arbitraryExternalTarget)).toBe(false)
+      expect(writeCallbackPresent).toBe(false)
+      expect(planWriteVerdict).toEqual({ kind: "allow" })
+      expect(externalWriteVerdict).toMatchObject({ kind: "deny", attribution: "workspace" })
 
       // Transition to build mode: ~/.opencode/plan/* allowlist must disengage when NOT in plan mode
-      let buildPlanWriteError: string | undefined
-      setup.triggerPromptSideEffect(async (events, foreignId) => {
-        try {
-          await events.onWriteTextFile?.({ sessionId: foreignId, path: planTarget, content: "# Overwritten in build" })
-          buildPlanWriteError = "unexpectedly-allowed"
-        } catch (err) {
-          buildPlanWriteError = err instanceof Error ? err.message : String(err)
-        }
+      let buildPlanWriteVerdict: Awaited<ReturnType<typeof setup.workspaceGuard.authorize>> | undefined
+      setup.triggerPromptSideEffect(async (_events, foreignId) => {
+        buildPlanWriteVerdict = await setup.workspaceGuard.authorize({
+          sessionId: foreignId,
+          action: "edit",
+          resources: [planTarget],
+        })
       })
 
       const t2 = await runTurn({
@@ -823,9 +820,7 @@ describe("ACP-V2-10: Symmetric bidirectional build <-> plan mode projection acro
         messages: [m1, assistantMsg(t1.text), userMsg("Now in build mode")],
       })
       expect(t2.error).toBe("")
-      expect(buildPlanWriteError).toBeDefined()
-      expect(buildPlanWriteError).not.toBe("unexpectedly-allowed")
-      expect(setup.writtenFiles.get(planTarget)).toBe("# Approved Plan\n")
+      expect(buildPlanWriteVerdict).toMatchObject({ kind: "deny", attribution: "workspace" })
     })
   })
 
@@ -894,30 +889,6 @@ describe("ACP-V2-10: Symmetric bidirectional build <-> plan mode projection acro
         sessionID: "ses_plan_no_perm",
         agent: "plan",
         messages: [userMsg("No permission bridge")],
-      })
-      expect(t1.error.length).toBeGreaterThan(0)
-      expect(setup.promptCalls).toHaveLength(0)
-    })
-
-    test("Turn 1 plan with assertPermission only (no permissionBridge) refuses visibly before prompting", async () => {
-      const cwd = scratchDir("acp-v2-10-assert-only-")
-      const home = scratchDir("acp-v2-10-assert-only-home-")
-      const entry = HARNESS_MATRIX[0]!
-      const setup = createScriptedHarness({
-        entry,
-        cwd,
-        homePath: home,
-        advertisePlanMode: true,
-        omitPermissionBridge: true,
-        assertPermissionWithoutBridge: true,
-      })
-
-      const t1 = await runTurn({
-        setup,
-        entry,
-        sessionID: "ses_plan_assert_only",
-        agent: "plan",
-        messages: [userMsg("Assert permission without permission bridge")],
       })
       expect(t1.error.length).toBeGreaterThan(0)
       expect(setup.promptCalls).toHaveLength(0)

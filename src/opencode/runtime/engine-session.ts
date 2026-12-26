@@ -23,7 +23,7 @@ import type { RetryInvocation } from "./engine-retry"
 import { journal } from "./journal"
 import { interruptible } from "./language-stream"
 import { evictRuntimeSlot } from "./lifecycle"
-import { resolveQualificationVerifier, type ProviderRuntime, type RuntimeSessionBridge } from "./state"
+import type { ProviderRuntime, RuntimeSessionBridge } from "./state"
 
 export interface RuntimeServingSession {
   readonly alive: boolean
@@ -144,18 +144,12 @@ export const ensureSession = async (
           "busy-pinned-engine",
         )
       }
-      const preparedFsNarrower =
-        pendingPreparedLaunch !== undefined &&
-        slot.session?.capabilities.clientCapabilities?.fs !== undefined &&
-        ((slot.session.capabilities.clientCapabilities.fs.readTextFile && !pendingPreparedLaunch.clientCapabilities.fs.readTextFile) ||
-          (slot.session.capabilities.clientCapabilities.fs.writeTextFile && !pendingPreparedLaunch.clientCapabilities.fs.writeTextFile))
       if (
         slot.session !== undefined &&
         (slot.pendingAuthRecycle ||
           slot.boundAuthEpoch < runtime.knownAuthEpoch ||
           slot.boundEnvironmentEpoch < runtime.environmentEpoch ||
-          pinnedArtifactMismatch ||
-          preparedFsNarrower) &&
+          pinnedArtifactMismatch) &&
         canRecycle
       ) {
         await evictRuntimeSlot(runtime, slot, "stale")
@@ -187,7 +181,6 @@ export const ensureSession = async (
       const spawnEnvEpoch = runtime.environmentEpoch
       const usePrepared = pendingPreparedLaunch
       pendingPreparedLaunch = undefined
-      const qualificationVerifier = resolveQualificationVerifier(runtime)
       const slotEvents = buildEngineEvents(runtime, slot.accountId)
       const launchInput = {
         cwd: runtime.options.cwd,
@@ -195,8 +188,6 @@ export const ensureSession = async (
         clientCapabilities: { plan: true, subagents: true },
         ...(requestedAccountId === undefined ? {} : { accountId: requestedAccountId }),
         ...(launch === undefined ? {} : { launch }),
-        hostPermissionAssertAvailable: runtime.fsCapable,
-        ...(qualificationVerifier === undefined ? {} : { qualificationVerifier }),
       }
       const spawned: CanonicalHarnessSession =
         runtime.options.openSession !== undefined

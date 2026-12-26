@@ -6,7 +6,7 @@ import { toolKey, type OwnerScope } from "../tool-owner"
 import { resolveHintOwnerScope } from "./child-route-lifetime"
 import { journal } from "./journal"
 import type { PermissionGate } from "./permission-gates"
-import { requestKeyFor, askIdentityFor } from "./permission-requests"
+import { askIdentityFor, requestKeyFor } from "./permission-identity"
 import { mapGet } from "./runtime-account-maps"
 import type { ProviderRuntime } from "./state"
 

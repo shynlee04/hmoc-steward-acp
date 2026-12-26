@@ -4,7 +4,6 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { readArtifactIdentity, realPathOf } from "../src/cross-os-platform"
-import { HostCallbackRefused } from "../src/core/tool-bridge"
 import { AcpError, antigravityDialect, devinDialect, type AcpEvents } from "../src/acp"
 import type { EngineLaunchInput, PreparedEngineLaunch } from "../src/engine-launch"
 import type { HarnessEngine } from "../src/engine-port"
@@ -424,12 +423,9 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
     expect(methods.filter((method) => method === "session/prompt").length).toBe(2)
   })
 
-  test("live driver guards client-fs callbacks with HostCallbackRefused when unbound, serializes overlapping writes, and projects sparse tool updates via ToolBridge", async () => {
+  test("live driver omits dormant client-fs callbacks and projects sparse tool updates via ToolBridge", async () => {
     const dir = scratchDir()
-    const targetFile = join(dir, "shared.txt")
-    writeFileSync(targetFile, "seed")
     const captured: { events?: AcpEvents } = {}
-    const asserts: string[] = []
     let releasePrompt: (() => void) | undefined
     const promptHeld = new Promise<void>((resolve) => { releasePrompt = resolve })
     let promptRunning: (() => void) | undefined
@@ -462,37 +458,25 @@ describe("OpenCode provider driver cutover (Phase 3 + M8 active providers)", () 
           get alive() { return engine.alive },
           provenance: FAKE_STAMP,
           capabilities: {
-            clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
+            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
             initialized: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
           },
           close: client.close,
         }
       },
       spawnEngine: async () => { throw new Error("unexpected spawnEngine") },
-      assertPermission: async (input) => {
-        asserts.push(`${input.action}:${input.resources.join(",")}`)
-        if (asserts.length === 2) await new Promise((resolve) => setTimeout(resolve, 10))
-      },
       roleScope: async () => unrestrictedScope,
       sessionParentage: verifiedChildParentage(PARENT),
     })
     drivers.push(driver)
 
     const stamp = simulatedNativeIds("devin")
-    const turn = await driver.doStream(stamp.call({ prompt: [userMsg("hold fs turn")], headers: headersFor(CHILD) }))
+    const turn = await driver.doStream(stamp.call({ prompt: [userMsg("hold bridge turn")], headers: headersFor(CHILD) }))
     const collecting = collect(turn.stream)
     await promptStarted
 
-    await expect(
-      captured.events!.onReadTextFile!({ sessionId: "unbound-foreign", path: targetFile }),
-    ).rejects.toBeInstanceOf(HostCallbackRefused)
-    expect(asserts).toEqual([])
-
-    const w1 = captured.events!.onWriteTextFile!({ sessionId: "foreign-fs-guard-1", path: targetFile, content: "A".repeat(262_144) })
-    const w2 = captured.events!.onWriteTextFile!({ sessionId: "foreign-fs-guard-1", path: targetFile, content: "second" })
-    await Promise.all([w1, w2])
-    expect(readFileSync(targetFile, "utf8")).toBe("second")
-    expect(asserts).toEqual(["edit:shared.txt", "edit:shared.txt"])
+    expect(captured.events?.onReadTextFile).toBeUndefined()
+    expect(captured.events?.onWriteTextFile).toBeUndefined()
 
     captured.events!.onUpdate?.("foreign-fs-guard-1", {
       sessionUpdate: "tool_call",

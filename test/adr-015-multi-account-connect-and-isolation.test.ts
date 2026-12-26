@@ -493,7 +493,14 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       const host = pluginHostDouble({
         storage,
         directory: dir,
-        options: { devin_bin: FAKE_BIN, antigravity_bin: FAKE_BIN },
+        options: {
+          devin_bin: FAKE_BIN,
+          antigravity_bin: FAKE_BIN,
+          harnesses: {
+            "claude-acp": { optIn: true },
+            "github-copilot": { optIn: true },
+          },
+        },
       })
       Reflect.set(host.context, "integration", mock.integration)
       Reflect.set(host.context, "credential", mock.credential)
@@ -1883,7 +1890,7 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
       })
     })
 
-    test("managedBinFor allows Linux 1.5.2 archive-only binary pointed via AGY_ACP_BIN without rejecting as unmeasured managed install", () => {
+    test("ADR-025: Linux managedInstallFor stays held while unsealed managed-root binaries fail closed and external AGY_ACP_BIN resolves cleanly", () => {
       const dir = scratchDir("adr15-linux-152-")
       const xdgData = join(dir, "xdg-data")
       const linuxEnv: NodeJS.ProcessEnv = {
@@ -1901,23 +1908,43 @@ describe("ADR-015: Native /connect multi-account integration, rename, binary-mat
         expect(managedForLinux).toBeUndefined()
       }
 
-      // Extract a runnable Linux 1.5.2 archive-only binary into antigravityManagedRoot and point AGY_ACP_BIN at it.
+      // Under ADR-025 managedRootFor containment, an unsealed binary inside antigravityManagedRoot fails closed on Linux too.
       const linuxManagedDir = antigravityManagedRoot(linuxEnv, "linux", dir, "x64")
       mkdirSync(linuxManagedDir, { recursive: true })
-      const linuxPar = join(linuxManagedDir, "agy_acp_server.par")
-      writeFileSync(linuxPar, "#!/bin/sh\necho linux-1.5.2\n")
-      chmodSync(linuxPar, 0o755)
+      const unsealedManagedLinuxPar = join(linuxManagedDir, "agy_acp_server.par")
+      writeFileSync(unsealedManagedLinuxPar, "#!/bin/sh\necho linux-unsealed\n")
+      chmodSync(unsealedManagedLinuxPar, 0o755)
 
-      const envWithOverride: NodeJS.ProcessEnv = { ...linuxEnv, AGY_ACP_BIN: linuxPar }
       const linuxTarget = { platform: "linux", arch: "x64", homedir: dir } as const
-      expect(verifyManagedLaunchTarget(antigravityProfile.launch, linuxPar, envWithOverride, linuxTarget)).toEqual({
+      expect(
+        verifyManagedLaunchTarget(
+          antigravityProfile.launch,
+          unsealedManagedLinuxPar,
+          { ...linuxEnv, AGY_ACP_BIN: unsealedManagedLinuxPar },
+          linuxTarget,
+        ),
+      ).toMatchObject({
+        kind: "failed",
+        member: ".hmoc-extract-seal.v1.json",
+        detail: expect.stringMatching(/extract-and-seal receipt/i),
+      })
+
+      // Operator-supplied binary outside Steward's managed root resolves cleanly via AGY_ACP_BIN.
+      const externalDir = join(dir, "operator-bin")
+      mkdirSync(externalDir, { recursive: true })
+      const externalLinuxPar = join(externalDir, "agy_acp_server.par")
+      writeFileSync(externalLinuxPar, "#!/bin/sh\necho linux-1.5.2\n")
+      chmodSync(externalLinuxPar, 0o755)
+
+      const envWithOverride: NodeJS.ProcessEnv = { ...linuxEnv, AGY_ACP_BIN: externalLinuxPar }
+      expect(verifyManagedLaunchTarget(antigravityProfile.launch, externalLinuxPar, envWithOverride, linuxTarget)).toEqual({
         kind: "not-managed",
       })
 
       const resolvedLinux = resolveLaunch(antigravityProfile.launch, {}, dir, envWithOverride, linuxTarget)
       expect(resolvedLinux.outcome.kind).toBe("resolved")
       if (resolvedLinux.outcome.kind === "resolved") {
-        expect(resolvedLinux.outcome.executable).toBe(realpathSync(linuxPar))
+        expect(resolvedLinux.outcome.executable).toBe(realpathSync(externalLinuxPar))
         expect(resolvedLinux.outcome.acpBinarySource).toBe("env")
       }
 

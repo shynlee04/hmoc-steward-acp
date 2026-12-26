@@ -140,15 +140,14 @@ const nativeScenario = (profile: HarnessProfile): Record<string, string> => {
 }
 
 describe("native-only surface shape", () => {
-  test("setup publishes all 5 active providers, native hooks and provider RPC only — no custom tool or alias", async () => {
+  test("setup publishes default Tier-1 providers, native hooks and provider RPC only — no custom tool or alias", async () => {
+    const defaultProfiles = RUNTIME_PROFILES.filter((profile) => profile.defaultTier !== "compatibility")
     const host = await boot()
 
     expect([...host.providers.keys()].sort()).toEqual([
       "antigravity",
-      "claude-acp",
       "cursor",
       "devin",
-      "github-copilot-acp",
     ])
     expect([...host.tools.keys()]).toEqual(["hmoc_steward_doctor"])
     expect([...host.skills.keys()]).toEqual(["hmoc-steward-acp-onboarding"])
@@ -157,7 +156,7 @@ describe("native-only surface shape", () => {
     expect(host.prompts).toEqual([])
 
     const rows = hostDoubleProviderRows(host.context)
-    for (const profile of RUNTIME_PROFILES) {
+    for (const profile of defaultProfiles) {
       const provider = host.providers.get(profile.provider)
       expect(provider?.["package"]).toBe(nativeProviderPackage())
       expect(provider?.["activation"]).toBe("enabled")
@@ -176,11 +175,11 @@ describe("native-only surface shape", () => {
 
     const hooks = hostDoubleCalls(host.context).hooks
     expect(hooks.filter((hook) => hook.surface === "aisdk").map((hook) => hook.name)).toEqual(
-      RUNTIME_PROFILES.map(() => "language"),
+      defaultProfiles.map(() => "language"),
     )
     for (const name of ["model.request", "context", "compaction", "retry"]) {
       expect(hooks.filter((hook) => hook.surface === "session" && hook.name === name).map((hook) => hook.scope))
-        .toEqual(RUNTIME_PROFILES.map((profile) => ({ providerID: profile.provider })))
+        .toEqual(defaultProfiles.map((profile) => ({ providerID: profile.provider })))
     }
     expect(hooks.filter((hook) => hook.surface === "session" && hook.name === "experimental.model.resolve")).toHaveLength(0)
     // Finding #1: only the read-only `permission.evaluate` consent witness hook is registered.
@@ -233,7 +232,11 @@ describe("native-only surface shape", () => {
 describe("native default route and model/effort mediation", () => {
   for (const profile of RUNTIME_PROFILES) {
     test(`[${profile.id}] the sentinel model is transport-only, explicit refs write once, and an unadvertised effort refuses before the prompt`, async () => {
-      const host = await boot()
+      const host = await boot(
+        profile.defaultTier === "compatibility"
+          ? { options: { harnesses: { [profile.id]: { optIn: true } } } }
+          : {},
+      )
       const dir = mkdtempSync(join(tmpdir(), `nd-shape-${profile.id}-`))
       dirs.push(dir)
       const log = join(dir, "wire.ndjson")

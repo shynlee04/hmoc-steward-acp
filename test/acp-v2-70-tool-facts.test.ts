@@ -26,7 +26,6 @@ import {
   recordChildLaunch,
   resolveHintOwnerScope,
 } from "../src/opencode/runtime/session-events"
-import { fsAssertFor, resolveFsLiveTurn } from "../src/opencode/runtime/permissions-fs"
 import { recordHostDecided } from "../src/opencode/runtime/permission-outcomes"
 import { createTurnReachabilityObserver, type TurnStreamState } from "../src/opencode/runtime/turn-settlement"
 import { ownerScopeForChild, ownerScopeForRoot, toolKey } from "../src/opencode/tool-owner"
@@ -476,16 +475,8 @@ describe("ACP-V2-70 G_SPI fork contract: pure toolKey, S7 ingress partitioning, 
       resolveFsLiveTurn: () => childLiveTurn,
     })
 
-    // Child FS liveness resolves over the verified route even with ZERO active parent turn!
-    expect(resolveFsLiveTurn(runtime, childForeign)).toEqual(childLiveTurn)
-    const fsAssert = fsAssertFor(runtime, "read")
-    const fsAssertPromise = fsAssert({
-      sessionID: childNative,
-      agent: "build",
-      action: "read",
-      resources: ["a.txt"],
-      source: { type: "tool", messageID: "m1", id: "t1" },
-    })
+    // Child route liveness resolves over the verified route even with ZERO active parent turn.
+    expect(runtime.permissionRouter.resolveChildFsTurnByForeign(childForeign)).toEqual(childLiveTurn)
 
     // Fire a child permission ask concurrently so we can inspect pendingByRequest fields while in flight.
     const permPromise = runtime.events.onPermission?.({
@@ -500,26 +491,16 @@ describe("ACP-V2-70 G_SPI fork contract: pure toolKey, S7 ingress partitioning, 
     expect(pendingEntries[0]?.turnGeneration).toBeUndefined()
 
     releaseAsk()
-    await fsAssertPromise
     await permPromise
     expect(askedPayloads.some((p) => p.sessionID === childNative)).toBe(true)
 
-    // Unregistering route removes ALL child FS authority (no stale subagentSessionToParent fallback!).
+    // Unregistering route removes ALL child live-turn authority (no stale subagentSessionToParent fallback!).
     runtime.permissionRouter.unregisterChildSession(childForeign, parentForeign)
     runtime.subagentSessionToParent.setFor(undefined, childForeign, {
       parentForeignSessionId: parentForeign,
       agentId: "detached_agent",
     })
-    expect(resolveFsLiveTurn(runtime, childForeign)).toBeUndefined()
-    await expect(
-      fsAssert({
-        sessionID: childNative,
-        agent: "build",
-        action: "read",
-        resources: ["a.txt"],
-        source: { type: "tool", messageID: "m2", id: "t2" },
-      }),
-    ).rejects.toThrow(/Permission declined/)
+    expect(runtime.permissionRouter.resolveChildFsTurnByForeign(childForeign)).toBeUndefined()
   })
 
   test("Pass-1 adversarial guard: forged peer-supplied subagentSessionId never deletes another session's ingress toolCallFacts, while owned child clears cleanly", () => {

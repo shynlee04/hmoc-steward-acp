@@ -117,7 +117,7 @@ export const verifyLivePermissionPosture = (
       harness: profile.id,
       ...(planMode === undefined ? {} : { planMode }),
       ...(planModes === undefined ? {} : { planModes }),
-      permissionMediationAvailable: runtime.fsCapable && runtime.options.permissionBridge !== undefined,
+      permissionMediationAvailable: runtime.options.permissionBridge !== undefined,
       availableModeIds: availableModeIds ?? [],
     })
     return stage2.kind === "admitted" ? { ok: true } : { ok: false, reason: stage2.reason, detail: stage2.detail }

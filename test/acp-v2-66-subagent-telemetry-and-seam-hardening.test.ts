@@ -275,6 +275,276 @@ describe("ACP-V2-66 Seam 1: ACP-aware subagent activity telemetry", () => {
     expect(settledSnap?.textChars).toBe(13)
     expect(settledSnap?.stepCount).toBe(4)
   })
+
+  test("1c. A2: cancelSubagentsOnHost bounds hanging session.interrupt under shared deadline and reports rejected/unavailable interrupts honestly", async () => {
+    const now = Date.now()
+    const makeRunningHost = (cwd: string, parentID: string, childID: string) => {
+      const host = pluginHostDouble({ storage: hostStorage(), directory: cwd })
+      Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => {
+        if (sessionID === childID) {
+          return {
+            id: childID,
+            parentID,
+            agent: "executor-2",
+            time: { created: now - 10_000, busy: now - 5_000, updated: now - 1_000 },
+          }
+        }
+        return { id: sessionID, agent: "build", location: { directory: cwd } }
+      })
+      Reflect.set(host.context.session, "context", async () => [
+        { type: "user", time: { created: now - 5_000 }, content: [{ type: "text", text: "work" }] },
+        {
+          type: "assistant",
+          time: { created: now - 4_000 },
+          content: [{ type: "tool", name: "bash", state: { status: "running" }, time: { created: now - 2_000 } }],
+        },
+      ])
+      return host
+    }
+
+    // 1. Rejected interrupt must NOT be misreported as "Cancellation requested ... still winding down".
+    const rejHost = makeRunningHost(scratchDir("seam1-a2-rej-"), "ses_p_rej", "ses_c_rej")
+    Reflect.set(rejHost.context.session, "interrupt", async () => {
+      throw new Error("host interrupt denied")
+    })
+    Reflect.set(rejHost.context.session, "wait", async () => {})
+    const rejRes = await cancelSubagentsOnHost(rejHost.context, {
+      parentSessionID: "ses_p_rej",
+      sessionIDs: ["ses_c_rej"],
+    })
+    expect(rejRes.status).toBe("error")
+    expect(rejRes.children[0]?.output).toContain("host interrupt denied")
+    expect(rejRes.children[0]?.output).not.toContain("Cancellation requested")
+    expect(rejRes.children[0]?.output).not.toContain("still winding down")
+
+    // 2. Unavailable session.interrupt must NOT be misreported as "Cancellation requested ... still winding down".
+    const unavailHost = makeRunningHost(scratchDir("seam1-a2-unavail-"), "ses_p_unavail", "ses_c_unavail")
+    Reflect.deleteProperty(unavailHost.context.session, "interrupt")
+    Reflect.set(unavailHost.context.session, "wait", async () => {})
+    const unavailRes = await cancelSubagentsOnHost(unavailHost.context, {
+      parentSessionID: "ses_p_unavail",
+      sessionIDs: ["ses_c_unavail"],
+    })
+    expect(unavailRes.status).toBe("error")
+    expect(unavailRes.children[0]?.output).toContain("unavailable")
+    expect(unavailRes.children[0]?.output).not.toContain("Cancellation requested")
+    expect(unavailRes.children[0]?.output).not.toContain("still winding down")
+
+    // 3. Hanging session.interrupt MUST be bounded by signal abort AND by the shared cancellation deadline!
+    const hangHost = makeRunningHost(scratchDir("seam1-a2-hang-"), "ses_p_hang", "ses_c_hang")
+    Reflect.set(hangHost.context.session, "interrupt", () => new Promise<void>(() => {}))
+    Reflect.set(hangHost.context.session, "wait", () => new Promise<void>(() => {}))
+    const ac = new AbortController()
+    const abortTimer = setTimeout(() => ac.abort(), 40)
+    const started = Date.now()
+    const hangRes = await cancelSubagentsOnHost(
+      hangHost.context,
+      { parentSessionID: "ses_p_hang", sessionIDs: ["ses_c_hang"] },
+      ac.signal,
+    )
+    clearTimeout(abortTimer)
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(hangRes.status).toBe("error")
+    expect(hangRes.children[0]?.output).not.toContain("Cancellation requested")
+    expect(hangRes.children[0]?.output).not.toContain("still winding down")
+
+    // 4. Hanging session.interrupt without an AbortSignal MUST still complete within CANCEL_SETTLE_WAIT_MS!
+    const deadlineStarted = Date.now()
+    const deadlineRes = await cancelSubagentsOnHost(hangHost.context, {
+      parentSessionID: "ses_p_hang",
+      sessionIDs: ["ses_c_hang"],
+    })
+    expect(Date.now() - deadlineStarted).toBeLessThan(4_000)
+    expect(deadlineRes.status).toBe("error")
+    expect(deadlineRes.children[0]?.output).toContain("timed out")
+    expect(deadlineRes.children[0]?.output).not.toContain("Cancellation requested")
+    expect(deadlineRes.children[0]?.output).not.toContain("still winding down")
+  })
+
+  test("1d. SA-M1: cancelSubagentsOnHost bounds lineage get, initial inspection, and final activity refresh under one shared deadline and AbortSignal", async () => {
+    const now = Date.now()
+
+    // 1. Hanging lineage session.get must abort promptly on AbortSignal!
+    {
+      const host = pluginHostDouble({ storage: hostStorage(), directory: scratchDir("seam1-sam1-lineage-") })
+      Reflect.set(host.context.session, "get", () => new Promise<never>(() => {}))
+      const ac = new AbortController()
+      const timer = setTimeout(() => ac.abort(), 30)
+      const started = Date.now()
+      await expect(
+        cancelSubagentsOnHost(
+          host.context,
+          { parentSessionID: "ses_p_lin", sessionIDs: ["ses_c_lin"] },
+          ac.signal,
+        ),
+      ).rejects.toThrow(/aborted/i)
+      clearTimeout(timer)
+      expect(Date.now() - started).toBeLessThan(1_000)
+    }
+
+    // 2. Hanging initial activity inspection (session.context) must abort promptly on AbortSignal!
+    {
+      const host = pluginHostDouble({ storage: hostStorage(), directory: scratchDir("seam1-sam1-init-") })
+      Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => ({
+        id: sessionID,
+        parentID: "ses_p_init",
+        time: { created: now - 5_000, busy: now - 2_000 },
+      }))
+      Reflect.set(host.context.session, "context", () => new Promise<never>(() => {}))
+      const ac = new AbortController()
+      const timer = setTimeout(() => ac.abort(), 30)
+      const started = Date.now()
+      await expect(
+        cancelSubagentsOnHost(
+          host.context,
+          { parentSessionID: "ses_p_init", sessionIDs: ["ses_c_init"] },
+          ac.signal,
+        ),
+      ).rejects.toThrow(/aborted/i)
+      clearTimeout(timer)
+      expect(Date.now() - started).toBeLessThan(1_000)
+    }
+
+    // 3. Hanging final activity inspection after interrupt succeeds must be bounded by AbortSignal
+    //    AND preserve last verified snapshot with status: "error"!
+    {
+      const host = pluginHostDouble({ storage: hostStorage(), directory: scratchDir("seam1-sam1-final-abort-") })
+      let contextCalls = 0
+      Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => ({
+        id: sessionID,
+        parentID: "ses_p_fin",
+        time: { created: now - 10_000, busy: now - 5_000, updated: now - 1_000 },
+      }))
+      Reflect.set(host.context.session, "context", async () => {
+        contextCalls += 1
+        if (contextCalls === 1) {
+          return [
+            { type: "user", time: { created: now - 5_000 }, content: [{ type: "text", text: "work" }] },
+            {
+              type: "assistant",
+              time: { created: now - 4_000 },
+              content: [{ type: "tool", name: "bash", state: { status: "running" }, time: { created: now - 2_000 } }],
+            },
+          ]
+        }
+        return await new Promise<never>(() => {})
+      })
+      Reflect.set(host.context.session, "interrupt", async () => {})
+      Reflect.set(host.context.session, "wait", async () => {})
+
+      const ac = new AbortController()
+      const timer = setTimeout(() => ac.abort(), 40)
+      const started = Date.now()
+      const res = await cancelSubagentsOnHost(
+        host.context,
+        { parentSessionID: "ses_p_fin", sessionIDs: ["ses_c_fin"] },
+        ac.signal,
+      )
+      clearTimeout(timer)
+      expect(Date.now() - started).toBeLessThan(1_000)
+      expect(res.status).toBe("error")
+      expect(res.children[0]?.sessionID).toBe("ses_c_fin")
+      expect(res.children[0]?.activeTools).toEqual(["bash"])
+      expect(res.children[0]?.output).not.toContain("still winding down")
+    }
+
+    // 4. Hanging final activity inspection after interrupt rejects must be bounded by shared CANCEL_SETTLE_WAIT_MS
+    //    (without AbortSignal) and preserve the interrupt failure + last verified snapshot cleanly!
+    {
+      const host = pluginHostDouble({ storage: hostStorage(), directory: scratchDir("seam1-sam1-final-deadline-") })
+      let contextCalls = 0
+      Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => ({
+        id: sessionID,
+        parentID: "ses_p_dl",
+        time: { created: now - 10_000, busy: now - 5_000, updated: now - 1_000 },
+      }))
+      Reflect.set(host.context.session, "context", async () => {
+        contextCalls += 1
+        if (contextCalls === 1) {
+          return [
+            { type: "user", time: { created: now - 5_000 }, content: [{ type: "text", text: "work" }] },
+            {
+              type: "assistant",
+              time: { created: now - 4_000 },
+              content: [{ type: "tool", name: "grep", state: { status: "running" }, time: { created: now - 2_000 } }],
+            },
+          ]
+        }
+        return await new Promise<never>(() => {})
+      })
+      Reflect.set(host.context.session, "interrupt", async () => {
+        throw new Error("interrupt failed cleanly")
+      })
+
+      const started = Date.now()
+      const res = await cancelSubagentsOnHost(host.context, {
+        parentSessionID: "ses_p_dl",
+        sessionIDs: ["ses_c_dl"],
+      })
+      expect(Date.now() - started).toBeLessThan(4_000)
+      expect(res.status).toBe("error")
+      expect(res.children[0]?.activeTools).toEqual(["grep"])
+      expect(res.children[0]?.output).toContain("interrupt failed cleanly")
+    }
+
+    // 5. Pass-2 M1: Mixed-batch final refresh retains confirmed sibling snapshots under both abort and shared deadline!
+    for (const mode of ["abort", "deadline"] as const) {
+      const host = pluginHostDouble({ storage: hostStorage(), directory: "/tmp/p2-m1-mixed" })
+      const now = Date.now()
+      let interrupted = false
+      Reflect.set(host.context.session, "get", async ({ sessionID }: { readonly sessionID: string }) => ({
+        id: sessionID,
+        parentID: "ses_p_mix",
+        ...(sessionID === "ses_c_fast" && interrupted
+          ? { outcome: "interrupted", time: { created: now - 10_000, idle: now - 100, updated: now - 100 } }
+          : { time: { created: now - 10_000, busy: now - 5_000, updated: now - 1_000 } }),
+      }))
+      Reflect.set(host.context.session, "context", async ({ sessionID }: { readonly sessionID: string }) => {
+        if (!interrupted) {
+          return [
+            { type: "user", time: { created: now - 5_000 }, content: [{ type: "text", text: "run" }] },
+            {
+              type: "assistant",
+              time: { created: now - 4_000 },
+              content: [{ type: "tool", name: "grep", state: { status: "running" }, time: { created: now - 2_000 } }],
+            },
+          ]
+        }
+        if (sessionID === "ses_c_fast") {
+          return [
+            { type: "user", time: { created: now - 5_000 }, content: [{ type: "text", text: "run" }] },
+            {
+              type: "assistant",
+              time: { created: now - 3_000, completed: now - 200 },
+              content: [{ type: "text", text: "stopped cleanly" }],
+            },
+            { type: "idle", outcome: "interrupted", time: { created: now - 100 } },
+          ]
+        }
+        return await new Promise<never>(() => {})
+      })
+      Reflect.set(host.context.session, "interrupt", async () => {
+        interrupted = true
+      })
+      Reflect.set(host.context.session, "wait", async () => {})
+
+      const ac = new AbortController()
+      if (mode === "abort") {
+        setTimeout(() => ac.abort(new Error("mix abort")), 60)
+      }
+      const res = await cancelSubagentsOnHost(
+        host.context,
+        { parentSessionID: "ses_p_mix", sessionIDs: ["ses_c_fast", "ses_c_hang"] },
+        mode === "abort" ? ac.signal : undefined,
+      )
+      expect(res.status).toBe("error")
+      const fast = res.children.find((c) => c.sessionID === "ses_c_fast")
+      const hang = res.children.find((c) => c.sessionID === "ses_c_hang")
+      expect(fast?.status).toBe("interrupted")
+      expect(hang?.status).toBe("running")
+      expect(hang?.output).toMatch(mode === "abort" ? /aborted/i : /timed out/i)
+    }
+  })
 })
 
 describe("ACP-V2-66 Seam 2: Shared-slot sibling cancel & auth-recycle isolation", () => {
@@ -412,7 +682,6 @@ describe("ACP-V2-66 Seam 2: Shared-slot sibling cancel & auth-recycle isolation"
     type SiblingScenario =
       | "sessionStarting"
       | "admissionPreempters"
-      | "fsGateWaiters"
       | "permissionRouter"
       | "pendingByRequestSingleSlot"
       | "backgroundSubagentBetweenSteps"
@@ -421,7 +690,6 @@ describe("ACP-V2-66 Seam 2: Shared-slot sibling cancel & auth-recycle isolation"
     const scenarios: readonly SiblingScenario[] = [
       "sessionStarting",
       "admissionPreempters",
-      "fsGateWaiters",
       "permissionRouter",
       "pendingByRequestSingleSlot",
       "backgroundSubagentBetweenSteps",
@@ -499,11 +767,6 @@ describe("ACP-V2-66 Seam 2: Shared-slot sibling cancel & auth-recycle isolation"
         runtime.admissionPreempters.set("ses_sibling_preempt", async () => {})
         cleanupScenario = () => {
           runtime.admissionPreempters.delete("ses_sibling_preempt")
-        }
-      } else if (scenario === "fsGateWaiters") {
-        runtime.fsGateWaiters.set("fs_req_sibling", { sessionID: "ses_sibling_fs", resolve: () => {} })
-        cleanupScenario = () => {
-          runtime.fsGateWaiters.delete("fs_req_sibling")
         }
       } else if (scenario === "pendingByRequestSingleSlot") {
         runtime.pendingByRequest.set("req_single_slot", {

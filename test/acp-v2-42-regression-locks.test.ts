@@ -351,8 +351,6 @@ describe("ACP-V2-42 audit-fix regression locks", () => {
         plans: 0,
         subagentEvents: 0,
         permissionAsks: 0,
-        fsReads: 0,
-        fsWrites: 0,
       },
       new AbortController().signal,
     )

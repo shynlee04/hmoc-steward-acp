@@ -1,12 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { join } from "node:path"
 import { testRender, useRenderer } from "@opentui/solid"
 import { createComponent, getOwner } from "solid-js"
-import {
-  authKindForHarness,
-  harnessUiDescriptor,
-  supportsFromSourceUi,
-} from "../src/harness-ui-descriptors"
+import * as harnessUiDescriptors from "../src/harness-ui-descriptors"
+import { authKindForHarness, harnessUiDescriptor } from "../src/harness-ui-descriptors"
 import {
   STEWARD_PROVIDER_RPC,
   type ProviderAccountView,
@@ -17,15 +13,13 @@ import {
   type ProviderSummaryView,
   type ProvidersChangedEvent,
 } from "../src/protocol/provider-rpc"
-import { REGISTERED_PROFILES, supportsOpenSourceUpdate } from "../src/harness-profile"
+import { REGISTERED_PROFILES } from "../src/harness-profile"
 import { accountOwnershipLabel, formatRelativeChecked } from "../src/protocol/provider-ui-format"
 import { ProvidersDialog } from "../src/tui/providers-dialog"
 import { createProvidersTuiState } from "../src/tui/providers-state"
 import tuiPlugin from "../tui"
 import { createTestContext, type Layer } from "./support/context"
 import { frame, tick, untilFrame } from "./support/drive"
-
-const ROOT = join(import.meta.dir, "..")
 
 const sampleProviders = (): ProviderSummaryView[] => [
   {
@@ -53,7 +47,6 @@ const sampleProviders = (): ProviderSummaryView[] => [
         updatedAt: "2026-12-04T00:00:00Z",
       },
     ],
-    updateState: { status: "idle" },
   },
   {
     harnessId: "devin",
@@ -68,7 +61,6 @@ const sampleProviders = (): ProviderSummaryView[] => [
     authStatus: "signed-out",
     accounts: [],
     env: [],
-    updateState: { status: "available", availableVersion: "2.1.0", lastCheckedAt: "2026-12-04T00:00:00Z" },
   },
   {
     harnessId: "github-copilot",
@@ -76,7 +68,6 @@ const sampleProviders = (): ProviderSummaryView[] => [
     displayName: "GitHub Copilot",
     enabled: true,
     version: "0.2.0",
-    runtimeVariant: "cli",
     binaryPath: null,
     detectedBinaryPath: "/usr/local/bin/copilot",
     bridgeMode: "same-provider",
@@ -84,7 +75,6 @@ const sampleProviders = (): ProviderSummaryView[] => [
     authStatus: "signed-in",
     accounts: [{ accountId: "gh_1", label: "octocat", active: true, recordedAt: "2026-12-04T00:00:00Z", ownership: "steward-local" }],
     env: [],
-    updateState: { status: "idle" },
   },
 ]
 
@@ -92,7 +82,6 @@ const cloneProvider = (p: ProviderSummaryView): ProviderSummaryView => ({
   ...p,
   accounts: p.accounts.map((a) => ({ ...a })),
   env: p.env.map((e) => ({ ...e })),
-  updateState: { ...p.updateState },
 })
 
 const createMockStewardRpcClient = (
@@ -100,13 +89,8 @@ const createMockStewardRpcClient = (
   rpcCalls: Array<{ readonly method: string; readonly input: unknown }>,
   changedListeners?: Set<(event: ProvidersChangedEvent) => void>,
   providersForScope?: (scope: ProviderScope | undefined) => ProviderSummaryView[],
-  capabilities: { readonly canAddHarness: boolean; readonly canApplyUpdate: boolean; readonly canUpdateFromSource: boolean } = {
-    canAddHarness: true,
-    canApplyUpdate: true,
-    canUpdateFromSource: true,
-  },
 ) => {
-  let lastCheckedAt: string | null = null
+  const lastCheckedAt: string | null = null
   const envScopeMatches = (a: ProviderEnvScope, b: ProviderEnvScope): boolean => {
     if (a.kind === "shared-global" && b.kind === "shared-global") return true
     if (a.kind === "harness" && b.kind === "harness") return a.harnessId === b.harnessId
@@ -128,7 +112,6 @@ const createMockStewardRpcClient = (
         hostLabel: "local-tui",
         lastCheckedAt,
         providers: list.map(cloneProvider),
-        capabilities,
       }
     },
     "providers.setEnabled": async (input: { readonly scope: ProviderScope; readonly harnessId: string; readonly enabled: boolean }) => {
@@ -142,65 +125,6 @@ const createMockStewardRpcClient = (
     "providers.setBridgeMode": async (input: { readonly scope: ProviderScope; readonly harnessId: string; readonly bridge: ProviderBridgeMode }) => {
       rpcCalls.push({ method: "providers.setBridgeMode", input })
       return { provider: updateProvider(input.harnessId, (p) => ({ ...p, bridgeMode: input.bridge })) }
-    },
-    "providers.setRuntimeVariant": async (input: {
-      readonly scope: ProviderScope
-      readonly harnessId: string
-      readonly runtimeVariant: "cli" | "language-server"
-    }) => {
-      rpcCalls.push({ method: "providers.setRuntimeVariant", input })
-      return { provider: updateProvider(input.harnessId, (p) => ({ ...p, runtimeVariant: input.runtimeVariant })) }
-    },
-    "providers.add": async (input: {
-      readonly scope: ProviderScope
-      readonly source: "registry"
-      readonly agentIdOrCommand: string
-      readonly displayName?: string
-    }) => {
-      rpcCalls.push({ method: "providers.add", input })
-      const added: ProviderSummaryView = {
-        harnessId: input.agentIdOrCommand,
-        providerId: input.agentIdOrCommand,
-        displayName: input.displayName ?? input.agentIdOrCommand,
-        enabled: true,
-        version: "1.0.0",
-        binaryPath: null,
-        detectedBinaryPath: null,
-        bridgeMode: "same-provider",
-        authKind: "external",
-        authStatus: "external",
-        accounts: [],
-        env: [],
-        updateState: { status: "idle" },
-      }
-      providers.push(added)
-      return { provider: cloneProvider(added) }
-    },
-    "providers.checkUpdates": async (input: { readonly harnessId?: string }) => {
-      rpcCalls.push({ method: "providers.checkUpdates", input })
-      lastCheckedAt = "2026-12-04T01:00:00Z"
-      const updates: Record<string, ProviderSummaryView["updateState"]> = {}
-      for (let i = 0; i < providers.length; i += 1) {
-        const p = providers[i]!
-        if (input.harnessId !== undefined && p.harnessId !== input.harnessId) continue
-        const state: ProviderSummaryView["updateState"] =
-          p.harnessId === "devin"
-            ? { status: "available", availableVersion: "2.1.0", lastCheckedAt }
-            : { status: "idle", lastCheckedAt }
-        providers[i] = { ...p, updateState: state }
-        updates[p.harnessId] = state
-      }
-      return { checkedAt: lastCheckedAt, updates }
-    },
-    "providers.update": async (input: { readonly harnessId: string; readonly fromSource?: boolean }) => {
-      rpcCalls.push({ method: "providers.update", input })
-      const nextState: ProviderSummaryView["updateState"] = { status: "idle", message: "Updated cleanly" }
-      updateProvider(input.harnessId, (p) => ({
-        ...p,
-        version: p.updateState.availableVersion ?? "2.1.0",
-        updateState: nextState,
-      }))
-      return { harnessId: input.harnessId, version: "2.1.0", updateState: nextState }
     },
     "providers.env.set": async (input: {
       readonly scope: ProviderScope
@@ -350,7 +274,7 @@ describe("Provider settings TUI surfaces (R4)", () => {
     while (cleanups.length > 0) cleanups.pop()?.()
   })
 
-  test("tui.tsx exercises full provider lifecycle, runtimeVariant, auth, env masking, updates, and add provider", async () => {
+  test("tui.tsx exercises provider lifecycle, auth, env masking, refresh, and omits retired update/add/variant controls", async () => {
     const rpcCalls: Array<{ readonly method: string; readonly input: unknown }> = []
     const providers = sampleProviders()
     const rpcClient = createMockStewardRpcClient(providers, rpcCalls)
@@ -509,50 +433,41 @@ describe("Provider settings TUI surfaces (R4)", () => {
       await tick(rendered, 40)
       expect(rpcCalls.some((c) => c.method === "providers.env.remove")).toBe(true)
 
-      // 7. Navigate to Devin -> apply update ('shift+u') & check updates ('u')
+      // 7. Retired update/add/variant keys ('u', 'U', 'f', 'n', 'm') are absent and no-op while Refresh ('r') works
       rendered.mockInput.pressArrow("down")
       await tick(rendered, 30)
-      rendered.mockInput.pressKey("u")
-      await tick(rendered, 40)
-      expect(rpcCalls.some((c) => c.method === "providers.checkUpdates")).toBe(true)
-      rendered.mockInput.pressKey("u", { shift: true })
-      await tick(rendered, 40)
-      expect(rpcCalls.some((c) => c.method === "providers.update")).toBe(true)
+      const devinFrame = frame(rendered)
+      expect(devinFrame).not.toContain("+ Add harness [n]")
+      expect(devinFrame).not.toContain("U update")
+      expect(devinFrame).not.toContain("f src")
+      expect(devinFrame).not.toContain("n add")
+      expect(devinFrame).not.toContain("u check")
+      expect(devinFrame).not.toContain("Updates [")
+      expect(devinFrame).toContain("r refresh")
 
-      // 8. Navigate to GitHub Copilot -> switch runtimeVariant ('m')
       rendered.mockInput.pressArrow("down")
       await tick(rendered, 30)
-      expect(frame(rendered)).toContain("Runtime variant [m]: cli")
+      expect(frame(rendered)).not.toContain("Runtime variant")
+
+      const callsBeforeRetiredKeys = rpcCalls.length
+      rendered.mockInput.pressKey("u")
+      rendered.mockInput.pressKey("u", { shift: true })
+      rendered.mockInput.pressKey("f")
+      rendered.mockInput.pressKey("n")
       rendered.mockInput.pressKey("m")
       await tick(rendered, 40)
-      expect(rpcCalls.some((c) => c.method === "providers.setRuntimeVariant")).toBe(true)
-      expect(frame(rendered)).toContain("language-server")
+      expect(rpcCalls.length).toBe(callsBeforeRetiredKeys)
 
-      // 9. Add open-source provider ('n': claude-acp) -> trigger fromSource update ('f')
-      promptQueue.push("claude-acp", "Claude ACP")
-      rendered.mockInput.pressKey("n")
-      await tick(rendered, 50)
-      expect(rpcCalls.some((c) => c.method === "providers.add")).toBe(true)
-      expect(frame(rendered)).toContain("Claude ACP")
-
-      rendered.mockInput.pressKey("f")
+      const listBeforeRefresh = rpcCalls.filter((c) => c.method === "providers.list").length
+      rendered.mockInput.pressKey("r")
       await tick(rendered, 40)
-      expect(
-        rpcCalls.some(
-          (c) =>
-            c.method === "providers.update" &&
-            typeof c.input === "object" &&
-            c.input !== null &&
-            Reflect.get(c.input, "harnessId") === "claude-acp" &&
-            Reflect.get(c.input, "fromSource") === true,
-        ),
-      ).toBe(true)
+      expect(rpcCalls.filter((c) => c.method === "providers.list").length).toBeGreaterThan(listBeforeRefresh)
     } finally {
       rendered.renderer.destroy()
     }
   })
 
-  test("provider-ui-format respects authKind first, deterministic nowMs clock, and UI-only supportsFromSourceUi", () => {
+  test("provider-ui-format respects authKind first, deterministic nowMs clock, and omits retired supportsFromSourceUi", () => {
     expect(authKindForHarness("antigravity", true)).toBe("oauth-personal")
     expect(authKindForHarness("unknown-custom", true)).toBe("oauth-browser")
     expect(authKindForHarness("unknown-custom", false)).toBe("external")
@@ -563,19 +478,12 @@ describe("Provider settings TUI surfaces (R4)", () => {
     expect(formatRelativeChecked("2026-12-03T10:00:00.000Z", "Checked ", nowMs)).toBe("Checked 2026-12-03")
     expect(formatRelativeChecked(null, "Checked ", nowMs)).toBe("Not checked yet")
 
-    // Derived from profile supply-chain policy: only claude-acp (and the
-    // steward pseudo-harness) support open-source updates; Copilot's
-    // proprietary CLI/LS must never offer an always-refused action.
-    expect(supportsFromSourceUi("claude-acp")).toBe(true)
-    expect(supportsFromSourceUi("github-copilot")).toBe(false)
-    expect(supportsFromSourceUi("devin")).toBe(false)
-    expect(supportsFromSourceUi("antigravity")).toBe(false)
-    expect(supportsFromSourceUi("cursor")).toBe(false)
-    expect(supportsFromSourceUi("steward")).toBe(false)
-    // Parity: descriptor visibility must match profile supply-chain policy
-    // for every registered harness (the RPC refuses fromSource on false).
+    expect("supportsFromSourceUi" in harnessUiDescriptors).toBe(false)
     for (const profile of REGISTERED_PROFILES) {
-      expect(harnessUiDescriptor(profile.id).showFromSourceOption).toBe(supportsOpenSourceUpdate(profile.id))
+      const ui = harnessUiDescriptor(profile.id)
+      expect("showFromSourceOption" in ui).toBe(false)
+      expect("defaultRuntimeVariant" in ui).toBe(false)
+      expect("runtimeVariantLabels" in ui).toBe(false)
     }
 
     expect(accountOwnershipLabel("opencode-connect")).toBe("OpenCode /connect")
@@ -694,7 +602,6 @@ describe("Provider settings TUI surfaces (R4)", () => {
           },
         ],
         env: [],
-        updateState: { status: "idle" },
       },
       {
         harnessId: "devin",
@@ -717,7 +624,6 @@ describe("Provider settings TUI surfaces (R4)", () => {
           },
         ],
         env: [],
-        updateState: { status: "idle" },
       },
     ]
     const rpcClient = createMockStewardRpcClient(providers, rpcCalls)
@@ -987,7 +893,7 @@ describe("Provider settings TUI surfaces (R4)", () => {
     }
   })
 
-  test("m-3: ProvidersDetailPane renders catalog discovery states across driven TUI frames and ProvidersRuntimeSection renders runtimeVariantLabels & discovery in GUI", async () => {
+  test("m-3: ProvidersDetailPane renders catalog discovery states across driven TUI frames without retired runtimeVariant", async () => {
     const rpcCalls: Array<{ readonly method: string; readonly input: unknown }> = []
     const base = sampleProviders()
     const providers: ProviderSummaryView[] = [
@@ -1052,7 +958,7 @@ describe("Provider settings TUI surfaces (R4)", () => {
         (f) => f.includes("Runtime · GitHub Copilot") && f.includes("run copilot auth login"),
       )
       expect(copilotFrame).toContain("Discovery: auth-required — run copilot auth login")
-      expect(copilotFrame).toContain("Runtime variant [m]: cli")
+      expect(copilotFrame).not.toContain("Runtime variant")
     } finally {
       rendered.renderer.destroy()
     }
@@ -1072,7 +978,6 @@ describe("Provider settings TUI surfaces (R4)", () => {
           enabled: "default",
           binaryPath: "declarative",
           bridgeMode: "default",
-          runtimeVariant: "default",
         },
       },
       {
@@ -1083,7 +988,6 @@ describe("Provider settings TUI surfaces (R4)", () => {
           enabled: "default",
           binaryPath: "default",
           bridgeMode: "default",
-          runtimeVariant: "default",
         },
       },
     ]

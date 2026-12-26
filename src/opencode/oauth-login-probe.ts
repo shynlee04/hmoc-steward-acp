@@ -73,7 +73,7 @@ export const resolveManualSignInCommand = async (
       return [companion, ...spec.args]
     }
     case "variant-cli": {
-      const defaultCmd = profile.launch.variantCommand?.("cli") ?? profile.launch.defaultCommand ?? profile.id
+      const defaultCmd = profile.launch.defaultCommand ?? profile.id
       if (resolvedBin !== null && matchesCommandBasename(base, defaultCmd)) {
         return [resolvedBin, ...spec.args]
       }
@@ -112,7 +112,6 @@ export interface ManualAccountAuthProbeInput {
   readonly settingsEnv: Readonly<Record<string, string>>
   readonly accountDir?: string
   readonly oauthBinaryKind: OAuthBinaryKind
-  readonly runtimeVariant?: "cli" | "language-server"
   readonly secretEnv?: Readonly<Record<string, string>>
   readonly timeoutMs?: number
   readonly osTarget?: ExecutableTarget
@@ -169,7 +168,7 @@ export const surfaceExternalIsolatedLoginGuidance = async (input: {
 }
 
 export const probeManualAccountAuth: ManualAccountAuthProber = async (input) => {
-  const { profile, resolvedBin, cwd, osEnv, baseEnv, settingsEnv, accountDir, oauthBinaryKind, runtimeVariant, secretEnv } = input
+  const { profile, resolvedBin, cwd, osEnv, baseEnv, settingsEnv, accountDir, oauthBinaryKind, secretEnv } = input
   const isolated = accountDir !== undefined
   const isoVars = profile.accountIsolation?.envVars ?? []
   const strippedSettings: Record<string, string> = isolated
@@ -189,7 +188,6 @@ export const probeManualAccountAuth: ManualAccountAuthProber = async (input) => 
   const hasExplicitBin = resolvedBin !== null && resolvedBin.trim() !== ""
   const configured = (): ConfiguredLaunch => ({
     ...(hasExplicitBin ? { optionBin: resolvedBin } : {}),
-    ...(runtimeVariant === undefined ? {} : { runtimeVariant }),
   })
   const osTarget: ExecutableTarget = input.osTarget ?? {
     platform: osEnv.platform,

@@ -9,7 +9,7 @@ import { bridgeContinuationIdentity, nativeProviderPackage, registerHarnessDeleg
 import type { NativeSpawnEngine } from "../src/opencode/provider-adapter"
 import { resolveAcpBinary } from "../src/launch-resolution"
 import { isPlainRecord } from "../src/protocol/plain-record"
-import { admitHostDouble } from "./support/plugin-host"
+import { admitHostDouble, hostDoubleProviderBase, pluginHostDouble } from "./support/plugin-host"
 
 // ND-17 self-registration, driven through the plugin's public setup with a
 // host-context double. The active surface is native-only: exactly Devin and
@@ -207,8 +207,9 @@ const consumerProvider: ProviderRow = {
   models: new Map([["nd-delegate", { id: "nd-delegate", providerID: "devin", name: "consumer" }]]),
 }
 // Exactly the two first-class Providers — no historical alias namespaces.
-const allProviderAdds = RUNTIME_PROFILES.map((profile) => profile.provider)
-const allAgentUpdates = RUNTIME_PROFILES.map((profile) => profile.internalAgent)
+const DEFAULT_PROFILES = RUNTIME_PROFILES.filter((profile) => profile.defaultTier !== "compatibility")
+const allProviderAdds = DEFAULT_PROFILES.map((profile) => profile.provider)
+const allAgentUpdates = DEFAULT_PROFILES.map((profile) => profile.internalAgent)
 
 const driftedAgent = (): AgentRow => ({
   id: "devin-delegate",
@@ -237,8 +238,8 @@ describe("ND-17 self-registration", () => {
     await runSetup(host)
 
     expect(host.providerAdds).toEqual(allProviderAdds)
-    expect([...host.providers.keys()].sort()).toEqual(["antigravity", "claude-acp", "cursor", "devin", "github-copilot-acp"])
-    for (const profile of RUNTIME_PROFILES) {
+    expect([...host.providers.keys()].sort()).toEqual(["antigravity", "cursor", "devin"])
+    for (const profile of DEFAULT_PROFILES) {
       const row = host.providers.get(profile.provider)
       expect(row?.provider.activation).toBe("enabled")
       expect(row?.provider.name).toBe(profile.copy.providerName)
@@ -268,7 +269,7 @@ describe("ND-17 self-registration", () => {
         (hook) => hook.surface === surface && hook.name === name &&
           (hook.scope as { providerID?: string } | undefined)?.providerID === providerID,
       )
-    for (const profile of RUNTIME_PROFILES) {
+    for (const profile of DEFAULT_PROFILES) {
       expect(scopedHooks("aisdk", "language", profile.provider)).toHaveLength(1)
       expect(scopedHooks("session", "model.request", profile.provider)).toHaveLength(1)
       expect(scopedHooks("session", "retry", profile.provider)).toHaveLength(1)
@@ -289,7 +290,7 @@ describe("ND-17 self-registration", () => {
     const host = hostDouble({ defaultAgentPermissions: stockRules })
     await runSetup(host)
 
-    for (const profile of RUNTIME_PROFILES) {
+    for (const profile of DEFAULT_PROFILES) {
       const agent = host.agents.get(profile.internalAgent)
       expect(agent?.permissions).toEqual([
         ...stockRules,
@@ -606,7 +607,7 @@ describe("MH-51 foreign-default route on the published provider seam", () => {
   test("route-only on absent evidence — each Provider publishes one distinctly labelled foreign-default route row, never a vendor model", async () => {
     const host = hostDouble()
     await runSetup(host)
-    for (const profile of RUNTIME_PROFILES) {
+    for (const profile of DEFAULT_PROFILES) {
       const models = host.providers.get(profile.provider)!.models
       expect([...models.keys()]).toEqual([profile.sentinelModel])
       expect(models.get(profile.sentinelModel)).toMatchObject({
@@ -625,7 +626,7 @@ describe("MH-51 foreign-default route on the published provider seam", () => {
     // exactly the route — a concrete id with no fresh evidence has no
     // enabled row and refuses honestly there.
     const listed = (await host.context.model.list()).data as Array<Record<string, unknown>>
-    for (const profile of RUNTIME_PROFILES) {
+    for (const profile of DEFAULT_PROFILES) {
       expect(listed.filter((row) => row.providerID === profile.provider).map((row) => row.id))
         .toEqual([profile.sentinelModel])
     }
@@ -824,7 +825,7 @@ describe("ND-17 shipped sentinel provider package", () => {
     const host = hostDouble()
     await runSetup(host)
     const specifiers = new Set(
-      RUNTIME_PROFILES.map((profile) => host.providers.get(profile.provider)?.provider.package.replace(/^aisdk:/, "") ?? ""),
+      DEFAULT_PROFILES.map((profile) => host.providers.get(profile.provider)?.provider.package.replace(/^aisdk:/, "") ?? ""),
     )
     expect(specifiers.size).toBe(1)
     const [specifier] = [...specifiers]
@@ -864,5 +865,30 @@ describe("ND-17 shipped sentinel provider package", () => {
   test("package.json files allowlist ships the sentinel next to index.ts", () => {
     const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { files?: unknown }
     expect(Array.isArray(manifest.files) && manifest.files.includes("native-delegate-provider.mjs")).toBe(true)
+  })
+
+  test("DEC-STRAT-10 native provider registration publishes settings.hmocSteward on add and update", async () => {
+    const host = pluginHostDouble()
+    hostDoubleProviderBase(host.context).set("cursor", {
+      provider: {
+        id: "cursor",
+        name: "Cursor",
+        package: nativeProviderPackage(),
+        settings: { sibling: true },
+      },
+      models: new Map([["nd-delegate", { id: "nd-delegate" }]]),
+    })
+    const cleanup = await plugin.setup(host.context)
+    try {
+      expect(host.providers.get("devin")?.["settings"]).toEqual({
+        hmocSteward: { schemaVersion: 1, pluginId: "hmoc-steward-acp" },
+      })
+      expect(host.providers.get("cursor")?.["settings"]).toEqual({
+        sibling: true,
+        hmocSteward: { schemaVersion: 1, pluginId: "hmoc-steward-acp" },
+      })
+    } finally {
+      if (typeof cleanup === "function") await cleanup()
+    }
   })
 })

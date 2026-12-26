@@ -4,7 +4,6 @@ import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from "node
 import { dirname, join, normalize, relative } from "node:path"
 import ts from "typescript"
 import { identityPin } from "./support/identity-pin"
-import { PUBLIC_EXCLUDED_SUBTREE_PATHS } from "./support/public-manifest-contract"
 
 // MH-28/P-7+S-2: the boundary detector is a tested unit, not just a scan.
 // Planted violations must fail, clean controls must pass, and the common
@@ -154,8 +153,6 @@ describe("architecture-boundaries real tree", () => {
 })
 
 const REPO_ROOT = join(import.meta.dirname, "..")
-const IS_PRIVATE_CHECKOUT = existsSync(join(REPO_ROOT, ".publicignore"))
-const PUBLIC_EXCLUDED_SUBTREE_SET = new Set<string>(PUBLIC_EXCLUDED_SUBTREE_PATHS)
 const PRODUCTION_ROOT_ENTRIES = ["index.ts", "tui.tsx", "native-delegate-provider.mjs"] as const
 const PRODUCTION_ROOT_ENTRY_SET = new Set<string>(PRODUCTION_ROOT_ENTRIES)
 
@@ -260,49 +257,33 @@ const LEGACY_BUILD_COMPAT_ALLOWLIST = new Set<string>([
   "src/workspace-exclusion.ts#workspaceAdmissionFor",
 ])
 
-// Phase 4 ACP v2 Preview protocol conformance exports (excluded from npm/local-build payloads).
+// ACP v2 Preview canonical contract and v1 translation conformance exports (test-only seams).
 const PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST = new Set<string>([
+  "src/protocol/canonical.ts#CANONICAL_PROTOCOL_VERSION",
   "src/protocol/canonical.ts#CANONICAL_SESSION_UPDATE_TAGS",
-  "src/protocol/negotiate.ts#V1_PROTOCOL_VERSION",
-  "src/protocol/negotiate.ts#classifyV1InitializeExchange",
-  "src/protocol/negotiate.ts#v1InitializeRequest",
-  "src/protocol/permission.ts#CanonicalPermissionError",
-  "src/protocol/permission.ts#cancelledPermission",
-  "src/protocol/permission.ts#selectedPermission",
+  "src/protocol/canonical.ts#classifySessionUpdateTag",
+  "src/protocol/canonical.ts#preserveCustomSessionUpdate",
+  "src/protocol/canonical.ts#preserveUnknownSessionUpdate",
   "src/protocol/v1-mode.ts#v1ModeChangeToConfigOption",
-  "src/protocol/v1-permission.ts#translateV1PermissionRequest",
   "src/protocol/v1-translator.ts#bindV1HostCallbacks",
   "src/protocol/v1-translator.ts#v1CancelNotification",
   "src/protocol/v1-translator.ts#v1NewSessionRequest",
   "src/protocol/v1-translator.ts#v1ResumeSessionRequest",
-  "src/protocol/v2-request-bridge.ts#fromSdkMcpServer",
-  "src/protocol/v2-request-bridge.ts#fromSdkNewSessionRequest",
-  "src/protocol/v2-request-bridge.ts#fromSdkResumeSessionRequest",
-  "src/protocol/v2-request-bridge.ts#fromSdkSystemPrompt",
-  "src/protocol/v2-request-bridge.ts#toSdkMcpServer",
-  "src/protocol/v2-request-bridge.ts#toSdkSystemPrompt",
-  "src/protocol/v2-transport.ts#createInitializeFrameTap",
-  "src/protocol/v2-transport.ts#openNegotiatedTransport",
-  "src/protocol/v2-transport.ts#openV2Transport",
-  "src/protocol/v2-transport.ts#v2RequestFailureOf",
+])
+
+// ADR-025 holds runtime antigravity-acp@1.6.2 download/extraction until live
+// VJ-1..VJ-9 qualification; these staged pure-Node extractors stay unit-tested
+// and pinned here rather than in PUBLIC_CONTRACT_ALLOWLIST until runtime wiring.
+const STAGED_ADR_ALLOWLIST = new Set<string>([
+  "src/cross-os-extract-seal.mjs#extractAndSealRawBinary",
+  "src/cross-os-extract-seal.mjs#extractAndSealTarGz",
 ])
 
 const ALL_SRC_DEAD_EXPORT_ALLOWLIST = new Set<string>([
   ...PUBLIC_CONTRACT_ALLOWLIST,
+  ...STAGED_ADR_ALLOWLIST,
   ...LEGACY_BUILD_COMPAT_ALLOWLIST,
   ...PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST,
-])
-
-// Protocol exports whose sole production consumers are the 5 excluded Phase 4
-// preview modules (negotiate.ts, v2-transport.ts, v2-request-bridge.ts,
-// v1-permission.ts, v2-permission.ts). Active only in public exports where
-// those preview files are absent.
-const PROTOCOL_PREVIEW_ONLY_CONSUMER_EXPORTS = new Set<string>([
-  "src/protocol/canonical.ts#CANONICAL_PROTOCOL_VERSION",
-  "src/protocol/canonical.ts#classifySessionUpdateTag",
-  "src/protocol/canonical.ts#preserveCustomSessionUpdate",
-  "src/protocol/canonical.ts#preserveUnknownSessionUpdate",
-  "src/protocol/permission.ts#validatePermissionOutcome",
 ])
 
 // Frozen identity pins of sorted allowlist entries: additions, equal-count
@@ -318,19 +299,19 @@ const FROZEN_PUBLIC_CONTRACT_ALLOWLIST_PIN = {
   sha256: "8066b17a1102cd8aa52d4323bfc8de15d13f74812c6784def5736eaef1b78c1f",
 } as const
 
+const FROZEN_STAGED_ADR_ALLOWLIST_PIN = {
+  count: 2,
+  sha256: "711eb22d537cec0f4a0bfbdea92b94cfb99903d8da041a42c0e93f3546d6d7a5",
+} as const
+
 const FROZEN_LEGACY_BUILD_COMPAT_ALLOWLIST_PIN = {
   count: 19,
   sha256: "6abf551c7ab8fbf5971d3bc614fc5c2f1edefbbd6dc972f3f11f1faddc5f371a",
 } as const
 
 const FROZEN_PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST_PIN = {
-  count: 23,
-  sha256: "53c61bbf24dd999b9c3e009ae69cd87ea62ffb5b808ef05eb72c88379147335a",
-} as const
-
-const FROZEN_PROTOCOL_PREVIEW_ONLY_CONSUMER_EXPORTS_PIN = {
-  count: 5,
-  sha256: "4e4df9bb0bf2eb78a3921c74a5f560ca0e535c780b403a8d255f9d64efbd0b42",
+  count: 10,
+  sha256: "14aec2bc8771efc06e1a968a4c9ce43efd47bdce116a43c56c791e9d3e6cd349",
 } as const
 
 const staleAllowlistEntries = (
@@ -589,6 +570,7 @@ describe("CS-REF-02 / CS-ARCH-02 dead and test-only value export guard", () => {
     expect(allTargets.length).toBeGreaterThanOrEqual(200)
     expect(ALL_SRC_DEAD_EXPORT_ALLOWLIST.size).toBe(
       PUBLIC_CONTRACT_ALLOWLIST.size +
+        STAGED_ADR_ALLOWLIST.size +
         LEGACY_BUILD_COMPAT_ALLOWLIST.size +
         PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST.size,
     )
@@ -597,6 +579,10 @@ describe("CS-REF-02 / CS-ARCH-02 dead and test-only value export guard", () => {
       "public contract allowlist sorted identity",
     ).toEqual(FROZEN_PUBLIC_CONTRACT_ALLOWLIST_PIN)
     expect(
+      identityPin(STAGED_ADR_ALLOWLIST),
+      "staged ADR allowlist sorted identity",
+    ).toEqual(FROZEN_STAGED_ADR_ALLOWLIST_PIN)
+    expect(
       identityPin(LEGACY_BUILD_COMPAT_ALLOWLIST),
       "legacy build compat allowlist sorted identity",
     ).toEqual(FROZEN_LEGACY_BUILD_COMPAT_ALLOWLIST_PIN)
@@ -604,22 +590,9 @@ describe("CS-REF-02 / CS-ARCH-02 dead and test-only value export guard", () => {
       identityPin(PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST),
       "protocol phase4 conformance allowlist sorted identity",
     ).toEqual(FROZEN_PROTOCOL_PHASE4_CONFORMANCE_ALLOWLIST_PIN)
-    expect(
-      identityPin(PROTOCOL_PREVIEW_ONLY_CONSUMER_EXPORTS),
-      "protocol preview-only consumer export sorted identity",
-    ).toEqual(FROZEN_PROTOCOL_PREVIEW_ONLY_CONSUMER_EXPORTS_PIN)
-    const activeAllowlist = IS_PRIVATE_CHECKOUT
-      ? ALL_SRC_DEAD_EXPORT_ALLOWLIST
-      : new Set([
-          ...[...ALL_SRC_DEAD_EXPORT_ALLOWLIST].filter((entry) => {
-            const mod = entry.split("#")[0]
-            return mod === undefined || !PUBLIC_EXCLUDED_SUBTREE_SET.has(mod)
-          }),
-          ...PROTOCOL_PREVIEW_ONLY_CONSUMER_EXPORTS,
-        ])
     const unallowlistedDead = findDeadValueExports(prodFiles, allTargets)
-    expect(staleAllowlistEntries(unallowlistedDead, activeAllowlist)).toEqual([])
-    expect(findDeadValueExports(prodFiles, allTargets, activeAllowlist)).toEqual([])
+    expect(staleAllowlistEntries(unallowlistedDead, ALL_SRC_DEAD_EXPORT_ALLOWLIST)).toEqual([])
+    expect(findDeadValueExports(prodFiles, allTargets, ALL_SRC_DEAD_EXPORT_ALLOWLIST)).toEqual([])
 
     const verticalDetectAndProjection = [
       "src/harness-descriptors.mjs",

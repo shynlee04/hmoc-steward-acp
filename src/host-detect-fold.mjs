@@ -256,15 +256,12 @@ export const formatMissingHarnessHint = (harnessId, platform, cmdLabel) => {
     Array.isArray(spec.acpSubcommand) && spec.acpSubcommand.length > 0
       ? `${cmd} ${spec.acpSubcommand.join(" ")}`
       : cmd
-  const isVariant = typeof spec.variantCommand === "string" && cmd === spec.variantCommand
   const installTarget =
-    isVariant && typeof spec.variantInstallPackage === "string"
-      ? `\`${spec.variantInstallPackage}\``
-      : typeof spec.installPackage === "string"
-        ? `\`${spec.installPackage}\``
-        : Array.isArray(spec.commands) && spec.commands.length > 1
-          ? `\`${spec.commands[0]}\` / \`${spec.commands[spec.commands.length - 1]}\``
-          : `\`${cmd}\` (\`${acpEntry}\`)`
+    typeof spec.installPackage === "string"
+      ? `\`${spec.installPackage}\``
+      : Array.isArray(spec.commands) && spec.commands.length > 1
+        ? `\`${spec.commands[0]}\` / \`${spec.commands[spec.commands.length - 1]}\``
+        : `\`${cmd}\` (\`${acpEntry}\`)`
   const testedBaseline = ownValue(TESTED_BASELINES, harnessId)
   const linuxManagedAbsent =
     spec.managedInstall === true &&

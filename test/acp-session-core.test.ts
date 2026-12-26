@@ -6,6 +6,7 @@
 import { describe, expect, test } from "bun:test"
 import type { ConfigOption } from "../src/acp"
 import { AcpError, devinDialect, antigravityDialect } from "../src/acp"
+import { standardDialect } from "../src/wire-dialect"
 import {
   DEFAULT_EFFORT_OPTION_IDS,
   catalogEvidenceRowInScope,
@@ -1308,6 +1309,7 @@ describe("classifySessionLoadError", () => {
     const notFoundDialect = {
       id: "not-found-fixture",
       displayName: "NotFoundFixture",
+      extractMcpCall: standardDialect.extractMcpCall,
       errorData: (data: Readonly<Record<string, unknown>>) => ({
         ...(data["errorCode"] === "conversation-not-found" ? { loadFailure: "not-found" as const } : {}),
       }),

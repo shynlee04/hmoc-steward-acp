@@ -30,7 +30,16 @@ const defaultIo = {
   statNs: (filePath) => statSync(filePath, { bigint: true }),
 }
 
-export const ioOps = (io) => ({ ...defaultIo, ...io })
+const opsCacheOwner = new WeakMap()
+const customIdentityCaches = new WeakMap()
+
+export const ioOps = (io) => {
+  if (io === undefined) return defaultIo
+  if (io === defaultIo || opsCacheOwner.has(io)) return io
+  const resolved = { ...defaultIo, ...io, statNs: io.statNs }
+  opsCacheOwner.set(resolved, io)
+  return resolved
+}
 
 export const statFailure = (cause) => {
   const code = errorCode(cause)
@@ -120,6 +129,12 @@ export const verifyInstalledTargetIntegrity = (dir, manifest, ctx, io = undefine
 const IDENTITY_CACHE_CAP = 256
 const identityCache = new Map()
 
+const validStatComponent = (value) => {
+  if (typeof value === "bigint") return value >= 0n ? value : undefined
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return BigInt(value)
+  return undefined
+}
+
 const statMetaKey = (ops, realpath) => {
   if (typeof ops.statNs !== "function") return undefined
   let info
@@ -128,21 +143,41 @@ const statMetaKey = (ops, realpath) => {
   } catch {
     return undefined
   }
-  if (info === null || typeof info !== "object" || typeof info.mtimeNs !== "bigint" || typeof info.ctimeNs !== "bigint") {
+  if (info === null || typeof info !== "object") return undefined
+  const dev = validStatComponent(info.dev)
+  const ino = validStatComponent(info.ino)
+  const size = validStatComponent(info.size)
+  const mtimeNs = validStatComponent(info.mtimeNs)
+  const ctimeNs = validStatComponent(info.ctimeNs)
+  if (dev === undefined || ino === undefined || size === undefined || mtimeNs === undefined || ctimeNs === undefined) {
     return undefined
   }
-  const field = (value) => (typeof value === "bigint" ? value : typeof value === "number" ? BigInt(value) : 0n)
-  return `${field(info.dev)}:${field(info.ino)}:${field(info.size)}:${info.mtimeNs}:${info.ctimeNs}`
+  return `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`
 }
 
-const artifactDigest = (realpath, ops) => {
-  const key = statMetaKey(ops, realpath)
-  const cached = key === undefined ? undefined : identityCache.get(realpath)
+const cacheForOps = (ops) => {
+  const owner = opsCacheOwner.get(ops)
+  if (owner === undefined) return identityCache
+  let cache = customIdentityCaches.get(owner)
+  if (cache === undefined) {
+    cache = new Map()
+    customIdentityCaches.set(owner, cache)
+  }
+  return cache
+}
+
+export const artifactDigest = (realpath, ops) => {
+  const resolvedOps = ioOps(ops)
+  const key = statMetaKey(resolvedOps, realpath)
+  const cache = cacheForOps(resolvedOps)
+  const cached = key === undefined ? undefined : cache.get(realpath)
   if (cached !== undefined && cached.key === key) return cached.sha256
-  const sha256 = computeFileSha256(realpath, ops)
+  const sha256 = computeFileSha256(realpath, resolvedOps)
   if (key !== undefined) {
-    if (identityCache.size >= IDENTITY_CACHE_CAP) identityCache.delete(identityCache.keys().next().value)
-    identityCache.set(realpath, { key, sha256 })
+    if (cache.size >= IDENTITY_CACHE_CAP) cache.delete(cache.keys().next().value)
+    cache.set(realpath, { key, sha256 })
+  } else {
+    cache.delete(realpath)
   }
   return sha256
 }
@@ -392,8 +427,10 @@ const verifyTarChecksum = (bytes, offset) => {
   }
 }
 
-const normalizeSafeTarPath = (raw, { allowRootDir = false } = {}) => {
-  if (typeof raw !== "string" || raw.length === 0 || /[\0\p{Cc}]/u.test(raw)) {
+const WINDOWS_RESERVED_STEM_RE = /^(?:CON|PRN|AUX|NUL|COM[0-9\u00B9\u00B2\u00B3]|LPT[0-9\u00B9\u00B2\u00B3])$/i
+
+export const normalizeSafeTarPath = (raw, { allowRootDir = false } = {}) => {
+  if (typeof raw !== "string" || raw.length === 0 || /[\0\p{Cc}\u2028\u2029]/u.test(raw)) {
     throw new Error(`unsafe tar member name ${JSON.stringify(raw)}`)
   }
   if (raw.includes("\\")) throw new Error(`unsafe backslash in tar member name ${JSON.stringify(raw)}`)
@@ -415,50 +452,65 @@ const normalizeSafeTarPath = (raw, { allowRootDir = false } = {}) => {
     if (seg === "" || seg === ".") {
       throw new Error(`unsafe tar member name ${JSON.stringify(raw)}`)
     }
+    if (seg.includes(":")) {
+      throw new Error(`tar member name ${JSON.stringify(raw)} contains a colon (NTFS ADS / drive specifier) — extraction refused`)
+    }
+    if (seg.endsWith(".") || seg.endsWith(" ")) {
+      throw new Error(`tar member name ${JSON.stringify(raw)} has a trailing dot or space segment — extraction refused`)
+    }
+    const dotIdx = seg.indexOf(".")
+    const stem = (dotIdx === -1 ? seg : seg.slice(0, dotIdx)).trimEnd()
+    if (WINDOWS_RESERVED_STEM_RE.test(stem)) {
+      throw new Error(`tar member name ${JSON.stringify(raw)} uses a Windows reserved device name — extraction refused`)
+    }
   }
-  return cleaned
+  return cleaned.normalize("NFC")
 }
 
 const PAX_LEN_RE = /^[1-9]\d*$/
 const PAX_SIZE_RE = /^(?:0|[1-9]\d*)$/
 
-const parsePaxOverrides = (payload) => {
+const parsePaxOverrides = (payload, { global = false } = {}) => {
+  const label = global ? "tar global PAX extended header" : "tar PAX extended header"
   const out = {}
   let pos = 0
   while (pos < payload.length) {
     const sp = payload.indexOf(0x20, pos)
     if (sp === -1 || sp === pos) {
-      throw new Error("tar PAX extended header record is missing length delimiter")
+      throw new Error(`${label} record is missing length delimiter`)
     }
     const lenText = Buffer.from(payload.buffer, payload.byteOffset + pos, sp - pos).toString("utf8")
     if (!PAX_LEN_RE.test(lenText)) {
-      throw new Error("tar PAX extended header record has malformed length")
+      throw new Error(`${label} record has malformed length`)
     }
     const len = Number(lenText)
     const end = pos + len
     if (!Number.isSafeInteger(len) || len <= sp - pos + 2 || end > payload.length) {
-      throw new Error("tar PAX extended header record length is out of bounds")
+      throw new Error(`${label} record length is out of bounds`)
     }
     if (payload[end - 1] !== 0x0a) {
-      throw new Error("tar PAX extended header record is missing trailing newline")
+      throw new Error(`${label} record is missing trailing newline`)
     }
     const body = payload.subarray(sp + 1, end - 1)
     const eq = body.indexOf(0x3d)
     if (eq <= 0) {
-      throw new Error("tar PAX extended header record is missing key=value pair")
+      throw new Error(`${label} record is missing key=value pair`)
     }
     const key = Buffer.from(body.buffer, body.byteOffset, eq).toString("utf8")
     const val = Buffer.from(body.buffer, body.byteOffset + eq + 1, body.length - eq - 1).toString("utf8")
+    if (global && (key === "path" || key === "linkpath")) {
+      throw new Error('tar global PAX extended header (typeflag "g") must not override path or linkpath — extraction refused')
+    }
     if (key === "path") {
-      if (val === "") throw new Error("tar PAX extended header path override is empty")
+      if (val === "") throw new Error(`${label} path override is empty`)
       out.path = val
     } else if (key === "size") {
       if (!PAX_SIZE_RE.test(val)) {
-        throw new Error("tar PAX extended header size override is malformed")
+        throw new Error(`${label} size override is malformed`)
       }
       const parsed = Number(val)
       if (!Number.isSafeInteger(parsed)) {
-        throw new Error("tar PAX extended header size override overflows safe integer")
+        throw new Error(`${label} size override overflows safe integer`)
       }
       out.size = parsed
     }
@@ -467,16 +519,199 @@ const parsePaxOverrides = (payload) => {
   return out
 }
 
-export const extractFixedTarGzMembers = (archiveBytes, names, limits = {}) => {
-  const maxMemberBytes = limits.maxMemberBytes ?? 1024 * 1024 * 1024
-  const maxTotalBytes = limits.maxTotalBytes ?? 3 * 1024 * 1024 * 1024
-  const defaultMaxDecompressed = Math.min(
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/
+const DEFAULT_MAX_FILE_COUNT = 4096
+
+const resolveDecompressBound = (maxTotalBytes, explicitBound) => {
+  if (explicitBound !== undefined) return explicitBound
+  return Math.min(
     maxTotalBytes <= 16 * 1024 * 1024
       ? Math.max(maxTotalBytes * 4 + 65536, 128 * 1024)
       : maxTotalBytes + 64 * 1024 * 1024,
     3 * 1024 * 1024 * 1024,
   )
-  const maxDecompressedBytes = limits.maxDecompressedBytes ?? defaultMaxDecompressed
+}
+
+const decompressTarGz = (bytes, maxDecompressedBytes) => {
+  try {
+    return gunzipSync(bytes, { maxOutputLength: maxDecompressedBytes })
+  } catch (cause) {
+    if (errorCode(cause) === "ERR_BUFFER_TOO_LARGE") {
+      throw new Error(`tar.gz archive exceeds the ${maxDecompressedBytes}-byte decompression bound`)
+    }
+    throw new Error(`tar.gz archive gzip decompression failed: ${cause instanceof Error ? cause.message : String(cause)}`)
+  }
+}
+
+const registerTarDirPath = (dirPath, seenFilesLower, seenDirExactByLower) => {
+  const segments = dirPath.split("/")
+  let current = ""
+  for (let i = 0; i < segments.length; i += 1) {
+    current = current === "" ? segments[i] : `${current}/${segments[i]}`
+    const lower = current.toLowerCase()
+    if (seenFilesLower.has(lower)) {
+      throw new Error(`archive member ${dirPath} conflicts with existing file ${current}`)
+    }
+    const existing = seenDirExactByLower.get(lower)
+    if (existing !== undefined && existing !== current) {
+      throw new Error(`archive contains case-colliding directory entries ${existing} and ${current}`)
+    }
+    seenDirExactByLower.set(lower, current)
+  }
+}
+
+const walkTarEntries = (tar, { maxHeaderCount = Number.POSITIVE_INFINITY, onDir, onFile }) => {
+  let headerCount = 0
+  let offset = 0
+  let nextPax = null
+  let globalPax = null
+  let sawZeroEof = false
+  while (offset + TAR_BLOCK <= tar.length) {
+    if (isZeroTarBlock(tar, offset)) {
+      sawZeroEof = true
+      break
+    }
+    headerCount += 1
+    if (headerCount > maxHeaderCount) {
+      throw new Error(`archive exceeds the ${maxHeaderCount}-entry header bound`)
+    }
+    verifyTarChecksum(tar, offset)
+    const rawName = readTarString(tar, offset, 100)
+    const mode = parseTarOctal(tar, offset + 100, 8, "mode") & 0o777
+    const magic = readTarString(tar, offset + 257, 6)
+    const prefix = magic === "ustar" ? readTarString(tar, offset + 345, 155) : ""
+    const headerSize = parseTarOctal(tar, offset + 124, 12, "size")
+    const typeCode = tar[offset + 156]
+    const typeflag = typeCode === 0 ? "0" : String.fromCharCode(typeCode)
+    const dataStart = offset + TAR_BLOCK
+    const pendingPax = nextPax
+    nextPax = null
+    if (typeflag === "x") {
+      if (pendingPax !== null) {
+        throw new Error('tar archive contains consecutive PAX extended headers (typeflag "x") — extraction refused')
+      }
+      if (!Number.isSafeInteger(headerSize) || headerSize < 0 || headerSize > tar.length - dataStart) {
+        throw new Error("tar PAX extended header payload exceeds archive bounds")
+      }
+      if (headerSize > 65536) throw new Error("tar PAX extended header exceeds 65536-byte bound")
+      nextPax = parsePaxOverrides(tar.subarray(dataStart, dataStart + headerSize))
+      offset = dataStart + Math.ceil(headerSize / TAR_BLOCK) * TAR_BLOCK
+      continue
+    }
+    if (typeflag === "g") {
+      if (pendingPax !== null) {
+        throw new Error('tar PAX extended header (typeflag "x") cannot precede global PAX header (typeflag "g") — extraction refused')
+      }
+      if (!Number.isSafeInteger(headerSize) || headerSize < 0 || headerSize > tar.length - dataStart) {
+        throw new Error("tar global PAX extended header payload exceeds archive bounds")
+      }
+      if (headerSize > 65536) throw new Error("tar global PAX extended header exceeds 65536-byte bound")
+      const parsedGlobal = parsePaxOverrides(tar.subarray(dataStart, dataStart + headerSize), { global: true })
+      globalPax = globalPax === null ? parsedGlobal : { ...globalPax, ...parsedGlobal }
+      offset = dataStart + Math.ceil(headerSize / TAR_BLOCK) * TAR_BLOCK
+      continue
+    }
+    const size = typeflag === "5" ? headerSize : (pendingPax?.size ?? globalPax?.size ?? headerSize)
+    const entryName = pendingPax?.path ?? (prefix !== "" ? `${prefix}/${rawName}` : rawName)
+    if (!Number.isSafeInteger(size) || size < 0 || size > tar.length - dataStart) {
+      throw new Error(`tar member ${JSON.stringify(entryName)} payload exceeds archive bounds`)
+    }
+    const nextOffset = dataStart + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK
+    if (typeflag === "2") throw new Error(`archive member ${entryName} is a symlink — extraction refused`)
+    if (typeflag === "1") throw new Error(`archive member ${entryName} is a hardlink — extraction refused`)
+    if (typeflag === "3" || typeflag === "4" || typeflag === "6") {
+      throw new Error(`archive member ${entryName} is a device or FIFO — extraction refused`)
+    }
+    if (typeflag === "5") {
+      onDir(normalizeSafeTarPath(entryName, { allowRootDir: true }))
+      offset = nextOffset
+      continue
+    }
+    if (typeflag !== "0") {
+      throw new Error(`archive member ${entryName} uses unsupported tar typeflag ${JSON.stringify(typeflag)}`)
+    }
+    onFile({
+      name: normalizeSafeTarPath(entryName),
+      size,
+      mode,
+      slice: () => new Uint8Array(tar.subarray(dataStart, dataStart + size)),
+    })
+    offset = nextOffset
+  }
+  if (nextPax !== null) {
+    throw new Error("tar PAX extended header is not followed by an entry")
+  }
+  if (!sawZeroEof && offset < tar.length) {
+    for (let i = offset; i < tar.length; i += 1) {
+      if (tar[i] !== 0) {
+        throw new Error("tar archive has truncated non-zero trailing bytes without EOF sentinel")
+      }
+    }
+  }
+}
+
+export const readTarGzEntries = (archiveBytes, limits = {}) => {
+  const maxFileCount = limits.maxFileCount ?? DEFAULT_MAX_FILE_COUNT
+  if (!Number.isSafeInteger(maxFileCount) || maxFileCount <= 0) {
+    throw new Error("maxFileCount must be a positive safe integer")
+  }
+  const maxMemberBytes = limits.maxMemberBytes ?? 1024 * 1024 * 1024
+  const maxTotalBytes = limits.maxTotalBytes ?? 3 * 1024 * 1024 * 1024
+  const maxDecompressedBytes = resolveDecompressBound(maxTotalBytes, limits.maxDecompressedBytes)
+  const bytes = Buffer.from(archiveBytes)
+  const archiveSha256 = computeBytesSha256(bytes)
+  if (limits.expectedArchiveSha256 !== undefined) {
+    if (typeof limits.expectedArchiveSha256 !== "string" || !SHA256_HEX_RE.test(limits.expectedArchiveSha256)) {
+      throw new Error("expectedArchiveSha256 must be a lowercase 64-hex sha256 digest")
+    }
+    if (archiveSha256 !== limits.expectedArchiveSha256) {
+      throw new Error("archive digest mismatch")
+    }
+  }
+  const tar = decompressTarGz(bytes, maxDecompressedBytes)
+  const entries = []
+  const seenFilesLower = new Set()
+  const seenDirExactByLower = new Map()
+  let total = 0
+  walkTarEntries(tar, {
+    maxHeaderCount: Math.max(maxFileCount * 4, 16384),
+    onDir: (normalizedDir) => {
+      if (normalizedDir === "") return
+      registerTarDirPath(normalizedDir, seenFilesLower, seenDirExactByLower)
+    },
+    onFile: ({ name, size, mode, slice }) => {
+      const lowerName = name.toLowerCase()
+      if (seenFilesLower.has(lowerName)) {
+        throw new Error(`archive contains duplicate or case-colliding entry for member ${name}`)
+      }
+      if (seenDirExactByLower.has(lowerName)) {
+        throw new Error(`archive member ${name} conflicts with directory entry`)
+      }
+      const lastSlash = name.lastIndexOf("/")
+      if (lastSlash > 0) {
+        registerTarDirPath(name.slice(0, lastSlash), seenFilesLower, seenDirExactByLower)
+      }
+      if (entries.length + 1 > maxFileCount) {
+        throw new Error(`archive exceeds the ${maxFileCount}-file count bound`)
+      }
+      if (size > maxMemberBytes) {
+        throw new Error(`archive member ${name} exceeds the ${maxMemberBytes}-byte member bound`)
+      }
+      total += size
+      if (total > maxTotalBytes) {
+        throw new Error(`archive members exceed the ${maxTotalBytes}-byte extraction bound`)
+      }
+      seenFilesLower.add(lowerName)
+      entries.push({ name, bytes: slice(), mode })
+    },
+  })
+  return { archiveSha256, entries }
+}
+
+export const extractFixedTarGzMembers = (archiveBytes, names, limits = {}) => {
+  const maxMemberBytes = limits.maxMemberBytes ?? 1024 * 1024 * 1024
+  const maxTotalBytes = limits.maxTotalBytes ?? 3 * 1024 * 1024 * 1024
+  const maxDecompressedBytes = resolveDecompressBound(maxTotalBytes, limits.maxDecompressedBytes)
   const requested = []
   const requestedSet = new Set()
   for (const name of names) {
@@ -490,77 +725,30 @@ export const extractFixedTarGzMembers = (archiveBytes, names, limits = {}) => {
     const check = verifyArchiveSha256(bytes, limits.expectedArchiveSha256)
     if (!check.ok) throw check.cause ?? new Error("archive digest mismatch")
   }
-  let tar
-  try {
-    tar = gunzipSync(bytes, { maxOutputLength: maxDecompressedBytes })
-  } catch (cause) {
-    if (errorCode(cause) === "ERR_BUFFER_TOO_LARGE") {
-      throw new Error(`tar.gz archive exceeds the ${maxDecompressedBytes}-byte decompression bound`)
-    }
-    throw new Error(`tar.gz archive gzip decompression failed: ${cause instanceof Error ? cause.message : String(cause)}`)
-  }
+  const tar = decompressTarGz(bytes, maxDecompressedBytes)
   const found = new Map()
   let total = 0
-  let offset = 0
-  let nextPax = null
-  while (offset + TAR_BLOCK <= tar.length) {
-    if (isZeroTarBlock(tar, offset)) break
-    verifyTarChecksum(tar, offset)
-    const rawName = readTarString(tar, offset, 100)
-    const magic = readTarString(tar, offset + 257, 6)
-    const prefix = magic.startsWith("ustar") ? readTarString(tar, offset + 345, 155) : ""
-    const headerSize = parseTarOctal(tar, offset + 124, 12, "size")
-    const typeCode = tar[offset + 156]
-    const typeflag = typeCode === 0 ? "0" : String.fromCharCode(typeCode)
-    const dataStart = offset + TAR_BLOCK
-    const size = nextPax?.size ?? headerSize
-    const entryName = nextPax?.path ?? (prefix !== "" ? `${prefix}/${rawName}` : rawName)
-    nextPax = null
-    if (!Number.isSafeInteger(size) || size < 0 || size > tar.length - dataStart) {
-      throw new Error(`tar member ${JSON.stringify(entryName)} payload exceeds archive bounds`)
-    }
-    const nextOffset = dataStart + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK
-    if (typeflag === "g") {
-      throw new Error('tar global PAX extended header (typeflag "g") is unsupported — extraction refused')
-    }
-    if (typeflag === "x") {
-      if (size > 65536) throw new Error("tar PAX extended header exceeds 65536-byte bound")
-      nextPax = parsePaxOverrides(tar.subarray(dataStart, dataStart + size))
-      offset = nextOffset
-      continue
-    }
-    if (typeflag === "2") throw new Error(`archive member ${entryName} is a symlink — extraction refused`)
-    if (typeflag === "1") throw new Error(`archive member ${entryName} is a hardlink — extraction refused`)
-    if (typeflag === "3" || typeflag === "4" || typeflag === "6") {
-      throw new Error(`archive member ${entryName} is a device or FIFO — extraction refused`)
-    }
-    if (typeflag === "5") {
-      const normalizedDir = normalizeSafeTarPath(entryName, { allowRootDir: true })
+  walkTarEntries(tar, {
+    onDir: (normalizedDir) => {
       if (normalizedDir !== "" && requestedSet.has(normalizedDir)) {
         throw new Error(`archive member ${normalizedDir} is not a regular file (directory)`)
       }
-      offset = nextOffset
-      continue
-    }
-    if (typeflag !== "0") {
-      throw new Error(`archive member ${entryName} uses unsupported tar typeflag ${JSON.stringify(typeflag)}`)
-    }
-    const normalized = normalizeSafeTarPath(entryName)
-    if (requestedSet.has(normalized)) {
-      if (found.has(normalized)) {
-        throw new Error(`archive contains duplicate entry for member ${normalized}`)
+    },
+    onFile: ({ name, size, slice }) => {
+      if (!requestedSet.has(name)) return
+      if (found.has(name)) {
+        throw new Error(`archive contains duplicate entry for member ${name}`)
       }
       if (size > maxMemberBytes) {
-        throw new Error(`archive member ${normalized} exceeds the ${maxMemberBytes}-byte member bound`)
+        throw new Error(`archive member ${name} exceeds the ${maxMemberBytes}-byte member bound`)
       }
       total += size
       if (total > maxTotalBytes) {
         throw new Error(`archive members exceed the ${maxTotalBytes}-byte extraction bound`)
       }
-      found.set(normalized, new Uint8Array(tar.subarray(dataStart, dataStart + size)))
-    }
-    offset = nextOffset
-  }
+      found.set(name, slice())
+    },
+  })
   const out = []
   for (const name of requested) {
     const memberBytes = found.get(name)

@@ -35,6 +35,7 @@ const FOUNDATION = new Set([
   "acp-types",
   "continuation-provenance",
   "cross-os-archive",
+  "cross-os-extract-seal",
   "cross-os-platform",
   "cross-os-process",
   "harness-descriptors",
@@ -46,6 +47,7 @@ const FOUNDATION = new Set([
   "installer-configure",
   "launch-command-match",
   "launch-resolution",
+  "managed-antigravity-launch",
   "model-capabilities",
   "operator-instructions",
   "package-version",
@@ -55,6 +57,7 @@ const FOUNDATION = new Set([
   "process-ownership",
   "resume-policy",
   "wire-dialect-core",
+  "wire-dialect-mcp",
   "wire-dialect-output",
   "wire-dialect-subagent",
   "workspace-exclusion",
@@ -69,6 +72,7 @@ const HARNESS_ROOT_COMPAT = new Set([
   "wire-dialect-registry",
 ])
 const CORE = new Set([
+  "src/core/acp-registry-manifest.ts",
   "src/core/artifact-upgrade.ts",
   "src/core/binding-document.ts",
   "src/core/catalog-context.ts",
@@ -454,7 +458,7 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
 
     const dir = copiedTree()
     inject(dir, "src/protocol/canonical.ts", "../wire-dialect")
-    inject(dir, "src/protocol/negotiate.ts", "../acp-session-core")
+    inject(dir, "src/protocol/canonical.ts", "../acp-session-core")
     inject(dir, "src/protocol/v1-translator.ts", "../wire-dialect-core")
     inject(dir, "src/core/harness-contract.ts", "../acp")
     inject(dir, "src/core/harness-contract.ts", "../acp-types")
@@ -466,7 +470,7 @@ describe("feature-boundaries — REQ-DS-17 real-tree import/ownership gate", () 
     })
     expect(scanPhase2V1WireReaches(dir)).toContainEqual({
       kind: "phase2-v1-wire",
-      file: "src/protocol/negotiate.ts",
+      file: "src/protocol/canonical.ts",
       spec: "../acp-session-core",
       target: "src/acp-session-core.ts",
     })

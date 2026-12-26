@@ -12,6 +12,8 @@ import { planAdmissionDelivery, prepareAdmissionSeed } from "./admission-inputs"
 import { admitPermissionScope } from "./admission-policy"
 import { deliverAdmissionTurn, extractStampedInputIds } from "./admission-send"
 import { planTrajectorySwitch } from "./admission-switch"
+import { PENDING_SWITCH_PREFIX } from "./binding-format"
+import { abortSettleWaitMs, raceBoundedInterruptible, sessionCancelSettleMs } from "./cancel-deadline"
 import { presentForeignError, recycleIdleDriverEngine } from "./engine-auth"
 import { TrajectoryAdmissionRefusal } from "./engine-policy"
 import { type RetryInvocation, retryInvocation } from "./engine-retry"
@@ -22,6 +24,11 @@ import { accountKeyOf, mapHas } from "./runtime-account-maps"
 import { journal } from "./journal"
 import { emptyUsage, finishedStream, errorStream, refusalStream, interruptible } from "./language-stream"
 import { settleIdle } from "./lifecycle"
+import {
+  cancelSessionMcpBridgeInFlight,
+  finalizeSessionParkedHostToolsPreview,
+  resolveSessionParkedHostToolsPreview,
+} from "./mcp-bridge-session"
 import { headerValue, SESSION_ID_HEADER, NATIVE_DELEGATION_FORK_HEADER, NATIVE_DELEGATION_KIND_HEADER, NATIVE_DELEGATION_MODEL_HEADER, NATIVE_CLAIM_REQUEST_KEY, promptDigest } from "./request-markers"
 import { normalizeSteerSelection } from "./session-ownership"
 import type { ProviderRuntime } from "./state"
@@ -33,6 +40,9 @@ const admitStream = async (
   retry: RetryInvocation,
   signal: AbortSignal,
   markReplayStream: () => void,
+  markAttachedToParkedFlight: () => void,
+  markParkedResumePending: (pending: boolean) => void,
+  onParkedPreviewAborted: (error: Error) => void,
   onPresentingError?: (active: boolean) => void,
   onAdmissionClaimed?: (authority: TurnAuthorityHandle) => void,
   onAccountResolved?: (accountId: string | undefined) => void,
@@ -74,6 +84,19 @@ const admitStream = async (
     // ND-36: a kind:"compaction" request reaching the driver means the hook withheld
     // its result; fence loudly instead of answering with an empty auxiliary stream.
     if (requestKind === "compaction") {
+      if (runtime.parkedFlights.isActiveFor(childSessionID)) {
+        runtime.parkedFlights.beginCancel(childSessionID, "compacted", sessionCancelSettleMs())
+        cancelSessionMcpBridgeInFlight(runtime, `${PENDING_SWITCH_PREFIX}${childSessionID}`, childSessionID)
+        for (const turn of runtime.activeForeignTurns.values()) {
+          if (turn.nativeSessionID === childSessionID) {
+            await Promise.resolve(turn.cancelTurn?.(undefined)).catch(() => {})
+          }
+        }
+        const settle = runtime.settlingTurns.get(childSessionID)
+        if (settle !== undefined) {
+          await raceBoundedInterruptible(settle, abortSettleWaitMs())
+        }
+      }
       const checkpoint = await readNativeCheckpoint(runtime, childSessionID)
       const fence = checkpoint.kind === "corrupt"
         ? `corrupt or ambiguous binding${checkpoint.key === undefined ? "" : ` at ${checkpoint.key}`}`
@@ -91,6 +114,99 @@ const admitStream = async (
     releaseRequestClaim()
     journal(runtime, { event: "refused", reason: "selection-invalid", session: childSessionID, kind: requestKind })
     return { stream: errorStream(new Error(`native delegation: invalid selection receipt for ${childSessionID}`)) }
+  }
+
+  // Step 2+ short-circuit: resume or reject an active/cancelling/tainted ParkedFlight
+  // before admitInFlightOrDedupe, allocateAdmissionAuthority, or openRuntimeSessionMcpBridge.
+  const incomingStep = runtime.parkedFlights.inspectIncomingStep(childSessionID, call.prompt)
+  if (incomingStep.kind === "reject") {
+    releaseRequestClaim()
+    journal(runtime, {
+      event: "parked-flight-step-rejected",
+      session: childSessionID,
+      reason: incomingStep.reason,
+    })
+    return { stream: errorStream(incomingStep.error ?? new Error(incomingStep.message)) }
+  }
+  if (incomingStep.kind === "resume") {
+    releaseRequestClaim()
+    markParkedResumePending(true)
+    try {
+      const stepStamp = readConsumedStamp(rawStamp)
+      const erroredToolCallIds =
+        stepStamp.kind === "ok" &&
+        stepStamp.stamp.erroredToolCallIds !== undefined &&
+        stepStamp.stamp.erroredToolCallIds.length > 0
+          ? new Set(stepStamp.stamp.erroredToolCallIds)
+          : undefined
+      // STD-03 + STD-03-reg + SPEC-04: inspect -> reserve -> pure async preview (no cache write)
+      // -> revalidate -> commit cache -> enforce live call.tools snapshot -> mutate bridge & resume.
+      const reservedBridge = runtime.mcpBridges.get(incomingStep.identity.hostSessionId)
+      const preview = await (async () => {
+        try {
+          return await interruptible(
+            resolveSessionParkedHostToolsPreview(runtime, { childSessionID, call }),
+            signal,
+          )
+        } catch (error) {
+          if (signal.aborted) return undefined
+          incomingStep.releaseReservation()
+          throw error
+        }
+      })()
+      if (signal.aborted || preview === undefined) {
+        const ownedBeforeRelease = incomingStep.isReservationValid()
+        incomingStep.releaseReservation()
+        if (ownedBeforeRelease) {
+          runtime.parkedFlights.beginCancel(childSessionID, "cancelled", sessionCancelSettleMs())
+          const settle = runtime.settlingTurns.get(childSessionID)
+          if (settle !== undefined) {
+            await raceBoundedInterruptible(settle, abortSettleWaitMs())
+          }
+        }
+        const abortError =
+          signal.reason instanceof Error
+            ? signal.reason
+            : new Error(`native delegation: Step 2 aborted during tool refresh for ${childSessionID}`)
+        onParkedPreviewAborted(abortError)
+        return { stream: errorStream(abortError) }
+      }
+      if (!incomingStep.isReservationValid()) {
+        incomingStep.releaseReservation()
+        journal(runtime, {
+          event: "parked-flight-step-rejected",
+          session: childSessionID,
+          reason: "stale-reservation",
+        })
+        return {
+          stream: errorStream(
+            new Error(`native delegation: parked flight reservation for ${childSessionID} is no longer active`),
+          ),
+        }
+      }
+      const finalizedTools = finalizeSessionParkedHostToolsPreview(runtime, preview)
+      // SPEC-04: treat omitted Step-2 `call.tools` (`undefined`) as empty even when `parkedHostTools` is configured.
+      const liveCallToolNames = new Set<string>()
+      for (const tool of call.tools ?? []) {
+        if (tool.type === "function") liveCallToolNames.add(tool.name)
+      }
+      const liveEligible = finalizedTools.filter((tool) => liveCallToolNames.has(tool.name))
+      const currentBridge = runtime.mcpBridges.get(incomingStep.identity.hostSessionId)
+      if (currentBridge !== undefined && currentBridge === reservedBridge) {
+        currentBridge.setParkedTools?.(liveEligible)
+      }
+      const eligibleToolNames = new Set(liveEligible.map((tool) => tool.name))
+      const resumedStream = incomingStep.resume({
+        call,
+        stepSignal: signal,
+        ...(erroredToolCallIds === undefined ? {} : { erroredToolCallIds }),
+        eligibleToolNames,
+      })
+      markAttachedToParkedFlight()
+      return { stream: resumedStream }
+    } finally {
+      markParkedResumePending(false)
+    }
   }
 
   const digest = promptDigest(call.prompt)
@@ -160,6 +276,7 @@ const admitStream = async (
     evictForeignBinding(runtime, activeSwitchCandidate.foreignSessionID, childSessionID, activeSwitchCandidate.accountId, true)
     runtime.enginePool.unbindHost(activeSwitchCandidate.targetKey, activeSwitchCandidate.foreignSessionID, accountKeyOf(activeSwitchCandidate.accountId))
   }
+  runtime.activeAdmissionCalls.set(childSessionID, call)
   try {
     const request = { call, childSessionID, signal, retry, release, releaseRequestClaim, markReplayStream, rawStamp, requestTag, digest, claim, selectionStamp, authority }
     const recordedAuth = await interruptible(readAuthState(runtime.options.storage, runtime.options.profile.id).catch(() => undefined), signal)
@@ -210,7 +327,8 @@ const admitStream = async (
     if (prepared.kind === "stopped") return prepared.result
     authority.require("after-prepare-seed")
     const cursor: AdmissionBindingCursor = { prior: binding.bound }
-    const serving = withSignalAwareServingSession(await connectAdmissionEngine(runtime, { ...request, ...binding, ...delivery, ...permission, cursor }), signal)
+    const flightAbort = new AbortController()
+    const serving = withSignalAwareServingSession(await connectAdmissionEngine(runtime, { ...request, ...binding, ...delivery, ...permission, cursor }), signal, flightAbort.signal)
     authority.require("after-connect-engine")
     const forkParentForMint = forkParentSessionID === undefined || binding.bound !== undefined || binding.foreignResume ? undefined : forkParentSessionID
     const trajectory = await bindAdmissionTrajectory(runtime, {
@@ -224,13 +342,18 @@ const admitStream = async (
     if (trajectory.isSwitch) {
       activeSwitchCandidate = { foreignSessionID: trajectory.foreignSessionID, targetKey: trajectory.targetKey, accountId: trajectory.sent.accountId }
     }
-    return await deliverAdmissionTurn(runtime, {
+    const delivered = await deliverAdmissionTurn(runtime, {
       ...request, ...binding, ...delivery, ...permission, ...prepared, ...trajectory, cursor, serving,
       ownershipTurnId: admissionTurnId,
+      flightAbort,
+      stepSignal: signal,
+      toolChoiceNone: call.toolChoice?.type === "none",
       freshTrajectory:
         delivery.freshTrajectory || trajectory.isSwitch || Reflect.get(trajectory, "freshTrajectory") === true ||
         (binding.bound !== undefined && trajectory.sent.foreignSessionID !== binding.bound.foreignSessionID),
     })
+    markAttachedToParkedFlight()
+    return delivered
   } catch (error) {
     rollbackSwitchCandidate()
     release()
@@ -247,6 +370,10 @@ const admitStream = async (
       return { stream: error instanceof TrajectoryAdmissionRefusal ? refusalStream(presented) : errorStream(presented) }
     } finally {
       onPresentingError?.(false)
+    }
+  } finally {
+    if (runtime.activeAdmissionCalls.get(childSessionID) === call) {
+      runtime.activeAdmissionCalls.delete(childSessionID)
     }
   }
 }
@@ -265,6 +392,9 @@ export const doStream = async (runtime: ProviderRuntime, call: LanguageModelV3Ca
   let reader: ReadableStreamDefaultReader<LanguageModelV3StreamPart> | undefined
   let live = true
   let isReplayStream = false
+  let attachedToParkedFlight = false
+  let parkedResumePending = false
+  let parkedPreviewAbortError: Error | undefined
   let outerCancelled = false
   let cleanedUp = false
   let admitOutcome: AdmissionOutcome | undefined
@@ -310,7 +440,13 @@ export const doStream = async (runtime: ProviderRuntime, call: LanguageModelV3Ca
     closeOuter()
     settleIdle(runtime)
   })()
+  const handedOffToParked = (): boolean =>
+    attachedToParkedFlight &&
+    childSessionID !== undefined &&
+    runtime.parkedFlights.isActiveFor(childSessionID) &&
+    !runtime.parkedFlights.isStepSignalActive(childSessionID, effectiveSignal)
   const signalAbortDrainable = async (reason?: unknown): Promise<void> => {
+    if (handedOffToParked()) return
     activeAuthority?.revoke("cancelled")
     if (!abort.signal.aborted) abort.abort(reason ?? new Error("native delegation cancelled"))
     // S8: when an inner turn stream is attached (or executing in the microtask
@@ -319,11 +455,16 @@ export const doStream = async (runtime: ProviderRuntime, call: LanguageModelV3Ca
     const executing =
       childSessionID !== undefined &&
       runtime.inFlight.get(childSessionID)?.phase === "executing" &&
-      runtime.inFlight.get(childSessionID)?.signal === effectiveSignal
-    if ((reader !== undefined || executing) && !isReplayStream && !outerCancelled && live && !runtime.closeStarted) return
+      (runtime.inFlight.get(childSessionID)?.signal === effectiveSignal ||
+        runtime.parkedFlights.isStepSignalActive(childSessionID, effectiveSignal))
+    if ((reader !== undefined || executing || parkedResumePending) && !isReplayStream && !outerCancelled && live && !runtime.closeStarted) return
     await cancel()
   }
   const cancel = (): Promise<void> => cancellation ??= (async () => {
+    if (handedOffToParked()) {
+      await finalize()
+      return
+    }
     activeAuthority?.revoke("cancelled")
     if (!abort.signal.aborted) abort.abort(new Error("native delegation cancelled"))
     if (reader !== undefined) {
@@ -333,6 +474,7 @@ export const doStream = async (runtime: ProviderRuntime, call: LanguageModelV3Ca
     }
     if (
       (childSessionID !== undefined && runtime.inFlight.get(childSessionID)?.phase === "executing") ||
+      parkedResumePending ||
       innerPresenting ||
       presentingError ||
       admitOutcome !== undefined
@@ -405,6 +547,9 @@ export const doStream = async (runtime: ProviderRuntime, call: LanguageModelV3Ca
           try {
             const admitted = await admitStream(
               runtime, call, retry, effectiveSignal, markReplayStream,
+              () => { attachedToParkedFlight = true },
+              (pending) => { parkedResumePending = pending },
+              (abortError) => { parkedPreviewAbortError = abortError },
               (active) => { innerPresenting = active },
               registerPreempter,
               (accountId) => { requestAccountId = accountId },
@@ -413,6 +558,21 @@ export const doStream = async (runtime: ProviderRuntime, call: LanguageModelV3Ca
             reader = nextReader
             if (outerCancelled || !live) {
               await nextReader.cancel().catch(() => {})
+              await finalize()
+              admitOutcome = { kind: "closed" }
+              return admitOutcome
+            }
+            if (parkedPreviewAbortError !== undefined) {
+              await nextReader.cancel().catch(() => {})
+              presentingError = true
+              try {
+                const presented = await presentForeignError(runtime, parkedPreviewAbortError, requestAccountId)
+                if (live && !outerCancelled && controllerRef !== undefined) {
+                  try { controllerRef.enqueue({ type: "error", error: presented }) } catch {}
+                }
+              } finally {
+                presentingError = false
+              }
               await finalize()
               admitOutcome = { kind: "closed" }
               return admitOutcome

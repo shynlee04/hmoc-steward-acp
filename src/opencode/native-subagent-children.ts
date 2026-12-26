@@ -14,7 +14,7 @@ import {
   type HeldSubagentOutcome, type SubagentLaunchMetadata, type SubagentTerminal,
 } from "./native-subagent-format"
 
-import type { NativeLiveTurn } from "./native-fs"
+import type { NativeLiveTurn } from "./native-live-turn"
 import type { ChildRouteLifetime } from "./provider-types"
 import { childRouteLifetimeFor, heldChildDetached, withChildDetachedLive, type ChildRouteDetachIdentity } from "./runtime/child-route-lifetime"
 import { ownerScopeForChild } from "./tool-owner"

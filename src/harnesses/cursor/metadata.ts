@@ -52,5 +52,4 @@ export const CURSOR_UI_DESCRIPTOR: HarnessUiDescriptor = Object.freeze({
   signInMethodTitle: "Vendor CLI OAuth",
   signInGuidance:
     "Sign in through OpenCode /connect or the official Cursor / Grok Build CLI for subscription login, or add a write-only Cursor / xAI API key (pay-per-token billing).",
-  showFromSourceOption: false,
 })

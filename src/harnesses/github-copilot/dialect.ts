@@ -1,3 +1,4 @@
+import { normalizedOpenCodeName } from "../../core/permission-mcp"
 import { hasPatchHeaders } from "../../core/permission-patch"
 import {
   asBoolean,
@@ -15,6 +16,13 @@ import {
   type ForeignToolRole,
   type WireDialect,
 } from "../../wire-dialect-core"
+import {
+  buildMcpCallEvidence,
+  parseDoubleUnderscoreMcpName,
+  parseMcpRouteUriEvidence,
+  parseStructuredMcpOperands,
+  type McpCallEvidence,
+} from "../../wire-dialect-mcp"
 import {
   asInputRecord,
   asPlainRecord,
@@ -75,6 +83,201 @@ const COPILOT_PERMISSION_SPELLINGS = permissionSpellingsOf(COPILOT_SPELLINGS, {
   path: [...COPILOT_SPELLINGS.path, "target_file", "targetFile", "target_directory", "search_directory"],
 })
 
+const COPILOT_EXPLICIT_MCP_TOOL_KEYS = ["mcpToolName", "mcp_tool_name", "mcpTool", "mcp_tool", "McpTool"] as const
+const COPILOT_GENERIC_TOOL_NAME_KEYS = ["toolName", "tool_name", "ToolName"] as const
+const COPILOT_TOKEN_INVALID_RE = /[\s\p{Cc}]/u
+
+const normalizeCopilotToken = (value: string): string =>
+  normalizedOpenCodeName(value.trim()).toLowerCase().replaceAll("-", "_")
+
+const copilotToolNameMatches = (candidate: string, server: string, tool: string): boolean => {
+  if (candidate === tool) return true
+  const parsedDouble = parseDoubleUnderscoreMcpName(candidate)
+  if (parsedDouble !== undefined) {
+    return (
+      normalizeCopilotToken(parsedDouble.server) === normalizeCopilotToken(server) &&
+      parsedDouble.tool === tool
+    )
+  }
+  return normalizeCopilotToken(candidate) === `${normalizeCopilotToken(server)}_${normalizeCopilotToken(tool)}`
+}
+
+type CopilotStructuredMcp =
+  | { readonly kind: "none" }
+  | { readonly kind: "conflict" }
+  | { readonly kind: "partial"; readonly server?: string; readonly tool?: string; readonly genericToolName?: string }
+  | { readonly kind: "found"; readonly server: string; readonly tool: string }
+
+const parseCopilotStructuredMcp = (
+  record: Readonly<Record<string, unknown>> | undefined,
+): CopilotStructuredMcp => {
+  if (record === undefined) return { kind: "none" }
+  const explicit = parseStructuredMcpOperands(record, COPILOT_SPELLINGS.mcpServer, COPILOT_EXPLICIT_MCP_TOOL_KEYS)
+  if (explicit.kind === "conflict") return { kind: "conflict" }
+  const genericValues = new Set<string>()
+  for (const key of COPILOT_GENERIC_TOOL_NAME_KEYS) {
+    const raw = record[key]
+    if (typeof raw !== "string") continue
+    const trimmed = raw.trim()
+    if (trimmed !== "" && !COPILOT_TOKEN_INVALID_RE.test(trimmed)) genericValues.add(trimmed)
+  }
+  if (genericValues.size > 1) return { kind: "conflict" }
+  const [genericName] = genericValues
+  if (genericName === undefined) return explicit
+  if (explicit.kind === "found") {
+    return copilotToolNameMatches(genericName, explicit.server, explicit.tool)
+      ? explicit
+      : { kind: "conflict" }
+  }
+  if (explicit.kind === "partial") {
+    if (explicit.tool !== undefined) {
+      return { kind: "partial", tool: explicit.tool, genericToolName: genericName }
+    }
+    if (explicit.server !== undefined) {
+      const parsedDouble = parseDoubleUnderscoreMcpName(genericName)
+      if (parsedDouble !== undefined) {
+        return normalizeCopilotToken(parsedDouble.server) === normalizeCopilotToken(explicit.server)
+          ? { kind: "found", server: explicit.server, tool: parsedDouble.tool }
+          : { kind: "conflict" }
+      }
+      return { kind: "found", server: explicit.server, tool: genericName }
+    }
+  }
+  const parsedDouble = parseDoubleUnderscoreMcpName(genericName)
+  if (parsedDouble !== undefined) {
+    return { kind: "found", server: parsedDouble.server, tool: parsedDouble.tool }
+  }
+  return { kind: "partial", genericToolName: genericName }
+}
+
+const canonicalizeCopilotMcpRecord = (
+  input: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, unknown>> => {
+  const parsed = parseCopilotStructuredMcp(input)
+  if (parsed.kind !== "found") return input
+  const explicit = parseStructuredMcpOperands(input, COPILOT_SPELLINGS.mcpServer, COPILOT_EXPLICIT_MCP_TOOL_KEYS)
+  if (explicit.kind !== "found") return input
+  let changed = false
+  const cleaned: Record<string, unknown> = { ...input }
+  for (const key of COPILOT_GENERIC_TOOL_NAME_KEYS) {
+    const raw = input[key]
+    if (typeof raw !== "string") continue
+    const trimmed = raw.trim()
+    if (trimmed === "" || COPILOT_TOKEN_INVALID_RE.test(raw)) continue
+    if (copilotToolNameMatches(trimmed, explicit.server, explicit.tool)) {
+      delete cleaned[key]
+      changed = true
+    }
+  }
+  return changed ? cleaned : input
+}
+
+const stripConsistentCopilotQualifiedToolName = (
+  call: ForeignToolCall,
+): ForeignToolCall => {
+  const input = asInputRecord(call.rawInput)
+  if (input === undefined) return call
+  const cleaned = canonicalizeCopilotMcpRecord(input)
+  return cleaned === input ? call : { ...call, rawInput: cleaned }
+}
+
+const extractCopilotMcpCall = (call: ForeignToolCall): McpCallEvidence => {
+  const input = asInputRecord(call.rawInput)
+  const metaRec = asPlainRecord(call._meta)
+  const copilotMeta = asPlainRecord(metaRec?.["github.com/copilot"])
+  const directName = nonBlankString(call.name)
+  const metaName = nonBlankString(copilotMeta?.toolName)
+  const directNativeRole = directName !== undefined && Object.hasOwn(COPILOT_TOOL_ROLES, directName)
+    ? COPILOT_TOOL_ROLES[directName]
+    : undefined
+  const metaNativeRole = metaName !== undefined && Object.hasOwn(COPILOT_TOOL_ROLES, metaName)
+    ? COPILOT_TOOL_ROLES[metaName]
+    : undefined
+  const structuredInput = parseCopilotStructuredMcp(input)
+  const structuredMeta = parseCopilotStructuredMcp(copilotMeta)
+  const directPrefixed = parseDoubleUnderscoreMcpName(directName)
+  const metaPrefixed = parseDoubleUnderscoreMcpName(metaName)
+  if (directNativeRole !== undefined || metaNativeRole !== undefined) {
+    const metaOnlyNativeToolName =
+      structuredMeta.kind === "partial" &&
+      structuredMeta.server === undefined &&
+      structuredMeta.tool === undefined &&
+      structuredMeta.genericToolName !== undefined &&
+      structuredMeta.genericToolName === metaName &&
+      metaNativeRole !== undefined
+    return structuredInput.kind === "none" &&
+      (structuredMeta.kind === "none" || metaOnlyNativeToolName) &&
+      directPrefixed === undefined &&
+      metaPrefixed === undefined
+      ? { kind: "none" }
+      : { kind: "conflict", reason: "native-role-shadowing" }
+  }
+  if (
+    directName !== undefined &&
+    metaName !== undefined &&
+    directName !== metaName &&
+    (directPrefixed !== undefined ||
+      metaPrefixed !== undefined ||
+      structuredInput.kind !== "none" ||
+      structuredMeta.kind !== "none")
+  ) {
+    return { kind: "conflict", reason: "conflicting-copilot-direct-and-meta-name" }
+  }
+  if (structuredInput.kind === "conflict" || structuredMeta.kind === "conflict") {
+    return { kind: "conflict", reason: "conflicting-copilot-mcp-operands" }
+  }
+  const routeUri = parseMcpRouteUriEvidence(input, metaRec, copilotMeta)
+  const servers = new Set<string>()
+  const tools = new Set<string>()
+  const genericToolNames: string[] = []
+  for (const prefixed of [directPrefixed, metaPrefixed]) {
+    if (prefixed !== undefined) {
+      servers.add(prefixed.server)
+      tools.add(prefixed.tool)
+    }
+  }
+  for (const operand of [structuredInput, structuredMeta]) {
+    if (operand.kind === "found") {
+      servers.add(operand.server)
+      tools.add(operand.tool)
+    } else if (operand.kind === "partial") {
+      if (operand.server !== undefined) servers.add(operand.server)
+      if (operand.tool !== undefined) tools.add(operand.tool)
+      if (operand.genericToolName !== undefined) genericToolNames.push(operand.genericToolName)
+    }
+  }
+  if (tools.size === 0 && genericToolNames.length > 0) {
+    const uniqueGeneric = new Set(genericToolNames)
+    if (uniqueGeneric.size > 1) return { kind: "conflict", reason: "conflicting-copilot-mcp-operands" }
+    const [only] = uniqueGeneric
+    if (only !== undefined) tools.add(only)
+  }
+  if (servers.size > 1 || tools.size > 1) {
+    return { kind: "conflict", reason: "conflicting-copilot-mcp-operands" }
+  }
+  if (servers.size === 1 && tools.size === 1) {
+    const [server] = servers
+    const [tool] = tools
+    if (server !== undefined && tool !== undefined) {
+      if (genericToolNames.some((candidate) => !copilotToolNameMatches(candidate, server, tool))) {
+        return { kind: "conflict", reason: "conflicting-copilot-mcp-operands" }
+      }
+      const source = directPrefixed !== undefined
+        ? "name"
+        : structuredInput.kind === "found"
+          ? "structured"
+          : "meta"
+      return buildMcpCallEvidence({
+        server,
+        tool,
+        routeUri,
+        source,
+      })
+    }
+  }
+  return { kind: "none" }
+}
+
 const decodeCopilotViewRange = (raw: unknown): ForeignToolLine | undefined => {
   if (!Array.isArray(raw) || raw.length < 1) return undefined
   const start = asNumber(raw[0])
@@ -94,6 +297,16 @@ const enrichCopilotFacts = (call: ForeignToolCall, base: ForeignToolFacts): Fore
   let options = base.options
   let observationTarget = base.observationTarget
   let planText = base.planText
+  let mcpServer = base.mcpServer
+  let mcpTool = base.mcpTool
+  const parsedMcp = extractCopilotMcpCall(call)
+  if (parsedMcp.kind === "conflict") {
+    mcpServer = undefined
+    mcpTool = undefined
+  } else if (parsedMcp.kind === "tool-call") {
+    mcpServer = parsedMcp.server
+    mcpTool = parsedMcp.tool
+  }
 
   if (call.name === "str_replace_editor") {
     const cmd = asString(input.command)
@@ -186,17 +399,22 @@ const enrichCopilotFacts = (call: ForeignToolCall, base: ForeignToolFacts): Fore
     line === base.line &&
     options === base.options &&
     observationTarget === base.observationTarget &&
-    planText === base.planText
+    planText === base.planText &&
+    mcpServer === base.mcpServer &&
+    mcpTool === base.mcpTool
   ) {
     return base
   }
+  const { mcpServer: _dropS, mcpTool: _dropT, ...restBase } = base
   return {
-    ...base,
+    ...restBase,
     ...opt("toolRole", toolRole),
     ...opt("line", line),
     ...opt("options", options),
     ...opt("observationTarget", observationTarget),
     ...opt("planText", planText),
+    ...opt("mcpServer", mcpServer),
+    ...opt("mcpTool", mcpTool),
   }
 }
 
@@ -225,10 +443,12 @@ export const copilotDialect: WireDialect = {
   }),
   toolRole: (name) => (Object.hasOwn(COPILOT_TOOL_ROLES, name) ? COPILOT_TOOL_ROLES[name] : undefined),
   permissionSpellings: COPILOT_PERMISSION_SPELLINGS,
+  extractMcpCall: extractCopilotMcpCall,
+  canonicalizeMcpRawInput: canonicalizeCopilotMcpRecord,
   subagentCardOperands: (name) => (name === "task" || name === "run_subagent" || name === "subagent" ? "full" : undefined),
   toolFacts: (call) => enrichCopilotFacts(call, copilotBaseToolFacts(call)),
   parseToolCall: (call) => {
-    const res = copilotBaseParseToolCall(call)
+    const res = copilotBaseParseToolCall(stripConsistentCopilotQualifiedToolName(call))
     return res.ok ? { ...res, facts: enrichCopilotFacts(call, res.facts) } : res
   },
   updateMeta: (update) => {

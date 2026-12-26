@@ -454,11 +454,6 @@ describe("REL-04 essential user documentation language policy", () => {
     }
 
     for (const negated of [
-      "src/protocol/v2-transport.ts",
-      "src/protocol/negotiate.ts",
-      "src/protocol/v2-request-bridge.ts",
-      "src/protocol/v2-permission.ts",
-      "src/protocol/v1-permission.ts",
       "src/opencode/AGENTS.md",
       "src/AGENTS.md",
       "src/core/GLOSSARY.md",
@@ -647,6 +642,20 @@ describe("REL-04 essential user documentation language policy", () => {
       "ADR-19",
       "ADR-020",
       "ADR-20",
+      "ADR-021",
+      "ADR-21",
+      "ADR-022",
+      "ADR-22",
+      "ADR-023",
+      "ADR-23",
+      "ADR-024",
+      "ADR-24",
+      "ADR-025",
+      "ADR-25",
+      "ADR-026",
+      "ADR-26",
+      "DEC-STRAT-",
+      "REQ-HM-",
       "REQ-REL-",
       "ACP-V2-",
       "STEWARD_PROVIDER_RPC",
@@ -930,7 +939,7 @@ describe("REL-04 essential user documentation language policy", () => {
 
     // L1 EN + VI: separate checkout diagnosis from acquisition, mutually exclusive scopes,
     // scope-preserving --project commands, WSL + offline/incomplete stop-without-rewiring,
-    // source checkout vs published tag distinction, disable-selector preservation, and 3 exit-2 causes.
+    // source checkout vs published tag distinction, disable-selector preservation, and 2 exit-2 causes.
     for (const [name, content] of [
       ["README.md", readme],
       ["docs/agent-install.md", agentInstall],
@@ -966,7 +975,7 @@ describe("REL-04 essential user documentation language policy", () => {
     expect(readme).not.toContain('Pass `--force` to `node bin/hmoc-steward-acp.mjs --spec "$(pwd)"` to wire')
     expect(readmeVi).not.toContain('Truyền `--force` cho `node bin/hmoc-steward-acp.mjs --spec "$(pwd)"` để ghi')
     expect(skill).toContain("neither `dist/tui.js` presence nor")
-    expect(skill).toContain("Conflicting `runtimeVariant`")
+    expect(skill).not.toContain("Conflicting `runtimeVariant`")
     expect(skill).toContain("Invalid explicit override")
     expect(skill).toContain("Missing all five Harnesses")
 
@@ -1077,6 +1086,43 @@ describe("REL-04 essential user documentation language policy", () => {
       const content = readFileSync(join(REPO_ROOT, file), "utf8")
       expect(content, `${file} must include install.sh recovery command`).toContain(installShUrl)
       expect(content, `${file} must include install.ps1 recovery command`).toContain(installPs1Url)
+    }
+  })
+
+  test("docs-host-tool-boundary-and-compat-opt-in: EN and VI user docs disclose vendor built-in tool boundaries and document compatibility adapter optIn", () => {
+    const enBoundaryDocs = ["README.md", "docs/operations.md"] as const
+    const viBoundaryDocs = ["docs/README.vi.md", "docs/operations.vi.md"] as const
+
+    for (const file of enBoundaryDocs) {
+      const content = readFileSync(join(REPO_ROOT, file), "utf8")
+      expect(content, `${file} must name bridged host tools`).toContain("`execute`")
+      expect(content, `${file} must name question host tool`).toContain("`question`")
+      expect(content, `${file} must name skill host tool`).toContain("`skill`")
+      expect(content, `${file} must name vendor built-in filesystem/shell tools`).toContain("`read`, `edit`, `write`, `shell`")
+      expect(
+        content,
+        `${file} must disclose that vendor built-in tools execute inside the vendor CLI outside OpenCode hooks`,
+      ).toMatch(/outside OpenCode's host tool and shell hooks/i)
+      expect(content, `${file} must document optIn for compatibility adapters`).toContain("optIn")
+      expect(content, `${file} must document claude-acp compatibility adapter`).toContain("claude-acp")
+      expect(content, `${file} must document github-copilot-acp compatibility adapter`).toContain("github-copilot-acp")
+      expect(content, `${file} must document [OFF · compat] badge`).toContain("[OFF · compat]")
+    }
+
+    for (const file of viBoundaryDocs) {
+      const content = readFileSync(join(REPO_ROOT, file), "utf8")
+      expect(content, `${file} must name bridged host tools`).toContain("`execute`")
+      expect(content, `${file} must name question host tool`).toContain("`question`")
+      expect(content, `${file} must name skill host tool`).toContain("`skill`")
+      expect(content, `${file} must name vendor built-in filesystem/shell tools`).toContain("`read`, `edit`, `write`, `shell`")
+      expect(
+        content,
+        `${file} must disclose in Vietnamese that vendor built-in tools run inside vendor CLI outside OpenCode hooks`,
+      ).toMatch(/nằm ngoài các hook công cụ host và hook shell của OpenCode/i)
+      expect(content, `${file} must document optIn for compatibility adapters`).toContain("optIn")
+      expect(content, `${file} must document claude-acp compatibility adapter`).toContain("claude-acp")
+      expect(content, `${file} must document github-copilot-acp compatibility adapter`).toContain("github-copilot-acp")
+      expect(content, `${file} must document [OFF · compat] badge`).toContain("[OFF · compat]")
     }
   })
 })

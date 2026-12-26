@@ -14,7 +14,7 @@ import type { CrossOsEnv } from "../cross-os-platform"
 import type { OwnerScope } from "../core/harness-bundle"
 import type { HarnessProfile } from "../harness-profile"
 import { standardDialect, type ForeignToolFacts, type WireDialect } from "../wire-dialect"
-import type { NativeLiveTurn } from "./native-fs"
+import type { NativeLiveTurn } from "./native-live-turn"
 import type {
   ForeignSubagentReplayRegistry,
   ReplayProgressChannel,

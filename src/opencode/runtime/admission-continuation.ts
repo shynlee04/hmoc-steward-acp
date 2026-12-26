@@ -303,6 +303,7 @@ export const bindAdmissionTrajectory = async (runtime: ProviderRuntime, input: B
   const wasAttached = runtime.isForeignAttached(bound.accountId, bound.foreignSessionID, true)
   const attachedLoad = await attachForeignSession({
     runtime, binding: bound, sessionID: childSessionID, session, hostSessionId: childSessionID,
+    call: input.call, ...(input.call.tools === undefined ? {} : { callTools: input.call.tools }),
     allowNeverPromptedFallback: bound.foreignAck === null, driftJournalTag: "load",
   })
   if (attachedLoad.kind === "error") throw attachedLoad.error

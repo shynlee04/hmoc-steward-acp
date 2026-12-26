@@ -3,7 +3,7 @@ import type {
   HarnessOptionKeys,
   HarnessProfile,
 } from "./harness-profile-types"
-import { ACTIVE_HARNESS_IDS, HARNESS_BUNDLES, REGISTERED_PROFILES, REGISTERED_PROFILE_BY_ID } from "./harnesses/registry"
+import { ACTIVE_HARNESS_IDS, HARNESS_BUNDLES, REGISTERED_PROFILE_BY_ID } from "./harnesses/registry"
 
 export {
   DEFAULT_HARNESS_OUTPUT_LIMIT,
@@ -11,7 +11,6 @@ export {
   type ApiKeyBootstrapSettings,
   type BuiltinHarnessProfileDeclarationFor,
   type BuiltinMcpBridgeDecision,
-  type ClientFsTakeoverQualification,
   type ExhaustiveOptionalDecisions,
   type HarnessCapabilityDecisions,
   type HarnessCopy,
@@ -37,11 +36,8 @@ export {
   canonicalHarnessOptionId,
   claudeAcpProfile,
   cursorProfile,
-  defaultRuntimeVariantFor,
   devinProfile,
   githubCopilotProfile,
-  isProprietaryClosedCli,
-  supportsOpenSourceUpdate,
   type ActiveHarnessId,
 } from "./harnesses/registry"
 
@@ -133,27 +129,9 @@ export type HistoricalProviderOwner = Pick<HarnessProfile, "id" | "provider" | "
 
 export const historicalOwnerOf = (
   providerID: string,
-  profiles: readonly HistoricalProviderOwner[] = [...REGISTERED_PROFILES, ...QUARANTINED_HARNESS_METADATA],
+  profiles: readonly HistoricalProviderOwner[] = [
+    ...HARNESS_BUNDLES.map((bundle) => bundle.profile),
+    ...QUARANTINED_HARNESS_METADATA,
+  ],
 ): HistoricalProviderOwner | undefined =>
   profiles.find((profile) => (profile.historicalProviders ?? []).includes(providerID))
-
-export interface ReservedHarnessSource {
-  readonly id: string
-  readonly provider: string
-  readonly historicalProviders?: readonly string[]
-  readonly configAliases?: readonly string[]
-}
-
-export const reservedHarnessIdsFromProfiles = (
-  profiles: readonly ReservedHarnessSource[] = HARNESS_BUNDLES.map((bundle) => bundle.profile),
-  quarantined: readonly ReservedHarnessSource[] = QUARANTINED_HARNESS_METADATA,
-): ReadonlySet<string> => {
-  const ids = new Set<string>()
-  for (const entry of [...profiles, ...quarantined]) {
-    for (const raw of [entry.id, entry.provider, ...(entry.historicalProviders ?? []), ...(entry.configAliases ?? [])]) {
-      const normalized = raw.trim()
-      if (normalized !== "") ids.add(normalized)
-    }
-  }
-  return ids
-}

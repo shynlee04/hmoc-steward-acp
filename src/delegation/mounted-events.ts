@@ -240,9 +240,10 @@ export const createMountedEventHandler = (deps: MountedEventHandlerDeps) => {
       return
     }
     executionTracker.applyExecutionTerminal(eventSessionID)
-    if (seqDecision?.authorizeDurableInterrupt === true) {
-      for (const cell of dispatchCells) {
-        void cell.interruptSession(eventSessionID, seqDecision.seq).catch((error: unknown) =>
+    for (const cell of dispatchCells) {
+      const hasParkedFlight = cell.owners().some((owner) => owner.hasActiveParkedFlight?.(eventSessionID) === true)
+      if (seqDecision?.authorizeDurableInterrupt === true || hasParkedFlight) {
+        void cell.interruptSession(eventSessionID, seqDecision?.seq).catch((error: unknown) =>
           bridgeJournal?.({ event: "session-interrupt-failed", session: eventSessionID, message: boundedJournalMessage(error) }),
         )
       }

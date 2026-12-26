@@ -6,8 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 import type { LanguageModelV3CallOptions, LanguageModelV3Message, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import type { HarnessOwnedPolicyEvidence } from "../../src/core/permission-policy"
 import type { PlatformIo } from "../../src/cross-os-platform"
-import type { BundleQualificationVerifier, RouteQualificationEnv } from "../../src/core/qualification-receipt"
-import { prepareProfileEngine, type EngineFsTakeoverEvidence } from "../../src/engine-launch"
+import { prepareProfileEngine } from "../../src/engine-launch"
 import { claudeAcpProfile, type HarnessProfile } from "../../src/harness-profile"
 import { NATIVE_CONSUMED_KEY, consumedStamp } from "../../src/opencode/native-inputs"
 import { canonicalSessionOpenerFor, createNativeDelegationDriver } from "../../src/opencode/plugin"
@@ -331,12 +330,8 @@ export const makeTestDriver = (
     readonly bin: string
     readonly parentID: string
     readonly scope?: NativeRoleScope
-    readonly fsTakeoverEvidence?: EngineFsTakeoverEvidence | (() => EngineFsTakeoverEvidence | undefined)
-    readonly qualificationVerifier?: BundleQualificationVerifier
-    readonly qualificationEnv?: RouteQualificationEnv
     readonly harnessPolicyEvidence?: HarnessOwnedPolicyEvidence
     readonly permissionBridge?: NativePermissionBridge
-    readonly assertPermission?: () => Promise<void>
     readonly bridgeJournal?: (entry: Record<string, unknown>) => void
   },
   cleanups: Array<() => void | Promise<void>>,
@@ -355,12 +350,8 @@ export const makeTestDriver = (
     prepareEngine,
     ...(openSession === undefined ? {} : { openSession }),
     spawnEngine: (input) => prepareEngine(input).spawn(),
-    ...(opts.fsTakeoverEvidence === undefined ? {} : { fsTakeoverEvidence: opts.fsTakeoverEvidence }),
-    ...(opts.qualificationVerifier === undefined ? {} : { qualificationVerifier: opts.qualificationVerifier }),
-    ...(opts.qualificationEnv === undefined ? {} : { qualificationEnv: opts.qualificationEnv }),
     ...(opts.harnessPolicyEvidence === undefined ? {} : { harnessPolicyEvidence: opts.harnessPolicyEvidence }),
     ...(opts.permissionBridge === undefined ? {} : { permissionBridge: opts.permissionBridge }),
-    ...(opts.assertPermission === undefined ? {} : { assertPermission: opts.assertPermission }),
     ...(opts.bridgeJournal === undefined ? {} : { bridgeJournal: opts.bridgeJournal }),
     roleScope: async () => roleScope,
     sessionParentage: verifiedChildParentage(opts.parentID),
@@ -557,30 +548,23 @@ export const MANAGED_CELLAR_UPGRADE_CASES = [
   },
 ] as const
 
-export interface SixOsClientFsProfile {
-  readonly id: string
-  readonly launch: {
-    readonly defaultCommand: string
-    readonly acpVersion: string
-    readonly acpPackage: string
-  }
-}
-
-const COPILOT_QUALIFIED_VIEW: SixOsClientFsProfile = {
+const COPILOT_QUALIFIED_VIEW: HarnessProfile = {
+  ...claudeAcpProfile,
   id: "github-copilot",
-  launch: { defaultCommand: "copilot", acpVersion: "1.0.129", acpPackage: "@github/copilot" },
+  launch: { ...claudeAcpProfile.launch, defaultCommand: "copilot", acpVersion: "1.0.129", acpPackage: "@github/copilot" },
 }
 
-const CALVER_QUALIFIED_VIEW: SixOsClientFsProfile = {
+const CALVER_QUALIFIED_VIEW: HarnessProfile = {
+  ...claudeAcpProfile,
   id: "calver-peer",
-  launch: { defaultCommand: "calver-peer", acpVersion: "2026.12.10", acpPackage: "@vendor/calver-peer" },
+  launch: { ...claudeAcpProfile.launch, defaultCommand: "calver-peer", acpVersion: "2026.12.10", acpPackage: "@vendor/calver-peer" },
 }
 
 export interface SixOsClientFsCase {
   readonly label: string
   readonly platform: string
   readonly arch: string
-  readonly profile: SixOsClientFsProfile | HarnessProfile
+  readonly profile: HarnessProfile
   readonly pkg: string
   readonly version: string
   readonly link: string

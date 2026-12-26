@@ -32,7 +32,6 @@ import {
   observedServingVersion,
   resolveAdmissionCoverage,
   resolvePinnedArtifactLaunch,
-  runtimeRouteInputsFor,
   safeRealPathOf,
   TrajectoryAdmissionRefusal,
 } from "./engine-policy"
@@ -189,7 +188,7 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
       explicitRestrictions,
       editRule: editRule.edit,
       permissionMediationAvailable,
-      planCapacityAvailable: runtime.fsCapable && permissionMediationAvailable,
+      planCapacityAvailable: permissionMediationAvailable,
       ...(bridgeSubagentCovered ? { bridgeSubagentCovered: true } : {}),
       ...(availableModes === undefined ? {} : { availableModeIds: availableModes }),
     })
@@ -257,13 +256,9 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
   const resolveCoverageOrJournal = (
     launch: ReturnType<typeof resolvePinnedArtifactLaunch>,
     accountId: string | undefined,
-    intent: { readonly posture: "resolved"; readonly agent: string; readonly rules: readonly NativePermissionRule[] } | { readonly posture: "unestablished" },
-    selection: AdmittedPermissionModeSelection,
-    coverageFn: typeof scopedCoverage,
   ): ReturnType<typeof resolveAdmissionCoverage> => {
     try {
-      const routeInputs = runtimeRouteInputsFor(runtime, intent.posture === "resolved" ? intent.rules : [], selection.mode, coverageFn, accountId)
-      return resolveAdmissionCoverage(runtime, launch, accountId, childSessionID, routeInputs)
+      return resolveAdmissionCoverage(runtime, launch, accountId, childSessionID)
     } catch (error) {
       if (error instanceof TrajectoryAdmissionRefusal) {
         journal(runtime, { event: "refused", reason: error.reason ?? "busy-pinned-engine", session: childSessionID })
@@ -282,9 +277,6 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
   let { preparedLaunch, effectiveCoverage } = resolveCoverageOrJournal(
     pinnedLaunch,
     requestedAccountId,
-    initialIntent,
-    permissionSelection,
-    scopedCoverage,
   )
   const evaluateAdmission = (coverage: typeof effectiveCoverage) => decideScopeAdmission({
     floor: admissionFloor,
@@ -319,9 +311,6 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
     const rotatedCoverage = resolveCoverageOrJournal(
       undefined,
       activeAuthAccountId,
-      effectiveIntent,
-      permissionSelection,
-      scopedCoverage,
     )
     preparedLaunch = rotatedCoverage.preparedLaunch
     effectiveCoverage = rotatedCoverage.effectiveCoverage
@@ -359,7 +348,6 @@ export const admitPermissionScope = async (runtime: ProviderRuntime, input: {
   }
   const qualifiesPlanUpgrade = (servingEngine: Pick<CanonicalHarnessSession, "provenance">): boolean =>
     permissionSelection.kind === "plan" &&
-    runtime.fsCapable &&
     runtime.options.permissionBridge !== undefined &&
     [...restrictionInventory.explicit.keys()].every((klass) => restrictionInventory.admitted.has(klass)) &&
     qualifiesUnrestrictedPin(servingEngine)

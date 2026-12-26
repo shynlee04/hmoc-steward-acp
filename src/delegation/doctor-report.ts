@@ -4,8 +4,6 @@ import type { PluginIdMigrationSummary } from "../core/plugin-id-migration"
 import type { HarnessProfile } from "../harness-profile"
 import { HOST_MAX_MAJOR_EXCLUSIVE, HOST_MIN_VERSION } from "../host-compatibility"
 import { classifyOpenCodeHostVersion, verdictOf } from "../host-detect-fold.mjs"
-import { packageSpecFromArgv } from "../launch-resolution"
-import type { HarnessRuntimeVariant } from "../project-options"
 import { asPlainRecord, isPlainRecord } from "../protocol/plain-record"
 import type { ProviderBillingMode, ProviderConfigSources } from "../protocol/provider-rpc"
 
@@ -304,7 +302,6 @@ export const nextSafeCommandFor = (input: {
   readonly authStatus: DoctorAuthStatus
   readonly collided: boolean
   readonly enabled: boolean
-  readonly runtimeVariant: HarnessRuntimeVariant | undefined
   readonly platform: string
   readonly arch?: string
   readonly versionPosture?: VersionPosture
@@ -325,29 +322,18 @@ export const nextSafeCommandFor = (input: {
       const acpEntry = cmd !== undefined ? input.profile.launch.argv(cmd, undefined, input.platform).join(" ") : input.profile.id
       return `${input.profile.copy.install} / harnesses.${input.profile.id}.bin (no ${input.platform} managed fallback; install ${acpEntry}); then run ${signInCmd}`
     }
-    if (input.profile.launch.variantCommand !== undefined && input.profile.launch.variantArgv !== undefined) {
-      const variantPkg = packageSpecFromArgv(input.profile.launch.variantArgv("npx", input.runtimeVariant))
-      const installStep =
-        variantPkg !== undefined
-          ? `install ${variantPkg} or set ${input.profile.launch.envOverride} / harnesses.${input.profile.id}.bin`
-          : `${input.profile.copy.install} / harnesses.${input.profile.id}.bin`
-      return `${installStep}; then run ${signInCmd}`
-    }
-    return `${input.profile.copy.install}; then run ${signInCmd}`
+    return `${input.profile.copy.install} / harnesses.${input.profile.id}.bin; then run ${signInCmd}`
   }
   if (input.versionPosture === "older") {
-    const commandBin = input.profile.launch.variantCommand?.(input.runtimeVariant) ?? input.profile.launch.defaultCommand ?? input.profile.id
+    const commandBin = input.profile.launch.defaultCommand ?? input.profile.id
     const targetVersion = input.declaredVersion ? ` (>= ${input.declaredVersion})` : ""
     const upgradeStep = `update older ${commandBin} CLI${targetVersion} (${input.profile.copy.install})`
     return input.authStatus !== "signed-in" ? `${upgradeStep}; then run ${signInCmd}` : upgradeStep
   }
   if (input.authStatus !== "signed-in") return signInCmd
-  const commandBin = input.profile.launch.variantCommand?.(input.runtimeVariant) ?? input.profile.launch.defaultCommand
+  const commandBin = input.profile.launch.defaultCommand
   if (commandBin === undefined) return "/acp-harnesses"
-  const argv = input.profile.launch.variantArgv !== undefined
-    ? input.profile.launch.variantArgv(commandBin, input.runtimeVariant, undefined, input.platform)
-    : input.profile.launch.argv(commandBin, undefined, input.platform)
-  return argv.join(" ")
+  return input.profile.launch.argv(commandBin, undefined, input.platform).join(" ")
 }
 
 const parseRecordArray = (raw: unknown): readonly Readonly<Record<string, unknown>>[] =>
@@ -425,7 +411,7 @@ export const formatDoctorMarkdown = (
     `- **Config scope:** ${report.configScope.scope} (${safe(report.configScope.directory, 200)})`, "", "## Harness Status", "",
   ]
   for (const h of report.harnesses) {
-    const src = `enabled=${h.configSources.enabled}, bin=${h.configSources.binaryPath}, bridge=${h.configSources.bridgeMode}, variant=${h.configSources.runtimeVariant}`
+    const src = `enabled=${h.configSources.enabled}, bin=${h.configSources.binaryPath}, bridge=${h.configSources.bridgeMode}`
     const binaryLabel = h.binaryPath === null ? (h.collided ? "unchecked" : "missing") : safe(h.binaryPath, 200)
     lines.push(
       `- **${safe(h.displayName, 80)}** (\`${safe(h.harnessId, 64)}\` -> \`${safe(h.providerId, 64)}\`): enabled=${String(h.enabled)}, binary=${binaryLabel}, version=${h.detectedVersion === null ? "unmeasured" : safe(h.detectedVersion, 64)} (${h.versionPosture}), auth=${h.authStatus}, billing=${h.billingMode}, account=${h.activeAccountLabel === null ? "none" : safe(h.activeAccountLabel, 120)}, collided=${String(h.collided)}`,

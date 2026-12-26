@@ -1,18 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync, chmodSync, readFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync, chmodSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { computeBytesSha256, isHostPlatformFs, pathFor, readArtifactIdentity, realPathOf, resolveCrossOsEnv, resolveManagedArtifactDir, resolveOsDirs } from "../src/cross-os-platform"
+import { isHostPlatformFs, isWindowsPlatform, pathFor, readArtifactIdentity, realPathOf, resolveCrossOsEnv } from "../src/cross-os-platform"
 import { setupDelegation } from "../src/delegation/server"
-import { createProductionUpdatePort, registerStewardProviderRpc, type StewardProviderRpcDeps } from "../src/delegation/provider-rpc"
+import * as providerRpcModule from "../src/delegation/provider-rpc"
+import { registerStewardProviderRpc, type StewardProviderRpcDeps } from "../src/delegation/provider-rpc"
+import * as providerRpcSummaryModule from "../src/delegation/provider-rpc-summary"
 import { antigravityProfile } from "../src/harness-antigravity"
 import { claudeAcpProfile, devinProfile, githubCopilotProfile } from "../src/harness-profile"
 import type { HarnessProfile } from "../src/harness-profile"
 import { createOAuthIntegrationController } from "../src/opencode/oauth-integration"
 import { validateEnvKey } from "../src/opencode/provider-secret-keys"
-import { createProviderSettingsStore } from "../src/opencode/provider-settings-store"
+import { createFileSecretStore, createProviderSettingsStore, ProviderSettingsUnreadableError } from "../src/opencode/provider-settings-store"
 import { createMemorySecretStore } from "./support/memory-secret-store"
-import { PLUGIN_ID } from "../src/process-ownership"
 import { STEWARD_PROVIDER_RPC, type ProviderBridgeMode } from "../src/protocol/provider-rpc"
 import { FAKE_BIN } from "./support/engine"
 import { simulatedNativeIds } from "./support/native-inputs"
@@ -111,9 +112,34 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
     ).rejects.toThrow(/reserved/)
   })
 
-  test("list, overrides, custom providers, checkUpdates, closed/open update policy, and redacted per-harness env isolation", async () => {
+  test("retired update/add/variant RPC methods and production update port exports are absent while list, overrides, read-only customProviders, and redacted env stay live", async () => {
+    expect("createProductionUpdatePort" in providerRpcModule).toBe(false)
+    expect("probeBinaryVersionOnce" in providerRpcSummaryModule).toBe(false)
+    for (const retiredMethod of [
+      "providers.add",
+      "providers.update",
+      "providers.checkUpdates",
+      "providers.setRuntimeVariant",
+    ] as const) {
+      expect(retiredMethod in STEWARD_PROVIDER_RPC.methods).toBe(false)
+    }
+
     const dir = makeTempDir("steward-rpc-")
     const storage = hostStorage()
+    storage.map.set("provider-settings/global", {
+      v: 1,
+      overrides: {},
+      customProviders: [
+        {
+          harnessId: "verified-acp",
+          providerId: "verified-acp",
+          displayName: "Verified ACP",
+          source: "registry",
+          agentIdOrCommand: FAKE_BIN,
+        },
+      ],
+      env: [],
+    })
     const host = pluginHostDouble({ storage, directory: dir })
     const secretStore = createMemorySecretStore()
     const osEnv = {
@@ -148,7 +174,6 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
     }
     const invalidated: string[] = []
     let reloads = 0
-    const updatedCalls: Array<{ readonly harnessId: string; readonly fromSource: boolean }> = []
 
     const reg = await registerStewardProviderRpc({
       rpc: host.context.rpc,
@@ -171,44 +196,34 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
       },
       osEnv,
       launchEnv: process.env,
-      registryPort: {
-        verifyRegistryEntry: async ({ agentIdOrCommand }) => ({
-          binaryPath: FAKE_BIN,
-          displayName: `Verified ${agentIdOrCommand}`,
-        }),
-      },
-      updatePort: {
-        checkUpdates: async (input) =>
-          Object.fromEntries(
-            input.profiles.map((p) => [
-              p.id,
-              p.id === "claude-acp"
-                ? { status: "available" as const, availableVersion: "0.115.0", lastCheckedAt: "2026-12-04T10:00:00Z" }
-                : { status: "idle" as const, lastCheckedAt: "2026-12-04T10:00:00Z" },
-            ]),
-          ),
-        applyUpdate: async (input) => {
-          updatedCalls.push({ harnessId: input.harnessId, fromSource: input.fromSource })
-          return {
-            version: "0.115.0",
-            state: {
-              status: "idle",
-              message: input.fromSource ? "Updated from source" : "Updated package",
-            },
-          }
-        },
-      },
     })
 
     expect(host.rpcRegistrations.has(STEWARD_PROVIDER_RPC.id)).toBe(true)
+    const registeredHandlers = host.rpcRegistrations.get(STEWARD_PROVIDER_RPC.id)?.handlers ?? {}
+    for (const retiredMethod of [
+      "providers.add",
+      "providers.update",
+      "providers.checkUpdates",
+      "providers.setRuntimeVariant",
+    ] as const) {
+      expect(retiredMethod in registeredHandlers).toBe(false)
+    }
 
     const initialRaw = await invokeRpc(host, "providers.list", { scope: { kind: "global" } })
     expect(isRecord(initialRaw)).toBe(true)
     const initial = isRecord(initialRaw) ? initialRaw : {}
     expect(initial["hostLabel"]).toBe("test-host")
+    expect("capabilities" in initial).toBe(false)
     const initialProviders = Array.isArray(initial["providers"]) ? initial["providers"].filter(isRecord) : []
-    expect(initialProviders.map((p) => p["harnessId"])).toEqual(["antigravity", "devin", "claude-acp"])
+    expect(initialProviders.map((p) => p["harnessId"])).toEqual(["antigravity", "devin", "claude-acp", "verified-acp"])
     expect(initialProviders.find((p) => p["harnessId"] === "devin")?.["detectedBinaryPath"]).toBe(FAKE_BIN)
+    expect(initialProviders.find((p) => p["harnessId"] === "verified-acp")?.["authStatus"]).toBe("unknown")
+    for (const p of initialProviders) {
+      expect("updateState" in p).toBe(false)
+      expect("canApplyUpdate" in p).toBe(false)
+      expect("canUpdateFromSource" in p).toBe(false)
+      expect("runtimeVariant" in p).toBe(false)
+    }
 
     // setEnabled / setBinaryPath / setBridgeMode across global + project scopes + providers.changed event
     const enabledRes = await invokeRpc(host, "providers.setEnabled", {
@@ -248,74 +263,6 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
     expect(devinSummary?.["enabled"]).toBe(false)
     expect(agySummary?.["binaryPath"]).toBe(FAKE_BIN)
     expect(agySummary?.["bridgeMode"]).toBe("same-provider")
-
-    // providers.add refuses unverified source: "local" and allows verified registryPort entries.
-    await expect(
-      invokeRpc(host, "providers.add", {
-        scope: { kind: "global" },
-        source: "local",
-        agentIdOrCommand: FAKE_BIN,
-        displayName: "Custom ACP",
-      }),
-    ).rejects.toThrow()
-
-    const addedRaw = await invokeRpc(host, "providers.add", {
-      scope: { kind: "global" },
-      source: "registry",
-      agentIdOrCommand: "verified-acp",
-      displayName: "Verified ACP",
-    })
-    const addedProvider = isRecord(addedRaw) && isRecord(addedRaw["provider"]) ? addedRaw["provider"] : undefined
-    expect(addedProvider?.["displayName"]).toBe("Verified ACP")
-    expect(addedProvider?.["source"]).toBe("registry")
-
-    // Cursor config aliases are reserved: a custom "grok" provider would
-    // collide with the cursor harness's canonicalized options.
-    for (const alias of ["grok", "grok-build"]) {
-      await expect(
-        invokeRpc(host, "providers.add", {
-          scope: { kind: "global" },
-          source: "registry",
-          agentIdOrCommand: alias,
-        }),
-      ).rejects.toThrow(/collides with built-in or reserved/)
-    }
-
-    const afterAddRaw = await invokeRpc(host, "providers.list", { scope: { kind: "global" } })
-    const afterAddProviders =
-      isRecord(afterAddRaw) && Array.isArray(afterAddRaw["providers"])
-        ? afterAddRaw["providers"].filter(isRecord)
-        : []
-    expect(afterAddProviders.some((p) => p["displayName"] === "Verified ACP")).toBe(true)
-
-    // providers.checkUpdates + providers.update policy: closed-source refuses fromSource: true; open-source allows
-    const checkedRaw = await invokeRpc(host, "providers.checkUpdates", {})
-    const checked = isRecord(checkedRaw) ? checkedRaw : {}
-    expect(typeof checked["checkedAt"]).toBe("string")
-    expect(isRecord(checked["updates"]) && isRecord(checked["updates"]["claude-acp"]) ? checked["updates"]["claude-acp"]["status"] : undefined).toBe("available")
-
-    await expect(
-      invokeRpc(host, "providers.update", {
-        harnessId: "devin",
-        fromSource: true,
-      }),
-    ).rejects.toThrow(/closed-source|fromSource/i)
-    expect(updatedCalls).toEqual([])
-
-    const openUpdateRaw = await invokeRpc(host, "providers.update", {
-      harnessId: "claude-acp",
-      fromSource: true,
-    })
-    expect(isRecord(openUpdateRaw) ? openUpdateRaw["version"] : undefined).toBe("0.115.0")
-    expect(updatedCalls).toEqual([{ harnessId: "claude-acp", fromSource: true }])
-
-    const beforeRejectedVariant = invalidated.length
-    await expect(invokeRpc(host, "providers.setRuntimeVariant", {
-      scope: { kind: "global" },
-      harnessId: "devin",
-      runtimeVariant: "cli",
-    })).rejects.toThrow(/runtimeVariant.*not supported/)
-    expect(invalidated).toHaveLength(beforeRejectedVariant)
 
     const beforeEnv = invalidated.length
     const beforeEnvReloads = reloads
@@ -815,7 +762,7 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
     })
   })
 
-  test("setupDelegation enforces setEnabled, validates/mounts providers.add, wires setRuntimeVariant & production updatePort, and branches legacy agy_acp_server", async () => {
+  test("setupDelegation enforces setEnabled, keeps persisted local customProviders unmounted, and omits retired update/add/variant RPC handlers", async () => {
     const dir = makeTempDir("steward-live-server-")
     const localBin = join(dir, "my-custom-acp")
     writeFileSync(localBin, readFileSync(FAKE_BIN))
@@ -890,44 +837,22 @@ describe("STEWARD_PROVIDER_RPC & provider settings/auth integration (R4)", () =>
       const devinModelsOn = (modelsOn?.data ?? []).filter((m) => m.providerID === "devin")
       expect(devinModelsOn.every((m) => m.enabled === true)).toBe(true)
 
-      // 2. Persisted source: "local" records never mount, and providers.add refuses source: "local" and unverified registry entries.
+      // 2. Persisted source: "local" records never mount, and retired add/update/checkUpdates/setRuntimeVariant handlers are absent.
       expect(host.providers.has("legacy-local-acp")).toBe(false)
       expect(hostDoubleCalls(host.context).agentRows.has("legacy-local-acp-delegate")).toBe(false)
 
-      await expect(
-        invokeRpc(host, "providers.add", {
-          scope: { kind: "global" },
-          source: "local",
-          agentIdOrCommand: localBin,
-          displayName: "My Custom ACP",
-        }),
-      ).rejects.toThrow()
-      expect(host.providers.has("my-custom-acp")).toBe(false)
-      expect(hostDoubleCalls(host.context).agentRows.has("my-custom-acp-delegate")).toBe(false)
+      const handlers = host.rpcRegistrations.get(STEWARD_PROVIDER_RPC.id)?.handlers ?? {}
+      expect("providers.add" in handlers).toBe(false)
+      expect("providers.update" in handlers).toBe(false)
+      expect("providers.checkUpdates" in handlers).toBe(false)
+      expect("providers.setRuntimeVariant" in handlers).toBe(false)
 
-      await expect(
-        invokeRpc(host, "providers.add", {
-          scope: { kind: "global" },
-          source: "registry",
-          agentIdOrCommand: "unverified-remote-agent",
-        }),
-      ).rejects.toThrow(/CS-SEC-03|unverified/i)
-
-      // 3. providers.setRuntimeVariant & production updatePort wired cleanly in server.ts.
-      await invokeRpc(host, "providers.setRuntimeVariant", {
-        scope: { kind: "project", directory: dir },
-        harnessId: "github-copilot",
-        runtimeVariant: "language-server",
-      })
       const listRaw = await invokeRpc(host, "providers.list", { scope: { kind: "project", directory: dir } })
       const listedProviders = isRecord(listRaw) && Array.isArray(listRaw["providers"]) ? listRaw["providers"].filter(isRecord) : []
       const copilot = listedProviders.find((p) => p["harnessId"] === githubCopilotProfile.id)
-      expect(copilot?.["runtimeVariant"]).toBe("language-server")
-
-      const checkRaw = await invokeRpc(host, "providers.checkUpdates", { harnessId: "claude-acp" })
-      expect(isRecord(checkRaw) && isRecord(checkRaw["updates"])).toBe(true)
-      await expect(invokeRpc(host, "providers.update", { harnessId: "devin", fromSource: true })).rejects.toThrow(/closed-source|fromSource/i)
-      await expect(invokeRpc(host, "providers.update", { harnessId: "claude-acp", fromSource: true })).rejects.toThrow(/SHA-256|pinned/i)
+      expect(copilot).toBeDefined()
+      expect("runtimeVariant" in (copilot ?? {})).toBe(false)
+      expect("updateState" in (copilot ?? {})).toBe(false)
     } finally {
       if (prevDiscovery === undefined) delete process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
       else process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = prevDiscovery
@@ -1099,7 +1024,14 @@ process.stdin.on("end", () => process.exit(0));
     const host = pluginHostDouble({
       storage,
       directory: dir,
-      options: { devin_bin: versionBin, antigravity_bin: FAKE_BIN },
+      options: {
+        devin_bin: versionBin,
+        antigravity_bin: FAKE_BIN,
+        harnesses: {
+          "claude-acp": { optIn: true },
+          "github-copilot": { optIn: true },
+        },
+      },
     })
     Reflect.set(host.context, "integration", {
       transform: async (fn: (editor: {
@@ -1154,7 +1086,7 @@ process.stdin.on("end", () => process.exit(0));
     }
   })
 
-  test("R1.3: probeBinaryVersionOnce strips secret and loader-injection env vars in both resolveEffectiveVersion and checkUpdates", async () => {
+  test("R1.3: probeBinaryVersionOnce strips secret and loader-injection env vars in resolveEffectiveVersion", async () => {
     const dir = makeTempDir("steward-env-probe-")
     const envKeysFile = join(dir, "probe-env-keys.txt")
     const envMarkerFile = join(dir, "probe-env-marker.txt")
@@ -1198,13 +1130,6 @@ fi
     const acpBinary: Record<string, AcpBinaryProvenance> = {
       devin: { path: probeBin, version: null, source: "options" },
     }
-    const updatePort = createProductionUpdatePort({
-      acpBinary,
-      profiles: [devinProfile],
-      settingsStore,
-      osEnv,
-      launchEnv,
-    })
 
     const reg = await registerStewardProviderRpc({
       rpc: host.context.rpc,
@@ -1222,36 +1147,26 @@ fi
       onProviderReload: async () => {},
       osEnv,
       launchEnv,
-      updatePort,
     })
 
     try {
-      const assertCleanProbeEnv = () => {
-        expect(existsSync(envKeysFile)).toBe(true)
-        const keys = new Set(
-          readFileSync(envKeysFile, "utf8")
-            .split(/\r?\n/)
-            .map((k) => k.trim())
-            .filter((k) => k.length > 0),
-        )
-        expect(readFileSync(envMarkerFile, "utf8")).toBe("kept-ok")
-        expect(keys.has("NPM_TOKEN")).toBe(false)
-        expect(keys.has("DEVIN_CLOUD")).toBe(false)
-        expect(keys.has("ANTHROPIC_API_KEY")).toBe(false)
-        expect(keys.has("NODE_OPTIONS")).toBe(false)
-        expect(keys.has("LD_PRELOAD")).toBe(false)
-        expect(keys.has("DYLD_INSERT_LIBRARIES")).toBe(false)
-      }
-
       const listRaw = await invokeRpc(host, "providers.list", { scope: { kind: "global" } })
       const providers = isRecord(listRaw) && Array.isArray(listRaw["providers"]) ? listRaw["providers"].filter(isRecord) : []
       expect(providers.find((p) => p["harnessId"] === "devin")?.["version"]).toBe("3000.16.16")
-      assertCleanProbeEnv()
-
-      rmSync(envKeysFile, { force: true })
-      rmSync(envMarkerFile, { force: true })
-      await invokeRpc(host, "providers.checkUpdates", { harnessId: "devin" })
-      assertCleanProbeEnv()
+      expect(existsSync(envKeysFile)).toBe(true)
+      const keys = new Set(
+        readFileSync(envKeysFile, "utf8")
+          .split(/\r?\n/)
+          .map((k) => k.trim())
+          .filter((k) => k.length > 0),
+      )
+      expect(readFileSync(envMarkerFile, "utf8")).toBe("kept-ok")
+      expect(keys.has("NPM_TOKEN")).toBe(false)
+      expect(keys.has("DEVIN_CLOUD")).toBe(false)
+      expect(keys.has("ANTHROPIC_API_KEY")).toBe(false)
+      expect(keys.has("NODE_OPTIONS")).toBe(false)
+      expect(keys.has("LD_PRELOAD")).toBe(false)
+      expect(keys.has("DYLD_INSERT_LIBRARIES")).toBe(false)
     } finally {
       await reg.dispose()
     }
@@ -1343,120 +1258,7 @@ process.stdin.on("end", () => process.exit(0));
     }
   })
 
-  test("R1.7: createProductionUpdatePort enforces realpathSync containment and external pinned SHA-256 verification", async () => {
-    const dir = makeTempDir("steward-update-sec-")
-    const xdgData = join(dir, "xdg-data")
-    const outsideDir = join(dir, "outside")
-    mkdirSync(xdgData, { recursive: true })
-    mkdirSync(outsideDir, { recursive: true })
-
-    const osEnv = resolveCrossOsEnv({ env: { XDG_DATA_HOME: xdgData, HOME: dir } })
-    const storage = hostStorage()
-    const settingsStore = createProviderSettingsStore({ storage, osEnv })
-    const acpBinary: Record<string, AcpBinaryProvenance> = {}
-    let expectedDigest: string | undefined
-
-    const port = createProductionUpdatePort({
-      acpBinary,
-      profiles: [claudeAcpProfile],
-      settingsStore,
-      osEnv,
-      resolveExpectedSha256: async () => expectedDigest,
-    })
-
-    const dataRoot = join(resolveOsDirs(osEnv).data, PLUGIN_ID)
-    mkdirSync(dataRoot, { recursive: true })
-
-    // 1. Symlinked installDir escaping dataRoot is refused.
-    const outsideInstall = join(outsideDir, "escaped-install")
-    mkdirSync(outsideInstall, { recursive: true })
-    const stagedBin = join(outsideInstall, "claude-agent-acp")
-    const stagedBytes = new TextEncoder().encode("#!/bin/sh\necho 0.115.0\n")
-    writeFileSync(stagedBin, stagedBytes)
-    chmodSync(stagedBin, 0o755)
-    const stagedSha = computeBytesSha256(stagedBytes).toLowerCase()
-    writeFileSync(
-      join(outsideInstall, "manifest.json"),
-      JSON.stringify({ version: "0.115.0", entryRelPath: "claude-agent-acp", sha256: stagedSha }),
-    )
-    const symlinkInstall = join(dataRoot, "symlink-install")
-    symlinkSync(outsideInstall, symlinkInstall)
-    expectedDigest = stagedSha
-    await expect(
-      port.applyUpdate!({ harnessId: "claude-acp", fromSource: true, installDir: symlinkInstall }),
-    ).rejects.toThrow(/CS-SEC-03/)
-
-    // 2. Real installDir with symlinked entry escaping installDir is refused.
-    const realInstall = resolveManagedArtifactDir(resolveOsDirs(osEnv).data, PLUGIN_ID, "claude-acp", "managed-update", osEnv.platform)
-    mkdirSync(realInstall, { recursive: true })
-    const outsideEntry = join(outsideDir, "escaped-bin")
-    writeFileSync(outsideEntry, stagedBytes)
-    chmodSync(outsideEntry, 0o755)
-    symlinkSync(outsideEntry, join(realInstall, "claude-agent-acp"))
-    writeFileSync(
-      join(realInstall, "manifest.json"),
-      JSON.stringify({ version: "0.115.0", entryRelPath: "claude-agent-acp", sha256: stagedSha }),
-    )
-    await expect(
-      port.applyUpdate!({ harnessId: "claude-acp", fromSource: true, installDir: realInstall }),
-    ).rejects.toThrow(/CS-SEC-03/)
-
-    // 3. Regular contained entry still refuses without matching external expectedSha256.
-    rmSync(join(realInstall, "claude-agent-acp"))
-    writeFileSync(join(realInstall, "claude-agent-acp"), stagedBytes)
-    chmodSync(join(realInstall, "claude-agent-acp"), 0o755)
-
-    expectedDigest = undefined
-    await expect(
-      port.applyUpdate!({ harnessId: "claude-acp", fromSource: true, installDir: realInstall }),
-    ).rejects.toThrow(/CS-SEC-03/)
-
-    expectedDigest = "f".repeat(64)
-    await expect(
-      port.applyUpdate!({ harnessId: "claude-acp", fromSource: true, installDir: realInstall }),
-    ).rejects.toThrow(/CS-SEC-03/)
-
-    // 4. Matching pinned digest + contained realpaths succeeds. A stale
-    // npx-era stamp (old identity + runner package) must not fuse onto the
-    // updated binary's path/version.
-    acpBinary["claude-acp"] = {
-      path: "/old/npx",
-      version: "0.114.0",
-      source: "path",
-      package: "@agentclientprotocol/claude-agent-acp@0.114.0",
-      packageRunnerFallback: true,
-      identity: { path: "/old/npx", realpath: "/old/npx", sha256: "0".repeat(64), dependencies: [] },
-    }
-    expectedDigest = stagedSha
-    const applied = await port.applyUpdate!({ harnessId: "claude-acp", fromSource: true, installDir: realInstall })
-    expect(applied.version).toBe("0.115.0")
-    expect(acpBinary["claude-acp"]?.version).toBe("0.115.0")
-    expect(acpBinary["claude-acp"]?.package).toBeUndefined()
-    expect(acpBinary["claude-acp"]?.packageRunnerFallback).toBeUndefined()
-    expect(acpBinary["claude-acp"]?.identity).toBeUndefined()
-    expect(acpBinary["claude-acp"]?.path).not.toBe("/old/npx")
-
-    // 5. With resolveBinaryFor injected, provenance comes from the resolver
-    // wholesale (identity/package measured from the updated binary).
-    const sentinel = {
-      path: "/resolved/claude-agent-acp",
-      version: "0.115.1",
-      source: "managed" as const,
-      package: "@agentclientprotocol/claude-agent-acp@0.115.1",
-    }
-    const resolvingPort = createProductionUpdatePort({
-      acpBinary,
-      profiles: [claudeAcpProfile],
-      settingsStore,
-      osEnv,
-      resolveExpectedSha256: async () => expectedDigest,
-      resolveBinaryFor: () => sentinel,
-    })
-    await resolvingPort.applyUpdate!({ harnessId: "claude-acp", fromSource: true, installDir: realInstall })
-    expect(acpBinary["claude-acp"]).toEqual(sentinel)
-  })
-
-  test("R1.8 & R2.1: hasLiveCatalogAuth requires matching scoped live rows, pluginSignIn:false defaults unknown, and setRuntimeVariant updates acpBinary", async () => {
+  test("R1.8 & R2.1: hasLiveCatalogAuth requires matching scoped live rows and pluginSignIn:false defaults unknown", async () => {
     const dir = makeTempDir("steward-auth-truth-")
     const storage = hostStorage()
     const host = pluginHostDouble({ storage, directory: dir })
@@ -1464,11 +1266,8 @@ process.stdin.on("end", () => process.exit(0));
     const settingsStore = createProviderSettingsStore({ storage, secretStore: createMemorySecretStore(), osEnv })
 
     const cliBin = join(dir, "copilot")
-    const lsBin = join(dir, "copilot-language-server")
-    for (const bin of [cliBin, lsBin]) {
-      writeFileSync(bin, "#!/bin/sh\necho 1.0.0\n")
-      chmodSync(bin, 0o755)
-    }
+    writeFileSync(cliBin, "#!/bin/sh\necho 1.0.0\n")
+    chmodSync(cliBin, 0o755)
     const cliProv = makeBinaryProvenance(cliBin)
     const externalProfile: HarnessProfile = { ...devinProfile, id: "ext-test", provider: "ext-test", pluginSignIn: false }
     const oauth = createOAuthIntegrationController({
@@ -1487,9 +1286,6 @@ process.stdin.on("end", () => process.exit(0));
       "ext-test": cliProv,
       "github-copilot": cliProv,
     }
-    let currentVariant: "cli" | "language-server" = "cli"
-    const invalidated: string[] = []
-    let reloads = 0
 
     // Plant bare static models + mismatched/non-catalog rows: must return "unknown", never "external"!
     storage.map.set("catalog-evidence/devin", {
@@ -1539,16 +1335,12 @@ process.stdin.on("end", () => process.exit(0));
       oauth,
       storage,
       acpBinary,
-      resolveBinaryFor: (profile) =>
-        profile.id === "github-copilot" && currentVariant === "language-server"
-          ? makeBinaryProvenance(lsBin)
-          : cliProv,
+      resolveBinaryFor: () => cliProv,
       resolveDetectedFor: () => cliBin,
       resolveBridgeFor: () => true,
-      resolveRuntimeVariantFor: (_p, override) => override ?? currentVariant,
       resolveAuthEpoch: () => 0,
-      onCatalogInvalidate: async (id) => { invalidated.push(id) },
-      onProviderReload: async () => { reloads += 1 },
+      onCatalogInvalidate: async () => {},
+      onProviderReload: async () => {},
       osEnv,
     })
 
@@ -1602,25 +1394,12 @@ process.stdin.on("end", () => process.exit(0));
       const listAfter = await invokeRpc(host, "providers.list", { scope: { kind: "global" } })
       const afterRows = isRecord(listAfter) && Array.isArray(listAfter["providers"]) ? listAfter["providers"].filter(isRecord) : []
       expect(afterRows.find((p) => p["harnessId"] === "devin")?.["authStatus"]).toBe("external")
-
-      // setRuntimeVariant re-resolves deps.acpBinary and invalidates catalog + reloads provider.
-      currentVariant = "language-server"
-      const variantRes = await invokeRpc(host, "providers.setRuntimeVariant", {
-        scope: { kind: "project", directory: dir },
-        harnessId: "github-copilot",
-        runtimeVariant: "language-server",
-      })
-      const updatedCopilot = isRecord(variantRes) && isRecord(variantRes["provider"]) ? variantRes["provider"] : undefined
-      expect(updatedCopilot?.["runtimeVariant"]).toBe("language-server")
-      expect(acpBinary["github-copilot"]?.path).toBe(realPathOf(lsBin))
-      expect(invalidated).toContain("github-copilot")
-      expect(reloads).toBeGreaterThanOrEqual(1)
     } finally {
       await reg.dispose()
     }
   })
 
-  test("newest in-scope catalog row governs hasLiveCatalogAuth, custom summary defaults unknown, setRuntimeVariant uses cachedBinaryPath, and checkUpdates requires realpath + verified sha256", async () => {
+  test("newest in-scope catalog row governs hasLiveCatalogAuth and persisted read-only customProviders default authStatus unknown", async () => {
     const dir = makeTempDir("steward-rpc-hardening-")
     const storage = hostStorage()
     const host = pluginHostDouble({ storage, directory: dir })
@@ -1628,29 +1407,36 @@ process.stdin.on("end", () => process.exit(0));
     const settingsStore = createProviderSettingsStore({ storage, secretStore: createMemorySecretStore(), osEnv })
 
     const cliBin = join(dir, "copilot")
-    const projLsBin = join(dir, "proj-copilot-ls")
-    const globalCliBin = join(dir, "global-copilot")
     const regAgentBin = join(dir, "verified-custom")
-    for (const bin of [cliBin, projLsBin, globalCliBin, regAgentBin]) {
+    for (const bin of [cliBin, regAgentBin]) {
       writeFileSync(bin, "#!/bin/sh\necho 1.0.0\n")
       chmodSync(bin, 0o755)
     }
 
-    await settingsStore.refreshCache(dir)
-    await settingsStore.setBinaryPath({ kind: "global" }, "github-copilot", globalCliBin)
-    await settingsStore.setBinaryPath({ kind: "project", directory: dir }, "github-copilot", projLsBin)
-    expect(settingsStore.cachedBinaryPath("github-copilot")).toBe(projLsBin)
+    storage.map.set("provider-settings/global", {
+      v: 1,
+      overrides: {},
+      customProviders: [
+        {
+          harnessId: "verified-custom",
+          providerId: "verified-custom",
+          displayName: "Verified Custom",
+          source: "registry",
+          agentIdOrCommand: regAgentBin,
+        },
+      ],
+      env: [],
+    })
 
     const digestlessProv: AcpBinaryProvenance = {
       path: realPathOf(cliBin),
       version: "1.0.0",
       source: "options",
     }
-    const devinProv = makeBinaryProvenance(cliBin)
     const acpBinary: Record<string, AcpBinaryProvenance> = {
       devin: digestlessProv,
       "claude-acp": digestlessProv,
-      "github-copilot": makeBinaryProvenance(projLsBin),
+      "github-copilot": makeBinaryProvenance(cliBin),
     }
 
     // Older in-scope row has choices, but NEWER in-scope complete row has empty choices -> newest in-scope row governs ("unknown").
@@ -1701,58 +1487,6 @@ process.stdin.on("end", () => process.exit(0));
       ],
     })
 
-    // Setup managed staged directory for claude-acp to test checkUpdates verification & symlinked manifest.json refusal.
-    const installDir = resolveManagedArtifactDir(
-      resolveOsDirs(osEnv).data,
-      PLUGIN_ID,
-      "claude-acp",
-      "managed-update",
-      osEnv.platform,
-    )
-    mkdirSync(installDir, { recursive: true })
-    const stagedBin = join(installDir, "claude-agent-acp")
-    writeFileSync(stagedBin, "#!/bin/sh\necho 0.115.0\n")
-    chmodSync(stagedBin, 0o755)
-    const stagedSha = computeBytesSha256(readFileSync(stagedBin))
-
-    const outsideManifest = join(dir, "outside-manifest.json")
-    writeFileSync(
-      outsideManifest,
-      JSON.stringify({ version: "0.115.0", entryRelPath: "claude-agent-acp", sha256: stagedSha }),
-    )
-    symlinkSync(outsideManifest, join(installDir, "manifest.json"))
-
-    let expectedSha: string | undefined = stagedSha
-    const updatePort = createProductionUpdatePort({
-      acpBinary: { ...acpBinary, "claude-acp": { ...devinProv, version: "0.114.0" } },
-      profiles: [claudeAcpProfile],
-      settingsStore,
-      osEnv,
-      resolveExpectedSha256: async () => expectedSha,
-    })
-
-    const escapedCheck = await updatePort.checkUpdates!({ profiles: [claudeAcpProfile] })
-    expect(escapedCheck["claude-acp"]?.status).toBe("idle")
-    await expect(
-      updatePort.applyUpdate!({ harnessId: "claude-acp", fromSource: false, installDir }),
-    ).rejects.toThrow(/CS-SEC-03/)
-
-    // Replace symlink with real in-dir manifest.json; unverified (no expected sha256) stays "idle", verified becomes "available".
-    rmSync(join(installDir, "manifest.json"))
-    writeFileSync(
-      join(installDir, "manifest.json"),
-      JSON.stringify({ version: "0.115.0", entryRelPath: "claude-agent-acp", sha256: stagedSha }),
-    )
-    expectedSha = undefined
-    const unverifiedCheck = await updatePort.checkUpdates!({ profiles: [claudeAcpProfile] })
-    expect(unverifiedCheck["claude-acp"]?.status).toBe("idle")
-
-    expectedSha = stagedSha
-    const verifiedCheck = await updatePort.checkUpdates!({ profiles: [claudeAcpProfile] })
-    expect(verifiedCheck["claude-acp"]?.status).toBe("available")
-    expect(verifiedCheck["claude-acp"]?.availableVersion).toBe("0.115.0")
-
-    const observedResolvePaths: Array<string | undefined> = []
     const oauth = createOAuthIntegrationController({
       profiles: [devinProfile, claudeAcpProfile, githubCopilotProfile],
       storage,
@@ -1773,20 +1507,12 @@ process.stdin.on("end", () => process.exit(0));
       oauth,
       storage,
       acpBinary,
-      resolveBinaryFor: (profile, configuredPath) => {
-        observedResolvePaths.push(`${profile.id}:${configuredPath ?? "none"}`)
-        return makeBinaryProvenance(configuredPath ?? cliBin)
-      },
+      resolveBinaryFor: (_profile, configuredPath) => makeBinaryProvenance(configuredPath ?? cliBin),
       resolveDetectedFor: () => cliBin,
       resolveBridgeFor: () => true,
-      resolveRuntimeVariantFor: (_p, override) => override ?? "cli",
       resolveAuthEpoch: () => 0,
       onCatalogInvalidate: async () => {},
       onProviderReload: async () => {},
-      registryPort: {
-        verifyRegistryEntry: async () => ({ binaryPath: regAgentBin, displayName: "Verified Custom" }),
-      },
-      updatePort,
       osEnv,
     })
 
@@ -1795,27 +1521,10 @@ process.stdin.on("end", () => process.exit(0));
       const listedProviders = isRecord(listed) && Array.isArray(listed["providers"]) ? listed["providers"].filter(isRecord) : []
       const devinRow = listedProviders.find((p) => p["harnessId"] === "devin")
       const claudeRow = listedProviders.find((p) => p["harnessId"] === "claude-acp")
+      const customRow = listedProviders.find((p) => p["harnessId"] === "verified-custom")
       expect(devinRow?.["authStatus"]).toBe("unknown")
       expect(claudeRow?.["authStatus"]).toBe("unknown")
-
-      // Custom registry provider starts with authStatus: "unknown", never "external".
-      const added = await invokeRpc(host, "providers.add", {
-        scope: { kind: "project", directory: dir },
-        source: "registry",
-        agentIdOrCommand: "verified-custom",
-        displayName: "Verified Custom",
-      })
-      const addedProvider = isRecord(added) && isRecord(added["provider"]) ? added["provider"] : undefined
-      expect(addedProvider?.["authStatus"]).toBe("unknown")
-
-      // Project-scoped setRuntimeVariant uses cachedBinaryPath (projLsBin), preserving global binaryPath.
-      await invokeRpc(host, "providers.setRuntimeVariant", {
-        scope: { kind: "project", directory: dir },
-        harnessId: "github-copilot",
-        runtimeVariant: "language-server",
-      })
-      expect(observedResolvePaths).toContain(`github-copilot:${projLsBin}`)
-      expect((await settingsStore.getEffectiveOverride({ kind: "global" }, "github-copilot")).binaryPath).toBe(globalCliBin)
+      expect(customRow?.["authStatus"]).toBe("unknown")
     } finally {
       await reg.dispose()
     }
@@ -2627,5 +2336,645 @@ process.stdin.on("end", () => process.exit(0));
       await reg.dispose()
       await oauth.dispose()
     }
+  })
+
+  test("N-02 / R-08: unreadable or corrupt non-v1 settings KV refuses updateDoc writes without wiping persisted KV or writing secrets", async () => {
+    const dir = makeTempDir("steward-unreadable-kv-")
+    const projectScope = { kind: "project", directory: dir } as const
+    const osEnv = resolveCrossOsEnv({ platform: process.platform, arch: process.arch, env: process.env, homedir: dir })
+
+    // 1. Transient storage.get rejection on a populated global scope must throw and NEVER call storage.set or secretStore.set.
+    const setCalls: Array<{ readonly key: string; readonly value: unknown }> = []
+    const secretSetCalls: string[] = []
+    let failReads = false
+    const backing = hostStorage()
+    const storage = {
+      get: async (key: string) => {
+        if (failReads) throw new Error("EIO: transient KV read error")
+        return backing.get(key)
+      },
+      set: async (key: string, value: unknown) => {
+        setCalls.push({ key, value })
+        await backing.set(key, value)
+      },
+    }
+    const baseSecrets = createMemorySecretStore()
+    const secretStore = {
+      get: (key: string) => baseSecrets.get(key),
+      set: async (key: string, value: string) => {
+        secretSetCalls.push(key)
+        await baseSecrets.set(key, value)
+      },
+      remove: (key: string) => baseSecrets.remove(key),
+    }
+    const store = createProviderSettingsStore({
+      storage,
+      secretStore,
+      osEnv,
+      activeProjectDirectory: dir,
+    })
+
+    expect(await store.readScopeResult({ kind: "global" })).toEqual({
+      kind: "missing",
+      doc: { v: 1, overrides: {}, customProviders: [], env: [] },
+    })
+    await store.setEnabled({ kind: "global" }, "claude-acp", false)
+    await store.setBinaryPath({ kind: "global" }, "devin", "/keep/devin")
+    expect((await store.readScopeResult({ kind: "global" })).kind).toBe("ok")
+    expect((await store.getEffectiveOverrideResult(projectScope, "devin")).kind).toBe("ok")
+    const persistedBefore = structuredClone(backing.map.get("provider-settings/global"))
+    setCalls.length = 0
+    secretSetCalls.length = 0
+
+    failReads = true
+    expect((await store.readScopeResult({ kind: "global" })).kind).toBe("unreadable")
+    expect(await store.getEffectiveOverrideResult(projectScope, "devin")).toMatchObject({
+      kind: "unreadable",
+      scope: "global",
+    })
+    await expect(store.setEnabled({ kind: "global" }, "devin", false)).rejects.toThrow(ProviderSettingsUnreadableError)
+    await expect(store.setBinaryPath({ kind: "global" }, "devin", "/wipe/devin")).rejects.toThrow(ProviderSettingsUnreadableError)
+    await expect(store.setBridgeMode({ kind: "global" }, "devin", false)).rejects.toThrow(ProviderSettingsUnreadableError)
+    await expect(
+      store.setEnv({ kind: "global" }, { kind: "harness", harnessId: "devin" }, "KEEP_KEY", "secret-val", true),
+    ).rejects.toThrow(ProviderSettingsUnreadableError)
+    await expect(
+      store.removeEnv({ kind: "global" }, { kind: "harness", harnessId: "devin" }, "KEEP_KEY"),
+    ).rejects.toThrow(ProviderSettingsUnreadableError)
+    expect(setCalls).toEqual([])
+    expect(secretSetCalls).toEqual([])
+    expect(backing.map.get("provider-settings/global")).toEqual(persistedBefore)
+
+    // 2. Corrupt non-v1 / non-undefined stored payload in project scope also fails closed without overwriting.
+    failReads = false
+    const projKey = [...backing.map.keys()].find((k) => k.startsWith("provider-settings/project/"))
+    expect(projKey).toBeUndefined()
+    await store.setEnabled(projectScope, "claude-acp", false)
+    const createdProjKey = [...backing.map.keys()].find((k) => k.startsWith("provider-settings/project/"))!
+    expect(createdProjKey).toBeDefined()
+    for (const corrupt of [null, "not-an-object", 42, [], { v: 2, overrides: {} }, { overrides: {} }] as const) {
+      backing.map.set(createdProjKey, corrupt)
+      setCalls.length = 0
+      expect((await store.readScopeResult(projectScope)).kind).toBe("unreadable")
+      expect(await store.getEffectiveOverrideResult(projectScope, "claude-acp")).toMatchObject({
+        kind: "unreadable",
+        scope: "project",
+      })
+      await expect(store.setEnabled(projectScope, "devin", false)).rejects.toThrow(ProviderSettingsUnreadableError)
+      expect(setCalls).toEqual([])
+      expect(backing.map.get(createdProjKey)).toEqual(corrupt)
+    }
+  })
+
+  test("H3: setEnv and removeEnv serialize under doc lock and roll back secret store mutations on metadata write failure (surfacing compensation failure)", async () => {
+    const dir = makeTempDir("steward-h3-secret-rollback-")
+    const scope = { kind: "global" } as const
+    const envScope = { kind: "harness", harnessId: "devin" } as const
+    const osEnv = resolveCrossOsEnv({ platform: process.platform, arch: process.arch, env: process.env, homedir: dir })
+
+    const backing = hostStorage()
+    let failStorageSet = false
+    const storage = {
+      get: (key: string) => backing.get(key),
+      set: async (key: string, value: unknown) => {
+        if (failStorageSet) throw new Error("simulated metadata write failure")
+        await backing.set(key, value)
+      },
+    }
+    const baseSecrets = createMemorySecretStore()
+    let failNextSecretSet = false
+    let failNextSecretRemove = false
+    const secretStore = {
+      get: (key: string) => baseSecrets.get(key),
+      set: async (key: string, value: string) => {
+        if (failNextSecretSet) {
+          failNextSecretSet = false
+          throw new Error("simulated secret restore failure")
+        }
+        await baseSecrets.set(key, value)
+      },
+      remove: async (key: string) => {
+        if (failNextSecretRemove) {
+          failNextSecretRemove = false
+          throw new Error("simulated secret remove rollback failure")
+        }
+        await baseSecrets.remove(key)
+      },
+    }
+    const store = createProviderSettingsStore({
+      storage,
+      secretStore,
+      osEnv,
+      activeProjectDirectory: dir,
+    })
+
+    // 1. New secret added while storage.set fails -> newly written secret MUST be removed on rollback!
+    failStorageSet = true
+    await expect(
+      store.setEnv(scope, envScope, "NEW_SECRET_KEY", "brand-new-secret", true),
+    ).rejects.toThrow(/simulated metadata write failure/)
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({})
+    // Verify raw secret store has zero lingering entries.
+    failStorageSet = false
+    await store.setEnv(scope, envScope, "EXISTING_KEY", "prior-secret-v1", true)
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({ EXISTING_KEY: "prior-secret-v1" })
+
+    // 2. Updating existing secret while storage.set fails -> prior secret value MUST be restored!
+    failStorageSet = true
+    await expect(
+      store.setEnv(scope, envScope, "EXISTING_KEY", "overwritten-secret-v2", true),
+    ).rejects.toThrow(/simulated metadata write failure/)
+    failStorageSet = false
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({ EXISTING_KEY: "prior-secret-v1" })
+
+    // 3. Switching existing secret to plain while storage.set fails -> prior secret value MUST be restored!
+    failStorageSet = true
+    await expect(
+      store.setEnv(scope, envScope, "EXISTING_KEY", "plain-val", false),
+    ).rejects.toThrow(/simulated metadata write failure/)
+    failStorageSet = false
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({ EXISTING_KEY: "prior-secret-v1" })
+
+    // 4. removeEnv while storage.set fails -> prior secret value MUST be restored!
+    failStorageSet = true
+    await expect(store.removeEnv(scope, envScope, "EXISTING_KEY")).rejects.toThrow(/simulated metadata write failure/)
+    failStorageSet = false
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({ EXISTING_KEY: "prior-secret-v1" })
+
+    // 5. Compensation failure surfaces cleanly instead of being swallowed!
+    failStorageSet = true
+    failNextSecretRemove = true
+    await expect(
+      store.setEnv(scope, envScope, "ROLLBACK_FAIL_KEY", "val", true),
+    ).rejects.toThrow(/simulated metadata write failure.*simulated secret remove rollback failure/)
+
+    failNextSecretSet = false
+    failStorageSet = true
+    // First secret set (inside setEnv) succeeds, rollback restore fails:
+    let setCalls = 0
+    const compStore = createProviderSettingsStore({
+      storage,
+      secretStore: {
+        get: (key) => baseSecrets.get(key),
+        set: async (key, val) => {
+          setCalls += 1
+          if (setCalls === 2) throw new Error("simulated secret restore failure")
+          await baseSecrets.set(key, val)
+        },
+        remove: (key) => baseSecrets.remove(key),
+      },
+      osEnv,
+      activeProjectDirectory: dir,
+    })
+    await expect(
+      compStore.setEnv(scope, envScope, "EXISTING_KEY", "v3", true),
+    ).rejects.toThrow(/simulated metadata write failure.*simulated secret restore failure/)
+  })
+
+  test("H4: storage exception containing Authorization: Bearer SENTINEL never leaks into ProviderSettingsUnreadableError.message, RPC rejection text, or server bridge journal", async () => {
+    const dir = makeTempDir("steward-h4-redaction-")
+    const journalPath = join(dir, "bridge-journal.jsonl")
+    const osEnv = resolveCrossOsEnv({ platform: process.platform, arch: process.arch, env: process.env, homedir: dir })
+    const sentinelVal = testToken("SEN", "TINEL")
+    const bearerHeader = testToken("Authorization: ", "Bearer ", sentinelVal)
+    const rawSecretCause = new Error(`KV backend 401: ${bearerHeader}`)
+
+    // 1. ProviderSettingsUnreadableError public message never interpolates raw cause text, while preserving .cause internally.
+    const err = new ProviderSettingsUnreadableError({ kind: "project", directory: dir }, rawSecretCause)
+    expect(err.message).not.toContain(sentinelVal)
+    expect(err.message).not.toContain(dir)
+    expect(err.cause).toBe(rawSecretCause)
+
+    // 2. Direct RPC rejection (including non-wrapped raw error containing a bearer token) redacts the token.
+    const backing = hostStorage()
+    let throwOnGlobalRead = true
+    const storage = {
+      ...backing,
+      get: async (key: string) => {
+        if (throwOnGlobalRead && key === "provider-settings/global") throw rawSecretCause
+        return backing.get(key)
+      },
+    }
+    const host = pluginHostDouble({ storage, directory: dir })
+    const settingsStore = createProviderSettingsStore({
+      storage,
+      secretStore: createMemorySecretStore(),
+      osEnv,
+      activeProjectDirectory: dir,
+    })
+    const oauth = createOAuthIntegrationController({
+      profiles: [devinProfile],
+      storage,
+      settingsStore,
+      cwd: dir,
+      accountsRoot: join(dir, "accounts"),
+      osEnv,
+      resolveBinary: () => FAKE_BIN,
+      onAuthChanged: async () => {},
+    })
+    const fakeProv = makeBinaryProvenance(FAKE_BIN)
+    const reg = await registerStewardProviderRpc({
+      rpc: host.context.rpc,
+      hostLabel: "h4-host",
+      cwd: dir,
+      profiles: [devinProfile],
+      settingsStore,
+      oauth,
+      storage,
+      acpBinary: { devin: fakeProv },
+      resolveBinaryFor: () => fakeProv,
+      resolveDetectedFor: () => null,
+      resolveBridgeFor: () => true,
+      onCatalogInvalidate: async () => {
+        throw new Error(`reload failed: ${bearerHeader}`)
+      },
+      onProviderReload: async () => {},
+      osEnv,
+    })
+    try {
+      let unreadableRpcError = ""
+      try {
+        await invokeRpc(host, "providers.setEnabled", {
+          scope: { kind: "global" },
+          harnessId: "devin",
+          enabled: false,
+        })
+      } catch (caught) {
+        unreadableRpcError = caught instanceof Error ? caught.message : String(caught)
+      }
+      expect(unreadableRpcError).toContain("unreadable")
+      expect(unreadableRpcError).not.toContain(sentinelVal)
+
+      // Non-wrapped raw Error thrown inside an RPC handler MUST also be redacted before returning to caller.
+      throwOnGlobalRead = false
+      let rawRpcError = ""
+      try {
+        await invokeRpc(host, "providers.setEnabled", {
+          scope: { kind: "global" },
+          harnessId: "devin",
+          enabled: false,
+        })
+      } catch (caught) {
+        rawRpcError = caught instanceof Error ? caught.message : String(caught)
+      }
+      expect(rawRpcError).toContain("reload failed")
+      expect(rawRpcError).toContain("<REDACTED>")
+      expect(rawRpcError).not.toContain("SENTINEL")
+      throwOnGlobalRead = true
+    } finally {
+      await reg.dispose()
+      await oauth.dispose()
+    }
+
+    // 3. Server setupDelegation journal redacts SENTINEL from storage exceptions in syncLiveOverrides.
+    const prevLog = process.env["ND_BRIDGE_LOG"]
+    const prevDiscovery = process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
+    process.env["ND_BRIDGE_LOG"] = journalPath
+    process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = "off"
+    const serverHost = pluginHostDouble({ storage, directory: dir })
+    let dispose: (() => Promise<void>) | undefined
+    try {
+      dispose = await setupDelegation(serverHost.context)
+      const journalContent = existsSync(journalPath) ? readFileSync(journalPath, "utf8") : ""
+      expect(journalContent).toContain("settings-override-read-failed")
+      expect(journalContent).not.toContain("SENTINEL")
+      expect(journalContent).toContain("<REDACTED>")
+    } finally {
+      if (prevLog === undefined) delete process.env["ND_BRIDGE_LOG"]
+      else process.env["ND_BRIDGE_LOG"] = prevLog
+      if (prevDiscovery === undefined) delete process.env["HMOC_STEWARD_STARTUP_DISCOVERY"]
+      else process.env["HMOC_STEWARD_STARTUP_DISCOVERY"] = prevDiscovery
+      await dispose?.()
+    }
+  })
+
+  test("Pass-2 High #1 (H1): cross-store write tokens prevent a failed first store rollback from clobbering a second store's newer enable on shared storage + lockScope", async () => {
+    const dir = makeTempDir("steward-pass2-h1-cross-store-")
+    const scope = { kind: "project", directory: dir } as const
+    const osEnv = resolveCrossOsEnv({ platform: process.platform, arch: process.arch, env: process.env, homedir: dir })
+    const backing = hostStorage()
+    const sharedLockScope = `pass2-h1-${Date.now()}`
+    const storage1 = {
+      get: (key: string) => backing.get(key),
+      set: (key: string, value: unknown) => backing.set(key, value),
+      lockScope: sharedLockScope,
+    }
+    const storage2 = {
+      get: (key: string) => backing.get(key),
+      set: (key: string, value: unknown) => backing.set(key, value),
+      lockScope: sharedLockScope,
+    }
+    const store1 = createProviderSettingsStore({
+      storage: storage1,
+      secretStore: createMemorySecretStore(),
+      osEnv,
+      activeProjectDirectory: dir,
+    })
+    const store2 = createProviderSettingsStore({
+      storage: storage2,
+      secretStore: createMemorySecretStore(),
+      osEnv,
+      activeProjectDirectory: dir,
+    })
+
+    // Seed initial disabled state so rollback would write `false` if not blocked by cross-store token.
+    await store1.setEnabled(scope, "claude-acp", false)
+    expect((await store1.readScope(scope)).overrides["claude-acp"]?.enabled).toBe(false)
+
+    // Overlapping ON/ON across two store instances via RPC where host1's reload fails AFTER host2's ON succeeds.
+    let enteredHost1Reload!: () => void
+    const host1ReloadEntered = new Promise<void>((resolve) => { enteredHost1Reload = resolve })
+    let rejectHost1Reload!: (err: Error) => void
+    const host1ReloadGate = new Promise<void>((_resolve, reject) => { rejectHost1Reload = reject })
+
+    const host1 = pluginHostDouble({ storage: backing, directory: dir })
+    const host2 = pluginHostDouble({ storage: backing, directory: dir })
+    const fakeProv = makeBinaryProvenance(FAKE_BIN)
+    const oauth1 = createOAuthIntegrationController({
+      profiles: [claudeAcpProfile],
+      storage: storage1,
+      settingsStore: store1,
+      cwd: dir,
+      accountsRoot: join(dir, "accounts-1"),
+      osEnv,
+      resolveBinary: () => FAKE_BIN,
+      onAuthChanged: async () => {},
+    })
+    const oauth2 = createOAuthIntegrationController({
+      profiles: [claudeAcpProfile],
+      storage: storage2,
+      settingsStore: store2,
+      cwd: dir,
+      accountsRoot: join(dir, "accounts-2"),
+      osEnv,
+      resolveBinary: () => FAKE_BIN,
+      onAuthChanged: async () => {},
+    })
+    let host1ReloadCalls = 0
+    const reg1 = await registerStewardProviderRpc({
+      rpc: host1.context.rpc,
+      hostLabel: "host-1",
+      cwd: dir,
+      profiles: [claudeAcpProfile],
+      settingsStore: store1,
+      oauth: oauth1,
+      storage: storage1,
+      acpBinary: { "claude-acp": fakeProv },
+      resolveBinaryFor: () => fakeProv,
+      resolveDetectedFor: () => null,
+      resolveBridgeFor: () => true,
+      onCatalogInvalidate: async () => {},
+      onProviderReload: async () => {
+        host1ReloadCalls += 1
+        if (host1ReloadCalls === 1) {
+          enteredHost1Reload()
+          return host1ReloadGate
+        }
+      },
+      osEnv,
+    })
+    let host2Mounted = false
+    const reg2 = await registerStewardProviderRpc({
+      rpc: host2.context.rpc,
+      hostLabel: "host-2",
+      cwd: dir,
+      profiles: [claudeAcpProfile],
+      settingsStore: store2,
+      oauth: oauth2,
+      storage: storage2,
+      acpBinary: { "claude-acp": fakeProv },
+      resolveBinaryFor: () => fakeProv,
+      resolveDetectedFor: () => null,
+      resolveBridgeFor: () => true,
+      onCatalogInvalidate: async () => {},
+      onProviderReload: async () => {
+        host2Mounted = true
+      },
+      osEnv,
+    })
+    try {
+      const firstOn = invokeRpc(host1, "providers.setEnabled", {
+        scope,
+        harnessId: "claude-acp",
+        enabled: true,
+      })
+      await host1ReloadEntered
+
+      // Second store instance writes enabled: true and succeeds while host1 is still in reload.
+      const secondOn = await invokeRpc(host2, "providers.setEnabled", {
+        scope,
+        harnessId: "claude-acp",
+        enabled: true,
+      })
+      expect(isRecord(secondOn) && isRecord(secondOn["provider"]) ? secondOn["provider"]["enabled"] : undefined).toBe(true)
+      expect(host2Mounted).toBe(true)
+
+      // Now host1's reload fails -> rollback MUST NOT clobber host2's newer enabled: true write!
+      rejectHost1Reload(new Error("simulated host1 reload failure"))
+      await expect(firstOn).rejects.toThrow(/simulated host1 reload failure/)
+
+      expect((await store2.readScope(scope)).overrides["claude-acp"]?.enabled).toBe(true)
+      expect((await store1.readScope(scope)).overrides["claude-acp"]?.enabled).toBe(true)
+    } finally {
+      await reg1.dispose()
+      await reg2.dispose()
+      await oauth1.dispose()
+      await oauth2.dispose()
+    }
+  })
+
+  test("Pass-2 High #4 (H3): secret-store rejection after mutation compensates back to prior secret with zero metadata writes", async () => {
+    const dir = makeTempDir("steward-pass2-h3-secret-reject-")
+    const scope = { kind: "global" } as const
+    const envScope = { kind: "harness", harnessId: "devin" } as const
+    const osEnv = resolveCrossOsEnv({ platform: process.platform, arch: process.arch, env: process.env, homedir: dir })
+
+    const backing = hostStorage()
+    let metadataWrites = 0
+    const storage = {
+      get: (key: string) => backing.get(key),
+      set: async (key: string, value: unknown) => {
+        metadataWrites += 1
+        await backing.set(key, value)
+      },
+    }
+    const rollbackTok = testToken("SECRET_", "ROLLBACK_TOK")
+    const rollbackAuth = testToken("Authorization: ", "Bearer ", rollbackTok)
+    const leakGuardTok = testToken("SECRET_", "LEAK_GUARD")
+    const leakGuardAuth = testToken("Authorization: ", "Bearer ", leakGuardTok)
+    const apiSecretKey = testToken("API_", "SECRET")
+    const freshSecretKey = testToken("FRESH_", "SECRET")
+    const secretMap = new Map<string, string>()
+    let throwAfterSetOnce = false
+    let throwAfterRemoveOnce = false
+    let failRollbackOnce = false
+    const secretStore = {
+      get: async (key: string) => secretMap.get(key),
+      set: async (key: string, value: string) => {
+        if (failRollbackOnce) {
+          failRollbackOnce = false
+          throw new Error(`rollback secret restore failed: ${rollbackAuth}`)
+        }
+        secretMap.set(key, value)
+        if (throwAfterSetOnce) {
+          throwAfterSetOnce = false
+          throw new Error("simulated post-rename chmod failure")
+        }
+      },
+      remove: async (key: string) => {
+        if (failRollbackOnce) {
+          failRollbackOnce = false
+          throw new Error("rollback secret remove failed")
+        }
+        secretMap.delete(key)
+        if (throwAfterRemoveOnce) {
+          throwAfterRemoveOnce = false
+          throw new Error("simulated post-delete chmod failure")
+        }
+      },
+    }
+    const store = createProviderSettingsStore({
+      storage,
+      secretStore,
+      osEnv,
+      activeProjectDirectory: dir,
+    })
+
+    // Seed initial secret value "old".
+    await store.setEnv(scope, envScope, apiSecretKey, "old", true)
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({ [apiSecretKey]: "old" })
+    const secretKey = [...secretMap.keys()][0]!
+    expect(secretMap.get(secretKey)).toBe("old")
+
+    // 1. Update existing secret: secretStore mutates to "new" and then throws -> must restore "old" with metadataWrites === 0!
+    metadataWrites = 0
+    throwAfterSetOnce = true
+    await expect(
+      store.setEnv(scope, envScope, apiSecretKey, "new", true),
+    ).rejects.toThrow(/simulated post-rename chmod failure/)
+    expect(metadataWrites).toBe(0)
+    expect(secretMap.get(secretKey)).toBe("old")
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({ [apiSecretKey]: "old" })
+
+    // 2. Add brand-new secret: secretStore writes "brand-new" and then throws -> must delete it with metadataWrites === 0!
+    metadataWrites = 0
+    throwAfterSetOnce = true
+    await expect(
+      store.setEnv(scope, envScope, freshSecretKey, "brand-new", true),
+    ).rejects.toThrow(/simulated post-rename chmod failure/)
+    expect(metadataWrites).toBe(0)
+    expect(secretMap.size).toBe(1)
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({ [apiSecretKey]: "old" })
+
+    // 3. removeEnv: secretStore deletes "old" and then throws -> must restore "old" with metadataWrites === 0!
+    metadataWrites = 0
+    throwAfterRemoveOnce = true
+    await expect(
+      store.removeEnv(scope, envScope, apiSecretKey),
+    ).rejects.toThrow(/simulated post-delete chmod failure/)
+    expect(metadataWrites).toBe(0)
+    expect(secretMap.get(secretKey)).toBe("old")
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({ [apiSecretKey]: "old" })
+
+    // 4. Compensation failure after secret mutation combines redacted error cleanly!
+    metadataWrites = 0
+    throwAfterSetOnce = true
+    let setStep = 0
+    const compStore = createProviderSettingsStore({
+      storage,
+      secretStore: {
+        get: async (key: string) => secretMap.get(key),
+        set: async (key: string, value: string) => {
+          setStep += 1
+          if (setStep === 1) {
+            secretMap.set(key, value)
+            throw new Error("primary secret chmod failure")
+          }
+          throw new Error(`compensation failed: ${leakGuardAuth}`)
+        },
+        remove: async (key: string) => { secretMap.delete(key) },
+      },
+      osEnv,
+      activeProjectDirectory: dir,
+    })
+    let compErr = ""
+    try {
+      await compStore.setEnv(scope, envScope, apiSecretKey, "new-2", true)
+    } catch (caught) {
+      compErr = caught instanceof Error ? caught.message : String(caught)
+    }
+    expect(compErr).toContain("primary secret chmod failure")
+    expect(compErr).toContain("secret rollback failed")
+    expect(compErr).not.toContain(leakGuardTok)
+    expect(metadataWrites).toBe(0)
+  })
+
+  test("SB-H2: createFileSecretStore persists set/get/overwrite/remove atomically without temp leftovers or blocking sync rename", async () => {
+    const dir = makeTempDir("steward-file-secrets-")
+    const secretsFile = join(dir, "nested", "provider-secrets.json")
+    const osEnv = resolveCrossOsEnv()
+    const fileSecrets = createFileSecretStore(secretsFile, osEnv)
+
+    const keyA = testToken("KEY_", "ALPHA")
+    const keyB = testToken("KEY_", "BETA")
+    const valA1 = testToken("sk-ant-", "v1-", "alpha")
+    const valA2 = testToken("sk-ant-", "v2-", "alpha")
+    const valB1 = testToken("ghp_", "v1_", "beta")
+
+    expect(await fileSecrets.get(keyA)).toBeUndefined()
+    await fileSecrets.set(keyA, valA1)
+    expect(await fileSecrets.get(keyA)).toBe(valA1)
+
+    await Promise.all([fileSecrets.set(keyA, valA2), fileSecrets.set(keyB, valB1)])
+    expect(await fileSecrets.get(keyA)).toBe(valA2)
+    expect(await fileSecrets.get(keyB)).toBe(valB1)
+
+    const rawDisk: unknown = JSON.parse(readFileSync(secretsFile, "utf8"))
+    expect(rawDisk).toEqual({ v: 1, entries: { [keyA]: valA2, [keyB]: valB1 } })
+    expect(readdirSync(join(dir, "nested"))).toEqual(["provider-secrets.json"])
+    if (!isWindowsPlatform(osEnv.platform)) {
+      expect(statSync(secretsFile).mode & 0o777).toBe(0o600)
+    }
+
+    await fileSecrets.remove(keyA)
+    expect(await fileSecrets.get(keyA)).toBeUndefined()
+    expect(await fileSecrets.get(keyB)).toBe(valB1)
+    await fileSecrets.remove(keyA)
+    expect(readdirSync(join(dir, "nested"))).toEqual(["provider-secrets.json"])
+
+    const storageMap = new Map<string, unknown>()
+    const store = createProviderSettingsStore({
+      storage: {
+        get: async (k: string) => storageMap.get(k),
+        set: async (k: string, v: unknown) => { storageMap.set(k, v) },
+      },
+      secretStore: fileSecrets,
+      osEnv,
+      activeProjectDirectory: dir,
+    })
+    const scope = { kind: "project", directory: dir } as const
+    const envScope = { kind: "harness", harnessId: "devin" } as const
+    const apiKey = testToken("DEVIN_", "SECRET_TOK")
+    const apiVal1 = testToken("wsk_", "first_", "secret")
+    const apiVal2 = testToken("wsk_", "second_", "secret")
+
+    const view1 = await store.setEnv(scope, envScope, apiKey, apiVal1, true)
+    expect(view1.isSecret).toBe(true)
+    expect(view1.value).toBeNull()
+    expect(await store.listEnvViews(scope, "devin")).toHaveLength(1)
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({ [apiKey]: apiVal1 })
+
+    await store.setEnv(scope, envScope, apiKey, apiVal2, true)
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({ [apiKey]: apiVal2 })
+
+    expect(await store.removeEnv(scope, envScope, apiKey)).toBe(true)
+    expect(await store.listEnvViews(scope, "devin")).toEqual([])
+    expect(await store.resolveHarnessEnv("devin", dir)).toEqual({})
+    expect(readdirSync(join(dir, "nested"))).toEqual(["provider-secrets.json"])
+
+    const src = readFileSync(new URL("../src/opencode/provider-settings-store.ts", import.meta.url), "utf8")
+    expect(src).toContain("atomicRenameWithRetryAsync(")
+    expect(src).not.toContain("atomicRenameWithRetry(")
+    expect(src).not.toMatch(/\bawait\s+rename\s*\(/)
   })
 })

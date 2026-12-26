@@ -38,38 +38,3 @@ export type CanonicalPermissionHandler = (
 export type CanonicalPermissionFailure =
   | { readonly kind: "invalid-params"; readonly detail: string }
   | { readonly kind: "unknown-option"; readonly optionId: string }
-
-export class CanonicalPermissionError extends Error {
-  readonly failure: CanonicalPermissionFailure
-
-  constructor(failure: CanonicalPermissionFailure) {
-    super(`ACP permission refused: ${failure.kind}`)
-    this.name = "CanonicalPermissionError"
-    this.failure = failure
-  }
-}
-
-export const selectedPermission = (optionId: string): CanonicalPermissionOutcome => {
-  if (optionId.trim() === "") throw new CanonicalPermissionError({ kind: "invalid-params", detail: "optionId is empty" })
-  return { outcome: "selected", optionId }
-}
-
-export const cancelledPermission = (): CanonicalPermissionOutcome => ({ outcome: "cancelled" })
-
-const permissionOptionById = (
-  request: CanonicalPermissionRequest,
-  optionId: string,
-): CanonicalPermissionOption => {
-  const option = request.options.find((candidate) => candidate.optionId === optionId)
-  if (option === undefined) throw new CanonicalPermissionError({ kind: "unknown-option", optionId })
-  return option
-}
-
-export const validatePermissionOutcome = (
-  request: CanonicalPermissionRequest,
-  outcome: CanonicalPermissionOutcome,
-): CanonicalPermissionOutcome => {
-  if (outcome.outcome === "cancelled") return outcome
-  permissionOptionById(request, outcome.optionId)
-  return outcome
-}

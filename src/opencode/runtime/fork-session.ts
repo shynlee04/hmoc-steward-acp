@@ -182,7 +182,7 @@ const planForkDelta = (
   if (call === undefined || stampRead === undefined) {
     return { kind: "ineligible", reason: "missing-fork-call-or-stamp" }
   }
-  const promptRows = promptProjection(call.prompt)
+  const promptRows = promptProjection(call.prompt, { preserveCodeMode: stampRead.stamp.preserveCodeMode })
   const delta = planDelivery({
     stamp: stampRead.stamp,
     prompt: promptRows,

@@ -219,7 +219,6 @@ describe("Challenger adversarial regressions (Gate 2 Shard 1)", () => {
       spawnEngine: async () => {
         throw new Error("unused")
       },
-      assertPermission: async () => {},
       permissionBridge: {
         ask: async () => ({ kind: "decided", id: "req_1", effect: "deny" }),
       },

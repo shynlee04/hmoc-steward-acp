@@ -118,6 +118,7 @@ export const cursorProfile: HarnessProfile & {
   },
   dialect: cursorDialect,
   ...permissionModesFor(CURSOR_PERMISSION_METADATA),
+  defaultTier: "tier-1",
   harnessOwnedPolicy: true,
   modelFacet: true,
   parameterizedModelPicker: true,
@@ -139,8 +140,6 @@ export const cursorProfile: HarnessProfile & {
   signOutAction: CURSOR_SIGN_OUT,
   supplyChain: {
     autoDownloadAllowed: false,
-    proprietaryClosedCli: true,
-    supportsOpenSourceUpdate: false,
     unverifiedDownloadRefusal:
       "CS-SEC-03: Cursor / Grok Build upstream ACP registry omits archive sha256; install cursor-agent or grok locally or pin an operator-verified digest receipt.",
   },
@@ -162,7 +161,6 @@ export const cursorProfile: HarnessProfile & {
   | "subagentQuotaFailover"
   | "crossAccountLoadPatterns"
   | "defaultRank"
-  | "clientFsTakeover"
   | "mcpBridge",
-  "pinnedArchives" | "defaultRuntimeVariant"
+  "pinnedArchives"
 >

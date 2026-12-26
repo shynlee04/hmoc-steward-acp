@@ -19,13 +19,16 @@ export const authStatusLabel = (summary: ProviderSummaryView): string =>
 
 export const harnessGlyph = (harnessId: string): string => harnessUiDescriptor(harnessId).glyph
 
+export const providerStatusBadge = (
+  summary: Pick<ProviderSummaryView, "enabled" | "defaultTier">,
+): string =>
+  summary.enabled ? "[ON]" : summary.defaultTier === "compatibility" ? "[OFF · compat]" : "[OFF]"
+
 export interface ProvidersDetailProps {
   readonly ctx: Plugin.Context
   readonly provider: ProviderSummaryView
   readonly pendingAuth: PendingTuiAuth | undefined
   readonly denies?: readonly ProviderPermissionDenyView[]
-  readonly canApplyUpdate?: boolean
-  readonly canUpdateFromSource?: boolean
 }
 
 export function ProvidersDetailPane(props: ProvidersDetailProps) {
@@ -43,8 +46,6 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
     props.pendingAuth !== undefined && props.pendingAuth.harnessId === p().harnessId
       ? props.pendingAuth
       : undefined
-  const canApplyUpdate = () => props.canApplyUpdate ?? (p().canApplyUpdate ?? false)
-  const canFromSource = () => props.canUpdateFromSource ?? (p().canUpdateFromSource ?? false)
 
   const statusColor = () => {
     const tone = authStatusTone(p())
@@ -71,9 +72,15 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
           </span>
         </text>
         <text fg={p().enabled ? okColor() : mutedColor()}>
-          {p().enabled ? "[ON]" : "[OFF]"}
+          {providerStatusBadge(p())}
         </text>
       </box>
+
+      <Show when={!p().enabled && p().defaultTier === "compatibility"}>
+        <text fg={mutedColor()}>
+          Compatibility adapter (opt-in) — press [e] to enable and mount live.
+        </text>
+      </Show>
 
       <box flexDirection="column">
         <text fg={mutedColor()}>
@@ -136,12 +143,6 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
           {"Subagent access [i]: "}
           <span style={{ fg: baseColor() }}>{formatBridgeModeLabel(p().bridgeMode)}</span>
         </text>
-        <Show when={harnessUiDescriptor(p().harnessId).defaultRuntimeVariant !== undefined || p().runtimeVariant !== undefined}>
-          <text fg={mutedColor()}>
-            {"Runtime variant [m]: "}
-            <span style={{ fg: baseColor() }}>{p().runtimeVariant ?? harnessUiDescriptor(p().harnessId).defaultRuntimeVariant ?? "cli"}</span>
-          </text>
-        </Show>
         <Show when={p().discovery}>
           {(disc) => (
             <text fg={mutedColor()}>
@@ -153,17 +154,6 @@ export function ProvidersDetailPane(props: ProvidersDetailProps) {
             </text>
           )}
         </Show>
-        <text fg={mutedColor()}>
-          {"Updates [u"}
-          {canApplyUpdate() ? "/U" : ""}
-          {canFromSource() ? "/f" : ""}
-          {"]: "}
-          <span style={{ fg: p().updateState.status === "available" ? accentColor() : baseColor() }}>
-            {p().updateState.status}
-          </span>
-          {p().updateState.availableVersion ? ` (v${p().updateState.availableVersion})` : ""}
-          {p().updateState.message ? ` — ${p().updateState.message}` : ""}
-        </text>
       </box>
 
       <box flexDirection="column" border={["top"]} borderColor={borderColor()} paddingTop={1}>

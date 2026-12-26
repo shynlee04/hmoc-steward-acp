@@ -6,6 +6,7 @@
 export const DEVIN_WIRE = {
   prefix: "_cognition.ai",
   meta: {
+    eventType: "cognition.ai/eventType",
     inferenceToolName: "cognition.ai/inferenceToolName",
     toolName: "cognition.ai/toolName",
     cwd: "cognition.ai/cwd",

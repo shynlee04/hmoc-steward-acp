@@ -210,10 +210,6 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
     defaultCommand: "copilot",
     acpSubcommand: Object.freeze(["--acp"]),
     installPackage: "@github/copilot",
-    variantCommand: "copilot-language-server",
-    variantInstallPackage: "@github/copilot-language-server",
-    variantInstallVersion: "1.582.0",
-    defaultRuntimeVariant: "cli",
     signInLabel: "copilot login",
     fallbackCommands: Object.freeze(["npx"]),
     homeFallback: Object.freeze([
@@ -221,12 +217,6 @@ export const HARNESS_ACP_RESOLUTION = Object.freeze({
         __proto__: null,
         base: "home",
         relPath: ".local/bin/copilot",
-        extensions: Object.freeze([".exe", ".cmd"]),
-      }),
-      Object.freeze({
-        __proto__: null,
-        base: "home",
-        relPath: ".local/bin/copilot-language-server",
         extensions: Object.freeze([".exe", ".cmd"]),
       }),
     ]),
@@ -276,7 +266,6 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
     ]),
     signInMethodTitle: "Vendor CLI OAuth",
     signInGuidance: "Sign in through OpenCode /connect or the official Devin CLI for subscription login, or add a write-only Devin API key (pay-per-token billing).",
-    showFromSourceOption: false,
   }),
   antigravity: Object.freeze({
     __proto__: null,
@@ -303,7 +292,6 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
     ]),
     signInMethodTitle: "Google account (Personal or Enterprise)",
     signInGuidance: "Sign in through OpenCode /connect or Steward-local isolated agy OAuth with a Google account (Personal or Enterprise subscription). A Gemini API key uses pay-per-token billing to your key or Google Cloud project.",
-    showFromSourceOption: false,
     fallbackAccountLabel: Object.freeze({
       __proto__: null,
       compact: "Google",
@@ -337,7 +325,6 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
     ]),
     signInMethodTitle: "Vendor CLI OAuth",
     signInGuidance: "Sign in through OpenCode /connect or the official Claude CLI for Claude subscription login, or add a write-only Anthropic API key (pay-per-token billing).",
-    showFromSourceOption: true,
   }),
   cursor: Object.freeze({
     __proto__: null,
@@ -364,7 +351,6 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
     ]),
     signInMethodTitle: "Vendor CLI OAuth",
     signInGuidance: "Sign in through OpenCode /connect or the official Cursor / Grok Build CLI for subscription login, or add a write-only Cursor / xAI API key (pay-per-token billing).",
-    showFromSourceOption: false,
   }),
   "github-copilot": Object.freeze({
     __proto__: null,
@@ -391,24 +377,6 @@ export const HARNESS_UI_DESCRIPTORS = Object.freeze({
     ]),
     signInMethodTitle: "Vendor CLI OAuth",
     signInGuidance: "Sign in through OpenCode /connect or the official GitHub Copilot CLI for your GitHub Copilot subscription, or supply a write-only GitHub token (uses your Copilot plan quota, not pay-per-token API billing).",
-    showFromSourceOption: false,
-    defaultRuntimeVariant: "cli",
-    runtimeVariantLabels: Object.freeze({
-      __proto__: null,
-      description: "Choose CLI (@github/copilot --acp) or Language Server (copilot-language-server --acp).",
-      options: Object.freeze([
-        Object.freeze({
-          __proto__: null,
-          value: "cli",
-          label: "Copilot CLI (@github/copilot --acp)",
-        }),
-        Object.freeze({
-          __proto__: null,
-          value: "language-server",
-          label: "Copilot Language Server (copilot-language-server --acp)",
-        }),
-      ]),
-    }),
   }),
 })
 
@@ -430,10 +398,17 @@ export const HARNESS_PROVIDER_IDS = Object.freeze({
   "github-copilot": "github-copilot-acp",
 })
 
+export const HARNESS_DEFAULT_TIERS = Object.freeze({
+  __proto__: null,
+  devin: "tier-1",
+  antigravity: "tier-1",
+  "claude-acp": "compatibility",
+  cursor: "tier-1",
+  "github-copilot": "compatibility",
+})
+
 export const BINDING_COMPATIBILITY = Object.freeze({
   __proto__: null,
   missingHarnessDefault: "devin",
   ignoredSessionKey: "freebuffSession",
 })
-
-export const ENFORCEMENT_REVISION_DIGEST = "943f7e9aaa1314235051f30802ee2cf88c69c9a8ad61feb9c53ac7bb75dfecb6"
