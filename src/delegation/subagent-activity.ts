@@ -749,7 +749,9 @@ export const cancelSubagentsOnHost = async (
   let refreshFailure: "refresh-aborted" | "refresh-timed-out" | undefined
   const refreshSliceMs = remainingMs()
   if (signal?.aborted) {
-    refreshFailure = "refresh-aborted"
+    if (waitOutcome !== "cancelled") {
+      refreshFailure = "refresh-aborted"
+    }
   } else if (refreshSliceMs <= 0) {
     if (waitOutcome !== "slice-elapsed") {
       refreshFailure = "refresh-timed-out"
